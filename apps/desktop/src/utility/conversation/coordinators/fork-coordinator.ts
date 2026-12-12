@@ -773,7 +773,7 @@ export class ForkCoordinator {
       cwd: prepared.projectDirectory,
       model: roleConfig.model,
       effort: roleConfig.effort,
-      permissionMode: roleConfig.permissionMode,
+      permissionMode: roleConfig.roleCapability === 'read_only' ? 'ask' : roleConfig.permissionMode,
       ...(roleConfig.roleCapability === 'read_only' ? { readOnly: true } : {}),
       source: intent.source,
       lastDispatchedPhase: intent.phase,

@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentRun,
+  ConversationMessage,
+  DesktopBridge,
   RoleDelegationApprovalKind,
   RoleDelegationDecision,
   RoleDelegationSummary,
@@ -12,10 +14,12 @@ import type {
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { DelegationClarificationDock } from './DelegationClarificationDock'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import { SpecialistDetailPanel } from './SpecialistDetailPanel'
 import { useScopedCleanBriefState } from './useConversationComposerController'
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
 })
 
 function makeRun(overrides: Partial<AgentRun> & { id: string }): AgentRun {
@@ -218,5 +222,238 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     // Switching session resets cleanly!
     rerender({ sid: 's2', key: 'role-perf' })
     expect(result.current.enabled).toBe(false)
+  })
+
+  it('renders 4-way fan-out actionable attention pills, honest outcome badges, Layer 3 dirty strip, and retry_resume recovery bar', async () => {
+    const onFocusPending = vi.fn<(runId: string) => void>()
+    const onRetryResume = vi
+      .fn<(delegationId: string) => Promise<boolean>>()
+      .mockResolvedValue(true)
+    const now = new Date().toISOString()
+    const makeMessage = (runId: string, content: string): ConversationMessage => ({
+      id: `msg-${runId}`,
+      sessionId: 'sess-1',
+      runId,
+      role: 'assistant',
+      agentId: 'codex',
+      content,
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const entries: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-triage', agentId: 'agy', roleSlug: 'triage', status: 'running' }),
+        delegation: makeDelegation({
+          id: 'del-triage',
+          targetRoleSlug: 'triage',
+          status: 'running',
+          goal: 'Download koala trace zip',
+        }),
+      },
+      {
+        run: makeRun({ id: 'run-advisor', roleSlug: 'advisor', status: 'completed' }),
+        delegation: makeDelegation({
+          id: 'del-advisor',
+          targetRoleSlug: 'advisor',
+          status: 'awaiting_approval',
+          goal: 'Check cookie-only startup order',
+          clarification: {
+            status: 'pending_user',
+            question: 'Include popup handoff?',
+          },
+        }),
+      },
+      {
+        run: makeRun({ id: 'run-perf', roleSlug: 'perf', status: 'completed' }),
+        message: makeMessage(
+          'run-perf',
+          'No polling regression found.\n<pact_outcome status="verified"/>',
+        ),
+        delegation: makeDelegation({
+          id: 'del-perf',
+          targetRoleSlug: 'perf',
+          status: 'completed',
+          outcomeKind: 'verified',
+          goal: 'Check wait timeouts',
+        }),
+      },
+      {
+        run: makeRun({
+          id: 'run-sec',
+          agentId: 'claude',
+          roleSlug: 'security',
+          status: 'completed',
+        }),
+        message: makeMessage(
+          'run-sec',
+          'Missing staging credentials.\n<pact_outcome status="blocked" reason="no creds"/>',
+        ),
+        delegation: makeDelegation({
+          id: 'del-sec',
+          targetRoleSlug: 'security',
+          status: 'completed',
+          outcomeKind: 'blocked',
+          repoModifiedPaths: ['docs/trace-cache.log'],
+          repoModifiedCount: 2,
+          resumeFailedAt: now,
+          resumeFailureReason: 'Lead handoff timed out.',
+          goal: 'Check staging callbacks',
+        }),
+      },
+    ]
+
+    const { container, getByText } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-m5"
+          entries={entries}
+          pendingApprovalRunIds={new Set(['run-triage'])}
+          liveStepByRunId={new Map([['run-triage', 'python jk.py download-trace']])}
+          onFocusPendingForRun={onFocusPending}
+          onRetryResume={onRetryResume}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).not.toContain('<pact_outcome')
+    expect(container.textContent).toContain('python jk.py download-trace')
+    expect(container.textContent).toContain('Verified')
+    expect(container.textContent).toContain('Blocked')
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      'docs/trace-cache.log',
+    )
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      '+1 more',
+    )
+
+    fireEvent.click(getByText('Needs approval'))
+    expect(onFocusPending).toHaveBeenCalledWith('run-triage')
+    fireEvent.click(getByText('Needs decision'))
+    expect(onFocusPending).toHaveBeenCalledWith('run-advisor')
+
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pact-retry-resume="del-sec"]',
+    )
+    expect(retryBtn).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(retryBtn!)
+      await Promise.resolve()
+    })
+    expect(onRetryResume).toHaveBeenCalledWith('del-sec')
+  })
+
+  it('loads full delegation brief on demand in SpecialistDetailPanel and strips <pact_outcome/> tags', async () => {
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async () => ({
+      ok: true,
+      value: {
+        scope: 'delegation-brief',
+        sessionId: 'sess-1',
+        delegationId: 'del-brief-1',
+        brief: 'Full multi-line brief:\n1. Inspect trace #57\n2. Check console hub topic',
+      },
+    }))
+    vi.stubGlobal('pact', { getConversation })
+
+    const now = new Date().toISOString()
+    const run = makeRun({ id: 'run-brief-1', roleSlug: 'triage', status: 'completed' })
+    const message: ConversationMessage = {
+      id: 'msg-brief-1',
+      sessionId: 'sess-1',
+      runId: run.id,
+      role: 'assistant',
+      agentId: 'codex',
+      content:
+        'Root cause confirmed in login redirect.\n<pact_outcome status="partial" reason="incomplete"/>',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const delegation = makeDelegation({
+      id: 'del-brief-1',
+      targetRoleSlug: 'triage',
+      status: 'completed',
+      outcomeKind: 'partial',
+      hasBrief: true,
+      repoModifiedPaths: ['tmp/out.log'],
+      repoModifiedCount: 1,
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          delegation={delegation}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).toContain('Root cause confirmed in login redirect.')
+    expect(container.textContent).not.toContain('<pact_outcome')
+    expect(container.textContent).toContain('Partial')
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      'tmp/out.log',
+    )
+
+    const toggle = container.querySelector<HTMLButtonElement>('[data-pact-specialist-brief-toggle]')
+    expect(toggle).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(toggle!)
+      await Promise.resolve()
+    })
+    expect(getConversation).toHaveBeenCalledWith({
+      scope: 'delegation-brief',
+      sessionId: 'sess-1',
+      delegationId: 'del-brief-1',
+    })
+    expect(container.querySelector('[data-pact-specialist-brief-body]')?.textContent).toContain(
+      'Inspect trace #57',
+    )
+    // Completed run with no activities shows accurate non-running copy rather than "Waiting for first tool call…"
+    expect(container.textContent).toContain('No tool calls recorded.')
+    expect(container.textContent).not.toContain('Waiting for first tool call')
+
+    // Loading state distinguishes in-flight activity load cleanly
+    cleanup()
+    const loadingView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          delegation={delegation}
+          activities={[]}
+          activitiesLoading
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(loadingView.container.textContent).toContain('Loading execution trace')
+
+    // S1-8: missing/legacy outcomeKind renders neutral "Done" rather than claiming "Verified".
+    cleanup()
+    const legacyView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={{ ...message, content: 'Legacy finished output without outcomeKind.' }}
+          delegation={{ ...delegation, outcomeKind: undefined }}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(legacyView.container.textContent).toContain('Done')
+    expect(legacyView.container.textContent).not.toContain('Verified')
   })
 })

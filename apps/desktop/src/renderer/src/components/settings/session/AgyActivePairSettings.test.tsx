@@ -26,6 +26,7 @@ import { PermissionMenu } from '../../conversation/PermissionMenu'
 import { SpeedMenu } from '../../conversation/SpeedMenu'
 import {
   RuntimeDegradedNotice,
+  RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from '../../runtime-preparation/RuntimePreparationView'
 import { SessionCreationView } from '../../workspace/SessionCreationView'
@@ -114,7 +115,7 @@ function makeCatalog(agentId: RuntimeAgentId): AgentModelCatalog {
 }
 
 function makePreparation(
-  states: Record<RuntimeAgentId, 'ready' | 'missing' | 'authentication_required'>,
+  states: Record<RuntimeAgentId, 'ready' | 'missing' | 'authentication_required' | 'cannot_verify'>,
 ): RuntimePreparation {
   return {
     firstUse: true,
@@ -1055,5 +1056,77 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     expect(screen.getByRole('button', { name: 'Read-only' }).getAttribute('aria-pressed')).toBe(
       'true',
     )
+    expect(screen.getByText('Does not edit repository files.')).toBeTruthy()
+  })
+
+  it('shows secondary Check again on RuntimePreparationView, filters RuntimeDegradedNotice to hard failures with dismiss, and renders RuntimeInlineRecoveryBar', () => {
+    const onRetry = vi.fn<() => void>()
+    const onReview = vi.fn<() => void>()
+    const onDismiss = vi.fn<() => void>()
+    const mixed = makePreparation({
+      claude: 'authentication_required',
+      codex: 'ready',
+      agy: 'cannot_verify',
+    })
+
+    const { container } = render(
+      <RuntimePreparationView
+        preparation={mixed}
+        loading={false}
+        canReturnToWorkspace={true}
+        onBack={vi.fn<() => void>()}
+        onRetry={onRetry}
+        onContinue={vi.fn<() => void>()}
+        onChooseExecutable={vi.fn<() => void>()}
+      />,
+    )
+    const recheck = container.querySelector<HTMLButtonElement>('[data-pact-runtime-recheck]')
+    expect(recheck).not.toBeNull()
+    fireEvent.click(recheck!)
+    expect(onRetry).toHaveBeenCalledTimes(1)
+
+    // cannot_verify alone produces NO RuntimeDegradedNotice!
+    cleanup()
+    const cannotVerifyOnly = render(
+      <RuntimeDegradedNotice
+        preparation={mixed}
+        relevantAgentIds={['codex', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+      />,
+    )
+    expect(cannotVerifyOnly.container.firstChild).toBeNull()
+
+    // Confirmed hard failure preserves immutable E2E "Agent actions paused." prefix + specific reason + dismiss ×
+    cleanup()
+    const hardFail = render(
+      <RuntimeDegradedNotice
+        preparation={mixed}
+        relevantAgentIds={['claude', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+        onDismiss={onDismiss}
+      />,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Agent actions paused.')
+    expect(alert.textContent).toContain('Claude Code needs sign-in.')
+    expect(alert.textContent).not.toContain('Antigravity')
+    fireEvent.click(hardFail.container.querySelector('[data-pact-degraded-dismiss]')!)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+
+    // Inline recovery bar displays specific hard-failure summary + Retry + Review setup
+    cleanup()
+    render(
+      <RuntimeInlineRecoveryBar
+        preparation={mixed}
+        relevantAgentIds={['claude', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+      />,
+    )
+    expect(screen.getByText('Claude Code needs sign-in.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
+    expect(onReview).toHaveBeenCalledTimes(1)
   })
 })

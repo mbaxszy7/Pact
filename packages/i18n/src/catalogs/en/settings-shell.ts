@@ -116,6 +116,8 @@ export const enSettingsShellCatalog = {
   'session_settings.can_edit_files': 'Can edit files',
   'session_settings.can_edit_short': 'Can edit',
   'session_settings.read_only': 'Read-only',
+  'session_settings.read_only_hint': 'Does not edit repository files.',
+  'session_settings.can_edit_hint': 'Can edit repository files.',
   'session_settings.lead_readonly_hint':
     'Lead won’t edit files directly. Add a role with file edit access to let Lead delegate code changes.',
   'session_settings.default_permission': 'Default permission',
@@ -205,7 +207,7 @@ export const enSettingsShellCatalog = {
     'Instructions exceed the 16 KiB limit. Shorten the role instructions.',
   'role_editor.err.invalid': 'Invalid role settings.',
   'role_editor.err.roster_budget':
-    'Configured roles exceed Pact’s 4 KiB roster budget. Shorten specialties/scopes or remove unused roles.',
+    'Configured roles exceed Pact’s 6 KiB roster budget. Shorten specialties/scopes or remove unused roles.',
 
   // Onboarding / Runtime preparation
   'onboarding.back_to_workspace': 'Back to workspace',
@@ -251,12 +253,27 @@ export const enSettingsShellCatalog = {
   'onboarding.cta.check_again': 'Check again',
   'onboarding.degraded.paused': 'Agent actions paused.',
   'onboarding.degraded.upgrade_prefix': 'Upgrade required: {details}.',
+  'onboarding.degraded.auth_required': {
+    one: '{names} needs sign-in.',
+    other: '{names} need sign-in.',
+  },
+  'onboarding.degraded.missing': {
+    one: '{names} is not installed.',
+    other: '{names} are not installed.',
+  },
+  'onboarding.degraded.startup_failed': {
+    one: '{names} could not start.',
+    other: '{names} could not start.',
+  },
   'onboarding.degraded.needs_attention': {
     one: '{names} needs attention.',
     other: '{names} need attention.',
   },
   'onboarding.degraded.retry': 'Retry',
   'onboarding.degraded.review_setup': 'Review setup',
+  'onboarding.degraded.dismiss_aria': 'Dismiss agent readiness notice',
+  'onboarding.degraded.inline_recovery_aria': 'Agent setup required',
+  'onboarding.degraded.role_hard_failure': '{agent}: {reason}',
 
   // Archive Confirmation & Notice
   'archive.subject.session': 'Session',

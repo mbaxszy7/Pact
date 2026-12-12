@@ -735,7 +735,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
             { agentId: 'codex', state: 'ready' },
             {
               agentId: 'agy',
-              state: 'startup_failed',
+              state: 'cannot_verify',
               version: '1.5.9',
               detail: 'Authentication check timed out.',
             },
@@ -1501,27 +1501,50 @@ if (args[0] === 'acp') {
       })
       expect(await readSpawnCount()).toBe(3)
 
-      // 3. Past 180s positive TTL, 1 transient agy timeout is absorbed once (returning prior ready),
-      //    expires positive cache so the next check probes fresh, and a 2nd consecutive timeout surfaces startup_failed!
+      // 3. Process-lifetime readyCache survives past 180s with ZERO extra spawns while binary stat matches.
       virtualNow += 181_000
       await writeFile(modeFile, 'timeout', 'utf8')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
         value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
       })
-      expect(await readSpawnCount()).toBe(4)
+      expect(await readSpawnCount()).toBe(3)
 
-      expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
+      // 4. Manual forceRefresh returns honest `cannot_verify` on timeout (never `startup_failed`),
+      //    keeps readyCache warm after 1st forced timeout, and evicts readyCache on 2nd consecutive forced timeout.
+      expect(
+        await prep.inspectProviderReadiness('agy', undefined, { forceRefresh: true }),
+      ).toMatchObject({
         ok: true,
         value: {
           agentId: 'agy',
-          state: 'startup_failed',
+          state: 'cannot_verify',
+          detail: 'Authentication check timed out.',
+        },
+      })
+      expect(await readSpawnCount()).toBe(4)
+
+      // Non-forced read after 1st forced timeout still hits readyCache with zero spawns.
+      expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
+        ok: true,
+        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+      })
+      expect(await readSpawnCount()).toBe(4)
+
+      // 2nd consecutive forced timeout evicts readyCache so subsequent non-forced probe runs fresh.
+      expect(
+        await prep.inspectProviderReadiness('agy', undefined, { forceRefresh: true }),
+      ).toMatchObject({
+        ok: true,
+        value: {
+          agentId: 'agy',
+          state: 'cannot_verify',
           detail: 'Authentication check timed out.',
         },
       })
       expect(await readSpawnCount()).toBe(5)
 
-      // 4. Re-warm ready cache, then fail with authentication_required -> NEVER absorbed!
+      // 5. Re-warm ready cache, then fail with authentication_required -> NEVER absorbed and fires invalidation!
       await writeFile(modeFile, 'ready', 'utf8')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
@@ -1529,19 +1552,34 @@ if (args[0] === 'acp') {
       })
       expect(await readSpawnCount()).toBe(6)
 
-      virtualNow += 181_000
+      const invalidatedAgents: Array<string | undefined> = []
+      const unsub = prep.subscribeInvalidated((event) => {
+        invalidatedAgents.push(event.agentId)
+      })
       await writeFile(modeFile, 'unauthenticated', 'utf8')
-      expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
+      expect(
+        await prep.inspectProviderReadiness('agy', undefined, { forceRefresh: true }),
+      ).toMatchObject({
         ok: true,
         value: { agentId: 'agy', state: 'authentication_required' },
       })
       expect(await readSpawnCount()).toBe(7)
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      expect(invalidatedAgents).toContain('agy')
+      unsub()
 
-      // 5. Re-warm ready cache, then modify the on-disk executable -> stat fingerprint change invalidates cache even inside TTL!
+      // 6. Re-warm ready cache, verify resolveExecutableForUsage spawns 0 readiness probes,
+      //    then modify on-disk executable -> stat fingerprint change immediately invalidates cache!
       await writeFile(modeFile, 'ready', 'utf8')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
         value: { agentId: 'agy', state: 'ready' },
+      })
+      expect(await readSpawnCount()).toBe(8)
+
+      expect(await prep.resolveExecutableForUsage('agy')).toMatchObject({
+        ok: true,
+        executablePath: agyBin,
       })
       expect(await readSpawnCount()).toBe(8)
 
@@ -1553,6 +1591,36 @@ if (args[0] === 'acp') {
         value: { agentId: 'agy', state: 'unsupported_version', version: '1.5.8' },
       })
       expect(await readSpawnCount()).toBe(8)
+
+      // 7. Scoped passive focus (`scopeAgents: ['claude', 'codex']`) reuses non-ready `agy` verdict
+      //    with ZERO subprocess spawns while still allowing manual forceRefresh to re-probe `agy`.
+      await writeFile(modeFile, 'unauthenticated', 'utf8')
+      const [claudeOk, codexOk] = await Promise.all([
+        executable('claude', 0, 0),
+        executable('codex', 0, 0),
+      ])
+      const scopedPrep = new RuntimePreparation(
+        {
+          readSelectedExecutablePath: (id) =>
+            id === 'claude' ? claudeOk : id === 'codex' ? codexOk : agyBin,
+          saveSelectedExecutablePath: () => undefined,
+          hasCompletedFirstUseSetup: () => true,
+        },
+        { discoverShellPath: false, env: { ...process.env, PATH: '' } },
+      )
+      try {
+        const firstFull = await scopedPrep.inspectReadiness()
+        expect(firstFull.ok).toBe(true)
+        const countAfterFull = await readSpawnCount()
+        const scopedResult = await scopedPrep.inspectReadiness(undefined, undefined, undefined, {
+          scopeAgents: ['claude', 'codex'],
+        })
+        expect(scopedResult.ok).toBe(true)
+        // Scoped focus spawned ZERO new agy auth probes!
+        expect(await readSpawnCount()).toBe(countAfterFull)
+      } finally {
+        await scopedPrep.dispose()
+      }
     },
   )
 
@@ -1713,6 +1781,519 @@ if (args[0] === 'acp') {
       )
       expect(leakedProbeDirs).toEqual([])
       expect(isAbsolute(fifoPath)).toBe(true)
+    },
+  )
+
+  it(
+    'Astra S2-6/S2-7/S2-8: fences stale probes across invalidateAgentReadiness, emits downgrade invalidation after fingerprint change, enforces strict first-use & 2x non-forced timeout eviction, and restores selectedPath over fallback cache',
+    { timeout: 25_000 },
+    async () => {
+      const { env } = await createIsolatedEnv()
+      const dir = await mkdtemp(join(tmpdir(), 'pact-astra-rp-'))
+      temporaryDirectories.push(dir)
+
+      // 1. S2-6: Stale in-flight probe started BEFORE invalidateAgentReadiness cannot repopulate readyCache,
+      //    and fingerprint-change downgrade (`ready -> unsupported_version`) emits invalidation!
+      const claudeModeFile = join(dir, 'claude-mode.txt')
+      await writeFile(claudeModeFile, 'slow_ready', 'utf8')
+      const claudeBin = join(dir, 'claude-dynamic.mjs')
+      await writeFile(
+        claudeBin,
+        `#!${process.execPath}
+import { readFileSync } from 'node:fs'
+const mode = readFileSync(${JSON.stringify(claudeModeFile)}, 'utf8').trim()
+const args = process.argv.slice(2)
+if (args[0] === '--version') {
+  if (mode === 'outdated') {
+    process.stdout.write('2.0.0 (Claude Code)\\n')
+    process.exit(0)
+  }
+  if (mode === 'slow_ready') {
+    setTimeout(() => {
+      process.stdout.write('2.1.272 (Claude Code)\\n')
+      process.exit(0)
+    }, 180)
+  } else {
+    process.stdout.write('2.1.272 (Claude Code)\\n')
+    process.exit(0)
+  }
+} else {
+  if (mode === 'auth_fail') process.exit(1)
+  process.exit(0)
+}
+`,
+        { mode: 0o755 },
+      )
+      await chmod(claudeBin, 0o755)
+      const [codex, agy] = await Promise.all([
+        versionExecutable('codex', 'codex-cli 0.159.2'),
+        agyExecutable({ cliVersion: '1.5.15', behavior: 'ready' }),
+      ])
+      const returningRepo: RuntimePreparationRepository = {
+        ...repository({ claude: claudeBin, codex, agy: agy.path }),
+        hasCompletedFirstUseSetup: () => true,
+      }
+      const prep = trackPreparation(new RuntimePreparation(returningRepo, { env }))
+      const invalidations: Array<{ agentId?: string | undefined }> = []
+      prep.subscribeInvalidated((ev) => invalidations.push(ev))
+
+      // Start slow probe, invalidate BEFORE it finishes, then switch mode to auth_fail.
+      const staleFlight = prep.inspectProviderReadiness('claude')
+      await new Promise((r) => setTimeout(r, 40))
+      prep.invalidateAgentReadiness('claude')
+      await writeFile(claudeModeFile, 'auth_fail', 'utf8')
+      await staleFlight
+      // Next read MUST NOT hit stale readyCache from the invalidated flight!
+      expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'authentication_required' },
+      })
+
+      // Warm readyCache, then mutate binary on disk (fingerprint change!) to outdated -> MUST emit invalidation!
+      await writeFile(claudeModeFile, 'fast_ready', 'utf8')
+      expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'ready' },
+      })
+      await new Promise((r) => setTimeout(r, 300))
+      const beforeDowngradeInvalidations = invalidations.length
+      await writeFile(claudeModeFile, 'outdated', 'utf8')
+      await writeFile(
+        claudeBin,
+        (await readFile(claudeBin, 'utf8')) + '\n// bump file size for fingerprint change\n',
+        { mode: 0o755 },
+      )
+      expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'unsupported_version' },
+      })
+      await vi.waitFor(
+        () => {
+          expect(invalidations.length).toBeGreaterThan(beforeDowngradeInvalidations)
+        },
+        { timeout: 1_500 },
+      )
+      // resolveExecutableForUsage preserves confirmed unsupported_version for matching fingerprint.
+      expect(await prep.resolveExecutableForUsage('claude')).toMatchObject({
+        ok: true,
+        unsupportedVersion: true,
+      })
+
+      // 2. S2-8: When explicit selectedPath is temporarily missing, discovery caches fallback on PATH;
+      //    once selectedPath reappears on disk, lookupReadyCache invalidates fallback so selectedPath wins!
+      const pathDir = join(dir, 'path-bin')
+      await mkdir(pathDir, { recursive: true })
+      const fallbackCodex = join(pathDir, 'codex')
+      await writeFile(
+        fallbackCodex,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.2\\n')
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(fallbackCodex, 0o755)
+      const missingSelectedCodex = join(dir, 'selected-codex')
+      const fallbackPrep = trackPreparation(
+        new RuntimePreparation(
+          {
+            ...repository({ claude: claudeBin, codex: missingSelectedCodex, agy: agy.path }),
+            hasCompletedFirstUseSetup: () => true,
+          },
+          { env: { ...env, PATH: `${pathDir}:${env.PATH ?? ''}` } },
+        ),
+      )
+      expect(await fallbackPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: { agentId: 'codex', state: 'ready', executablePath: fallbackCodex },
+      })
+      // Restore explicit selectedPath on disk: next read MUST switch to selectedPath!
+      await writeFile(
+        missingSelectedCodex,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.9\\n')
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(missingSelectedCodex, 0o755)
+      expect(await fallbackPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: {
+          agentId: 'codex',
+          state: 'ready',
+          executablePath: missingSelectedCodex,
+          version: 'codex-cli 0.159.9',
+        },
+      })
+
+      // 3. S2-7: First-use setup NEVER absorbs timeout, even if readyCache was previously warm.
+      const agyModeFile = join(dir, 'agy-firstuse-mode.txt')
+      await writeFile(agyModeFile, 'ready', 'utf8')
+      const agyToggle = join(dir, 'agy-toggle.mjs')
+      await writeFile(
+        agyToggle,
+        `#!${process.execPath}
+import { readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const mode = readFileSync(${JSON.stringify(agyModeFile)}, 'utf8').trim()
+if (process.argv[2] === '--version') { process.stdout.write('1.5.15\\n'); process.exit(0) }
+if (mode === 'timeout') { setInterval(() => {}, 1000) } else {
+  const rl = createInterface({ input: process.stdin })
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.15' } } }) + '\\n')
+    else if (msg.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } }) + '\\n')
+    else if (msg.method === 'session/close') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n')
+  })
+  rl.on('close', () => process.exit(0))
+}
+`,
+        { mode: 0o755 },
+      )
+      await chmod(agyToggle, 0o755)
+      const firstUsePrep = trackPreparation(
+        new RuntimePreparation(
+          {
+            ...repository({ claude: claudeBin, codex, agy: agyToggle }),
+            hasCompletedFirstUseSetup: () => false,
+          },
+          { env },
+        ),
+      )
+      expect(await firstUsePrep.inspectProviderReadiness('agy')).toMatchObject({
+        ok: true,
+        value: { agentId: 'agy', state: 'ready' },
+      })
+      await writeFile(agyModeFile, 'timeout', 'utf8')
+      const firstUseHookResult = await firstUsePrep.inspectReadiness(
+        undefined,
+        ['agy'],
+        Date.now() + 3_000,
+        {
+          agySessionHook: { inspectSession: async () => undefined },
+        },
+      )
+      expect(firstUseHookResult).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'agy', state: 'cannot_verify' }] },
+      })
+
+      // 4. R2-2-3/4/7/8: Mid-probe executable swap never returns stale `ready`; confirmed
+      //    `unsupported_version` survives a subsequent transient `cannot_verify` for Usage;
+      //    and `cannot_verify <-> authentication_required` emits invalidation.
+      const swapModeFile = join(dir, 'claude-r2-mode.txt')
+      const swapBin = join(dir, 'claude-r2-bin')
+      await writeFile(swapModeFile, 'old_version', 'utf8')
+      await writeFile(
+        swapBin,
+        `#!${process.execPath}
+import { readFileSync } from 'node:fs'
+const mode = readFileSync(${JSON.stringify(swapModeFile)}, 'utf8').trim()
+if (process.argv[2] === '--version') {
+  if (mode === 'old_version') { process.stdout.write('2.0.0 (Claude Code)\\n'); process.exit(0) }
+  if (mode === 'timeout') { setInterval(() => {}, 1000) }
+  else {
+    process.stdout.write('2.1.272 (Claude Code)\\n')
+    process.exit(0)
+  }
+} else {
+  if (mode === 'unauth') process.exit(1)
+  process.exit(0)
+}
+`,
+        { mode: 0o755 },
+      )
+      await chmod(swapBin, 0o755)
+      const r2Prep = trackPreparation(
+        new RuntimePreparation(
+          {
+            ...repository({ claude: swapBin, codex, agy: agy.path }),
+            hasCompletedFirstUseSetup: () => true,
+          },
+          { env },
+        ),
+      )
+      const r2Invalidations: Array<{ agentId?: string | undefined }> = []
+      r2Prep.subscribeInvalidated((ev) => r2Invalidations.push(ev))
+      // First observe confirmed unsupported_version.
+      expect(await r2Prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'unsupported_version' },
+      })
+      // Next version probe hits transient timeout -> cannot_verify (does NOT clear
+      // confirmed unsupported_version evidence for the unchanged binary!).
+      await writeFile(swapModeFile, 'timeout', 'utf8')
+      const expired = await r2Prep.inspectReadiness(undefined, ['claude'], Date.now() + 2_000, {
+        forceRefresh: true,
+      })
+      expect(expired).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'claude', state: 'cannot_verify' }] },
+      })
+      const usageRes = await r2Prep.resolveExecutableForUsage('claude')
+      expect(usageRes).toMatchObject({
+        ok: true,
+        executablePath: swapBin,
+        unsupportedVersion: true,
+      })
+      // Transition from cannot_verify -> authentication_required MUST emit invalidation!
+      await writeFile(swapModeFile, 'unauth', 'utf8')
+      r2Invalidations.length = 0
+      expect(await r2Prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'authentication_required' },
+      })
+      await vi.waitFor(() => {
+        expect(r2Invalidations.some((ev) => ev.agentId === 'claude')).toBe(true)
+      })
+
+      // 5. R3-2-4 & R3-2-5: Higher-priority executable prepended to PATH busts readyCache;
+      //    AGY pre-spawn budget exhaustion returns cannot_verify with ZERO timeout absorption.
+      const hiBinDir = join(dir, 'hi-bin')
+      const loBinDir = join(dir, 'lo-bin')
+      await mkdir(hiBinDir, { recursive: true })
+      await mkdir(loBinDir, { recursive: true })
+      const loCodex = join(loBinDir, 'codex')
+      const hiCodex = join(hiBinDir, 'codex')
+      await writeFile(
+        loCodex,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.159.2\\n'); process.exit(0) }
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(loCodex, 0o755)
+      const pathPrecEnv: NodeJS.ProcessEnv = {
+        ...env,
+        PATH: `${hiBinDir}:${loBinDir}:${env.PATH ?? ''}`,
+      }
+      const pathPrecPrep = trackPreparation(
+        new RuntimePreparation(
+          {
+            hasCompletedFirstUseSetup: () => true,
+            readSelectedExecutablePath: (id) => (id === 'agy' ? agy.path : undefined),
+            saveSelectedExecutablePath: vi.fn<() => void>(),
+          },
+          { env: pathPrecEnv },
+        ),
+      )
+      expect(await pathPrecPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: { agentId: 'codex', state: 'ready', executablePath: loCodex },
+      })
+      // Drop a higher-priority codex into hiBinDir (earlier on PATH) -> readyCache MUST bust!
+      await writeFile(
+        hiCodex,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.165.0\\n'); process.exit(0) }
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(hiCodex, 0o755)
+      expect(await pathPrecPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: {
+          agentId: 'codex',
+          state: 'ready',
+          executablePath: hiCodex,
+          version: 'codex-cli 0.165.0',
+        },
+      })
+      // Warm AGY readyCache, then expire budget before AGY probe spawns -> MUST NOT absorb timeout!
+      expect(await pathPrecPrep.inspectProviderReadiness('agy')).toMatchObject({
+        ok: true,
+        value: { agentId: 'agy', state: 'ready' },
+      })
+      const expiredPreSpawn = await pathPrecPrep.inspectReadiness(
+        undefined,
+        ['agy'],
+        Date.now() + 10,
+        { forceRefresh: true },
+      )
+      expect(expiredPreSpawn).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'agy', state: 'cannot_verify' }] },
+      })
+
+      // R4-2B-3 / R4-2B-4 / R4-2B-7: PATH entry #129 ahead of cached #130 busts readyCache,
+      // already-expired pre-spawn deadline returns `cannot_verify` (never INTERNAL), and
+      // `notifySnapshotMetadataChanged()` emits invalidation without clearing Ready cache.
+      const dummyDirs = Array.from({ length: 128 }, (_, idx) => join(dir, `pad-${idx}`))
+      const dir129 = join(dir, 'path-129')
+      const dir130 = join(dir, 'path-130')
+      await mkdir(dir129, { recursive: true })
+      await mkdir(dir130, { recursive: true })
+      const codex130 = join(dir130, 'codex')
+      await writeFile(
+        codex130,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(codex130, 0o755)
+      const longPathPrep = trackPreparation(
+        new RuntimePreparation(
+          {
+            hasCompletedFirstUseSetup: () => true,
+            readSelectedExecutablePath: () => undefined,
+            saveSelectedExecutablePath: vi.fn<() => void>(),
+          },
+          { env: { ...env, PATH: [...dummyDirs, dir129, dir130, env.PATH ?? ''].join(':') } },
+        ),
+      )
+      expect(await longPathPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: { agentId: 'codex', state: 'ready', executablePath: codex130 },
+      })
+      const codex129 = join(dir129, 'codex')
+      await writeFile(
+        codex129,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.170.0\\n'); process.exit(0) }
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(codex129, 0o755)
+      expect(await longPathPrep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: {
+          agentId: 'codex',
+          state: 'ready',
+          executablePath: codex129,
+          version: 'codex-cli 0.170.0',
+        },
+      })
+      const expiredCache = await longPathPrep.inspectReadiness(undefined, ['codex'], Date.now() - 1)
+      expect(expiredCache).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'codex', state: 'cannot_verify' }] },
+      })
+      const notified: unknown[] = []
+      longPathPrep.subscribeInvalidated((ev) => notified.push(ev))
+      longPathPrep.notifySnapshotMetadataChanged()
+      await vi.waitFor(() => expect(notified.length).toBeGreaterThanOrEqual(1), { timeout: 2_000 })
+
+      // R5-2B-1 & R5-2B-2: Deleting a cached Ready binary while a sibling probe is slow revokes
+      // readyCache evidence via lookupReadyCache (bumping conclusionVersion) so the concurrent
+      // snapshot never returns the stale Ready; a short-deadline caller detaches without aborting
+      // a longer-budget subscriber sharing the same probe.
+      let releaseSlowClaude: (() => void) | undefined
+      const slowClaudeGate = new Promise<void>((resolve) => {
+        releaseSlowClaude = resolve
+      })
+      const codexV1 = join(dir, 'r5-codex')
+      const claudeSlow = join(dir, 'r5-claude')
+      await writeFile(
+        codexV1,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+process.exit(0)
+`,
+        { mode: 0o755 },
+      )
+      await writeFile(
+        claudeSlow,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
+setTimeout(() => { process.stdout.write('{"loggedIn":true}\\n'); process.exit(0) }, 600)
+`,
+        { mode: 0o755 },
+      )
+      await chmod(codexV1, 0o755)
+      await chmod(claudeSlow, 0o755)
+      const r5Prep = trackPreparation(
+        new RuntimePreparation(
+          {
+            hasCompletedFirstUseSetup: () => true,
+            readSelectedExecutablePath: (agentId) =>
+              agentId === 'codex' ? codexV1 : agentId === 'claude' ? claudeSlow : undefined,
+            saveSelectedExecutablePath: vi.fn<() => void>(),
+          },
+          { env },
+        ),
+      )
+      expect(await r5Prep.inspectProviderReadiness('codex')).toMatchObject({
+        ok: true,
+        value: { agentId: 'codex', state: 'ready', executablePath: codexV1 },
+      })
+      const fullSnapPromise = r5Prep.inspectReadiness(undefined, ['codex', 'claude'])
+      await new Promise((r) => setTimeout(r, 80))
+      await rm(codexV1, { force: true })
+      // Usage resolution notices deleted binary via lookupReadyCache and revokes Ready evidence.
+      await r5Prep.resolveExecutableForUsage('codex')
+      releaseSlowClaude?.()
+      await slowClaudeGate
+      const fullSnap = await fullSnapPromise
+      expect(fullSnap.ok).toBe(true)
+      if (!fullSnap.ok) throw new Error('expected fullSnap ok')
+      expect(fullSnap.value.agents.find((a) => a.agentId === 'codex')?.state).not.toBe('ready')
+      // Short caller deadline detaches from a slower shared probe while long caller still completes!
+      const longCall = r5Prep.inspectReadiness(undefined, ['claude'], Date.now() + 10_000, {
+        forceRefresh: true,
+      })
+      await new Promise((r) => setTimeout(r, 40))
+      const shortCall = await r5Prep.inspectReadiness(undefined, ['claude'], Date.now() + 120)
+      expect(shortCall).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'claude', state: 'cannot_verify' }] },
+      })
+      expect(await longCall).toMatchObject({
+        ok: true,
+        value: { agents: [{ agentId: 'claude', state: 'ready' }] },
+      })
+
+      // R7-2B-2: Superseded `selectExecutable` cannot overwrite a newer selection in SQLite!
+      let persistedPath: string | undefined = codexV1
+      const savedPaths: string[] = []
+      const slowPath = join(dir, 'r7-slow-claude')
+      const fastPath = join(dir, 'r7-fast-claude')
+      await writeFile(
+        slowPath,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { setTimeout(() => { process.stdout.write('9.9.9\\n'); process.exit(0) }, 350); return }
+process.stdout.write('{"loggedIn":true}\\n')
+`,
+        { mode: 0o755 },
+      )
+      await writeFile(
+        fastPath,
+        `#!${process.execPath}
+if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
+process.stdout.write('{"loggedIn":true}\\n')
+`,
+        { mode: 0o755 },
+      )
+      await chmod(slowPath, 0o755)
+      await chmod(fastPath, 0o755)
+      const r7Prep = trackPreparation(
+        new RuntimePreparation(
+          {
+            hasCompletedFirstUseSetup: () => true,
+            readSelectedExecutablePath: (agentId) =>
+              agentId === 'claude' ? persistedPath : undefined,
+            saveSelectedExecutablePath: (agentId, path) => {
+              if (agentId === 'claude') {
+                persistedPath = path
+                savedPaths.push(path)
+              }
+            },
+          },
+          { env },
+        ),
+      )
+      const selOld = r7Prep.selectExecutable({ agentId: 'claude', executablePath: slowPath })
+      const selNew = r7Prep.selectExecutable({ agentId: 'claude', executablePath: fastPath })
+      const [resOld, resNew] = await Promise.all([selOld, selNew])
+      expect(resOld).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(resNew.ok).toBe(true)
+      expect(persistedPath).toBe(fastPath)
+      expect(savedPaths).toEqual([fastPath])
     },
   )
 })

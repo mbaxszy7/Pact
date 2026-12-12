@@ -147,6 +147,7 @@ vi.mock('./components/workspace/WorkspaceView', () => ({
     <main>
       <output aria-label="Main Actions Enabled">{String(props.agentActionsEnabled)}</output>
       <div data-testid="runtime-notice">{props.runtimeNotice ?? null}</div>
+      <div data-testid="runtime-recovery-bar">{props.runtimeRecoveryBar ?? null}</div>
       {props.sessions.map((session) => (
         <button key={session.id} type="button" onClick={() => props.onSelectSession(session.id)}>
           Open Session {session.title}
@@ -963,5 +964,177 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       },
     })
     expect(await screen.findByRole('heading', { name: 'Ask Codex' })).toBeTruthy()
+  })
+
+  it('keeps mainActionsEnabled on cannot_verify, suppresses topbar banner while failing Lead runs, and falls back to inline recovery on dismiss', async () => {
+    const runningLeadRunId = crypto.randomUUID()
+    // 1) cannot_verify on Lead (claude) keeps mainActionsEnabled === true and shows NO notice
+    setupAppFixture({
+      preparation: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'cannot_verify',
+            executablePath: '/bin/claude',
+            version: '2.1.272',
+            detail: 'Authentication check timed out.',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'codex',
+            state: 'ready',
+            executablePath: '/bin/codex',
+            version: '0.159.2',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'agy',
+            state: 'ready',
+            executablePath: '/bin/agy',
+            version: '1.5.12',
+            checkedAt: timestamp,
+          },
+        ],
+      },
+      getSessionSettings: vi.fn<DesktopBridge['getSessionSettings']>(),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
+    expect(screen.getByLabelText('Main Actions Enabled').textContent).toBe('true')
+    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
+    expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
+
+    // 2) Active foreground running Lead suppresses topbar banner even when Lead has hard failure
+    cleanup()
+    const fixtureRunning = setupAppFixture({
+      preparation: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'authentication_required',
+            executablePath: '/bin/claude',
+            version: '2.1.272',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'codex',
+            state: 'ready',
+            executablePath: '/bin/codex',
+            version: '0.159.2',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'agy',
+            state: 'ready',
+            executablePath: '/bin/agy',
+            version: '1.5.12',
+            checkedAt: timestamp,
+          },
+        ],
+      },
+      getSessionSettings: vi.fn<DesktopBridge['getSessionSettings']>(),
+    })
+    conversationState.mainSnapshot!.runs = [
+      {
+        id: runningLeadRunId,
+        sessionId: fixtureRunning.mainSessionId,
+        userMessageId: crypto.randomUUID(),
+        agentId: 'claude',
+        status: 'running',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+    ]
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
+    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
+
+    // 3) Idle hard-failed Lead shows topbar banner; clicking × moves recovery to inline bar
+    cleanup()
+    conversationState.mainSnapshot = undefined
+    setupAppFixture({
+      preparation: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'authentication_required',
+            executablePath: '/bin/claude',
+            version: '2.1.272',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'codex',
+            state: 'ready',
+            executablePath: '/bin/codex',
+            version: '0.159.2',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'agy',
+            state: 'ready',
+            executablePath: '/bin/agy',
+            version: '1.5.12',
+            checkedAt: timestamp,
+          },
+        ],
+      },
+      getSessionSettings: vi.fn<DesktopBridge['getSessionSettings']>(),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
+    expect(screen.getByLabelText('Main Actions Enabled').textContent).toBe('false')
+    expect(screen.getByTestId('runtime-notice').textContent).toContain('Agent actions paused.')
+    expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
+
+    const dismissBtn = document.querySelector<HTMLButtonElement>('[data-pact-degraded-dismiss]')
+    expect(dismissBtn).not.toBeNull()
+    fireEvent.click(dismissBtn!)
+    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
+    expect(screen.getByTestId('runtime-recovery-bar').textContent).toContain(
+      'Claude Code needs sign-in.',
+    )
+
+    // 4) Window focus passes scoped active-session agents so idle uninstalled 3rd CLIs never cold-probe
+    cleanup()
+    const { bridge } = setupAppFixture({
+      preparation: {
+        firstUse: false,
+        defaultConfiguredAgents: ['claude', 'codex'],
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'ready',
+            executablePath: '/bin/claude',
+            version: '2.1.272',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'codex',
+            state: 'ready',
+            executablePath: '/bin/codex',
+            version: '0.159.2',
+            checkedAt: timestamp,
+          },
+          {
+            agentId: 'agy',
+            state: 'missing',
+            checkedAt: timestamp,
+          },
+        ],
+      },
+      getSessionSettings: vi.fn<DesktopBridge['getSessionSettings']>(),
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => {
+      expect(bridge.getRuntimePreparation).toHaveBeenLastCalledWith({
+        scopeAgents: ['claude'],
+        expectedHostKey: 'local',
+      })
+    })
   })
 })

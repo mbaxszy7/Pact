@@ -446,8 +446,10 @@ export interface EnqueueRoleDelegationInput {
   readonly roleSlug: string
   readonly goal: string
   readonly doneCriteria: string
+  readonly brief?: string | undefined
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
   readonly contextMode?: ContextMode | undefined
   readonly forbidWriteRoles?: boolean | undefined
+  readonly allowCompletedWake?: boolean | undefined
 }

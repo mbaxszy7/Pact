@@ -39,7 +39,6 @@ import {
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   stripOversizedPatchRunFields,
-  workspaceChangeSetSchema,
   type AgentRun,
   type CollaborationDocument,
   type ConversationActivityChange,
@@ -52,9 +51,8 @@ import {
   type ConversationSnapshot,
   type FrozenSkillInvocation,
   type NativeAgentContext,
-  type RuntimeAgentId,
+  type RoleDelegationSummary,
   type SessionWorktreeSummary,
-  type WorkLogSegmentSummary,
   type WorkflowHandoffMessageMeta,
 } from '@pact/contracts'
 
@@ -66,7 +64,6 @@ import {
   beforeOutputOrder,
   hasArchivedBackgroundReports,
   outputTimelineSql,
-  parseSteerSummary,
   segmentMetadata,
   segmentMetadataBatch,
   type OutputTimelineItem,
@@ -92,7 +89,6 @@ import {
 import {
   attachFittedSessionControlActions,
   liveOriginCrossSessionSources,
-  parseStoredLeadHandoffProposal,
 } from '../session-control-queries.js'
 import {
   deriveSessionActivity,
@@ -112,19 +108,19 @@ import {
   toComment,
   toMessageRoute,
   toMessageSkills,
-  toNativeContext,
   toOriginCrossSession,
   toOriginSideChat,
-  toProgressSteps,
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
+import { projectNativeContext, toRun } from './message-window-projections.js'
+import { readDelegationBrief } from './role-delegation-queries.js'
+
+export { projectNativeContext, toRun }
 import {
   BODY_CHUNK_CHARS,
   BODY_INTERNAL_READ_BYTES,
   BODY_PREVIEW_CHARS,
-  HANDOFF_PAGE_ITEMS,
-  HANDOFF_SOURCE_IDS_BYTES,
   INLINE_CONTENT_BYTES,
   MAX_OBSERVED_SESSIONS,
   OversizedConversationEntityError,
@@ -139,6 +135,7 @@ import {
 import {
   activeDelegationSummaries,
   projectSessionDelegationPolicy,
+  readDelegationSummariesByIds,
   readTerminalPreStartDelegationsForCandidates,
   readWorkLogSummariesBatch,
   readWorkLogSummaryForSegment,
@@ -695,6 +692,9 @@ export function readPage(
     }
   }
   if (input.scope === 'collaboration-findings') return repo.readCollaborationFindingsPage(input)
+  if (input.scope === 'delegation-brief') {
+    return readDelegationBrief(repo, input.sessionId, input.delegationId)
+  }
   if (input.scope === 'queued-input') return repo.readQueuedInputSource(input)
   if (input.scope === 'rebuild-input')
     return repo.readReturnedInput(input.sessionId, input.operationId, input.offset)
@@ -1079,6 +1079,35 @@ export function readPage(
       candidateRunIds,
       pageUserIds,
     )
+    const headerDelegationIds = new Set((header.delegations ?? []).map((entry) => entry.id))
+    const candidatePageDelegationIds: string[] = []
+    for (const runRow of candidateRuns.values()) {
+      if (runRow.delegationId && !headerDelegationIds.has(runRow.delegationId)) {
+        candidatePageDelegationIds.push(runRow.delegationId)
+      }
+    }
+    for (const runRow of artifactRuns.values()) {
+      if (runRow?.delegationId && !headerDelegationIds.has(runRow.delegationId)) {
+        candidatePageDelegationIds.push(runRow.delegationId)
+      }
+    }
+    for (const stepRuns of progressStepRunsByUser.values()) {
+      for (const runRow of stepRuns) {
+        if (runRow.delegationId && !headerDelegationIds.has(runRow.delegationId)) {
+          candidatePageDelegationIds.push(runRow.delegationId)
+        }
+      }
+    }
+    for (const candidate of candidates) {
+      if (candidate.delegationId && !headerDelegationIds.has(candidate.delegationId)) {
+        candidatePageDelegationIds.push(candidate.delegationId)
+      }
+    }
+    const candidatePageDelegationsById = readDelegationSummariesByIds(
+      repo.database,
+      input.sessionId,
+      candidatePageDelegationIds,
+    )
     const candidateAssistantRunIds = new Set(
       candidates
         .filter((candidate) => candidate.role === 'assistant' && candidate.runId !== null)
@@ -1090,6 +1119,7 @@ export function readPage(
     const liveHandoffs = liveWorkflowHandoffs(repo, candidates)
     const runIds = new Set<string>()
     const admittedPreStartDelegationIds = new Set<string>()
+    const admittedPageDelegationIds = new Set<string>()
     const admitted: OutputTimelineItem[] = []
     for (const item of timelineItems.slice(0, CONVERSATION_PAGE_ITEMS)) {
       const row = candidateMap.get(item.id)!
@@ -1098,6 +1128,7 @@ export function readPage(
       const previousPreStartDelegations = page.terminalPreStartDelegations
         ? [...page.terminalPreStartDelegations]
         : undefined
+      const previousPageDelegations = page.pageDelegations ? [...page.pageDelegations] : undefined
       const segMeta = segmentMetas.get(row.id)
       const projectedMessage = {
         ...(segMeta ? segMeta : {}),
@@ -1204,9 +1235,24 @@ export function readPage(
           ...newlyMatchedDelegations,
         ]
       }
+      const newlyMatchedPageDelegations: RoleDelegationSummary[] = []
+      const maybeCollectPageDelegation = (delegationId: string | null | undefined): void => {
+        if (!delegationId || admittedPageDelegationIds.has(delegationId)) return
+        if (newlyMatchedPageDelegations.some((entry) => entry.id === delegationId)) return
+        const summary = candidatePageDelegationsById.get(delegationId)
+        if (summary) newlyMatchedPageDelegations.push(summary)
+      }
+      maybeCollectPageDelegation(row.delegationId)
+      for (let i = previousRuns.length; i < page.runs.length; i += 1) {
+        maybeCollectPageDelegation(page.runs[i]!.delegationId)
+      }
+      if (newlyMatchedPageDelegations.length > 0) {
+        page.pageDelegations = [...(page.pageDelegations ?? []), ...newlyMatchedPageDelegations]
+      }
       if (
         page.runs.length > CONVERSATION_PAGE_ITEMS ||
         (page.terminalPreStartDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
+        (page.pageDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
         !fitsPage(page)
       ) {
         // A rejected candidate is not passed by the cursor. The caller can retry it on
@@ -1219,6 +1265,11 @@ export function readPage(
         } else {
           delete page.terminalPreStartDelegations
         }
+        if (previousPageDelegations) {
+          page.pageDelegations = previousPageDelegations
+        } else {
+          delete page.pageDelegations
+        }
         runIds.clear()
         for (const run of previousRuns) runIds.add(run.id)
         if (admitted.length === 0) throw new OversizedConversationEntityError()
@@ -1226,6 +1277,9 @@ export function readPage(
       }
       for (const delegation of newlyMatchedDelegations) {
         admittedPreStartDelegationIds.add(delegation.id)
+      }
+      for (const delegation of newlyMatchedPageDelegations) {
+        admittedPageDelegationIds.add(delegation.id)
       }
       admitted.push(item)
     }
@@ -2143,300 +2197,5 @@ function toMessage(
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
     ...toTerminalAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
-  }
-}
-
-function getOrComputeHandoffSourceAgents(
-  repo: ConversationRepositoryHost,
-  runId: string,
-  sessionId: string,
-  runAgentId: RuntimeAgentId,
-  runNativeSessionId: string | null,
-  runRoleId: string = LEAD_ROLE_ID,
-  runRolePersistence: 'persistent' | 'ephemeral_cold' = 'persistent',
-): RuntimeAgentId[] | undefined {
-  if (repo.handoffSourceAgentsCache.has(runId)) {
-    const cached = repo.handoffSourceAgentsCache.get(runId)
-    repo.handoffSourceAgentsCache.delete(runId)
-    repo.handoffSourceAgentsCache.set(runId, cached ?? null)
-    return cached ?? undefined
-  }
-  const cacheResult = (value: RuntimeAgentId[] | null): RuntimeAgentId[] | undefined => {
-    if (repo.handoffSourceAgentsCache.size >= MAX_OBSERVED_SESSIONS) {
-      const oldestKey = repo.handoffSourceAgentsCache.keys().next().value
-      if (oldestKey !== undefined) {
-        repo.handoffSourceAgentsCache.delete(oldestKey)
-      }
-    }
-    repo.handoffSourceAgentsCache.set(runId, value)
-    return value ?? undefined
-  }
-  const raw = repo.database
-    .select({ handoffSourceIds: agentRuns.handoffSourceIds })
-    .from(agentRuns)
-    .where(eq(agentRuns.id, runId))
-    .get()
-  if (
-    !raw?.handoffSourceIds ||
-    Buffer.byteLength(raw.handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES
-  ) {
-    return cacheResult(null)
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw.handoffSourceIds)
-  } catch {
-    return cacheResult(null)
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    return cacheResult(null)
-  }
-  const refIds: string[] = []
-  for (const item of parsed) {
-    const id = typeof item === 'object' && item !== null ? Reflect.get(item, 'id') : undefined
-    if (typeof id !== 'string' || id.length === 0) {
-      return cacheResult(null)
-    }
-    refIds.push(id)
-  }
-  const coveredSessionId =
-    runNativeSessionId ??
-    (runRolePersistence === 'ephemeral_cold'
-      ? null
-      : (repo.nativeContext(sessionId, runAgentId, runRoleId)?.nativeSessionId ?? null))
-  const orderedUnique = new Set<RuntimeAgentId>()
-  for (let offset = 0; offset < refIds.length; offset += HANDOFF_PAGE_ITEMS) {
-    const pageIds = refIds.slice(offset, offset + HANDOFF_PAGE_ITEMS)
-    const messages = repo.database
-      .select({
-        id: conversationMessages.id,
-        sessionId: conversationMessages.sessionId,
-        runId: conversationMessages.runId,
-        role: conversationMessages.role,
-        messageAgentId: conversationMessages.agentId,
-        runAgentId: agentRuns.agentId,
-      })
-      .from(conversationMessages)
-      .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
-      .where(inArray(conversationMessages.id, pageIds))
-      .all()
-    const msgById = new Map(messages.map((m) => [m.id, m]))
-    const userIds = messages.filter((m) => m.role === 'user').map((m) => m.id)
-    const userRunIds = messages
-      .filter((m) => m.role === 'user' && m.runId !== null)
-      .map((m) => m.runId!)
-    const acceptedForUsers =
-      userIds.length > 0
-        ? repo.database
-            .select({
-              id: agentRuns.id,
-              userMessageId: agentRuns.userMessageId,
-              agentId: agentRuns.agentId,
-              forkSourceRunId: agentRuns.forkSourceRunId,
-              nativeSessionId: agentRuns.nativeSessionId,
-            })
-            .from(agentRuns)
-            .where(
-              and(
-                eq(agentRuns.sessionId, sessionId),
-                ne(agentRuns.id, runId),
-                isNotNull(agentRuns.nativeTurnId),
-                or(
-                  sql`${agentRuns.failureKind} IS NULL`,
-                  sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
-                ),
-                userRunIds.length > 0
-                  ? or(inArray(agentRuns.userMessageId, userIds), inArray(agentRuns.id, userRunIds))
-                  : inArray(agentRuns.userMessageId, userIds),
-              ),
-            )
-            .orderBy(asc(agentRuns.createdAt), asc(sql`${agentRuns}.rowid`))
-            .all()
-        : []
-
-    for (const refId of pageIds) {
-      const msg = msgById.get(refId)
-      if (!msg || msg.sessionId !== sessionId) {
-        return cacheResult(null)
-      }
-      if (msg.role === 'assistant') {
-        const actor = msg.runAgentId ?? msg.messageAgentId
-        if (actor !== 'claude' && actor !== 'codex' && actor !== 'agy') {
-          return cacheResult(null)
-        }
-        orderedUnique.add(actor)
-      } else if (msg.role === 'user') {
-        const peerRuns = acceptedForUsers.filter(
-          (r) =>
-            (r.userMessageId === msg.id || (msg.runId !== null && r.id === msg.runId)) &&
-            (r.agentId !== runAgentId ||
-              (r.forkSourceRunId !== null && r.nativeSessionId !== coveredSessionId)),
-        )
-        if (peerRuns.length === 0) {
-          return cacheResult(null)
-        }
-        for (const r of peerRuns) {
-          orderedUnique.add(r.agentId)
-        }
-      } else {
-        return cacheResult(null)
-      }
-    }
-  }
-  if (orderedUnique.size === 0) {
-    return cacheResult(null)
-  }
-  return cacheResult([...orderedUnique].slice(0, 3))
-}
-
-export function toRun(
-  repo: ConversationRepositoryHost,
-  row: Omit<
-    typeof agentRuns.$inferSelect,
-    | 'handoffSourceIds'
-    | 'nativeInputIdsJson'
-    | 'answerFormat'
-    | 'automaticRecoveryRevoked'
-    | 'peerProposalId'
-    | 'peerProposalTargetAgentId'
-    | 'peerProposalKind'
-    | 'peerProposalReason'
-    | 'peerProposalState'
-    | 'peerProposalAcceptedMessageId'
-  > & {
-    responseMessageId?: string | null
-    workflowTaskId?: string | null
-    collaborationPlanVersion?: number | null
-    steerSummaryJson?: string | null
-  },
-  preloadedWorkLogSummaries?: ReadonlyMap<string, WorkLogSegmentSummary>,
-): AgentRun {
-  const handoffSourceAgents =
-    row.handoffMessageCount > 0
-      ? getOrComputeHandoffSourceAgents(
-          repo,
-          row.id,
-          row.sessionId,
-          row.agentId,
-          row.nativeSessionId,
-          row.roleId,
-          row.rolePersistence,
-        )
-      : undefined
-  const steerSummary = row.steerSummaryJson
-    ? (() => {
-        const parsed = parseSteerSummary(row.steerSummaryJson)
-        if (!parsed || parsed.hasActiveSegmentBody) return parsed
-        const tailWorkLog = preloadedWorkLogSummaries
-          ? preloadedWorkLogSummaries.get(workLogSegmentKey(row.id, parsed.activeSegmentOrdinal))
-          : readWorkLogSummaryForSegment(repo.database, row.id, parsed.activeSegmentOrdinal)
-        return tailWorkLog ? { ...parsed, workLogSummary: tailWorkLog } : parsed
-      })()
-    : undefined
-  return {
-    ...(steerSummary ? { steerSummary } : {}),
-    ...(row.workflowTaskId === row.collaborationTaskId &&
-    row.collaborationTaskId &&
-    row.collaborationKind &&
-    row.collaborationStage
-      ? {
-          collaboration: {
-            taskId: row.collaborationTaskId,
-            kind: row.collaborationKind,
-            stage: row.collaborationStage,
-            ...(row.collaborationPlanVersion ? { planVersion: row.collaborationPlanVersion } : {}),
-          },
-        }
-      : {}),
-    ...(row.forkSourceRunId ? { forkSourceRunId: row.forkSourceRunId } : {}),
-    id: row.id,
-    sessionId: row.sessionId,
-    userMessageId: row.userMessageId,
-    agentId: row.agentId,
-    ...(row.roleId ? { roleId: row.roleId } : {}),
-    ...(row.roleSlug ? { roleSlug: row.roleSlug } : {}),
-    ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
-    ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
-    ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
-    ...(row.turnWriteAccess ? { turnWriteAccess: row.turnWriteAccess } : {}),
-    ...(row.contextMode ? { contextMode: row.contextMode } : {}),
-    ...(row.delegationId ? { delegationId: row.delegationId } : {}),
-    ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
-    status: row.status,
-    attemptCount: row.attemptCount,
-    bindingGeneration: row.bindingGeneration,
-    controlDisposition: row.controlDisposition,
-    dispatchPhase: row.dispatchPhase,
-    ...(row.nativeOutcome ? { nativeOutcome: row.nativeOutcome } : {}),
-    ...(row.executorId ? { executorId: row.executorId } : {}),
-    ...(row.responseMessageId ? { responseMessageId: row.responseMessageId } : {}),
-    nativeEffectsState: row.nativeEffectsState,
-    ...(row.nativeEffectsReason ? { nativeEffectsReason: row.nativeEffectsReason } : {}),
-    ...(row.workspaceRecordingUnavailableReason
-      ? { workspaceRecordingUnavailableReason: row.workspaceRecordingUnavailableReason }
-      : {}),
-    ...(row.reexecutedFromRunId ? { reexecutedFromRunId: row.reexecutedFromRunId } : {}),
-    settingsRevision: row.settingsRevision,
-    permissionMode: row.permissionMode,
-    model: row.model,
-    effort: row.effort,
-    speed: row.speed,
-    ...(row.observedSpeed ? { observedSpeed: row.observedSpeed } : {}),
-    ...(row.speedDetail ? { speedDetail: row.speedDetail } : {}),
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    ...(row.nativeSessionId ? { nativeSessionId: row.nativeSessionId } : {}),
-    ...(row.nativeTurnId ? { nativeTurnId: row.nativeTurnId } : {}),
-    ...(row.failureKind ? { failureKind: row.failureKind } : {}),
-    ...(row.failureMessage ? { failureMessage: row.failureMessage } : {}),
-    ...(row.handoffMessageCount > 0 ? { handoffMessageCount: row.handoffMessageCount } : {}),
-    ...(handoffSourceAgents ? { handoffSourceAgents } : {}),
-    ...(row.workspaceChangesJson
-      ? { workspaceChanges: workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)) }
-      : {}),
-    ...(() => {
-      const progressSteps = toProgressSteps(row.progressStepsJson)
-      return progressSteps ? { progressSteps } : {}
-    })(),
-    ...(() => {
-      const proposal = parseStoredLeadHandoffProposal(row.leadHandoffProposalJson)
-      if (!proposal || !row.leadHandoffState) return {}
-      return {
-        leadHandoffProposal: proposal,
-        leadHandoffState: row.leadHandoffState,
-      }
-    })(),
-    ...(row.inputTokens !== null ||
-    row.outputTokens !== null ||
-    row.cacheReadTokens !== null ||
-    row.cacheWriteTokens !== null ||
-    row.contextUsedTokens !== null ||
-    row.contextWindowTokens !== null ||
-    row.durationMs !== null
-      ? {
-          usage: {
-            ...(row.inputTokens !== null ? { inputTokens: row.inputTokens } : {}),
-            ...(row.outputTokens !== null ? { outputTokens: row.outputTokens } : {}),
-            ...(row.cacheReadTokens !== null ? { cacheReadTokens: row.cacheReadTokens } : {}),
-            ...(row.cacheWriteTokens !== null ? { cacheWriteTokens: row.cacheWriteTokens } : {}),
-            ...(row.contextUsedTokens !== null ? { contextUsedTokens: row.contextUsedTokens } : {}),
-            ...(row.contextWindowTokens !== null && row.contextWindowTokens > 0
-              ? { contextWindowTokens: row.contextWindowTokens }
-              : {}),
-            ...(row.durationMs !== null ? { durationMs: row.durationMs } : {}),
-          },
-        }
-      : {}),
-  }
-}
-
-export function projectNativeContext(
-  repo: ConversationRepositoryHost,
-  row: typeof nativeAgentContexts.$inferSelect,
-): NativeAgentContext {
-  const operation = repo.lastNativeRebuild(row.sessionId, row.agentId, row.roleId)
-  return {
-    ...toNativeContext(row),
-    ...(operation ? { rebuildOperation: operation } : {}),
   }
 }

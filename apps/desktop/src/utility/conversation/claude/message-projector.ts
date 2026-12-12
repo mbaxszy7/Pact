@@ -18,7 +18,6 @@ import {
 import type { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import type { NativeMemoryReservation, NativeWorkingMemory } from '../native-working-memory'
 import type { TurnResourceScope } from '../turn-resource-scope'
-import type { ClaudePlanCaptureCoordinator } from './plan-capture-coordinator'
 import type { ClaudeAdapterRuntime, ClaudeNativeWork, ClaudeSteeringInput } from './types'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
@@ -33,6 +32,10 @@ import {
   fastModeDisabledDetail,
   isRequestUuid,
 } from './permissions-and-settings'
+import {
+  digestDelegateRoleInput,
+  type ClaudePlanCaptureCoordinator,
+} from './plan-capture-coordinator'
 
 export interface ClaudeMessageProjectorHost {
   readonly runtime: ClaudeAdapterRuntime
@@ -76,6 +79,7 @@ export interface ClaudeMessageProjectorHost {
   readonly recordEnding: (outcome: 'completed' | 'failed' | 'interrupted') => void
   readonly failProjection: (error: unknown, deferForegroundFailure?: boolean) => void
   readonly onObservedBackgroundActivity: () => void
+  readonly onWakeAttributionContradicted?: (() => void) | undefined
   readonly onNativeQueueCancellationSupported: (supported: boolean) => void
   readonly onSkillCatalogChanged: () => void
   readonly onSteeredInputConsumed: (entry: ClaudeSteeringInput) => void
@@ -259,34 +263,49 @@ export class ClaudeMessageProjector {
     }
   }
 
+  hasAttributableBackgroundWakeEvidence(): boolean {
+    return (
+      this.observedReportableTask &&
+      !this.nativeMessageIdentityUnconfirmed &&
+      !this.foreignBackgroundInput
+    )
+  }
+
+  private observePostTerminalRequestAttribution(message: SDKMessage): boolean {
+    // A native synthetic background update has no client request echo. Any explicit request echo
+    // on a post-terminal frame is checked BEFORE task discovery or report sink availability so
+    // an early foreign echo permanently revokes wake attribution, while a verified own-turn or
+    // completed-steer echo does NOT falsely wipe legitimately admitted wake delegations.
+    const echoed: unknown = Reflect.get(message, 'user_message_uuid')
+    const echoes: unknown = Reflect.get(message, 'user_message_uuids')
+    if (echoed === undefined && echoes === undefined) return false
+    const ownsInput = (id: unknown): boolean =>
+      typeof id === 'string' &&
+      (id === this.host.input.runId || this.host.steeredInputs.get(id)?.finished === true)
+    const isForeignOrMalformed =
+      (echoed !== undefined && !ownsInput(echoed)) ||
+      (echoes !== undefined &&
+        (!Array.isArray(echoes) ||
+          echoes.length > 64 ||
+          echoes.some((id: unknown) => !ownsInput(id))))
+    if (isForeignOrMalformed) {
+      this.foreignBackgroundInput = true
+      this.host.onWakeAttributionContradicted?.()
+    }
+    return true
+  }
+
   async backgroundReport(message: SDKMessage): Promise<void> {
+    if (this.host.getTerminalOutcome() !== 'completed') return
+    if (this.observePostTerminalRequestAttribution(message)) return
     const recordBackgroundReport = this.host.input.host?.effects?.recordBackgroundReport
     if (
-      this.host.getTerminalOutcome() !== 'completed' ||
       !this.observedReportableTask ||
       this.nativeMessageIdentityUnconfirmed ||
       this.foreignBackgroundInput ||
       !recordBackgroundReport
     )
       return
-    // A native synthetic update has no client request echo. A different
-    // explicit request on this Query disqualifies its later unstamped frames.
-    const echoed: unknown = Reflect.get(message, 'user_message_uuid')
-    const echoes: unknown = Reflect.get(message, 'user_message_uuids')
-    if (echoed !== undefined || echoes !== undefined) {
-      const ownsInput = (id: unknown): boolean =>
-        typeof id === 'string' &&
-        (id === this.host.input.runId || this.host.steeredInputs.get(id)?.finished === true)
-      if (
-        (echoed !== undefined && !ownsInput(echoed)) ||
-        (echoes !== undefined &&
-          (!Array.isArray(echoes) ||
-            echoes.length > 64 ||
-            echoes.some((id: unknown) => !ownsInput(id))))
-      )
-        this.foreignBackgroundInput = true
-      return
-    }
     if (
       message.type !== 'assistant' ||
       message.session_id !== this.host.resolvedSessionId ||
@@ -376,6 +395,9 @@ export class ClaudeMessageProjector {
       )
     }
     const previousWork = this.host.backgroundWork()
+    if (this.host.isTerminalKnown()) {
+      this.observePostTerminalRequestAttribution(message)
+    }
     this.host.nativeWork.observe(message)
     if (providerSessionId === this.host.resolvedSessionId && message.type === 'system') {
       if (message.subtype === 'background_tasks_changed' && message.tasks.length <= 64)
@@ -557,6 +579,7 @@ export class ClaudeMessageProjector {
         this.host.answer.observeNativeMessage(nativeMessageId)
       } catch (error) {
         this.nativeMessageIdentityUnconfirmed = true
+        this.host.onWakeAttributionContradicted?.()
         this.host.failProjection(error)
       }
     }
@@ -890,7 +913,11 @@ export class ClaudeMessageProjector {
         planCapture.planCalls.add(block.id)
         continue
       }
-      if (this.host.delegateRoleAllowed && block.name === this.host.delegateRoleToolName) {
+      if (
+        !this.host.isTerminalKnown() &&
+        this.host.delegateRoleAllowed &&
+        block.name === this.host.delegateRoleToolName
+      ) {
         if (
           !block.id ||
           block.id.length > 1024 ||
@@ -909,7 +936,10 @@ export class ClaudeMessageProjector {
           if (!(prior?.kind === 'delegate_role' && prior.confirmed)) {
             planCapture.rememberWorkflowCall(block.id, {
               kind: 'delegate_role',
-              args: parsed.data,
+              roleSlug: parsed.data.roleSlug,
+              goal: parsed.data.goal,
+              doneCriteria: parsed.data.doneCriteria,
+              inputDigest: digestDelegateRoleInput(parsed.data),
               confirmed: false,
             })
           }
@@ -1169,7 +1199,7 @@ export class ClaudeMessageProjector {
           } else if (submission.kind === 'delegate_role') {
             planCapture.commitDelegationIfValidated(
               block.tool_use_id,
-              submission.args,
+              submission,
               submission.confirmed,
             )
           } else {
@@ -1178,7 +1208,7 @@ export class ClaudeMessageProjector {
             planCapture.captureInputResult(verifiedOutcome)
           }
         } else if (submission.kind === 'delegate_role') {
-          planCapture.releaseValidatedDelegation(block.tool_use_id)
+          planCapture.handleDelegationCallFailure(block.tool_use_id, submission.inputDigest)
         } else if (submission.kind === 'input') {
           planCapture.discardValidatedInputResult(block.tool_use_id)
         }

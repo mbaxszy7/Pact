@@ -415,6 +415,9 @@ export class DefaultSessionSettings {
         confirmedFullAccess: input.confirmedFullAccess,
       })
       this.invalidateAutoCatalogCache()
+      // Notify other open windows to reread `firstUse` / `defaultConfiguredAgents` without clearing
+      // cached physical CLI Ready evidence.
+      this.runtimePreparation.notifySnapshotMetadataChanged()
       return { ok: true, value: savedState }
     } catch {
       return {
@@ -859,6 +862,11 @@ export class DefaultSessionSettings {
               if (parsedOptions) {
                 hookLatestNotified = parsedOptions
               }
+            },
+            onReset: () => {
+              hookLatestNotified = undefined
+              coalescedAgyCatalog = undefined
+              coalescedAgyTimedOut = false
             },
             inspectSession: async ({ sessionId, newSessionResult, transport }, cliVersion) => {
               try {
@@ -1371,7 +1379,10 @@ export class DefaultSessionSettings {
     timeoutMs: number,
     deadline: number,
   ): Promise<AgentModelCatalog> {
-    if (await this.reconcileUnconfirmedAgyProbeDirs()) {
+    if (
+      (await this.reconcileUnconfirmedAgyProbeDirs()) ||
+      this.pendingArtifactCleanups.size >= MAX_UNCONFIRMED_AGY_PROBE_DIRS
+    ) {
       throw new Error('Catalog process capacity is unavailable.')
     }
     let latestNotifiedConfigOptions: AgyConfigOption[] | undefined
@@ -1428,18 +1439,22 @@ export class DefaultSessionSettings {
             this.probes.delete(probe)
           }
         },
-        reconcileArtifact: async (artifact) => {
-          const task = reconcileSettledAgyProbeArtifact(artifact)
-            .catch(() => false)
-            .then((removed) => {
-              if (!removed) {
-                this.recordUnconfirmedAgyProbeDir(artifact.probeRoot)
-              }
-              return removed
-            })
-            .finally(() => {
-              this.pendingArtifactCleanups.delete(task)
-            })
+        reconcileArtifact: async (artifact, options) => {
+          const runCleanup = (): Promise<boolean> =>
+            reconcileSettledAgyProbeArtifact(artifact)
+              .catch(() => false)
+              .then((removed) => {
+                if (!removed) {
+                  this.recordUnconfirmedAgyProbeDir(artifact.probeRoot)
+                }
+                return removed
+              })
+          if (options?.awaitFullCompletion) {
+            return await runCleanup()
+          }
+          const task = runCleanup().finally(() => {
+            this.pendingArtifactCleanups.delete(task)
+          })
           this.pendingArtifactCleanups.add(task)
           const remainingForArtifact = deadline - Date.now() - 100
           if (remainingForArtifact <= 0) return false
@@ -1454,6 +1469,14 @@ export class DefaultSessionSettings {
           } finally {
             clearTimeout(timer)
           }
+        },
+        trackSetupCleanup: (cleanup) => {
+          const tracked = cleanup
+            .catch(() => undefined)
+            .finally(() => {
+              this.pendingArtifactCleanups.delete(tracked)
+            })
+          this.pendingArtifactCleanups.add(tracked)
         },
       })
     } catch (error) {

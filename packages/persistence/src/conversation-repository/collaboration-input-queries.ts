@@ -10,6 +10,7 @@ import {
   collaborationAskAvailable,
   collaborationInputGate,
   collaborationInputProcessing,
+  collaborationReceivedMetadataSchema,
   collaborationTurnAuthorizationSchema,
   collaborationWorkflowInputBasis,
   LEAD_ROLE_ID,
@@ -73,6 +74,8 @@ import {
   finishCollaboration,
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
+import { recoverInterruptedReadOnlyGitAudits } from './role-delegation-queries.js'
+import { recoverUnstartedDelegationResumeLeadRuns } from './role-delegation-resume-queries.js'
 import { activeRunStatuses, BODY_INTERNAL_READ_BYTES, RunOperationConflictError } from './types.js'
 
 /** New user input admission; durable receipts and authorized workflow dispatch are checked separately. */
@@ -722,30 +725,32 @@ export function receiveCollaborationInput(
               : undefined
           })()
         : undefined
-    const metadata = JSON.stringify({
-      workflowCommand,
-      ...(inTaskReview ? { inTaskReview: true } : {}),
-      ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
-      replyIntentBasis: intent,
-      skills: input.skills ?? [],
-      imageIds: images.map((v) => v.id),
-      ...(terminalAttachments ? { terminalAttachments } : {}),
-      commentIds: [],
-      batchId: input.batchId ?? input.clientMessageId,
-      freezeDrafts,
-      route: frozenQueueRoute,
-      ...(frozenTargetRoleId ? { targetRoleId: frozenTargetRoleId } : {}),
-      ...(frozenTargetRoleSlug ? { targetRoleSlug: frozenTargetRoleSlug } : {}),
-      ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
-      ...(frozenParallelTargets ? { parallelTargets: frozenParallelTargets } : {}),
-      ...(input.contextMode ? { contextMode: input.contextMode } : {}),
-      ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
-      replyToDecision: input.replyToDecision,
-      replaceTask: input.replaceTask,
-      ...(originSideChat ? { originSideChat } : {}),
-      ...(originCrossSession ? { originCrossSession } : {}),
-      ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
-    })
+    const metadata = JSON.stringify(
+      collaborationReceivedMetadataSchema.parse({
+        workflowCommand,
+        ...(inTaskReview ? { inTaskReview: true } : {}),
+        ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
+        replyIntentBasis: intent,
+        skills: input.skills ?? [],
+        imageIds: images.map((v) => v.id),
+        ...(terminalAttachments ? { terminalAttachments } : {}),
+        commentIds: [],
+        batchId: input.batchId ?? input.clientMessageId,
+        freezeDrafts,
+        route: frozenQueueRoute,
+        ...(frozenTargetRoleId ? { targetRoleId: frozenTargetRoleId } : {}),
+        ...(frozenTargetRoleSlug ? { targetRoleSlug: frozenTargetRoleSlug } : {}),
+        ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
+        ...(frozenParallelTargets ? { parallelTargets: frozenParallelTargets } : {}),
+        ...(input.contextMode ? { contextMode: input.contextMode } : {}),
+        ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
+        replyToDecision: input.replyToDecision,
+        replaceTask: input.replaceTask,
+        ...(originSideChat ? { originSideChat } : {}),
+        ...(originCrossSession ? { originCrossSession } : {}),
+        ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
+      }),
+    )
     if (Buffer.byteLength(metadata) > 64 * 1024)
       throw new RunOperationConflictError('Received metadata exceeds 64 KiB.')
     const now = new Date().toISOString()
@@ -1169,44 +1174,110 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
       sql`${sessions.id} IN (SELECT i.session_id FROM collaboration_inputs i WHERE i.state IN ('accepted','blocked'))`,
     )
     .run()
-  // Cancel pending delegations across restart and clear any orphan awaitingDelegationId so /plan
-  // tasks never deadlock in waiting with empty actions (Invariants I6, I12).
+  // First revert any terminated, confirmed-unstarted Lead resume runs whose delegation batch
+  // still points at `resumeLeadRunId`, restoring workflow parent run anchors before generic
+  // unsent workflow turn cleanup runs, and finalize any interrupted Layer-3 Git audits.
+  recoverUnstartedDelegationResumeLeadRuns(repo)
+  recoverInterruptedReadOnlyGitAudits(repo)
+  // Cancel unstarted/unrecoverable delegations across restart and clear expired pending
+  // clarification prompts (preserving answered Q&A history), while preserving already-settled
+  // specialist runs (including `unknown` native effects) and `pending_lead` rows with an
+  // already-committed Lead clarification micro-turn so startup reconciliation can settle/consume
+  // them cleanly once without dropping committed work or reviving Stop-revoked batches.
   const restartNow = new Date().toISOString()
+  const preservedRunningDelegation = sql`(
+    ${roleDelegations.status} = 'running'
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_event_journal ev
+      WHERE ev.session_id = ${roleDelegations.sessionId}
+        AND ev.event_type = 'delegation.resume_revoked_by_stop'
+        AND json_extract(ev.payload, '$.delegationId') = ${roleDelegations.id}
+    )
+    AND (
+      (
+        json_extract(${roleDelegations.clarificationJson}, '$.status') = 'pending_lead'
+        AND EXISTS (
+          SELECT 1 FROM agent_runs lr
+          WHERE lr.session_id = ${roleDelegations.sessionId}
+            AND lr.delegation_id = ${roleDelegations.id}
+            AND lr.role_id = ${LEAD_ROLE_ID}
+            AND lr.role_persistence = 'ephemeral_cold'
+            AND lr.status IN ('completed', 'failed', 'interrupted')
+            AND coalesce(lr.failure_kind, '') <> 'user_stopped'
+            AND coalesce(lr.native_effects_state, 'settled') <> 'pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_event_journal ev
+              WHERE ev.run_id = lr.id
+                AND ev.event_type = 'run.interrupted'
+                AND (json_extract(ev.payload, '$.userStopped') = 1 OR json_extract(ev.payload, '$.failureKind') = 'user_stopped')
+            )
+        )
+      )
+      OR (
+        (${roleDelegations.clarificationJson} IS NULL OR json_extract(${roleDelegations.clarificationJson}, '$.status') NOT IN ('pending_lead', 'pending_user'))
+        AND ${roleDelegations.specialistRunId} IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM agent_runs sr
+          WHERE sr.id = ${roleDelegations.specialistRunId}
+            AND sr.status IN ('completed', 'failed', 'interrupted')
+            AND coalesce(sr.failure_kind, '') <> 'user_stopped'
+            AND coalesce(sr.native_effects_state, 'settled') <> 'pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_event_journal ev
+              WHERE ev.run_id = sr.id
+                AND ev.event_type = 'run.interrupted'
+                AND (json_extract(ev.payload, '$.userStopped') = 1 OR json_extract(ev.payload, '$.failureKind') = 'user_stopped')
+            )
+        )
+      )
+    )
+  )`
   repo.database
     .update(roleDelegations)
     .set({
       status: 'cancelled',
       declineReason: 'application_restarted',
+      clarificationJson: sql`CASE WHEN json_extract(${roleDelegations.clarificationJson}, '$.status') IN ('pending_user', 'pending_lead') THEN NULL ELSE ${roleDelegations.clarificationJson} END`,
       resumeClaimedAt: restartNow,
       updatedAt: restartNow,
     })
     .where(
-      inArray(roleDelegations.status, [
-        'queued_on_turn',
-        'awaiting_approval',
-        'approved',
-        'running',
-      ]),
+      and(
+        inArray(roleDelegations.status, [
+          'queued_on_turn',
+          'awaiting_approval',
+          'approved',
+          'running',
+        ]),
+        sql`NOT ${preservedRunningDelegation}`,
+      ),
     )
     .run()
   repo.database
     .update(roleDelegations)
     .set({
       resumeClaimedAt: restartNow,
+      resumeFailedAt: restartNow,
+      resumeFailureReason: 'restart_interrupted',
       updatedAt: restartNow,
     })
     .where(
       and(
         inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
         isNull(roleDelegations.resumeClaimedAt),
+        isNull(roleDelegations.resumeLeadRunId),
       ),
     )
     .run()
-  repo.database
-    .update(collaborationTasks)
-    .set({
-      stateJson: sql`json_set(json_remove(${collaborationTasks.stateJson}, '$.awaitingDelegationId'), '$.nextStage', 'plan')`,
+  // Reconcile active workflow `awaitingDelegationId` anchors by fan-out batch: if the anchor row
+  // was cancelled while a same-batch sibling was preserved as `running` (already-committed
+  // specialist run awaiting startup settlement), repoint the anchor to that preserved sibling so
+  // batch retry eligibility survives restart instead of being dropped.
+  const anchoredTasks = repo.database
+    .select({
+      sessionId: collaborationTasks.sessionId,
     })
+    .from(collaborationTasks)
     .where(
       and(
         eq(collaborationTasks.active, true),
@@ -1215,7 +1286,53 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
         sql`json_extract(${collaborationTasks.stateJson}, '$.awaitingDelegationId') IS NOT NULL`,
       ),
     )
-    .run()
+    .all()
+  for (const anchored of anchoredTasks) {
+    const task = collaboration(repo, anchored.sessionId)
+    if (!task?.awaitingDelegationId || task.status === 'complete' || task.ending) continue
+    const anchorRow = repo.database
+      .select({
+        id: roleDelegations.id,
+        status: roleDelegations.status,
+        fanoutBatchId: roleDelegations.fanoutBatchId,
+      })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.id, task.awaitingDelegationId),
+          eq(roleDelegations.sessionId, anchored.sessionId),
+        ),
+      )
+      .get()
+    if (anchorRow?.status === 'running') continue
+    const preservedSibling = anchorRow?.fanoutBatchId
+      ? repo.database
+          .select({ id: roleDelegations.id })
+          .from(roleDelegations)
+          .where(
+            and(
+              eq(roleDelegations.sessionId, anchored.sessionId),
+              eq(roleDelegations.fanoutBatchId, anchorRow.fanoutBatchId),
+              eq(roleDelegations.status, 'running'),
+            ),
+          )
+          .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+          .limit(1)
+          .get()
+      : undefined
+    if (preservedSibling) {
+      saveCollaboration(repo, {
+        ...task,
+        awaitingDelegationId: preservedSibling.id,
+      })
+    } else {
+      saveCollaboration(repo, {
+        ...task,
+        awaitingDelegationId: undefined,
+        ...(!task.openMode ? { nextStage: 'plan' as const } : {}),
+      })
+    }
+  }
   recoverUnsentWorkflowTurns(repo)
   // Keep native outcome/current work intact; unfinished automation restarts paused.
   const limitPaused = sql`(json_extract(${collaborationTasks.stateJson}, '$.automation') = 'paused' AND json_extract(${collaborationTasks.stateJson}, '$.pauseReason') = 'limit' AND json_extract(${collaborationTasks.stateJson}, '$.kind') = 'plan' AND json_extract(${collaborationTasks.stateJson}, '$.stage') IN ('plan', 'reply') AND json_extract(${collaborationTasks.stateJson}, '$.status') = 'waiting' AND json_extract(${collaborationTasks.stateJson}, '$.pendingWork') IS NULL AND json_extract(${collaborationTasks.stateJson}, '$.inputProcessing.pending') IS NULL)`

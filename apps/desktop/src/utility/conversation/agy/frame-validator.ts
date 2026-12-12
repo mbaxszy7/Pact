@@ -292,6 +292,8 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'roleSlug',
   'goal',
   'doneCriteria',
+  'brief',
+  'contextMode',
   'contextRefs',
   'suggestedPaths',
   'sessionId',
@@ -1443,6 +1445,14 @@ export interface PendingPlanChunk {
   invalidated: boolean
 }
 
+function estimateJsStringBytes(value: string | undefined): number {
+  return value ? Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2) : 0
+}
+
+function estimateJsStringListBytes(values: readonly string[] | undefined): number {
+  return values ? values.reduce((total, entry) => total + estimateJsStringBytes(entry) + 16, 32) : 0
+}
+
 export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): number {
   switch (kind.type) {
     case 'title':
@@ -1453,8 +1463,16 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
       return Buffer.byteLength(encoded, 'utf8') + encoded.length * 2 + 64
     }
     case 'delegate_role': {
-      const encoded = JSON.stringify(kind.args)
-      return Buffer.byteLength(encoded, 'utf8') + encoded.length * 2 + 64
+      return (
+        128 +
+        estimateJsStringBytes(kind.args.roleSlug) +
+        estimateJsStringBytes(kind.args.goal) +
+        estimateJsStringBytes(kind.args.doneCriteria) +
+        estimateJsStringBytes(kind.args.brief) +
+        estimateJsStringBytes(kind.args.contextMode) +
+        estimateJsStringListBytes(kind.args.contextRefs) +
+        estimateJsStringListBytes(kind.args.suggestedPaths)
+      )
     }
     case 'retain_plan':
     case 'publish_plan_chunk':

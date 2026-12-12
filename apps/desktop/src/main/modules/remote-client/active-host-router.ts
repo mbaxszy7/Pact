@@ -13,11 +13,13 @@ import type {
   RemoteHostConnectionState,
   RpcResult,
   RuntimeAgentId,
+  RuntimePreparationInvalidatedEvent,
   SessionCatalogPage,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
 
 import {
+  isConfirmedHardRuntimeFailure,
   projectCatalogStateSchema,
   REMOTE_HOST_MAX_UPLOAD_IMAGES,
   runtimePreparationSchema,
@@ -199,12 +201,24 @@ export class ActiveHostRouter {
   private activeTransport: RemoteClientTransport | undefined
   private activeHostId: string | null = null
   private activationEpoch = 0
+  /** Monotonic epoch incremented ONLY on actual active-workspace host switches (never on sidebar preview connects). */
+  private workspaceActivationEpoch = 0
   private readonly conversationListeners = new Set<
     (patch: ConversationPatch, progress: boolean) => void
   >()
   private readonly catalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+  private readonly runtimePreparationInvalidatedListeners = new Set<
+    (event: RuntimePreparationInvalidatedEvent) => void
+  >()
+  private remoteReadinessInvalidationTimer: ReturnType<typeof setTimeout> | undefined
+  private pendingRemoteReadinessAgent:
+    | RuntimePreparationInvalidatedEvent['agentId']
+    | 'all'
+    | undefined
+  private pendingLocalReadinessInvalidation = false
   private readonly unsubscribeLocalConversation: () => void
   private readonly unsubscribeLocalCatalogPush: () => void
+  private readonly unsubscribeLocalRuntimePreparationInvalidated: () => void
   private disposed = false
 
   constructor(
@@ -222,11 +236,21 @@ export class ActiveHostRouter {
         for (const listener of this.conversationListeners) listener(patch, progress)
       },
     )
+    const rawCatalogUnsub = this.localUtility.subscribeSessionCatalogPush?.((event) => {
+      // Local sidebar catalog stays live even while a remote workspace is open.
+      for (const listener of this.catalogPushListeners) listener(event)
+    })
     this.unsubscribeLocalCatalogPush =
-      this.localUtility.subscribeSessionCatalogPush?.((event) => {
-        // Local sidebar catalog stays live even while a remote workspace is open.
-        for (const listener of this.catalogPushListeners) listener(event)
-      }) ?? (() => undefined)
+      typeof rawCatalogUnsub === 'function' ? rawCatalogUnsub : () => undefined
+    const rawPrepUnsub = this.localUtility.subscribeRuntimePreparationInvalidated?.((event) => {
+      if (this.activeHostId !== null) {
+        this.pendingLocalReadinessInvalidation = true
+        return
+      }
+      for (const listener of this.runtimePreparationInvalidatedListeners) listener(event)
+    })
+    this.unsubscribeLocalRuntimePreparationInvalidated =
+      typeof rawPrepUnsub === 'function' ? rawPrepUnsub : () => undefined
   }
 
   getActiveHostId(): string | null {
@@ -285,6 +309,9 @@ export class ActiveHostRouter {
       this.activeTransport.host.hostId === hostId &&
       this.isTransportReusable(this.activeTransport)
     ) {
+      if (this.activeHostId !== hostId) {
+        this.workspaceActivationEpoch += 1
+      }
       this.activeHostId = hostId
       this.pushRemoteContext(
         target,
@@ -295,6 +322,9 @@ export class ActiveHostRouter {
       return true
     }
 
+    if (this.activeHostId !== hostId) {
+      this.workspaceActivationEpoch += 1
+    }
     this.activeHostId = hostId
     this.pushRemoteContext(target, 'connecting', undefined)
     const transport = this.openSingleTransport(
@@ -395,7 +425,7 @@ export class ActiveHostRouter {
       const parsedPrep = runtimePreparationSchema.safeParse(prepRes.value)
       if (parsedPrep.success) {
         readyAgents = parsedPrep.data.agents
-          .filter((a) => a.state === 'ready')
+          .filter((a) => !isConfirmedHardRuntimeFailure(a))
           .map((a) => a.agentId)
       }
     }
@@ -507,8 +537,92 @@ export class ActiveHostRouter {
             }
           }
         }
+        if (prop === 'subscribeRuntimePreparationInvalidated') {
+          return (listener: (event: RuntimePreparationInvalidatedEvent) => void) => {
+            this.runtimePreparationInvalidatedListeners.add(listener)
+            return () => {
+              this.runtimePreparationInvalidatedListeners.delete(listener)
+            }
+          }
+        }
 
         const key = typeof prop === 'string' ? prop : ''
+
+        if (key === 'getRuntimePreparation') {
+          return async (
+            input?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
+          ): ReturnType<UtilityProcessClient['getRuntimePreparation']> => {
+            const expectedHostKey = input?.expectedHostKey
+            const startHostKey =
+              this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
+            const startWorkspaceEpoch = this.workspaceActivationEpoch
+            const startTransport = this.activeHostId === null ? undefined : this.activeTransport
+            if (expectedHostKey !== undefined && expectedHostKey !== startHostKey) {
+              return {
+                ok: false,
+                error: {
+                  code: 'CONFLICT',
+                  message: 'Active host changed before readiness read started.',
+                },
+              }
+            }
+            const { expectedHostKey: _omittedExpectedHostKey, ...rest } = input ?? {}
+            const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
+            let result: Awaited<ReturnType<UtilityProcessClient['getRuntimePreparation']>>
+            if (this.activeHostId === null) {
+              result = await target.getRuntimePreparation(forwardedInput)
+            } else {
+              const transport = startTransport
+              if (!transport) {
+                return {
+                  ok: false,
+                  error: {
+                    code: 'RUNTIME_UNAVAILABLE',
+                    message: 'Remote host is not connected.',
+                  },
+                }
+              }
+              const remoteRes = await transport.call(
+                'runtime-preparation.get.request',
+                forwardedInput ? { input: forwardedInput } : undefined,
+              )
+              if (!remoteRes.ok) {
+                result = remoteRes
+              } else {
+                const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
+                result = parsedPrep.success
+                  ? { ok: true, value: parsedPrep.data }
+                  : {
+                      ok: false,
+                      error: {
+                        code: 'RUNTIME_UNAVAILABLE',
+                        message: 'Invalid remote runtime preparation response.',
+                      },
+                    }
+              }
+            }
+            if (expectedHostKey !== undefined) {
+              const endHostKey =
+                this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
+              const transportChanged =
+                startHostKey !== 'local' && this.activeTransport !== startTransport
+              if (
+                endHostKey !== startHostKey ||
+                this.workspaceActivationEpoch !== startWorkspaceEpoch ||
+                transportChanged
+              ) {
+                return {
+                  ok: false,
+                  error: {
+                    code: 'CONFLICT',
+                    message: 'Active host changed during readiness read.',
+                  },
+                }
+              }
+            }
+            return result
+          }
+        }
 
         // Local sidebar catalog queries ALWAYS run against local Utility so local projects/sessions
         // stay intact and usable even while a remote session is open or reconnecting.
@@ -617,12 +731,16 @@ export class ActiveHostRouter {
   dispose(): void {
     this.disposed = true
     this.activationEpoch += 1
+    this.workspaceActivationEpoch += 1
     this.activeHostId = null
+    this.pendingLocalReadinessInvalidation = false
     this.disposeTransport()
     this.unsubscribeLocalConversation()
     this.unsubscribeLocalCatalogPush()
+    this.unsubscribeLocalRuntimePreparationInvalidated()
     this.conversationListeners.clear()
     this.catalogPushListeners.clear()
+    this.runtimePreparationInvalidatedListeners.clear()
   }
 
   private isTransportReusable(transport: RemoteClientTransport): boolean {
@@ -632,6 +750,9 @@ export class ActiveHostRouter {
 
   private resetToLocalSync(): void {
     const wasRemote = this.activeHostId !== null
+    if (wasRemote) {
+      this.workspaceActivationEpoch += 1
+    }
     this.activeHostId = null
     this.disposeTransport()
     const snap = this.hostService.store.getSnapshot()
@@ -643,6 +764,12 @@ export class ActiveHostRouter {
     })
     if (wasRemote) {
       this.onInterestsResyncNeeded?.()
+      if (this.pendingLocalReadinessInvalidation) {
+        this.pendingLocalReadinessInvalidation = false
+        for (const listener of this.runtimePreparationInvalidatedListeners) {
+          listener({})
+        }
+      }
     }
   }
 
@@ -673,15 +800,31 @@ export class ActiveHostRouter {
         if (this.activeTransport !== transport) return
         if (this.activeHostId === target.hostId) {
           this.onInterestsResyncNeeded?.()
+          this.scheduleRemoteReadinessInvalidation(transport, target.hostId, {})
         }
       },
       onConversationPatch: (patch, progress) => {
         if (this.activeTransport !== transport || this.activeHostId !== target.hostId) return
         for (const listener of this.conversationListeners) listener(patch, progress)
+        const hardFailedRun = patch.runs.find(
+          (run) =>
+            run.status === 'failed' &&
+            (run.failureKind === 'authentication_required' ||
+              run.failureKind === 'runtime_incompatible' ||
+              run.failureKind === 'agent_process_crash'),
+        )
+        if (hardFailedRun) {
+          this.scheduleRemoteReadinessInvalidation(transport, target.hostId, {
+            agentId: hardFailedRun.agentId,
+          })
+        }
       },
       onSessionCatalogPush: (_event) => {
         // Remote host session catalog updates are isolated from local `sessionWorkspaceQueryKeys.catalog`
         // so remote session IDs never pollute local sidebar state.
+      },
+      onRuntimePreparationInvalidated: (event) => {
+        this.scheduleRemoteReadinessInvalidation(transport, target.hostId, event)
       },
     })
     this.activeTransport = transport
@@ -693,7 +836,40 @@ export class ActiveHostRouter {
     return transport
   }
 
+  private scheduleRemoteReadinessInvalidation(
+    transport: RemoteClientTransport,
+    hostId: string,
+    event: RuntimePreparationInvalidatedEvent,
+  ): void {
+    if (this.disposed || this.activeTransport !== transport || this.activeHostId !== hostId) return
+    const incoming: RuntimePreparationInvalidatedEvent['agentId'] | 'all' = event.agentId ?? 'all'
+    if (this.pendingRemoteReadinessAgent === undefined) {
+      this.pendingRemoteReadinessAgent = incoming
+    } else if (this.pendingRemoteReadinessAgent !== incoming) {
+      this.pendingRemoteReadinessAgent = 'all'
+    }
+    if (this.remoteReadinessInvalidationTimer) return
+    this.remoteReadinessInvalidationTimer = setTimeout(() => {
+      const pending = this.pendingRemoteReadinessAgent
+      this.remoteReadinessInvalidationTimer = undefined
+      this.pendingRemoteReadinessAgent = undefined
+      if (this.disposed || this.activeTransport !== transport || this.activeHostId !== hostId) {
+        return
+      }
+      const payload: RuntimePreparationInvalidatedEvent =
+        pending && pending !== 'all' ? { agentId: pending } : {}
+      for (const listener of this.runtimePreparationInvalidatedListeners) {
+        listener(payload)
+      }
+    }, 250)
+  }
+
   private disposeTransport(): void {
+    if (this.remoteReadinessInvalidationTimer) {
+      clearTimeout(this.remoteReadinessInvalidationTimer)
+      this.remoteReadinessInvalidationTimer = undefined
+    }
+    this.pendingRemoteReadinessAgent = undefined
     const existing = this.activeTransport
     this.activeTransport = undefined
     existing?.dispose()

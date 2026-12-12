@@ -45,8 +45,10 @@ import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.j
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
   contextModeSchema,
+  MAX_DELEGATION_BRIEF_BYTES,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   MAX_ROLE_DISPLAY_NAME_CHARS,
   MAX_ROLES_PER_SCOPE,
   ROLE_SLUG_PATTERN,
@@ -686,6 +688,8 @@ export type PendingNativeRebuild = z.infer<typeof pendingNativeRebuildSchema>
 export const pendingNativeInteractionSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
   roleId: roleIdSchema.optional(),
+  roleSlug: z.string().min(1).max(32).optional(),
+  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
   bindingGeneration: z.number().int().positive(),
   executorId: z.string().uuid().optional(),
   request: nativePermissionRequestSchema,
@@ -1157,6 +1161,10 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     runId: z.string().uuid(),
   }),
   conversationPageBaseInputSchema.extend({
+    scope: z.literal('delegation-brief'),
+    delegationId: z.string().uuid(),
+  }),
+  conversationPageBaseInputSchema.extend({
     scope: z.literal('queued-input'),
     source: z.enum(['queued', 'returned']),
     inputId: z.string().uuid(),
@@ -1368,6 +1376,18 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       'Collaboration findings page exceeds its byte budget.',
     ),
   z.strictObject({
+    scope: z.literal('delegation-brief'),
+    sessionId: z.string().uuid(),
+    delegationId: z.string().uuid(),
+    brief: z
+      .string()
+      .refine(
+        (value) => new TextEncoder().encode(value).byteLength <= MAX_DELEGATION_BRIEF_BYTES,
+        `Delegation brief must not exceed ${MAX_DELEGATION_BRIEF_BYTES} UTF-8 bytes.`,
+      )
+      .nullable(),
+  }),
+  z.strictObject({
     scope: z.literal('queued-input'),
     source: z.enum(['queued', 'returned']),
     offset: z.number().int().nonnegative(),
@@ -1413,6 +1433,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       .array(roleDelegationSummarySchema)
       .max(CONVERSATION_PAGE_ITEMS)
       .optional(),
+    pageDelegations: z.array(roleDelegationSummarySchema).max(CONVERSATION_PAGE_ITEMS).optional(),
     runArtifacts: z
       .array(
         z.strictObject({
@@ -1853,7 +1874,7 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
       }),
     )
     .min(2)
-    .max(3)
+    .max(MAX_PARALLEL_READ_ONLY_FANOUT)
     .optional(),
   contextMode: contextModeSchema.optional(),
   planReviewerRoleId: roleIdSchema.optional(),

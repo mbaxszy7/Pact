@@ -5,6 +5,7 @@ import {
   collaborationSessionSchema,
   projectSchema,
   runtimeAgentIdSchema,
+  runtimePreparationInvalidatedEventSchema,
 } from './runtime-and-sessions.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
@@ -580,6 +581,10 @@ export const remoteEncryptedAppMessageSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('push.session_catalog'),
     event: sessionCatalogPushEventSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('push.runtime_preparation_invalidated'),
+    event: runtimePreparationInvalidatedEventSchema,
   }),
   z.strictObject({
     kind: z.literal('push.image_prefetch_chunk'),

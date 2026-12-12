@@ -40,16 +40,27 @@ import {
   hasValidArtifactMetadata,
   isMarkdownBrainPlanArtifact,
   isVerifiedDirectBrainPlanWriteTarget,
+  mergeArgsFingerprints,
   mergePlainArgsRecords,
   type AcpToolCallAdmissionResult,
   type CompactPostCutoffBackgroundRecord,
 } from './frame-validator'
+import { runAgyInteractivePermissionWait } from './interactive-permission-wait'
 import {
   agyElicitationRequest,
   buildAgyPermissionCard,
   findAllowOnceOptionId,
   findRejectOnceOptionId,
 } from './permission-and-elicitation'
+import {
+  accumulateAgyToolSecurityFacts,
+  classifyAgyFileOperation,
+  computeCompactAgyToolStateBytes,
+  computeFullAgyToolStateBytes,
+  isAgyRoleReadOnlyDisallowedWorkspaceWrite,
+  releaseCompletedToolEvidenceIfIdle,
+  tryAccumulateAgyToolSecurityFacts,
+} from './role-readonly-guard'
 import {
   AGY_MAX_REASONING_BYTES,
   AGY_MAX_REASONING_ITEMS,
@@ -65,6 +76,8 @@ import {
   type AgyToolState,
   type ValidatedAgyFrame,
 } from './types'
+
+export { classifyAgyFileOperation }
 
 /**
  * Deep notification, permission/elicitation, steer-receipt verification, and
@@ -87,12 +100,18 @@ export class AgyNotificationProjector {
     getSessionId: () => string | undefined
     mcpServer: AgyRunMcpServer
     tools: Map<string, AgyToolState>
+    resizeToolStateBytes?: ((state: AgyToolState, nextBytes: number) => void) | undefined
+    arePermissionFramesCurrent?: (() => boolean) | undefined
+    waitForPermissionFramesCurrent?:
+      | ((signal: AbortSignal, timeoutMs: number) => Promise<boolean>)
+      | undefined
     approvedBrainPlanCalls: Map<
       string,
       { readonly toolName: string; readonly args: Record<string, unknown> }
     >
     onBrainPlanWriteApproved: (toolCallId: string) => void
     readOnlyStage: boolean
+    roleReadOnly?: boolean | undefined
     planModeStage: boolean
     permissionMode: SessionPermissionMode
     permissionWait: NativePermissionWait
@@ -120,9 +139,13 @@ export class AgyNotificationProjector {
       getSessionId,
       mcpServer,
       tools,
+      resizeToolStateBytes,
+      arePermissionFramesCurrent,
+      waitForPermissionFramesCurrent,
       approvedBrainPlanCalls,
       onBrainPlanWriteApproved,
       readOnlyStage,
+      roleReadOnly = false,
       planModeStage,
       permissionMode,
       permissionWait,
@@ -182,10 +205,11 @@ export class AgyNotificationProjector {
       mcpServer.observeNonPactCall(validTcId, disputedTokens)
     }
 
+    const rejectOnceOptionId = findRejectOnceOptionId(params.options)
+    const validatedExecutionId = validated.executionId
     const denyPermission = async (): Promise<void> => {
-      const rejectOnce = findRejectOnceOptionId(params.options)
-      const payload = rejectOnce
-        ? { outcome: { outcome: 'selected', optionId: rejectOnce } }
+      const payload = rejectOnceOptionId
+        ? { outcome: { outcome: 'selected', optionId: rejectOnceOptionId } }
         : { outcome: { outcome: 'cancelled' } }
       await connection.respond(rpcId, payload).catch(() => undefined)
     }
@@ -193,7 +217,8 @@ export class AgyNotificationProjector {
     // 1. Full access (`requirements.md:519`): explicitly deny ANY residual `session/request_permission`
     // BEFORE any Pact MCP tool-name auto-allow and without surfacing a user approval card!
     // Record refusal of both call ID and all supplied progressTokens BEFORE sending the negative reply.
-    if (!readOnlyStage && permissionMode === 'full') {
+    // (`roleReadOnly` runs in `permissionScope: 'standard'`, so residual non-edit requests bubble normally.)
+    if (!readOnlyStage && !roleReadOnly && permissionMode === 'full') {
       if (mayRevokeCurrentSessionMcp) {
         if (isAuthorizedPactTool) {
           mcpServer.revokeDisputedTokens(validTcId, disputedTokens)
@@ -223,7 +248,26 @@ export class AgyNotificationProjector {
 
     // Reject contradictory, malformed, foreign-execution, terminal-status, or invalid-token
     // permission requests for BOTH Pact and non-Pact tools BEFORE auto-approval or approval cards!
+    // If a same-session, same-execution contradictory frame targets an existing tracked tool call,
+    // latch conflict/deny on that state so any already-waiting card cannot emit a stale allow.
     if (hasInvalidOrContradictedPermFrame) {
+      if (
+        mayRevokeCurrentSessionMcp &&
+        !hasForeignOrInvalidMeta &&
+        !executionContradicted &&
+        validTcId !== undefined
+      ) {
+        const existingForConflict = tools.get(validTcId)
+        if (existingForConflict) {
+          existingForConflict.denyPendingPermissions = true
+          if (validated.argsEvidence.kind === 'invalid_or_conflict') {
+            existingForConflict.argsConflicted = true
+          }
+          if (validated.explicitToolNameInvalid) {
+            existingForConflict.toolIdentityConflicted = true
+          }
+        }
+      }
       if (mayRevokeCurrentSessionMcp && isAuthorizedPactTool) {
         mcpServer.revokeDisputedTokens(validTcId, disputedTokens)
       }
@@ -247,10 +291,10 @@ export class AgyNotificationProjector {
           activeRun.executorId === fenceExecutor &&
           activeRun.bindingGeneration === fenceGen &&
           !(
-            validated.executionId !== undefined &&
-            (activeRun.knownForeignExecutionIds.has(validated.executionId) ||
+            validatedExecutionId !== undefined &&
+            (activeRun.knownForeignExecutionIds.has(validatedExecutionId) ||
               (activeRun.providerExecutionId !== undefined &&
-                activeRun.providerExecutionId !== validated.executionId))
+                activeRun.providerExecutionId !== validatedExecutionId))
           )
         : true)
     // Carbon B-4: Affirmative approvals (MCP auto-allow, Brain Plan auto-allow, interactive select)
@@ -421,9 +465,54 @@ export class AgyNotificationProjector {
       }
     }
 
-    // 3. Read-Only Ironclad Wall (`B4`): deterministically reject ALL workspace/read_file/command/other
-    // permission requests using `reject_once` / `deny` (NEVER `options[0]`!).
-    if (readOnlyStage) {
+    // 3. Read-Only Ironclad Wall (`B4`): for strict frozen stages, deterministically reject ALL
+    // workspace/read_file/command/other permission requests using `reject_once` / `deny`.
+    // For non-frozen `roleReadOnly`, FIRST monotonically merge security facts from this
+    // same-execution permission frame into any existing `AgyToolState` (so a second frame that
+    // introduces a workspace write target or conflict poisons any pending first card BEFORE
+    // early-deny returns!), then deny direct repository file-write tools targeting inside `cwd`.
+    if (readOnlyStage && !roleReadOnly) {
+      await denyPermission()
+      return
+    }
+    let accumulatedExistingState = false
+    if (validTcId !== undefined) {
+      const existingTracked = tools.get(validTcId)
+      if (existingTracked) {
+        if (validated.explicitToolNameInvalid) {
+          existingTracked.toolIdentityConflicted = true
+          existingTracked.denyPendingPermissions = true
+        }
+        if (isPlainObject(params.toolCall)) {
+          const mergedOk = tryAccumulateAgyToolSecurityFacts(
+            existingTracked,
+            params.toolCall,
+            validated,
+            resizeToolStateBytes,
+          )
+          if (!mergedOk) {
+            await denyPermission()
+            return
+          }
+        }
+        accumulatedExistingState = true
+      }
+    }
+    if (
+      roleReadOnly &&
+      (validated.explicitToolNameInvalid ||
+        isAgyRoleReadOnlyDisallowedWorkspaceWrite(
+          exactToolName,
+          params.toolCall,
+          validated.argsEvidence,
+          cwd,
+          validTcId !== undefined ? tools.get(validTcId) : undefined,
+        ))
+    ) {
+      if (validTcId !== undefined) {
+        const existingDenied = tools.get(validTcId)
+        if (existingDenied) existingDenied.denyPendingPermissions = true
+      }
       await denyPermission()
       return
     }
@@ -445,84 +534,121 @@ export class AgyNotificationProjector {
       return
     }
 
-    adjustActiveCount(1)
-    const endConnectionWait = connection.beginPermissionWait()
-    const endLocalWait = permissionWait.begin()
-    const interactionAbort = new AbortController()
-    if (registerInteraction) registerInteraction(interactionAbort)
-    else interactionControllers.add(interactionAbort)
-
-    try {
-      if (!isFenceCurrent()) {
-        if (connection.isOpen) {
-          await connection
-            .respond(rpcId, { outcome: { outcome: 'cancelled' } })
-            .catch(() => undefined)
+    // Pin or create bounded `AgyToolState` for `validTcId` BEFORE entering the interactive await so:
+    // (a) permission-before-tool_call shares one continuous owner with subsequent tool updates,
+    // (b) active waiters protect the entry from 64-item eviction and completion cleanup,
+    // (c) retained security evidence is charged to full tool-state memory BEFORE retaining, and
+    // (d) raw `params.toolCall` / `validated.argsEvidence` are never retained across the await.
+    let trackedToolState: AgyToolState | undefined
+    let createdPermissionStub = false
+    if (validTcId !== undefined) {
+      trackedToolState = tools.get(validTcId)
+      if (!trackedToolState) {
+        if (tools.size >= AGY_MAX_TOOL_STATES) {
+          for (const [k, existing] of tools) {
+            if (existing.completedEmitted && (existing.pendingPermissionCount ?? 0) === 0) {
+              resizeToolStateBytes?.(existing, 0)
+              tools.delete(k)
+              break
+            }
+          }
         }
-        return
-      }
-      pushEvent({
-        agentId: 'agy',
-        type: 'interaction.requested',
-        turnId: input.runId,
-        requestId: String(rpcId),
-        category: 'approval',
-      })
-      const combinedSignal = AbortSignal.any([signal, interactionAbort.signal])
-      const permWork = input.host?.interactions?.requestPermission?.(card.request, combinedSignal)
-      void permWork.catch(() => undefined)
-      const decisionId = await NativePermissionWait.decision(permWork, combinedSignal)
-      if (!isFenceCurrent()) {
-        if (connection.isOpen) {
-          await connection
-            .respond(rpcId, { outcome: { outcome: 'cancelled' } })
-            .catch(() => undefined)
+        if (tools.size >= AGY_MAX_TOOL_STATES) {
+          await denyPermission()
+          return
         }
-        return
+        trackedToolState = {
+          toolCallId: validTcId,
+          name: exactToolName || 'tool',
+          ...(exactToolName ? { explicitToolName: exactToolName } : {}),
+          title: (exactToolName || 'Tool').slice(0, 160),
+          status: 'pending',
+          reservedBytes: 0,
+          startedEmitted: false,
+          completedEmitted: false,
+          pendingPermissionCount: 0,
+        }
+        tools.set(validTcId, trackedToolState)
+        createdPermissionStub = true
       }
-      const mappedResponse = card.responses.get(decisionId) ?? {
-        outcome: { outcome: 'cancelled' },
-      }
-      // Carbon B-4: Atomically latch cancellationPending when the user cancels the turn via the
-      // permission card so steer & auto-allow close immediately while still sending the cancel reply.
-      const isCancelDecision = decisionId === 'agy-cancel'
-      if (isCancelDecision && activeRun) {
-        activeRun.cancellationPending = true
-      }
-      // B-F2: Enforce ownership fence at physical outbound write boundary, not just JS enqueue.
-      await connection.respond(rpcId, mappedResponse, {
-        signal: combinedSignal,
-        canDispatch: isCancelDecision ? isCancelFenceCurrent : isFenceCurrent,
-      })
-      if (isCancelDecision) {
-        if (onRequestTurnCancel) {
-          await onRequestTurnCancel(combinedSignal)
+      if (!accumulatedExistingState) {
+        if (isPlainObject(params.toolCall)) {
+          const mergedOk = tryAccumulateAgyToolSecurityFacts(
+            trackedToolState,
+            params.toolCall,
+            validated,
+            resizeToolStateBytes,
+          )
+          if (!mergedOk) {
+            if (createdPermissionStub) {
+              resizeToolStateBytes?.(trackedToolState, 0)
+              tools.delete(validTcId)
+            }
+            await denyPermission()
+            return
+          }
         } else {
-          const cancelSessionId = activeRun?.nativeSessionId ?? getSessionId()
-          if (cancelSessionId) {
-            await connection
-              .notify(
-                'session/cancel',
-                { sessionId: cancelSessionId },
-                { signal: combinedSignal, canDispatch: isCancelFenceCurrent },
-              )
-              .catch(() => undefined)
+          try {
+            resizeToolStateBytes?.(trackedToolState, computeFullAgyToolStateBytes(trackedToolState))
+          } catch {
+            if (createdPermissionStub) {
+              resizeToolStateBytes?.(trackedToolState, 0)
+              tools.delete(validTcId)
+            } else {
+              trackedToolState.denyPendingPermissions = true
+            }
+            await denyPermission()
+            return
           }
         }
       }
-    } catch (err) {
-      if (connection.isOpen && !(err instanceof NativeFrameWriteError && err.possiblyWritten)) {
-        await connection
-          .respond(rpcId, { outcome: { outcome: 'cancelled' } })
-          .catch(() => undefined)
-      }
-    } finally {
-      if (unregisterInteraction) unregisterInteraction(interactionAbort)
-      else interactionControllers.delete(interactionAbort)
-      endLocalWait()
-      endConnectionWait()
-      adjustActiveCount(-1)
+      trackedToolState.pendingPermissionCount = (trackedToolState.pendingPermissionCount ?? 0) + 1
     }
+    const standaloneReadOnlyBlocked =
+      roleReadOnly && validTcId === undefined
+        ? validated.explicitToolNameInvalid ||
+          isAgyRoleReadOnlyDisallowedWorkspaceWrite(
+            exactToolName,
+            params.toolCall,
+            validated.argsEvidence,
+            cwd,
+          )
+        : false
+
+    const requestPermission = input.host.interactions.requestPermission
+    const runId = input.runId
+    // Tail-call a dedicated helper carrying ONLY bounded scalars/state so V8 can immediately
+    // release `context`, raw `params`, and `validated` (including large `rawInput`/`content`)
+    // before suspending on user interaction after the ingress queue frees its byte reservation.
+    return runAgyInteractivePermissionWait({
+      connection,
+      rpcId,
+      runId,
+      cwd,
+      roleReadOnly,
+      rejectOnceOptionId,
+      card,
+      validTcId,
+      trackedToolState,
+      standaloneReadOnlyBlocked,
+      activeRun,
+      tools,
+      signal,
+      permissionWait,
+      requestPermission,
+      pushEvent,
+      getSessionId,
+      adjustActiveCount,
+      interactionControllers,
+      registerInteraction,
+      unregisterInteraction,
+      isCancelFenceCurrent,
+      isFenceCurrent,
+      onRequestTurnCancel,
+      arePermissionFramesCurrent,
+      waitForPermissionFramesCurrent,
+      resizeToolStateBytes,
+    })
   }
 
   async handleElicitationRequest(context: {
@@ -609,6 +735,7 @@ export class AgyNotificationProjector {
     const fenceEpoch = activeRun?.turnEpoch
     const fenceExecutor = activeRun?.executorId
     const fenceGen = activeRun?.bindingGeneration
+    const validatedExecutionId = validated.executionId
     const isFenceCurrent = (): boolean =>
       !this.runtime.disposed &&
       !signal.aborted &&
@@ -625,10 +752,10 @@ export class AgyNotificationProjector {
           activeRun.executorId === fenceExecutor &&
           activeRun.bindingGeneration === fenceGen &&
           !(
-            validated.executionId !== undefined &&
-            (activeRun.knownForeignExecutionIds.has(validated.executionId) ||
+            validatedExecutionId !== undefined &&
+            (activeRun.knownForeignExecutionIds.has(validatedExecutionId) ||
               (activeRun.providerExecutionId !== undefined &&
-                activeRun.providerExecutionId !== validated.executionId))
+                activeRun.providerExecutionId !== validatedExecutionId))
           )
         : true)
 
@@ -1056,9 +1183,9 @@ export class AgyNotificationProjector {
         let state = context.tools.get(toolCallId)
         if (!state) {
           if (context.tools.size >= AGY_MAX_TOOL_STATES) {
-            // Evict oldest completed tool state to stay within <= 64 active items.
+            // Evict oldest idle completed tool state (never evict a state with pending permissions).
             for (const [k, existing] of context.tools) {
-              if (existing.completedEmitted) {
+              if (existing.completedEmitted && (existing.pendingPermissionCount ?? 0) === 0) {
                 context.resizeToolStateBytes(existing, 0)
                 context.tools.delete(k)
                 break
@@ -1171,24 +1298,10 @@ export class AgyNotificationProjector {
           context.mcpServer.observeNonPactCall(state.toolCallId, disputedTokens)
         }
 
-        const computeCompactToolStateBytes = (): number =>
-          64 +
-          Buffer.byteLength(state.toolCallId, 'utf8') +
-          Buffer.byteLength(state.name, 'utf8') +
-          Buffer.byteLength(state.title, 'utf8') +
-          Buffer.byteLength(state.status, 'utf8') +
-          (state.detail ? Buffer.byteLength(state.detail, 'utf8') + 16 : 0) +
-          (state.progressToken ? Buffer.byteLength(state.progressToken, 'utf8') + 16 : 0)
+        const computeCompactToolStateBytes = (): number => computeCompactAgyToolStateBytes(state)
 
         const computeToolStateBytes = (extraBytes = 0): number =>
-          computeCompactToolStateBytes() +
-          extraBytes +
-          (state.argsBytes ?? 0) +
-          (state.rawInputBytes ?? 0) +
-          (state.mergedArgsBytes ?? 0) +
-          (state.rawOutputBytes ?? 0) +
-          (state.contentBytes ?? 0) +
-          (state.locationsBytes ?? 0)
+          computeFullAgyToolStateBytes(state, extraBytes)
 
         const frameArgs = validated.frameArgs
         const frameRawInput = validated.frameRawInput
@@ -1199,11 +1312,23 @@ export class AgyNotificationProjector {
           const priorApproved = context.approvedBrainPlanCalls.get(state.toolCallId)
           if (frameArgsEvidence.kind === 'invalid_or_conflict') {
             state.argsConflicted = true
+            state.denyPendingPermissions = true
           } else if (frameArgsEvidence.kind === 'present') {
+            const mergedFp = mergeArgsFingerprints(
+              state.observedArgsFingerprint,
+              frameArgsEvidence.fingerprint,
+            )
+            if (mergedFp.kind === 'conflict') {
+              state.argsConflicted = true
+              state.denyPendingPermissions = true
+            } else {
+              state.observedArgsFingerprint = mergedFp.fingerprint
+            }
             const baselineArgs = state.mergedArgs ?? priorApproved?.args
             const merged = mergePlainArgsRecords(baselineArgs, frameArgsEvidence.args)
             if (merged.kind === 'conflict') {
               state.argsConflicted = true
+              state.denyPendingPermissions = true
             } else {
               state.mergedArgs = merged.args
               state.mergedArgsBytes = estimateJsonPayloadBytes(state.mergedArgs)
@@ -1232,6 +1357,7 @@ export class AgyNotificationProjector {
             state.locations = update.locations
             state.locationsBytes = estimateJsonPayloadBytes(state.locations)
           }
+          accumulateAgyToolSecurityFacts(state, update, validated)
           const effectiveArgsForDetail =
             state.mergedArgs ?? frameArgs ?? frameRawInput ?? state.args ?? state.rawInput
           if (effectiveArgsForDetail) {
@@ -1589,8 +1715,9 @@ export class AgyNotificationProjector {
             })
           }
 
-          // Immediately release heavy tool payload fields and progressToken on completion while
-          // keeping retained compact dedup metadata accurately charged until eviction!
+          // Immediately release heavy tool payload fields and progressToken on completion;
+          // also release historical security paths once no pending permission can reference them,
+          // while charging retained bytes accurately until released!
           state.args = undefined
           state.argsBytes = 0
           state.rawInput = undefined
@@ -1604,7 +1731,11 @@ export class AgyNotificationProjector {
           state.locations = undefined
           state.locationsBytes = 0
           state.progressToken = undefined
-          context.resizeToolStateBytes(state, computeCompactToolStateBytes())
+          if ((state.pendingPermissionCount ?? 0) <= 0) {
+            releaseCompletedToolEvidenceIfIdle(state, context.resizeToolStateBytes)
+          } else {
+            context.resizeToolStateBytes(state, computeCompactToolStateBytes())
+          }
 
           if (!state.suppressToolActivity) {
             emitted.push({

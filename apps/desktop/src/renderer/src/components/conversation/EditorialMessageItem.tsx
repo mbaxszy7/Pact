@@ -37,6 +37,7 @@ import {
   isConversationBackgroundReport,
   isLeadProgressEligible,
   LEAD_ROLE_ID,
+  stripSpecialistOutcomeTag,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
@@ -68,7 +69,13 @@ import { activitySegmentKey } from './conversation-window'
 import { ConversationImages } from './ConversationImages'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
-import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import {
+  DelegationResumeRecoveryBar,
+  outcomeBadgeMeta,
+  ParallelFanoutCard,
+  ReadOnlyRepoChangedStrip,
+  type ParallelFanoutEntry,
+} from './ParallelFanoutCard'
 import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
@@ -132,8 +139,12 @@ export interface EditorialMessageItemProps {
   independentCheckRoleSlug?: string | undefined
   onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   selectedSpecialistRunId?: string | undefined
+  pendingApprovalRunIds?: ReadonlySet<string> | undefined
+  liveStepByRunId?: ReadonlyMap<string, string> | undefined
   onSelectSpecialistRun?: ((runId: string) => void) | undefined
   onStopSpecialistRun?: ((runId: string) => Promise<boolean> | void) | undefined
+  onFocusPendingForRun?: ((runId: string) => void) | undefined
+  onRetryResumeDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   selectedLinkedActionId?: string | undefined
   onInspectLinkedWorktree?:
     | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
@@ -338,8 +349,12 @@ export function EditorialMessageItem({
   independentCheckRoleSlug,
   onIndependentCheck,
   selectedSpecialistRunId,
+  pendingApprovalRunIds,
+  liveStepByRunId,
   onSelectSpecialistRun,
   onStopSpecialistRun,
+  onFocusPendingForRun,
+  onRetryResumeDelegation,
   selectedLinkedActionId,
   onInspectLinkedWorktree,
   onOpenSideChat,
@@ -417,9 +432,13 @@ export function EditorialMessageItem({
         batchId={row.fanout.batchId}
         entries={row.fanout.entries}
         selectedRunId={selectedSpecialistRunId}
+        pendingApprovalRunIds={pendingApprovalRunIds}
+        liveStepByRunId={liveStepByRunId}
         disabled={disabled || recoveryLocked}
         onSelectSpecialist={onSelectSpecialistRun}
         onStopSpecialist={onStopSpecialistRun}
+        onFocusPendingForRun={onFocusPendingForRun}
+        onRetryResume={onRetryResumeDelegation}
       />
     )
     return turnFooterElement ? (
@@ -433,14 +452,27 @@ export function EditorialMessageItem({
   }
 
   if (row.preStartDelegation) {
-    const card = <PreStartDelegationRow delegation={row.preStartDelegation} />
+    const preStart = row.preStartDelegation
+    const card = (
+      <>
+        <PreStartDelegationRow delegation={preStart} />
+        {!preStart.fanoutBatchId && onRetryResumeDelegation ? (
+          <DelegationResumeRecoveryBar
+            delegation={preStart}
+            disabled={disabled || recoveryLocked}
+            inline
+            onRetryResume={onRetryResumeDelegation}
+          />
+        ) : null}
+      </>
+    )
     return turnFooterElement ? (
       <div className="group/message flex w-full min-w-0 flex-col">
         {card}
         {turnFooterElement}
       </div>
     ) : (
-      card
+      <div className="flex w-full min-w-0 flex-col">{card}</div>
     )
   }
 
@@ -653,6 +685,14 @@ export function EditorialMessageItem({
               onRead={onBeginDetailRead}
             />
           </DelegatedExpertRow>
+          {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
+            <DelegationResumeRecoveryBar
+              delegation={matchingDelegation}
+              disabled={disabled || recoveryLocked}
+              inline
+              onRetryResume={onRetryResumeDelegation}
+            />
+          ) : null}
           {turnFooterElement}
         </article>
       )
@@ -995,14 +1035,22 @@ export function EditorialMessageItem({
       },
       t,
     )
+    const cleanedSpecialistContent = visibleContent ? stripSpecialistOutcomeTag(visibleContent) : ''
     const summary = extractExpertRowSummary(
       matchingDelegation?.goal,
-      visibleContent,
+      cleanedSpecialistContent,
       runActive,
       messageRun?.status,
       t,
     )
-    const meta = formatExpertRowMeta(
+    const outcomeLabel =
+      !runActive &&
+      messageRun?.status === 'completed' &&
+      matchingDelegation?.outcomeKind &&
+      matchingDelegation.outcomeKind !== 'verified'
+        ? outcomeBadgeMeta(matchingDelegation.outcomeKind, t).label
+        : undefined
+    const baseMeta = formatExpertRowMeta(
       {
         run: messageRun,
         capability:
@@ -1011,6 +1059,7 @@ export function EditorialMessageItem({
       },
       t,
     )
+    const meta = outcomeLabel ? [outcomeLabel, baseMeta].filter(Boolean).join(' · ') : baseMeta
     const pinnedOpen = history.window?.sourceMessageId === message.id
     return (
       <article
@@ -1045,9 +1094,9 @@ export function EditorialMessageItem({
           ) : null}
           {messageMeta?.oversized ? (
             <LargeMessagePreview preview={messageMeta.oversized.preview} />
-          ) : visibleContent.trim() ? (
+          ) : cleanedSpecialistContent.trim() ? (
             <MessageMarkdown
-              content={visibleContent}
+              content={cleanedSpecialistContent}
               streaming={message.state === 'streaming'}
               onOpenProjectFile={onOpenProjectFile}
               messageId={message.id}
@@ -1068,6 +1117,15 @@ export function EditorialMessageItem({
                   : undefined
               }
             />
+          ) : null}
+          {matchingDelegation?.repoModifiedPaths?.length ||
+          (matchingDelegation?.repoModifiedCount ?? 0) > 0 ? (
+            <div className="mt-2 overflow-hidden rounded-control border border-status-warning/35">
+              <ReadOnlyRepoChangedStrip
+                paths={matchingDelegation?.repoModifiedPaths ?? []}
+                totalCount={matchingDelegation?.repoModifiedCount}
+              />
+            </div>
           ) : null}
           {activityRunId && runActive ? (
             <RunWorkLog
@@ -1091,6 +1149,14 @@ export function EditorialMessageItem({
           ) : null}
           {messageRun ? renderRecordingWarning(messageRun, t) : null}
         </DelegatedExpertRow>
+        {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
+          <DelegationResumeRecoveryBar
+            delegation={matchingDelegation}
+            disabled={disabled || recoveryLocked}
+            inline
+            onRetryResume={onRetryResumeDelegation}
+          />
+        ) : null}
         {turnFooterElement}
       </article>
     )

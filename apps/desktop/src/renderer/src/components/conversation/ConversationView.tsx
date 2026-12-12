@@ -1,4 +1,12 @@
-import { BookOpen, Globe, Info, MessageSquareText, RefreshCw } from 'lucide-react'
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Globe,
+  Info,
+  MessageSquareText,
+  RefreshCw,
+} from 'lucide-react'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -252,6 +260,8 @@ export interface ConversationViewProps {
   messageNavigation?: ConversationMessageNavigation | undefined
   remoteHostName?: string | undefined
   remoteConnectionNotice?: React.ReactNode | undefined
+  runtimePreparation?: import('@pact/contracts').RuntimePreparation | undefined
+  runtimeRecoveryBar?: React.ReactNode | undefined
 }
 
 export function ConversationView({
@@ -355,6 +365,8 @@ export function ConversationView({
   messageNavigation,
   remoteHostName,
   remoteConnectionNotice,
+  runtimePreparation,
+  runtimeRecoveryBar,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
   const isRemoteHost = useIsRemoteHost()
@@ -1291,23 +1303,161 @@ export function ConversationView({
     />
   )
 
-  const pendingClarificationDelegation = !isSideChat
-    ? snapshot?.delegations?.find((entry) => entry.clarification?.status === 'pending_user')
-    : undefined
-  const awaitingDelegation = !isSideChat
-    ? snapshot?.delegations?.find(
-        (entry) =>
-          entry.status === 'awaiting_approval' && entry.clarification?.status !== 'pending_user',
-      )
-    : undefined
-  const awaitingDelegationRole = awaitingDelegation
-    ? resolveRoleById(session.settings.roles, awaitingDelegation.targetRoleId)
-    : undefined
-  const pendingLinkedChildAction = !isSideChat
-    ? snapshot?.sessionControlActions?.find(
-        (entry) => !entry.targetDeleted && Boolean(entry.liveTarget?.pendingPermission),
-      )
-    : undefined
+  const nativeApprovalRequests = useMemo(
+    () =>
+      nativeRequests.filter(
+        ({ request }) =>
+          (!request.kind || request.kind === 'approval') && Boolean(request.operationId),
+      ),
+    [nativeRequests],
+  )
+  const pendingApprovalRunIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const item of nativeApprovalRequests) {
+      if (item.request.operationId) ids.add(item.request.operationId)
+    }
+    return ids
+  }, [nativeApprovalRequests])
+
+  const liveStepByRunId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const activity of snapshot?.activities ?? []) {
+      const title = activity.title?.trim()
+      if (title) map.set(activity.runId, title)
+    }
+    for (const run of snapshot?.runs ?? []) {
+      if (!map.has(run.id) && run.steerSummary?.workLogSummary?.latestTitle) {
+        map.set(run.id, run.steerSummary.workLogSummary.latestTitle)
+      }
+    }
+    return map
+  }, [snapshot?.activities, snapshot?.runs])
+
+  const pendingClarificationDelegations = useMemo(
+    () =>
+      isSideChat
+        ? []
+        : (snapshot?.delegations?.filter(
+            (entry) => entry.clarification?.status === 'pending_user',
+          ) ?? []),
+    [isSideChat, snapshot?.delegations],
+  )
+  const awaitingDelegations = useMemo(
+    () =>
+      isSideChat
+        ? []
+        : (snapshot?.delegations?.filter(
+            (entry) =>
+              entry.status === 'awaiting_approval' &&
+              entry.clarification?.status !== 'pending_user',
+          ) ?? []),
+    [isSideChat, snapshot?.delegations],
+  )
+  const pendingLinkedChildActions = useMemo(
+    () =>
+      isSideChat
+        ? []
+        : (snapshot?.sessionControlActions?.filter(
+            (entry) => !entry.targetDeleted && Boolean(entry.liveTarget?.pendingPermission),
+          ) ?? []),
+    [isSideChat, snapshot?.sessionControlActions],
+  )
+
+  type UnifiedDockItem =
+    | {
+        readonly key: string
+        readonly runId?: string | undefined
+        readonly kind: 'native_approval'
+        readonly interaction: (typeof nativeApprovalRequests)[number]
+      }
+    | {
+        readonly key: string
+        readonly runId?: string | undefined
+        readonly kind: 'clarification'
+        readonly delegation: (typeof pendingClarificationDelegations)[number]
+      }
+    | {
+        readonly key: string
+        readonly runId?: string | undefined
+        readonly kind: 'delegation_approval'
+        readonly delegation: (typeof awaitingDelegations)[number]
+      }
+    | {
+        readonly key: string
+        readonly runId?: string | undefined
+        readonly kind: 'linked_child'
+        readonly action: (typeof pendingLinkedChildActions)[number]
+      }
+
+  const unifiedDockItems = useMemo<readonly UnifiedDockItem[]>(() => {
+    const items: UnifiedDockItem[] = []
+    for (const interaction of nativeApprovalRequests) {
+      items.push({
+        key: `perm:${interaction.request.operationId}:${interaction.request.id}`,
+        runId: interaction.request.operationId,
+        kind: 'native_approval',
+        interaction,
+      })
+    }
+    if (onRespondRoleDelegation) {
+      for (const delegation of pendingClarificationDelegations) {
+        items.push({
+          key: `clar:${delegation.id}`,
+          runId: delegation.specialistRunId ?? undefined,
+          kind: 'clarification',
+          delegation,
+        })
+      }
+      for (const delegation of awaitingDelegations) {
+        items.push({
+          key: `del:${delegation.id}`,
+          runId: delegation.specialistRunId ?? undefined,
+          kind: 'delegation_approval',
+          delegation,
+        })
+      }
+    }
+    for (const action of pendingLinkedChildActions) {
+      if (action.liveTarget?.pendingPermission) {
+        items.push({
+          key: `child:${action.id}:${action.liveTarget.pendingPermission.permissionId}`,
+          kind: 'linked_child',
+          action,
+        })
+      }
+    }
+    return items
+  }, [
+    awaitingDelegations,
+    nativeApprovalRequests,
+    onRespondRoleDelegation,
+    pendingClarificationDelegations,
+    pendingLinkedChildActions,
+  ])
+
+  const [selectedDockKey, setSelectedDockKey] = useState<string | undefined>(undefined)
+  const activeDockIndex = useMemo(() => {
+    if (unifiedDockItems.length === 0) return -1
+    if (selectedDockKey) {
+      const idx = unifiedDockItems.findIndex((item) => item.key === selectedDockKey)
+      if (idx >= 0) return idx
+    }
+    return 0
+  }, [selectedDockKey, unifiedDockItems])
+  const activeDockItem = activeDockIndex >= 0 ? unifiedDockItems[activeDockIndex] : undefined
+
+  const handleFocusPendingForRun = (runId: string): void => {
+    const target = unifiedDockItems.find((item) => item.runId === runId)
+    if (target) setSelectedDockKey(target.key)
+  }
+
+  const handleRetryResumeDelegation = useCallback(
+    (delegationId: string): Promise<boolean> => {
+      if (!onRespondRoleDelegation) return Promise.resolve(false)
+      return onRespondRoleDelegation(delegationId, 'retry_resume')
+    },
+    [onRespondRoleDelegation],
+  )
 
   const independentCheckRoleSlug = useMemo(() => {
     if (isSideChat || unfinishedTask) return undefined
@@ -1620,8 +1770,14 @@ export function ConversationView({
                             independentCheckRoleSlug ? handleIndependentCheck : undefined
                           }
                           selectedSpecialistRunId={selectedSpecialistRunId}
+                          pendingApprovalRunIds={pendingApprovalRunIds}
+                          liveStepByRunId={liveStepByRunId}
                           onSelectSpecialistRun={onSelectSpecialistRun}
                           onStopSpecialistRun={onStopSpecialistRun}
+                          onFocusPendingForRun={handleFocusPendingForRun}
+                          onRetryResumeDelegation={
+                            onRespondRoleDelegation ? handleRetryResumeDelegation : undefined
+                          }
                           selectedLinkedActionId={selectedLinkedActionId}
                           onInspectLinkedWorktree={onInspectLinkedWorktree}
                           onOpenSideChat={onOpenSideChat}
@@ -1716,17 +1872,6 @@ export function ConversationView({
             {snapshot?.forkOperation && !snapshot.forkOperation.ready ? (
               <NativeForkRecovery operation={snapshot.forkOperation} />
             ) : null}
-            {nativeRequests
-              .filter(({ request }) => !request.kind || request.kind === 'approval')
-              .map(({ agentId, request }) => (
-                <NativePermissionCard
-                  key={request.id}
-                  request={request}
-                  operationId={request.operationId!}
-                  agentId={agentId}
-                  onRespond={onRespondNativePermission}
-                />
-              ))}
 
             {hasNewerHistory ? (
               <div className="mx-auto mt-group">
@@ -1922,6 +2067,8 @@ export function ConversationView({
           onOpenSessionSettings={onOpenSessionSettings}
           onInputHeightDelta={handleInputHeightDelta}
           remoteConnectionNotice={remoteConnectionNotice}
+          runtimePreparation={runtimePreparation}
+          runtimeRecoveryBar={runtimeRecoveryBar}
           activeReviewDock={
             reviewRepair.showActiveReviewDock &&
             reviewRepair.activeTaskForReview &&
@@ -1955,28 +2102,115 @@ export function ConversationView({
             ) : undefined
           }
           delegationProposalBar={
-            pendingClarificationDelegation && onRespondRoleDelegation ? (
-              <DelegationClarificationDock
-                delegation={pendingClarificationDelegation}
-                disabled={!agentActionsEnabled || recoveryLocked || stopping}
-                onRespond={onRespondRoleDelegation}
-              />
-            ) : awaitingDelegation && onRespondRoleDelegation ? (
-              <DelegationProposalBar
-                delegation={awaitingDelegation}
-                role={awaitingDelegationRole}
-                disabled={!agentActionsEnabled || recoveryLocked || stopping}
-                onRespond={onRespondRoleDelegation}
-              />
-            ) : pendingLinkedChildAction?.liveTarget?.pendingPermission ? (
-              <LinkedChildPermissionDock
-                action={pendingLinkedChildAction}
-                pendingPermission={pendingLinkedChildAction.liveTarget.pendingPermission}
-                disabled={!agentActionsEnabled || recoveryLocked || stopping}
-                onRespond={onRespondNativePermission}
-                onInspect={onInspectLinkedWorktree}
-                onOpenSession={onOpenSession}
-              />
+            activeDockItem ? (
+              <div
+                data-pact-unified-pending-dock
+                data-pact-pending-count={unifiedDockItems.length}
+                className="flex flex-col gap-1.5"
+              >
+                {unifiedDockItems.length > 1 ? (
+                  <fieldset
+                    aria-label={t('conversation.dock.pending_aria')}
+                    className="flex items-center justify-between gap-2 border-0 p-0 px-1 text-[11.5px] font-medium text-status-warning-foreground"
+                  >
+                    <span data-pact-dock-counter className="tabular-nums">
+                      {t('conversation.dock.pending_counter', {
+                        current: activeDockIndex + 1,
+                        total: unifiedDockItems.length,
+                      })}
+                    </span>
+                    <div className="inline-flex items-center gap-0.5 rounded-pill border border-border bg-surface-raised p-0.5 text-primary">
+                      <button
+                        type="button"
+                        data-pact-dock-prev
+                        aria-label={t('conversation.dock.prev_aria')}
+                        onClick={() => {
+                          const nextIndex =
+                            (activeDockIndex - 1 + unifiedDockItems.length) %
+                            unifiedDockItems.length
+                          setSelectedDockKey(unifiedDockItems[nextIndex]?.key)
+                        }}
+                        className="grid size-5 cursor-pointer place-items-center rounded-full text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                      >
+                        <ChevronLeft aria-hidden="true" className="size-3.5" strokeWidth={2} />
+                      </button>
+                      <button
+                        type="button"
+                        data-pact-dock-next
+                        aria-label={t('conversation.dock.next_aria')}
+                        onClick={() => {
+                          const nextIndex = (activeDockIndex + 1) % unifiedDockItems.length
+                          setSelectedDockKey(unifiedDockItems[nextIndex]?.key)
+                        }}
+                        className="grid size-5 cursor-pointer place-items-center rounded-full text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                      >
+                        <ChevronRight aria-hidden="true" className="size-3.5" strokeWidth={2} />
+                      </button>
+                    </div>
+                  </fieldset>
+                ) : null}
+                {(() => {
+                  switch (activeDockItem.kind) {
+                    case 'native_approval': {
+                      const { interaction } = activeDockItem
+                      const interactionRun = interaction.request.operationId
+                        ? runsById.get(interaction.request.operationId)
+                        : undefined
+                      return (
+                        <NativePermissionCard
+                          key={interaction.request.id}
+                          request={interaction.request}
+                          operationId={interaction.request.operationId!}
+                          agentId={interaction.agentId}
+                          roleId={interaction.roleId ?? interactionRun?.roleId}
+                          roleSlug={interaction.roleSlug ?? interactionRun?.roleSlug}
+                          roleDisplayName={
+                            interaction.roleDisplayName ?? interactionRun?.roleDisplayName
+                          }
+                          docked
+                          onRespond={onRespondNativePermission}
+                        />
+                      )
+                    }
+                    case 'clarification':
+                      return onRespondRoleDelegation ? (
+                        <DelegationClarificationDock
+                          key={activeDockItem.delegation.id}
+                          delegation={activeDockItem.delegation}
+                          disabled={!agentActionsEnabled || recoveryLocked || stopping}
+                          onRespond={onRespondRoleDelegation}
+                        />
+                      ) : null
+                    case 'delegation_approval':
+                      return onRespondRoleDelegation ? (
+                        <DelegationProposalBar
+                          key={activeDockItem.delegation.id}
+                          delegation={activeDockItem.delegation}
+                          role={resolveRoleById(
+                            session.settings.roles,
+                            activeDockItem.delegation.targetRoleId,
+                          )}
+                          disabled={!agentActionsEnabled || recoveryLocked || stopping}
+                          onRespond={onRespondRoleDelegation}
+                        />
+                      ) : null
+                    case 'linked_child':
+                      return activeDockItem.action.liveTarget?.pendingPermission ? (
+                        <LinkedChildPermissionDock
+                          key={activeDockItem.key}
+                          action={activeDockItem.action}
+                          pendingPermission={activeDockItem.action.liveTarget.pendingPermission}
+                          disabled={!agentActionsEnabled || recoveryLocked || stopping}
+                          onRespond={onRespondNativePermission}
+                          onInspect={onInspectLinkedWorktree}
+                          onOpenSession={onOpenSession}
+                        />
+                      ) : null
+                    default:
+                      return null
+                  }
+                })()}
+              </div>
             ) : undefined
           }
           collaborationActionBar={

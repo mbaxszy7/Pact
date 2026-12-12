@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-
 import { randomUUID } from 'node:crypto'
 
 import {
+  crossSessionTargetExceedsSourcePrivilege,
   LEAD_ROLE_ID,
   nativePermissionRequestSchema,
   originCrossSessionSchema,
@@ -250,15 +251,12 @@ export function coalesceCrossSessionQueuedInput(
       )
       .where(eq(sessions.id, params.targetSessionId))
       .get()
-    const mergedSourceRank = permissionModePrivilegeRank(
-      mergedOrigin.sourcePermissionMode ?? 'ask',
-      mergedOrigin.sourceReadOnly === true,
-    )
-    const targetEffectiveRank = permissionModePrivilegeRank(
-      sessionTargetRow?.leadPermissionMode ?? 'ask',
-      sessionTargetRow?.leadCapability === 'read_only',
-    )
-    const mergedPauseForPrivilege = targetEffectiveRank > mergedSourceRank
+    const mergedPauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
+      sourceMode: mergedOrigin.sourcePermissionMode ?? 'ask',
+      sourceReadOnly: mergedOrigin.sourceReadOnly === true,
+      targetMode: sessionTargetRow?.leadPermissionMode ?? 'ask',
+      targetReadOnly: sessionTargetRow?.leadCapability === 'read_only',
+    })
 
     const nextQueueState: 'queued' | 'paused' =
       existingRow.queueState === 'paused' ||

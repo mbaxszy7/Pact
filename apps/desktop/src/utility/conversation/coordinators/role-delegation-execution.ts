@@ -1,0 +1,1251 @@
+import type { AgentDelegationResolution, AgentPromptEnvelope } from '@pact/agent-runtime'
+import type { AgentRun, ConversationPatch, RuntimeAgentId } from '@pact/contracts'
+
+import {
+  buildLeadCompactRosterPrompt,
+  LEAD_ROLE_ID,
+  resolveActiveRoles,
+  resolveRoleById,
+} from '@pact/contracts'
+import { RunOperationConflictError } from '@pact/persistence'
+
+import type { ConversationRuntimeCore } from '../conversation-runtime-core'
+
+import { MAX_AGENT_OPERATIONS } from '../conversation-types'
+import {
+  type DelegationBreakerPauseTracker,
+  type prepareSessionForDelegationSlot,
+  type PrepSlotHandle,
+} from './delegation-prep-slots'
+import {
+  buildClarificationLeadPrompt,
+  buildInheritedWorkflowRefs,
+  buildLeadResumePromptPayload,
+  buildSpecialistTaskPrompt,
+  categorizeSuggestedPaths,
+  classifyLeadClarificationReply,
+} from './role-delegation-prompt'
+
+const MAX_RESOLUTION_FILES = 16
+
+export interface RoleDelegationExecutionHost {
+  readonly core: ConversationRuntimeCore
+  readonly breakerPauses: DelegationBreakerPauseTracker
+  readonly dispatchingDelegationIds: Set<string>
+  readonly prepTimeoutReason: symbol
+  canStartParallelFanoutSlot(
+    sessionId: string,
+    fanoutBatchId: string | null | undefined,
+    turnWriteAccess: 'read_only' | 'write',
+  ): boolean
+  delegationPrepTimeoutMs(
+    session: ReturnType<ConversationRuntimeCore['sessions']['find']>,
+    targetAgentId: RuntimeAgentId,
+  ): number
+  hasBackgroundWorkBlockingDelegation(
+    sessionId: string,
+    ignoreFanoutBatchId?: string | null,
+  ): boolean
+  hasOwnFanoutBatchDraining(sessionId: string, fanoutBatchId: string): boolean
+  isBreakerAutoPaused(sessionId: string): boolean
+  isDelegationBreakerPaused(delegation: {
+    readonly id: string
+    readonly sessionId: string
+    readonly fanoutBatchId?: string | null | undefined
+  }): boolean
+  isGitWorkspace(cwd: string, isGitProject: boolean, parentSignal?: AbortSignal): Promise<boolean>
+  isPrepCancelled(prepSignal: AbortSignal): boolean
+  prepareSessionWithinSlot(
+    sessionId: string,
+    agentId: RuntimeAgentId,
+    prepSignal: AbortSignal,
+    timeoutReason: string,
+    fallbackError: string,
+    unavailablePrefix?: string,
+  ): ReturnType<typeof prepareSessionForDelegationSlot>
+  publishBestEffort(patch: ConversationPatch | undefined): void
+  readSpecialistResponseTail(run: AgentRun): string | undefined
+  recordDelegationDiagnostic(input: {
+    readonly phase: 'started' | 'failed' | 'blocked'
+    readonly level?: 'info' | 'warn' | undefined
+    readonly sessionId: string
+    readonly runId?: string | null | undefined
+    readonly delegationId: string
+    readonly agentId?: RuntimeAgentId | undefined
+    readonly stage: 'evaluate' | 'dispatch' | 'settlement' | 'resume' | 'retry_resume'
+    readonly reason?:
+      | 'prep_timeout'
+      | 'role_cli_unavailable'
+      | 'role_definition_changed'
+      | 'background_work_active'
+      | 'native_recovery_required'
+      | 'dispatch_failed'
+      | 'handoff_failed'
+      | 'settings_changed'
+      | 'loop_breaker_paused'
+      | 'resume_failed'
+      | undefined
+  }): void
+  recordResumeFailureAndPause(
+    delegation: {
+      readonly id: string
+      readonly sessionId: string
+      readonly parentRunId: string
+      readonly specialistRunId?: string | null | undefined
+      readonly targetAgentId: RuntimeAgentId
+      readonly fanoutBatchId?: string | null | undefined
+    },
+    reason: string,
+    diagnosticReason:
+      | 'prep_timeout'
+      | 'role_cli_unavailable'
+      | 'background_work_active'
+      | 'native_recovery_required'
+      | 'handoff_failed'
+      | 'settings_changed'
+      | 'loop_breaker_paused'
+      | 'resume_failed',
+    agentIdOverride?: RuntimeAgentId,
+    options?: { readonly captureBreakerSignature?: boolean | undefined },
+  ): void
+  retryResumeKey(
+    sessionId: string,
+    delegation: { readonly id: string; readonly fanoutBatchId?: string | null | undefined },
+  ): string
+  settlePreLaunchFailure(input: {
+    readonly delegation: {
+      readonly id: string
+      readonly sessionId: string
+      readonly parentRunId: string
+      readonly specialistRunId?: string | null | undefined
+      readonly targetAgentId: RuntimeAgentId
+      readonly fanoutBatchId?: string | null | undefined
+    }
+    readonly stage: 'evaluate' | 'dispatch'
+    readonly phase?: 'failed' | 'blocked'
+    readonly runId?: string | null | undefined
+    readonly diagnosticReason:
+      | 'prep_timeout'
+      | 'role_cli_unavailable'
+      | 'background_work_active'
+      | 'native_recovery_required'
+      | 'dispatch_failed'
+      | 'handoff_failed'
+    readonly declineReason: string
+    readonly viaQueue?: boolean
+    readonly swallowPublishError?: boolean
+    readonly publishFallbackPatch?: boolean
+  }): Promise<ConversationPatch | undefined>
+  tryRevertUnstartedResumeLeadRun(input: {
+    readonly sessionId: string
+    readonly runId: string
+    readonly delegationId?: string | undefined
+    readonly reason: string
+    readonly requireTerminal?: boolean | undefined
+  }): boolean
+  waitForResumeRetryDelay(sessionId: string): Promise<boolean>
+  withPrepSlot<T>(
+    sessionId: string,
+    timeoutMs: number,
+    options: {
+      readonly identity?: string | undefined
+      readonly fanoutBatchId?: string | null | undefined
+      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+      readonly inheritedSlot?: PrepSlotHandle | undefined
+    },
+    work: (signal: AbortSignal, releaseSlot: () => void) => Promise<T>,
+  ): Promise<{ readonly admitted: true; readonly value: T } | { readonly admitted: false }>
+}
+
+export class RoleDelegationExecution {
+  constructor(private readonly host: RoleDelegationExecutionHost) {}
+
+  async runSilentLeadClarification(delegationId: string): Promise<boolean> {
+    if (this.host.core.disposed || this.host.core.gate.nativeQuitSealed()) return false
+    const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
+    if (
+      !delegation ||
+      delegation.status === 'cancelled' ||
+      delegation.resumeClaimedAt !== null ||
+      delegation.clarification?.status !== 'pending_lead'
+    ) {
+      return false
+    }
+    // Recover any already-created clarification Lead micro-turn before attempting a new one.
+    const existingMicroTurn = this.host.core.conversations.findLatestFanoutClarificationLeadRun(
+      delegation.sessionId,
+      delegation.id,
+    )
+    if (existingMicroTurn) {
+      return await this.handleSettledClarificationLeadRun(existingMicroTurn, delegation)
+    }
+    const session = this.host.core.sessions.find(delegation.sessionId)
+    if (!session || session.status === 'archived') return false
+    if (this.host.isDelegationBreakerPaused(delegation)) return false
+    if (
+      this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId, {
+        ignoreFanoutBatchId: delegation.fanoutBatchId,
+      }) ||
+      this.host.hasBackgroundWorkBlockingDelegation(delegation.sessionId, delegation.fanoutBatchId)
+    ) {
+      return false
+    }
+    const leadAgentId = session.settings.lead.agentId
+    const isWorkflowParent = Boolean(
+      this.host.core.conversations.collaborationTurnAuthorization(delegation.parentRunId),
+    )
+    let prepFailed = false
+    let admitted = false
+    try {
+      const slotResult = await this.host.withPrepSlot(
+        delegation.sessionId,
+        this.host.delegationPrepTimeoutMs(session, leadAgentId),
+        {
+          identity: `delegation:${delegation.id}:clarification`,
+          fanoutBatchId: delegation.fanoutBatchId,
+          turnWriteAccess: 'read_only',
+        },
+        async (prepSignal, releaseSlot) => {
+          const prepared = await this.host.core.prepareSession(delegation.sessionId, prepSignal, [
+            leadAgentId,
+          ])
+          if (!prepared.ok || prepSignal.aborted || this.host.core.disposed)
+            return 'prep_failed' as const
+          const handoff = await this.host.core.collectHandoff(
+            delegation.sessionId,
+            leadAgentId,
+            prepSignal,
+            undefined,
+            undefined,
+            isWorkflowParent,
+            LEAD_ROLE_ID,
+            'ephemeral_cold',
+            'incremental_handoff',
+          )
+          if (prepSignal.aborted || this.host.core.disposed) return 'prep_failed' as const
+          if (this.host.core.gate.nativeQuitSealed()) return 'done' as const
+          if (this.host.isDelegationBreakerPaused(delegation)) return 'deferred' as const
+          if (
+            this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId, {
+              ignoreFanoutBatchId: delegation.fanoutBatchId,
+            }) ||
+            this.host.hasBackgroundWorkBlockingDelegation(
+              delegation.sessionId,
+              delegation.fanoutBatchId,
+            )
+          ) {
+            return 'deferred' as const
+          }
+          const freshDelegation = this.host.core.conversations.getRoleDelegation(delegation.id)
+          if (
+            !freshDelegation ||
+            freshDelegation.status === 'cancelled' ||
+            freshDelegation.resumeClaimedAt !== null ||
+            freshDelegation.clarification?.status !== 'pending_lead'
+          ) {
+            return 'done' as const
+          }
+          if (this.host.isDelegationBreakerPaused(freshDelegation)) return 'deferred' as const
+          const started = this.host.core.conversations.beginFanoutClarificationLeadRun({
+            delegationId: freshDelegation.id,
+            handoffSourceRefs: handoff.sourceRefs,
+          })
+          if (!started) return 'deferred' as const
+          let dispatched = false
+          try {
+            const promptText = buildClarificationLeadPrompt({
+              targetRoleSlug: freshDelegation.targetRoleSlug,
+              goal: freshDelegation.goal,
+              question: freshDelegation.clarification.question,
+              options: freshDelegation.clarification.options,
+            })
+            const leadPrompt = this.host.core.contextBroker.buildPromptEnvelope({
+              sessionId: freshDelegation.sessionId,
+              message: { id: freshDelegation.rootUserMessageId, content: promptText },
+              comments: [],
+              handoff,
+              suppressSkillInvocation: true,
+            })
+            leadPrompt.targetAgentId = started.run.agentId
+            this.host.core.publish(started.patch)
+            const frozenSettings =
+              this.host.core.sessions.findSettingsRevision(
+                started.run.sessionId,
+                started.run.settingsRevision,
+              ) ?? prepared.value.session.settings
+            dispatched = true
+            // Synchronous handoff from prep slot to activeExecutions (zero capacity gap).
+            void this.host.core.executor.execute(
+              started.run,
+              leadPrompt,
+              prepared.value.projectDirectory,
+              frozenSettings,
+              prepared.value.executablePaths,
+            )
+            releaseSlot()
+            return 'done' as const
+          } catch (error) {
+            if (!dispatched) {
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : 'Silent Lead clarification failed to launch.'
+              const failedPatch = this.host.core.conversations.failRun(
+                started.run.id,
+                'runtime_incompatible',
+                message,
+                true,
+              )
+              this.host.publishBestEffort(failedPatch)
+            }
+            return 'prep_failed' as const
+          }
+        },
+      )
+      admitted = slotResult.admitted
+      if (!slotResult.admitted) return false
+      if (slotResult.value === 'deferred') return false
+      if (slotResult.value === 'prep_failed') prepFailed = true
+    } catch {
+      prepFailed = true
+    }
+    if (prepFailed && !this.host.core.disposed && !this.host.core.gate.nativeQuitSealed()) {
+      const latest = this.host.core.conversations.getRoleDelegation(delegation.id)
+      if (
+        latest &&
+        latest.status !== 'cancelled' &&
+        latest.resumeClaimedAt === null &&
+        latest.clarification?.status === 'pending_lead'
+      ) {
+        const escalated = this.host.core.conversations.recordDelegationClarification({
+          delegationId: latest.id,
+          status: 'pending_user',
+          question: latest.clarification.question,
+          options: latest.clarification.options,
+        })
+        if (escalated) this.host.core.publish(escalated.patch)
+      }
+    }
+    return admitted
+  }
+
+  async handleSettledClarificationLeadRun(
+    leadRun: AgentRun,
+    delegation: NonNullable<
+      ReturnType<ConversationRuntimeCore['conversations']['getRoleDelegation']>
+    >,
+  ): Promise<boolean> {
+    const freshLeadRun = this.host.core.conversations.findRun(leadRun.id) ?? leadRun
+    const freshDelegation = this.host.core.conversations.getRoleDelegation(delegation.id)
+    if (
+      !freshDelegation ||
+      freshDelegation.status === 'cancelled' ||
+      freshDelegation.resumeClaimedAt !== null ||
+      freshDelegation.clarification?.status !== 'pending_lead'
+    ) {
+      return false
+    }
+    const microTurnUnresolvedUnknown =
+      freshLeadRun.nativeEffectsState === 'unknown' &&
+      freshLeadRun.controlDisposition !== 'abandoned'
+    if (
+      ['starting', 'running', 'recovering'].includes(freshLeadRun.status) ||
+      freshLeadRun.nativeEffectsState === 'pending' ||
+      microTurnUnresolvedUnknown ||
+      this.host.core.activeExecutions.getByRunId(freshLeadRun.id) ||
+      this.host.core.executor.isFinalizingWorkspaceChanges(freshLeadRun.id)
+    ) {
+      return false
+    }
+    const userStopped =
+      this.host.core.conversations.hasCommittedUserStop(freshLeadRun.id) ||
+      freshLeadRun.failureKind === 'user_stopped'
+    if (userStopped) return false
+    if (freshLeadRun.status !== 'completed') {
+      const escalated = this.host.core.conversations.recordDelegationClarification({
+        delegationId: freshDelegation.id,
+        status: 'pending_user',
+        question: freshDelegation.clarification.question,
+        options: freshDelegation.clarification.options,
+      })
+      if (escalated) this.host.core.publish(escalated.patch)
+      return Boolean(escalated)
+    }
+    const classified = classifyLeadClarificationReply(
+      this.host.readSpecialistResponseTail(freshLeadRun) ?? '',
+      freshDelegation.clarification.question,
+      freshDelegation.clarification.options,
+    )
+    if (classified.kind === 'needs_user') {
+      const escalated = this.host.core.conversations.recordDelegationClarification({
+        delegationId: freshDelegation.id,
+        status: 'pending_user',
+        question: classified.question,
+        options: classified.options,
+      })
+      if (escalated) this.host.core.publish(escalated.patch)
+      return Boolean(escalated)
+    }
+    const resolved = this.host.core.conversations.resolveDelegationClarification({
+      sessionId: freshDelegation.sessionId,
+      delegationId: freshDelegation.id,
+      answer: classified.answer,
+      resolvedBy: 'lead',
+    })
+    this.host.core.publish(resolved.patch)
+    if (!resolved.alreadyResolved && resolved.delegation.status === 'approved') {
+      this.host.core.collaboration.schedulePendingRoutedContinuations()
+    }
+    return !resolved.alreadyResolved
+  }
+
+  async dispatchApprovedSpecialist(
+    delegationId: string,
+    authorization:
+      | { readonly mode: 'user_approved'; readonly inheritedSlot?: PrepSlotHandle | undefined }
+      | {
+          readonly mode: 'auto'
+          readonly isGitRepo: boolean
+          readonly inheritedSlot?: PrepSlotHandle | undefined
+        },
+  ): Promise<ConversationPatch | undefined> {
+    const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
+    if (!delegation) {
+      throw new RunOperationConflictError('This delegation is no longer available.')
+    }
+    const expectedStatus = authorization.mode === 'user_approved' ? 'approved' : 'queued_on_turn'
+    if (delegation.status !== expectedStatus) {
+      return this.host.core.conversations.metadataPatch(delegation.sessionId)
+    }
+    if (this.host.dispatchingDelegationIds.has(delegationId)) {
+      return this.host.core.conversations.metadataPatch(delegation.sessionId)
+    }
+    this.host.dispatchingDelegationIds.add(delegationId)
+
+    const parentWorkflowAuth = this.host.core.conversations.collaborationTurnAuthorization(
+      delegation.parentRunId,
+    )
+    const inheritWorkflowScope = Boolean(parentWorkflowAuth)
+
+    // Perform ALL async preparation AND the synchronous slot handoff into `activeExecutions`
+    // inside the unified global slot without gap; Layer-3 Git snapshots are owned per `run.id`
+    // by `RunExecutor`.
+    let dispatchResult:
+      | { readonly kind: 'stopped' }
+      | { readonly kind: 'deferred' }
+      | { readonly kind: 'prep_error'; readonly reason: string }
+      | {
+          readonly kind: 'blocked'
+          readonly delegation: typeof delegation
+          readonly blockReason: 'native_recovery_required' | 'background_work_active'
+        }
+      | {
+          readonly kind: 'dispatch_error'
+          readonly delegation: typeof delegation
+          readonly reason: string
+        }
+      | { readonly kind: 'patch'; readonly patch: ConversationPatch | undefined }
+    const targetSessionForTimeout = this.host.core.sessions.find(delegation.sessionId)
+    try {
+      const slotOutcome = await this.host.withPrepSlot(
+        delegation.sessionId,
+        this.host.delegationPrepTimeoutMs(targetSessionForTimeout, delegation.targetAgentId),
+        {
+          identity: `delegation:${delegation.id}:specialist`,
+          fanoutBatchId: delegation.fanoutBatchId,
+          turnWriteAccess: delegation.turnWriteAccess,
+          inheritedSlot: authorization.inheritedSlot,
+        },
+        async (prepSignal, releaseSlot) => {
+          const prepStep = await this.host.prepareSessionWithinSlot(
+            delegation.sessionId,
+            delegation.targetAgentId,
+            prepSignal,
+            'prep_timeout',
+            'Specialist session preparation failed.',
+            'role_cli_unavailable: ',
+          )
+          if (prepStep.kind === 'cancelled') return { kind: 'stopped' as const }
+          if (prepStep.kind === 'prep_error') return prepStep
+          const prepared = { ok: true as const, value: prepStep.value }
+          let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
+          const effectiveContextMode = inheritWorkflowScope
+            ? 'incremental_handoff'
+            : delegation.contextMode
+          const effectiveRolePersistence =
+            effectiveContextMode === 'clean_brief' ? 'ephemeral_cold' : delegation.rolePersistence
+          try {
+            handoff = await this.host.core.collectHandoff(
+              delegation.sessionId,
+              delegation.targetAgentId,
+              prepSignal,
+              undefined,
+              undefined,
+              inheritWorkflowScope,
+              delegation.targetRoleId,
+              effectiveRolePersistence,
+              effectiveContextMode,
+            )
+          } catch (error) {
+            if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+            return {
+              kind: 'prep_error' as const,
+              reason:
+                prepSignal.reason === this.host.prepTimeoutReason
+                  ? 'prep_timeout'
+                  : error instanceof Error
+                    ? `handoff_failed: ${error.message}`
+                    : 'handoff_failed: Specialist handoff preparation failed.',
+            }
+          }
+          if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+          if (prepSignal.aborted) {
+            return { kind: 'prep_error' as const, reason: 'prep_timeout' }
+          }
+          const project = this.host.core.projects.find(prepared.value.session.projectId)
+          const finalIsGitRepo =
+            delegation.capability === 'write'
+              ? await this.host.isGitWorkspace(
+                  prepared.value.projectDirectory,
+                  project?.kind === 'git',
+                  prepSignal,
+                )
+              : false
+          if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+          if (prepSignal.aborted) {
+            return { kind: 'prep_error' as const, reason: 'prep_timeout' }
+          }
+
+          // Synchronous verification & slot handoff — ZERO `await` from here until `execute()` + `releaseSlot()`.
+          const latest = this.host.core.conversations.getRoleDelegation(delegation.id)
+          if (!latest || latest.status !== expectedStatus) {
+            return {
+              kind: 'patch' as const,
+              patch: this.host.core.conversations.metadataPatch(delegation.sessionId),
+            }
+          }
+          const recoveryBlocked = this.host.core.conversations.nativeRecoveryBlocksInput(
+            latest.sessionId,
+            { ignoreFanoutBatchId: latest.fanoutBatchId },
+          )
+          if (
+            recoveryBlocked ||
+            this.host.hasBackgroundWorkBlockingDelegation(latest.sessionId, latest.fanoutBatchId)
+          ) {
+            const blockReason = recoveryBlocked
+              ? ('native_recovery_required' as const)
+              : ('background_work_active' as const)
+            return { kind: 'blocked' as const, delegation: latest, blockReason }
+          }
+          if (
+            this.host.core.gate.operationCount() > MAX_AGENT_OPERATIONS ||
+            !this.host.canStartParallelFanoutSlot(
+              latest.sessionId,
+              latest.fanoutBatchId,
+              latest.turnWriteAccess,
+            )
+          ) {
+            return { kind: 'deferred' as const }
+          }
+
+          const session = prepared.value.session
+          const activeRole = resolveRoleById(
+            resolveActiveRoles(session.settings.roles),
+            latest.targetRoleId,
+          )
+          const inheritedWorkflowRefs = buildInheritedWorkflowRefs(
+            parentWorkflowAuth,
+            parentWorkflowAuth
+              ? this.host.core.conversations.collaboration(latest.sessionId)
+              : undefined,
+          )
+          if (this.host.isDelegationBreakerPaused(latest)) return { kind: 'deferred' as const }
+          const isStrictFrozenDelegation = Boolean(
+            session.parentSessionId ||
+            (parentWorkflowAuth &&
+              (parentWorkflowAuth.replyIntentBasis?.kind === 'ask_only' ||
+                !['implement', 'repair', 'collaborate'].includes(parentWorkflowAuth.stage))),
+          )
+          let specialistPrompt: ReturnType<
+            ConversationRuntimeCore['contextBroker']['buildPromptEnvelope']
+          >
+          try {
+            const categorizedPaths = categorizeSuggestedPaths(
+              prepared.value.projectDirectory,
+              latest.suggestedPaths,
+              { allowTmpdir: !isStrictFrozenDelegation },
+            )
+            const suppressRootUserInput =
+              !inheritWorkflowScope && latest.contextMode === 'clean_brief'
+            specialistPrompt = this.host.core.contextBroker.buildPromptEnvelope({
+              sessionId: latest.sessionId,
+              message: {
+                id: latest.rootUserMessageId,
+                content: buildSpecialistTaskPrompt({
+                  targetRoleSlug: latest.targetRoleSlug,
+                  targetRoleDisplayName: latest.targetRoleDisplayName,
+                  goal: latest.goal,
+                  doneCriteria: latest.doneCriteria,
+                  brief: latest.brief,
+                  contextRefs: latest.contextRefs,
+                  suggestedPaths: categorizedPaths.workspacePaths,
+                  tmpPaths: categorizedPaths.tmpPaths,
+                  writeScope: activeRole?.writeScope,
+                  turnWriteAccess: latest.turnWriteAccess,
+                  strictFrozenReadOnly: isStrictFrozenDelegation,
+                  ...(inheritedWorkflowRefs.length > 0 ? { inheritedWorkflowRefs } : {}),
+                  ...(latest.clarification?.status === 'answered' &&
+                  latest.clarification.answer &&
+                  latest.clarification.resolvedBy
+                    ? {
+                        clarification: {
+                          question: latest.clarification.question,
+                          answer: latest.clarification.answer,
+                          resolvedBy: latest.clarification.resolvedBy,
+                        },
+                      }
+                    : {}),
+                }),
+              },
+              comments: [],
+              handoff,
+              ...(suppressRootUserInput ? { pendingImages: [], suppressInputBatch: true } : {}),
+              suppressSkillInvocation: true,
+            })
+            specialistPrompt.targetAgentId = latest.targetAgentId
+          } catch (error) {
+            const reason =
+              error instanceof Error ? error.message.slice(0, 160) : 'specialist_prompt_failed'
+            return { kind: 'dispatch_error' as const, delegation: latest, reason }
+          }
+
+          const effectiveAuthorization =
+            authorization.mode === 'auto'
+              ? { mode: 'auto' as const, isGitRepo: finalIsGitRepo }
+              : { mode: 'user_approved' as const, isGitRepo: finalIsGitRepo }
+
+          let started: ReturnType<
+            ConversationRuntimeCore['conversations']['beginDelegatedSpecialistRun']
+          >
+          try {
+            started = this.host.core.conversations.beginDelegatedSpecialistRun({
+              delegationId: latest.id,
+              handoffSourceRefs: handoff.sourceRefs,
+              inheritWorkflowScope,
+              authorization: effectiveAuthorization,
+            })
+          } catch (error) {
+            const current = this.host.core.conversations.getRoleDelegation(latest.id)
+            if (!current || current.status !== expectedStatus) {
+              return {
+                kind: 'patch' as const,
+                patch: this.host.core.conversations.metadataPatch(latest.sessionId),
+              }
+            }
+            const reason =
+              error instanceof Error ? error.message.slice(0, 160) : 'specialist_dispatch_failed'
+            return { kind: 'dispatch_error' as const, delegation: latest, reason }
+          }
+
+          if (!started.ok) {
+            this.host.core.publish(started.patch)
+            if (started.reason === 'plan_superseded') {
+              this.host.core.collaboration.schedulePendingRoutedContinuations()
+            }
+            return { kind: 'patch' as const, patch: started.patch }
+          }
+
+          let dispatched = false
+          try {
+            const frozenSettings =
+              this.host.core.sessions.findSettingsRevision(
+                started.run.sessionId,
+                started.run.settingsRevision,
+              ) ?? session.settings
+            this.host.publishBestEffort(started.patch)
+            dispatched = true
+            void this.host.core.executor.execute(
+              started.run,
+              specialistPrompt,
+              prepared.value.projectDirectory,
+              frozenSettings,
+              prepared.value.executablePaths,
+            )
+            // Atomically transfer our prep slot to `activeExecutions` in the same synchronous turn.
+            releaseSlot()
+          } catch (error) {
+            if (!dispatched) {
+              const message =
+                error instanceof Error ? error.message : 'Specialist execution failed to start.'
+              const failedPatch = this.host.core.conversations.failRun(
+                started.run.id,
+                'runtime_incompatible',
+                message,
+                true,
+              )
+              this.host.publishBestEffort(failedPatch)
+              void this.host.settlePreLaunchFailure({
+                delegation: latest,
+                stage: 'dispatch',
+                runId: started.run.id,
+                diagnosticReason: 'dispatch_failed',
+                declineReason: message,
+                viaQueue: true,
+                swallowPublishError: true,
+              })
+            }
+            throw error
+          }
+          if (started.patch) return { kind: 'patch' as const, patch: started.patch }
+          try {
+            return {
+              kind: 'patch' as const,
+              patch: this.host.core.conversations.metadataPatch(latest.sessionId),
+            }
+          } catch {
+            return { kind: 'patch' as const, patch: undefined }
+          }
+        },
+      )
+      dispatchResult = slotOutcome.admitted ? slotOutcome.value : { kind: 'deferred' }
+    } finally {
+      this.host.dispatchingDelegationIds.delete(delegationId)
+    }
+
+    if (dispatchResult.kind === 'deferred') return undefined
+    if (dispatchResult.kind === 'stopped') {
+      if (this.host.core.disposed) return undefined
+      return this.host.core.conversations.metadataPatch(delegation.sessionId)
+    }
+
+    if (dispatchResult.kind === 'patch') {
+      return dispatchResult.patch
+    }
+
+    if (dispatchResult.kind === 'blocked') {
+      return this.host.settlePreLaunchFailure({
+        delegation: dispatchResult.delegation,
+        stage: 'dispatch',
+        phase: 'blocked',
+        diagnosticReason: dispatchResult.blockReason,
+        declineReason: dispatchResult.blockReason,
+        viaQueue: true,
+        publishFallbackPatch: true,
+      })
+    }
+
+    if (dispatchResult.kind === 'dispatch_error') {
+      return this.host.settlePreLaunchFailure({
+        delegation: dispatchResult.delegation,
+        stage: 'dispatch',
+        diagnosticReason: 'dispatch_failed',
+        declineReason: dispatchResult.reason,
+        viaQueue: true,
+        publishFallbackPatch: true,
+      })
+    }
+
+    const latest = this.host.core.conversations.getRoleDelegation(delegation.id)
+    if (!latest || latest.status !== expectedStatus) {
+      return this.host.core.conversations.metadataPatch(delegation.sessionId)
+    }
+
+    return this.host.settlePreLaunchFailure({
+      delegation: latest,
+      stage: 'dispatch',
+      diagnosticReason:
+        dispatchResult.reason === 'prep_timeout'
+          ? 'prep_timeout'
+          : dispatchResult.reason.startsWith('role_cli_unavailable')
+            ? 'role_cli_unavailable'
+            : dispatchResult.reason.startsWith('handoff_failed')
+              ? 'handoff_failed'
+              : 'dispatch_failed',
+      declineReason: dispatchResult.reason,
+      viaQueue: true,
+      publishFallbackPatch: true,
+    })
+  }
+
+  async resumeLeadAfterDelegation(
+    delegationId: string,
+    attempt = 0,
+    prepRetryCount = 0,
+    inheritedSlot?: PrepSlotHandle,
+  ): Promise<boolean> {
+    if (this.host.core.disposed || this.host.core.gate.nativeQuitSealed()) return false
+    const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
+    if (
+      !delegation ||
+      delegation.resumeClaimedAt !== null ||
+      (delegation.status !== 'completed' &&
+        delegation.status !== 'declined' &&
+        delegation.status !== 'failed')
+    ) {
+      return false
+    }
+    const session = this.host.core.sessions.find(delegation.sessionId)
+    if (!session || session.status === 'archived') return false
+    const leadAgentId = session.settings.lead.agentId
+    if (this.host.isBreakerAutoPaused(delegation.sessionId)) {
+      this.host.recordResumeFailureAndPause(
+        delegation,
+        'loop_breaker_paused',
+        'loop_breaker_paused',
+        leadAgentId,
+      )
+      return true
+    }
+    if (
+      delegation.fanoutBatchId &&
+      this.host.hasOwnFanoutBatchDraining(delegation.sessionId, delegation.fanoutBatchId)
+    ) {
+      // Wait for same-batch siblings still finishing clean process close; deferred release() replays settlement.
+      return false
+    }
+    if (this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId)) {
+      this.host.recordResumeFailureAndPause(
+        delegation,
+        'Resolve the pending native recovery before resuming Lead.',
+        'native_recovery_required',
+        leadAgentId,
+      )
+      return true
+    }
+    const currentTask = this.host.core.conversations.collaboration(delegation.sessionId)
+    const batchIds = delegation.fanoutBatchId
+      ? this.host.core.conversations
+          .listDelegationsForFanoutBatch(delegation.sessionId, delegation.fanoutBatchId)
+          .map((entry) => entry.id)
+      : [delegation.id]
+    const resumingPlanDraft = Boolean(
+      currentTask &&
+      !currentTask.ending &&
+      currentTask.status === 'waiting' &&
+      currentTask.awaitingDelegationId &&
+      batchIds.includes(currentTask.awaitingDelegationId),
+    )
+    const parentAuthForResume = resumingPlanDraft
+      ? this.host.core.conversations.collaborationTurnAuthorization(delegation.parentRunId)
+      : undefined
+    const hasNewerWorkflowInput = Boolean(
+      currentTask &&
+      ((parentAuthForResume !== undefined &&
+        currentTask.inputSequence !== parentAuthForResume.inputSequence) ||
+        this.host.core.conversations.receivedCollaborationInput(delegation.sessionId)?.taskId ===
+          currentTask.id),
+    )
+    if (
+      resumingPlanDraft &&
+      currentTask &&
+      (currentTask.reviewerRebindRequired ||
+        (!currentTask.openMode && currentTask.automation === 'paused') ||
+        hasNewerWorkflowInput)
+    ) {
+      // Yield cleanly via yieldOnly=true (never inserts an orphaned starting run!) before reading
+      // unmaterialized latestUserMessageId in loadCollaborationBasis (S2-F4, S4-F1, V2-F1/V3-F1).
+      this.host.core.conversations.beginDelegationResumeLeadRun({
+        delegationId: delegation.id,
+        yieldOnly: true,
+      })
+      const refreshed = this.host.core.conversations.getRoleDelegation(delegation.id)
+      if (!refreshed || refreshed.resumeClaimedAt !== null) {
+        if (!this.host.core.disposed) {
+          this.host.core.publish(this.host.core.conversations.metadataPatch(delegation.sessionId))
+        }
+        return true
+      }
+    }
+
+    // Perform ALL async preparation AND the synchronous `beginDelegationResumeLeadRun` + `execute()`
+    // handoff inside one continuous global slot so capacity is never exceeded or dropped between prep and run.
+    let resumeOutcome:
+      | { readonly kind: 'done' }
+      | { readonly kind: 'deferred' }
+      | { readonly kind: 'cli_switched'; readonly nextLeadAgentId: RuntimeAgentId }
+      | { readonly kind: 'prep_error'; readonly reason: string }
+    const slotResult = await this.host.withPrepSlot(
+      delegation.sessionId,
+      this.host.delegationPrepTimeoutMs(session, leadAgentId),
+      { identity: `delegation:${delegation.id}:resume`, inheritedSlot },
+      async (prepSignal, releaseSlot) => {
+        const prepStep = await this.host.prepareSessionWithinSlot(
+          delegation.sessionId,
+          leadAgentId,
+          prepSignal,
+          'Lead resume preparation timed out.',
+          'Lead session preparation failed.',
+        )
+        if (prepStep.kind === 'cancelled') return { kind: 'done' as const }
+        if (prepStep.kind === 'prep_error') return prepStep
+        const prepared = { ok: true as const, value: prepStep.value }
+
+        const specialistRun = delegation.specialistRunId
+          ? this.host.core.conversations.findRun(delegation.specialistRunId)
+          : undefined
+        let workspaceChanges: AgentDelegationResolution['workspaceChanges']
+        if (specialistRun?.workspaceChanges) {
+          let files: NonNullable<AgentDelegationResolution['workspaceChanges']>['files'] = []
+          if (specialistRun.workspaceChanges.fileCount > 0) {
+            try {
+              const pageResult = await this.host.core.readWorkspaceChanges({
+                changeSetId: specialistRun.workspaceChanges.id,
+              })
+              if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
+              if (pageResult.ok) {
+                files = pageResult.value.files.slice(0, MAX_RESOLUTION_FILES).map((file) => ({
+                  path: file.path,
+                  kind: file.kind,
+                  additions: file.additions,
+                  deletions: file.deletions,
+                }))
+              }
+            } catch {
+              if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
+              // Non-fatal: resolution still carries file counts even if diff page read failed.
+            }
+          }
+          workspaceChanges = {
+            fileCount: specialistRun.workspaceChanges.fileCount,
+            additions: specialistRun.workspaceChanges.additions,
+            deletions: specialistRun.workspaceChanges.deletions,
+            files,
+          }
+        }
+
+        let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
+        try {
+          handoff = await this.host.core.collectHandoff(
+            delegation.sessionId,
+            leadAgentId,
+            prepSignal,
+            undefined,
+            undefined,
+            resumingPlanDraft,
+            LEAD_ROLE_ID,
+            'persistent',
+          )
+        } catch (error) {
+          if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
+          return {
+            kind: 'prep_error' as const,
+            reason:
+              prepSignal.reason === this.host.prepTimeoutReason
+                ? 'Lead handoff preparation timed out.'
+                : error instanceof Error
+                  ? error.message
+                  : 'Lead handoff preparation failed.',
+          }
+        }
+
+        let collaborationBasis: AgentPromptEnvelope['collaborationBasis']
+        if (resumingPlanDraft && currentTask) {
+          try {
+            collaborationBasis = await this.host.core.sendAndSteer.collaborationBasis(
+              currentTask,
+              delegation.rootUserMessageId,
+              prepSignal,
+            )
+          } catch (error) {
+            if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
+            return {
+              kind: 'prep_error' as const,
+              reason:
+                prepSignal.reason === this.host.prepTimeoutReason
+                  ? 'Plan basis preparation timed out.'
+                  : error instanceof Error
+                    ? error.message
+                    : 'Plan basis preparation failed.',
+            }
+          }
+        }
+
+        if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
+        if (prepSignal.aborted) {
+          return { kind: 'prep_error' as const, reason: 'Lead resume preparation timed out.' }
+        }
+
+        // Synchronous verification, transaction commit & slot handoff into `activeExecutions`.
+        const latestSession = this.host.core.sessions.find(delegation.sessionId)
+        if (
+          latestSession &&
+          latestSession.status !== 'archived' &&
+          latestSession.settings.lead.agentId !== leadAgentId
+        ) {
+          return {
+            kind: 'cli_switched' as const,
+            nextLeadAgentId: latestSession.settings.lead.agentId,
+          }
+        }
+        if (
+          delegation.fanoutBatchId &&
+          this.host.hasOwnFanoutBatchDraining(delegation.sessionId, delegation.fanoutBatchId)
+        ) {
+          return { kind: 'done' as const }
+        }
+        if (this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId)) {
+          this.host.recordResumeFailureAndPause(
+            delegation,
+            'native_recovery_required',
+            'native_recovery_required',
+          )
+          return { kind: 'done' as const }
+        }
+        if (this.host.hasBackgroundWorkBlockingDelegation(delegation.sessionId)) {
+          this.host.recordResumeFailureAndPause(
+            delegation,
+            'background_work_active',
+            'background_work_active',
+          )
+          return { kind: 'done' as const }
+        }
+        // Re-check LoopBreaker auto-pause synchronously right before committing the Lead Run so
+        // enabling auto-pause during prepareSession/collectHandoff or an earlier batch pause
+        // cleared by a sibling compaction cannot bypass the final gate.
+        const resumePauseKey = this.host.retryResumeKey(delegation.sessionId, delegation)
+        if (this.host.isDelegationBreakerPaused(delegation)) {
+          const alreadyTracked = this.host.breakerPauses.isBatchPaused(resumePauseKey)
+          this.host.breakerPauses.markBatchPaused(resumePauseKey)
+          this.host.recordResumeFailureAndPause(
+            delegation,
+            'loop_breaker_paused',
+            'loop_breaker_paused',
+            undefined,
+            { captureBreakerSignature: !alreadyTracked },
+          )
+          return { kind: 'done' as const }
+        }
+
+        let resumed: ReturnType<
+          ConversationRuntimeCore['conversations']['beginDelegationResumeLeadRun']
+        >
+        try {
+          resumed = this.host.core.conversations.beginDelegationResumeLeadRun({
+            delegationId: delegation.id,
+            handoffSourceRefs: handoff.sourceRefs,
+          })
+        } catch (error) {
+          const reason =
+            error instanceof Error ? error.message : 'Lead resume could not be started.'
+          const refreshed = this.host.core.conversations.getRoleDelegation(delegation.id)
+          if (refreshed?.resumeLeadRunId) {
+            if (
+              this.host.tryRevertUnstartedResumeLeadRun({
+                sessionId: delegation.sessionId,
+                runId: refreshed.resumeLeadRunId,
+                delegationId: delegation.id,
+                reason,
+              })
+            ) {
+              return { kind: 'done' as const }
+            }
+            this.host.core.publish(
+              this.host.core.conversations.failRun(
+                refreshed.resumeLeadRunId,
+                'runtime_incompatible',
+                reason,
+                true,
+              ),
+            )
+            const taskAfter = this.host.core.conversations.collaboration(delegation.sessionId)
+            if (taskAfter?.runId === refreshed.resumeLeadRunId) {
+              this.host.core.conversations.finishCollaboration(
+                refreshed.resumeLeadRunId,
+                false,
+                reason,
+              )
+              this.host.core.publish(
+                this.host.core.conversations.metadataPatch(delegation.sessionId),
+              )
+            }
+            return { kind: 'done' as const }
+          }
+          this.host.recordResumeFailureAndPause(delegation, reason, 'resume_failed')
+          return { kind: 'done' as const }
+        }
+        if (!resumed) {
+          if (!this.host.core.disposed && resumingPlanDraft) {
+            this.host.core.publish(this.host.core.conversations.metadataPatch(delegation.sessionId))
+          }
+          return { kind: 'done' as const }
+        }
+
+        const {
+          run,
+          patch,
+          reportRef,
+          batchDelegations,
+          collaboration,
+          collaborationAuthorization,
+        } = resumed
+        const settledDelegation = resumed.delegation
+        let handedOffToExecutor = false
+        try {
+          const quota = this.host.core.conversations.countRootDelegationUsage(
+            settledDelegation.sessionId,
+            settledDelegation.rootUserMessageId,
+          )
+          const microLedger = this.host.core.conversations.buildDelegationMicroLedger(
+            settledDelegation.sessionId,
+            settledDelegation.rootUserMessageId,
+          )
+          const frozenSettings =
+            this.host.core.sessions.findSettingsRevision(run.sessionId, run.settingsRevision) ??
+            prepared.value.session.settings
+          const activeRoles = resolveActiveRoles(frozenSettings.roles)
+          const leadIsReadOnly = run.roleCapability === 'read_only'
+          const isPlanningStage =
+            (collaborationAuthorization?.stage ?? collaboration?.stage) === 'plan'
+          const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
+            leadReadOnly: leadIsReadOnly,
+            readOnlyOnly: isPlanningStage,
+          })
+          const { resolutions, resolution, resumeInstruction } = buildLeadResumePromptPayload({
+            settledDelegation,
+            reportRef,
+            batchDelegations,
+            workspaceChanges,
+            microLedger,
+            quota,
+            leadIsReadOnly,
+          })
+
+          const leadPrompt = this.host.core.contextBroker.buildPromptEnvelope({
+            sessionId: settledDelegation.sessionId,
+            message: {
+              id: settledDelegation.rootUserMessageId,
+              content: resumeInstruction,
+            },
+            comments: [],
+            handoff,
+            suppressSkillInvocation: true,
+          })
+          leadPrompt.targetAgentId = run.agentId
+          if (compactRoster) leadPrompt.compactRoster = compactRoster
+          leadPrompt.delegationResolution = resolution
+          if (resolutions.length > 1) leadPrompt.delegationResolutions = resolutions
+          if (collaboration) leadPrompt.collaboration = collaboration
+          if (collaborationAuthorization) {
+            leadPrompt.collaborationAuthorization = collaborationAuthorization
+          }
+          if (collaboration && collaborationBasis) {
+            leadPrompt.collaborationBasis = collaborationBasis
+          }
+
+          this.host.core.publish(patch)
+          handedOffToExecutor = true
+          void this.host.core.executor.execute(
+            run,
+            leadPrompt,
+            prepared.value.projectDirectory,
+            frozenSettings,
+            prepared.value.executablePaths,
+          )
+          // Atomically hand off prep slot to `activeExecutions` in the same synchronous tick.
+          releaseSlot()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Lead resume failed to launch.'
+          if (
+            !handedOffToExecutor &&
+            this.host.tryRevertUnstartedResumeLeadRun({
+              sessionId: run.sessionId,
+              runId: run.id,
+              delegationId: settledDelegation.id,
+              reason: message,
+            })
+          ) {
+            return { kind: 'done' as const }
+          }
+          try {
+            this.host.core.publish(
+              this.host.core.conversations.failRun(run.id, 'runtime_incompatible', message, true),
+            )
+            if (collaboration) {
+              this.host.core.conversations.finishCollaboration(run.id, false, message)
+              this.host.core.publish(this.host.core.conversations.metadataPatch(run.sessionId))
+            }
+          } catch {
+            // Best-effort live projection publish after durable failure settlement.
+          }
+        }
+        return { kind: 'done' as const }
+      },
+    )
+    resumeOutcome = slotResult.admitted ? slotResult.value : { kind: 'deferred' }
+
+    if (resumeOutcome.kind === 'deferred') return false
+    if (resumeOutcome.kind === 'done') return true
+
+    // Release any inherited slot before recursing/sleeping on CLI switch or transient prep error.
+    inheritedSlot?.release()
+
+    // Retry cleanly if Lead CLI switched mid-prep (either detected in-slot or during a failed prep).
+    const latestSession = this.host.core.sessions.find(delegation.sessionId)
+    const switchedLeadAgentId =
+      resumeOutcome.kind === 'cli_switched'
+        ? resumeOutcome.nextLeadAgentId
+        : latestSession &&
+            latestSession.status !== 'archived' &&
+            latestSession.settings.lead.agentId !== leadAgentId
+          ? latestSession.settings.lead.agentId
+          : undefined
+    if (switchedLeadAgentId) {
+      if (attempt < 3) {
+        return await this.resumeLeadAfterDelegation(delegationId, attempt + 1, prepRetryCount)
+      }
+      this.host.recordResumeFailureAndPause(
+        delegation,
+        'Lead settings changed repeatedly while resuming after delegation.',
+        'settings_changed',
+        switchedLeadAgentId,
+      )
+      return true
+    }
+    if (resumeOutcome.kind !== 'prep_error') return true
+
+    const diagnosticReason = resumeOutcome.reason.includes('timed out')
+      ? 'prep_timeout'
+      : resumeOutcome.reason.includes('handoff')
+        ? 'handoff_failed'
+        : 'resume_failed'
+    if (
+      prepRetryCount === 0 &&
+      !this.host.core.disposed &&
+      !this.host.core.gate.nativeQuitSealed()
+    ) {
+      const current = this.host.core.conversations.getRoleDelegation(delegation.id)
+      const canRetry =
+        current &&
+        current.resumeClaimedAt === null &&
+        !current.resumeLeadRunId &&
+        (current.status === 'completed' ||
+          current.status === 'declined' ||
+          current.status === 'failed') &&
+        !this.host.core.activeExecutions.has(delegation.sessionId) &&
+        !this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId) &&
+        !this.host.isDelegationBreakerPaused(current)
+      if (canRetry) {
+        this.host.recordDelegationDiagnostic({
+          phase: 'started',
+          level: 'info',
+          sessionId: delegation.sessionId,
+          runId: delegation.specialistRunId ?? delegation.parentRunId,
+          delegationId: delegation.id,
+          agentId: leadAgentId,
+          stage: 'retry_resume',
+          reason: diagnosticReason,
+        })
+        const waited = await this.host.waitForResumeRetryDelay(delegation.sessionId)
+        if (!waited) return false
+        return await this.resumeLeadAfterDelegation(delegationId, attempt, prepRetryCount + 1)
+      }
+    }
+    this.host.recordResumeFailureAndPause(
+      delegation,
+      resumeOutcome.reason,
+      diagnosticReason,
+      leadAgentId,
+    )
+    return true
+  }
+}

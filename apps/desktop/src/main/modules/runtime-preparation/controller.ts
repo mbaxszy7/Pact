@@ -26,6 +26,7 @@ class ElectronRuntimePreparationController implements RuntimePreparationControll
     private readonly nativeDialog: Dialog,
     private readonly platform: NodeJS.Platform,
     private readonly getLocale: () => SupportedUiLocale = () => 'en',
+    private readonly localUtilityClient: UtilityProcessClient = utilityClient,
   ) {}
 
   load(input?: RuntimePreparationGetInput): Promise<RpcResult<RuntimePreparation>> {
@@ -41,9 +42,12 @@ class ElectronRuntimePreparationController implements RuntimePreparationControll
       ? await this.nativeDialog.showOpenDialog(owner, options)
       : await this.nativeDialog.showOpenDialog(options)
     const executablePath = selection.filePaths.at(0)
+    // Native executable selection and its cancel reload ALWAYS target the local Utility client
+    // so switching another window to a remote host while the dialog is open can never write a
+    // remote readiness snapshot into Renderer's local query cache.
     return executablePath && !selection.canceled
-      ? this.utilityClient.updateRuntimeExecutablePath({ agentId, executablePath })
-      : this.load()
+      ? this.localUtilityClient.updateRuntimeExecutablePath({ agentId, executablePath })
+      : this.localUtilityClient.getRuntimePreparation()
   }
 
   private executableDialogOptions(agentId: RuntimeAgentId): OpenDialogOptions {
@@ -63,6 +67,13 @@ export function createRuntimePreparationController(
   nativeDialog: Dialog = dialog,
   platform: NodeJS.Platform = process.platform,
   getLocale: () => SupportedUiLocale = () => 'en',
+  localUtilityClient: UtilityProcessClient = utilityClient,
 ): RuntimePreparationController {
-  return new ElectronRuntimePreparationController(utilityClient, nativeDialog, platform, getLocale)
+  return new ElectronRuntimePreparationController(
+    utilityClient,
+    nativeDialog,
+    platform,
+    getLocale,
+    localUtilityClient,
+  )
 }

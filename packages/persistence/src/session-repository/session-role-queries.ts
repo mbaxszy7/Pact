@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, ne } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -488,13 +488,37 @@ export function applySessionRoleReconciliationTx(
         status !== 'complete' &&
         !ending
       ) {
-        delete nextState.awaitingDelegationId
-        nextState.status = 'waiting'
-        nextState.nextStage = 'plan'
-        nextState.automation = 'paused'
-        nextState.pauseReason = 'user'
-        nextState.notice =
-          'The requested role changed before delegation started. Continue planning when ready.'
+        const cancelledAnchor = transaction
+          .select({ fanoutBatchId: roleDelegations.fanoutBatchId })
+          .from(roleDelegations)
+          .where(eq(roleDelegations.id, awaitingDelegationId))
+          .get()
+        const remainingSibling = cancelledAnchor?.fanoutBatchId
+          ? transaction
+              .select({ id: roleDelegations.id })
+              .from(roleDelegations)
+              .where(
+                and(
+                  eq(roleDelegations.sessionId, sessionId),
+                  eq(roleDelegations.fanoutBatchId, cancelledAnchor.fanoutBatchId),
+                  ne(roleDelegations.status, 'cancelled'),
+                ),
+              )
+              .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+              .limit(1)
+              .get()
+          : undefined
+        if (remainingSibling) {
+          nextState.awaitingDelegationId = remainingSibling.id
+        } else {
+          delete nextState.awaitingDelegationId
+          nextState.status = 'waiting'
+          nextState.nextStage = 'plan'
+          nextState.automation = 'paused'
+          nextState.pauseReason = 'user'
+          nextState.notice =
+            'The requested role changed before delegation started. Continue planning when ready.'
+        }
         taskMutated = true
       }
 

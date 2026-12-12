@@ -46,6 +46,13 @@ import {
 import { FrozenSourceReader } from '../frozen-source-reader'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { RunOutputArchiver, type CompletedNativeReceipt } from '../run-output-archiver'
+import {
+  captureReadOnlyGitSnapshot,
+  diffReadOnlyGitSnapshots,
+  type ReadOnlyGitAuditOutcome,
+  type ReadOnlyGitSnapshotResult,
+} from './read-only-dirty-check'
+import { categorizeSuggestedPaths } from './role-delegation-prompt'
 
 /**
  * Autonomous coordinator owning Run lifecycle execution, single-writer output archiving
@@ -56,8 +63,113 @@ export class RunExecutor {
     string,
     { sessionId: string; promise: Promise<void> }
   >()
+  private readonly readOnlyGitSnapshots = new Map<
+    string,
+    { readonly cwd: string; readonly baseline: ReadOnlyGitSnapshotResult }
+  >()
+  private readonly settledReadOnlyGitAudits = new Map<string, ReadOnlyGitAuditOutcome>()
 
   constructor(private readonly core: ConversationRuntimeCore) {}
+
+  consumeReadOnlyGitAudit(runId: string): ReadOnlyGitAuditOutcome | undefined {
+    const audit = this.settledReadOnlyGitAudits.get(runId)
+    if (audit) this.settledReadOnlyGitAudits.delete(runId)
+    return audit
+  }
+
+  private async finalizeReadOnlyGitSnapshot(run: AgentRun): Promise<void> {
+    const entry = this.readOnlyGitSnapshots.get(run.id)
+    if (!entry) return
+    this.readOnlyGitSnapshots.delete(run.id)
+    if (this.core.disposed) return
+    let audit: ReadOnlyGitAuditOutcome
+    if (entry.baseline.status === 'unavailable') {
+      audit = { status: 'unavailable', reason: entry.baseline.reason, stage: 'baseline' }
+    } else {
+      const after = await captureReadOnlyGitSnapshot(entry.cwd).catch(
+        (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+      )
+      if (this.core.disposed) return
+      audit =
+        after.status === 'unavailable'
+          ? { status: 'unavailable', reason: after.reason, stage: 'final' }
+          : diffReadOnlyGitSnapshots(entry.baseline.snapshot, after.snapshot)
+    }
+    if (audit.status === 'clean') {
+      const liveRun = this.core.conversations.findRun(run.id)
+      if (liveRun?.nativeEffectsState === 'unknown' || liveRun?.nativeEffectsState === 'pending') {
+        audit = {
+          status: 'unavailable',
+          reason:
+            liveRun.nativeEffectsState === 'unknown'
+              ? 'native_effects_unknown'
+              : 'native_effects_pending',
+          stage: 'final',
+        }
+      } else {
+        const cleanPatch = this.core.conversations.recordReadOnlyGitAuditResult({
+          sessionId: run.sessionId,
+          runId: run.id,
+          outcome: { status: 'clean' },
+          delegationId: run.delegationId ?? undefined,
+        })
+        if (cleanPatch && !this.core.disposed) this.core.publish(cleanPatch)
+        return
+      }
+    }
+    // Always persist the terminal audit result durably BEFORE handing off in memory so
+    // workspaceChanges.finish() failures or Utility restarts never lose modified paths or
+    // audit_unavailable facts. On `modified`, `recordReadOnlyGitAuditResult` atomically writes
+    // the delegation path projection OR direct `run.readonly_workspace_modified` event in the
+    // exact same SQLite transaction.
+    const persistedAuditPatch = this.core.conversations.recordReadOnlyGitAuditResult({
+      sessionId: run.sessionId,
+      runId: run.id,
+      outcome:
+        audit.status === 'modified'
+          ? {
+              status: 'modified',
+              paths: audit.diff.paths,
+              pathHashes: audit.diff.pathHashes,
+              totalCount: audit.diff.totalCount,
+              ...(audit.diff.auditGapReason ? { auditGapReason: audit.diff.auditGapReason } : {}),
+            }
+          : { status: 'unavailable', reason: audit.reason, stage: audit.stage },
+      delegationId: run.delegationId ?? undefined,
+    })
+    if (persistedAuditPatch && !this.core.disposed) this.core.publish(persistedAuditPatch)
+    if (run.delegationId && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID) {
+      const delegation = this.core.conversations.getRoleDelegation(run.delegationId)
+      if (delegation?.status === 'cancelled') {
+        if (audit.status === 'unavailable') {
+          const patch = this.core.conversations.recordReadOnlyGitAuditUnavailable({
+            sessionId: run.sessionId,
+            runId: run.id,
+            reason: audit.reason,
+            stage: audit.stage,
+            delegationId: run.delegationId,
+          })
+          if (patch && !this.core.disposed) this.core.publish(patch)
+        }
+        return
+      }
+      if (this.settledReadOnlyGitAudits.size >= 64) {
+        const oldest = this.settledReadOnlyGitAudits.keys().next().value
+        if (oldest !== undefined) this.settledReadOnlyGitAudits.delete(oldest)
+      }
+      this.settledReadOnlyGitAudits.set(run.id, audit)
+      return
+    }
+    if (audit.status === 'unavailable') {
+      const patch = this.core.conversations.recordReadOnlyGitAuditUnavailable({
+        sessionId: run.sessionId,
+        runId: run.id,
+        reason: audit.reason,
+        stage: audit.stage,
+      })
+      if (patch && !this.core.disposed) this.core.publish(patch)
+    }
+  }
 
   finalizingPromisesForCheckout(
     matchesSession: (sessionId: string) => boolean,
@@ -188,6 +300,7 @@ export class RunExecutor {
           if (settled) this.core.publish(settled)
           if (drainError !== undefined) throw drainError
         } finally {
+          this.settleUnstartedAutoPausedRun(execution, run)
           execution.streamBuffer?.dispose()
           execution.streamBuffer = undefined
           const finished = this.core.conversations.findRun(execution.run.id)
@@ -236,18 +349,20 @@ export class RunExecutor {
               .catch(() => undefined)
           }
           if (!this.core.disposed && finished) {
-            if (workspaceFinalizeError !== undefined) {
+            const effectiveWorkspaceError =
+              workspaceFinalizeError ?? execution.deferredWorkspaceFinalizeError
+            if (effectiveWorkspaceError !== undefined) {
               this.core.delegations.settleAfterWorkspaceRecordFailure(
                 finished,
-                workspaceFinalizeError instanceof Error
-                  ? workspaceFinalizeError.message
+                effectiveWorkspaceError instanceof Error
+                  ? effectiveWorkspaceError.message
                   : 'Workspace changes could not be recorded.',
               )
             } else {
               this.core.delegations.onRunSettled(finished)
             }
             const hasDeferredBackgroundWork = this.core.nativeObservations.has(execution.run.id)
-            if (!hasDeferredBackgroundWork && workspaceFinalizeError === undefined) {
+            if (!hasDeferredBackgroundWork && effectiveWorkspaceError === undefined) {
               this.core.sessionControlTools.onChildRunSettled(finished)
             }
           }
@@ -344,6 +459,7 @@ export class RunExecutor {
       return Promise.resolve()
     }
     const task = (async () => {
+      await this.finalizeReadOnlyGitSnapshot(run)
       const summary = await this.core.workspaceChanges?.finish(runId)
       if (this.core.disposed) return
       if (
@@ -447,6 +563,29 @@ export class RunExecutor {
     if (patch) this.core.publish(patch)
   }
 
+  private settleUnstartedAutoPausedRun(execution: ActiveExecution, run: AgentRun): void {
+    if (
+      this.core.disposed ||
+      !execution.autoPausedByBreaker ||
+      execution.cancelledByUser ||
+      execution.enteredNativeAdapter
+    ) {
+      return
+    }
+    const live = this.core.conversations.findRun(run.id)
+    if (!live || !['starting', 'running', 'recovering'].includes(live.status)) return
+    this.core.publish(
+      this.core.conversations.failRun(
+        run.id,
+        'transient_transport',
+        'Loop breaker paused this execution before native dispatch.',
+        true,
+        { userStopped: false },
+      ),
+    )
+    this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'not_dispatched'))
+  }
+
   ownsExecution(execution: ActiveExecution, runId: string): boolean {
     return (
       !this.core.disposed &&
@@ -536,13 +675,24 @@ export class RunExecutor {
           )
         }
       }
-      if (!this.ownsExecution(execution, run.id)) return
+      if (!this.ownsExecution(execution, run.id)) {
+        this.settleUnstartedAutoPausedRun(execution, run)
+        return
+      }
       this.retireChangedSourceGrants(run.sessionId, run.agentId)
       if (this.core.nativeObservations.size >= 40 && !this.core.nativeObservations.has(run.id)) {
         throw new NativeCapacityError('Native observation capacity is occupied.')
       }
     } catch (error) {
       if (this.core.disposed) return
+      if (
+        execution.autoPausedByBreaker &&
+        !execution.cancelledByUser &&
+        !execution.enteredNativeAdapter
+      ) {
+        this.settleUnstartedAutoPausedRun(execution, run)
+        return
+      }
       const saved = this.core.conversations.findRun(run.id)
       if (
         isUserStopCancellationError(error, signal, execution.cancelledByUser) &&
@@ -850,34 +1000,54 @@ export class RunExecutor {
       owner.sourceReader?.retire()
       this.core.recovery.clearBackgroundStop(owner)
       this.core.nativeObservations.delete(run.id)
-      const isDeferredBackgroundRelease = !this.core.activeExecutions.has(run.sessionId)
+      if (!run.delegationId) {
+        this.core.clearRunPermissionDeniedCount(run.id)
+      }
       void this.finalizeWorkspaceChanges(run.id).then(
         () => {
-          if (
-            !isDeferredBackgroundRelease ||
-            this.core.disposed ||
-            this.core.activeExecutions.has(run.sessionId)
-          ) {
+          if (this.core.disposed) {
             return undefined
           }
+          const isDeferredBackgroundRelease = !this.core.activeExecutions.getByRunId(run.id)
+          if (!isDeferredBackgroundRelease) {
+            return undefined
+          }
+          if (run.fanoutBatchId) {
+            void this.core
+              .evictIdleAdaptersForSessions(new Set([run.sessionId]))
+              .catch(() => undefined)
+          }
+          const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
           const settledRun = this.core.conversations.findRun(run.id)
           if (settledRun) {
-            this.core.sessionControlTools.onChildRunSettled(settledRun)
-            this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(settledRun.sessionId)
-            this.core.delegations.onRunSettled(settledRun)
+            if (!sessionHasActiveRuns) {
+              this.core.sessionControlTools.onChildRunSettled(settledRun)
+              this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(settledRun.sessionId)
+            }
+            if (
+              !sessionHasActiveRuns ||
+              Boolean(settledRun.delegationId || settledRun.fanoutBatchId)
+            ) {
+              this.core.delegations.onRunSettled(settledRun)
+            }
           }
           return undefined
         },
         (error: unknown) => {
-          if (
-            !isDeferredBackgroundRelease ||
-            this.core.disposed ||
-            this.core.activeExecutions.has(run.sessionId)
-          ) {
+          if (this.core.disposed) {
             return undefined
           }
+          const activeExecution = this.core.activeExecutions.getByRunId(run.id)
+          if (activeExecution) {
+            activeExecution.deferredWorkspaceFinalizeError = error
+            return undefined
+          }
+          const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
           const settledRun = this.core.conversations.findRun(run.id)
-          if (settledRun) {
+          if (
+            settledRun &&
+            (!sessionHasActiveRuns || Boolean(settledRun.delegationId || settledRun.fanoutBatchId))
+          ) {
             this.core.delegations.settleAfterWorkspaceRecordFailure(
               settledRun,
               error instanceof Error ? error.message : 'Workspace changes could not be recorded.',
@@ -1055,6 +1225,39 @@ export class RunExecutor {
       const effectiveSpeed = run.speed ?? resolvedRoleConfig.speed
 
       const isSideChat = Boolean(runSession?.parentSessionId)
+      const isDirectFrozenWorkflow = collaborationReadOnly(
+        promptEnvelope.collaboration,
+        promptEnvelope.collaborationAuthorization,
+      )
+      const isClarificationLeadMicroTurn = Boolean(
+        run.delegationId && effectiveRoleId === LEAD_ROLE_ID,
+      )
+      const isDelegatedFromFrozenWorkflow = (() => {
+        if (!run.delegationId || isClarificationLeadMicroTurn) return false
+        const delegation = this.core.conversations.getRoleDelegation(run.delegationId)
+        if (!delegation) return false
+        const parentAuth = this.core.conversations.collaborationTurnAuthorization(
+          delegation.parentRunId,
+        )
+        if (!parentAuth) return false
+        if (parentAuth.replyIntentBasis?.kind === 'ask_only') return true
+        return !['implement', 'repair', 'collaborate'].includes(parentAuth.stage)
+      })()
+      const strictFrozenReadOnly =
+        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
+        isDirectFrozenWorkflow ||
+        isClarificationLeadMicroTurn ||
+        isDelegatedFromFrozenWorkflow
+      const directRoleReadOnlyReminder =
+        effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId
+          ? 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
+          : undefined
+      const effectiveRoleInstructions = [
+        resolvedRoleConfig.instructions?.trim(),
+        directRoleReadOnlyReminder,
+      ]
+        .filter((part): part is string => Boolean(part))
+        .join('\n\n')
       execution.promptEnvelope = promptEnvelope
       adapter.preflightPrompt?.({
         runId: run.id,
@@ -1065,11 +1268,10 @@ export class RunExecutor {
         roleCapability: effectiveRoleCapability,
         rolePersistence: effectiveRolePersistence,
         turnWriteAccess: effectiveTurnWriteAccess,
+        strictFrozenReadOnly,
         subagentDepth: effectiveSubagentDepth,
         ...(run.delegationId ? { delegationId: run.delegationId } : {}),
-        ...(resolvedRoleConfig.instructions
-          ? { roleInstructions: resolvedRoleConfig.instructions }
-          : {}),
+        ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
         cwd,
         promptEnvelope,
         ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
@@ -1095,6 +1297,54 @@ export class RunExecutor {
         )
       }
       promptEnvelope.targetAgentId = run.agentId
+
+      const leadDelegationPolicy = resolveLeadDelegationPolicy({
+        roleId: run.roleId ?? LEAD_ROLE_ID,
+        subagentDepth: run.delegationId ? 1 : 0,
+        isSideChat,
+        stage:
+          promptEnvelope.collaborationAuthorization?.stage ?? promptEnvelope.collaboration?.stage,
+        openMode: promptEnvelope.collaboration
+          ? isCollaborationOpenMode(promptEnvelope.collaboration)
+          : undefined,
+        replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
+        isReviewCommand: collaborationReviewMode(
+          promptEnvelope.collaboration,
+          promptEnvelope.collaborationAuthorization,
+        ),
+      })
+      const forbidWriteRolesForLead = leadDelegationPolicy === 'read_only_only'
+      const attachDroppedSuggestedPaths = <T extends { readonly ok: boolean }>(
+        result: T,
+        suggestedPaths?: readonly string[],
+      ): T => {
+        if (!result.ok || !suggestedPaths?.length) return result
+        const droppedPaths = categorizeSuggestedPaths(cwd, suggestedPaths, {
+          allowTmpdir: !strictFrozenReadOnly,
+        }).droppedPaths
+        return droppedPaths.length > 0 ? { ...result, droppedPaths } : result
+      }
+      const toDelegationPayload = (req: {
+        readonly roleSlug: string
+        readonly goal: string
+        readonly doneCriteria: string
+        readonly brief?: string | undefined
+        readonly contextRefs?: readonly string[] | undefined
+        readonly suggestedPaths?: readonly string[] | undefined
+        readonly contextMode?: 'clean_brief' | 'incremental_handoff' | undefined
+      }) => ({
+        sessionId: run.sessionId,
+        parentRunId: run.id,
+        rootUserMessageId: run.userMessageId,
+        roleSlug: req.roleSlug,
+        goal: req.goal,
+        doneCriteria: req.doneCriteria,
+        ...(req.brief !== undefined ? { brief: req.brief } : {}),
+        contextRefs: req.contextRefs,
+        suggestedPaths: req.suggestedPaths,
+        ...(req.contextMode ? { contextMode: req.contextMode } : {}),
+        forbidWriteRoles: forbidWriteRolesForLead,
+      })
 
       const host: RunExecutionHost = {
         lifecycle: {
@@ -1421,6 +1671,11 @@ export class RunExecutor {
             )
             if (effectiveState === 'unknown') {
               this.core.workspaceChanges?.observeUncertainEffects(run.id)
+              const cancelledPatch = this.core.conversations.cancelUnstartedDelegationsForParentRun(
+                run.id,
+                'background_effects_uncertain',
+              )
+              if (cancelledPatch) this.core.publish(cancelledPatch)
               const queued = this.core.conversations.receivedCollaborationInput(run.sessionId)
               if (
                 queued &&
@@ -1493,103 +1748,105 @@ export class RunExecutor {
           recordInputResult: (outcome) => {
             if (stillOwned()) this.core.conversations.recordWorkflowInputResult(run.id, outcome)
           },
-          validateDelegation: (() => {
-            const leadDelegationPolicy = resolveLeadDelegationPolicy({
-              roleId: run.roleId ?? LEAD_ROLE_ID,
-              subagentDepth: run.delegationId ? 1 : 0,
-              isSideChat,
-              stage:
-                promptEnvelope.collaborationAuthorization?.stage ??
-                promptEnvelope.collaboration?.stage,
-              openMode: promptEnvelope.collaboration
-                ? isCollaborationOpenMode(promptEnvelope.collaboration)
-                : undefined,
-              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
-              isReviewCommand: collaborationReviewMode(
-                promptEnvelope.collaboration,
-                promptEnvelope.collaborationAuthorization,
-              ),
-            })
-            if (leadDelegationPolicy === 'none') return undefined
-            const forbidWriteRoles = leadDelegationPolicy === 'read_only_only'
-            return (
-              req: Parameters<
-                NonNullable<NonNullable<RunExecutionHost['workflow']>['validateDelegation']>
-              >[0],
-            ) => {
-              if (!stillOwned()) {
-                return {
-                  ok: false as const,
-                  code: 'unauthorized_caller' as const,
-                  message: 'This delegation request belongs to a retired Lead turn.',
-                  nextStep: 'Finish this turn without delegating.',
-                }
-              }
-              return this.core.conversations.validateRoleDelegation({
-                sessionId: run.sessionId,
-                parentRunId: run.id,
-                rootUserMessageId: run.userMessageId,
-                roleSlug: req.roleSlug,
-                goal: req.goal,
-                doneCriteria: req.doneCriteria,
-                contextRefs: req.contextRefs,
-                suggestedPaths: req.suggestedPaths,
-                ...(req.contextMode ? { contextMode: req.contextMode } : {}),
-                forbidWriteRoles,
-              })
-            }
-          })(),
-          enqueueDelegation: (() => {
-            const leadDelegationPolicy = resolveLeadDelegationPolicy({
-              roleId: run.roleId ?? LEAD_ROLE_ID,
-              subagentDepth: run.delegationId ? 1 : 0,
-              isSideChat,
-              stage:
-                promptEnvelope.collaborationAuthorization?.stage ??
-                promptEnvelope.collaboration?.stage,
-              openMode: promptEnvelope.collaboration
-                ? isCollaborationOpenMode(promptEnvelope.collaboration)
-                : undefined,
-              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
-              isReviewCommand: collaborationReviewMode(
-                promptEnvelope.collaboration,
-                promptEnvelope.collaborationAuthorization,
-              ),
-            })
-            if (leadDelegationPolicy === 'none') return undefined
-            const forbidWriteRoles = leadDelegationPolicy === 'read_only_only'
-            return (
-              req: Parameters<
-                NonNullable<NonNullable<RunExecutionHost['workflow']>['enqueueDelegation']>
-              >[0],
-            ) => {
-              if (!stillOwned()) {
-                return {
-                  ok: false as const,
-                  code: 'unauthorized_caller' as const,
-                  message: 'This delegation request belongs to a retired Lead turn.',
-                  nextStep: 'Finish this turn without delegating.',
-                }
-              }
-              return this.core.conversations.enqueueRoleDelegation({
-                sessionId: run.sessionId,
-                parentRunId: run.id,
-                rootUserMessageId: run.userMessageId,
-                nativeCallId: req.nativeCallId,
-                roleSlug: req.roleSlug,
-                goal: req.goal,
-                doneCriteria: req.doneCriteria,
-                contextRefs: req.contextRefs,
-                suggestedPaths: req.suggestedPaths,
-                ...(req.contextMode ? { contextMode: req.contextMode } : {}),
-                forbidWriteRoles,
-              })
-            }
-          })(),
+          validateDelegation:
+            leadDelegationPolicy === 'none'
+              ? undefined
+              : (req) => {
+                  if (!stillOwned()) {
+                    return {
+                      ok: false as const,
+                      code: 'unauthorized_caller' as const,
+                      message: 'This delegation request belongs to a retired Lead turn.',
+                      nextStep: 'Finish this turn without delegating.',
+                    }
+                  }
+                  return attachDroppedSuggestedPaths(
+                    this.core.conversations.validateRoleDelegation(toDelegationPayload(req)),
+                    req.suggestedPaths,
+                  )
+                },
+          enqueueDelegation:
+            leadDelegationPolicy === 'none'
+              ? undefined
+              : (req) => {
+                  if (!stillOwned()) {
+                    return {
+                      ok: false as const,
+                      code: 'unauthorized_caller' as const,
+                      message: 'This delegation request belongs to a retired Lead turn.',
+                      nextStep: 'Finish this turn without delegating.',
+                    }
+                  }
+                  return attachDroppedSuggestedPaths(
+                    this.core.conversations.enqueueRoleDelegation({
+                      ...toDelegationPayload(req),
+                      nativeCallId: req.nativeCallId,
+                    }),
+                    req.suggestedPaths,
+                  )
+                },
+          enqueueWakeDelegation:
+            leadDelegationPolicy === 'none'
+              ? undefined
+              : (req) => {
+                  if (
+                    this.core.disposed ||
+                    this.core.gate.nativeQuitSealed() ||
+                    this.core.nativeObservations.get(run.id) !== owner
+                  ) {
+                    return {
+                      ok: false as const,
+                      code: 'unauthorized_caller' as const,
+                      message: 'This background wake delegation belongs to a released Lead turn.',
+                      nextStep: 'Finish this wake notification without delegating.',
+                    }
+                  }
+                  if (
+                    this.core.activeExecutions
+                      .forSession(run.sessionId)
+                      .some((entry) => entry.run.id !== run.id)
+                  ) {
+                    return {
+                      ok: false as const,
+                      code: 'turn_superseded' as const,
+                      message: 'A newer active turn has superseded this background wake.',
+                      nextStep:
+                        'Do not delegate from this background notification; wait for the next user turn.',
+                    }
+                  }
+                  const enqueued = this.core.conversations.enqueueWakeRoleDelegation({
+                    ...toDelegationPayload(req),
+                    nativeCallId: req.nativeCallId,
+                  })
+                  if (enqueued.ok) {
+                    try {
+                      this.core.publish(this.core.conversations.metadataPatch(run.sessionId))
+                    } catch {
+                      // Best-effort live projection publish after durable wake delegation staging.
+                    }
+                  }
+                  return attachDroppedSuggestedPaths(enqueued, req.suggestedPaths)
+                },
         },
         interactions: {
-          requestPermission: (request, ioSignal) =>
-            this.core.interactions.requestNativePermission(interactionOwner(), request, ioSignal),
+          requestPermission: async (request, ioSignal) => {
+            const decision = await this.core.interactions.requestNativePermission(
+              interactionOwner(),
+              request,
+              ioSignal,
+            )
+            const chosen = request.actions?.find((action) => action.id === decision)
+            if (
+              decision === 'decline' ||
+              decision === 'cancel' ||
+              decision === 'deny' ||
+              chosen?.kind === 'decline' ||
+              chosen?.kind === 'cancel'
+            ) {
+              this.core.recordRunPermissionDenied(run.id)
+            }
+            return decision
+          },
           requestUserInput: (request, ioSignal) =>
             this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
         },
@@ -1654,11 +1911,10 @@ export class RunExecutor {
         roleCapability: effectiveRoleCapability,
         rolePersistence: effectiveRolePersistence,
         turnWriteAccess: effectiveTurnWriteAccess,
+        strictFrozenReadOnly,
         subagentDepth: effectiveSubagentDepth,
         ...(run.delegationId ? { delegationId: run.delegationId } : {}),
-        ...(resolvedRoleConfig.instructions
-          ? { roleInstructions: resolvedRoleConfig.instructions }
-          : {}),
+        ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
         permissionMode: run.permissionMode,
         ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
         nativeGeneration: generation,
@@ -1671,7 +1927,44 @@ export class RunExecutor {
         speed: effectiveSpeed,
       }
 
-      if (!this.ownsExecution(execution, run.id)) return
+      const runProject = runSession ? this.core.projects.find(runSession.projectId) : undefined
+      if (
+        effectiveTurnWriteAccess === 'read_only' &&
+        !isSideChat &&
+        runProject?.kind === 'git' &&
+        !this.readOnlyGitSnapshots.has(run.id)
+      ) {
+        const baseline = await captureReadOnlyGitSnapshot(cwd, signal).catch(
+          (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+        )
+        if (this.ownsExecution(execution, run.id) && !this.core.disposed) {
+          this.core.conversations.recordReadOnlyGitAuditRequired({
+            sessionId: run.sessionId,
+            runId: run.id,
+            delegationId: run.delegationId ?? undefined,
+          })
+          if (baseline.status === 'unavailable') {
+            const baselinePatch = this.core.conversations.recordReadOnlyGitAuditResult({
+              sessionId: run.sessionId,
+              runId: run.id,
+              outcome: { status: 'unavailable', reason: baseline.reason, stage: 'baseline' },
+              delegationId: run.delegationId ?? undefined,
+            })
+            if (baselinePatch && !this.core.disposed) this.core.publish(baselinePatch)
+          }
+          if (this.readOnlyGitSnapshots.size >= 32) {
+            const oldest = this.readOnlyGitSnapshots.keys().next().value
+            if (oldest !== undefined) this.readOnlyGitSnapshots.delete(oldest)
+          }
+          this.readOnlyGitSnapshots.set(run.id, { cwd, baseline })
+        }
+      }
+
+      if (!this.ownsExecution(execution, run.id)) {
+        this.readOnlyGitSnapshots.delete(run.id)
+        this.settleUnstartedAutoPausedRun(execution, run)
+        return
+      }
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
       enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
@@ -1737,6 +2030,14 @@ export class RunExecutor {
           this.core.conversations.settleKnownNativeEnding(run.id, archiver.outputFailure),
         )
         const settledRun = this.core.conversations.findRun(run.id)
+        if (
+          settledRun?.status === 'failed' &&
+          (settledRun.failureKind === 'authentication_required' ||
+            settledRun.failureKind === 'runtime_incompatible' ||
+            settledRun.failureKind === 'agent_process_crash')
+        ) {
+          this.core.runtimePreparation.invalidateAgentReadiness(run.agentId)
+        }
         const titleBinding =
           isEphemeralCold || (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
             ? undefined

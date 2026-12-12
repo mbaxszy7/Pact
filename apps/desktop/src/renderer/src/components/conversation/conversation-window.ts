@@ -74,7 +74,7 @@ export interface ConversationViewProjection {
   collaborationRevision?: number | undefined
 }
 
-export const MAX_RESIDENT_ACTIVITY_SEGMENTS = 4
+export const MAX_RESIDENT_ACTIVITY_SEGMENTS = 6
 const MAX_TERMINAL_PRE_START_DELEGATIONS = 150
 
 export function activitySegmentKey(runId: string, segmentOrdinal: number): string {
@@ -146,6 +146,54 @@ const MAX_ARTIFACT_GROUPS = 50
 const MAX_ARTIFACT_BYTES = 1024 * 1024
 const MAX_SESSION_CONTROL_ACTIONS = 128
 
+const MAX_HISTORICAL_DELEGATION_SUMMARIES = 50
+
+function isSettledHistoricalDelegation(item: RoleDelegationSummary): boolean {
+  return (
+    item.specialistRunId != null &&
+    (item.status === 'completed' ||
+      item.status === 'failed' ||
+      item.status === 'cancelled' ||
+      item.status === 'declined') &&
+    !(item.resumeFailedAt != null && item.resumeLeadRunId == null)
+  )
+}
+
+/**
+ * Merges live authoritative delegation summaries (`header.delegations` / `patch.delegations`)
+ * with bounded settled historical summaries (`page.pageDelegations` + previously resident
+ * settled summaries) for runs still present in the window, so older specialist outcomes/briefs/
+ * dirty-paths remain intact beyond the 4-item live patch budget without keeping stale active items.
+ */
+function mergeResidentDelegations(
+  liveDelegations: readonly RoleDelegationSummary[] | undefined,
+  historicalSources: ReadonlyArray<readonly RoleDelegationSummary[] | undefined>,
+  retainedRunIds: ReadonlySet<string>,
+): RoleDelegationSummary[] | undefined {
+  const liveById = new Map<string, RoleDelegationSummary>()
+  for (const item of liveDelegations ?? []) {
+    liveById.set(item.id, item)
+  }
+  const historicalById = new Map<string, RoleDelegationSummary>()
+  for (const source of historicalSources) {
+    for (const item of source ?? []) {
+      if (liveById.has(item.id)) continue
+      if (!isSettledHistoricalDelegation(item)) continue
+      if (!item.specialistRunId || !retainedRunIds.has(item.specialistRunId)) continue
+      historicalById.set(item.id, item)
+    }
+  }
+  const boundedHistorical = [...historicalById.values()]
+    .toSorted(
+      (left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id),
+    )
+    .slice(0, MAX_HISTORICAL_DELEGATION_SUMMARIES)
+  const merged = [...liveById.values(), ...boundedHistorical]
+  if (merged.length === 0) return liveDelegations ? [] : undefined
+  return merged
+}
+
 function mergeTerminalPreStartDelegations(
   current: readonly RoleDelegationSummary[] | undefined,
   incoming: readonly RoleDelegationSummary[] | undefined,
@@ -187,6 +235,20 @@ function mergeTerminalPreStartDelegations(
   return filtered.slice(-MAX_TERMINAL_PRE_START_DELEGATIONS)
 }
 
+export function collectActiveProtectedSegmentKeys(
+  runs: readonly ConversationSnapshot['runs'][number][],
+  latestRun?: ConversationSnapshot['runs'][number],
+): Set<string> {
+  const keys = new Set<string>()
+  const addIfActive = (run: ConversationSnapshot['runs'][number] | undefined): void => {
+    if (!run || !['starting', 'running', 'recovering'].includes(run.status)) return
+    keys.add(activitySegmentKey(run.id, run.steerSummary?.activeSegmentOrdinal ?? 0))
+  }
+  addIfActive(latestRun)
+  for (const run of runs) addIfActive(run)
+  return keys
+}
+
 export function pruneResidentActivityState(input: {
   activities: readonly ConversationSnapshot['activities'][number][]
   activityMeta: ConversationWindow['activityMeta']
@@ -194,6 +256,7 @@ export function pruneResidentActivityState(input: {
   activitySegments: Record<string, ResidentActivitySegment>
   retainedRunIds: ReadonlySet<string>
   protectedSegmentKey?: string | undefined
+  protectedSegmentKeys?: ReadonlySet<string> | undefined
 }): {
   activities: ConversationSnapshot['activities']
   activityMeta: ConversationWindow['activityMeta']
@@ -205,14 +268,22 @@ export function pruneResidentActivityState(input: {
   )
   let keptSegments = validSegments
   if (validSegments.length > MAX_RESIDENT_ACTIVITY_SEGMENTS) {
-    const protectedSeg = input.protectedSegmentKey
-      ? validSegments.find((seg) => seg.key === input.protectedSegmentKey)
-      : undefined
-    const others = validSegments
-      .filter((seg) => seg.key !== protectedSeg?.key)
+    const protectedSet = new Set<string>(input.protectedSegmentKeys)
+    if (input.protectedSegmentKey) protectedSet.add(input.protectedSegmentKey)
+    const protectedSegs = validSegments
+      .filter((seg) => protectedSet.has(seg.key))
       .toSorted((a, b) => b.lastUsedAt - a.lastUsedAt)
-      .slice(0, MAX_RESIDENT_ACTIVITY_SEGMENTS - (protectedSeg ? 1 : 0))
-    keptSegments = protectedSeg ? [protectedSeg, ...others] : others
+      .slice(0, MAX_RESIDENT_ACTIVITY_SEGMENTS)
+    const keptKeySet = new Set(protectedSegs.map((seg) => seg.key))
+    const remainingSlots = MAX_RESIDENT_ACTIVITY_SEGMENTS - protectedSegs.length
+    const others =
+      remainingSlots > 0
+        ? validSegments
+            .filter((seg) => !keptKeySet.has(seg.key))
+            .toSorted((a, b) => b.lastUsedAt - a.lastUsedAt)
+            .slice(0, remainingSlots)
+        : []
+    keptSegments = [...protectedSegs, ...others]
   }
   const segmentMap: Record<string, ResidentActivitySegment> = {}
   for (const seg of keptSegments) {
@@ -371,16 +442,22 @@ export function nativeRecoveryTargets(view: ConversationViewProjection | undefin
 
 // Startup inputs need not belong to an established native binding. Cards and their
 // in-memory drafts use the same projection; legacy contexts only fill absent fields.
-export function nativeInputRequests(view: ConversationViewProjection | undefined) {
+export function nativeInputRequests(
+  view: ConversationViewProjection | undefined,
+): NonNullable<ConversationSnapshot['pendingNativeInteractions']> {
   return (
     view?.pendingNativeInteractions ??
     view?.nativeContexts.flatMap((context) =>
-      (context.permissionRequests ?? []).map((request) => ({
-        agentId: context.agentId,
-        bindingGeneration: context.bindingGeneration,
-        executorId: context.executorId,
-        request,
-      })),
+      (context.permissionRequests ?? []).map((request) => {
+        const item: NonNullable<ConversationSnapshot['pendingNativeInteractions']>[number] = {
+          agentId: context.agentId,
+          bindingGeneration: context.bindingGeneration ?? 1,
+          executorId: context.executorId,
+          request,
+        }
+        if (context.roleId) item.roleId = context.roleId
+        return item
+      }),
     ) ??
     []
   )
@@ -455,20 +532,21 @@ function boundRunArtifacts(
   }
   const ids = new Set(messages.map((message) => message.id))
   const finalRetainedRunIds = new Set(runs.map((run) => run.id))
-  const activeRun =
-    window.latestRun && ['starting', 'running', 'recovering'].includes(window.latestRun.status)
-      ? window.latestRun
-      : undefined
-  const activeProtectedKey = activeRun
-    ? activitySegmentKey(activeRun.id, activeRun.steerSummary?.activeSegmentOrdinal ?? 0)
+  const liveOrRetainedDelegations = window.view.delegations
+    ? mergeResidentDelegations(
+        window.view.delegations.filter((item) => !isSettledHistoricalDelegation(item)),
+        [window.view.delegations],
+        finalRetainedRunIds,
+      )
     : undefined
+  const activeProtectedKeys = collectActiveProtectedSegmentKeys(runs, window.latestRun)
   const prunedActivities = pruneResidentActivityState({
     activities: window.view.activities,
     activityMeta: window.activityMeta,
     activityBodyResync: window.activityBodyResync,
     activitySegments: window.activitySegments,
     retainedRunIds: finalRetainedRunIds,
-    protectedSegmentKey: activeProtectedKey,
+    protectedSegmentKeys: activeProtectedKeys,
   })
   return {
     ...window,
@@ -477,6 +555,7 @@ function boundRunArtifacts(
       messages,
       runs,
       activities: prunedActivities.activities,
+      delegations: liveOrRetainedDelegations,
       terminalPreStartDelegations: mergeTerminalPreStartDelegations(
         window.view.terminalPreStartDelegations,
         undefined,
@@ -685,6 +764,8 @@ function installReply(
 }
 
 export function windowFromPage(page: MessagePage): ConversationWindow {
+  const initialRuns = uniqueRuns(page)
+  const initialRunIds = new Set(initialRuns.map((run) => run.id))
   return boundRunArtifacts(
     {
       view: {
@@ -695,11 +776,15 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         draftComments: [],
         commentsRevision: page.header.commentsRevision,
         activities: [],
-        runs: uniqueRuns(page),
+        runs: initialRuns,
         nativeContexts: page.header.nativeContexts ?? [],
         pendingNativeInteractions: page.header.pendingNativeInteractions,
         rebuildOperations: page.header.rebuildOperations ?? [],
-        delegations: page.header.delegations,
+        delegations: mergeResidentDelegations(
+          page.header.delegations,
+          [page.pageDelegations],
+          initialRunIds,
+        ),
         terminalPreStartDelegations: mergeTerminalPreStartDelegations(
           undefined,
           page.terminalPreStartDelegations,
@@ -919,9 +1004,13 @@ export function mergeMessagePage(
         rebuildOperations: keepCurrentValues
           ? current.view.rebuildOperations
           : (page.header.rebuildOperations ?? current.view.rebuildOperations),
-        delegations: keepCurrentValues
-          ? current.view.delegations
-          : (page.header.delegations ?? current.view.delegations),
+        delegations: mergeResidentDelegations(
+          keepCurrentValues
+            ? current.view.delegations
+            : (page.header.delegations ?? current.view.delegations),
+          [sameIncarnation ? current.view.delegations : undefined, page.pageDelegations],
+          runIds,
+        ),
         terminalPreStartDelegations: mergeTerminalPreStartDelegations(
           sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
           page.terminalPreStartDelegations,
@@ -1106,20 +1195,17 @@ export function mergeActivityPage(
     }
   }
 
-  const activeRun =
-    current.latestRun && ['starting', 'running', 'recovering'].includes(current.latestRun.status)
-      ? current.latestRun
-      : undefined
-  const activeProtectedKey = activeRun
-    ? activitySegmentKey(activeRun.id, activeRun.steerSummary?.activeSegmentOrdinal ?? 0)
-    : undefined
+  const activeProtectedKeys = collectActiveProtectedSegmentKeys(
+    current.view.runs,
+    current.latestRun,
+  )
   const pruned = pruneResidentActivityState({
     activities: combined,
     activityMeta,
     activityBodyResync,
     activitySegments: nextSegments,
     retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
-    protectedSegmentKey: activeProtectedKey,
+    protectedSegmentKeys: activeProtectedKeys,
   })
   return {
     ...current,
@@ -1505,6 +1591,9 @@ export function mergeConversationPatch(
     : current.latestRun
       ? (runs.get(current.latestRun.id) ?? current.latestRun)
       : undefined
+  const activeRuns = [...runs.values()].filter((run) =>
+    ['starting', 'running', 'recovering'].includes(run.status),
+  )
   const activeLatestRun =
     latestRun && ['starting', 'running', 'recovering'].includes(latestRun.status)
       ? latestRun
@@ -1514,23 +1603,24 @@ export function mergeConversationPatch(
   let activityBodyResync = { ...current.activityBodyResync }
   const activitySegments: Record<string, ResidentActivitySegment> = { ...current.activitySegments }
   let activitySegmentClock = current.activitySegmentClock
-  const activeProtectedKey = activeLatestRun
-    ? activitySegmentKey(
-        activeLatestRun.id,
-        activeLatestRun.steerSummary?.activeSegmentOrdinal ?? 0,
-      )
-    : undefined
-  if (activeLatestRun && activeProtectedKey && !activitySegments[activeProtectedKey]) {
-    activitySegmentClock += 1
-    activitySegments[activeProtectedKey] = {
-      key: activeProtectedKey,
-      runId: activeLatestRun.id,
-      segmentOrdinal: activeLatestRun.steerSummary?.activeSegmentOrdinal ?? 0,
-      truncated: false,
-      observation: patch.observation,
-      lastUsedAt: activitySegmentClock,
+  const activeProtectedKeys = collectActiveProtectedSegmentKeys(activeRuns, activeLatestRun)
+  const ensureActiveSegment = (run: ConversationSnapshot['runs'][number]): void => {
+    const ordinal = run.steerSummary?.activeSegmentOrdinal ?? 0
+    const segKey = activitySegmentKey(run.id, ordinal)
+    if (!activitySegments[segKey]) {
+      activitySegmentClock += 1
+      activitySegments[segKey] = {
+        key: segKey,
+        runId: run.id,
+        segmentOrdinal: ordinal,
+        truncated: false,
+        observation: patch.observation,
+        lastUsedAt: activitySegmentClock,
+      }
     }
   }
+  if (activeLatestRun) ensureActiveSegment(activeLatestRun)
+  for (const run of activeRuns) ensureActiveSegment(run)
   const invalidateActivity = (change: ConversationPatch['activities'][number]): void => {
     const existing = activities.get(change.activity.id)
     if (existing) {
@@ -1751,12 +1841,15 @@ export function mergeConversationPatch(
     activityBodyResync,
     activitySegments,
     retainedRunIds,
-    protectedSegmentKey: activeProtectedKey,
+    protectedSegmentKeys: activeProtectedKeys,
   })
   // Derive activity resync targets from the finalized resident segments (including any newly
-  // opened post-steer active segment) rather than the stale pre-patch segment map.
+  // opened post-steer or concurrent fan-out active segments) rather than the stale pre-patch map.
   const resyncRunIdSet = new Set(patch.resync?.activityRunIds ?? [])
-  if (gap && activeLatestRun) resyncRunIdSet.add(activeLatestRun.id)
+  if (gap) {
+    if (activeLatestRun) resyncRunIdSet.add(activeLatestRun.id)
+    for (const run of activeRuns) resyncRunIdSet.add(run.id)
+  }
   for (const seg of Object.values(prunedActivities.activitySegments)) {
     if (resyncRunIdSet.has(seg.runId)) {
       resyncActivitySegmentMap.set(seg.key, {
@@ -1781,7 +1874,9 @@ export function mergeConversationPatch(
       pendingNativeInteractions:
         patch.pendingNativeInteractions ?? current.view.pendingNativeInteractions,
       rebuildOperations: patch.rebuildOperations ?? current.view.rebuildOperations,
-      delegations: patch.delegations ?? current.view.delegations,
+      delegations: patch.delegations
+        ? mergeResidentDelegations(patch.delegations, [current.view.delegations], retainedRunIds)
+        : current.view.delegations,
       terminalPreStartDelegations: mergeTerminalPreStartDelegations(
         current.view.terminalPreStartDelegations,
         patch.terminalPreStartDelegations,

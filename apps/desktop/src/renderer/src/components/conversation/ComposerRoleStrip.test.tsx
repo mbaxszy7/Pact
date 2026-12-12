@@ -6,6 +6,7 @@ import {
   defaultBuiltInAdvisorRole,
   type DesktopBridge,
   type LocaleSnapshot,
+  type RuntimePreparation,
   type SessionSettings,
 } from '@pact/contracts'
 
@@ -199,5 +200,42 @@ describe('ComposerRoleStrip effort display', () => {
       expect(trigger?.getAttribute('title')).toBe('Lead · Codex · gpt-6.2-astra')
     })
     expect(screen.getByText('Codex · gpt-6.2-astra')).toBeTruthy()
+  })
+
+  it('shows amber hard-failure dot and reason only for confirmed hard failures, never for cannot_verify', async () => {
+    stubLocale('en')
+    const now = new Date().toISOString()
+    const runtimePreparation: RuntimePreparation = {
+      firstUse: false,
+      defaultConfiguredAgents: ['claude', 'codex'],
+      agents: [
+        { agentId: 'claude', state: 'ready', version: '2.1.272', checkedAt: now },
+        { agentId: 'codex', state: 'authentication_required', version: '0.159.2', checkedAt: now },
+        {
+          agentId: 'agy',
+          state: 'cannot_verify',
+          version: '1.5.9',
+          detail: 'Authentication check timed out.',
+          checkedAt: now,
+        },
+      ],
+    }
+
+    render(
+      <LocaleProvider>
+        <ComposerRoleStrip
+          sessionId="session-runtime-dots"
+          settings={makeSettings()}
+          runtimePreparation={runtimePreparation}
+          onInsertRoleMention={vi.fn<(slug: string) => void>()}
+        />
+      </LocaleProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Codex · Sign-in required')).toHaveLength(2)
+    })
+    expect(screen.getByText('Antigravity · gemini-4-neon · xhigh')).toBeTruthy()
+    expect(screen.queryByText(/cannot_verify|timed out/iu)).toBeNull()
   })
 })

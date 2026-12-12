@@ -30,8 +30,13 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import { saveCollaboration } from './collaboration-stage-queries.js'
 import {
+  delegationSummaryColumns,
   ensureRootUserBatchGrantTx,
+  findRestartPausedWorkflowTaskForDelegation,
+  mergeDelegationRepoModifiedPathsTx,
+  mergeStoredRepoModifiedEvidence,
   toDelegationRecord,
   toDelegationSummary,
   type StoredRoleDelegationRecord,
@@ -82,7 +87,7 @@ export function listDelegationSummariesForFanoutBatch(
   fanoutBatchId: string,
 ): RoleDelegationSummary[] {
   return host.database
-    .select()
+    .select(delegationSummaryColumns)
     .from(roleDelegations)
     .where(
       and(
@@ -106,10 +111,20 @@ export function recordDelegationClarification(
     readonly status: 'pending_lead' | 'pending_user'
     readonly question: string
     readonly options?: readonly DelegationClarificationOption[] | undefined
+    readonly repoModifiedPaths?: readonly string[] | undefined
+    readonly repoModifiedPathHashes?: readonly string[] | undefined
+    readonly repoModifiedTotalCount?: number | undefined
+    readonly expectedSpecialistRunId?: string | undefined
   },
 ):
   | {
       readonly delegation: StoredRoleDelegationRecord
+      readonly patch: ConversationPatch
+      readonly evidenceUpdated?: false | undefined
+    }
+  | {
+      readonly delegation?: undefined
+      readonly evidenceUpdated: true
       readonly patch: ConversationPatch
     }
   | undefined {
@@ -119,23 +134,86 @@ export function recordDelegationClarification(
       .from(roleDelegations)
       .where(eq(roleDelegations.id, input.delegationId))
       .get()
-    if (!row || row.status === 'cancelled' || row.resumeClaimedAt !== null) return undefined
+    if (!row) return undefined
+    // Bind specialist-originated clarification strictly to the active specialistRunId so a stale
+    // Run A callback can never overwrite `approved` or Run B after clarification is resolved.
+    if (input.expectedSpecialistRunId && row.specialistRunId !== input.expectedSpecialistRunId) {
+      return undefined
+    }
+    const now = new Date().toISOString()
+    if (row.status === 'cancelled' || row.resumeClaimedAt !== null) {
+      if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
+        const merged = mergeDelegationRepoModifiedPathsTx(
+          transaction,
+          row.id,
+          input.repoModifiedPaths ?? [],
+          input.repoModifiedTotalCount,
+          input.expectedSpecialistRunId,
+          input.repoModifiedPathHashes,
+        )
+        if (merged.updated && merged.sessionId) {
+          return { kind: 'evidence_only' as const, sessionId: merged.sessionId }
+        }
+      }
+      return undefined
+    }
     const existing = parseDelegationClarification(row.clarificationJson)
     if (existing?.status === 'answered') return undefined
+    if (input.expectedSpecialistRunId) {
+      // Idempotent duplicate replay from the same specialist run after pending clarification already recorded.
+      if (existing && (existing.status === 'pending_lead' || existing.status === 'pending_user')) {
+        if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
+          const merged = mergeDelegationRepoModifiedPathsTx(
+            transaction,
+            row.id,
+            input.repoModifiedPaths ?? [],
+            input.repoModifiedTotalCount,
+            input.expectedSpecialistRunId,
+            input.repoModifiedPathHashes,
+          )
+          if (merged.updated && merged.sessionId) {
+            return { kind: 'evidence_only' as const, sessionId: merged.sessionId }
+          }
+        }
+        return undefined
+      }
+      if (row.status !== 'running') return undefined
+    }
     const clarification: DelegationClarification = delegationClarificationSchema.parse({
       status: input.status,
       question: input.question.trim().slice(0, 400),
       ...(input.options?.length ? { options: input.options.slice(0, 4) } : {}),
     })
-    const now = new Date().toISOString()
+    let mergedModifiedPathsJson: string | undefined
+    if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
+      mergedModifiedPathsJson = mergeStoredRepoModifiedEvidence(
+        row.repoModifiedPathsJson,
+        input.repoModifiedPaths ?? [],
+        input.repoModifiedTotalCount,
+        input.repoModifiedPathHashes,
+      )?.json
+    }
     const nextRow = transaction
       .update(roleDelegations)
       .set({
         ...(input.status === 'pending_user' ? { status: 'awaiting_approval' as const } : {}),
         clarificationJson: JSON.stringify(clarification),
+        ...(mergedModifiedPathsJson !== undefined
+          ? { repoModifiedPathsJson: mergedModifiedPathsJson }
+          : {}),
         updatedAt: now,
       })
-      .where(eq(roleDelegations.id, row.id))
+      .where(
+        and(
+          eq(roleDelegations.id, row.id),
+          ...(input.expectedSpecialistRunId
+            ? [
+                eq(roleDelegations.status, 'running'),
+                eq(roleDelegations.specialistRunId, input.expectedSpecialistRunId),
+              ]
+            : []),
+        ),
+      )
       .returning()
       .get()
     if (!nextRow) return undefined
@@ -153,12 +231,18 @@ export function recordDelegationClarification(
       }),
       createdAt: now,
     })
-    return nextRow
+    return { kind: 'recorded' as const, row: nextRow }
   })
   if (!updated) return undefined
+  if (updated.kind === 'evidence_only') {
+    return {
+      evidenceUpdated: true,
+      patch: host.metadataPatch(updated.sessionId),
+    }
+  }
   return {
-    delegation: toDelegationRecord(updated),
-    patch: host.metadataPatch(updated.sessionId),
+    delegation: toDelegationRecord(updated.row),
+    patch: host.metadataPatch(updated.row.sessionId),
   }
 }
 
@@ -227,10 +311,18 @@ export function resolveDelegationClarification(
       resolvedBy: input.resolvedBy,
     })
     const now = new Date().toISOString()
+    const restartPausedTask = findRestartPausedWorkflowTaskForDelegation(host, transaction, row)
+    const holdForRestartApproval = input.resolvedBy === 'lead' && Boolean(restartPausedTask)
     const updated = transaction
       .update(roleDelegations)
       .set({
-        status: 'approved',
+        status: holdForRestartApproval ? 'awaiting_approval' : 'approved',
+        ...(holdForRestartApproval
+          ? {
+              approvalKind:
+                row.approvalKind ?? (row.capability === 'write' ? 'write_git' : 'read_only_ask'),
+            }
+          : {}),
         specialistRunId: null,
         clarificationJson: JSON.stringify(nextClarification),
         updatedAt: now,
@@ -240,6 +332,15 @@ export function resolveDelegationClarification(
       .get()
     if (!updated) {
       throw new RunOperationConflictError('This delegation clarification already settled.')
+    }
+    if (input.resolvedBy === 'user' && restartPausedTask) {
+      saveCollaboration(host, {
+        ...restartPausedTask,
+        automation: 'active',
+        pauseReason: undefined,
+        notice: undefined,
+        revision: restartPausedTask.revision + 1,
+      })
     }
     appendAgentEvent(transaction, {
       sessionId: row.sessionId,
@@ -259,6 +360,28 @@ export function resolveDelegationClarification(
     patch: host.metadataPatch(input.sessionId),
     alreadyResolved: result.alreadyResolved,
   }
+}
+
+export function findLatestFanoutClarificationLeadRun(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  delegationId: string,
+): AgentRun | undefined {
+  const row = host.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, sessionId),
+        eq(agentRuns.delegationId, delegationId),
+        eq(agentRuns.roleId, LEAD_ROLE_ID),
+        eq(agentRuns.rolePersistence, 'ephemeral_cold'),
+      ),
+    )
+    .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+    .limit(1)
+    .get()
+  return row ? host.toRun(row) : undefined
 }
 
 /**
@@ -294,6 +417,9 @@ export function beginFanoutClarificationLeadRun(
     }
     const clarification = parseDelegationClarification(delegation.clarificationJson)
     if (!clarification || clarification.status !== 'pending_lead') return undefined
+    if (findRestartPausedWorkflowTaskForDelegation(host, transaction, delegation)) {
+      return undefined
+    }
 
     const session = transaction
       .select({
@@ -496,6 +622,24 @@ export function beginDirectFanoutSiblingRun(
       )
     }
 
+    const sessionRow = transaction
+      .select({ parentSessionId: sessions.parentSessionId })
+      .from(sessions)
+      .where(eq(sessions.id, input.sessionId))
+      .get()
+    const revRow = transaction
+      .select({ leadPermissionMode: sessionSettingsRevisions.leadPermissionMode })
+      .from(sessionSettingsRevisions)
+      .where(
+        and(
+          eq(sessionSettingsRevisions.sessionId, input.sessionId),
+          eq(sessionSettingsRevisions.revision, input.settingsRevision),
+        ),
+      )
+      .get()
+    const siblingPermissionMode =
+      sessionRow?.parentSessionId !== null ? 'ask' : (revRow?.leadPermissionMode ?? 'ask')
+
     const now = new Date().toISOString()
     const runId = randomUUID()
     transaction
@@ -519,7 +663,7 @@ export function beginDirectFanoutSiblingRun(
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
-        permissionMode: 'ask',
+        permissionMode: siblingPermissionMode,
         model: input.model,
         effort: input.effort,
         speed: input.speed,

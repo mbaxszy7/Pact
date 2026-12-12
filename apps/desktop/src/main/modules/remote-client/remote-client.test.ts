@@ -24,6 +24,7 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { type SecretStorageAdapter } from '../remote-host/remote-control-store'
 import { RemoteHostService } from '../remote-host/remote-host-service'
+import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-executor'
 import { ActiveHostRouter, REMOTE_WORKSPACE_RPC_METHODS } from './active-host-router'
 import {
   REMOTE_MEDIA_TIMEOUT_METHODS,
@@ -699,9 +700,18 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       updatedAt: NOW,
     })
 
+    let hostReadinessListener:
+      | ((event: { readonly agentId?: 'claude' | 'codex' | 'agy' }) => void)
+      | undefined
     const hostUtility = stubUtility({
       subscribeConversation: () => () => undefined,
       subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: (listener) => {
+        hostReadinessListener = listener
+        return () => {
+          hostReadinessListener = undefined
+        }
+      },
       releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
       releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
       getRuntimePreparation: async () => ({
@@ -881,12 +891,36 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         value: [{ id: '99999999-9999-4999-8999-000000000099', name: 'picked.png' }],
       })
 
-      // 3. Explicit Host disconnectClient (4003) moves Client to 'disconnected' and halts auto-reconnect
+      // 3. S2-9: Host runtimePreparationInvalidated pushes over E2EE relay to ActiveHostRouter
+      //    (e.g. CLI recovered to ready with zero conversation patches).
       expect(
         await waitFor(() =>
           hostService.getStatus().authorizedClients.some((c) => c.connected === true),
         ),
       ).toBe(true)
+      const remoteInvalidations: Array<{ agentId?: string | undefined }> = []
+      const unsubRemotePrep = routed.subscribeRuntimePreparationInvalidated!((ev) => {
+        remoteInvalidations.push(ev)
+      })
+      hostReadinessListener?.({ agentId: 'claude' })
+      expect(await waitFor(() => remoteInvalidations.some((ev) => ev.agentId === 'claude'))).toBe(
+        true,
+      )
+      // R2-2-9: Host-to-Client reconnect triggers a coalesced readiness resync (`{}`) on active host.
+      remoteInvalidations.length = 0
+      const activeTransport: unknown = Reflect.get(routerRef, 'activeTransport')
+      const onConnectedFn: unknown =
+        activeTransport && typeof activeTransport === 'object'
+          ? Reflect.get(activeTransport, 'onConnected')
+          : undefined
+      expect(typeof onConnectedFn).toBe('function')
+      if (typeof onConnectedFn === 'function') {
+        Reflect.apply(onConnectedFn, activeTransport, [])
+      }
+      expect(await waitFor(() => remoteInvalidations.length > 0)).toBe(true)
+      unsubRemotePrep()
+
+      // 4. Explicit Host disconnectClient (4003) moves Client to 'disconnected' and halts auto-reconnect
 
       hostService.disconnectClient(clientSnap.identity.deviceId)
       expect(
@@ -906,6 +940,86 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       clientService.dispose()
       hostService.dispose()
       await relay.close()
+    }
+  })
+
+  it('R5-2B-6 & R5-2B-7: strips host paths in sanitizeRuntimePreparationForRemote and enforces expectedHostKey conflict on ActiveHostRouter', async () => {
+    const now = new Date().toISOString()
+    const sanitized = sanitizeRuntimePreparationForRemote({
+      firstUse: false,
+      agents: [
+        {
+          agentId: 'claude',
+          state: 'cannot_verify',
+          executablePath: 'C:\\Users\\Alice\\claude.exe',
+          version: '2.1.272 (/Users/alice/.local/bin/claude)',
+          agentInfoVersion: 'acp-host /opt/secret/agy 1.2.3',
+          detail:
+            "EACCES: permission denied, scandir 'C:\\Users\\Alice\\AppData\\Local\\Claude-Data'",
+          checkedAt: now,
+        },
+      ],
+    })
+    expect(sanitized.agents[0]?.executablePath).toBeUndefined()
+    expect(sanitized.agents[0]?.version).toBe('2.1.272')
+    expect(sanitized.agents[0]?.agentInfoVersion).toBe('1.2.3')
+    expect(sanitized.agents[0]?.detail).not.toContain('Alice')
+    expect(sanitized.agents[0]?.detail).not.toContain('Claude-Data')
+
+    const seenInputs: unknown[] = []
+    const localUtility = stubUtility({
+      getRuntimePreparation: async (input) => {
+        seenInputs.push(input)
+        return { ok: true, value: { firstUse: false, agents: [] } }
+      },
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+    const clientDir = await makeTempDir()
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: localUtility,
+      secretStorage: memStorage,
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const router = new ActiveHostRouter(localUtility, clientService)
+    try {
+      const routed = router.createRoutedWorkspaceClient()
+      const mismatch = await routed.getRuntimePreparation({ expectedHostKey: 'remote:host-B' })
+      expect(mismatch).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(seenInputs).toHaveLength(0)
+
+      const matched = await routed.getRuntimePreparation({ expectedHostKey: 'local' })
+      expect(matched).toMatchObject({ ok: true })
+      expect(seenInputs).toEqual([undefined])
+
+      // R7-2B-7: Background remote catalog preview (which does NOT switch active workspace)
+      // must NOT cause an in-flight local `getRuntimePreparation` to fail with `CONFLICT`.
+      let releaseLocalPrep!: () => void
+      const slowLocalUtility = stubUtility({
+        getRuntimePreparation: async () => {
+          await new Promise<void>((resolve) => {
+            releaseLocalPrep = resolve
+          })
+          return { ok: true, value: { firstUse: false, agents: [] } }
+        },
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+      })
+      const r7Router = new ActiveHostRouter(slowLocalUtility, clientService)
+      try {
+        const r7Routed = r7Router.createRoutedWorkspaceClient()
+        const inFlight = r7Routed.getRuntimePreparation({ expectedHostKey: 'local' })
+        // Trigger a failed catalog preview (touches relay/catalog path without activating workspace)
+        await r7Router.readRemoteHostCatalog('non-existent-preview-host')
+        releaseLocalPrep()
+        expect(await inFlight).toMatchObject({ ok: true })
+      } finally {
+        r7Router.dispose()
+      }
+    } finally {
+      router.dispose()
+      clientService.dispose()
     }
   })
 })

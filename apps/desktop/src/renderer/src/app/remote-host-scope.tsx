@@ -28,6 +28,7 @@ export function useIsRemoteHost(): boolean {
  * switching hosts never flashes the first-use CLI preparation gate.
  */
 export function clearRendererHostCaches(queryClient: QueryClient): void {
+  void queryClient.cancelQueries({ queryKey: foundationQueryKeys.runtimePreparation })
   const preserveLocalSidebar = new Set<string>([
     projectCatalogQueryKeys.catalog[0],
     sessionWorkspaceQueryKeys.catalog[0],

@@ -18,7 +18,7 @@ import {
   conversationOutputSnapshots,
   roleDelegations,
 } from '../schema/index.js'
-import { toDelegationSummary } from './role-delegation-queries.js'
+import { delegationSummaryColumns, toDelegationSummary } from './role-delegation-queries.js'
 
 const ACTIVE_RUN_STATUSES = new Set(['starting', 'running', 'recovering'])
 
@@ -311,7 +311,7 @@ export function readTerminalPreStartDelegationsForCandidates(
         ? inArray(roleDelegations.parentRunId, uniqueRunIds)
         : inArray(roleDelegations.rootUserMessageId, uniqueUserIds)
   return database
-    .select()
+    .select(delegationSummaryColumns)
     .from(roleDelegations)
     .where(
       and(
@@ -324,7 +324,27 @@ export function readTerminalPreStartDelegationsForCandidates(
     )
     .orderBy(asc(roleDelegations.createdAt), asc(roleDelegations.turnSequenceOrdinal))
     .all()
-    .map(toDelegationSummary)
+    .map((row) => toDelegationSummary(row))
+}
+
+/**
+ * Loads bounded delegation summaries by ID for specialist runs admitted on a message page,
+ * preserving historical `outcomeKind`, `hasBrief`, and `repoModifiedPaths` beyond the 4-item
+ * live patch budget without loading up-to-16 KiB `brief` blobs.
+ */
+export function readDelegationSummariesByIds(
+  database: PactDrizzleDatabase,
+  sessionId: string,
+  delegationIds: readonly string[],
+): Map<string, RoleDelegationSummary> {
+  const uniqueIds = [...new Set(delegationIds)]
+  if (uniqueIds.length === 0) return new Map()
+  const rows = database
+    .select(delegationSummaryColumns)
+    .from(roleDelegations)
+    .where(and(eq(roleDelegations.sessionId, sessionId), inArray(roleDelegations.id, uniqueIds)))
+    .all()
+  return new Map(rows.map((row) => [row.id, toDelegationSummary(row)]))
 }
 
 /** Most recent pre-launch terminal delegations for live `metadataPatch` delivery (bounded <= 4). */
@@ -333,7 +353,7 @@ export function recentTerminalPreStartDelegations(
   sessionId: string,
 ): RoleDelegationSummary[] {
   const rows = database
-    .select()
+    .select(delegationSummaryColumns)
     .from(roleDelegations)
     .where(
       and(
@@ -380,8 +400,9 @@ export function activeDelegationSummaries(
   repo: ConversationRepositoryHost,
   sessionId: string,
 ): RoleDelegationSummary[] {
-  const unsettledRows = repo.database
-    .select()
+  // Query 1: active/unclaimed delegations (bounded <= 4).
+  const unclaimedRows = repo.database
+    .select(delegationSummaryColumns)
     .from(roleDelegations)
     .where(
       and(
@@ -402,19 +423,43 @@ export function activeDelegationSummaries(
     .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
     .limit(MAX_DELEGATION_PATCH_ITEMS)
     .all()
+  // Query 2: retryable Lead resume failures via partial index `role_delegations_session_resume_failed_idx`.
+  const failedResumeRows = repo.database
+    .select(delegationSummaryColumns)
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        isNotNull(roleDelegations.resumeFailedAt),
+        isNull(roleDelegations.resumeLeadRunId),
+        inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+      ),
+    )
+    .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))
+    .limit(MAX_DELEGATION_PATCH_ITEMS)
+    .all()
+  const unsettledById = new Map<string, (typeof unclaimedRows)[number]>()
+  for (const row of [...unclaimedRows, ...failedResumeRows]) {
+    unsettledById.set(row.id, row)
+  }
+  const unsettledRows = [...unsettledById.values()]
+    .toSorted(
+      (left, right) =>
+        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id),
+    )
+    .slice(0, MAX_DELEGATION_PATCH_ITEMS)
   const remaining = MAX_DELEGATION_PATCH_ITEMS - unsettledRows.length
+  // Query 3: recent settled summaries via partial index `role_delegations_session_settled_summary_idx`
+  // ordered DESC by `(updated_at, id)` using the exact literal partial-index predicate for early-stop.
   const settledClarificationRows =
     remaining > 0
       ? repo.database
-          .select()
+          .select(delegationSummaryColumns)
           .from(roleDelegations)
           .where(
             and(
               eq(roleDelegations.sessionId, sessionId),
-              isNotNull(roleDelegations.fanoutBatchId),
-              isNotNull(roleDelegations.clarificationJson),
-              isNotNull(roleDelegations.resumeClaimedAt),
-              inArray(roleDelegations.status, ['completed', 'failed', 'declined']),
+              sql`${roleDelegations.resumeClaimedAt} IS NOT NULL AND ${roleDelegations.resumeFailedAt} IS NULL AND ((${roleDelegations.status} IN ('completed', 'failed', 'declined') AND ((${roleDelegations.fanoutBatchId} IS NOT NULL AND ${roleDelegations.clarificationJson} IS NOT NULL) OR ${roleDelegations.outcomeKind} IS NOT NULL OR ${roleDelegations.repoModifiedPathsJson} IS NOT NULL)) OR (${roleDelegations.status} = 'cancelled' AND ${roleDelegations.repoModifiedPathsJson} IS NOT NULL))`,
             ),
           )
           .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))

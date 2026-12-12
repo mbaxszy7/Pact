@@ -256,12 +256,16 @@ export class ClaudeAgentAdapter implements AgentAdapter {
   }
 
   hasActiveBackgroundWork(runId?: string): boolean {
-    return runId
-      ? this.runtime.backgroundRuns.has(runId)
-      : this.runtime.nativeCheck.active ||
-          this.runtime.nativeForkFiles.active ||
-          this.runtime.activeSessions.size > 0 ||
-          this.runtime.backgroundRuns.size > 0
+    if (runId) {
+      return this.runtime.backgroundRuns.has(runId)
+    }
+    if (this.runtime.nativeCheck.active || this.runtime.nativeForkFiles.active) {
+      return true
+    }
+    for (const owner of this.runtime.backgroundRuns.values()) {
+      if (owner.isDetached()) return true
+    }
+    return false
   }
 
   diagnostics(): { activeQueries: number; activeSessions: number } {

@@ -20,46 +20,103 @@ export const MAX_ROLES_PER_SCOPE = 32
 export const MAX_ROLE_DISPLAY_NAME_CHARS = 48
 export const MAX_ROLE_SPECIALTY_CHARS = 120
 export const MAX_ROLE_INSTRUCTIONS_BYTES = 16 * 1024
-export const MAX_COMPACT_ROSTER_BYTES = 4 * 1024
+export const MAX_COMPACT_ROSTER_BYTES = 6 * 1024
 export const MAX_WRITE_SCOPE_GLOBS = 4
 export const MAX_WRITE_SCOPE_CHARS = 240
 export const MAX_DELEGATION_SUMMARY_BYTES = 1_536
 export const MAX_DELEGATION_PATCH_ITEMS = 4
 export const MAX_NATIVE_CONTEXT_PATCH_ITEMS = 8
-export const DELEGATION_READ_ONLY_AUTO_LIMIT = 3
-export const DELEGATION_READ_ONLY_MAX_LIMIT = 10
+export const DELEGATION_READ_ONLY_AUTO_LIMIT = 6
+export const DELEGATION_READ_ONLY_MAX_LIMIT = 20
 export const DELEGATION_WRITE_MAX_LIMIT = 6
-export const MAX_PARALLEL_READ_ONLY_FANOUT = 3
+export const MAX_PARALLEL_READ_ONLY_FANOUT = 4
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
 
 export const COMPACT_ROSTER_PLANNING_RULES = [
   'Delegation guidelines:',
-  "1. Respect user-configured role ownership: when a task falls within a write-capable role's declared specialty and scope, delegate the edits to that role via delegate_role instead of doing them directly as Lead.",
-  '2. Handle edits directly as Lead when no write-capable role covers the task, or when the user explicitly asks Lead to edit directly.',
-  '3. For high-risk architecture, security, or protocol trade-offs, prefer consulting a matching read-only specialist first.',
+  '1. Respect user-configured role ownership (specialty-first): whenever a task or subtask matches a configured role’s declared specialty — whether a read-only specialist (investigation, triage, review, analysis) or a write-capable specialist (edits within declared scope) — proactively delegate it via delegate_role instead of doing everything solo as Lead.',
+  `2. Parallel read-only fan-out & rich briefs: you may invoke delegate_role up to ${MAX_PARALLEL_READ_ONLY_FANOUT} times in one Lead turn for independent read-only roles (or 1 write-capable role per turn). Pass full multi-line context, logs, constraints, and questions directly in the optional brief field (up to 16 KiB) instead of writing temporary handoff files.`,
+  '3. Handle work directly as Lead when no configured role matches the specialty/scope, for trivial single-step lookups, or when the user explicitly asks Lead to handle it directly.',
   '4. If the user skips/declines a delegation or a quota limit stops it, finish directly or ask the user instead of re-requesting the same role.',
-  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets into one delegate_role call instead of serial calls.',
+  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets for the same specialty into one delegate_role call instead of serial calls.',
 ].join('\n')
 
 export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
   'Lead coordinator mode (Read-only):',
   '1. You are in Read-only coordinator mode and cannot directly edit files or run write commands.',
-  "2. Only delegate file edits to a write-capable role whose declared specialty and scope genuinely cover the target files; call Pact's delegate_role tool (not a native subagent).",
+  `2. Specialty-first delegation: proactively delegate matching investigation, triage, or review work to read-only roles (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} in parallel per turn) and file edits to a write-capable role whose declared specialty and scope genuinely cover the target files; call Pact's delegate_role tool (not a native subagent) and pass full multi-line context directly in brief (up to 16 KiB).`,
   '3. Never force mismatched edits onto an unrelated write role (e.g., do not send app code edits to a tests-only role). If no matching write role is configured, explain what is missing and guide the user to add a role or switch Lead to Can edit files in Session settings.',
-  '4. Prefer consulting read-only specialists for architecture, security, or plan review. If the user skips/declines a delegation or a limit stops it, stop re-requesting that role and explain the next steps.',
+  '4. If the user skips/declines a delegation or a limit stops it, stop re-requesting that role and explain the next steps.',
   '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets into one delegate_role call instead of serial calls.',
+].join('\n')
+
+export const COMPACT_ROSTER_PLANNING_STAGE_RULES = [
+  'Planning stage delegation guidelines (read-only specialists only):',
+  `1. Proactively delegate independent read-only architecture, triage, or risk investigations via delegate_role (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only roles in parallel per turn) and pass full multi-line context in brief (up to 16 KiB).`,
+  '2. File-editing roles are disabled during planning; reserve implementation edits for after the plan is approved.',
+  '3. If the user skips/declines a delegation or a quota limit stops it, finish planning directly without re-requesting the same role.',
+  '4. Delegated roles can use native read-only subagents in parallel; bundle related targets for the same specialty into one delegate_role call.',
 ].join('\n')
 
 export function buildLeadCompactRosterPrompt(
   roles: readonly CompactRosterEntry[],
-  options?: { readonly leadReadOnly?: boolean | undefined },
+  options?: {
+    readonly leadReadOnly?: boolean | undefined
+    readonly readOnlyOnly?: boolean | undefined
+  },
 ): string {
-  const roster = serializeCompactRoster(roles)
-  if (!roster) return ''
-  const rules = options?.leadReadOnly
-    ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
-    : COMPACT_ROSTER_PLANNING_RULES
-  return `Available session roles (delegate_role: up to 3 read-only in parallel, or 1 write per turn):\n${roster}\n\n${rules}`
+  const effectiveRoles = options?.readOnlyOnly
+    ? roles.filter((role) => role.capability === 'read_only')
+    : roles
+  if (effectiveRoles.length === 0) return ''
+  const rules = options?.readOnlyOnly
+    ? COMPACT_ROSTER_PLANNING_STAGE_RULES
+    : options?.leadReadOnly
+      ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
+      : COMPACT_ROSTER_PLANNING_RULES
+  const header = options?.readOnlyOnly
+    ? `Available read-only roles for planning (delegate_role: up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel; file-editing roles disabled until implementation):`
+    : `Available session roles (delegate_role: up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel, or 1 write per turn):`
+  const fullRoster = serializeCompactRoster(effectiveRoles, { includeMetadata: true })
+  const fullPrompt = `${header}\n${fullRoster}\n\n${rules}`
+  if (utf8ByteLength(fullPrompt) <= MAX_COMPACT_ROSTER_BYTES) {
+    return fullPrompt
+  }
+  // Adaptive compaction fallback: omit runtime/playbook tags before failing budget on large teams.
+  const compactRoster = serializeCompactRoster(effectiveRoles, { includeMetadata: false })
+  return `${header}\n${compactRoster}\n\n${rules}`
+}
+
+/**
+ * Builds a dynamic, proactive `delegate_role` tool description naming the session's active roles
+ * extracted from the frozen compact roster so all 3 CLIs see concrete delegation targets in tool schema.
+ */
+export function buildDelegateRoleToolDescription(compactRoster?: string): string {
+  const planningReadOnlyOnly = Boolean(compactRoster?.includes('file-editing roles disabled'))
+  const base = planningReadOnlyOnly
+    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel; file-editing roles disabled during planning). ` +
+      'Provide roleSlug, goal, doneCriteria, and optional multi-line brief (up to 16 KiB) for full context, then end this short Lead turn so Pact runs the specialist(s) and resumes you with the result.'
+    : `Delegate a focused task to an active session role via Pact (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel, or 1 write per turn). ` +
+      'Use proactively whenever a subtask matches a role specialty. Provide roleSlug, goal, doneCriteria, and optional multi-line brief (up to 16 KiB) for full context, then end this short Lead turn so Pact can enforce policy/approval, run the specialist(s), and resume you with the result.'
+  if (!compactRoster) return base
+  const roleBadges: string[] = []
+  let badgeChars = 0
+  for (const line of compactRoster.split('\n')) {
+    const match =
+      /^- (@[a-z0-9][a-z0-9-]{0,31}) \([^\r\n]*\) \[(write|read-only)(?: \| [^\r\n]+)?\]: /u.exec(
+        line.trim(),
+      )
+    if (!match) continue
+    const badge = `${match[1]} (${match[2]})`
+    if (badgeChars + badge.length + 2 > 280) {
+      roleBadges.push('…')
+      break
+    }
+    roleBadges.push(badge)
+    badgeChars += badge.length + 2
+  }
+  if (roleBadges.length === 0) return base
+  return `${base} Active roles: ${roleBadges.join(', ')}.`
 }
 
 export type LeadDelegationPolicy = 'none' | 'read_only_only' | 'all_roles'
@@ -364,13 +421,18 @@ export type SessionRoleInput = z.infer<typeof sessionRoleInputSchema>
 export type CompactRosterEntry = Pick<
   DefaultRole,
   'slug' | 'displayName' | 'specialty' | 'capability' | 'writeScope'
->
+> &
+  Partial<Pick<DefaultRole, 'agentId' | 'model' | 'instructions'>>
 
 /**
  * Deterministic 1-line-per-role compact roster injected into Lead prompts and validated at save time
- * so full active rosters (up to 32 roles) never silently truncate past 4 KiB UTF-8.
+ * so full active rosters (up to 32 roles) stay within the 6 KiB UTF-8 budget.
  */
-export function serializeCompactRoster(roles: readonly CompactRosterEntry[]): string {
+export function serializeCompactRoster(
+  roles: readonly CompactRosterEntry[],
+  options?: { readonly includeMetadata?: boolean | undefined },
+): string {
+  const includeMetadata = options?.includeMetadata !== false
   return roles
     .map((role) => {
       const cap = role.capability === 'write' ? 'write' : 'read-only'
@@ -378,9 +440,30 @@ export function serializeCompactRoster(roles: readonly CompactRosterEntry[]): st
         role.capability === 'write' && role.writeScope && role.writeScope.length > 0
           ? ` | scope: ${role.writeScope.join(', ')}`
           : ''
-      return `- @${role.slug} (${role.displayName}) [${cap}${scope}]: ${role.specialty}`
+      const runtime =
+        includeMetadata && role.agentId
+          ? ` — ${role.agentId}${role.model ? ` · ${role.model}` : ''}`
+          : ''
+      const playbook =
+        includeMetadata &&
+        typeof role.instructions === 'string' &&
+        role.instructions.trim().length > 0
+          ? ' | custom playbook'
+          : ''
+      return `- @${role.slug} (${role.displayName}${runtime}) [${cap}${scope}${playbook}]: ${role.specialty}`
     })
     .join('\n')
+}
+
+export function measureLeadCompactRosterBytes(roles: readonly CompactRosterEntry[]): number {
+  return Math.max(
+    utf8ByteLength(buildLeadCompactRosterPrompt(roles)),
+    utf8ByteLength(buildLeadCompactRosterPrompt(roles, { leadReadOnly: true })),
+  )
+}
+
+export function fitsLeadCompactRosterBudget(roles: readonly CompactRosterEntry[]): boolean {
+  return measureLeadCompactRosterBytes(roles) <= MAX_COMPACT_ROSTER_BYTES
 }
 
 export function validateRolesCollection(
@@ -429,10 +512,7 @@ export function validateRolesCollection(
       seenActiveSlugs.add(role.slug)
     }
   }
-  const rosterBytes = Math.max(
-    utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles)),
-    utf8ByteLength(buildLeadCompactRosterPrompt(activeRoles, { leadReadOnly: true })),
-  )
+  const rosterBytes = measureLeadCompactRosterBytes(activeRoles)
   if (rosterBytes > MAX_COMPACT_ROSTER_BYTES) {
     ctx.addIssue({
       code: 'custom',
@@ -513,13 +593,257 @@ function extractTerminalTagBody(
   return body || undefined
 }
 
+export interface SpecialistOutcomeTag {
+  readonly status: DelegationOutcomeKind
+  readonly reason?: string | undefined
+}
+
+const MAX_SPECIALIST_OUTCOME_TAG_CHARS = 512
+const MAX_SPECIALIST_OUTCOME_REASON_CHARS = 160
+const TRAILING_OUTCOME_TAG_START = '<pact_outcome'
+
+function parseTrailingOutcomeTagSlice(text: string): {
+  readonly stripped: string
+  readonly tag?: SpecialistOutcomeTag | undefined
+} {
+  const trimmed = text.trimEnd()
+  if (!trimmed.endsWith('/>')) return { stripped: text }
+  const start = trimmed.lastIndexOf(TRAILING_OUTCOME_TAG_START)
+  if (start < 0 || trimmed.length - start > MAX_SPECIALIST_OUTCOME_TAG_CHARS) {
+    return { stripped: text }
+  }
+  const rawTag = trimmed.slice(start)
+  if (!/^<pact_outcome\b(?:[^>"']|"[^"]*"|'[^']*')*\/>$/su.test(rawTag)) return { stripped: text }
+  // Tokenize quoted attributes sequentially so a `reason` value mentioning `status=...` can never
+  // spoof the actual `status` attribute, and reject duplicate/ambiguous attributes.
+  const inner = rawTag.slice(TRAILING_OUTCOME_TAG_START.length, -2).trim()
+  const attrRe = /\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/guy
+  let parsedStatus: string | undefined
+  let parsedReason: string | undefined
+  let pos = 0
+  while (pos < inner.length) {
+    attrRe.lastIndex = pos
+    const match = attrRe.exec(inner)
+    if (!match) return { stripped: text }
+    pos = attrRe.lastIndex
+    const name = match[1]!.toLowerCase()
+    const value = match[2] ?? match[3] ?? ''
+    if (name === 'status') {
+      if (parsedStatus !== undefined) return { stripped: text }
+      parsedStatus = value.trim().toLowerCase()
+    } else if (name === 'reason') {
+      if (parsedReason !== undefined) return { stripped: text }
+      parsedReason = value.trim()
+    } else {
+      return { stripped: text }
+    }
+  }
+  const checkedStatus = delegationOutcomeKindSchema.safeParse(parsedStatus ?? '')
+  if (!checkedStatus.success) return { stripped: text }
+  const reason = parsedReason
+    ? parsedReason.replaceAll(/\s+/gu, ' ').slice(0, MAX_SPECIALIST_OUTCOME_REASON_CHARS)
+    : undefined
+  const stripped = trimmed.slice(0, start).trimEnd()
+  return {
+    stripped,
+    tag: {
+      status: checkedStatus.data,
+      ...(reason ? { reason } : {}),
+    },
+  }
+}
+
+/**
+ * Safely parses an optional trailing `<pact_outcome status="verified|partial|blocked" reason="..."/>`
+ * tag emitted at the very end of a delegated specialist reply. Mid-body examples are ignored.
+ */
+export function parseSpecialistOutcomeTag(text: string): SpecialistOutcomeTag | undefined {
+  return parseTrailingOutcomeTagSlice(text).tag
+}
+
+/**
+ * Removes an optional trailing `<pact_outcome .../>` tag for display and `<pact_needs_lead>` parsing.
+ */
+export function stripSpecialistOutcomeTag(text: string): string {
+  const { stripped, tag } = parseTrailingOutcomeTagSlice(text)
+  return tag ? stripped : text
+}
+
+const LEADING_STATUS_LABEL_RE =
+  /^(?:[-•]\s*|\*\s+)?(\*{1,3}|_{1,3})?(?:status|状态)(\*{1,3}|_{1,3})?\s*[:：](\*{1,3}|_{1,3})?\s*(.*)$/iu
+const PAIRED_EMPHASIS_PREFIX_RE =
+  /^(\*\*\*|\*\*|\*|___|__|_)([^\r\n]+?)\1(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-])/u
+const BLOCKED_STATUS_VALUE_RE =
+  /^(?:(?:blocked|unverified)(?=$|[^a-z0-9_])|(?:受阻|被阻|未验证|无法验证)(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-]))/iu
+const PARTIAL_STATUS_VALUE_RE =
+  /^(?:(?:partial|partially\s+verified|incomplete)(?=$|[^a-z0-9_])|(?:部分完成|部分验证|部分)(?=$|[\s：:，,。.;；!！(（)）【】—–/\\-]))/iu
+
+function unwrapLeadingStatusValue(rawValue: string, unclosedLabelMark?: string): string {
+  let value = rawValue.trim()
+  let pendingClose = unclosedLabelMark
+  if (pendingClose && value.startsWith(pendingClose)) {
+    value = value.slice(pendingClose.length).trimStart()
+    pendingClose = undefined
+  }
+  for (let i = 0; i < 2; i += 1) {
+    const paired = PAIRED_EMPHASIS_PREFIX_RE.exec(value)
+    if (!paired) break
+    value = paired[2]!.trim()
+  }
+  if (pendingClose) {
+    const escaped = pendingClose.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const closeRe = new RegExp(
+      `^([^\\r\\n]+?)${escaped}(?=$|[\\s：:，,。.;；!！(（)）【】—–/\\\\-])`,
+      'u',
+    )
+    const closed = closeRe.exec(value)
+    if (closed) value = closed[1]!.trim()
+  }
+  return value
+}
+
+function matchLeadingExplicitStatus(line: string): 'blocked' | 'partial' | undefined {
+  const labelMatch = LEADING_STATUS_LABEL_RE.exec(line)
+  if (!labelMatch) return undefined
+  const openMark = labelMatch[1]
+  const closeBeforeColon = labelMatch[2]
+  const afterColonMark = labelMatch[3]
+  const consumesAfterColonAsLabelClose = Boolean(
+    openMark && !closeBeforeColon && afterColonMark && afterColonMark === openMark,
+  )
+  const unclosedLabelMark =
+    openMark && !closeBeforeColon && !consumesAfterColonAsLabelClose ? openMark : undefined
+  const rawValue = consumesAfterColonAsLabelClose
+    ? (labelMatch[4] ?? '')
+    : `${afterColonMark ?? ''}${labelMatch[4] ?? ''}`
+  const valueRest = unwrapLeadingStatusValue(rawValue, unclosedLabelMark)
+  if (BLOCKED_STATUS_VALUE_RE.test(valueRest)) return 'blocked'
+  if (PARTIAL_STATUS_VALUE_RE.test(valueRest)) return 'partial'
+  return undefined
+}
+
+const MARKDOWN_FENCE_LINE_RE = /^(`{3,}|~{3,})(.*)$/u
+
+export const CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS = [
+  'workflow_input_withheld',
+  'native_turn_not_started',
+] as const
+
+/**
+ * Shared pure predicate verifying whether a Lead Run's persisted or projected fields prove that
+ * native execution never started (matching `workflowInputWasNotSent`). Callers must still check
+ * `hasCommittedUserStop(run.id)` before reverting any linked delegation batch.
+ */
+export function isConfirmedUnstartedRunFields(
+  run: {
+    readonly status?: string | null | undefined
+    readonly failureKind?: string | null | undefined
+    readonly dispatchPhase?: string | null | undefined
+    readonly nativeTurnId?: string | null | undefined
+    readonly nativeOutcome?: string | null | undefined
+    readonly nativeEffectsState?: string | null | undefined
+    readonly nativeEffectsReason?: string | null | undefined
+  },
+  requireTerminal: boolean,
+): boolean {
+  if (requireTerminal) {
+    if (run.status !== 'failed' && run.status !== 'interrupted') return false
+  } else if (run.status === 'completed') {
+    return false
+  }
+  if (Boolean(run.nativeTurnId) || Boolean(run.nativeOutcome)) return false
+  if (run.failureKind === 'user_stopped') return false
+  if (
+    run.dispatchPhase != null &&
+    run.dispatchPhase !== 'not_sent' &&
+    run.dispatchPhase !== 'rejected'
+  ) {
+    return false
+  }
+  if (run.nativeEffectsState == null || run.nativeEffectsState === 'not_dispatched') {
+    return true
+  }
+  return (
+    run.nativeEffectsState === 'settled' &&
+    (run.dispatchPhase === 'not_sent' || run.dispatchPhase === 'rejected') &&
+    (run.nativeEffectsReason === 'workflow_input_withheld' ||
+      run.nativeEffectsReason === 'native_turn_not_started')
+  )
+}
+
+/**
+ * Honest specialist outcome classification with strict precedence:
+ * 1. Explicit trailing `<pact_outcome status="blocked|partial|verified" .../>`
+ * 2. Explicit leading `Status: Blocked|Unverified|Partial` body line (first 8 non-empty lines outside Markdown code fences)
+ * 3. `permissionDeniedCount > 0` fallback -> `'partial'`
+ * 4. Default -> `'verified'`
+ */
+export function classifySpecialistOutcome(input: {
+  readonly headText?: string | undefined
+  readonly tailText?: string | undefined
+  readonly permissionDeniedCount?: number | undefined
+}): { readonly outcomeKind: DelegationOutcomeKind; readonly reason?: string | undefined } {
+  const tail = input.tailText ?? ''
+  if (tail) {
+    const tag = parseSpecialistOutcomeTag(tail)
+    if (tag) {
+      return {
+        outcomeKind: tag.status,
+        ...(tag.reason ? { reason: tag.reason } : {}),
+      }
+    }
+  }
+  const head = input.headText ?? tail
+  if (head) {
+    let activeFence: { readonly char: '`' | '~'; readonly len: number } | undefined
+    let scannedBodyLines = 0
+    for (const rawLine of head.split(/\r?\n/u)) {
+      const line = rawLine.trim()
+      if (line.length === 0) continue
+      const fenceMatch = MARKDOWN_FENCE_LINE_RE.exec(line)
+      if (activeFence) {
+        if (
+          fenceMatch &&
+          fenceMatch[1]![0] === activeFence.char &&
+          fenceMatch[1]!.length >= activeFence.len &&
+          fenceMatch[2]!.trim().length === 0
+        ) {
+          activeFence = undefined
+        }
+        continue
+      }
+      if (fenceMatch) {
+        const marker = fenceMatch[1]!
+        const info = fenceMatch[2] ?? ''
+        const fenceChar: '`' | '~' = marker[0] === '~' ? '~' : '`'
+        if (fenceChar === '~' || !info.includes('`')) {
+          activeFence = { char: fenceChar, len: marker.length }
+          continue
+        }
+      }
+      scannedBodyLines += 1
+      const matched = matchLeadingExplicitStatus(line)
+      if (matched) {
+        return { outcomeKind: matched }
+      }
+      if (scannedBodyLines >= 8) break
+    }
+  }
+  if ((input.permissionDeniedCount ?? 0) > 0) {
+    return { outcomeKind: 'partial' }
+  }
+  return { outcomeKind: 'verified' }
+}
+
 /**
  * Safely parses an optional terminal `<pact_needs_lead>{...}</pact_needs_lead>` block emitted by a
  * read-only delegated specialist at turn end (slot already released; zero deadlock risk).
+ * Strips any optional trailing `<pact_outcome .../>` tag first so both tags cannot mask `needs_lead`.
  * Mid-report quoted examples are ignored because the closing tag must end the response.
  */
 export function parseSpecialistNeedsLeadTag(text: string): SpecialistNeedsLeadPayload | undefined {
-  const body = extractTerminalTagBody(text, '<pact_needs_lead>', '</pact_needs_lead>')
+  const normalized = stripSpecialistOutcomeTag(text)
+  const body = extractTerminalTagBody(normalized, '<pact_needs_lead>', '</pact_needs_lead>')
   if (!body) return undefined
   try {
     const parsed: unknown = JSON.parse(body)
@@ -585,6 +909,62 @@ export function parseLeadClarificationTag(text: string): LeadClarificationTagRes
   return undefined
 }
 
+export const delegationOutcomeKindSchema = z.enum(['verified', 'partial', 'blocked'])
+export type DelegationOutcomeKind = z.infer<typeof delegationOutcomeKindSchema>
+
+export const delegationResumeFailureCodeSchema = z.enum([
+  'loop_breaker_paused',
+  'restart_interrupted',
+  'upgrade_backfill',
+  'workspace_record_failed',
+  'dispatch_not_started',
+  'native_recovery_required',
+  'background_work_active',
+])
+export type DelegationResumeFailureCode = z.infer<typeof delegationResumeFailureCodeSchema>
+
+const LEGACY_RESUME_FAILURE_TEXT_TO_CODE: Readonly<Record<string, DelegationResumeFailureCode>> = {
+  'Loop breaker paused automatic Lead resumption.': 'loop_breaker_paused',
+  'Application restarted before Lead could resume.': 'restart_interrupted',
+  'Previous Lead resumption failed before upgrade.': 'upgrade_backfill',
+  'Delegated changes could not be recorded safely.': 'workspace_record_failed',
+  'Lead resumption did not dispatch before failing.': 'dispatch_not_started',
+  'Resolve the pending native recovery before resuming Lead.': 'native_recovery_required',
+  'Active background work prevented automatic Lead resumption.': 'background_work_active',
+}
+
+const WORKSPACE_RECORD_FAILURE_PREFIX = 'Delegated changes could not be recorded safely:'
+
+/**
+ * Decodes persisted `resume_failure_reason` values into a structured, localizable app code
+ * (`DelegationResumeFailureCode`) plus optional verbatim external/CLI diagnostic detail.
+ */
+export function decodeDelegationResumeFailure(raw: string | null | undefined): {
+  readonly code?: DelegationResumeFailureCode | undefined
+  readonly detail?: string | undefined
+} {
+  const trimmed = raw?.trim()
+  if (!trimmed) return {}
+  const directCode = delegationResumeFailureCodeSchema.safeParse(trimmed)
+  if (directCode.success) return { code: directCode.data }
+  if (Object.hasOwn(LEGACY_RESUME_FAILURE_TEXT_TO_CODE, trimmed)) {
+    return { code: LEGACY_RESUME_FAILURE_TEXT_TO_CODE[trimmed] }
+  }
+  if (trimmed.startsWith(WORKSPACE_RECORD_FAILURE_PREFIX)) {
+    const detail = trimmed.slice(WORKSPACE_RECORD_FAILURE_PREFIX.length).trim()
+    return {
+      code: 'workspace_record_failed',
+      ...(detail ? { detail } : {}),
+    }
+  }
+  return { detail: trimmed }
+}
+
+export const MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS = 160
+export const MAX_DELEGATION_REPO_MODIFIED_PATHS = 4
+export const MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS = 120
+const MAX_DELEGATION_REPO_MODIFIED_PATHS_JSON_BYTES = 180
+
 export const roleDelegationSummarySchema = z
   .strictObject({
     id: z.string().uuid(),
@@ -602,12 +982,26 @@ export const roleDelegationSummarySchema = z
     turnWriteAccess: turnWriteAccessSchema,
     contextMode: contextModeSchema.optional(),
     status: roleDelegationStatusSchema,
+    outcomeKind: delegationOutcomeKindSchema.nullable().optional(),
     approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
     goal: z.string().min(1).max(240),
     doneCriteria: z.string().min(1).max(240),
+    hasBrief: z.boolean().optional(),
     specialistRunId: z.string().uuid().nullable().optional(),
     resumeLeadRunId: z.string().uuid().nullable().optional(),
     declineReason: z.string().max(160).nullable().optional(),
+    resumeFailureCode: delegationResumeFailureCodeSchema.nullable().optional(),
+    resumeFailureReason: z
+      .string()
+      .max(MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS)
+      .nullable()
+      .optional(),
+    resumeFailedAt: z.string().datetime().nullable().optional(),
+    repoModifiedPaths: z
+      .array(z.string().min(1).max(MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS))
+      .max(MAX_DELEGATION_REPO_MODIFIED_PATHS)
+      .optional(),
+    repoModifiedCount: z.number().int().nonnegative().optional(),
     clarification: delegationClarificationSchema.nullable().optional(),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
@@ -781,10 +1175,21 @@ export const MAX_DELEGATION_GOAL_CHARS = 240
 export const MAX_DELEGATION_DONE_CRITERIA_CHARS = 240
 export const MAX_DELEGATION_GOAL_JSON_BYTES = 360
 export const MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES = 360
+export const MAX_DELEGATION_BRIEF_BYTES = 16 * 1024
+export const MAX_DELEGATION_BRIEF_JSON_BYTES = 24 * 1024
 export const MAX_DELEGATION_DECLINE_REASON_CHARS = 160
 export const MAX_DELEGATION_CONTEXT_REFS = 8
 export const MAX_DELEGATION_SUGGESTED_PATHS = 8
 export const MAX_DELEGATION_REF_CHARS = 240
+
+function hasUnsupportedMultilineControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
 
 function sliceCodePoints(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value
@@ -826,16 +1231,30 @@ export function buildBoundedDelegationSummary(
     | 'specialistRunId'
     | 'resumeLeadRunId'
     | 'declineReason'
+    | 'resumeFailureCode'
+    | 'resumeFailureReason'
+    | 'resumeFailedAt'
+    | 'outcomeKind'
+    | 'repoModifiedPaths'
+    | 'repoModifiedCount'
     | 'contextMode'
     | 'fanoutBatchId'
     | 'clarification'
+    | 'hasBrief'
   > & {
     readonly fanoutBatchId?: string | null | undefined
+    readonly hasBrief?: boolean | null | undefined
     readonly contextMode?: ContextMode | null | undefined
+    readonly outcomeKind?: DelegationOutcomeKind | null | undefined
     readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
     readonly specialistRunId?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
     readonly declineReason?: string | null | undefined
+    readonly resumeFailureCode?: DelegationResumeFailureCode | null | undefined
+    readonly resumeFailureReason?: string | null | undefined
+    readonly resumeFailedAt?: string | null | undefined
+    readonly repoModifiedPaths?: readonly string[] | null | undefined
+    readonly repoModifiedCount?: number | null | undefined
     readonly clarification?: DelegationClarification | null | undefined
   },
 ): RoleDelegationSummary {
@@ -847,6 +1266,34 @@ export function buildBoundedDelegationSummary(
   const baseDecline = input.declineReason
     ? sliceCodePoints(input.declineReason, MAX_DELEGATION_DECLINE_REASON_CHARS)
     : undefined
+  const decodedResumeFailure = decodeDelegationResumeFailure(input.resumeFailureReason)
+  const baseResumeFailureCode = input.resumeFailureCode ?? decodedResumeFailure.code
+  const baseResumeFailure = decodedResumeFailure.detail
+    ? sliceCodePoints(decodedResumeFailure.detail, MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS) ||
+      undefined
+    : undefined
+  const normalizedModifiedPaths: string[] = []
+  if (input.repoModifiedPaths && input.repoModifiedPaths.length > 0) {
+    let pathsBytes = 2 // "[]"
+    for (const rawPath of input.repoModifiedPaths) {
+      if (normalizedModifiedPaths.length >= MAX_DELEGATION_REPO_MODIFIED_PATHS) break
+      if (rawPath.length === 0) continue
+      const bounded = sliceCodePoints(rawPath, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS)
+      const nextBytes =
+        pathsBytes +
+        (normalizedModifiedPaths.length > 0 ? 1 : 0) +
+        utf8ByteLength(JSON.stringify(bounded))
+      if (nextBytes > MAX_DELEGATION_REPO_MODIFIED_PATHS_JSON_BYTES) break
+      normalizedModifiedPaths.push(bounded)
+      pathsBytes = nextBytes
+    }
+  }
+  const effectiveRepoModifiedCount =
+    typeof input.repoModifiedCount === 'number' && input.repoModifiedCount > 0
+      ? Math.max(input.repoModifiedCount, normalizedModifiedPaths.length)
+      : normalizedModifiedPaths.length > 0
+        ? normalizedModifiedPaths.length
+        : undefined
   const baseClarification: DelegationClarification | undefined = input.clarification
     ? {
         status: input.clarification.status,
@@ -888,12 +1335,19 @@ export function buildBoundedDelegationSummary(
     turnWriteAccess: input.turnWriteAccess,
     ...(input.contextMode ? { contextMode: input.contextMode } : {}),
     status: input.status,
+    ...(input.outcomeKind ? { outcomeKind: input.outcomeKind } : {}),
     ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
     goal: baseGoal,
     doneCriteria: baseDone,
+    ...(input.hasBrief ? { hasBrief: true } : {}),
     ...(input.specialistRunId ? { specialistRunId: input.specialistRunId } : {}),
     ...(input.resumeLeadRunId ? { resumeLeadRunId: input.resumeLeadRunId } : {}),
     ...(baseDecline ? { declineReason: baseDecline } : {}),
+    ...(baseResumeFailureCode ? { resumeFailureCode: baseResumeFailureCode } : {}),
+    ...(baseResumeFailure ? { resumeFailureReason: baseResumeFailure } : {}),
+    ...(input.resumeFailedAt ? { resumeFailedAt: input.resumeFailedAt } : {}),
+    ...(normalizedModifiedPaths.length > 0 ? { repoModifiedPaths: normalizedModifiedPaths } : {}),
+    ...(effectiveRepoModifiedCount ? { repoModifiedCount: effectiveRepoModifiedCount } : {}),
     ...(baseClarification ? { clarification: baseClarification } : {}),
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
@@ -901,6 +1355,18 @@ export function buildBoundedDelegationSummary(
 
   let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess <= 0) return summary
+
+  if (summary.repoModifiedPaths && summary.repoModifiedPaths.length > 0) {
+    while (excess > 0 && summary.repoModifiedPaths.length > 1) {
+      summary.repoModifiedPaths = summary.repoModifiedPaths.slice(0, -1)
+      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    }
+    if (excess > 0) {
+      delete summary.repoModifiedPaths
+      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    }
+    if (excess <= 0) return summary
+  }
 
   if (summary.clarification) {
     if (summary.clarification.answer) {
@@ -935,6 +1401,18 @@ export function buildBoundedDelegationSummary(
     if (excess <= 0) return summary
   }
 
+  if (summary.resumeFailureReason) {
+    const currentBytes = utf8ByteLength(JSON.stringify(summary.resumeFailureReason))
+    const targetBytes = Math.max(32, currentBytes - excess)
+    summary.resumeFailureReason = truncateStringToJsonBytes(
+      summary.resumeFailureReason,
+      targetBytes,
+      '…',
+    )
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if (excess <= 0) return summary
+  }
+
   const doneBytes = utf8ByteLength(JSON.stringify(summary.doneCriteria))
   const goalBytes = utf8ByteLength(JSON.stringify(summary.goal))
   const minDoneBytes = 32
@@ -950,6 +1428,10 @@ export function buildBoundedDelegationSummary(
   excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess > 0 && summary.declineReason) {
     delete summary.declineReason
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  }
+  if (excess > 0 && summary.resumeFailureReason) {
+    delete summary.resumeFailureReason
     excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   }
   if (excess > 0 && summary.clarification?.options?.length) {
@@ -1022,6 +1504,23 @@ export const delegateRoleInputShape = {
       (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES,
       `Delegation doneCriteria exceeds the ${MAX_DELEGATION_DONE_CRITERIA_JSON_BYTES}-byte JSON UTF-8 budget.`,
     ),
+  brief: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      (value) => !hasUnsupportedMultilineControlChars(value),
+      'Delegation brief cannot contain unsupported control characters.',
+    )
+    .refine(
+      (value) => utf8ByteLength(value) <= MAX_DELEGATION_BRIEF_BYTES,
+      `Delegation brief must not exceed ${MAX_DELEGATION_BRIEF_BYTES} UTF-8 bytes.`,
+    )
+    .refine(
+      (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_BRIEF_JSON_BYTES,
+      `Delegation brief exceeds the ${MAX_DELEGATION_BRIEF_JSON_BYTES}-byte JSON UTF-8 budget.`,
+    )
+    .optional(),
   contextRefs: z
     .array(
       z
@@ -1058,6 +1557,7 @@ export const delegateRoleErrorCodeSchema = z.enum([
   'write_role_forbidden_in_plan',
   'delegation_already_queued',
   'turn_already_settled',
+  'turn_superseded',
   'quota_exhausted',
   'role_cli_unavailable',
   'role_declined_on_message',
@@ -1080,6 +1580,10 @@ export const delegateRoleResultSchema = z.union([
     targetRoleSlug: roleSlugSchema,
     status: z.literal('queued_on_turn'),
     idempotentReplay: z.boolean(),
+    droppedPaths: z
+      .array(z.string().min(1).max(MAX_DELEGATION_REF_CHARS))
+      .max(MAX_DELEGATION_SUGGESTED_PATHS)
+      .optional(),
   }),
   z.strictObject({
     ok: z.literal(false),
@@ -1102,6 +1606,7 @@ export const roleDelegationDecisionSchema = z.enum([
   'disable_limit_and_allow',
   'decline',
   'answer_clarification',
+  'retry_resume',
 ])
 export type RoleDelegationDecision = z.infer<typeof roleDelegationDecisionSchema>
 

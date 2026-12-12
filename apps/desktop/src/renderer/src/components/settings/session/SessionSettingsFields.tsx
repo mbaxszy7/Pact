@@ -901,6 +901,11 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
               {t('session_settings.read_only')}
             </button>
           </div>
+          <p className="text-caption text-tertiary">
+            {leadCapability === 'write'
+              ? t('session_settings.can_edit_hint')
+              : t('session_settings.read_only_hint')}
+          </p>
           {leadCapability === 'read_only' && !hasActiveWritableRole(activeRoles) ? (
             <p
               data-pact-lead-readonly-hint

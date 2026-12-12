@@ -77,6 +77,7 @@ export type PlanSubmissionRejection = {
 export interface ClaudeBackgroundRunOwner {
   observation: AbortController
   executorId: string
+  isDetached: () => boolean
   sourceGrant?: { runId: string; grant: string; active: boolean } | undefined
   sourceReader?: AgentCollaborationSourceReader | undefined
   steer?: (input: AgentSteerInput, signal: AbortSignal) => Promise<AgentSteerResult>

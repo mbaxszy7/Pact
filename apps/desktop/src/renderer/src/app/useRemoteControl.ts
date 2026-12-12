@@ -15,6 +15,7 @@ import { clearRendererHostCaches } from './remote-host-scope'
 export interface RemoteControlFlow {
   readonly status: RemoteControlStatus | undefined
   readonly activeHostKey: string
+  readonly hostResolved: boolean
   readonly activeHost: RemoteActiveHostContext | undefined
   readonly isRemoteActive: boolean
   readonly loading: boolean
@@ -53,7 +54,12 @@ export interface RemoteControlFlow {
 export function useRemoteControl(): RemoteControlFlow {
   const queryClient = useQueryClient()
   const [status, setStatus] = useState<RemoteControlStatus | undefined>(undefined)
-  const [loading, setLoading] = useState(true)
+  const [hostResolved, setHostResolved] = useState(
+    () => typeof window.pact?.getRemoteControlStatus !== 'function',
+  )
+  const [loading, setLoading] = useState(
+    () => typeof window.pact?.getRemoteControlStatus === 'function',
+  )
   const [busy, setBusy] = useState(false)
   const [loadError, setLoadError] = useState<string | undefined>(undefined)
   const [actionError, setActionError] = useState<string | undefined>(undefined)
@@ -79,7 +85,10 @@ export function useRemoteControl(): RemoteControlFlow {
     let active = true
     const load = async (): Promise<void> => {
       if (!window.pact.getRemoteControlStatus) {
-        if (active) setLoading(false)
+        if (active) {
+          setHostResolved(true)
+          setLoading(false)
+        }
         return
       }
       try {
@@ -88,6 +97,7 @@ export function useRemoteControl(): RemoteControlFlow {
         if (res.ok) {
           setStatus(res.value)
           setLoadError(undefined)
+          setHostResolved(true)
         } else {
           setLoadError(res.error.message)
         }
@@ -97,13 +107,16 @@ export function useRemoteControl(): RemoteControlFlow {
           error instanceof Error ? error.message : 'Failed to load remote control state.',
         )
       } finally {
-        if (active) setLoading(false)
+        if (active) {
+          setLoading(false)
+        }
       }
     }
     void load()
     const unsubscribe = window.pact.onRemoteControlChanged?.((next) => {
       if (!active) return
       setStatus(next)
+      setHostResolved(true)
       setLoadError(undefined)
       if (!next.relayConfigured) {
         setExpandedRemoteHostId(undefined)
@@ -123,8 +136,10 @@ export function useRemoteControl(): RemoteControlFlow {
       setLoadError(undefined)
       try {
         const res = await window.pact.getRemoteControlStatus()
-        if (res.ok) setStatus(res.value)
-        else setLoadError(res.error.message)
+        if (res.ok) {
+          setStatus(res.value)
+          setHostResolved(true)
+        } else setLoadError(res.error.message)
       } catch (error) {
         setLoadError(
           error instanceof Error ? error.message : 'Failed to load remote control state.',
@@ -243,6 +258,7 @@ export function useRemoteControl(): RemoteControlFlow {
   return {
     status,
     activeHostKey,
+    hostResolved,
     activeHost: status?.activeHost,
     isRemoteActive: status?.activeHost.kind === 'remote',
     loading,

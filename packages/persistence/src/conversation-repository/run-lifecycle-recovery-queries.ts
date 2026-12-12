@@ -19,6 +19,7 @@ import {
   conversationMessages,
   nativeAgentContexts,
   nativeRebuildOperations,
+  roleDelegations,
   sessions,
 } from '../schema/index.js'
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
@@ -427,6 +428,27 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
             'Pact lost observation before the native Turn was confirmed.',
           )
       }
+      const now = new Date().toISOString()
+      repo.database
+        .update(roleDelegations)
+        .set({
+          status: 'cancelled',
+          declineReason: 'pact_restarted',
+          resumeClaimedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            inArray(roleDelegations.sessionId, sessionIds),
+            eq(roleDelegations.status, 'queued_on_turn'),
+            sql`EXISTS (
+              SELECT 1 FROM agent_runs r
+              WHERE r.id = ${roleDelegations.parentRunId}
+                AND (r.native_effects_state = 'unknown' OR r.status IN ('interrupted', 'failed'))
+            )`,
+          ),
+        )
+        .run()
       for (const sessionId of sessionIds) refreshNativeSessionMetadata(repo.database, sessionId)
     })
   }

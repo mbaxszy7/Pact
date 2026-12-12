@@ -297,6 +297,8 @@ export class InteractionAndTitleCoordinator {
     return [...this.core.permissions.values()]
       .filter((pending) => pending.sessionId === sessionId && this.interactionCurrent(pending))
       .map((pending) => {
+        const run = this.core.conversations.findRun(pending.operationId)
+        const roleId = run?.roleId ?? pending.roleId
         const projection: PendingNativeInteraction = {
           agentId: pending.agentId,
           bindingGeneration: pending.bindingGeneration,
@@ -309,6 +311,9 @@ export class InteractionAndTitleCoordinator {
             createdAt: pending.request.createdAt,
           },
         }
+        if (roleId) projection.roleId = roleId
+        if (run?.roleSlug) projection.roleSlug = run.roleSlug
+        if (run?.roleDisplayName) projection.roleDisplayName = run.roleDisplayName
         if (pending.executorId) projection.executorId = pending.executorId
         return projection
       })
@@ -676,6 +681,7 @@ export class InteractionAndTitleCoordinator {
                   : 'cancel'
               : decision.action,
           ...(action ? { actionId: action.id, actionKind: action.kind } : {}),
+          interactionKind: details?.kind ?? 'approval',
         },
         scope(sessionHasPendingInteractions(request.id)),
       )

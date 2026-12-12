@@ -24,6 +24,7 @@ import {
   conversationInterestSchema,
   CONVERSATION_INTEREST_ITEMS,
   conversationPatchSchema,
+  runtimePreparationInvalidatedEventSchema,
   sessionCatalogPushEventSchema,
   conversationRetryInputSchema,
   conversationSendInputSchema,
@@ -710,6 +711,14 @@ export function registerConversationIpcHandlers(
       }
     }) ?? (() => undefined)
 
+  const unsubscribeRuntimePreparationInvalidated =
+    utilityClient.subscribeRuntimePreparationInvalidated?.((event) => {
+      const payload = runtimePreparationInvalidatedEventSchema.parse(event)
+      for (const window of trust.trustedWindows()) {
+        window.webContents.send(IPC_CHANNELS.runtimePreparationInvalidated, payload)
+      }
+    }) ?? (() => undefined)
+
   const dispose = (): void => {
     disposed = true
     for (const entry of interests.values()) entry.release()
@@ -756,6 +765,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sideChatSyncMainReceipt)
     unsubscribe()
     unsubscribeCatalogPush()
+    unsubscribeRuntimePreparationInvalidated()
     visibilityListeners.clear()
   }
   const isSessionVisible = (sessionId: string): boolean =>

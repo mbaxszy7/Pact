@@ -1,9 +1,9 @@
 import type { HookCallbackMatcher, HookEvent } from '@anthropic-ai/claude-agent-sdk'
 
+import { createHash } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   CollaborationInputObservation,
   CollaborationRetainedPlan,
@@ -13,6 +13,7 @@ import type {
 } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
+import { resolveReadOnlyModeFlags, type AgentRunInput } from '@pact/agent-runtime'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
@@ -59,6 +60,7 @@ import { mergeWorkflowInput, readWorkflowReview } from '../collaboration-answer'
 import {
   collaborationToolAllowed,
   isClaudeReadOnlyTool,
+  isClaudeRoleReadOnlyDisallowedTool,
   validateReadOnlyClaudeAgentInput,
 } from '../collaboration-prompt'
 import { workspaceRelativePath } from '../native-file-changes'
@@ -76,6 +78,8 @@ export interface ClaudePlanCaptureHost {
   readonly nativeReview: boolean
   readonly nativeInputResult: boolean
   readonly readOnlyStage: boolean
+  readonly strictFrozenReadOnly?: boolean | undefined
+  readonly roleReadOnly?: boolean | undefined
   readonly effectiveReadOnly: boolean
   readonly allowLeadInteractiveQuestions: boolean
   readonly allowReadOnlySubagents: boolean
@@ -97,6 +101,7 @@ export interface ClaudePlanCaptureHost {
   readonly signal: AbortSignal
   readonly observationSignal: AbortSignal
   readonly isTerminalOrReleased: () => boolean
+  readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
   readonly getProjectionFailure: () => AgentExecutionError | undefined
   readonly setProjectionFailure: (failure: AgentExecutionError) => void
   readonly failProjection: (error: unknown, deferForegroundFailure?: boolean) => void
@@ -111,10 +116,33 @@ export interface ClaudeRetentionCallState {
   postObserved: boolean
 }
 
+export function digestDelegateRoleInput(args: DelegateRoleInput): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        roleSlug: args.roleSlug,
+        goal: args.goal,
+        doneCriteria: args.doneCriteria,
+        brief: args.brief ?? null,
+        contextRefs: args.contextRefs ?? [],
+        suggestedPaths: args.suggestedPaths ?? [],
+        contextMode: args.contextMode ?? null,
+      }),
+    )
+    .digest('hex')
+}
+
 export type ClaudeWorkflowCallEntry =
   | { kind: 'review'; bytes: Buffer; confirmed: boolean; conflict: boolean }
   | { kind: 'input'; value: import('@pact/contracts').CollaborationInputObservation }
-  | { kind: 'delegate_role'; args: DelegateRoleInput; confirmed: boolean }
+  | {
+      kind: 'delegate_role'
+      roleSlug: string
+      goal: string
+      doneCriteria: string
+      inputDigest?: string | undefined
+      confirmed: boolean
+    }
 
 function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): number {
   const keyBytes = Math.max(Buffer.byteLength(key, 'utf8'), key.length * 2)
@@ -209,7 +237,9 @@ export class ClaudePlanCaptureCoordinator {
   inputResult: import('@pact/contracts').CollaborationInputObservation | undefined
   private readonly validatedDelegations: Array<{
     args: DelegateRoleInput
+    inputDigest: string
     capability: 'read_only' | 'write'
+    stagingToken: string
     toolUseId?: string | undefined
   }> = []
   private committedDelegationCount = 0
@@ -220,6 +250,18 @@ export class ClaudePlanCaptureCoordinator {
     string,
     { readonly toolName: string; readonly normalizedInput: unknown }
   >()
+  private readonly admittedWakeDelegationCalls = new Map<string, string>()
+  private readonly admittedForegroundDelegationCalls = new Map<
+    string,
+    { readonly inputDigest?: string | undefined; state: 'admitted' | 'staged' | 'rejected' }
+  >()
+  private readonly trackedPreToolUseDigests = new Set<string>()
+  private readonly unkeyedRejectedDelegations: Array<{
+    readonly toolUseId?: string | undefined
+    readonly inputDigest?: string | undefined
+  }> = []
+  private readonly settledDelegationToolIds = new Set<string>()
+  private nextDelegationStageSeq = 0
   private readonly stagedOpenPlanChunks: Array<{
     readonly toolUseId?: string | undefined
     readonly offset: number
@@ -253,39 +295,305 @@ export class ClaudePlanCaptureCoordinator {
     return total >= MAX_PARALLEL_READ_ONLY_FANOUT
   }
 
+  private markDelegationToolSettled(toolUseId?: string): void {
+    if (!toolUseId) return
+    this.admittedForegroundDelegationCalls.delete(toolUseId)
+    if (this.settledDelegationToolIds.size >= 64) {
+      const oldest = this.settledDelegationToolIds.values().next().value
+      if (oldest !== undefined) this.settledDelegationToolIds.delete(oldest)
+    }
+    this.settledDelegationToolIds.add(toolUseId)
+  }
+
+  private recordAdmittedForegroundDelegationCall(toolUseId: string, rawInput: unknown): void {
+    if (
+      this.admittedForegroundDelegationCalls.size >= 32 &&
+      !this.admittedForegroundDelegationCalls.has(toolUseId)
+    ) {
+      const oldest = this.admittedForegroundDelegationCalls.keys().next().value
+      if (oldest !== undefined) this.admittedForegroundDelegationCalls.delete(oldest)
+    }
+    const parsed = delegateRoleInputSchema.safeParse(rawInput)
+    const digest = parsed.success ? digestDelegateRoleInput(parsed.data) : undefined
+    if (digest) {
+      if (this.trackedPreToolUseDigests.size >= 32 && !this.trackedPreToolUseDigests.has(digest)) {
+        const oldest = this.trackedPreToolUseDigests.values().next().value
+        if (oldest !== undefined) this.trackedPreToolUseDigests.delete(oldest)
+      }
+      this.trackedPreToolUseDigests.add(digest)
+    }
+    this.admittedForegroundDelegationCalls.set(toolUseId, {
+      ...(digest ? { inputDigest: digest } : {}),
+      state: 'admitted',
+    })
+  }
+
   recordValidatedDelegation(
     args: DelegateRoleInput,
     toolUseId?: string,
     capability: 'read_only' | 'write' = 'read_only',
-  ): boolean {
+  ): string | false {
     if (this.isDelegationSlotTaken(capability)) {
       return false
     }
-    this.validatedDelegations.push({ args, capability, ...(toolUseId ? { toolUseId } : {}) })
+    const inputDigest = digestDelegateRoleInput(args)
+    let resolvedToolUseId = toolUseId
+    if (resolvedToolUseId) {
+      this.admittedForegroundDelegationCalls.set(resolvedToolUseId, {
+        inputDigest,
+        state: 'staged',
+      })
+    } else {
+      const matchingAdmittedIds: string[] = []
+      for (const [id, entry] of this.admittedForegroundDelegationCalls.entries()) {
+        if (entry.state === 'admitted' && entry.inputDigest === inputDigest) {
+          matchingAdmittedIds.push(id)
+        }
+      }
+      if (matchingAdmittedIds.length === 1) {
+        resolvedToolUseId = matchingAdmittedIds[0]!
+        this.admittedForegroundDelegationCalls.set(resolvedToolUseId, {
+          inputDigest,
+          state: 'staged',
+        })
+      }
+    }
+    this.nextDelegationStageSeq += 1
+    const stagingToken = `stage:${this.nextDelegationStageSeq}`
+    this.validatedDelegations.push({
+      args,
+      inputDigest,
+      capability,
+      stagingToken,
+      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+    })
     if (capability === 'write') this.hasWriteDelegation = true
-    return true
+    return stagingToken
   }
 
-  releaseValidatedDelegation(toolUseId?: string): void {
+  recordRejectedDelegationCall(toolUseId?: string, args?: DelegateRoleInput): void {
+    const inputDigest = args ? digestDelegateRoleInput(args) : undefined
+    if (toolUseId) {
+      if (
+        this.admittedForegroundDelegationCalls.size >= 32 &&
+        !this.admittedForegroundDelegationCalls.has(toolUseId)
+      ) {
+        const oldest = this.admittedForegroundDelegationCalls.keys().next().value
+        if (oldest !== undefined) this.admittedForegroundDelegationCalls.delete(oldest)
+      }
+      this.admittedForegroundDelegationCalls.set(toolUseId, {
+        ...(inputDigest ? { inputDigest } : {}),
+        state: 'rejected',
+      })
+      return
+    }
+    if (inputDigest) {
+      const matchingAdmittedIds: string[] = []
+      for (const [id, entry] of this.admittedForegroundDelegationCalls.entries()) {
+        if (entry.state === 'admitted' && entry.inputDigest === inputDigest) {
+          matchingAdmittedIds.push(id)
+        }
+      }
+      if (matchingAdmittedIds.length === 1) {
+        this.admittedForegroundDelegationCalls.set(matchingAdmittedIds[0]!, {
+          inputDigest,
+          state: 'rejected',
+        })
+        return
+      }
+    }
+    if (this.unkeyedRejectedDelegations.length >= 32) {
+      this.unkeyedRejectedDelegations.shift()
+    }
+    this.unkeyedRejectedDelegations.push(inputDigest ? { inputDigest } : {})
+  }
+
+  private consumeRejectedOrSettledDelegationCall(
+    toolUseId: string | undefined,
+    inputDigest: string | undefined,
+    fallbackDigest?: string,
+  ): {
+    readonly status: 'duplicate' | 'retired_rejected' | 'normal' | 'deferred_unmatched'
+    readonly effectiveDigest?: string | undefined
+  } {
+    if (toolUseId && this.settledDelegationToolIds.has(toolUseId)) {
+      return { status: 'duplicate' }
+    }
+    const candidateDigests = [
+      ...new Set(
+        [inputDigest, fallbackDigest].filter(
+          (digest): digest is string => typeof digest === 'string' && digest.length > 0,
+        ),
+      ),
+    ]
+    let effectiveDigest = candidateDigests[0]
+    if (toolUseId) {
+      const admitted = this.admittedForegroundDelegationCalls.get(toolUseId)
+      effectiveDigest ??= admitted?.inputDigest
+      if (admitted?.state === 'rejected') {
+        this.markDelegationToolSettled(toolUseId)
+        return { status: 'retired_rejected', effectiveDigest }
+      }
+      if (admitted?.state === 'staged') {
+        this.markDelegationToolSettled(toolUseId)
+        return { status: 'normal', effectiveDigest }
+      }
+    }
+    for (const digest of candidateDigests) {
+      const rejectedIdx = this.unkeyedRejectedDelegations.findIndex(
+        (entry) => entry.inputDigest === digest,
+      )
+      if (rejectedIdx >= 0) {
+        this.unkeyedRejectedDelegations.splice(rejectedIdx, 1)
+        this.markDelegationToolSettled(toolUseId)
+        return { status: 'retired_rejected', effectiveDigest: digest }
+      }
+    }
+    // If `PreToolUse.updatedInput` rewrote args A -> B and an early error `tool_result` arrives
+    // carrying only original message digest A while an unbound staged delegation exists under B,
+    // keep `toolUseId` unsettled so the real `PostToolUseFailure` (carrying final input B) can
+    // still match and release B's exclusive write slot cleanly.
+    if (
+      toolUseId &&
+      fallbackDigest === undefined &&
+      candidateDigests.length > 0 &&
+      !this.admittedForegroundDelegationCalls.has(toolUseId) &&
+      !this.validatedDelegations.some(
+        (entry) =>
+          entry.toolUseId === toolUseId ||
+          (!entry.toolUseId && candidateDigests.includes(entry.inputDigest)),
+      ) &&
+      this.validatedDelegations.some((entry) => !entry.toolUseId)
+    ) {
+      return { status: 'deferred_unmatched', effectiveDigest }
+    }
+    this.markDelegationToolSettled(toolUseId)
+    return { status: 'normal', effectiveDigest }
+  }
+
+  private reconcileUnboundDigestGroup(inputDigest: string): boolean {
+    // Pigeonhole digest-group settlement for unkeyed calls: release any excess unbound staged
+    // slots that can no longer be backed by remaining unsettled admitted/staged calls of the same
+    // digest, recalculating write-slot occupancy via `removeValidatedDelegationAt`.
+    let liveAdmittedForDigest = 0
+    for (const entry of this.admittedForegroundDelegationCalls.values()) {
+      if (
+        entry.inputDigest === inputDigest &&
+        (entry.state === 'admitted' || entry.state === 'staged')
+      ) {
+        liveAdmittedForDigest += 1
+      }
+    }
+    let boundStagedForDigest = 0
+    const unboundIndices: number[] = []
+    for (let i = 0; i < this.validatedDelegations.length; i += 1) {
+      const entry = this.validatedDelegations[i]!
+      if (entry.inputDigest !== inputDigest) continue
+      if (entry.toolUseId) boundStagedForDigest += 1
+      else unboundIndices.push(i)
+    }
+    const remainingUnboundCandidates = Math.max(0, liveAdmittedForDigest - boundStagedForDigest)
+    const excessUnbound = unboundIndices.length - remainingUnboundCandidates
+    if (excessUnbound > 0) {
+      for (let k = excessUnbound - 1; k >= 0; k -= 1) {
+        this.removeValidatedDelegationAt(unboundIndices[k]!)
+      }
+      return true
+    }
+    return unboundIndices.length > 0 || boundStagedForDigest > 0 || liveAdmittedForDigest > 0
+  }
+
+  clearPendingWakeDelegations(): void {
+    this.admittedWakeDelegationCalls.clear()
+  }
+
+  /**
+   * Unified failure/error settlement for both Hook (`PostToolUse` error / `PostToolUseFailure`)
+   * and message projection (`tool_result` error). Checks rejected/already-settled call tracking
+   * first, reconciles unbound digest-group pigeonhole counts whenever a rejected candidate retires,
+   * and refuses to speculatively evict an unkeyed accepted slot while a same-digest sibling lives.
+   */
+  handleDelegationCallFailure(
+    toolUseId?: string,
+    inputDigest?: string,
+    fallbackDigest?: string,
+  ): void {
+    const consumed = this.consumeRejectedOrSettledDelegationCall(
+      toolUseId,
+      inputDigest,
+      fallbackDigest,
+    )
+    if (consumed.status === 'duplicate' || consumed.status === 'deferred_unmatched') {
+      return
+    }
+    const candidateDigests = [
+      ...new Set(
+        [consumed.effectiveDigest, inputDigest, fallbackDigest].filter(
+          (digest): digest is string => typeof digest === 'string' && digest.length > 0,
+        ),
+      ),
+    ]
+    if (consumed.status === 'retired_rejected') {
+      for (const digest of candidateDigests) {
+        if (this.trackedPreToolUseDigests.has(digest)) {
+          this.reconcileUnboundDigestGroup(digest)
+        }
+      }
+      return
+    }
+    if (toolUseId) {
+      const exactIdx = this.validatedDelegations.findIndex((entry) => entry.toolUseId === toolUseId)
+      if (exactIdx >= 0) {
+        this.removeValidatedDelegationAt(exactIdx)
+        return
+      }
+    }
+    for (const digest of candidateDigests) {
+      if (this.reconcileUnboundDigestGroup(digest)) {
+        return
+      }
+    }
+    for (const digest of candidateDigests) {
+      const before = this.validatedDelegations.length
+      this.releaseValidatedDelegation(toolUseId, digest)
+      if (this.validatedDelegations.length < before) return
+    }
+    if (candidateDigests.length === 0) {
+      this.releaseValidatedDelegation(toolUseId, undefined)
+    }
+  }
+
+  private removeValidatedDelegationAt(index: number): void {
+    if (index < 0 || index >= this.validatedDelegations.length) return
+    const [removed] = this.validatedDelegations.splice(index, 1)
+    if (removed?.capability === 'write' && this.committedDelegationCount === 0) {
+      this.hasWriteDelegation = this.validatedDelegations.some((e) => e.capability === 'write')
+    }
+  }
+
+  releaseValidatedDelegation(toolUseId?: string, inputDigest?: string): void {
     if (this.validatedDelegations.length === 0) return
     let index = -1
     if (toolUseId) {
       index = this.validatedDelegations.findIndex((entry) => entry.toolUseId === toolUseId)
-      if (
-        index < 0 &&
-        this.validatedDelegations.length === 1 &&
-        !this.validatedDelegations[0]!.toolUseId
-      ) {
-        index = 0
+      if (index < 0 && inputDigest) {
+        const matches = this.validatedDelegations
+          .map((entry, idx) => (!entry.toolUseId && entry.inputDigest === inputDigest ? idx : -1))
+          .filter((idx) => idx >= 0)
+        if (matches.length === 1) {
+          index = matches[0]!
+        }
       }
-    } else if (this.validatedDelegations.length === 1 && !this.validatedDelegations[0]!.toolUseId) {
-      index = 0
+    } else if (inputDigest) {
+      const matches = this.validatedDelegations
+        .map((entry, idx) => (!entry.toolUseId && entry.inputDigest === inputDigest ? idx : -1))
+        .filter((idx) => idx >= 0)
+      if (matches.length === 1) {
+        index = matches[0]!
+      }
     }
     if (index >= 0) {
-      const [removed] = this.validatedDelegations.splice(index, 1)
-      if (removed?.capability === 'write' && this.committedDelegationCount === 0) {
-        this.hasWriteDelegation = this.validatedDelegations.some((e) => e.capability === 'write')
-      }
+      this.removeValidatedDelegationAt(index)
     }
   }
 
@@ -327,6 +635,43 @@ export class ClaudePlanCaptureCoordinator {
 
   clearAdmittedSessionControlCalls(): void {
     this.admittedSessionControlCalls.clear()
+  }
+
+  private recordAdmittedWakeDelegationCall(toolUseId: string, args: DelegateRoleInput): boolean {
+    if (
+      this.admittedWakeDelegationCalls.size >= 16 &&
+      !this.admittedWakeDelegationCalls.has(toolUseId)
+    ) {
+      return false
+    }
+    this.admittedWakeDelegationCalls.set(toolUseId, digestDelegateRoleInput(args))
+    return true
+  }
+
+  consumeAdmittedWakeDelegationCall(
+    toolUseId: string | undefined,
+    args: DelegateRoleInput,
+  ): string | undefined {
+    const digest = digestDelegateRoleInput(args)
+    if (toolUseId !== undefined) {
+      const admittedDigest = this.admittedWakeDelegationCalls.get(toolUseId)
+      if (!admittedDigest || admittedDigest !== digest) {
+        return undefined
+      }
+      this.admittedWakeDelegationCalls.delete(toolUseId)
+      return toolUseId
+    }
+    let matchedId: string | undefined
+    for (const [id, entryDigest] of this.admittedWakeDelegationCalls) {
+      if (entryDigest === digest) {
+        if (matchedId !== undefined) return undefined
+        matchedId = id
+      }
+    }
+    if (matchedId !== undefined) {
+      this.admittedWakeDelegationCalls.delete(matchedId)
+    }
+    return matchedId
   }
 
   consumeAdmittedSessionControlCall(
@@ -488,6 +833,10 @@ export class ClaudePlanCaptureCoordinator {
   }): void {
     const id = hook.tool_use_id
     if (!id || id.length > 1024) return
+    const parsedHookInput = delegateRoleInputSchema.safeParse(hook.tool_input)
+    const hookDigest = parsedHookInput.success
+      ? digestDelegateRoleInput(parsedHookInput.data)
+      : undefined
     const response = hook.tool_response
     const isErrorResponse =
       response !== null &&
@@ -496,7 +845,7 @@ export class ClaudePlanCaptureCoordinator {
       (Reflect.get(response, 'isError') === true || Reflect.get(response, 'is_error') === true)
     if (isErrorResponse) {
       this.workflowCalls.delete(id)
-      this.releaseValidatedDelegation(id)
+      this.handleDelegationCallFailure(id, hookDigest)
       return
     }
     const structured: unknown =
@@ -505,37 +854,67 @@ export class ClaudePlanCaptureCoordinator {
       structured && typeof structured === 'object'
         ? Reflect.get(structured, 'pactDelegation')
         : null
-    let confirmedArgs: DelegateRoleInput | undefined
+    const rawStagingToken =
+      rawReceipt && typeof rawReceipt === 'object' ? Reflect.get(rawReceipt, 'stagingToken') : null
+    const stagingToken =
+      typeof rawStagingToken === 'string' && rawStagingToken ? rawStagingToken : undefined
+    let confirmedSummary:
+      | {
+          readonly roleSlug: string
+          readonly goal: string
+          readonly doneCriteria: string
+          readonly inputDigest?: string | undefined
+        }
+      | undefined
+    const matchingStaged =
+      (stagingToken
+        ? this.validatedDelegations.find((entry) => entry.stagingToken === stagingToken)
+        : undefined) ??
+      this.validatedDelegations.find((entry) => entry.toolUseId === id) ??
+      (hookDigest
+        ? this.validatedDelegations.find(
+            (entry) => !entry.toolUseId && entry.inputDigest === hookDigest,
+          )
+        : undefined)
+    if (matchingStaged && !matchingStaged.toolUseId) {
+      matchingStaged.toolUseId = id
+    }
     if (rawReceipt !== null && rawReceipt !== undefined) {
       const receiptOk =
         typeof rawReceipt === 'object' &&
         Reflect.get(rawReceipt, 'ok') === true &&
         Reflect.get(rawReceipt, 'staged') === true
-      const parsedArgs = receiptOk
-        ? delegateRoleInputSchema.safeParse(Reflect.get(rawReceipt, 'args') ?? hook.tool_input)
-        : undefined
-      if (!parsedArgs?.success) {
+      if (!receiptOk) {
         this.workflowCalls.delete(id)
-        this.releaseValidatedDelegation(id)
+        this.handleDelegationCallFailure(id, hookDigest)
         return
       }
-      confirmedArgs = parsedArgs.data
+      const sourceArgs =
+        matchingStaged?.args ??
+        delegateRoleInputSchema.safeParse(Reflect.get(rawReceipt, 'args') ?? hook.tool_input).data
+      if (!sourceArgs) {
+        this.workflowCalls.delete(id)
+        this.handleDelegationCallFailure(id, hookDigest)
+        return
+      }
+      confirmedSummary = {
+        roleSlug: sourceArgs.roleSlug,
+        goal: sourceArgs.goal,
+        doneCriteria: sourceArgs.doneCriteria,
+        inputDigest: matchingStaged?.inputDigest ?? digestDelegateRoleInput(sourceArgs),
+      }
     } else {
       // Claude SDK 0.3.319 may pass plain rendered content in PostToolUse without structuredContent.
       // Preserve handler-validated staging instead of discarding it when the call succeeded.
-      const parsedHookInput = delegateRoleInputSchema.safeParse(hook.tool_input)
-      const staged =
-        this.validatedDelegations.find((entry) => entry.toolUseId === id) ??
-        this.validatedDelegations.find(
-          (entry) =>
-            !entry.toolUseId &&
-            parsedHookInput.success &&
-            isDeepStrictEqual(entry.args, parsedHookInput.data),
-        )
-      if (!staged) {
+      if (!matchingStaged) {
         return
       }
-      confirmedArgs = staged.args
+      confirmedSummary = {
+        roleSlug: matchingStaged.args.roleSlug,
+        goal: matchingStaged.args.goal,
+        doneCriteria: matchingStaged.args.doneCriteria,
+        inputDigest: matchingStaged.inputDigest,
+      }
     }
     if (!this.workflowCalls.has(id) && this.workflowCalls.size >= 64) {
       this.workflowProjectionFailed = true
@@ -551,7 +930,10 @@ export class ClaudePlanCaptureCoordinator {
     try {
       this.rememberWorkflowCall(id, {
         kind: 'delegate_role',
-        args: confirmedArgs,
+        roleSlug: confirmedSummary.roleSlug,
+        goal: confirmedSummary.goal,
+        doneCriteria: confirmedSummary.doneCriteria,
+        ...(confirmedSummary.inputDigest ? { inputDigest: confirmedSummary.inputDigest } : {}),
         confirmed: true,
       })
     } catch (error) {
@@ -561,16 +943,37 @@ export class ClaudePlanCaptureCoordinator {
 
   commitDelegationIfValidated(
     toolUseId: string,
-    args: DelegateRoleInput,
-    confirmedByHook: boolean,
+    summary: {
+      readonly roleSlug: string
+      readonly goal: string
+      readonly doneCriteria: string
+      readonly inputDigest?: string | undefined
+    },
+    _confirmedByHook: boolean,
   ): void {
-    const index = this.validatedDelegations.findIndex((entry) => {
-      if (entry.toolUseId) return entry.toolUseId === toolUseId
-      return (
-        isDeepStrictEqual(entry.args, args) &&
-        (confirmedByHook || this.validatedDelegations.length === 1)
+    // Pass 1: exact `toolUseId` match across ALL staged entries first so out-of-order completions
+    // can never steal an earlier unbound sibling's entry.
+    let index = this.validatedDelegations.findIndex((entry) => entry.toolUseId === toolUseId)
+    // Pass 2: only when no exact `toolUseId` exists, match an unbound entry by full canonical
+    // input digest (including brief/contextRefs/suggestedPaths/contextMode).
+    this.markDelegationToolSettled(toolUseId)
+    if (index < 0 && summary.inputDigest) {
+      index = this.validatedDelegations.findIndex(
+        (entry) => !entry.toolUseId && entry.inputDigest === summary.inputDigest,
       )
-    })
+    }
+    // Single-call legacy fallback only when unambiguous and no full digest was available.
+    if (
+      index < 0 &&
+      !summary.inputDigest &&
+      this.validatedDelegations.length === 1 &&
+      !this.validatedDelegations[0]!.toolUseId &&
+      this.validatedDelegations[0]!.args.roleSlug === summary.roleSlug &&
+      this.validatedDelegations[0]!.args.goal === summary.goal &&
+      this.validatedDelegations[0]!.args.doneCriteria === summary.doneCriteria
+    ) {
+      index = 0
+    }
     if (index < 0) return
     const staged = this.validatedDelegations[index]!
     const enqueue = this.host.input.host?.workflow?.enqueueDelegation
@@ -586,6 +989,7 @@ export class ClaudePlanCaptureCoordinator {
           roleSlug: commitArgs.roleSlug,
           goal: commitArgs.goal,
           doneCriteria: commitArgs.doneCriteria,
+          ...(commitArgs.brief !== undefined ? { brief: commitArgs.brief } : {}),
           ...(commitArgs.contextRefs !== undefined ? { contextRefs: commitArgs.contextRefs } : {}),
           ...(commitArgs.suggestedPaths !== undefined
             ? { suggestedPaths: commitArgs.suggestedPaths }
@@ -1245,6 +1649,8 @@ export class ClaudePlanCaptureCoordinator {
       nativePlanning,
       nativeRetention,
       readOnlyStage,
+      strictFrozenReadOnly: rawStrictFrozenReadOnly,
+      roleReadOnly: rawRoleReadOnly,
       effectiveReadOnly,
       allowLeadInteractiveQuestions,
       allowReadOnlySubagents,
@@ -1258,6 +1664,11 @@ export class ClaudePlanCaptureCoordinator {
       resolvedSessionId,
     } = this.host
 
+    const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags({
+      strictFrozenReadOnly: rawStrictFrozenReadOnly,
+      roleReadOnly: rawRoleReadOnly,
+      readOnly: effectiveReadOnly,
+    })
     const enableBlockOnFailure =
       this.host.allowHookOnFailureBlock?.() !== false &&
       (effectiveReadOnly ||
@@ -1279,15 +1690,77 @@ export class ClaudePlanCaptureCoordinator {
                 const isDelegateRoleTool =
                   hook.tool_name === `mcp__${peerServerName}__delegate_role` ||
                   /^mcp__pact_[^_]+__delegate_role$/u.test(hook.tool_name)
-                if (isDelegateRoleTool && (Boolean(hook.agent_id) || !delegateRoleAllowed)) {
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse' as const,
-                      permissionDecision: 'deny' as const,
-                      permissionDecisionReason: hook.agent_id
-                        ? 'Subagents are not permitted to invoke delegate_role.'
-                        : 'delegate_role is not enabled for this turn.',
-                    },
+                if (isDelegateRoleTool) {
+                  if (Boolean(hook.agent_id) || !delegateRoleAllowed) {
+                    return {
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        permissionDecision: 'deny' as const,
+                        permissionDecisionReason: hook.agent_id
+                          ? 'Subagents are not permitted to invoke delegate_role.'
+                          : 'delegate_role is not enabled for this turn.',
+                      },
+                    }
+                  }
+                  if (this.host.isTerminalOrReleased()) {
+                    const toolUseId =
+                      typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
+                        ? hook.tool_use_id.trim().slice(0, 200)
+                        : undefined
+                    if (
+                      hook.tool_name !== `mcp__${peerServerName}__delegate_role` ||
+                      this.host.isPostTerminalWakeDelegationAllowed?.() !== true ||
+                      hook.session_id !== resolvedSessionId ||
+                      this.host.signal.aborted ||
+                      hookOptions.signal.aborted ||
+                      !toolUseId
+                    ) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            'delegate_role is unavailable after the Lead turn has ended.',
+                        },
+                      }
+                    }
+                    const parsedWake = delegateRoleInputSchema.safeParse(hook.tool_input)
+                    if (!parsedWake.success) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            parsedWake.error.issues[0]?.message ??
+                            'Invalid delegate_role arguments.',
+                        },
+                      }
+                    }
+                    if (!this.recordAdmittedWakeDelegationCall(toolUseId, parsedWake.data)) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            'Too many concurrent wake delegate_role calls are active.',
+                        },
+                      }
+                    }
+                    return {}
+                  }
+                  const foregroundToolUseId =
+                    typeof hook.tool_use_id === 'string' && hook.tool_use_id.trim().length > 0
+                      ? hook.tool_use_id.trim().slice(0, 200)
+                      : undefined
+                  if (
+                    foregroundToolUseId &&
+                    hook.tool_name === `mcp__${peerServerName}__delegate_role` &&
+                    hook.session_id === resolvedSessionId
+                  ) {
+                    this.recordAdmittedForegroundDelegationCall(
+                      foregroundToolUseId,
+                      hook.tool_input,
+                    )
                   }
                 }
                 const sessionControlMatch =
@@ -1405,6 +1878,23 @@ export class ClaudePlanCaptureCoordinator {
                       },
                     }
                   }
+                  if (roleReadOnly) {
+                    if (
+                      isClaudeRoleReadOnlyDisallowedTool(hook.tool_name) ||
+                      hook.tool_name === 'Agent' ||
+                      hook.tool_name === 'Task'
+                    ) {
+                      return {
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'deny' as const,
+                          permissionDecisionReason:
+                            'Direct repository file-edit tools are disabled for this read-only role.',
+                        },
+                      }
+                    }
+                    return {}
+                  }
                   const allowed =
                     !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
                     collaborationToolAllowed(hook.tool_name, peerServerName, {
@@ -1512,21 +2002,24 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 const allowed =
                   !['Agent', 'Task', 'EnterPlanMode', 'ExitPlanMode'].includes(hook.tool_name) &&
-                  (!(readOnlyStage || effectiveReadOnly) ||
-                    (nativePlanning &&
-                      (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
-                      (verifiedPlanWrite || deferredPlanWriteFlush)) ||
-                    collaborationToolAllowed(hook.tool_name, peerServerName, {
-                      allowDelegateRole: delegateRoleAllowed,
-                      allowWorkflowInteraction: allowLeadInteractiveQuestions,
-                      allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
-                      allowSessionControlCreateOrMessage:
-                        Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
-                      allowSessionControlOrganize:
-                        Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
-                      allowSessionControlProposeLeadHandoff:
-                        Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
-                    }))
+                  (roleReadOnly
+                    ? !isClaudeRoleReadOnlyDisallowedTool(hook.tool_name)
+                    : !(readOnlyStage || strictFrozenReadOnly) ||
+                      (nativePlanning &&
+                        (hook.tool_name === 'Write' || hook.tool_name === 'Edit') &&
+                        (verifiedPlanWrite || deferredPlanWriteFlush)) ||
+                      collaborationToolAllowed(hook.tool_name, peerServerName, {
+                        allowDelegateRole: delegateRoleAllowed,
+                        allowWorkflowInteraction: allowLeadInteractiveQuestions,
+                        allowSessionControlRead:
+                          Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                        allowSessionControlCreateOrMessage:
+                          Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
+                        allowSessionControlOrganize:
+                          Boolean(sessionControlOrganizeAllowed) && !hook.agent_id,
+                        allowSessionControlProposeLeadHandoff:
+                          Boolean(sessionControlProposeLeadHandoffAllowed) && !hook.agent_id,
+                      }))
                 if (allowed) return {}
                 return {
                   hookSpecificOutput: {
@@ -1557,6 +2050,27 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook) => {
               if (hook.hook_event_name !== 'PostToolUse') return {}
+              // Retire admitted background-wake delegation (or session-control) calls when the SDK
+              // reports an `isError` MCP result via `PostToolUse` even after foreground release!
+              if (
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId &&
+                typeof hook.tool_use_id === 'string' &&
+                hook.tool_response !== null &&
+                hook.tool_response !== undefined &&
+                typeof hook.tool_response === 'object' &&
+                (Reflect.get(hook.tool_response, 'isError') === true ||
+                  Reflect.get(hook.tool_response, 'is_error') === true)
+              ) {
+                const normalizedToolUseId = hook.tool_use_id.trim().slice(0, 200)
+                if (this.admittedWakeDelegationCalls.has(normalizedToolUseId)) {
+                  this.admittedWakeDelegationCalls.delete(normalizedToolUseId)
+                  if (this.host.isTerminalOrReleased()) return {}
+                }
+                if (this.admittedSessionControlCalls.has(normalizedToolUseId)) {
+                  this.admittedSessionControlCalls.delete(normalizedToolUseId)
+                }
+              }
               if (
                 hook.tool_name === this.host.reviewToolName &&
                 this.host.nativeReview &&
@@ -1567,6 +2081,7 @@ export class ClaudePlanCaptureCoordinator {
                 return {}
               }
               if (
+                !this.host.isTerminalOrReleased() &&
                 hook.tool_name === this.host.delegateRoleToolName &&
                 this.host.delegateRoleAllowed &&
                 !hook.agent_id &&
@@ -1596,11 +2111,17 @@ export class ClaudePlanCaptureCoordinator {
                 hook.hook_event_name === 'PostToolUseFailure' &&
                 !hook.agent_id &&
                 hook.session_id === resolvedSessionId &&
-                typeof hook.tool_use_id === 'string' &&
-                this.admittedSessionControlCalls.has(hook.tool_use_id)
+                typeof hook.tool_use_id === 'string'
               ) {
-                this.admittedSessionControlCalls.delete(hook.tool_use_id)
-                return {}
+                const normalizedToolUseId = hook.tool_use_id.trim().slice(0, 200)
+                if (
+                  this.admittedSessionControlCalls.has(normalizedToolUseId) ||
+                  this.admittedWakeDelegationCalls.has(normalizedToolUseId)
+                ) {
+                  this.admittedSessionControlCalls.delete(normalizedToolUseId)
+                  this.admittedWakeDelegationCalls.delete(normalizedToolUseId)
+                  return {}
+                }
               }
               if (
                 hook.hook_event_name === 'PostToolUseFailure' &&
@@ -1619,8 +2140,19 @@ export class ClaudePlanCaptureCoordinator {
                 !hook.agent_id &&
                 hook.session_id === resolvedSessionId
               ) {
+                const priorCall = this.workflowCalls.get(hook.tool_use_id)
+                const priorDigest =
+                  priorCall?.kind === 'delegate_role' ? priorCall.inputDigest : undefined
+                const parsedFailureInput = delegateRoleInputSchema.safeParse(hook.tool_input)
+                const hookDigest = parsedFailureInput.success
+                  ? digestDelegateRoleInput(parsedFailureInput.data)
+                  : undefined
                 this.workflowCalls.delete(hook.tool_use_id)
-                this.releaseValidatedDelegation(hook.tool_use_id)
+                this.handleDelegationCallFailure(
+                  hook.tool_use_id,
+                  hookDigest ?? priorDigest,
+                  hookDigest && priorDigest && hookDigest !== priorDigest ? priorDigest : undefined,
+                )
                 return {}
               }
               if (
@@ -1829,6 +2361,7 @@ export class ClaudePlanCaptureCoordinator {
     this.pendingDelegationCommits.length = 0
     this.validatedInputResults.clear()
     this.admittedSessionControlCalls.clear()
+    this.admittedWakeDelegationCalls.clear()
     this.stagedOpenPlanChunks.length = 0
   }
 }

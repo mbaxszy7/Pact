@@ -25,6 +25,7 @@ import {
   type RpcResult,
   type RuntimeHealth,
   type RuntimeStartupFailure,
+  type RuntimePreparationInvalidatedEvent,
   type SessionCatalogPushEvent,
   type SessionNotificationEvent,
   type TerminalOutputEvent,
@@ -166,6 +167,9 @@ export class UtilityTransportCore {
     (event: SessionNotificationEvent) => void
   >()
   private readonly sessionCatalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+  private readonly runtimePreparationInvalidatedListeners = new Set<
+    (event: RuntimePreparationInvalidatedEvent) => void
+  >()
   private readonly nativePresenceListeners = new Set<(version: NativePresenceVersion) => void>()
   private readonly nativeQuitRecentListeners = new Set<
     (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void
@@ -673,6 +677,12 @@ export class UtilityTransportCore {
     this.sessionCatalogPushListeners.add(listener)
     return () => this.sessionCatalogPushListeners.delete(listener)
   }
+  subscribeRuntimePreparationInvalidated(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void {
+    this.runtimePreparationInvalidatedListeners.add(listener)
+    return () => this.runtimePreparationInvalidatedListeners.delete(listener)
+  }
 
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
     this.terminalOutputListeners.add(listener)
@@ -860,6 +870,7 @@ export class UtilityTransportCore {
     this.conversationListeners.clear()
     this.sessionNotificationListeners.clear()
     this.sessionCatalogPushListeners.clear()
+    this.runtimePreparationInvalidatedListeners.clear()
     this.nativePresenceListeners.clear()
     this.nativeQuitRecentListeners.clear()
     this.terminalOutputListeners.clear()
@@ -1094,6 +1105,11 @@ export class UtilityTransportCore {
       }
       if (event.data.type === 'session-catalog.push.event') {
         for (const listener of this.sessionCatalogPushListeners) listener(event.data.event)
+      }
+      if (event.data.type === 'runtime-preparation.invalidated.event') {
+        for (const listener of this.runtimePreparationInvalidatedListeners) {
+          listener(event.data.event)
+        }
       }
       if (event.data.type === 'terminal.output.event') {
         for (const listener of this.terminalOutputListeners) listener(event.data.event)

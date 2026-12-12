@@ -23,7 +23,12 @@ import {
 
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
 import { PactDatabase } from './pact-database.js'
-import { agentRuns, conversationInputBatches, workspaceChangeSets } from './schema/index.js'
+import {
+  agentRuns,
+  conversationInputBatches,
+  conversationMessages,
+  workspaceChangeSets,
+} from './schema/index.js'
 import { SessionSettingsConflictError } from './session-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
@@ -145,6 +150,32 @@ function completeRun(
     outcome: 'completed',
   })
   db.conversationRepository.recordNativeEffects(runId, nativeEffects)
+}
+
+function beginLeadRun(
+  db: PactDatabase,
+  sid: string,
+  content: string,
+  overrides?: Partial<Parameters<PactDatabase['conversationRepository']['beginRun']>[0]>,
+) {
+  return db.conversationRepository.beginRun({
+    sessionId: sid,
+    clientMessageId: randomUUID(),
+    content,
+    agentId: 'claude',
+    roleId: LEAD_ROLE_ID,
+    roleSlug: 'lead',
+    roleDisplayName: 'Lead',
+    roleCapability: 'write',
+    rolePersistence: 'persistent',
+    turnWriteAccess: 'write',
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    commentIds: [],
+    expectedCommentsRevision: 0,
+    ...overrides,
+  }).run
 }
 
 function expectSqliteCheckConstraint(work: () => unknown): void {
@@ -1156,5 +1187,1517 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     const pausedAfterMissingBatch = db.conversationRepository.collaboration(sessionId)!
     expect(pausedAfterMissingBatch.pauseReason).toBe('failure')
     expect(pausedAfterMissingBatch.notice).toMatch(/frozen workflow input batch/iu)
+  })
+
+  it('projects hasBrief on delegation summaries and serves full brief strictly scoped to the owning session', async () => {
+    const { db, projectId, sessionId } = await openMemoryDb()
+    const otherSessionId = randomUUID()
+    db.sessionRepository.create(
+      { id: otherSessionId, projectId, title: 'Other session', createdAt: now },
+      {
+        lead: {
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          speed: 'native',
+          capability: 'write',
+        },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+
+    const run = db.conversationRepository.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Audit with brief',
+      agentId: 'codex',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+
+    const fullBrief = 'Line 1: Context from Jenkins #57\nLine 2: Check hub topic and auth cookie'
+    const enqueued = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: run.userMessageId,
+      parentRunId: run.id,
+      nativeCallId: 'call-brief-1',
+      roleSlug: 'advisor',
+      goal: 'Audit trace #57',
+      doneCriteria: 'Return root cause',
+      brief: fullBrief,
+    })
+    expect(enqueued.ok).toBe(true)
+    if (!enqueued.ok) throw new Error('expected enqueued ok')
+
+    const msgPage = db.conversationRepository.readPage({ scope: 'messages', sessionId })
+    if (msgPage.scope !== 'messages') throw new Error('expected messages page')
+    const summary = msgPage.header.delegations?.find((entry) => entry.id === enqueued.delegationId)
+    expect(summary?.hasBrief).toBe(true)
+
+    const ownBrief = db.conversationRepository.readPage({
+      scope: 'delegation-brief',
+      sessionId,
+      delegationId: enqueued.delegationId,
+    })
+    expect(ownBrief).toEqual({
+      scope: 'delegation-brief',
+      sessionId,
+      delegationId: enqueued.delegationId,
+      brief: fullBrief,
+    })
+
+    // Cross-session read must never leak another session's brief!
+    const crossSessionBrief = db.conversationRepository.readPage({
+      scope: 'delegation-brief',
+      sessionId: otherSessionId,
+      delegationId: enqueued.delegationId,
+    })
+    expect(crossSessionBrief).toEqual({
+      scope: 'delegation-brief',
+      sessionId: otherSessionId,
+      delegationId: enqueued.delegationId,
+      brief: null,
+    })
+  })
+
+  it('enforces wake supersession in launch tx, /plan restart retry anchor recovery, and >4 settled pageDelegations hydration', async () => {
+    // 1. S1-3: Ordinary-chat claude:wake: delegation superseded by queued user message AFTER reconcile
+    //    is cancelled atomically in beginDelegatedSpecialistRun without consuming quota.
+    const { db, sessionId } = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead = db.conversationRepository.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Check logs in background',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    completeRun(db, sessionId, lead.id, 'claude', 'Background started.')
+    const wakeEnq = db.conversationRepository.enqueueWakeRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'claude:wake:tu-wake-1',
+      roleSlug: 'advisor',
+      goal: 'Review wake output',
+      doneCriteria: 'Return findings',
+    })
+    expect(wakeEnq.ok).toBe(true)
+    if (!wakeEnq.ok) throw new Error('expected wake enqueue')
+    db.conversationRepository.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+    // User sends a follow-up message into the pending queue while specialist prep is in flight.
+    const queuedClientMsgId = randomUUID()
+    const queuedBody = db.conversationRepository.writeConversationInput(
+      { type: 'begin', sessionId, clientMessageId: queuedClientMsgId },
+      'owner-1',
+    )
+    db.conversationRepository.writeConversationInput(
+      {
+        type: 'append',
+        sessionId,
+        inputId: queuedBody.inputId,
+        offset: 0,
+        text: 'Actually cancel that and check auth instead',
+      },
+      'owner-1',
+    )
+    db.conversationRepository.writeConversationInput(
+      { type: 'seal', sessionId, inputId: queuedBody.inputId },
+      'owner-1',
+    )
+    db.conversationRepository.receiveQueuedInput(
+      {
+        sessionId,
+        clientMessageId: queuedClientMsgId,
+        content: '',
+        inputId: queuedBody.inputId,
+        commentIds: [],
+        expectedCommentsRevision: 0,
+        freezeDrafts: false,
+      },
+      queuedBody.inputId,
+      'claude',
+      'owner-1',
+      lead.id,
+    )
+    const wakeLaunch = db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: wakeEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(wakeLaunch).toMatchObject({ ok: false, reason: 'plan_superseded' })
+    const wakeAfter = db.conversationRepository.getRoleDelegation(wakeEnq.delegationId)!
+    expect(wakeAfter.status).toBe('cancelled')
+    expect(wakeAfter.declineReason).toBe('turn_superseded')
+    expect(
+      db.conversationRepository.countRootDelegationUsage(sessionId, lead.userMessageId)
+        .readOnlyUsed,
+    ).toBe(0)
+
+    // 2. S1-4: /plan Lead resume failure -> recoverCollaborationTasks() sets pauseReason='restart' ->
+    //    manual retryDelegationResume() restores awaitingDelegationId and beginDelegationResumeLeadRun creates Lead Run.
+    const planEnv = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const planTaskId = randomUUID()
+    const planClientMsgId = randomUUID()
+    const planLead = planEnv.db.conversationRepository.beginRun({
+      sessionId: planEnv.sessionId,
+      clientMessageId: planClientMsgId,
+      content: '/plan Refactor orchestration',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      collaboration: {
+        id: planTaskId,
+        sessionId: planEnv.sessionId,
+        kind: 'plan',
+        protocol: COLLABORATION_PROTOCOL,
+        revision: 0,
+        owner: 'claude',
+        reviewer: 'codex',
+        reviewerRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        reviewerRoleSlug: 'advisor',
+        reviewerRoleDisplayName: 'Chief Advisor',
+        automation: 'active',
+        inputSequence: 0,
+        handledInputSequence: 0,
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        task: '/plan Refactor orchestration',
+        taskMessageId: planClientMsgId,
+        runId: planClientMsgId,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      },
+    }).run
+    const planDel = planEnv.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: planEnv.sessionId,
+      rootUserMessageId: planLead.userMessageId,
+      parentRunId: planLead.id,
+      nativeCallId: 'plan-call-1',
+      roleSlug: 'advisor',
+      goal: 'Check schema',
+      doneCriteria: 'Report schema',
+    })
+    expect(planDel.ok).toBe(true)
+    if (!planDel.ok) throw new Error('expected plan delegation')
+    completeRun(planEnv.db, planEnv.sessionId, planLead.id, 'claude', 'Delegating to advisor.')
+    planEnv.db.conversationRepository.reconcileLeadTurnDelegations(planLead.id, {
+      planSubmitted: false,
+    })
+    const planSpec = planEnv.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: planDel.delegationId,
+      inheritWorkflowScope: true,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(planSpec.ok).toBe(true)
+    if (!planSpec.ok) throw new Error('expected plan specialist')
+    completeRun(planEnv.db, planEnv.sessionId, planSpec.run.id, 'codex', 'Schema checked.')
+    planEnv.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: planDel.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Schema checked.',
+    })
+    planEnv.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: planDel.delegationId,
+      reason: 'Transient prep timeout',
+    })
+    // Simulate application restart recovery rewriting pauseReason -> 'restart'.
+    planEnv.db.conversationRepository.recoverCollaborationTasks()
+    expect(planEnv.db.conversationRepository.collaboration(planEnv.sessionId)?.pauseReason).toBe(
+      'restart',
+    )
+    const retried = planEnv.db.conversationRepository.retryDelegationResume({
+      sessionId: planEnv.sessionId,
+      delegationId: planDel.delegationId,
+    })
+    expect(retried.action).toBe('retried')
+    expect(
+      planEnv.db.conversationRepository.collaboration(planEnv.sessionId)?.awaitingDelegationId,
+    ).toBe(planDel.delegationId)
+    const resumedLead = planEnv.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: planDel.delegationId,
+    })
+    expect(resumedLead?.run.id).toBeTruthy()
+    // Replaying retryDelegationResume while Lead Run is STILL active returns already_resumed!
+    const liveReplay = planEnv.db.conversationRepository.retryDelegationResume({
+      sessionId: planEnv.sessionId,
+      delegationId: planDel.delegationId,
+    })
+    expect(liveReplay.action).toBe('already_resumed')
+
+    // 3. S1-8: >4 settled specialists hydrate older blocked delegation via page.pageDelegations on reload.
+    const histEnv = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const createdDelegationIds: string[] = []
+    for (let idx = 0; idx < 5; idx += 1) {
+      const turnLead = histEnv.db.conversationRepository.beginRun({
+        sessionId: histEnv.sessionId,
+        clientMessageId: randomUUID(),
+        content: `Turn ${idx}`,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        commentIds: [],
+        expectedCommentsRevision: idx,
+      }).run
+      const del = histEnv.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: histEnv.sessionId,
+        rootUserMessageId: turnLead.userMessageId,
+        parentRunId: turnLead.id,
+        nativeCallId: `hist-call-${idx}`,
+        roleSlug: 'advisor',
+        goal: `Check ${idx}`,
+        doneCriteria: `Done ${idx}`,
+        brief: `Brief for check ${idx}`,
+      })
+      if (!del.ok) throw new Error('expected hist delegation')
+      createdDelegationIds.push(del.delegationId)
+      completeRun(histEnv.db, histEnv.sessionId, turnLead.id, 'claude', `Lead ${idx}`)
+      histEnv.db.conversationRepository.reconcileLeadTurnDelegations(turnLead.id, {
+        planSubmitted: false,
+      })
+      const spec = histEnv.db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: del.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!spec.ok) throw new Error('expected hist spec')
+      completeRun(histEnv.db, histEnv.sessionId, spec.run.id, 'codex', `Result ${idx}`)
+      histEnv.db.conversationRepository.settleDelegatedSpecialistRun({
+        delegationId: del.delegationId,
+        status: 'completed',
+        outcomeKind: idx === 0 ? 'blocked' : 'verified',
+        repoModifiedPaths: idx === 0 ? ['docs/leaked.log'] : undefined,
+        resultSummary: `Summary ${idx}`,
+      })
+      const resumeRun = histEnv.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: del.delegationId,
+      })
+      if (resumeRun) {
+        completeRun(histEnv.db, histEnv.sessionId, resumeRun.run.id, 'claude', `Synthesized ${idx}`)
+      }
+    }
+    const page = histEnv.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: histEnv.sessionId,
+    })
+    if (page.scope !== 'messages') throw new Error('expected messages page')
+    expect(page.header.delegations?.length ?? 0).toBeLessThanOrEqual(4)
+    const oldestId = createdDelegationIds[0]!
+    const combinedDelegations = [
+      ...(page.header.delegations ?? []),
+      ...(page.pageDelegations ?? []),
+    ]
+    const hydratedOldest = combinedDelegations.find((entry) => entry.id === oldestId)
+    expect(hydratedOldest).toMatchObject({
+      id: oldestId,
+      outcomeKind: 'blocked',
+      hasBrief: true,
+      repoModifiedPaths: ['docs/leaked.log'],
+    })
+
+    // 4. R2-1B-8 & R3-1B-6: Verify SQLite query planner uses both 0129 partial indexes on the
+    //    EXACT hot predicates from activeDelegationSummaries (with zero TEMP B-TREE).
+    const failedPlan = histEnv.db.drizzle
+      .all(
+        sql`EXPLAIN QUERY PLAN SELECT id FROM role_delegations WHERE session_id = ${histEnv.sessionId} AND resume_failed_at IS NOT NULL AND resume_lead_run_id IS NULL ORDER BY updated_at DESC, id DESC LIMIT 4`,
+      )
+      .map((r) => JSON.stringify(r))
+      .join('\n')
+    expect(failedPlan).toContain('role_delegations_session_resume_failed_idx')
+    expect(failedPlan).not.toContain('TEMP B-TREE')
+    const settledPlan = histEnv.db.drizzle
+      .all(
+        sql`EXPLAIN QUERY PLAN SELECT id FROM role_delegations WHERE role_delegations.session_id = ${histEnv.sessionId} AND role_delegations.resume_claimed_at IS NOT NULL AND role_delegations.resume_failed_at IS NULL AND ((role_delegations.status IN ('completed', 'failed', 'declined') AND ((role_delegations.fanout_batch_id IS NOT NULL AND role_delegations.clarification_json IS NOT NULL) OR role_delegations.outcome_kind IS NOT NULL OR role_delegations.repo_modified_paths_json IS NOT NULL)) OR (role_delegations.status = 'cancelled' AND role_delegations.repo_modified_paths_json IS NOT NULL)) ORDER BY role_delegations.updated_at DESC, role_delegations.id DESC LIMIT 4`,
+      )
+      .map((r) => JSON.stringify(r))
+      .join('\n')
+    expect(settledPlan).toContain('role_delegations_session_settled_summary_idx')
+    expect(settledPlan).not.toContain('TEMP B-TREE')
+
+    // 5. R3-1B-1: One-time 0128->0129 migration backfill restores pre-0129 resume failures while
+    //    excluding stopped rows, AND post-0129 Stop revocations stay permanently revoked across restarts.
+    const migDir = await mkdtemp(join(tmpdir(), 'pact-0129-upgrade-'))
+    directories.push(migDir)
+    const migFile = join(migDir, 'upgrade.sqlite')
+    const rawPre = new Database(migFile)
+    const upProjId = randomUUID()
+    const upSessId = randomUUID()
+    const upUserMsg1 = randomUUID()
+    const upUserMsg2 = randomUUID()
+    const upLead1 = randomUUID()
+    const upSpec1 = randomUUID()
+    const upDelStopped = randomUUID()
+    const upLead2 = randomUUID()
+    const upSpec2 = randomUUID()
+    const upDelAuthentic = randomUUID()
+    try {
+      rawPre.exec(
+        'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
+      )
+      const pre0129Migrations = allMigrations.slice(0, allMigrations.length - 1)
+      rawPre.transaction(() => {
+        for (const migration of pre0129Migrations) {
+          for (const statement of migration.sql) rawPre.exec(statement)
+          rawPre
+            .prepare('INSERT INTO __drizzle_migrations(hash, created_at) VALUES (?, ?)')
+            .run(migration.hash, migration.folderMillis)
+        }
+        rawPre
+          .prepare(
+            `INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, 'git', ?)`,
+          )
+          .run(upProjId, 'UpProj', migDir, now)
+        rawPre
+          .prepare(
+            `INSERT INTO sessions (id, project_id, title, status, settings_revision, last_seen_message_sequence, created_at, updated_at) VALUES (?, ?, 'UpSess', 'idle', 1, 0, ?, ?)`,
+          )
+          .run(upSessId, upProjId, now, now)
+        for (const [idx, [msgId, text]] of (
+          [
+            [upUserMsg1, 'turn 1'],
+            [upUserMsg2, 'turn 2'],
+          ] as const
+        ).entries()) {
+          rawPre
+            .prepare(
+              `INSERT INTO conversation_messages (id, session_id, role, agent_id, content, state, sequence, created_at, updated_at) VALUES (?, ?, 'user', NULL, ?, 'complete', ?, ?, ?)`,
+            )
+            .run(msgId, upSessId, text, idx + 1, now, now)
+        }
+        for (const [runId, msgId, roleId, roleSlug, cap, persist] of [
+          [upLead1, upUserMsg1, LEAD_ROLE_ID, 'lead', 'write', 'persistent'],
+          [upSpec1, upUserMsg1, BUILTIN_ADVISOR_ROLE_ID, 'advisor', 'read_only', 'ephemeral_cold'],
+          [upLead2, upUserMsg2, LEAD_ROLE_ID, 'lead', 'write', 'persistent'],
+          [upSpec2, upUserMsg2, BUILTIN_ADVISOR_ROLE_ID, 'advisor', 'read_only', 'ephemeral_cold'],
+        ] as const) {
+          rawPre
+            .prepare(
+              `INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, status, attempt_count, settings_revision, permission_mode, role_id, role_slug, role_capability, role_persistence, turn_write_access, created_at, updated_at) VALUES (?, ?, ?, 'claude', 'completed', 1, 1, 'ask', ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(runId, upSessId, msgId, roleId, roleSlug, cap, persist, cap, now, now)
+        }
+        rawPre
+          .prepare(
+            `INSERT INTO role_delegations (id, session_id, root_user_message_id, parent_run_id, specialist_run_id, native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, role_persistence, turn_write_access, context_mode, goal, done_criteria, status, decline_reason, resume_claimed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'call-stopped', 0, ?, 'advisor', 'Advisor', 1, 'codex', 'read_only', 'ephemeral_cold', 'read_only', 'clean_brief', 'Check', 'Done', 'completed', 'user_stopped', ?, ?, ?)`,
+          )
+          .run(
+            upDelStopped,
+            upSessId,
+            upUserMsg1,
+            upLead1,
+            upSpec1,
+            BUILTIN_ADVISOR_ROLE_ID,
+            now,
+            now,
+            now,
+          )
+        rawPre
+          .prepare(
+            `INSERT INTO role_delegations (id, session_id, root_user_message_id, parent_run_id, specialist_run_id, native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, role_persistence, turn_write_access, context_mode, goal, done_criteria, status, resume_claimed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'call-failed', 0, ?, 'advisor', 'Advisor', 1, 'codex', 'read_only', 'ephemeral_cold', 'read_only', 'clean_brief', 'Check', 'Done', 'completed', ?, ?, ?)`,
+          )
+          .run(
+            upDelAuthentic,
+            upSessId,
+            upUserMsg2,
+            upLead2,
+            upSpec2,
+            BUILTIN_ADVISOR_ROLE_ID,
+            now,
+            now,
+            now,
+          )
+        rawPre
+          .prepare(
+            `INSERT INTO agent_event_journal (session_id, sequence, run_id, event_type, payload, created_at) VALUES (?, 1, ?, 'delegation.lead_resume_failed', ?, ?)`,
+          )
+          .run(
+            upSessId,
+            upSpec2,
+            JSON.stringify({ delegationId: upDelAuthentic, reason: 'CLI offline before upgrade' }),
+            now,
+          )
+      })()
+    } finally {
+      rawPre.close()
+    }
+    const upgradedDb = await PactDatabase.open({ filePath: migFile, migrationsFolder })
+    databases.push(upgradedDb)
+    expect(
+      upgradedDb.conversationRepository.getRoleDelegation(upDelAuthentic)?.resumeFailedAt,
+    ).toBeTruthy()
+    expect(
+      upgradedDb.conversationRepository.getRoleDelegation(upDelStopped)?.resumeFailedAt,
+    ).toBeNull()
+    // Post-0129 Stop permanently revokes retry eligibility even across repeated restarts!
+    upgradedDb.conversationRepository.cancelActiveDelegationsForStop(upSessId, 'user_stopped')
+    upgradedDb.conversationRepository.recoverCollaborationTasks()
+    upgradedDb.conversationRepository.recoverCollaborationTasks()
+    expect(
+      upgradedDb.conversationRepository.getRoleDelegation(upDelAuthentic)?.resumeFailedAt,
+    ).toBeNull()
+    expect(() =>
+      upgradedDb.conversationRepository.retryDelegationResume({
+        sessionId: upSessId,
+        delegationId: upDelAuthentic,
+      }),
+    ).toThrow(/not waiting for resume recovery/iu)
+
+    // 6. R3-1B-2/3/4: Stale specialist Run A replay cannot affect Run B; absorbed Steer on Lead
+    //    Run A never supersedes Run B's delegations; 65+65 disjoint & overlapping paths preserve exact count.
+    const r3Env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const leadA = r3Env.db.conversationRepository.beginRun({
+      sessionId: r3Env.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Root user prompt',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    // Insert a Steer user message absorbed by Lead Run A (so conversation_messages has a newer user row!)
+    r3Env.db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: randomUUID(),
+        sessionId: r3Env.sessionId,
+        runId: leadA.id,
+        role: 'user',
+        content: 'Mid-turn steer absorbed by Run A',
+        state: 'complete',
+        sequence: 99,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    const delA = r3Env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: r3Env.sessionId,
+      rootUserMessageId: leadA.userMessageId,
+      parentRunId: leadA.id,
+      nativeCallId: 'r3-call-a',
+      roleSlug: 'advisor',
+      goal: 'Check A',
+      doneCriteria: 'Done A',
+    })
+    if (!delA.ok) throw new Error('expected delA')
+    completeRun(r3Env.db, r3Env.sessionId, leadA.id, 'claude', 'Lead A delegated.')
+    r3Env.db.conversationRepository.reconcileLeadTurnDelegations(leadA.id, { planSubmitted: false })
+    const specA = r3Env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!specA.ok) throw new Error('expected specA')
+    completeRun(r3Env.db, r3Env.sessionId, specA.run.id, 'codex', 'Need clarification.')
+    // Attempt 1 writes 65 disjoint paths (including leading/trailing spaces & long shared prefix) and asks clarification
+    const prefix130 = 'x'.repeat(130)
+    const batch1Paths = [
+      ` ${prefix130}/space-lead.ts `,
+      `${prefix130}/alpha.ts`,
+      ...Array.from({ length: 63 }, (_, i) => `b1/f-${String(i).padStart(2, '0')}.ts`),
+    ]
+    r3Env.db.conversationRepository.recordDelegationClarification({
+      delegationId: delA.delegationId,
+      status: 'pending_user',
+      question: 'Clarify scope?',
+      expectedSpecialistRunId: specA.run.id,
+      repoModifiedPaths: batch1Paths,
+      repoModifiedTotalCount: 65,
+    })
+    r3Env.db.conversationRepository.resolveDelegationClarification({
+      sessionId: r3Env.sessionId,
+      delegationId: delA.delegationId,
+      answer: 'Use strict mode',
+      resolvedBy: 'user',
+    })
+    const specB = r3Env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    if (!specB.ok) throw new Error('expected specB')
+    // Stale replay from specA MUST NOT overwrite or settle specB!
+    const staleSettle = r3Env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      status: 'failed',
+      declineReason: 'stale_run_a',
+      expectedSpecialistRunId: specA.run.id,
+    })
+    expect(staleSettle.updated).toBe(false)
+    expect(r3Env.db.conversationRepository.getRoleDelegation(delA.delegationId)?.status).toBe(
+      'running',
+    )
+    expect(
+      r3Env.db.conversationRepository.recordDelegationClarification({
+        delegationId: delA.delegationId,
+        status: 'pending_user',
+        question: 'Stale question from A',
+        expectedSpecialistRunId: specA.run.id,
+      }),
+    ).toBeUndefined()
+    // Attempt 2 writes 65 disjoint paths -> exact union count = 130 (no 129 truncation drift!)
+    const batch2Paths = [
+      `${prefix130}/beta.ts`,
+      ...Array.from({ length: 64 }, (_, i) => `b2/g-${String(i).padStart(2, '0')}.ts`),
+    ]
+    completeRun(r3Env.db, r3Env.sessionId, specB.run.id, 'codex', 'Spec B done.')
+    r3Env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      expectedSpecialistRunId: specB.run.id,
+      repoModifiedPaths: batch2Paths,
+      repoModifiedTotalCount: 65,
+      resultSummary: 'Done B',
+    })
+    const settledDelA = r3Env.db.conversationRepository.getRoleDelegation(delA.delegationId)!
+    expect(settledDelA.repoModifiedCount).toBe(130)
+    expect(settledDelA.repoModifiedPaths.length).toBeLessThanOrEqual(32)
+    // Idempotent overlapping replay preserves 130 (never double-counts)
+    r3Env.db.conversationRepository.recordDelegationRepoModifiedPaths(
+      delA.delegationId,
+      batch2Paths,
+      65,
+      specB.run.id,
+    )
+    expect(
+      r3Env.db.conversationRepository.getRoleDelegation(delA.delegationId)?.repoModifiedCount,
+    ).toBe(130)
+    // Resume Lead as Run B -> Run B delegates again -> absorbed Steer from Run A MUST NOT supersede!
+    const leadB = r3Env.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: delA.delegationId,
+    })
+    expect(leadB?.run.id).toBeTruthy()
+    const delB = r3Env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: r3Env.sessionId,
+      rootUserMessageId: leadB!.run.userMessageId,
+      parentRunId: leadB!.run.id,
+      nativeCallId: 'r3-call-b',
+      roleSlug: 'advisor',
+      goal: 'Check B after steer',
+      doneCriteria: 'Done B',
+    })
+    if (!delB.ok) throw new Error('expected delB')
+    completeRun(r3Env.db, r3Env.sessionId, leadB!.run.id, 'claude', 'Lead B delegated.')
+    const recB = r3Env.db.conversationRepository.reconcileLeadTurnDelegations(leadB!.run.id, {
+      planSubmitted: false,
+    })
+    expect(recB.supersededDelegationId).toBeUndefined()
+    expect(recB.queuedDelegations?.length).toBe(1)
+
+    // 7. R2-1B-6 & R2-1B-7: Stop-cancelled pending_user clarification is stripped from summary.
+    const prefix120 = 'p'.repeat(120)
+    const manyPaths = [
+      `${prefix120}/file-alpha.ts`,
+      `${prefix120}/file-beta.ts`,
+      ...Array.from({ length: 31 }, (_, i) => `dir/file-${String(i).padStart(2, '0')}.ts`),
+    ]
+    const evEnv = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const evLead = evEnv.db.conversationRepository.beginRun({
+      sessionId: evEnv.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Evidence test',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    const evDel = evEnv.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: evEnv.sessionId,
+      rootUserMessageId: evLead.userMessageId,
+      parentRunId: evLead.id,
+      nativeCallId: 'ev-call-1',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!evDel.ok) throw new Error('expected evDel')
+    completeRun(evEnv.db, evEnv.sessionId, evLead.id, 'claude', 'Lead ok')
+    evEnv.db.conversationRepository.reconcileLeadTurnDelegations(evLead.id, {
+      planSubmitted: false,
+    })
+    const evSpec = evEnv.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: evDel.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!evSpec.ok) throw new Error('expected evSpec')
+    evEnv.db.conversationRepository.recordDelegationClarification({
+      delegationId: evDel.delegationId,
+      status: 'pending_user',
+      question: 'Pick A or B?',
+      repoModifiedPaths: manyPaths,
+      repoModifiedTotalCount: 33,
+      expectedSpecialistRunId: evSpec.run.id,
+    })
+    // Simulate restart cancelling awaiting_approval while pending_user clarification existed.
+    evEnv.db.conversationRepository.recoverCollaborationTasks()
+    const evPage = evEnv.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: evEnv.sessionId,
+    })
+    if (evPage.scope !== 'messages') throw new Error('expected messages page')
+    const evSummary = [
+      ...(evPage.header.delegations ?? []),
+      ...(evPage.pageDelegations ?? []),
+    ].find((entry) => entry.id === evDel.delegationId)
+    expect(evSummary?.status).toBe('cancelled')
+    expect(evSummary?.clarification).toBeUndefined()
+    expect(evSummary?.repoModifiedCount).toBe(33)
+    expect(evSummary?.repoModifiedPaths?.length).toBeLessThanOrEqual(32)
+
+    // 8. R4-1B-3 / R4-1B-4 / R4-1B-5: pending_lead replay cannot settle `completed`, 1,025 distinct
+    //    path hashes merge losslessly across two executions, and summary queries avoid `trim(brief)`.
+    const r4Env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const r4Lead = r4Env.db.conversationRepository.beginRun({
+      sessionId: r4Env.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Round 4 persistence invariants',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    const r4Del = r4Env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: r4Env.sessionId,
+      rootUserMessageId: r4Lead.userMessageId,
+      parentRunId: r4Lead.id,
+      nativeCallId: 'r4-call-1',
+      roleSlug: 'advisor',
+      goal: 'Audit',
+      doneCriteria: 'Done',
+      brief: 'B'.repeat(16 * 1024),
+    })
+    if (!r4Del.ok) throw new Error('expected r4Del')
+    completeRun(r4Env.db, r4Env.sessionId, r4Lead.id, 'claude', 'Lead done')
+    r4Env.db.conversationRepository.reconcileLeadTurnDelegations(r4Lead.id, {
+      planSubmitted: false,
+    })
+    const r4SpecA = r4Env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: r4Del.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!r4SpecA.ok) throw new Error('expected r4SpecA')
+    const hashesRun1 = Array.from(
+      { length: 1_024 },
+      (_, idx) => `a1${String(idx).padStart(14, '0')}`,
+    )
+    const hashesRun2 = [...hashesRun1.slice(0, 512), 'b200000000001025']
+    r4Env.db.conversationRepository.recordDelegationClarification({
+      delegationId: r4Del.delegationId,
+      status: 'pending_lead',
+      question: 'Confirm strict mode?',
+      repoModifiedPaths: [' run1.txt'],
+      repoModifiedPathHashes: hashesRun1,
+      repoModifiedTotalCount: 1_024,
+      expectedSpecialistRunId: r4SpecA.run.id,
+    })
+    // Replaying Run A settlement while pending_lead MUST NOT transition to `completed` or emit `delegation.completed`,
+    // while still merging any late Layer-3 evidence idempotently!
+    const replayWhilePending = r4Env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: r4Del.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Premature replay',
+      repoModifiedPaths: ['run2.txt'],
+      repoModifiedPathHashes: hashesRun2,
+      repoModifiedTotalCount: hashesRun2.length,
+      expectedSpecialistRunId: r4SpecA.run.id,
+    })
+    expect(replayWhilePending.updated).toBe(false)
+    expect(replayWhilePending.evidenceUpdated).toBe(true)
+    const afterReplay = r4Env.db.conversationRepository.getRoleDelegation(r4Del.delegationId)!
+    expect(afterReplay.status).toBe('running')
+    expect(afterReplay.clarification?.status).toBe('pending_lead')
+    expect(afterReplay.repoModifiedCount).toBe(1_025)
+    // Idempotent replay of Run 1 evidence preserves exact 1,025 count!
+    r4Env.db.conversationRepository.recordDelegationRepoModifiedPaths(
+      r4Del.delegationId,
+      [' run1.txt'],
+      1_024,
+      r4SpecA.run.id,
+      hashesRun1,
+    )
+    expect(
+      r4Env.db.conversationRepository.getRoleDelegation(r4Del.delegationId)?.repoModifiedCount,
+    ).toBe(1_025)
+    // Summary readers return `hasBrief: true` without selecting the 16 KiB `brief` blob.
+    const parentSummaries = r4Env.db.conversationRepository.listDelegationsForParentRun(r4Lead.id)
+    const sessionSummaries = r4Env.db.conversationRepository.listDelegationsForSession(
+      r4Env.sessionId,
+    )
+    expect(parentSummaries[0]?.hasBrief).toBe(true)
+    expect(sessionSummaries[0]?.hasBrief).toBe(true)
+    expect('brief' in (parentSummaries[0] ?? {})).toBe(false)
+    expect('brief' in (sessionSummaries[0] ?? {})).toBe(false)
+  })
+
+  it('R5-1B regressions: mixed fan-out Stop clears residual resumeFailedAt, unstarted workflow resume reverts & cold-recovers, /plan restart pause stays retryable, and durable read-only audit survives replay', async () => {
+    // 1. R5-1B-1: Mixed cancelled+completed batch Stop clears residual resumeFailedAt on cancelled rows.
+    const env1 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead1 = env1.db.conversationRepository.beginRun({
+      sessionId: env1.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Mixed fanout stop',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    const d1 = env1.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env1.sessionId,
+      rootUserMessageId: lead1.userMessageId,
+      parentRunId: lead1.id,
+      nativeCallId: 'r5-b1-1',
+      roleSlug: 'advisor',
+      goal: 'A',
+      doneCriteria: 'A done',
+    })
+    const d2 = env1.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env1.sessionId,
+      rootUserMessageId: lead1.userMessageId,
+      parentRunId: lead1.id,
+      nativeCallId: 'r5-b1-2',
+      roleSlug: 'advisor',
+      goal: 'B',
+      doneCriteria: 'B done',
+    })
+    if (!d1.ok || !d2.ok) throw new Error('expected fanout enqueues')
+    completeRun(env1.db, env1.sessionId, lead1.id, 'claude', 'Lead delegated 2')
+    env1.db.conversationRepository.reconcileLeadTurnDelegations(lead1.id, { planSubmitted: false })
+    const s1 = env1.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const s2 = env1.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: d2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!s1.ok || !s2.ok) throw new Error('expected specialist runs')
+    completeRun(env1.db, env1.sessionId, s1.run.id, 'codex', 'A ok')
+    env1.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'A ok',
+    })
+    env1.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: d2.delegationId,
+      reason: 'transient pause',
+    })
+    env1.db.conversationRepository.cancelActiveDelegationsForStop(env1.sessionId, 'user_stopped')
+    env1.db.conversationRepository.failRun(s2.run.id, 'user_stopped', 'Stopped by user', false)
+    expect(env1.db.conversationRepository.getRoleDelegation(d2.delegationId)?.status).toBe(
+      'cancelled',
+    )
+    expect(
+      env1.db.conversationRepository.getRoleDelegation(d2.delegationId)?.resumeFailedAt,
+    ).toBeNull()
+    expect(() =>
+      env1.db.conversationRepository.retryDelegationResume({
+        sessionId: env1.sessionId,
+        delegationId: d1.delegationId,
+      }),
+    ).toThrow('This delegation is not waiting for resume recovery.')
+
+    // 2. R5-1B-2 & R5-1B-3: Unstarted workflow Lead resume recovers cleanly on restart, and /plan
+    //    task paused with `pauseReason: 'restart'` stamps retryable `resumeFailedAt`.
+    const env2 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const r5PlanClientMsgId = randomUUID()
+    const planLead = env2.db.conversationRepository.beginRun({
+      sessionId: env2.sessionId,
+      clientMessageId: r5PlanClientMsgId,
+      content: '/plan design',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      collaboration: {
+        id: randomUUID(),
+        sessionId: env2.sessionId,
+        kind: 'plan',
+        protocol: COLLABORATION_PROTOCOL,
+        revision: 0,
+        owner: 'claude',
+        reviewer: 'codex',
+        reviewerRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        reviewerRoleSlug: 'advisor',
+        reviewerRoleDisplayName: 'Chief Advisor',
+        automation: 'active',
+        inputSequence: 0,
+        handledInputSequence: 0,
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        task: '/plan design',
+        taskMessageId: r5PlanClientMsgId,
+        runId: r5PlanClientMsgId,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      },
+    }).run
+    const dp = env2.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env2.sessionId,
+      rootUserMessageId: planLead.userMessageId,
+      parentRunId: planLead.id,
+      nativeCallId: 'r5-plan-1',
+      roleSlug: 'advisor',
+      goal: 'Check plan constraints',
+      doneCriteria: 'Constraints listed',
+    })
+    if (!dp.ok) throw new Error('expected dp')
+    completeRun(env2.db, env2.sessionId, planLead.id, 'claude', 'Wait for advisor')
+    env2.db.conversationRepository.reconcileLeadTurnDelegations(planLead.id, {
+      planSubmitted: false,
+    })
+    const sp = env2.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: dp.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!sp.ok) throw new Error('expected sp')
+    completeRun(env2.db, env2.sessionId, sp.run.id, 'codex', 'Constraints checked')
+    env2.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: dp.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Constraints checked',
+    })
+    const resumed = env2.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: dp.delegationId,
+    })
+    expect(resumed?.run.id).toBeTruthy()
+    // Simulate crash/failure before native dispatch -> recoverCollaborationTasks must revert link!
+    env2.db.conversationRepository.failRun(
+      resumed!.run.id,
+      'runtime_incompatible',
+      'Restarted before send',
+      true,
+    )
+    env2.db.conversationRepository.recoverCollaborationTasks()
+    const recoveredDel = env2.db.conversationRepository.getRoleDelegation(dp.delegationId)!
+    expect(recoveredDel.resumeLeadRunId).toBeNull()
+    expect(recoveredDel.resumeFailedAt).toBeTruthy()
+    expect(env2.db.conversationRepository.collaboration(env2.sessionId)?.runId).toBe(planLead.id)
+
+    // 3. R5-1B-4: Durable journal audit evidence survives cold replay.
+    env2.db.conversationRepository.recordReadOnlyGitAuditRequired({
+      sessionId: env2.sessionId,
+      runId: sp.run.id,
+      delegationId: dp.delegationId,
+    })
+    expect(env2.db.conversationRepository.readPersistedRunAuditEvidence(sp.run.id)).toMatchObject({
+      gitAuditRequired: true,
+      gitAuditResult: undefined,
+    })
+    env2.db.conversationRepository.recordReadOnlyGitAuditResult({
+      sessionId: env2.sessionId,
+      runId: sp.run.id,
+      delegationId: dp.delegationId,
+      outcome: {
+        status: 'modified',
+        paths: ['docs/out.log'],
+        pathHashes: ['0123456789abcdef'],
+        totalCount: 1,
+      },
+    })
+    expect(env2.db.conversationRepository.readPersistedRunAuditEvidence(sp.run.id)).toMatchObject({
+      gitAuditRequired: true,
+      gitAuditResult: { status: 'modified', paths: ['docs/out.log'], totalCount: 1 },
+    })
+
+    // 4. R6-1B regressions:
+    //    (a) Archived session with unstarted failed resumeLeadRunId is NEVER un-archived by recoverCollaborationTasks.
+    const envArch = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const archLead = beginLeadRun(envArch.db, envArch.sessionId, 'Check logs')
+    const archEnq = envArch.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envArch.sessionId,
+      rootUserMessageId: archLead.userMessageId,
+      parentRunId: archLead.id,
+      nativeCallId: 'call-r6-arch',
+      roleSlug: 'advisor',
+      goal: 'Check logs',
+      doneCriteria: 'Done',
+      contextMode: 'clean_brief',
+    })
+    if (!archEnq.ok) throw new Error('expected archEnq')
+    completeRun(envArch.db, envArch.sessionId, archLead.id, 'claude', 'Delegated')
+    envArch.db.conversationRepository.reconcileLeadTurnDelegations(archLead.id, {
+      planSubmitted: false,
+    })
+    const archSpec = envArch.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: archEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!archSpec.ok) throw new Error('expected archSpec')
+    completeRun(envArch.db, envArch.sessionId, archSpec.run.id, 'codex', 'Report')
+    envArch.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: archEnq.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Report',
+    })
+    const archResumed = envArch.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: archEnq.delegationId,
+    })
+    expect(archResumed?.run.id).toBeTruthy()
+    envArch.db.conversationRepository.failRun(
+      archResumed!.run.id,
+      'runtime_incompatible',
+      'Failed before send',
+      true,
+    )
+    envArch.db.sessionRepository.archive(envArch.sessionId)
+    const archivedBefore = envArch.db.sessionRepository.find(envArch.sessionId)!
+    expect(archivedBefore.status).toBe('archived')
+    envArch.db.conversationRepository.recoverCollaborationTasks()
+    const archivedAfter = envArch.db.sessionRepository.find(envArch.sessionId)!
+    expect(archivedAfter.status).toBe('archived')
+    expect(archivedAfter.archivedAt).toBe(archivedBefore.archivedAt)
+    expect(
+      envArch.db.conversationRepository.getRoleDelegation(archEnq.delegationId)?.resumeFailedAt,
+    ).toBeNull()
+
+    //    (b) Whole-session Stop BEFORE revert of an unstarted failed resumeLeadRunId revokes retry!
+    const envStop = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const stopLead = beginLeadRun(envStop.db, envStop.sessionId, 'Inspect')
+    const stopEnq = envStop.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envStop.sessionId,
+      rootUserMessageId: stopLead.userMessageId,
+      parentRunId: stopLead.id,
+      nativeCallId: 'call-r6-stop-order',
+      roleSlug: 'advisor',
+      goal: 'Inspect',
+      doneCriteria: 'Done',
+      contextMode: 'clean_brief',
+    })
+    if (!stopEnq.ok) throw new Error('expected stopEnq')
+    completeRun(envStop.db, envStop.sessionId, stopLead.id, 'claude', 'Delegated')
+    envStop.db.conversationRepository.reconcileLeadTurnDelegations(stopLead.id, {
+      planSubmitted: false,
+    })
+    const stopSpec = envStop.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: stopEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!stopSpec.ok) throw new Error('expected stopSpec')
+    completeRun(envStop.db, envStop.sessionId, stopSpec.run.id, 'codex', 'Report')
+    envStop.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: stopEnq.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Report',
+    })
+    const stopResumed = envStop.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: stopEnq.delegationId,
+    })
+    envStop.db.conversationRepository.failRun(
+      stopResumed!.run.id,
+      'runtime_incompatible',
+      'Failed before send',
+      true,
+    )
+    envStop.db.conversationRepository.cancelActiveDelegationsForStop(
+      envStop.sessionId,
+      'user_stopped',
+    )
+    const afterStopDel = envStop.db.conversationRepository.getRoleDelegation(stopEnq.delegationId)!
+    expect(afterStopDel.resumeLeadRunId).toBeNull()
+    expect(afterStopDel.resumeFailedAt).toBeNull()
+    expect(() =>
+      envStop.db.conversationRepository.retryDelegationResume({
+        sessionId: envStop.sessionId,
+        delegationId: stopEnq.delegationId,
+      }),
+    ).toThrow(/not waiting for resume recovery/iu)
+
+    //    (c) Approval deny counts in readPersistedRunAuditEvidence, while non-approval question/form cancel does NOT.
+    envStop.db.conversationRepository.recordContextPermissions(
+      envStop.sessionId,
+      'codex',
+      stopSpec.run.id,
+      [],
+      { permissionId: 'p-form-1', source: 'user', decision: 'cancel', interactionKind: 'form' },
+    )
+    envStop.db.conversationRepository.recordContextPermissions(
+      envStop.sessionId,
+      'codex',
+      stopSpec.run.id,
+      [],
+      {
+        permissionId: 'p-appr-1',
+        source: 'user',
+        decision: 'decline',
+        actionKind: 'decline',
+        interactionKind: 'approval',
+      },
+    )
+    expect(
+      envStop.db.conversationRepository.readPersistedRunAuditEvidence(stopSpec.run.id)
+        .permissionDeniedCount,
+    ).toBe(1)
+
+    //    (d) Cancelled delegation receives modified paths atomically inside recordReadOnlyGitAuditResult.
+    const envCanc = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const cancLead = beginLeadRun(envCanc.db, envCanc.sessionId, 'Check')
+    const cancEnq = envCanc.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envCanc.sessionId,
+      rootUserMessageId: cancLead.userMessageId,
+      parentRunId: cancLead.id,
+      nativeCallId: 'call-r6-canc-mod',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+      contextMode: 'clean_brief',
+    })
+    if (!cancEnq.ok) throw new Error('expected cancEnq')
+    completeRun(envCanc.db, envCanc.sessionId, cancLead.id, 'claude', 'Delegated')
+    envCanc.db.conversationRepository.reconcileLeadTurnDelegations(cancLead.id, {
+      planSubmitted: false,
+    })
+    const cancSpec = envCanc.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: cancEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!cancSpec.ok) throw new Error('expected cancSpec')
+    envCanc.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: cancEnq.delegationId,
+      status: 'cancelled',
+      declineReason: 'user_stopped',
+    })
+    envCanc.db.conversationRepository.recordReadOnlyGitAuditResult({
+      sessionId: envCanc.sessionId,
+      runId: cancSpec.run.id,
+      delegationId: cancEnq.delegationId,
+      outcome: {
+        status: 'modified',
+        paths: ['dirty.log'],
+        pathHashes: ['fedcba9876543210'],
+        totalCount: 1,
+      },
+    })
+    const cancAfter = envCanc.db.conversationRepository.getRoleDelegation(cancEnq.delegationId)!
+    expect(cancAfter.status).toBe('cancelled')
+    expect(cancAfter.repoModifiedPaths).toEqual(['dirty.log'])
+    expect(cancAfter.repoModifiedCount).toBe(1)
+
+    //    (e) Writable Side Chat inherits parent `permissionMode: 'full'`; read-only Side Chat freezes to `'ask'`.
+    const envSc = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      leadPermissionMode: 'full',
+    })
+    const parentMsg = beginLeadRun(envSc.db, envSc.sessionId, 'Root')
+    completeRun(envSc.db, envSc.sessionId, parentMsg.id, 'claude', 'Root reply')
+    const sc = envSc.db.conversationRepository.createSideChat({
+      parentSessionId: envSc.sessionId,
+      origin: 'btw',
+      operationId: randomUUID(),
+    })
+    const scSession = envSc.db.sessionRepository.find(sc.sideChat.id)!
+    const scWritable = beginLeadRun(envSc.db, sc.sideChat.id, 'Writable side chat turn', {
+      settingsRevision: scSession.settingsRevision,
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+    })
+    expect(scWritable.permissionMode).toBe('full')
+    completeRun(envSc.db, sc.sideChat.id, scWritable.id, 'claude', 'Done')
+    const scReadOnly = beginLeadRun(envSc.db, sc.sideChat.id, 'Read-only side chat turn', {
+      agentId: 'codex',
+      settingsRevision: scSession.settingsRevision,
+      expectedCommentsRevision: 1,
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      roleSlug: 'advisor',
+      roleDisplayName: 'Chief Advisor',
+      roleCapability: 'read_only',
+      turnWriteAccess: 'read_only',
+    })
+    expect(scReadOnly.permissionMode).toBe('ask')
+  })
+
+  it('R7-1B regressions: breaker pause/retry lifecycle, /plan restart clarification approval gate, fan-out unknown recovery unblock, and atomic direct read-only audit', async () => {
+    // 1. R7-1A1-1 & R7-1B2-1: breaker pause -> retry clears pause (without losing cancelled sibling's
+    //    declineReason) -> subsequent post-retry breaker pause re-latches paused!
+    const envBrk = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const brkLead = beginLeadRun(envBrk.db, envBrk.sessionId, 'Parallel audit')
+    const bd1 = envBrk.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envBrk.sessionId,
+      rootUserMessageId: brkLead.userMessageId,
+      parentRunId: brkLead.id,
+      nativeCallId: 'r7-brk-1',
+      roleSlug: 'advisor',
+      goal: 'A',
+      doneCriteria: 'Done A',
+    })
+    const bd2 = envBrk.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envBrk.sessionId,
+      rootUserMessageId: brkLead.userMessageId,
+      parentRunId: brkLead.id,
+      nativeCallId: 'r7-brk-2',
+      roleSlug: 'advisor',
+      goal: 'B',
+      doneCriteria: 'Done B',
+    })
+    if (!bd1.ok || !bd2.ok) throw new Error('expected brk delegations')
+    completeRun(envBrk.db, envBrk.sessionId, brkLead.id, 'claude', 'Delegated 2')
+    envBrk.db.conversationRepository.reconcileLeadTurnDelegations(brkLead.id, {
+      planSubmitted: false,
+    })
+    const bs1 = envBrk.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: bd1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const bs2 = envBrk.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: bd2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!bs1.ok || !bs2.ok) throw new Error('expected brk specialist runs')
+    completeRun(envBrk.db, envBrk.sessionId, bs1.run.id, 'codex', 'A ok')
+    envBrk.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: bd1.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'A ok',
+    })
+    envBrk.db.conversationRepository.failRun(
+      bs2.run.id,
+      'transient_transport',
+      'Paused by breaker',
+      true,
+      { userStopped: false },
+    )
+    envBrk.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: bd2.delegationId,
+      status: 'cancelled',
+      declineReason: 'loop_breaker_paused',
+    })
+    envBrk.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: bd1.delegationId,
+      reason: 'loop_breaker_paused',
+    })
+    const batchId = envBrk.db.conversationRepository.getRoleDelegation(
+      bd1.delegationId,
+    )!.fanoutBatchId!
+    expect(
+      envBrk.db.conversationRepository.isDelegationBatchBreakerPaused(envBrk.sessionId, {
+        fanoutBatchId: batchId,
+        delegationId: bd1.delegationId,
+      }),
+    ).toBe(true)
+    expect(
+      envBrk.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: bd1.delegationId,
+      }),
+    ).toBeUndefined()
+    expect(
+      envBrk.db.conversationRepository.retryDelegationResume({
+        sessionId: envBrk.sessionId,
+        delegationId: bd1.delegationId,
+      }).action,
+    ).toBe('retried')
+    expect(
+      envBrk.db.conversationRepository.isDelegationBatchBreakerPaused(envBrk.sessionId, {
+        fanoutBatchId: batchId,
+        delegationId: bd1.delegationId,
+      }),
+    ).toBe(false)
+    expect(
+      envBrk.db.conversationRepository.getRoleDelegation(bd2.delegationId)?.declineReason,
+    ).toBe('loop_breaker_paused')
+    // A NEW breaker pause after retry MUST re-block resumption!
+    envBrk.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: bd1.delegationId,
+      reason: 'loop_breaker_paused',
+    })
+    expect(
+      envBrk.db.conversationRepository.isDelegationBatchBreakerPaused(envBrk.sessionId, {
+        fanoutBatchId: batchId,
+        delegationId: bd1.delegationId,
+      }),
+    ).toBe(true)
+
+    // 2. R7-1B1-1: /plan restart-paused task parks Lead-answered clarification in awaiting_approval
+    //    and refuses beginDelegatedSpecialistRun until user approves via recordDelegationDecision.
+    const envPlan = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const planMsgId = randomUUID()
+    const planRun = envPlan.db.conversationRepository.beginRun({
+      sessionId: envPlan.sessionId,
+      clientMessageId: planMsgId,
+      content: '/plan design',
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      collaboration: {
+        id: randomUUID(),
+        sessionId: envPlan.sessionId,
+        kind: 'plan',
+        protocol: COLLABORATION_PROTOCOL,
+        revision: 0,
+        owner: 'claude',
+        reviewer: 'codex',
+        reviewerRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        reviewerRoleSlug: 'advisor',
+        reviewerRoleDisplayName: 'Chief Advisor',
+        automation: 'active',
+        inputSequence: 0,
+        handledInputSequence: 0,
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        task: '/plan design',
+        taskMessageId: planMsgId,
+        runId: planMsgId,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      },
+    }).run
+    const pDel = envPlan.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envPlan.sessionId,
+      rootUserMessageId: planRun.userMessageId,
+      parentRunId: planRun.id,
+      nativeCallId: 'r7-plan-clar',
+      roleSlug: 'advisor',
+      goal: 'Check plan',
+      doneCriteria: 'Done',
+    })
+    if (!pDel.ok) throw new Error('expected pDel')
+    completeRun(envPlan.db, envPlan.sessionId, planRun.id, 'claude', 'Wait')
+    envPlan.db.conversationRepository.reconcileLeadTurnDelegations(planRun.id, {
+      planSubmitted: false,
+    })
+    const pSpec = envPlan.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: pDel.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!pSpec.ok) throw new Error('expected pSpec')
+    completeRun(envPlan.db, envPlan.sessionId, pSpec.run.id, 'codex', 'Need clarification')
+    envPlan.db.conversationRepository.recordDelegationClarification({
+      delegationId: pDel.delegationId,
+      status: 'pending_lead',
+      question: 'Confirm boundary?',
+      expectedSpecialistRunId: pSpec.run.id,
+    })
+    // Commit the silent Lead clarification micro-turn right before restart so the pending_lead
+    // delegation is preserved across restart while the `/plan` workflow task pauses with `restart`.
+    const clarLead = envPlan.db.conversationRepository.beginFanoutClarificationLeadRun({
+      delegationId: pDel.delegationId,
+    })
+    if (!clarLead) throw new Error('expected clarLead')
+    completeRun(envPlan.db, envPlan.sessionId, clarLead.run.id, 'claude', 'Strict boundary')
+    // Simulate restart pause on the workflow task
+    envPlan.db.conversationRepository.recoverCollaborationTasks()
+    expect(envPlan.db.conversationRepository.collaboration(envPlan.sessionId)?.pauseReason).toBe(
+      'restart',
+    )
+    envPlan.db.conversationRepository.resolveDelegationClarification({
+      sessionId: envPlan.sessionId,
+      delegationId: pDel.delegationId,
+      answer: 'Strict boundary',
+      resolvedBy: 'lead',
+    })
+    const parked = envPlan.db.conversationRepository.getRoleDelegation(pDel.delegationId)!
+    expect(parked.status).toBe('awaiting_approval')
+    expect(parked.clarification?.status).toBe('answered')
+    expect(() =>
+      envPlan.db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: pDel.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      }),
+    ).toThrow(/already started or settled/iu)
+    envPlan.db.conversationRepository.recordDelegationDecision({
+      sessionId: envPlan.sessionId,
+      delegationId: pDel.delegationId,
+      decision: 'allow_once',
+      isGitRepo: true,
+    })
+    expect(envPlan.db.conversationRepository.collaboration(envPlan.sessionId)?.automation).toBe(
+      'active',
+    )
+    const resumedSpec = envPlan.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: pDel.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    expect(resumedSpec.ok).toBe(true)
+
+    // 3. R7-1B2-2: Two pending_lead siblings where A is terminal `unknown` unblock A's targeted
+    //    recovery while keeping generic `hasPendingDelegationForSession(sid)` true!
+    const envFan = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const fanLead = beginLeadRun(envFan.db, envFan.sessionId, 'Dual clarify')
+    const fd1 = envFan.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envFan.sessionId,
+      rootUserMessageId: fanLead.userMessageId,
+      parentRunId: fanLead.id,
+      nativeCallId: 'r7-fan-1',
+      roleSlug: 'advisor',
+      goal: 'A',
+      doneCriteria: 'Done A',
+    })
+    const fd2 = envFan.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: envFan.sessionId,
+      rootUserMessageId: fanLead.userMessageId,
+      parentRunId: fanLead.id,
+      nativeCallId: 'r7-fan-2',
+      roleSlug: 'advisor',
+      goal: 'B',
+      doneCriteria: 'Done B',
+    })
+    if (!fd1.ok || !fd2.ok) throw new Error('expected fan delegations')
+    completeRun(envFan.db, envFan.sessionId, fanLead.id, 'claude', 'Delegated 2')
+    envFan.db.conversationRepository.reconcileLeadTurnDelegations(fanLead.id, {
+      planSubmitted: false,
+    })
+    const fs1 = envFan.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: fd1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const fs2 = envFan.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: fd2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!fs1.ok || !fs2.ok) throw new Error('expected fan specialist runs')
+    completeRun(envFan.db, envFan.sessionId, fs1.run.id, 'codex', 'Q1')
+    completeRun(envFan.db, envFan.sessionId, fs2.run.id, 'codex', 'Q2')
+    envFan.db.conversationRepository.recordDelegationClarification({
+      delegationId: fd1.delegationId,
+      status: 'pending_lead',
+      question: 'Q1?',
+      expectedSpecialistRunId: fs1.run.id,
+    })
+    envFan.db.conversationRepository.recordDelegationClarification({
+      delegationId: fd2.delegationId,
+      status: 'pending_lead',
+      question: 'Q2?',
+      expectedSpecialistRunId: fs2.run.id,
+    })
+    envFan.db.conversationRepository.recordNativeEffects(fs1.run.id, 'unknown')
+    expect(envFan.db.conversationRepository.hasPendingDelegationForSession(envFan.sessionId)).toBe(
+      true,
+    )
+    expect(
+      envFan.db.conversationRepository.hasPendingDelegationForSession(envFan.sessionId, {
+        forNativeRecoveryRunId: fs1.run.id,
+      }),
+    ).toBe(false)
+
+    // 4. R7-1B2-3, R7-1A2-4 & R7-1A2-5: Direct read-only `clean` returns undefined (no sequence skip),
+    //    `modified` with `auditGapReason` writes `run.readonly_workspace_modified` in 1 tx & returns patch!
+    const cleanPatch = envFan.db.conversationRepository.recordReadOnlyGitAuditResult({
+      sessionId: envFan.sessionId,
+      runId: fanLead.id,
+      outcome: { status: 'clean' },
+    })
+    expect(cleanPatch).toBeUndefined()
+    const directRoEnv = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const directRoRun = beginLeadRun(directRoEnv.db, directRoEnv.sessionId, 'Direct read-only', {
+      turnWriteAccess: 'read_only',
+    })
+    const directModPatch = directRoEnv.db.conversationRepository.recordReadOnlyGitAuditResult({
+      sessionId: directRoEnv.sessionId,
+      runId: directRoRun.id,
+      outcome: {
+        status: 'modified',
+        paths: ['src/leak.ts'],
+        pathHashes: ['1122334455667788'],
+        totalCount: 1,
+        auditGapReason: 'submodule_unavailable',
+      },
+    })
+    expect(directModPatch).toBeDefined()
+    expect(
+      directRoEnv.db.conversationRepository.readPersistedRunAuditEvidence(directRoRun.id),
+    ).toMatchObject({
+      hasAuditGap: true,
+      gitAuditResult: {
+        status: 'modified',
+        paths: ['src/leak.ts'],
+        totalCount: 1,
+        auditGapReason: 'submodule_unavailable',
+      },
+    })
   })
 })

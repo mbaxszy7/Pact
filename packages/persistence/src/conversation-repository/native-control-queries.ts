@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 
 import {
   LEAD_ROLE_ID,
@@ -367,7 +367,7 @@ export function runSettingsAt(
       .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, roleId)))
       .get()
     return {
-      permissionMode: role?.capability === 'write' ? settings.leadPermissionMode : 'ask',
+      permissionMode: settings.leadPermissionMode,
       speed: role?.speed ?? 'native',
     }
   }
@@ -376,7 +376,7 @@ export function runSettingsAt(
       'The Lead role does not match the target Agent in this settings revision.',
     )
   return {
-    permissionMode: settings.leadCapability === 'read_only' ? 'ask' : settings.leadPermissionMode,
+    permissionMode: settings.leadPermissionMode,
     speed: settings.leadSpeed,
   }
 }
@@ -1147,6 +1147,7 @@ export function unsettledColdNativeRun(
   repo: ConversationRepositoryHost,
   sessionId: string,
   agentId?: RuntimeAgentId,
+  excludePendingFanoutBatchId?: string | null,
 ): AgentRun | undefined {
   const row = repo.database
     .select(publicRunColumns)
@@ -1160,6 +1161,15 @@ export function unsettledColdNativeRun(
         isNull(agentRuns.forkSourceRunId),
         inArray(agentRuns.status, ['completed', 'failed', 'interrupted', 'recovering']),
         inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
+        ...(excludePendingFanoutBatchId
+          ? [
+              or(
+                isNull(agentRuns.fanoutBatchId),
+                ne(agentRuns.fanoutBatchId, excludePendingFanoutBatchId),
+                ne(agentRuns.nativeEffectsState, 'pending'),
+              ),
+            ]
+          : []),
       ),
     )
     .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))

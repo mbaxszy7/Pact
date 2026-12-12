@@ -43,12 +43,15 @@ export type AgyProbeErrorKind =
   | 'protocol'
   | 'close_unconfirmed'
 
+export type AgyProbeTimeoutPhase = 'pre_spawn' | 'running'
+
 export class AgyProbeError extends Error {
   constructor(
     readonly kind: AgyProbeErrorKind,
     message: string,
     readonly rpcCode?: number,
     options?: ErrorOptions,
+    readonly phase?: AgyProbeTimeoutPhase,
   ) {
     super(message, options)
     this.name = 'AgyProbeError'
@@ -95,7 +98,11 @@ export interface AgyAcpProbeRequest<T> {
     artifact: UnconfirmedAgyProbeArtifact,
     artifactRemoved: boolean,
   ) => void
-  readonly reconcileArtifact?: (artifact: UnconfirmedAgyProbeArtifact) => Promise<boolean>
+  readonly reconcileArtifact?: (
+    artifact: UnconfirmedAgyProbeArtifact,
+    options?: { readonly awaitFullCompletion?: boolean },
+  ) => Promise<boolean>
+  readonly trackSetupCleanup?: (cleanup: Promise<void>) => void
 }
 
 export function isAgyProbeSettled(probe: OwnedProcessGroup): boolean {
@@ -333,19 +340,33 @@ function throwIfSetupCancelledOrExpired(signal: AbortSignal | undefined, deadlin
     throw abortError(signal.reason)
   }
   if (Date.now() >= deadlineAt) {
-    throw new AgyProbeError('timeout', 'The Antigravity ACP probe timed out before initialization.')
+    throw new AgyProbeError(
+      'timeout',
+      'The Antigravity ACP probe timed out before initialization.',
+      undefined,
+      undefined,
+      'pre_spawn',
+    )
   }
 }
 
 async function runWithSetupBudget<T>(
-  operation: Promise<T>,
+  startOperation: () => Promise<T>,
   signal: AbortSignal | undefined,
   deadlineAt: number,
+  onOperationStarted?: (settled: Promise<void>) => void,
 ): Promise<T> {
+  // Enforce cancellation & pre-spawn deadline BEFORE launching the setup operation so an expired
+  // budget never spawns orphaned filesystem work or unhandled rejections.
   throwIfSetupCancelledOrExpired(signal, deadlineAt)
+  const operation = startOperation()
+  const settled = operation.then(
+    () => undefined,
+    () => undefined,
+  )
+  onOperationStarted?.(settled)
   let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
-  void operation.catch(() => undefined)
   const budgetPromise = new Promise<never>((_resolve, reject) => {
     const remainingMs = Number.isFinite(deadlineAt)
       ? Math.max(0, deadlineAt - Date.now())
@@ -356,6 +377,9 @@ async function runWithSetupBudget<T>(
           new AgyProbeError(
             'timeout',
             'The Antigravity ACP probe timed out before initialization.',
+            undefined,
+            undefined,
+            'pre_spawn',
           ),
         )
       }, remainingMs)
@@ -480,7 +504,13 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
     request.businessDeadlineAt ?? Infinity,
   )
   if (Date.now() >= activeDeadlineAt) {
-    throw new AgyProbeError('timeout', 'The Antigravity ACP probe timed out before initialization.')
+    throw new AgyProbeError(
+      'timeout',
+      'The Antigravity ACP probe timed out before initialization.',
+      undefined,
+      undefined,
+      'pre_spawn',
+    )
   }
 
   const probeRoot = await mkdtemp(join(tmpdir(), 'pact-agy-acp-'))
@@ -500,6 +530,8 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
   let hasBodyError = false
   let bodyError: unknown
   let closeFailureError: AgyProbeError | undefined
+  let pendingSetupSettled: Promise<void> | undefined
+  let resolveSetupCleanup: (() => void) | undefined
 
   try {
     request.signal?.addEventListener('abort', onCallerAbort, { once: true })
@@ -508,7 +540,7 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
       throw abortError(request.signal.reason)
     }
     await runWithSetupBudget(
-      (async () => {
+      async () => {
         await chmod(probeRoot, 0o700)
         await mkdir(probeCwd, { mode: 0o700 })
         await chmod(probeCwd, 0o700)
@@ -520,15 +552,27 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
           processAbort.signal,
           activeDeadlineAt,
         )
-      })(),
+      },
       processAbort.signal,
       activeDeadlineAt,
+      (settled) => {
+        pendingSetupSettled = settled
+        if (request.trackSetupCleanup && !resolveSetupCleanup) {
+          const setupCleanup = new Promise<void>((resolve) => {
+            resolveSetupCleanup = resolve
+          })
+          request.trackSetupCleanup(setupCleanup)
+        }
+      },
     )
     throwIfSetupCancelledOrExpired(processAbort.signal, activeDeadlineAt)
 
     probe = request.ownProbe(processAbort.signal, () => {
       if (child && !child.stdin.destroyed) child.stdin.end()
     })
+    // Process ownership now governs probeRoot cleanup through `probe` / `reconcileArtifact`.
+    resolveSetupCleanup?.()
+    resolveSetupCleanup = undefined
 
     const runningChild = spawnAgyAcpServer(
       request.executablePath,
@@ -737,7 +781,15 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
           : Math.min(customTimeoutMs, activeDeadlineAt - Date.now())
         : (customTimeoutMs ?? SESSION_CLOSE_GRACE_MS)
       if (remainingMs <= 0) {
-        return Promise.reject(new AgyProbeError('timeout', 'Antigravity ACP probe timed out.'))
+        return Promise.reject(
+          new AgyProbeError(
+            'timeout',
+            'Antigravity ACP probe timed out.',
+            undefined,
+            undefined,
+            'running',
+          ),
+        )
       }
       if (transportClosed) {
         return Promise.reject(
@@ -774,7 +826,15 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
         const timer = setTimeout(() => {
           if (!pending.delete(id)) return
           detachAbortListeners()
-          rejectRpc(new AgyProbeError('timeout', 'Antigravity ACP probe timed out.'))
+          rejectRpc(
+            new AgyProbeError(
+              'timeout',
+              'Antigravity ACP probe timed out.',
+              undefined,
+              undefined,
+              'running',
+            ),
+          )
         }, remainingMs)
         if (!ignoreCallerAbort) {
           request.signal?.addEventListener('abort', onCallerSignalAbort, { once: true })
@@ -953,7 +1013,48 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
     }
   } else {
     const reconcile = request.reconcileArtifact ?? reconcileSettledAgyProbeArtifact
-    await reconcile(artifact).catch(() => false)
+    const finishSetupCleanup = (): void => {
+      resolveSetupCleanup?.()
+      resolveSetupCleanup = undefined
+    }
+    if (pendingSetupSettled) {
+      // Wait boundedly for any started setup filesystem promise to settle before removing probeRoot,
+      // keeping continuous caller ownership via `trackSetupCleanup` until deletion is confirmed or
+      // recorded as unconfirmed (even when setup I/O outlives the 500ms wait window).
+      let waitTimer: ReturnType<typeof setTimeout> | undefined
+      const setupFinished = await Promise.race([
+        pendingSetupSettled.then(() => true),
+        new Promise<false>((resolve) => {
+          waitTimer = setTimeout(() => resolve(false), 500)
+          waitTimer.unref?.()
+        }),
+      ])
+      if (waitTimer) clearTimeout(waitTimer)
+      if (!setupFinished) {
+        const runBackgroundReconcile = async (): Promise<void> => {
+          try {
+            await reconcile(artifact, { awaitFullCompletion: true }).catch(() => false)
+          } finally {
+            finishSetupCleanup()
+          }
+        }
+        void pendingSetupSettled
+          .then(runBackgroundReconcile, runBackgroundReconcile)
+          .catch(() => undefined)
+      } else {
+        try {
+          await reconcile(artifact).catch(() => false)
+        } finally {
+          finishSetupCleanup()
+        }
+      }
+    } else {
+      try {
+        await reconcile(artifact).catch(() => false)
+      } finally {
+        finishSetupCleanup()
+      }
+    }
   }
 
   if (closeFailureError) {

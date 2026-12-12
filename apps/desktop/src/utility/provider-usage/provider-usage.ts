@@ -87,6 +87,7 @@ interface ProviderSlot {
   windows: ConfirmedUsageWindows | undefined
   nonWindow: NonWindowOutcome | undefined
   cooldownUntilMs: number
+  cooldownConfigKey: string | undefined
   unconfirmedProbes: Set<OwnedProcessGroup>
   activeIdentityConfirmed: boolean
   active: ActiveUsageProbe | undefined
@@ -129,6 +130,7 @@ function createEmptySlot(): ProviderSlot {
     windows: undefined,
     nonWindow: undefined,
     cooldownUntilMs: 0,
+    cooldownConfigKey: undefined,
     unconfirmedProbes: new Set(),
     activeIdentityConfirmed: false,
     active: undefined,
@@ -180,7 +182,7 @@ function looksRateLimited(error: unknown): boolean {
 }
 
 function looksUnauthenticatedText(text: string): boolean {
-  return /authentication (?:required|failed|interrupted|timed out)|not logged in|sign in required|please visit the url to log in/iu.test(
+  return /authentication (?:required|failed)|not logged in|sign in required|please visit the url to log in/iu.test(
     text,
   )
 }
@@ -432,18 +434,7 @@ export class ProviderUsage {
 
     const nowMs = Date.now()
     const currentConfigKey = this.runtimePreparation.providerConfigurationKey(input.provider)
-    let configChanged = false
-    if (slot.windows && slot.windows.configKey !== currentConfigKey) {
-      slot.windows = undefined
-      configChanged = true
-    }
-    if (slot.nonWindow && slot.nonWindow.configKey !== currentConfigKey) {
-      slot.nonWindow = undefined
-      configChanged = true
-    }
-    if (configChanged) {
-      slot.cooldownUntilMs = 0
-    }
+    this.expireStaleSlotState(slot, currentConfigKey)
     if (nowMs < slot.cooldownUntilMs) {
       return { ok: true, value: this.projectSnapshot(input.provider) }
     }
@@ -737,12 +728,29 @@ export class ProviderUsage {
       await mkdir(this.probeRoot, { recursive: true, mode: 0o700 })
       active.controller.signal.throwIfAborted()
 
-      const preparation = await this.runtimePreparation.inspectProviderReadiness(
+      let resolved = await this.runtimePreparation.resolveExecutableForUsage(
         provider,
         active.controller.signal,
+        deadline,
       )
+      if (!resolved.ok && resolved.reason === 'config_superseded') {
+        active.controller.signal.throwIfAborted()
+        if (Date.now() < deadline && !this.disposed) {
+          resolved = await this.runtimePreparation.resolveExecutableForUsage(
+            provider,
+            active.controller.signal,
+            deadline,
+          )
+        }
+        if (!resolved.ok && resolved.reason === 'config_superseded') {
+          // Configuration changed again before we could resolve: return neutral projection for the
+          // live config without writing Unavailable or a 30s cooldown against the newly selected CLI.
+          if (slot.active?.requestId === active.requestId) slot.active = undefined
+          return { ok: true, value: this.projectSnapshot(provider) }
+        }
+      }
       this.syncUnconfirmedReadinessProbes(provider, slot)
-      if (this.reconcileUnconfirmedProbes(slot)) {
+      if ((resolved.ok && resolved.blockedByCleanup) || this.reconcileUnconfirmedProbes(slot)) {
         slot.windows = undefined
         slot.nonWindow = undefined
         return {
@@ -758,10 +766,14 @@ export class ProviderUsage {
         }
       }
       active.controller.signal.throwIfAborted()
-      // prepareEnvironment() inside inspectProviderReadiness may populate PATH on macOS cold start;
-      // lock the configuration key against the resolved environment before probing.
-      configKey = this.runtimePreparation.providerConfigurationKey(provider)
-      if (!preparation.ok) {
+      // Lock configKey strictly to the resolved attempt's own configuration; if the user switched
+      // CLIs after resolution, avoid committing failure/cooldown to the newly selected config.
+      configKey = resolved.configKey ?? this.runtimePreparation.providerConfigurationKey(provider)
+      if (!resolved.ok) {
+        if (this.runtimePreparation.providerConfigurationKey(provider) !== configKey) {
+          if (slot.active?.requestId === active.requestId) slot.active = undefined
+          return { ok: true, value: this.projectSnapshot(provider) }
+        }
         return {
           ok: true,
           value: this.handleProbeFailure(provider, configKey, slot, {
@@ -773,25 +785,13 @@ export class ProviderUsage {
         }
       }
 
-      const agent = preparation.value
-      if (!agent || agent.state === 'missing' || !agent.executablePath) {
-        const checkedAtMs = Date.now()
-        slot.cooldownUntilMs = checkedAtMs + COOLDOWN_MS
-        return {
-          ok: true,
-          value: this.recordNonWindowOutcome(provider, slot, {
-            configKey,
-            status: 'unavailable',
-            checkedAt: new Date(checkedAtMs).toISOString(),
-            identityConfirmed: false,
-            identityDigest: null,
-            message: 'Not installed',
-          }),
+      if (resolved.unsupportedVersion) {
+        if (this.runtimePreparation.providerConfigurationKey(provider) !== configKey) {
+          if (slot.active?.requestId === active.requestId) slot.active = undefined
+          return { ok: true, value: this.projectSnapshot(provider) }
         }
-      }
-      if (agent.state === 'unsupported_version') {
         const checkedAtMs = Date.now()
-        slot.cooldownUntilMs = checkedAtMs + COOLDOWN_MS
+        this.setSlotCooldown(slot, configKey, checkedAtMs + COOLDOWN_MS)
         return {
           ok: true,
           value: this.recordNonWindowOutcome(provider, slot, {
@@ -804,32 +804,27 @@ export class ProviderUsage {
           }),
         }
       }
-      if (agent.state === 'authentication_required') {
+
+      if (!resolved.executablePath) {
+        if (this.runtimePreparation.providerConfigurationKey(provider) !== configKey) {
+          if (slot.active?.requestId === active.requestId) slot.active = undefined
+          return { ok: true, value: this.projectSnapshot(provider) }
+        }
         const checkedAtMs = Date.now()
-        slot.cooldownUntilMs = checkedAtMs + COOLDOWN_MS
+        this.setSlotCooldown(slot, configKey, checkedAtMs + COOLDOWN_MS)
         return {
           ok: true,
           value: this.recordNonWindowOutcome(provider, slot, {
             configKey,
-            status: 'unauthenticated',
+            status: 'unavailable',
             checkedAt: new Date(checkedAtMs).toISOString(),
             identityConfirmed: false,
             identityDigest: null,
-            message: 'Sign in required',
+            message: 'Not installed',
           }),
         }
       }
-      if (agent.state === 'startup_failed' || agent.state === 'cannot_verify') {
-        return {
-          ok: true,
-          value: this.handleProbeFailure(provider, configKey, slot, {
-            status: 'unavailable',
-            message: 'Unavailable',
-            clearCache: false,
-            rateLimited: false,
-          }),
-        }
-      }
+      const executablePath = resolved.executablePath
 
       const providerQueryCap = provider === 'agy' ? AGY_QUERY_TIMEOUT_MS : QUERY_TIMEOUT_MS
       const queryBudgetMs = Math.min(providerQueryCap, deadline - Date.now() - CLEANUP_RESERVE_MS)
@@ -840,7 +835,7 @@ export class ProviderUsage {
       const outcome =
         provider === 'codex'
           ? await this.probeCodexUsage(
-              agent.executablePath,
+              executablePath,
               configKey,
               active.controller.signal,
               queryBudgetMs,
@@ -848,14 +843,14 @@ export class ProviderUsage {
             )
           : provider === 'claude'
             ? await this.probeClaudeUsage(
-                agent.executablePath,
+                executablePath,
                 configKey,
                 active.controller.signal,
                 queryBudgetMs,
                 slot,
               )
             : await this.probeAgyUsage(
-                agent.executablePath,
+                executablePath,
                 configKey,
                 active.controller.signal,
                 queryBudgetMs,
@@ -879,19 +874,8 @@ export class ProviderUsage {
       }
 
       if (this.runtimePreparation.providerConfigurationKey(provider) !== configKey) {
-        slot.windows = undefined
-        slot.nonWindow = undefined
-        return {
-          ok: true,
-          value: this.buildSnapshot(provider, {
-            status: 'unavailable',
-            fiveHour: null,
-            sevenDay: null,
-            checkedAt: null,
-            identityConfirmed: false,
-            message: 'Unavailable',
-          }),
-        }
+        if (slot.active?.requestId === active.requestId) slot.active = undefined
+        return { ok: true, value: this.projectSnapshot(provider) }
       }
 
       const hasUsableWindows =
@@ -900,8 +884,11 @@ export class ProviderUsage {
 
       const checkedAtMs = Date.now()
       const checkedAt = new Date(checkedAtMs).toISOString()
-      slot.cooldownUntilMs =
-        checkedAtMs + (outcome.rateLimited ? RATE_LIMIT_BACKOFF_MS : COOLDOWN_MS)
+      this.setSlotCooldown(
+        slot,
+        configKey,
+        checkedAtMs + (outcome.rateLimited ? RATE_LIMIT_BACKOFF_MS : COOLDOWN_MS),
+      )
 
       if (hasUsableWindows) {
         const stableIdentityDigest = outcome.identityConfirmed ? outcome.identityDigest : null
@@ -975,6 +962,25 @@ export class ProviderUsage {
       if (active.cancelling || (!timedOut && isAbortError(error))) {
         if (slot.active?.requestId === active.requestId) slot.active = undefined
         return { ok: true, value: this.projectSnapshot(provider) }
+      }
+      if (this.runtimePreparation.providerConfigurationKey(provider) !== configKey) {
+        if (slot.active?.requestId === active.requestId) slot.active = undefined
+        return { ok: true, value: this.projectSnapshot(provider) }
+      }
+      if (error instanceof Error && looksUnauthenticatedText(error.message)) {
+        const checkedAtMs = Date.now()
+        this.setSlotCooldown(slot, configKey, checkedAtMs + COOLDOWN_MS)
+        return {
+          ok: true,
+          value: this.recordNonWindowOutcome(provider, slot, {
+            configKey,
+            status: 'unauthenticated',
+            checkedAt: new Date(checkedAtMs).toISOString(),
+            identityConfirmed: false,
+            identityDigest: null,
+            message: 'Sign in required',
+          }),
+        }
       }
       const message =
         timedOut ||
@@ -2074,6 +2080,30 @@ export class ProviderUsage {
     })
   }
 
+  private setSlotCooldown(slot: ProviderSlot, configKey: string, untilMs: number): void {
+    slot.cooldownUntilMs = untilMs
+    slot.cooldownConfigKey = configKey
+  }
+
+  private expireStaleSlotState(slot: ProviderSlot, currentConfigKey: string): void {
+    let configChanged = false
+    if (slot.windows && slot.windows.configKey !== currentConfigKey) {
+      slot.windows = undefined
+      configChanged = true
+    }
+    if (slot.nonWindow && slot.nonWindow.configKey !== currentConfigKey) {
+      slot.nonWindow = undefined
+      configChanged = true
+    }
+    if (
+      configChanged ||
+      (slot.cooldownConfigKey !== undefined && slot.cooldownConfigKey !== currentConfigKey)
+    ) {
+      slot.cooldownUntilMs = 0
+      slot.cooldownConfigKey = undefined
+    }
+  }
+
   private handleProbeFailure(
     provider: ProviderUsageProvider,
     configKey: string,
@@ -2086,7 +2116,11 @@ export class ProviderUsage {
     },
   ): ProviderUsageSnapshot {
     const checkedAtMs = Date.now()
-    slot.cooldownUntilMs = checkedAtMs + (options.rateLimited ? RATE_LIMIT_BACKOFF_MS : COOLDOWN_MS)
+    this.setSlotCooldown(
+      slot,
+      configKey,
+      checkedAtMs + (options.rateLimited ? RATE_LIMIT_BACKOFF_MS : COOLDOWN_MS),
+    )
     if (
       !options.clearCache &&
       slot.activeIdentityConfirmed &&
@@ -2153,12 +2187,7 @@ export class ProviderUsage {
     }
 
     const currentConfigKey = this.runtimePreparation.providerConfigurationKey(provider)
-    if (slot.windows && slot.windows.configKey !== currentConfigKey) {
-      slot.windows = undefined
-    }
-    if (slot.nonWindow && slot.nonWindow.configKey !== currentConfigKey) {
-      slot.nonWindow = undefined
-    }
+    this.expireStaleSlotState(slot, currentConfigKey)
 
     if (slot.windows) {
       const nowMs = Date.now()

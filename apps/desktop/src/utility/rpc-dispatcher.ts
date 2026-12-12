@@ -311,7 +311,14 @@ export function dispatchUtilityRpcRequest(
           undefined,
           undefined,
           undefined,
-          request.input?.forceRefresh === true ? { forceRefresh: true } : undefined,
+          request.input?.forceRefresh === true || request.input?.scopeAgents?.length
+            ? {
+                ...(request.input?.forceRefresh === true ? { forceRefresh: true } : {}),
+                ...(request.input?.scopeAgents?.length
+                  ? { scopeAgents: request.input.scopeAgents }
+                  : {}),
+              }
+            : undefined,
         ),
       )
       return

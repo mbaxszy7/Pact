@@ -2,7 +2,6 @@ import { FolderClosed, SquareTerminal } from 'lucide-react'
 import {
   cloneElement,
   isValidElement,
-  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -61,14 +60,12 @@ import type {
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
 
-import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CheckpointRestoreModal,
   type CheckpointRestoreRequest,
 } from '../conversation/CheckpointRestoreModal'
-import { nativeRecoveryTargets } from '../conversation/conversation-window'
-import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
+import { activitySegmentKey, nativeRecoveryTargets } from '../conversation/conversation-window'
 import { LinkedWorktreeDetailPanel } from '../conversation/LinkedWorktreeDetailPanel'
 import { RichPreviewInspectorPanel } from '../conversation/rich-media/RichPreviewInspectorPanel'
 import {
@@ -102,10 +99,7 @@ import {
   type WorkspaceTerminalsState,
 } from '../terminal/useWorkspaceTerminals'
 import { ContextInspector, type ContextInspectorTab } from './ContextInspector'
-import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { ProjectNavigation } from './ProjectNavigation'
-import { RemoteComposerConnectionNotice } from './RemoteWorkspaceBanner'
-import { SessionCreationView } from './SessionCreationView'
 import { SessionHeader } from './SessionHeader'
 import { SettingsNavigation, type SettingsPage } from './SettingsNavigation'
 import {
@@ -113,20 +107,16 @@ import {
   SideChatsPanel,
   type SideChatsPanelProps,
 } from './SideChatsPanel'
-import { ProjectEmptyState, ProjectReadyState } from './WorkspaceEmptyStates'
+import { MemoizedWorkspaceContent } from './WorkspaceContent'
 import { WorkspaceShell } from './WorkspaceShell'
 
-interface ActiveWorkspaceDiffTarget {
+export interface ActiveWorkspaceDiffTarget {
   sessionId: string
   changeSetId: string
   path: string
 }
 
-const ConversationViewWithDiff: React.ComponentType<
-  ConversationViewProps & { activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined }
-> = ConversationView
-
-interface WorkspaceViewProps {
+export interface WorkspaceViewProps {
   runtimePreparation?: RuntimePreparation | undefined
   onForkSessionCreated: (
     change: SessionCatalogChange,
@@ -165,6 +155,7 @@ interface WorkspaceViewProps {
   settingsView?: ReactNode
   projectDefaultsView?: ReactNode
   runtimeNotice?: ReactNode
+  runtimeRecoveryBar?: ReactNode
   archiveNotice?: ReactNode
   toastNotice?: ReactNode
   sessionReminderNotice?: ReactNode
@@ -541,6 +532,23 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     selectedSession && inspectedSpecialist?.sessionId === selectedSession.id
       ? props.conversation?.runs.find((run) => run.id === inspectedSpecialist.runId)
       : undefined
+  const activeSpecialistRunId = activeSpecialistRun?.id
+  const activeSpecialistSegmentOrdinal =
+    activeSpecialistRun?.steerSummary?.activeSegmentOrdinal ?? 0
+  const loadConversationActivities = props.conversationHistory.loadActivities
+  const setConversationActivityReading = props.conversationHistory.setActivityReading
+  useEffect(() => {
+    if (!activeSpecialistRunId) return undefined
+    void loadConversationActivities(activeSpecialistRunId, activeSpecialistSegmentOrdinal, false)
+    return () => {
+      setConversationActivityReading?.(activeSpecialistRunId, false, activeSpecialistSegmentOrdinal)
+    }
+  }, [
+    activeSpecialistRunId,
+    activeSpecialistSegmentOrdinal,
+    loadConversationActivities,
+    setConversationActivityReading,
+  ])
   const activeLinkedAction =
     selectedSession && inspectedLinkedAction?.sessionId === selectedSession.id
       ? props.conversation?.sessionControlActions?.find(
@@ -1770,6 +1778,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               specialistPanel={
                 activeSpecialistRun ? (
                   <SpecialistDetailPanel
+                    key={activeSpecialistRun.id}
                     run={activeSpecialistRun}
                     message={props.conversation?.messages.findLast(
                       (candidate) =>
@@ -1785,6 +1794,13 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                     activities={(props.conversation?.activities ?? []).filter(
                       (activity) => activity.runId === activeSpecialistRun.id,
                     )}
+                    activitiesLoading={
+                      props.conversationHistory.loadingActivityKey ===
+                      activitySegmentKey(
+                        activeSpecialistRun.id,
+                        activeSpecialistRun.steerSummary?.activeSegmentOrdinal ?? 0,
+                      )
+                    }
                     disabled={!props.agentActionsEnabled || props.stoppingMessage}
                     onClose={() => setInspectedSpecialist(undefined)}
                     onOpenProjectFile={props.onOpenProjectFile}
@@ -2184,294 +2200,4 @@ function WorkspaceContentWithTerminals({
       })}
     </div>
   )
-}
-
-const MemoizedWorkspaceContent = memo(WorkspaceContent)
-
-function WorkspaceContent({
-  props,
-  selectedSession,
-  creatingProject,
-  activeProject,
-  isChangesActive,
-  terminalMaximized,
-  onRegisterShowCurrentPlan,
-  onRegisterCanAttachTerminal,
-  projectTerminals,
-  onFocusTerminal,
-  onRequestRestoreCheckpoint,
-  onUndoWorkspaceChanges,
-  onUndoWorkspaceFile,
-  planPane,
-  selectedSpecialistRunId,
-  onSelectSpecialistRun,
-  selectedLinkedActionId,
-  onInspectLinkedWorktree,
-  worktreeDelivery,
-  onArchiveAndCleanWorktree,
-}: {
-  props: WorkspaceViewProps
-  selectedSession: CollaborationSession | undefined
-  creatingProject: Project | undefined
-  activeProject: Project | undefined
-  isChangesActive: boolean
-  terminalMaximized: boolean
-  onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
-  onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
-  projectTerminals?: readonly TerminalSummary[] | undefined
-  onFocusTerminal?: ((terminalId: string) => void) | undefined
-  onRequestRestoreCheckpoint: (
-    checkpointId: string,
-    options?: { fromForkedDivider?: boolean },
-  ) => void
-  onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
-  onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
-  planPane: {
-    host: HTMLElement | null
-    available: boolean
-    open: boolean
-    expanded: boolean
-    onExpandedChange: (expanded: boolean) => void
-    onAvailable: (sessionId: string, taskId?: string) => void
-    onOpen: () => void
-    onClose: () => void
-    restoreFocusRef: React.RefObject<HTMLButtonElement | null>
-  }
-  selectedSpecialistRunId?: string | undefined
-  onSelectSpecialistRun?: ((runId: string) => void) | undefined
-  selectedLinkedActionId?: string | undefined
-  onInspectLinkedWorktree?:
-    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
-    | undefined
-  worktreeDelivery?: WorktreeDeliveryController | undefined
-  onArchiveAndCleanWorktree: () => void
-}): ReactNode {
-  if (props.settingsPage && props.settingsView && (!selectedSession || creatingProject))
-    return props.settingsView
-  if (props.projectDefaultsView && (!selectedSession || creatingProject))
-    return props.projectDefaultsView
-  if (creatingProject) {
-    return (
-      <SessionCreationView
-        key={creatingProject.id}
-        project={creatingProject}
-        editorState={props.creationEditorState}
-        runtimePreparation={props.runtimePreparation}
-        loading={props.creationLoading}
-        creating={props.creatingSession}
-        error={props.sessionError}
-        onCancel={props.onCancelSessionCreation}
-        onRetry={() =>
-          props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
-        }
-        onCreate={(settings, worktree, options) =>
-          props.onCreateSession(creatingProject.id, settings, worktree, options)
-        }
-        onJumpToSession={(sessionId) => {
-          props.onCancelSessionCreation()
-          props.onSelectSession(sessionId)
-        }}
-        onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
-        onOpenProjectDefaults={
-          props.onOpenProjectDefaults
-            ? () => props.onOpenProjectDefaults!(creatingProject.id, { returnToCreate: true })
-            : undefined
-        }
-      />
-    )
-  }
-  if (selectedSession) {
-    const resolvedActiveWorkspaceDiff = isChangesActive
-      ? (props.activeWorkspaceDiff ??
-        (props.workspaceChangesPanel
-          ? {
-              sessionId: props.workspaceChangesPanel.sessionId,
-              changeSetId: props.workspaceChangesPanel.changeSetId,
-              path: props.workspaceChangesPanel.path,
-            }
-          : undefined))
-      : undefined
-    const overlayView = props.settingsPage ? props.settingsView : props.projectDefaultsView
-    return (
-      <div className="relative h-full min-h-0 overflow-hidden">
-        {overlayView ? <div className="absolute inset-0 overflow-auto">{overlayView}</div> : null}
-        <div
-          className="h-full"
-          style={{ opacity: overlayView ? 0 : 1 }}
-          inert={Boolean(overlayView)}
-        >
-          <WorkspaceHostScope hostKey={props.remoteControl?.activeHostKey ?? 'local'}>
-            <ConversationErrorBoundary
-              key={`${props.remoteControl?.activeHostKey ?? 'local'}:${selectedSession.id}`}
-            >
-              <ConversationViewWithDiff
-                planPanelHost={planPane.host}
-                planPanelOpen={planPane.open}
-                planPanelExpanded={planPane.expanded}
-                onPlanPanelExpandedChange={planPane.onExpandedChange}
-                planAvailable={planPane.available}
-                planRestoreFocusRef={planPane.restoreFocusRef}
-                showPlanHeaderButton={false}
-                onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
-                onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
-                onPlanAvailable={planPane.onAvailable}
-                onOpenPlan={planPane.onOpen}
-                onClosePlan={planPane.onClose}
-                onForkSessionCreated={props.onForkSessionCreated}
-                onForkSessionStarted={props.onForkSessionStarted}
-                nativePresentationSuspended={props.nativePresentationSuspended}
-                platform={props.platform}
-                onSaveSessionPermission={props.onSaveSessionPermission}
-                onSaveSessionSpeed={props.onSaveSessionSpeed}
-                sessionSettingsSaving={props.savingSessionSettings}
-                session={selectedSession}
-                onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
-                visible={props.conversationVisible && !terminalMaximized}
-                snapshot={props.conversation}
-                history={props.conversationHistory}
-                composer={props.conversationComposer}
-                composerImages={props.conversationComposerImages}
-                choosingImages={props.choosingConversationImages}
-                onAddComposerImages={props.onAddConversationImages}
-                onChooseComposerImages={props.onChooseConversationImages}
-                onRemoveComposerImage={props.onRemoveConversationImage}
-                composerTerminals={props.conversationComposerTerminals}
-                onAddComposerTerminalAttachment={props.onAddConversationTerminalAttachment}
-                onUpdateComposerTerminalAttachment={props.onUpdateConversationTerminalAttachment}
-                onRemoveComposerTerminalAttachment={props.onRemoveConversationTerminalAttachment}
-                projectTerminals={projectTerminals}
-                onFocusTerminal={onFocusTerminal}
-                onComposerChange={props.onConversationComposerChange}
-                onComposerDocumentChange={props.onConversationComposerDocumentChange}
-                onOpenSkillDocument={props.onOpenSkillDocument}
-                composerSkills={props.conversationComposerSkills}
-                onComposerSkillsChange={props.onConversationComposerSkillsChange}
-                composerMention={props.conversationComposerMention}
-                composerRoute={props.conversationComposerRoute}
-                composerReturnedInputOperationId={
-                  props.conversationComposerReturnedInputOperationId
-                }
-                composerUserInformation={props.conversationComposerUserInformation}
-                composerRevision={props.conversationComposerRevision}
-                onClearSubmittedDraft={props.onClearSubmittedConversationDraft}
-                onOpenBtwSideChat={props.onOpenBtwSideChat}
-                onAskInSideChat={props.onAskInSideChat}
-                onOpenSideChat={props.onOpenSideChat}
-                onOpenSession={props.onOpenSession}
-                resolveSideChatTitle={props.resolveSideChatTitle}
-                onComposerMentionChange={props.onConversationComposerMentionChange}
-                loading={props.conversationLoading}
-                sending={props.sendingMessage}
-                stopping={props.stoppingMessage}
-                agentActionsEnabled={props.agentActionsEnabled}
-                error={props.conversationError}
-                onSend={props.onSendMessage}
-                onSaveCommentDraft={props.onSaveCommentDraft}
-                onRemoveCommentDraft={props.onRemoveCommentDraft}
-                onStop={props.onStopRun}
-                onStopSpecialistRun={props.onStopSpecialistRun}
-                selectedSpecialistRunId={selectedSpecialistRunId}
-                onSelectSpecialistRun={onSelectSpecialistRun}
-                selectedLinkedActionId={selectedLinkedActionId}
-                onInspectLinkedWorktree={onInspectLinkedWorktree}
-                onRebuildNativeContext={props.onRebuildNativeContext}
-                onCheckNativeContext={props.onCheckNativeContext}
-                onUndoWorkspaceChanges={onUndoWorkspaceChanges}
-                onUndoWorkspaceFile={onUndoWorkspaceFile}
-                onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
-                activeWorkspaceDiff={resolvedActiveWorkspaceDiff}
-                activeWorkspaceFilePath={
-                  isChangesActive
-                    ? (props.activeWorkspaceFilePath ??
-                      (props.workspaceChangesPanel?.sessionId === selectedSession.id
-                        ? props.workspaceChangesPanel.path
-                        : undefined))
-                    : undefined
-                }
-                onRespondNativePermission={props.onRespondNativePermission}
-                onRespondNativeInput={props.onRespondNativeInput}
-                onRespondRoleDelegation={props.onRespondRoleDelegation}
-                nativeInputDrafts={props.nativeInputDrafts}
-                onNativeInputDraftChange={props.onNativeInputDraftChange}
-                onOpenWorkspaceChanges={props.onOpenWorkspaceChanges}
-                onPrepareWorkspaceChanges={props.onPrepareWorkspaceChanges}
-                onOpenProjectFile={props.onOpenProjectFile}
-                onExpandPreview={props.onOpenRichPreview}
-                onOpenComment={props.onOpenComment}
-                onNotice={props.onNotice}
-                projectName={
-                  activeProject?.name ??
-                  props.projects.find((item) => item.id === selectedSession.projectId)?.name
-                }
-                onBindWorktree={props.onBindSessionWorktree}
-                onRecreateWorktree={props.onRecreateSessionWorktree}
-                onArchiveSession={props.onArchiveSession}
-                onJumpToSession={props.onSelectSession}
-                remoteHostName={
-                  props.remoteControl?.isRemoteActive
-                    ? props.remoteControl.activeHost?.hostName
-                    : undefined
-                }
-                remoteConnectionNotice={
-                  props.remoteControl?.isRemoteActive ? (
-                    <RemoteComposerConnectionNotice
-                      activeHost={props.remoteControl.activeHost}
-                      onReconnect={(hostId) => void props.remoteControl?.reconnectHost(hostId)}
-                    />
-                  ) : undefined
-                }
-                worktreeDelivery={
-                  worktreeDelivery
-                    ? {
-                        status: worktreeDelivery.status,
-                        onRefresh: worktreeDelivery.refresh,
-                        onOpenModal: worktreeDelivery.openModal,
-                        onArchiveAndClean: onArchiveAndCleanWorktree,
-                      }
-                    : undefined
-                }
-                messageNavigation={props.messageNavigation}
-              />
-            </ConversationErrorBoundary>
-          </WorkspaceHostScope>
-        </div>
-      </div>
-    )
-  }
-  if (props.loading && props.projects.length === 0) {
-    return (
-      <main
-        className="flex min-h-full items-center justify-center gap-group text-body text-secondary"
-        aria-busy="true"
-      >
-        <span className="primary-action-spinner" aria-hidden="true" /> <LoadingProjectsLabel />
-      </main>
-    )
-  }
-  if (activeProject) {
-    return (
-      <ProjectReadyState
-        project={activeProject}
-        error={props.sessionError}
-        onCreate={() => props.onStartSession(activeProject.id)}
-        onRetry={props.onRetrySessions}
-      />
-    )
-  }
-  return (
-    <ProjectEmptyState
-      updateAvailable={props.updateAvailable ?? false}
-      adding={props.adding}
-      error={props.error}
-      onAddProject={props.onAddProject}
-      onOpenSettings={props.onOpenSettings}
-      onRetry={props.onRetry}
-      settingsButtonRef={props.settingsButtonRef}
-    />
-  )
-}
-
-function LoadingProjectsLabel(): React.JSX.Element {
-  const { t } = useI18n()
-  return <>{t('workspace.loading_projects')}</>
 }

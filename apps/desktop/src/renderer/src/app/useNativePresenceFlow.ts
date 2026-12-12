@@ -1,18 +1,10 @@
-import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 
-import type {
-  NativeNavigationIntent,
-  NativeQuitState,
-  RuntimePreparation,
-  SessionCatalogChange,
-} from '@pact/contracts'
+import type { NativeNavigationIntent, NativeQuitState, SessionCatalogChange } from '@pact/contracts'
 
 import { NATIVE_METADATA_TIMEOUT_MS, NATIVE_RECENT_CANDIDATES } from '@pact/contracts'
 
 import type { NavigationIntent } from '../components/workspace/ProjectNavigation'
-
-import { foundationQueryKeys } from '../query-client'
 
 interface NativeSessionOpening {
   sessionId: string
@@ -49,7 +41,6 @@ export function useWindowPresence({
 }: {
   showWarning: (message: string) => void
 }): WindowPresenceFlow {
-  const queryClient = useQueryClient()
   const [documentVisible, setDocumentVisible] = useState(() => !document.hidden)
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus())
   const [nativeAttentionOpen, setNativeAttentionOpen] = useState(false)
@@ -71,38 +62,17 @@ export function useWindowPresence({
     }
     const updateFocus = (): void => setWindowFocused(document.hasFocus())
     updateVisibility()
-    const refreshRuntime = (): void => {
-      if (document.hidden) return
-      const activeQuery = queryClient.getQueryCache().findAll({
-        queryKey: foundationQueryKeys.runtimePreparation,
-        type: 'active',
-      })[0]
-      const state = queryClient.getQueryState<RuntimePreparation>(
-        activeQuery ? activeQuery.queryKey : foundationQueryKeys.runtimePreparation,
-      )
-      const allReady =
-        state?.data !== undefined && state.data.agents.every((agent) => agent.state === 'ready')
-      if (allReady && state.dataUpdatedAt > 0 && Date.now() - state.dataUpdatedAt < 15_000) {
-        return
-      }
-      void queryClient.refetchQueries(
-        { queryKey: foundationQueryKeys.runtimePreparation, type: 'active' },
-        { cancelRefetch: false },
-      )
-    }
     document.addEventListener('visibilitychange', updateVisibility)
     document.addEventListener('focusin', updateFocus)
     window.addEventListener('focus', updateFocus)
     window.addEventListener('blur', updateFocus)
-    window.addEventListener('focus', refreshRuntime)
     return () => {
       document.removeEventListener('visibilitychange', updateVisibility)
       document.removeEventListener('focusin', updateFocus)
       window.removeEventListener('focus', updateFocus)
       window.removeEventListener('blur', updateFocus)
-      window.removeEventListener('focus', refreshRuntime)
     }
-  }, [queryClient])
+  }, [])
 
   const acknowledgeNativeNavigation = useCallback((navigationId: string): void => {
     if (nativeNavigationIntentRef.current?.navigationId !== navigationId) return

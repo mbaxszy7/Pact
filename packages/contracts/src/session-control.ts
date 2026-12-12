@@ -99,6 +99,25 @@ export function permissionModePrivilegeRank(
 }
 
 /**
+ * 2D cross-session privilege partial-order check:
+ * - Permission mode rank (`ask`/`native` = 1, `auto` = 2, `full` = 3) applies independently of
+ *   `readOnly` because non-frozen `roleReadOnly` inherits `auto`/`full` shell & MCP access.
+ * - Write capability is also an independent escalation axis (`readOnly` -> `write`).
+ * Returns true if `target` strictly exceeds `source` on either axis.
+ */
+export function crossSessionTargetExceedsSourcePrivilege(input: {
+  readonly sourceMode: SessionPermissionMode
+  readonly sourceReadOnly?: boolean | undefined
+  readonly targetMode: SessionPermissionMode
+  readonly targetReadOnly?: boolean | undefined
+}): boolean {
+  const sourceModeRank = permissionModePrivilegeRank(input.sourceMode, false)
+  const targetModeRank = permissionModePrivilegeRank(input.targetMode, false)
+  if (targetModeRank > sourceModeRank) return true
+  return Boolean(input.sourceReadOnly) && !input.targetReadOnly
+}
+
+/**
  * Clamps a newly created session's initial permissionMode so a lower-privilege Lead can never
  * silently spawn a higher-privilege background session (e.g. ask -> full).
  */

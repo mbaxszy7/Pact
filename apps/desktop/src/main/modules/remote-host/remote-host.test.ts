@@ -879,4 +879,101 @@ describe('B-P2 RemoteHost regression invariants', () => {
     expect(validateRemoteWorkspaceRelativePath('.envrc').ok).toBe(false)
     expect(validateRemoteWorkspaceRelativePath('sub/.git-credentials').ok).toBe(false)
   })
+
+  it('R3-2-6: merges queued readiness invalidations union-first and drains after >10 backpressure retries', async () => {
+    vi.useFakeTimers()
+    try {
+      const dir = await makeTempDir()
+      const fakeSecrets: SecretStorageAdapter = {
+        isEncryptionAvailable: () => false,
+        encryptString: (s) => Buffer.from(s, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      }
+      let prepListener: ((event: { agentId?: 'claude' | 'codex' | 'agy' }) => void) | undefined
+      const utility = stubUtilityClient({
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+        subscribeRuntimePreparationInvalidated: (cb) => {
+          prepListener = cb
+          return () => undefined
+        },
+      })
+      const service = new RemoteHostService({
+        userDataDir: dir,
+        utilityClient: utility,
+        secretStorage: fakeSecrets,
+        powerSave: { start: () => 1, stop: () => undefined },
+      })
+      const sentEvents: Array<RemoteEncryptedAppMessage> = []
+      let backpressured = true
+      const peerId = 'peer-r3-bp'
+      const fakePeer = {
+        peerId,
+        confirmed: true,
+        pendingReadinessInvalidation: undefined as 'claude' | 'codex' | 'agy' | 'all' | undefined,
+        readinessRetryAttempts: 0,
+        readinessRetryTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+        activeImagePrefetches: new Set<string>(),
+        coalescer: { dispose: () => undefined },
+        reassembler: { clear: () => undefined },
+      }
+      const rawPeers: unknown = Reflect.get(service, 'peers')
+      if (!(rawPeers instanceof Map)) throw new Error('expected peers Map')
+      rawPeers.set(peerId, fakePeer)
+      Reflect.set(service, 'sendEncryptedToPeer', (_id: string, msg: RemoteEncryptedAppMessage) => {
+        if (backpressured) return false
+        sentEvents.push(msg)
+        return true
+      })
+
+      // 1. Backpressure queues `claude`, then `codex` arrives while writable -> merges union-first into `{}` ('all')!
+      prepListener?.({ agentId: 'claude' })
+      expect(fakePeer.pendingReadinessInvalidation).toBe('claude')
+      expect(sentEvents).toHaveLength(0)
+
+      backpressured = false
+      prepListener?.({ agentId: 'codex' })
+      expect(sentEvents).toEqual([{ kind: 'push.runtime_preparation_invalidated', event: {} }])
+      expect(fakePeer.pendingReadinessInvalidation).toBeUndefined()
+
+      // 2. Prolonged backpressure past 10x 500ms retries (>5s) still drains once writable via slow backoff!
+      sentEvents.length = 0
+      backpressured = true
+      prepListener?.({ agentId: 'agy' })
+      await vi.advanceTimersByTimeAsync(5_500)
+      expect(sentEvents).toHaveLength(0)
+      expect(fakePeer.pendingReadinessInvalidation).toBe('agy')
+
+      backpressured = false
+      await vi.advanceTimersByTimeAsync(5_500)
+      expect(sentEvents).toEqual([
+        { kind: 'push.runtime_preparation_invalidated', event: { agentId: 'agy' } },
+      ])
+      expect(fakePeer.pendingReadinessInvalidation).toBeUndefined()
+
+      // 3. R4-2B-5: If peer is torn down before/during readiness flush, handleEncryptedRpcRequest
+      //    MUST NOT admit or execute the RPC on the detached peer owner.
+      const rpcExecutorObj: unknown = Reflect.get(service, 'rpcExecutor')
+      if (typeof rpcExecutorObj !== 'object' || rpcExecutorObj === null) {
+        throw new Error('expected rpcExecutor')
+      }
+      const executeSpy = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({}))
+      Reflect.set(rpcExecutorObj, 'execute', executeSpy)
+      rawPeers.delete(peerId)
+      const handleRpc: unknown = Reflect.get(service, 'handleEncryptedRpcRequest')
+      if (typeof handleRpc !== 'function') throw new Error('expected handleEncryptedRpcRequest')
+      await Promise.resolve(
+        Reflect.apply(handleRpc, service, [
+          fakePeer,
+          'req-after-teardown',
+          'runtime-preparation.get.request',
+          undefined,
+        ]),
+      )
+      expect(executeSpy).not.toHaveBeenCalled()
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

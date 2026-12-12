@@ -123,15 +123,63 @@ function decodedBase64Bytes(base64: string): number {
   return Math.max(0, Math.floor((len * 3) / 4) - padding)
 }
 
+const REMOTE_UNSAFE_PATH_PATTERN =
+  /(?:[a-zA-Z]:[/\\]|\\\\[^\s\\]+\\|file:\/\/|~\/|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|usr|bin|sbin|Library|Applications|nix)\/)/u
+const REMOTE_SAFE_SEMVER_RE = /\b(\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,32})?)\b/u
+const REMOTE_SAFE_ACP_VERSION_RE = /^\d{1,5}(?:\.\d{1,5}){0,2}$/u
+
+function extractSafeRemoteSemver(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const match = REMOTE_SAFE_SEMVER_RE.exec(raw)
+  return match?.[1]
+}
+
+function sanitizeRemoteDetailParams(
+  params: Record<string, string | number | boolean> | undefined,
+): Record<string, string | number | boolean> | undefined {
+  if (!params) return undefined
+  const out: Record<string, string | number | boolean> = {}
+  for (const [key, value] of Object.entries(params)) {
+    if (typeof value !== 'string') {
+      out[key] = value
+    } else if (!REMOTE_UNSAFE_PATH_PATTERN.test(value)) {
+      out[key] = value
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 export function sanitizeRuntimePreparationForRemote(prep: RuntimePreparation): RuntimePreparation {
   return {
     firstUse: prep.firstUse,
     agents: prep.agents.map((agent) => {
-      const { executablePath: _omittedPath, ...sanitized } = agent
-      return sanitized
+      const safeVersion = extractSafeRemoteSemver(agent.version)
+      const safeAgentInfoVersion = extractSafeRemoteSemver(agent.agentInfoVersion)
+      const safeAcpVersion =
+        agent.acpVersion && REMOTE_SAFE_ACP_VERSION_RE.test(agent.acpVersion.trim())
+          ? agent.acpVersion.trim()
+          : undefined
+      const safeDetail =
+        agent.detail === undefined
+          ? undefined
+          : REMOTE_UNSAFE_PATH_PATTERN.test(agent.detail)
+            ? 'Runtime verification could not be completed.'
+            : agent.detail
+      const safeDetailParams = sanitizeRemoteDetailParams(agent.detailParams)
+      return {
+        agentId: agent.agentId,
+        state: agent.state,
+        checkedAt: agent.checkedAt,
+        ...(safeVersion ? { version: safeVersion } : {}),
+        ...(safeAgentInfoVersion ? { agentInfoVersion: safeAgentInfoVersion } : {}),
+        ...(safeAcpVersion ? { acpVersion: safeAcpVersion } : {}),
+        ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+        ...(agent.detailCode ? { detailCode: agent.detailCode } : {}),
+        ...(safeDetailParams ? { detailParams: safeDetailParams } : {}),
+      }
     }),
     ...(prep.defaultConfiguredAgents
-      ? { defaultConfiguredAgents: prep.defaultConfiguredAgents }
+      ? { defaultConfiguredAgents: [...prep.defaultConfiguredAgents] }
       : {}),
   }
 }

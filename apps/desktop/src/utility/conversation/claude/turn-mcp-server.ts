@@ -15,6 +15,7 @@ import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   admitCollaborationReviewInput,
+  buildDelegateRoleToolDescription,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
   collaborationPlanRetentionInputSchema,
@@ -81,13 +82,18 @@ export interface ClaudeTurnMcpServerParams {
   readonly openPlanPublish: ClaudeOpenPlanPublishState
   readonly permissionWait: NativePermissionWait
   readonly isRetired: () => boolean
+  readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
+  readonly consumeAdmittedWakeDelegationCall?:
+    | ((toolUseId: string | undefined, args: DelegateRoleInput) => string | undefined)
+    | undefined
   readonly canRetainPlan: () => boolean
   readonly isDelegationSlotTaken?: (capability?: 'read_only' | 'write') => boolean
   readonly recordValidatedDelegation?: (
     args: DelegateRoleInput,
     toolUseId?: string,
     capability?: 'read_only' | 'write',
-  ) => boolean
+  ) => string | boolean
+  readonly recordRejectedDelegationCall?: (toolUseId?: string, args?: DelegateRoleInput) => void
   readonly recordValidatedInputResult?: (
     outcome: CollaborationInputObservation,
     toolUseId?: string,
@@ -128,6 +134,14 @@ function extractClaudeToolSignal(extra: unknown): AbortSignal | undefined {
   return rawSignal instanceof AbortSignal ? rawSignal : undefined
 }
 
+function delegationToolResult(payload: Record<string, unknown>, isError: boolean) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+    isError,
+    structuredContent: { pactDelegation: payload },
+  }
+}
+
 /**
  * Builds the capability-scoped per-run in-process Claude SDK MCP server (`pact_lead` vs
  * `pact_specialist_review` / `pact_specialist_source`).
@@ -157,9 +171,12 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     openPlanPublish,
     permissionWait,
     isRetired,
+    isPostTerminalWakeDelegationAllowed,
+    consumeAdmittedWakeDelegationCall,
     canRetainPlan,
     isDelegationSlotTaken,
     recordValidatedDelegation,
+    recordRejectedDelegationCall,
     recordValidatedInputResult,
     stageOpenPlanChunk,
   } = params
@@ -232,7 +249,9 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
       ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
       : hasSourceReader
         ? frozenSourceInstructions
-        : 'Complete the current user request directly.',
+        : allowDelegateRole
+          ? 'Coordinate the user request: proactively delegate matching subtasks to active session roles via delegate_role (up to 4 read-only specialists in parallel, or 1 write specialist per turn); pass full multi-line context directly in brief (up to 16 KiB).'
+          : 'Complete the current user request directly.',
     tools: [
       ...(allowInputResultTool
         ? [
@@ -437,56 +456,142 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         ? [
             tool(
               'delegate_role',
-              'Delegate a focused deliverable to one configured custom role (for example @advisor or a specialist role). Provide roleSlug, goal, and verifiable doneCriteria, then end this short Lead turn so Pact can enforce policy/approval, run the specialist, and resume you with the result.',
+              buildDelegateRoleToolDescription(input.promptEnvelope.compactRoster),
               delegateRoleInputShape,
               async (raw, extra) => {
+                if (isRetired()) {
+                  const wakeEnqueue = input.host?.workflow?.enqueueWakeDelegation
+                  if (
+                    isMainLeadRoot &&
+                    delegateRoleAllowed &&
+                    !permissionWait.waiting &&
+                    isPostTerminalWakeDelegationAllowed?.() === true &&
+                    typeof wakeEnqueue === 'function' &&
+                    typeof consumeAdmittedWakeDelegationCall === 'function'
+                  ) {
+                    const parsedWake = delegateRoleInputSchema.safeParse(raw)
+                    if (!parsedWake.success) {
+                      return delegationToolResult(
+                        {
+                          ok: false,
+                          code: 'invalid_arguments',
+                          message:
+                            parsedWake.error.issues[0]?.message ??
+                            'Invalid delegate_role arguments.',
+                          nextStep:
+                            'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
+                        },
+                        true,
+                      )
+                    }
+                    const admittedId = consumeAdmittedWakeDelegationCall(
+                      extractClaudeToolUseId(extra),
+                      parsedWake.data,
+                    )
+                    if (!admittedId || !isPostTerminalWakeDelegationAllowed?.()) {
+                      return delegationToolResult(
+                        {
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This background wake delegate_role call was not admitted by the active Lead root turn.',
+                          nextStep: 'Finish this wake notification without delegating.',
+                        },
+                        true,
+                      )
+                    }
+                    const enqueued = await wakeEnqueue({
+                      nativeCallId: `claude:wake:${admittedId.slice(0, 190)}`,
+                      roleSlug: parsedWake.data.roleSlug,
+                      goal: parsedWake.data.goal,
+                      doneCriteria: parsedWake.data.doneCriteria,
+                      ...(parsedWake.data.brief !== undefined
+                        ? { brief: parsedWake.data.brief }
+                        : {}),
+                      ...(parsedWake.data.contextRefs !== undefined
+                        ? { contextRefs: parsedWake.data.contextRefs }
+                        : {}),
+                      ...(parsedWake.data.suggestedPaths !== undefined
+                        ? { suggestedPaths: parsedWake.data.suggestedPaths }
+                        : {}),
+                      ...(parsedWake.data.contextMode !== undefined
+                        ? { contextMode: parsedWake.data.contextMode }
+                        : {}),
+                    })
+                    if (!enqueued.ok) {
+                      return delegationToolResult({ ...enqueued }, true)
+                    }
+                    return delegationToolResult(
+                      {
+                        ok: true,
+                        status: 'staged_pending_completion',
+                        delegationId: enqueued.delegationId,
+                        targetRoleSlug: enqueued.targetRoleSlug,
+                        staged: true,
+                        ...(enqueued.droppedPaths?.length
+                          ? { droppedPaths: enqueued.droppedPaths }
+                          : {}),
+                      },
+                      false,
+                    )
+                  }
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'delegate_role is unavailable for this turn.',
+                      nextStep: 'Finish this turn directly without delegating.',
+                    },
+                    true,
+                  )
+                }
                 if (
                   !isLeadRoot ||
-                  isRetired() ||
                   permissionWait.waiting ||
                   typeof input.host?.workflow?.validateDelegation !== 'function' ||
                   typeof input.host?.workflow?.enqueueDelegation !== 'function' ||
                   typeof recordValidatedDelegation !== 'function'
                 ) {
-                  const err = {
-                    ok: false as const,
-                    code: 'unauthorized_caller' as const,
-                    message: 'delegate_role is unavailable for this turn.',
-                    nextStep: 'Finish this turn directly without delegating.',
-                  }
-                  return {
-                    content: [{ type: 'text' as const, text: JSON.stringify(err) }],
-                    isError: true,
-                    structuredContent: { pactDelegation: err },
-                  }
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'delegate_role is unavailable for this turn.',
+                      nextStep: 'Finish this turn directly without delegating.',
+                    },
+                    true,
+                  )
                 }
                 if (isDelegationSlotTaken?.('read_only')) {
-                  const err = {
-                    ok: false as const,
-                    code: 'delegation_already_queued' as const,
-                    message: 'Delegation slot capacity for this Lead turn is full.',
-                    nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
-                  }
-                  return {
-                    content: [{ type: 'text' as const, text: JSON.stringify(err) }],
-                    isError: true,
-                    structuredContent: { pactDelegation: err },
-                  }
+                  const parsedForReject = delegateRoleInputSchema.safeParse(raw)
+                  recordRejectedDelegationCall?.(
+                    extractClaudeToolUseId(extra),
+                    parsedForReject.success ? parsedForReject.data : undefined,
+                  )
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'delegation_already_queued',
+                      message: 'Delegation slot capacity for this Lead turn is full.',
+                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
+                    },
+                    true,
+                  )
                 }
                 const parsed = delegateRoleInputSchema.safeParse(raw)
                 if (!parsed.success) {
-                  const err = {
-                    ok: false as const,
-                    code: 'invalid_arguments' as const,
-                    message: parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
-                    nextStep:
-                      'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
-                  }
-                  return {
-                    content: [{ type: 'text' as const, text: JSON.stringify(err) }],
-                    isError: true,
-                    structuredContent: { pactDelegation: err },
-                  }
+                  recordRejectedDelegationCall?.(extractClaudeToolUseId(extra))
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'invalid_arguments',
+                      message:
+                        parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
+                      nextStep:
+                        'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
+                    },
+                    true,
+                  )
                 }
                 // R6-F2: Validate read-only during MCP execution and stage; only commit to SQLite
                 // once Claude emits the matching non-error root `tool_result` frame.
@@ -494,6 +599,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   roleSlug: parsed.data.roleSlug,
                   goal: parsed.data.goal,
                   doneCriteria: parsed.data.doneCriteria,
+                  ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
                   ...(parsed.data.contextRefs !== undefined
                     ? { contextRefs: parsed.data.contextRefs }
                     : {}),
@@ -504,42 +610,45 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     ? { contextMode: parsed.data.contextMode }
                     : {}),
                 })
-                if (!precheck.ok) {
-                  return {
-                    content: [{ type: 'text' as const, text: JSON.stringify(precheck) }],
-                    isError: true,
-                    structuredContent: { pactDelegation: precheck },
-                  }
-                }
                 const toolUseId = extractClaudeToolUseId(extra)
+                if (!precheck.ok) {
+                  recordRejectedDelegationCall?.(toolUseId, parsed.data)
+                  return delegationToolResult({ ...precheck }, true)
+                }
                 const roleCapability = precheck.capability ?? 'read_only'
-                if (!recordValidatedDelegation(parsed.data, toolUseId, roleCapability)) {
-                  const err = {
-                    ok: false as const,
-                    code: 'delegation_already_queued' as const,
-                    message:
-                      roleCapability === 'write'
-                        ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
-                        : 'Delegation slot capacity for this Lead turn is full.',
-                    nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
-                  }
-                  return {
-                    content: [{ type: 'text' as const, text: JSON.stringify(err) }],
-                    isError: true,
-                    structuredContent: { pactDelegation: err },
-                  }
+                const stagedReceipt = recordValidatedDelegation(
+                  parsed.data,
+                  toolUseId,
+                  roleCapability,
+                )
+                if (!stagedReceipt) {
+                  recordRejectedDelegationCall?.(toolUseId, parsed.data)
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'delegation_already_queued',
+                      message:
+                        roleCapability === 'write'
+                          ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
+                          : 'Delegation slot capacity for this Lead turn is full.',
+                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
+                    },
+                    true,
+                  )
                 }
-                const receipt = {
-                  ok: true as const,
-                  status: 'staged_pending_completion' as const,
-                  targetRoleSlug: parsed.data.roleSlug,
-                  staged: true,
-                }
-                return {
-                  content: [{ type: 'text' as const, text: JSON.stringify(receipt) }],
-                  isError: false,
-                  structuredContent: { pactDelegation: { ...receipt, args: parsed.data } },
-                }
+                return delegationToolResult(
+                  {
+                    ok: true,
+                    status: 'staged_pending_completion',
+                    targetRoleSlug: parsed.data.roleSlug,
+                    staged: true,
+                    ...(typeof stagedReceipt === 'string' ? { stagingToken: stagedReceipt } : {}),
+                    ...(precheck.droppedPaths?.length
+                      ? { droppedPaths: precheck.droppedPaths }
+                      : {}),
+                  },
+                  false,
+                )
               },
               {
                 alwaysLoad: true,

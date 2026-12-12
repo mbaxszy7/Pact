@@ -85,6 +85,7 @@ import {
   unsettledColdNativeRun,
   verifyRebuildReceipt,
 } from './native-control-queries.js'
+import { supersedeUnstartedDelegationsForParentRun } from './role-delegation-queries.js'
 import {
   activeRunStatuses,
   BODY_INTERNAL_READ_BYTES,
@@ -1370,6 +1371,12 @@ export function completeNativeRebuild(
         .set({ routePendingAgentId: null })
         .where(eq(conversationMessages.id, oldRun.userMessageId))
         .run()
+      supersedeUnstartedDelegationsForParentRun(
+        repo,
+        oldRun.id,
+        undefined,
+        'native_binding_rebuilt',
+      )
       nativeFact(repo, oldRun.id, 'pact.run_abandoned', {
         rebuildId: id,
         oldGeneration: row.oldGeneration,
@@ -1604,6 +1611,7 @@ export function recordContextPermissions(
     source?: 'user' | 'expired' | 'aborted'
     actionId?: string
     actionKind?: 'allow' | 'decline' | 'cancel' | 'rule'
+    interactionKind?: 'approval' | 'questions' | 'form' | 'url'
   },
   scope?: {
     bindingGeneration: number
@@ -1724,6 +1732,7 @@ export function nativeContexts(
 export function nativeRecoveryBlocksInput(
   repo: ConversationRepositoryHost,
   sessionId: string,
+  options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
 ): boolean {
   if (forkFacts.forkBlocksInput(repo.database, sessionId)) return true
   const activeRoleRows = repo.database
@@ -1774,7 +1783,7 @@ export function nativeRecoveryBlocksInput(
   }
   return (
     unacknowledgedNativeRun(repo, sessionId) !== undefined ||
-    unsettledColdNativeRun(repo, sessionId) !== undefined
+    unsettledColdNativeRun(repo, sessionId, undefined, options?.ignoreFanoutBatchId) !== undefined
   )
 }
 

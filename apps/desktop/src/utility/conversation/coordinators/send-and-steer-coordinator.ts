@@ -43,7 +43,7 @@ import {
   MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
-  permissionModePrivilegeRank,
+  crossSessionTargetExceedsSourcePrivilege,
   RETIRED_ALL_MENTION_ERROR,
   resolveActiveRoles,
   resolveAdvisorRole,
@@ -779,20 +779,22 @@ export class SendAndSteerCoordinator {
           queued.metadata.originCrossSession?.sourcePermissionMode
         ) {
           const targetSession = this.core.sessions.find(sessionId)
-          const sourceRank = permissionModePrivilegeRank(
-            queued.metadata.originCrossSession.sourcePermissionMode,
-            queued.metadata.originCrossSession.sourceReadOnly === true,
-          )
-          const targetSettingsRank = permissionModePrivilegeRank(
-            targetSession?.settings.lead.permissionMode ?? 'ask',
-            targetSession?.settings.lead.capability === 'read_only',
-          )
-          const activeRunRank = permissionModePrivilegeRank(
-            run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
-            run.turnWriteAccess === 'read_only',
-          )
-          if (Math.max(targetSettingsRank, activeRunRank) > sourceRank) {
-            if (targetSettingsRank > sourceRank) {
+          const sourceMode = queued.metadata.originCrossSession.sourcePermissionMode
+          const sourceReadOnly = queued.metadata.originCrossSession.sourceReadOnly === true
+          const targetSettingsExceeds = crossSessionTargetExceedsSourcePrivilege({
+            sourceMode,
+            sourceReadOnly,
+            targetMode: targetSession?.settings.lead.permissionMode ?? 'ask',
+            targetReadOnly: targetSession?.settings.lead.capability === 'read_only',
+          })
+          const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
+            sourceMode,
+            sourceReadOnly,
+            targetMode: run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
+            targetReadOnly: run.turnWriteAccess === 'read_only',
+          })
+          if (targetSettingsExceeds || activeRunExceeds) {
+            if (targetSettingsExceeds) {
               this.core.publish(
                 this.core.conversations.pauseConversationQueue(
                   sessionId,
@@ -1760,7 +1762,7 @@ export class SendAndSteerCoordinator {
           repairAttempts: 0,
         })
       }
-      // Guardrail #1: inject zero-truncation <= 4 KiB compact roster + 4 rules into Lead turns (non-askOnly, never Side Chats).
+      // Guardrail #1: inject zero-truncation <= MAX_COMPACT_ROSTER_BYTES (6 KiB) compact roster + rules into Lead turns (non-askOnly, never Side Chats).
       if (
         roleConfig.roleId === LEAD_ROLE_ID &&
         !context.value.session.parentSessionId &&
@@ -1768,8 +1770,10 @@ export class SendAndSteerCoordinator {
         !isReviewStage &&
         !(turnWriteAccess === 'read_only' && collaboration?.stage === 'reply')
       ) {
+        const isPlanningStage = collaboration?.stage === 'plan'
         const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
           leadReadOnly: roleConfig.roleCapability === 'read_only',
+          readOnlyOnly: isPlanningStage,
         })
         if (compactRoster) prompt.compactRoster = compactRoster
       }

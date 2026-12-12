@@ -8,7 +8,9 @@ import type {
 import type { ChildProcess } from 'node:child_process'
 
 import { createHash, randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, isAbsolute, relative, resolve as resolvePath } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 import type {
@@ -18,12 +20,16 @@ import type {
 } from '@pact/agent-runtime'
 import type { NativePermissionRequest, SessionPermissionMode } from '@pact/contracts'
 
-import { agentPromptImageGroups } from '@pact/agent-runtime'
+import { agentPromptImageGroups, resolveReadOnlyModeFlags } from '@pact/agent-runtime'
 import { NATIVE_PERMISSION_REQUESTS, nativePermissionRequestSchema } from '@pact/contracts'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
-import { validateReadOnlyClaudeAgentInput } from '../collaboration-prompt'
+import {
+  isClaudeReadOnlyTool,
+  isClaudeRoleReadOnlyDisallowedTool,
+  validateReadOnlyClaudeAgentInput,
+} from '../collaboration-prompt'
 import { cutoffSourceNavigator } from '../frozen-source-reader'
 import { claudePromptContent, nativeImagePreparationBytes } from '../native-image-content'
 import { encodeNativeJsonFrame, freezeNativeJsonFrame } from '../native-json-encoder'
@@ -46,6 +52,8 @@ export interface ClaudePermissionHandlerInput {
   readonly cwd: string
   readonly permissionMode?: SessionPermissionMode | undefined
   readonly readOnly?: boolean | undefined
+  readonly strictFrozenReadOnly?: boolean | undefined
+  readonly roleReadOnly?: boolean | undefined
   readonly allowAskUserQuestion?: boolean | undefined
   readonly allowReadOnlySubagents?: boolean | undefined
   readonly allowDeferredToolSearch?: boolean | undefined
@@ -409,6 +417,58 @@ const CLAUDE_SESSION_PROGRESS_TOOLS = new Set([
   'TaskList',
 ])
 
+const CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
+
+function isCanonicalPathInsideTmpdir(candidate: unknown, cwd: string): boolean {
+  // Preserve raw path semantics (no `.trim()`) so validation matches exact SDK execution input.
+  if (typeof candidate !== 'string' || candidate.length === 0) return false
+  try {
+    const canonicalTmp = realpathSync(tmpdir())
+    const resolved = isAbsolute(candidate) ? candidate : resolvePath(cwd, candidate)
+    const canonicalTarget = realpathSync(resolved)
+    const rel = relative(canonicalTmp, canonicalTarget)
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  } catch {
+    return false
+  }
+}
+
+function resolveClaudeReadToolEffectivePath(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+): string | undefined {
+  if (toolName === 'Read') {
+    const filePath = Reflect.get(toolInput, 'file_path')
+    return typeof filePath === 'string' && filePath.length > 0 ? filePath : undefined
+  }
+  if (toolName === 'Glob' || toolName === 'Grep' || toolName === 'LS') {
+    const rawPath = Reflect.get(toolInput, 'path')
+    if (rawPath === undefined) {
+      // Claude SDK defaults omitted `path` on Glob/Grep/LS to `cwd`.
+      return cwd
+    }
+    return typeof rawPath === 'string' && rawPath.length > 0 ? rawPath : undefined
+  }
+  return undefined
+}
+
+function hasUnsafeGlobTraversal(pattern: unknown): boolean {
+  if (typeof pattern !== 'string') return false
+  const trimmed = pattern.trim()
+  if (!trimmed) return false
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    trimmed.startsWith('~') ||
+    /^[A-Za-z]:/u.test(trimmed) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(trimmed)
+  ) {
+    return true
+  }
+  return false
+}
+
 export function permissionHandler(
   input: ClaudePermissionHandlerInput,
   providerSignal: AbortSignal,
@@ -419,6 +479,7 @@ export function permissionHandler(
   ) => Promise<'submitted' | 'retained' | PlanSubmissionRejection>,
 ): CanUseTool {
   const fullAccess = input.permissionMode === 'full'
+  const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags(input)
   const pending = new Map<string, ReturnType<CanUseTool>>()
   return (toolName, toolInput, options) => {
     const signal = AbortSignal.any([providerSignal, options.signal])
@@ -453,7 +514,7 @@ export function permissionHandler(
       }))
     }
     if (toolName === 'AskUserQuestion') {
-      if (input.readOnly && input.allowAskUserQuestion !== true) {
+      if ((strictFrozenReadOnly || roleReadOnly) && input.allowAskUserQuestion !== true) {
         return Promise.resolve({
           ...denied,
           message:
@@ -499,7 +560,7 @@ export function permissionHandler(
       pending.set(key, task)
       return task
     }
-    if (input.readOnly) {
+    if (strictFrozenReadOnly) {
       if (toolName === 'ToolSearch' && input.allowDeferredToolSearch === true && !options.agentID) {
         return Promise.resolve({
           behavior: 'allow' as const,
@@ -533,6 +594,82 @@ export function permissionHandler(
         message:
           'This turn is physically read-only. Workspace edits, shell execution, and permission prompts are denied.',
       })
+    }
+    if (roleReadOnly) {
+      if (isClaudeRoleReadOnlyDisallowedTool(toolName)) {
+        return Promise.resolve({
+          ...denied,
+          message: 'Direct repository file-edit tools are disabled for this read-only role.',
+        })
+      }
+      if (options.agentID && !isClaudeReadOnlyTool(toolName)) {
+        return Promise.resolve({
+          ...denied,
+          message:
+            'Read-only subagents may only use built-in read-only inspection tools (Read, Grep, Glob, LS, WebSearch, WebFetch).',
+        })
+      }
+      if (toolName === 'ToolSearch' && input.allowDeferredToolSearch === true && !options.agentID) {
+        return Promise.resolve({
+          behavior: 'allow' as const,
+          toolUseID: options.toolUseID,
+          updatedInput: toolInput,
+        })
+      }
+      if (toolName === 'Agent') {
+        if (input.allowReadOnlySubagents !== true || options.agentID) {
+          return Promise.resolve({
+            ...denied,
+            message: 'Subagent spawning is not enabled for this read-only turn.',
+          })
+        }
+        if (signal.aborted || input.isTurnEnded?.()) {
+          return Promise.resolve({
+            ...denied,
+            message:
+              'Cannot spawn read-only subagents after the active root turn has stopped or ended.',
+          })
+        }
+        const validation = validateReadOnlyClaudeAgentInput(toolInput)
+        if (validation.ok) {
+          return Promise.resolve({
+            behavior: 'allow' as const,
+            toolUseID: options.toolUseID,
+            updatedInput: validation.normalizedInput,
+          })
+        }
+        return Promise.resolve({
+          ...denied,
+          message: validation.reason,
+        })
+      }
+      if (
+        CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS.has(toolName) &&
+        !options.agentID &&
+        !options.mcpServer &&
+        !signal.aborted &&
+        !input.isTurnEnded?.()
+      ) {
+        const effectiveTarget = resolveClaudeReadToolEffectivePath(toolName, toolInput, input.cwd)
+        const globSafe =
+          (toolName !== 'Glob' || !hasUnsafeGlobTraversal(Reflect.get(toolInput, 'pattern'))) &&
+          (toolName !== 'Grep' || !hasUnsafeGlobTraversal(Reflect.get(toolInput, 'glob')))
+        const blockedPathOk =
+          options.blockedPath === undefined ||
+          isCanonicalPathInsideTmpdir(options.blockedPath, input.cwd)
+        if (
+          globSafe &&
+          effectiveTarget !== undefined &&
+          isCanonicalPathInsideTmpdir(effectiveTarget, input.cwd) &&
+          blockedPathOk
+        ) {
+          return Promise.resolve({
+            behavior: 'allow' as const,
+            toolUseID: options.toolUseID,
+            updatedInput: toolInput,
+          })
+        }
+      }
     }
     if (
       input.allowLeadProgressTools === true &&
@@ -772,6 +909,7 @@ export async function* promptMessages(
   memory = new NativeWorkingMemory(),
   hold?: (reservation: NativeMemoryReservation) => void,
   steering?: { priority: 'next'; prefix?: string | undefined },
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ): AsyncIterable<SDKUserMessage> {
   if (!isRequestUuid(input.runId)) throw new Error('Invalid request identity.')
   if (permissionInput && !(await permissionInput)) return
@@ -794,6 +932,7 @@ export async function* promptMessages(
       signal,
       sourceReader ? (target) => sourceReader.navigation(target, 'legacy') : undefined,
       cutoffSourceNavigator(sourceReader, 'legacy'),
+      options,
     )
     message = {
       type: 'user',

@@ -47,6 +47,7 @@ export class ConversationAdmissionGate {
     ignoreFork?: object,
     allowUnresolvedArchive = false,
     ignoreWorkspaceSwitch = false,
+    forNativeRecoveryRunId?: string,
   ): boolean {
     return (
       (!ignoreWorkspaceSwitch &&
@@ -63,7 +64,7 @@ export class ConversationAdmissionGate {
       Boolean(
         allowUnresolvedArchive
           ? this.delegations?.isAdvancingOrPreparing(sessionId)
-          : this.delegations?.hasPendingDelegation(sessionId),
+          : this.delegations?.hasPendingDelegation(sessionId, forNativeRecoveryRunId),
       ) ||
       this.core.routingOpenInputs.has(sessionId) ||
       this.core.nativeRebuilds.has(sessionId) ||
@@ -85,9 +86,20 @@ export class ConversationAdmissionGate {
   }
 
   /** All new execution admissions share this gate; confirmed work permits explicit Send. */
-  hasBlockingBackgroundWork(sessionId: string): boolean {
+  hasBlockingBackgroundWork(
+    sessionId: string,
+    options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
+  ): boolean {
+    const ignoreBatch = options?.ignoreFanoutBatchId ?? null
     const activeExecutions = this.core.activeExecutions.forSession(sessionId)
-    if (activeExecutions.some((entry) => entry.cancelledByUser)) return true
+    if (
+      activeExecutions.some(
+        (entry) =>
+          entry.cancelledByUser && (!ignoreBatch || entry.run.fanoutBatchId !== ignoreBatch),
+      )
+    ) {
+      return true
+    }
     const activeRunIds = new Set(activeExecutions.map((entry) => entry.run.id))
     const contexts = this.core.conversations.nativeContexts(sessionId)
     const hasBlockedContext = contexts.some((binding) => {
@@ -121,7 +133,11 @@ export class ConversationAdmissionGate {
       )
     })
     if (hasBlockedContext) return true
-    const unsettledCold = this.core.conversations.unsettledColdNativeRun(sessionId)
+    const unsettledCold = this.core.conversations.unsettledColdNativeRun(
+      sessionId,
+      undefined,
+      ignoreBatch,
+    )
     if (unsettledCold && !activeRunIds.has(unsettledCold.id)) {
       const owner = this.core.nativeObservations.get(unsettledCold.id)
       const activeColdWork = Boolean(
@@ -145,6 +161,14 @@ export class ConversationAdmissionGate {
         this.core.conversations.unacknowledgedNativeRun(sessionId, agentId) ??
         this.core.conversations.latestAgentRun(sessionId, agentId)
       if (!latest || activeRunIds.has(latest.id)) return false
+      if (
+        ignoreBatch &&
+        latest.fanoutBatchId === ignoreBatch &&
+        latest.nativeEffectsState === 'pending' &&
+        !['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '')
+      ) {
+        return false
+      }
       return (
         ['pending', 'unknown'].includes(latest.nativeEffectsState ?? '') ||
         (['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') &&

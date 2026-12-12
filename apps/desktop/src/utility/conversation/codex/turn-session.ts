@@ -7,7 +7,7 @@ import type {
   NormalizedAgentEvent,
 } from '@pact/contracts'
 
-import { canonicalToolKey, type AgentRunInput } from '@pact/agent-runtime'
+import { canonicalToolKey, resolveReadOnlyModeFlags, type AgentRunInput } from '@pact/agent-runtime'
 import {
   awaitWithinStopBudget,
   readRunStopAbortReason,
@@ -19,6 +19,7 @@ import {
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  buildDelegateRoleToolDescription,
   collaborationInputOutcomeAllowed,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
@@ -499,6 +500,7 @@ export class CodexTurnSession {
               roleSlug: args.roleSlug,
               goal: args.goal,
               doneCriteria: args.doneCriteria,
+              ...(args.brief !== undefined ? { brief: args.brief } : {}),
               ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
               ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
               ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
@@ -537,9 +539,16 @@ export class CodexTurnSession {
       )
     }
     const reasoningSummaries = new CodexReasoningSummaryTracker()
-    const effectiveReadOnly =
-      input.turnWriteAccess === 'read_only' ||
-      collaborationReadOnly(workflow, input.promptEnvelope.collaborationAuthorization)
+    const { strictFrozenReadOnly, roleReadOnly, effectiveReadOnly } = resolveReadOnlyModeFlags({
+      strictFrozenReadOnly: input.strictFrozenReadOnly,
+      readOnlyStage: collaborationReadOnly(
+        workflow,
+        input.promptEnvelope.collaborationAuthorization,
+      ),
+      isSideChat,
+      turnWriteAccess: input.turnWriteAccess,
+      roleCapability: input.roleCapability,
+    })
     const mcpServerName = resolvePactMcpServerName({
       roleId,
       subagentDepth,
@@ -626,6 +635,10 @@ export class CodexTurnSession {
         scPort?.canOrganize && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
         scPort?.canProposeLeadHandoff && roleId !== LEAD_ROLE_ID && !isSideChat ? '1' : '0',
       ].join('')
+      const delegateRoleDescription =
+        mcpServerName === PACT_MCP_SERVER_NAMES.lead && isLeadRoot && !isSideChat
+          ? buildDelegateRoleToolDescription(input.promptEnvelope.compactRoster)
+          : undefined
       let toolConfig:
         | {
             config: object
@@ -643,9 +656,12 @@ export class CodexTurnSession {
           loadedOwner.mcpServerName !== mcpServerName ||
           loadedOwner.sideChat !== isSideChat ||
           (loadedOwner.sessionControlMask !== undefined &&
-            loadedOwner.sessionControlMask !== sessionControlMask)
-        if (!needsColdMcpReconnect && loadedOwner.externalMcpDisabled !== effectiveReadOnly) {
-          if (effectiveReadOnly && loadedOwner.loadedWithExternalMcpServers) {
+            loadedOwner.sessionControlMask !== sessionControlMask) ||
+          (mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+            !isSideChat &&
+            loadedOwner.delegateRoleDescription !== delegateRoleDescription)
+        if (!needsColdMcpReconnect && loadedOwner.externalMcpDisabled !== strictFrozenReadOnly) {
+          if (strictFrozenReadOnly && loadedOwner.loadedWithExternalMcpServers) {
             needsColdMcpReconnect = true
           } else {
             await this.runtime.connections.initializeConnection(connection, signal)
@@ -655,7 +671,12 @@ export class CodexTurnSession {
               input.cwd,
               signal,
               input.permissionMode,
-              { serverName: mcpServerName, readOnly: effectiveReadOnly },
+              {
+                serverName: mcpServerName,
+                readOnly: effectiveReadOnly,
+                strictFrozenReadOnly,
+                roleReadOnly,
+              },
             )
             needsColdMcpReconnect = toolConfig.hasExternalMcpServers
           }
@@ -692,7 +713,12 @@ export class CodexTurnSession {
         input.cwd,
         signal,
         input.permissionMode,
-        { serverName: mcpServerName, readOnly: effectiveReadOnly },
+        {
+          serverName: mcpServerName,
+          readOnly: effectiveReadOnly,
+          strictFrozenReadOnly,
+          roleReadOnly,
+        },
       )
       background.connection = connection
       this.runtime.nativeBackground.add(background)
@@ -749,6 +775,10 @@ export class CodexTurnSession {
             !isSideChat
               ? input.host?.workflow?.enqueueDelegation
               : undefined,
+          compactRoster:
+            mcpServerName === PACT_MCP_SERVER_NAMES.lead && isLeadRoot && !isSideChat
+              ? input.promptEnvelope.compactRoster
+              : undefined,
           sessionControl:
             this.runtime.nativeSourceContextSupported &&
             !isSideChat &&
@@ -765,13 +795,14 @@ export class CodexTurnSession {
       foregroundScope.add('peer_tool_turn', () =>
         this.runtime.peerToolServer.endTurn(activePeerReceipt),
       )
-      const phasePolicy = effectiveReadOnly
+      const phasePolicy = strictFrozenReadOnly
         ? {
             approvalPolicy: 'never',
             approvalsReviewer: 'user',
             sandboxPolicy: { type: 'readOnly', networkAccess: false },
           }
         : toolConfig.settingsPolicy
+      const forceStartupPolicy = strictFrozenReadOnly || roleReadOnly
       const nativeConnection = connection
       observer.attachSubscriptions(nativeConnection, releaseScope)
 
@@ -784,7 +815,7 @@ export class CodexTurnSession {
             signal,
           )
         }
-        const startupRequest = buildCodexStartupRequest(input, toolConfig, effectiveReadOnly)
+        const startupRequest = buildCodexStartupRequest(input, toolConfig, forceStartupPolicy)
         const startupOp = connection.requestOwned(startupRequest.method, startupRequest.params, {
           timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
           signal,
@@ -839,11 +870,12 @@ export class CodexTurnSession {
                   sessionId: input.sessionId,
                   roleId,
                   mcpServerName,
-                  externalMcpDisabled: effectiveReadOnly,
+                  externalMcpDisabled: strictFrozenReadOnly,
                   loadedWithExternalMcpServers:
-                    !effectiveReadOnly && toolConfig.hasExternalMcpServers,
+                    !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
                   sideChat: isSideChat,
                   sessionControlMask,
+                  delegateRoleDescription,
                 },
               )
               observer.drainPendingOwnedFacts(false)
@@ -912,16 +944,17 @@ export class CodexTurnSession {
             sessionId: input.sessionId,
             roleId,
             mcpServerName,
-            externalMcpDisabled: effectiveReadOnly,
-            loadedWithExternalMcpServers: !effectiveReadOnly && toolConfig.hasExternalMcpServers,
+            externalMcpDisabled: strictFrozenReadOnly,
+            loadedWithExternalMcpServers: !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
             sideChat: isSideChat,
             sessionControlMask,
+            delegateRoleDescription,
           },
         )
         observer.replayEarly()
         let appliedPolicy: object
         try {
-          if (input.nativeSessionId || effectiveReadOnly)
+          if (input.nativeSessionId || forceStartupPolicy)
             appliedPolicy = await this.runtime.connections.applyPermissionSettings(
               connection,
               resolvedThreadId,

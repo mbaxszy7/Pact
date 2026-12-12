@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -36,8 +37,8 @@ interface TurnDirective {
   readonly delegates?: readonly DelegationCall[]
   readonly answer?: string
   readonly hold?: Promise<void>
-  readonly onRun?: (input: AgentRunInput) => void
-  readonly onStarted?: (input: AgentRunInput) => void
+  readonly onRun?: (input: AgentRunInput) => unknown
+  readonly onStarted?: (input: AgentRunInput) => unknown
 }
 
 const harness = vi.hoisted(() => ({
@@ -51,8 +52,18 @@ const harness = vi.hoisted(() => ({
 vi.mock('./claude-agent-adapter.js', () => ({
   ClaudeAgentAdapter: class {
     readonly executorId = randomUUID()
+    private readonly activeForegroundRuns = new Set<string>()
     async *run(input: AgentRunInput, signal: AbortSignal): AsyncGenerator<NormalizedAgentEvent> {
-      yield* runMockAgent('claude', this.executorId, input, signal)
+      this.activeForegroundRuns.add(input.runId)
+      try {
+        yield* runMockAgent('claude', this.executorId, input, signal)
+      } finally {
+        this.activeForegroundRuns.delete(input.runId)
+      }
+    }
+    hasActiveBackgroundWork(runId?: string) {
+      if (runId) return this.activeForegroundRuns.has(runId)
+      return false
     }
     dispose() {
       return Promise.resolve()
@@ -98,7 +109,9 @@ async function* runMockAgent(
   harness.peakConcurrency = Math.max(harness.peakConcurrency, harness.activeRunIds.size)
   try {
     const directive = harness.handler?.(input)
-    directive?.onRun?.(input)
+    if (directive?.onRun) {
+      await directive.onRun(input)
+    }
 
     const nativeSessionId = input.nativeSessionId ?? randomUUID()
     input.host?.lifecycle?.recordExecutor?.(executorId)
@@ -106,7 +119,7 @@ async function* runMockAgent(
     yield { agentId, type: 'session.started', nativeSessionId }
     input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
     yield { agentId, type: 'turn.started', turnId: input.runId }
-    directive?.onStarted?.(input)
+    await directive?.onStarted?.(input)
 
     if (directive?.hold) {
       await Promise.race([
@@ -199,10 +212,20 @@ async function createFanoutFixture(options?: {
   leadAgent?: RuntimeAgentId
   advisorAgent?: RuntimeAgentId
   extraRoles?: SessionRoleInput[]
+  gitRepo?: boolean
+  leadPermissionMode?: 'ask' | 'auto' | 'full' | 'native'
 }) {
   const leadAgent = options?.leadAgent ?? 'claude'
   const advisorAgent = options?.advisorAgent ?? 'codex'
-  const directory = await mkdtemp(join(tmpdir(), 'pact-fanout-'))
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-fanout-')))
+  if (options?.gitRepo) {
+    execFileSync('git', ['init', '-q'], { cwd: directory })
+    execFileSync('git', ['config', 'user.email', 'pact@example.com'], { cwd: directory })
+    execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: directory })
+    await writeFile(join(directory, 'README.md'), 'hello\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: directory })
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: directory })
+  }
   const db = await PactDatabase.open({
     filePath: ':memory:',
     migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
@@ -214,15 +237,24 @@ async function createFanoutFixture(options?: {
     id: projectId,
     name: 'Fanout Test',
     directoryPath: directory,
-    kind: 'directory',
+    kind: options?.gitRepo ? 'git' : 'directory',
     createdAt,
   })
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Fanout Session', createdAt },
     {
-      lead: { agentId: leadAgent, model: null, effort: null },
+      lead: {
+        agentId: leadAgent,
+        model: null,
+        effort: null,
+        ...(options?.leadPermissionMode ? { permissionMode: options.leadPermissionMode } : {}),
+      },
       roles: [defaultBuiltInAdvisorRole(advisorAgent), ...(options?.extraRoles ?? [])],
     },
+    null,
+    undefined,
+    undefined,
+    options?.leadPermissionMode === 'full' ? { confirmedFullAccess: true } : undefined,
   )
 
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -288,7 +320,7 @@ async function createFanoutFixture(options?: {
     )
   }
 
-  return { db, flow, projectId, sessionId, makeSendInput, waitForIdle }
+  return { db, flow, preparation, projectId, sessionId, makeSendInput, waitForIdle }
 }
 
 describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clarification', () => {
@@ -399,7 +431,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect([...batchIds][0]).toBeTruthy()
   })
 
-  it('rejects mixing write + read_only, rejects >3 read_only, and rejects 2nd write delegation in the same Lead turn', async () => {
+  it('rejects mixing write + read_only, rejects >4 read_only, and rejects 2nd write delegation in the same Lead turn', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -407,7 +439,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
         makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
         makeRole({ slug: 'docs', agentId: 'agy', capability: 'read_only', position: 4 }),
-        makeRole({ slug: 'frontend', agentId: 'claude', capability: 'write', position: 5 }),
+        makeRole({ slug: 'qa', agentId: 'codex', capability: 'read_only', position: 5 }),
+        makeRole({ slug: 'frontend', agentId: 'claude', capability: 'write', position: 6 }),
       ],
     })
 
@@ -422,7 +455,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
               { roleSlug: 'frontend', goal: 'mix write', doneCriteria: 'd2' },
               { roleSlug: 'security', goal: 'g2', doneCriteria: 'd3' },
               { roleSlug: 'perf', goal: 'g3', doneCriteria: 'd4' },
-              { roleSlug: 'docs', goal: '4th exceeds max', doneCriteria: 'd5' },
+              { roleSlug: 'docs', goal: 'g4', doneCriteria: 'd5' },
+              { roleSlug: 'qa', goal: '5th exceeds max', doneCriteria: 'd6' },
             ],
             answer: 'Testing fanout guards.',
           }
@@ -436,9 +470,16 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(res.ok).toBe(true)
     await f.waitForIdle()
 
-    expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(3)
-    expect(harness.delegationResults).toHaveLength(5)
-    expect(harness.delegationResults.map((r) => r.ok)).toEqual([true, false, true, true, false])
+    expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(4)
+    expect(harness.delegationResults).toHaveLength(6)
+    expect(harness.delegationResults.map((r) => r.ok)).toEqual([
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+    ])
   })
 
   it('supports independent single-specialist Stop without disturbing siblings, and Stop-all never auto-resumes Lead', async () => {
@@ -936,4 +977,422 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(securityAttempts).toBe(2)
     expect(normalLeadTurns).toBe(2)
   })
+
+  it('converges fan-out batches when one sibling declines and resumes Lead through the single barrier funnel', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [
+        makeRole({ slug: 'perf', agentId: 'claude', capability: 'read_only', position: 2 }),
+        makeRole({ slug: 'triage', agentId: 'claude', capability: 'read_only', position: 3 }),
+        makeRole({ slug: 'docs', agentId: 'claude', capability: 'read_only', position: 4 }),
+      ],
+    })
+
+    // Turn 1 & Turn 2 burn all 6 auto read-only quota slots in parallel on Claude; Turn 3 fans out 2
+    // more read-only Claude roles so both enter awaiting_approval (read_only_ask). Approving one and
+    // declining the other must converge cleanly through advanceFanoutBatchAfterSettlement.
+    let leadTurns = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Check 1', doneCriteria: 'd1' },
+              { roleSlug: 'perf', goal: 'Check 2', doneCriteria: 'd2' },
+              { roleSlug: 'triage', goal: 'Check 3', doneCriteria: 'd3' },
+              { roleSlug: 'docs', goal: 'Check 4', doneCriteria: 'd4' },
+            ],
+          }
+        }
+        if (leadTurns === 2) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Check 5', doneCriteria: 'd5' },
+              { roleSlug: 'perf', goal: 'Check 6', doneCriteria: 'd6' },
+            ],
+          }
+        }
+        if (leadTurns === 3) {
+          return {
+            delegates: [
+              { roleSlug: 'triage', goal: 'Follow-up triage', doneCriteria: 'd7' },
+              { roleSlug: 'docs', goal: 'Follow-up docs', doneCriteria: 'd8' },
+            ],
+          }
+        }
+        return { answer: 'Converged after declined sibling.' }
+      }
+      return { answer: `${input.roleSlug} done` }
+    }
+
+    const res = await f.flow.send(f.makeSendInput('Run parallel read-only Claude checks'))
+    expect(res.ok).toBe(true)
+
+    let awaitingTriageId: string | undefined
+    let awaitingDocsId: string | undefined
+    await vi.waitFor(
+      () => {
+        const page = f.db.conversationRepository.readPage({
+          scope: 'messages',
+          sessionId: f.sessionId,
+        })
+        if (page.scope !== 'messages') throw new Error('expected messages page')
+        const awaitingTriage = page.header.delegations?.find(
+          (d) => d.targetRoleSlug === 'triage' && d.status === 'awaiting_approval',
+        )
+        const awaitingDocs = page.header.delegations?.find(
+          (d) => d.targetRoleSlug === 'docs' && d.status === 'awaiting_approval',
+        )
+        expect(awaitingTriage).toBeTruthy()
+        expect(awaitingDocs).toBeTruthy()
+        awaitingTriageId = awaitingTriage?.id
+        awaitingDocsId = awaitingDocs?.id
+      },
+      { timeout: 5_000, interval: 25 },
+    )
+
+    const approveRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: awaitingTriageId!,
+      decision: 'allow_once',
+    })
+    expect(approveRes.ok).toBe(true)
+    const declineRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: awaitingDocsId!,
+      decision: 'decline',
+    })
+    expect(declineRes.ok).toBe(true)
+
+    await f.waitForIdle()
+    expect(leadTurns).toBe(4)
+    const resumeLeadRun = harness.runs.findLast((r) => r.roleId === LEAD_ROLE_ID)!
+    expect(resumeLeadRun.promptEnvelope.delegationResolutions).toHaveLength(2)
+    expect(
+      resumeLeadRun.promptEnvelope.delegationResolutions?.find((r) => r.targetRoleSlug === 'docs')
+        ?.status,
+    ).toBe('declined')
+  }, 15_000)
+
+  it('auto-retries transient Lead resume prep_error once and supports CAS retry_resume on persistent failure', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [
+        makeRole({ slug: 'security', agentId: 'agy', capability: 'read_only', position: 2 }),
+      ],
+    })
+
+    // Fail the initial Lead resume prep AND the 1-time silent auto-retry (2 failures total) so
+    // resumeFailureReason persists, then succeed on explicit CAS retry_resume.
+    const originalInspect = vi.spyOn(f.preparation, 'inspectReadiness')
+    let leadResumeFailuresRemaining = 2
+    originalInspect.mockImplementation(async (_opts, agents) => {
+      if (
+        agents &&
+        agents.length === 1 &&
+        agents[0] === 'claude' &&
+        harness.runs.some((r) => r.roleSlug === 'advisor') &&
+        leadResumeFailuresRemaining > 0
+      ) {
+        leadResumeFailuresRemaining -= 1
+        return {
+          ok: false as const,
+          error: {
+            code: 'RUNTIME_UNAVAILABLE' as const,
+            message: 'Simulated transient Lead readiness failure',
+          },
+        }
+      }
+      return {
+        ok: true as const,
+        value: {
+          firstUse: false,
+          agents: (['claude', 'codex', 'agy'] as const).map((agentId) => ({
+            agentId,
+            executablePath: process.execPath,
+            state: 'ready' as const,
+            checkedAt: new Date().toISOString(),
+          })),
+        },
+      }
+    })
+
+    let leadTurns = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Audit A', doneCriteria: 'd1' },
+              { roleSlug: 'security', goal: 'Audit B', doneCriteria: 'd2' },
+            ],
+          }
+        }
+        return { answer: 'Resumed after CAS retry_resume.' }
+      }
+      return { answer: `${input.roleSlug} ok` }
+    }
+
+    const sendRes = await f.flow.send(f.makeSendInput('Run 2 checks with failing Lead resume'))
+    expect(sendRes.ok).toBe(true)
+
+    let failedDelegationId: string | undefined
+    await vi.waitFor(
+      () => {
+        const page = f.db.conversationRepository.readPage({
+          scope: 'messages',
+          sessionId: f.sessionId,
+        })
+        if (page.scope !== 'messages') throw new Error('expected messages page')
+        const failed = page.header.delegations?.find((d) => Boolean(d.resumeFailedAt))
+        expect(failed?.resumeFailureReason).toContain('Simulated transient Lead readiness failure')
+        failedDelegationId = failed?.id
+      },
+      { timeout: 8_000, interval: 50 },
+    )
+    expect(leadTurns).toBe(1)
+    expect(leadResumeFailuresRemaining).toBe(0)
+
+    // CAS retry_resume clears resumeFailedAt and resumes Lead exactly once.
+    const retryRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: failedDelegationId!,
+      decision: 'retry_resume',
+    })
+    expect(retryRes.ok).toBe(true)
+
+    await f.waitForIdle()
+    expect(leadTurns).toBe(2)
+
+    // Second retry_resume after Lead already resumed must return idempotent already_resumed without re-launching Lead.
+    const secondRetry = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: failedDelegationId!,
+      decision: 'retry_resume',
+    })
+    expect(secondRetry.ok).toBe(true)
+    await f.waitForIdle()
+    expect(leadTurns).toBe(2)
+  }, 15_000)
+
+  it('clears stale resumeFailedAt on new user turn and rejects cross-turn zombie retry_resume', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+    })
+    let failLeadResume = true
+    vi.spyOn(f.preparation, 'inspectReadiness').mockImplementation(async (_signal, agents) => {
+      if (
+        failLeadResume &&
+        agents?.length === 1 &&
+        agents[0] === 'claude' &&
+        harness.runs.some((r) => r.roleSlug === 'advisor')
+      ) {
+        return {
+          ok: false as const,
+          error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'Lead offline during resume' },
+        }
+      }
+      return {
+        ok: true as const,
+        value: {
+          firstUse: false,
+          agents: (['claude', 'codex', 'agy'] as const).map((agentId) => ({
+            agentId,
+            executablePath: process.execPath,
+            state: 'ready' as const,
+            checkedAt: new Date().toISOString(),
+          })),
+        },
+      }
+    })
+    let leadTurns = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: [{ roleSlug: 'advisor', goal: 'Check API', doneCriteria: 'Done' }],
+          }
+        }
+        return { answer: 'New user turn completed.' }
+      }
+      return { answer: 'Advisor checked API.' }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('First turn with failing resume'))).ok).toBe(true)
+    let failedId: string | undefined
+    await vi.waitFor(
+      () => {
+        const page = f.db.conversationRepository.readPage({
+          scope: 'messages',
+          sessionId: f.sessionId,
+        })
+        if (page.scope !== 'messages') throw new Error('expected messages page')
+        const failed = page.header.delegations?.find((d) => Boolean(d.resumeFailedAt))
+        expect(failed).toBeTruthy()
+        failedId = failed?.id
+      },
+      { timeout: 8_000, interval: 50 },
+    )
+
+    // User sends a new message instead of retrying old batch -> clears stale resumeFailedAt.
+    failLeadResume = false
+    expect((await f.flow.send(f.makeSendInput('Move on to a new topic'))).ok).toBe(true)
+    await f.waitForIdle()
+    expect(leadTurns).toBe(2)
+
+    const pageAfter = f.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: f.sessionId,
+    })
+    if (pageAfter.scope !== 'messages') throw new Error('expected messages page')
+    expect(pageAfter.header.delegations?.some((d) => Boolean(d.resumeFailedAt))).toBe(false)
+
+    // Attempting zombie retry_resume against the old delegation must fail with CONFLICT.
+    const zombieRetry = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: failedId!,
+      decision: 'retry_resume',
+    })
+    expect(zombieRetry.ok).toBe(false)
+    expect(leadTurns).toBe(2)
+  }, 15_000)
+
+  it('M2: inherits session permissionMode for non-frozen roleReadOnly, detects Layer 3 Git dirty changes, and settles honest outcomeKind (tag + permissionDenied fallback)', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      gitRepo: true,
+      leadPermissionMode: 'full',
+      extraRoles: [
+        makeRole({ slug: 'triage', agentId: 'claude', capability: 'read_only', position: 2 }),
+        makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+      ],
+    })
+
+    let leadTurns = 0
+    let resumeResolutions: AgentRunInput['promptEnvelope']['delegationResolutions']
+    const observedSpecialists: Array<{
+      slug: string
+      permissionMode: string | undefined
+      strictFrozenReadOnly: boolean | undefined
+    }> = []
+
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Check staging API', doneCriteria: 'Cite response' },
+              { roleSlug: 'triage', goal: 'Inspect trace cache', doneCriteria: 'Summarize traces' },
+              { roleSlug: 'perf', goal: 'Measure query timing', doneCriteria: 'Report timing' },
+            ],
+          }
+        }
+        resumeResolutions = input.promptEnvelope.delegationResolutions
+        return { answer: 'Synthesized honest outcomes.' }
+      }
+      observedSpecialists.push({
+        slug: input.roleSlug ?? '',
+        permissionMode: input.permissionMode,
+        strictFrozenReadOnly: input.strictFrozenReadOnly,
+      })
+      if (input.roleSlug === 'advisor') {
+        return {
+          answer:
+            'Missing staging credentials; cannot verify live endpoint.\n<pact_outcome status="blocked" reason="Missing staging credentials"/>',
+        }
+      }
+      if (input.roleSlug === 'triage') {
+        return {
+          onRun: async (runInput) => {
+            // Simulate a read-only diagnostic script writing a stray file inside the Git repo.
+            await writeFile(join(runInput.cwd, 'docs-trace-cache.log'), 'trace-data\n', 'utf8')
+          },
+          answer: 'Traces inspected cleanly.',
+        }
+      }
+      // @perf declines a permission prompt -> permissionDeniedCount fallback classifies as 'partial'
+      return {
+        onStarted: async (runInput) => {
+          const permPromise = runInput.host?.interactions?.requestPermission?.(
+            {
+              title: 'Run diagnostic command',
+              detail: 'git log -n 5',
+              actions: [
+                { id: 'decline', label: 'Decline', kind: 'decline' },
+                { id: 'allow', label: 'Allow', kind: 'allow' },
+              ],
+            },
+            new AbortController().signal,
+          )
+          await vi.waitFor(
+            async () => {
+              const res = await f.flow.load({
+                scope: 'messages',
+                sessionId: f.sessionId,
+              })
+              expect(res.ok).toBe(true)
+              if (!res.ok || res.value.scope !== 'messages') throw new Error('expected messages')
+              const pending = res.value.header.pendingNativeInteractions?.find(
+                (item) => item.agentId === 'agy',
+              )
+              expect(pending).toBeTruthy()
+              void f.flow.respondNativePermission({
+                operationId: runInput.runId,
+                permissionId: pending!.request.id,
+                decision: 'decline',
+              })
+            },
+            { timeout: 5_000, interval: 10 },
+          )
+          await permPromise
+        },
+        answer: 'Command was declined so timing is incomplete.',
+      }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Run M2 honest read-only fanout'))).ok).toBe(true)
+    await f.waitForIdle()
+    expect(leadTurns).toBe(2)
+
+    // Non-frozen custom read-only roles inherit 'full' permissionMode with strictFrozenReadOnly === false
+    expect(observedSpecialists).toHaveLength(3)
+    for (const s of observedSpecialists) {
+      expect(s.permissionMode).toBe('full')
+      expect(s.strictFrozenReadOnly).toBe(false)
+    }
+
+    // Verify persisted outcomes & Layer 3 Git dirty diff + tag stripped from resultSummary
+    const delegations = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+    const advisorDel = f.db.conversationRepository.getRoleDelegation(
+      delegations.find((d) => d.targetRoleSlug === 'advisor')!.id,
+    )!
+    const triageDel = f.db.conversationRepository.getRoleDelegation(
+      delegations.find((d) => d.targetRoleSlug === 'triage')!.id,
+    )!
+    const perfDel = f.db.conversationRepository.getRoleDelegation(
+      delegations.find((d) => d.targetRoleSlug === 'perf')!.id,
+    )!
+    expect(advisorDel.outcomeKind).toBe('blocked')
+    expect(advisorDel.resultSummary).not.toContain('<pact_outcome')
+    expect(triageDel.outcomeKind).toBe('verified')
+    expect(triageDel.repoModifiedPaths).toContain('docs-trace-cache.log')
+    expect(perfDel.outcomeKind).toBe('partial')
+
+    // Verify Lead received outcomeKind + repoModifiedPaths in delegationResolutions
+    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'advisor')?.outcomeKind).toBe(
+      'blocked',
+    )
+    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'perf')?.outcomeKind).toBe('partial')
+    const triageRes = resumeResolutions?.find((r) => r.targetRoleSlug === 'triage')
+    expect(triageRes?.repoModifiedPaths).toContain('docs-trace-cache.log')
+    expect(triageRes?.repoModifiedCount).toBeGreaterThanOrEqual(1)
+  }, 15_000)
 })

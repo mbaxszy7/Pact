@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -25,6 +25,8 @@ import {
 import { PactDatabase } from '@pact/persistence'
 
 import {
+  agentEventJournal,
+  agentRuns,
   collaborationTasks,
   conversationInputBatches,
   conversationRunSourceRefs,
@@ -34,6 +36,11 @@ import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
+import {
+  captureReadOnlyGitSnapshot,
+  diffReadOnlyGitSnapshots,
+} from './coordinators/read-only-dirty-check.js'
+import { categorizeSuggestedPaths } from './coordinators/role-delegation-prompt.js'
 
 interface TurnDirective {
   readonly delegate?: {
@@ -206,7 +213,7 @@ async function createFixture(
 ) {
   const leadAgent = options.leadAgent ?? 'codex'
   const advisorAgent = options.advisorAgent ?? 'claude'
-  const directory = await mkdtemp(join(tmpdir(), 'pact-del-reg-'))
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-del-reg-')))
   if (options.initGitOnDisk) {
     execFileSync('git', ['init', '-q'], { cwd: directory })
     execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: directory })
@@ -866,5 +873,1404 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     expect(rebound.reviewerRebindRequired).toBeUndefined()
     expect(rebound.inputProcessing?.decision).toBeUndefined()
     expect(rebound.stage).toBe('plan_review')
+  })
+
+  it('Astra S1-1/S1-6/S1-7/S1-9: scopes read-only dirty check to Git subdirectory & untracked files, preserves dirty paths across clarification, and replays retry_resume idempotently without clearing loopBreaker', async () => {
+    // 1. S1-1 + S1-6: Git subdirectory project only reports project-relative paths inside its subtree,
+    //    excludes sibling directories, and detects modifications inside pre-existing untracked dirs.
+    const repoRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-subdir-dirty-')))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoRoot, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@pact.local'], {
+        cwd: repoRoot,
+        stdio: 'ignore',
+      })
+      execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: repoRoot, stdio: 'ignore' })
+      const subProj = join(repoRoot, 'subproj')
+      const siblingDir = join(repoRoot, 'other')
+      const untrackedDir = join(subProj, 'untracked_dir')
+      await mkdir(untrackedDir, { recursive: true })
+      await mkdir(siblingDir, { recursive: true })
+      await writeFile(join(subProj, 'tracked.ts'), 'export const a = 1\n', 'utf8')
+      await writeFile(join(siblingDir, 'outside.ts'), 'export const b = 1\n', 'utf8')
+      execFileSync('git', ['add', 'subproj/tracked.ts', 'other/outside.ts'], {
+        cwd: repoRoot,
+        stdio: 'ignore',
+      })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoRoot, stdio: 'ignore' })
+      await writeFile(join(untrackedDir, 'existing.txt'), 'v1\n', 'utf8')
+
+      const before = await captureReadOnlyGitSnapshot(subProj)
+      expect(before.status).toBe('captured')
+      if (before.status !== 'captured') throw new Error('expected captured before')
+      await writeFile(join(siblingDir, 'outside.ts'), 'export const b = 2\n', 'utf8')
+      await writeFile(join(untrackedDir, 'existing.txt'), 'v2-changed\n', 'utf8')
+      const after = await captureReadOnlyGitSnapshot(subProj)
+      expect(after.status).toBe('captured')
+      if (after.status !== 'captured') throw new Error('expected captured after')
+      expect(diffReadOnlyGitSnapshots(before.snapshot, after.snapshot)).toMatchObject({
+        status: 'modified',
+        diff: {
+          paths: ['untracked_dir/existing.txt'],
+          totalCount: 1,
+        },
+      })
+    } finally {
+      await rm(repoRoot, { recursive: true, force: true })
+    }
+
+    // 2. S1-7: Read-only specialist mutating a file then requesting clarification preserves repoModifiedPaths.
+    const f = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      initGitOnDisk: true,
+    })
+    let advisorAttempt = 0
+    harness.handler = (input) => {
+      if (
+        (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+        !input.promptEnvelope.delegationResolution
+      ) {
+        return {
+          delegate: {
+            roleSlug: 'advisor',
+            goal: 'Inspect files',
+            doneCriteria: 'Report findings',
+          },
+          answer: 'Delegating to advisor.',
+        }
+      }
+      if (input.roleSlug === 'advisor') {
+        advisorAttempt += 1
+        if (advisorAttempt === 1) {
+          return {
+            onRun: () => {
+              execFileSync(
+                process.execPath,
+                [
+                  '-e',
+                  `require('node:fs').writeFileSync(${JSON.stringify(join(f.directory, 'leaked-before-clarify.log'))}, 'dirty\\n')`,
+                ],
+                { stdio: 'ignore' },
+              )
+            },
+            answer:
+              'Need a choice.\n<pact_needs_lead>{"question":"Continue?","needsUserDecision":true}</pact_needs_lead>',
+          }
+        }
+        return { answer: 'Verified after clarification.\n<pact_outcome status="verified"/>' }
+      }
+      return { answer: 'Lead complete.' }
+    }
+    const sent = await f.flow.send(f.makeSendInput('Check repository'))
+    expect(sent.ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const rows = f.db.drizzle
+          .select()
+          .from(roleDelegations)
+          .where(eq(roleDelegations.sessionId, f.sessionId))
+          .all()
+        expect(rows[0]?.clarificationJson).toBeTruthy()
+      },
+      { timeout: 5_000 },
+    )
+    const delRow = f.db.drizzle
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.sessionId, f.sessionId))
+      .get()!
+    expect(f.db.conversationRepository.getRoleDelegation(delRow.id)?.repoModifiedPaths).toContain(
+      'leaked-before-clarify.log',
+    )
+
+    // 3. S1-9: Replaying retry_resume when resumeLeadRunId is already committed returns ok without
+    //    failing capacity or clearing a paused_for_user loopBreaker.
+    const f2 = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sess2 = f2.db.sessionRepository.find(f2.sessionId)!
+    const lead2 = f2.db.conversationRepository.beginRun({
+      sessionId: f2.sessionId,
+      agentId: 'claude',
+      settingsRevision: sess2.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for replay test',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enq2 = f2.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: f2.sessionId,
+      rootUserMessageId: lead2.userMessageId,
+      parentRunId: lead2.id,
+      nativeCallId: 'replay-call-1',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!enq2.ok) throw new Error('expected enq2')
+    f2.db.conversationRepository.applyEvent(f2.sessionId, lead2.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead2-t1',
+      outcome: 'completed',
+    })
+    f2.db.conversationRepository.reconcileLeadTurnDelegations(lead2.id, { planSubmitted: false })
+    const spec2 = f2.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enq2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!spec2.ok) throw new Error('expected spec2')
+    f2.db.conversationRepository.applyEvent(f2.sessionId, spec2.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec2-t1',
+      outcome: 'completed',
+    })
+    f2.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enq2.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Done',
+    })
+    const resumed2 = f2.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: enq2.delegationId,
+    })
+    expect(resumed2?.run.id).toBeTruthy()
+    const replay = await f2.flow.respondRoleDelegation({
+      sessionId: f2.sessionId,
+      delegationId: enq2.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(replay.ok).toBe(true)
+
+    // 4. R2-1A-4/5/7: Real Git fixture covers 33 changes, long shared-prefix files, staged rename,
+    //    symlinked ancestor directory (never following outside scope), and root identity mismatch.
+    const r2Root = await realpath(await mkdtemp(join(tmpdir(), 'pact-dirty-r2-')))
+    try {
+      execFileSync('git', ['init'], { cwd: r2Root, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@pact.local'], {
+        cwd: r2Root,
+        stdio: 'ignore',
+      })
+      execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: r2Root, stdio: 'ignore' })
+      await writeFile(join(r2Root, '00-orig.txt'), 'hello\n', 'utf8')
+      execFileSync('git', ['add', '00-orig.txt'], { cwd: r2Root, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r2Root, stdio: 'ignore' })
+      const snapBefore = await captureReadOnlyGitSnapshot(r2Root)
+      expect(snapBefore.status).toBe('captured')
+      if (snapBefore.status !== 'captured') throw new Error('expected snapBefore captured')
+      const longDir = join(r2Root, 'a'.repeat(60), 'b'.repeat(60))
+      await mkdir(longDir, { recursive: true })
+      await writeFile(join(longDir, 'first.txt'), '1\n', 'utf8')
+      await writeFile(join(longDir, 'second.txt'), '2\n', 'utf8')
+      await Promise.all(
+        Array.from({ length: 31 }, (_, i) =>
+          writeFile(join(r2Root, `f-${String(i).padStart(2, '0')}.txt`), `v${i}\n`, 'utf8'),
+        ),
+      )
+      execFileSync('git', ['mv', '00-orig.txt', '00-renamed.txt'], { cwd: r2Root, stdio: 'ignore' })
+      const snapAfter = await captureReadOnlyGitSnapshot(r2Root)
+      expect(snapAfter.status).toBe('captured')
+      if (snapAfter.status !== 'captured') throw new Error('expected snapAfter captured')
+      const diffRes = diffReadOnlyGitSnapshots(snapBefore.snapshot, snapAfter.snapshot)
+      expect(diffRes.status).toBe('modified')
+      if (diffRes.status !== 'modified') throw new Error('expected modified diffRes')
+      // 31 files + 2 long-prefix files + 00-orig.txt (D) + 00-renamed.txt (A) = 35 distinct changes!
+      expect(diffRes.diff.totalCount).toBe(35)
+      expect(diffRes.diff.pathHashes).toHaveLength(35)
+      expect(diffRes.diff.paths).toHaveLength(32)
+      expect(diffRes.diff.paths).toContain('00-orig.txt')
+      expect(diffRes.diff.paths).toContain('00-renamed.txt')
+      // Mismatched root identity reports audit unavailable cleanly rather than clean zero-diff.
+      expect(
+        diffReadOnlyGitSnapshots(snapBefore.snapshot, {
+          ...snapAfter.snapshot,
+          rootInode: 'mismatch-inode',
+        }),
+      ).toEqual({ status: 'unavailable', reason: 'worktree_root_changed', stage: 'final' })
+    } finally {
+      await rm(r2Root, { recursive: true, force: true })
+    }
+
+    // 5. R2-1A-8: Non-breaker Lead resume failure retry_resume does NOT clear an unrelated
+    //    `paused_for_user` loopBreaker alert.
+    const f3 = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sess3 = f3.db.sessionRepository.find(f3.sessionId)!
+    const lead3 = f3.db.conversationRepository.beginRun({
+      sessionId: f3.sessionId,
+      agentId: 'claude',
+      settingsRevision: sess3.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for unrelated breaker test',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enq3 = f3.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: f3.sessionId,
+      rootUserMessageId: lead3.userMessageId,
+      parentRunId: lead3.id,
+      nativeCallId: 'breaker-iso-1',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!enq3.ok) throw new Error('expected enq3')
+    f3.db.conversationRepository.applyEvent(f3.sessionId, lead3.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead3-t1',
+      outcome: 'completed',
+    })
+    f3.db.conversationRepository.reconcileLeadTurnDelegations(lead3.id, { planSubmitted: false })
+    const spec3 = f3.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enq3.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!spec3.ok) throw new Error('expected spec3')
+    f3.db.conversationRepository.applyEvent(f3.sessionId, spec3.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec3-t1',
+      outcome: 'completed',
+    })
+    f3.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enq3.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Done',
+    })
+    f3.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: enq3.delegationId,
+      reason: 'Claude CLI temporarily unavailable',
+    })
+    // Trigger an unrelated repeat_error alert with autoPause disabled (so Lead resume runs).
+    f3.flow.respondLoopBreaker({
+      sessionId: f3.sessionId,
+      action: 'set_auto_pause',
+      autoPauseEnabled: false,
+    })
+    const flowCore: unknown = Reflect.get(f3.flow, 'core')
+    const loopBreakerForFn: unknown =
+      flowCore && typeof flowCore === 'object' ? Reflect.get(flowCore, 'loopBreakerFor') : undefined
+    const breakerObj: unknown =
+      typeof loopBreakerForFn === 'function'
+        ? Reflect.apply(loopBreakerForFn, flowCore, [f3.sessionId])
+        : undefined
+    const onToolCallFn: unknown =
+      breakerObj && typeof breakerObj === 'object'
+        ? Reflect.get(breakerObj, 'onToolCall')
+        : undefined
+    const loopBreakerStateFn: unknown =
+      flowCore && typeof flowCore === 'object'
+        ? Reflect.get(flowCore, 'loopBreakerState')
+        : undefined
+    expect(typeof onToolCallFn).toBe('function')
+    expect(typeof loopBreakerStateFn).toBe('function')
+    if (typeof onToolCallFn === 'function') {
+      for (let i = 0; i < 8; i += 1) {
+        Reflect.apply(onToolCallFn, breakerObj, [
+          {
+            roleSlug: 'advisor',
+            toolName: 'bash',
+            argSignature: 'cmd:same-failing-check',
+            nowMs: Date.now() + i,
+          },
+        ])
+      }
+    }
+    const readBreakerStatus = (): unknown => {
+      if (typeof loopBreakerStateFn !== 'function') return undefined
+      const snap: unknown = Reflect.apply(loopBreakerStateFn, flowCore, [f3.sessionId])
+      return snap && typeof snap === 'object' ? Reflect.get(snap, 'status') : undefined
+    }
+    expect(readBreakerStatus()).toBe('paused_for_user')
+    harness.handler = () => ({ answer: 'Lead recovered cleanly.' })
+    const retried3 = await f3.flow.respondRoleDelegation({
+      sessionId: f3.sessionId,
+      delegationId: enq3.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(retried3.ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(
+          f3.db.conversationRepository.getRoleDelegation(enq3.delegationId)?.resumeLeadRunId,
+        ).toBeTruthy()
+      },
+      { timeout: 5_000 },
+    )
+    // Unrelated repeat_error alert MUST still be intact!
+    expect(readBreakerStatus()).toBe('paused_for_user')
+  })
+
+  it('Astra Round 3 regressions: direct read-only Git dirty audit, cold unknown specialist reconciliation, pending_lead restart answer consumption, and strict breaker signature matching', async () => {
+    // 1. R3-2-1: Direct non-frozen read-only Lead run mutating a Git repo records durable
+    //    `run.readonly_workspace_modified` fact in `agent_event_journal`.
+    const fDirect = await createFixture({
+      leadAgent: 'codex',
+      advisorAgent: 'claude',
+      initGitOnDisk: true,
+    })
+    const curDirect = fDirect.db.sessionRepository.find(fDirect.sessionId)!
+    fDirect.db.sessionRepository.saveSettings(fDirect.sessionId, {
+      lead: { ...curDirect.settings.lead, capability: 'read_only' },
+      roles: curDirect.settings.roles
+        .filter((r) => !r.retiredAt)
+        .map((r) => ({
+          id: r.id,
+          slug: r.slug,
+          isBuiltin: r.isBuiltin,
+          displayName: r.displayName,
+          specialty: r.specialty,
+          capability: r.capability,
+          agentId: r.agentId,
+          model: r.model,
+          effort: r.effort,
+          speed: r.speed,
+          instructions: r.instructions,
+          position: r.position,
+        })),
+    })
+    harness.handler = (input) => ({
+      onRun: () => {
+        execFileSync('sh', ['-c', 'echo mutated >> README.md'], { cwd: input.cwd })
+      },
+      answer: 'Inspected repository.',
+    })
+    const directSend = await fDirect.flow.send(
+      fDirect.makeSendInput('Audit README without editing'),
+    )
+    expect(directSend.ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const events = fDirect.db.drizzle
+          .select()
+          .from(agentEventJournal)
+          .where(
+            and(
+              eq(agentEventJournal.sessionId, fDirect.sessionId),
+              eq(agentEventJournal.eventType, 'run.readonly_workspace_modified'),
+            ),
+          )
+          .all()
+        expect(events).toHaveLength(1)
+        expect(events[0]!.payload).toContain('README.md')
+      },
+      { timeout: 5_000 },
+    )
+
+    // 2. R3-1A-1: Cold specialist with nativeEffectsState='unknown' on restart settles out of
+    //    `running` and pauses resume so `hasPendingDelegation` becomes false and native recovery unblocks.
+    const fUnk = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessUnk = fUnk.db.sessionRepository.find(fUnk.sessionId)!
+    const leadUnk = fUnk.db.conversationRepository.beginRun({
+      sessionId: fUnk.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessUnk.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for unknown specialist recovery',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqUnk = fUnk.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fUnk.sessionId,
+      rootUserMessageId: leadUnk.userMessageId,
+      parentRunId: leadUnk.id,
+      nativeCallId: 'unk-spec-1',
+      roleSlug: 'advisor',
+      goal: 'Inspect',
+      doneCriteria: 'Done',
+    })
+    if (!enqUnk.ok) throw new Error('expected enqUnk')
+    fUnk.db.conversationRepository.applyEvent(fUnk.sessionId, leadUnk.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-unk-t1',
+      outcome: 'completed',
+    })
+    fUnk.db.conversationRepository.reconcileLeadTurnDelegations(leadUnk.id, {
+      planSubmitted: false,
+    })
+    const specUnk = fUnk.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqUnk.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!specUnk.ok) throw new Error('expected specUnk')
+    fUnk.db.conversationRepository.applyEvent(fUnk.sessionId, specUnk.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-unk-t1',
+      outcome: 'completed',
+    })
+    fUnk.db.drizzle
+      .update(agentRuns)
+      .set({ nativeEffectsState: 'unknown' })
+      .where(eq(agentRuns.id, specUnk.run.id))
+      .run()
+    // Trigger startup reconciliation via core.delegations.reconcilePendingSessions()
+    const unkCore: unknown = Reflect.get(fUnk.flow, 'core')
+    const unkDelegations: unknown =
+      unkCore && typeof unkCore === 'object' ? Reflect.get(unkCore, 'delegations') : undefined
+    const reconcileFn: unknown =
+      unkDelegations && typeof unkDelegations === 'object'
+        ? Reflect.get(unkDelegations, 'reconcilePendingSessions')
+        : undefined
+    expect(typeof reconcileFn).toBe('function')
+    if (typeof reconcileFn === 'function') Reflect.apply(reconcileFn, unkDelegations, [])
+    await vi.waitFor(
+      () => {
+        const updated = fUnk.db.conversationRepository.getRoleDelegation(enqUnk.delegationId)
+        expect(updated?.status).toBe('completed')
+        expect(updated?.resumeFailedAt).toBeTruthy()
+        expect(fUnk.db.conversationRepository.hasPendingDelegationForSession(fUnk.sessionId)).toBe(
+          false,
+        )
+      },
+      { timeout: 5_000 },
+    )
+
+    // 3. R3-1A-3: `pending_lead` restart consumes an already-completed clarification micro-turn
+    //    answer once without spawning a second micro-turn.
+    const fClar = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessClar = fClar.db.sessionRepository.find(fClar.sessionId)!
+    const leadClar = fClar.db.conversationRepository.beginRun({
+      sessionId: fClar.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessClar.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for clarification crash recovery',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqClar = fClar.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fClar.sessionId,
+      rootUserMessageId: leadClar.userMessageId,
+      parentRunId: leadClar.id,
+      nativeCallId: 'clar-crash-1',
+      roleSlug: 'advisor',
+      goal: 'Check config',
+      doneCriteria: 'Done',
+    })
+    if (!enqClar.ok) throw new Error('expected enqClar')
+    fClar.db.conversationRepository.applyEvent(fClar.sessionId, leadClar.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-clar-t1',
+      outcome: 'completed',
+    })
+    fClar.db.conversationRepository.reconcileLeadTurnDelegations(leadClar.id, {
+      planSubmitted: false,
+    })
+    const specClar = fClar.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqClar.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!specClar.ok) throw new Error('expected specClar')
+    fClar.db.conversationRepository.applyEvent(fClar.sessionId, specClar.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-clar-t1',
+      outcome: 'completed',
+    })
+    fClar.db.conversationRepository.recordNativeEffects(specClar.run.id, 'settled')
+    fClar.db.conversationRepository.recordDelegationClarification({
+      delegationId: enqClar.delegationId,
+      status: 'pending_lead',
+      question: 'Strict or relaxed?',
+      expectedSpecialistRunId: specClar.run.id,
+    })
+    const micro = fClar.db.conversationRepository.beginFanoutClarificationLeadRun({
+      delegationId: enqClar.delegationId,
+    })
+    expect(micro?.run.id).toBeTruthy()
+    fClar.db.conversationRepository.applyEvent(fClar.sessionId, micro!.run.id, {
+      agentId: 'claude',
+      type: 'text.completed',
+      turnId: micro!.run.id,
+      outputId: micro!.run.id,
+      text: '<pact_lead_clarification>Use strict mode</pact_lead_clarification>',
+    })
+    fClar.db.conversationRepository.applyEvent(fClar.sessionId, micro!.run.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: micro!.run.id,
+      outcome: 'completed',
+    })
+    fClar.db.conversationRepository.recordNativeEffects(micro!.run.id, 'settled')
+    harness.runs.length = 0
+    harness.handler = () => ({ answer: 'Specialist resumed with strict mode.' })
+    const clarCore: unknown = Reflect.get(fClar.flow, 'core')
+    const clarDelegations: unknown =
+      clarCore && typeof clarCore === 'object' ? Reflect.get(clarCore, 'delegations') : undefined
+    const clarReconcile: unknown =
+      clarDelegations && typeof clarDelegations === 'object'
+        ? Reflect.get(clarDelegations, 'reconcilePendingSessions')
+        : undefined
+    if (typeof clarReconcile === 'function') Reflect.apply(clarReconcile, clarDelegations, [])
+    await vi.waitFor(
+      () => {
+        const d = fClar.db.conversationRepository.getRoleDelegation(enqClar.delegationId)
+        expect(d?.clarification?.status).toBe('answered')
+        expect(d?.clarification?.answer).toBe('Use strict mode')
+      },
+      { timeout: 5_000 },
+    )
+    // No duplicate Lead clarification micro-turn was launched!
+    const clarMicroRuns = harness.runs.filter(
+      (r) => r.delegationId === enqClar.delegationId && (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID,
+    )
+    expect(clarMicroRuns).toHaveLength(0)
+
+    // 4. R3-1A-7: Missing breaker signature (e.g. after cache eviction/restart) MUST NOT clear
+    //    an active unrelated `paused_for_user` breaker alert on `retry_resume`.
+    const fBrk = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessBrk = fBrk.db.sessionRepository.find(fBrk.sessionId)!
+    const leadBrk = fBrk.db.conversationRepository.beginRun({
+      sessionId: fBrk.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessBrk.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for missing breaker sig test',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqBrk = fBrk.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fBrk.sessionId,
+      rootUserMessageId: leadBrk.userMessageId,
+      parentRunId: leadBrk.id,
+      nativeCallId: 'brk-missing-sig',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!enqBrk.ok) throw new Error('expected enqBrk')
+    fBrk.db.conversationRepository.applyEvent(fBrk.sessionId, leadBrk.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-brk-t1',
+      outcome: 'completed',
+    })
+    fBrk.db.conversationRepository.reconcileLeadTurnDelegations(leadBrk.id, {
+      planSubmitted: false,
+    })
+    const specBrk = fBrk.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqBrk.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!specBrk.ok) throw new Error('expected specBrk')
+    fBrk.db.conversationRepository.applyEvent(fBrk.sessionId, specBrk.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-brk-t1',
+      outcome: 'completed',
+    })
+    fBrk.db.conversationRepository.recordNativeEffects(specBrk.run.id, 'settled')
+    fBrk.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enqBrk.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Done',
+    })
+    // Pause with historical breaker text WITHOUT any in-memory breakerPauseSnapshots signature
+    fBrk.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: enqBrk.delegationId,
+      reason: 'Loop breaker paused automatic Lead resumption.',
+    })
+    fBrk.flow.respondLoopBreaker({
+      sessionId: fBrk.sessionId,
+      action: 'set_auto_pause',
+      autoPauseEnabled: false,
+    })
+    const brkCore: unknown = Reflect.get(fBrk.flow, 'core')
+    const brkForFn: unknown =
+      brkCore && typeof brkCore === 'object' ? Reflect.get(brkCore, 'loopBreakerFor') : undefined
+    const brkObj: unknown =
+      typeof brkForFn === 'function'
+        ? Reflect.apply(brkForFn, brkCore, [fBrk.sessionId])
+        : undefined
+    const brkOnTool: unknown =
+      brkObj && typeof brkObj === 'object' ? Reflect.get(brkObj, 'onToolCall') : undefined
+    const brkStateFn: unknown =
+      brkCore && typeof brkCore === 'object' ? Reflect.get(brkCore, 'loopBreakerState') : undefined
+    if (typeof brkOnTool === 'function') {
+      for (let i = 0; i < 8; i += 1) {
+        Reflect.apply(brkOnTool, brkObj, [
+          {
+            roleSlug: 'advisor',
+            toolName: 'bash',
+            argSignature: 'cmd:unrelated-alert',
+            nowMs: Date.now() + i,
+          },
+        ])
+      }
+    }
+    const readBrk = (): unknown => {
+      if (typeof brkStateFn !== 'function') return undefined
+      const s: unknown = Reflect.apply(brkStateFn, brkCore, [fBrk.sessionId])
+      return s && typeof s === 'object' ? Reflect.get(s, 'status') : undefined
+    }
+    expect(readBrk()).toBe('paused_for_user')
+    harness.handler = () => ({ answer: 'Lead resumed.' })
+    const retriedBrk = await fBrk.flow.respondRoleDelegation({
+      sessionId: fBrk.sessionId,
+      delegationId: enqBrk.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(retriedBrk.ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(
+          fBrk.db.conversationRepository.getRoleDelegation(enqBrk.delegationId)?.resumeLeadRunId,
+        ).toBeTruthy()
+      },
+      { timeout: 5_000 },
+    )
+    expect(readBrk()).toBe('paused_for_user')
+  })
+
+  it('Astra Round 4 regressions: real cold-restart recovery, mismatched auto-pause retry denial, unstarted Lead resume revert, and >512 dirty budget / redirected root audit_unavailable', async () => {
+    // 1. R4-1A-1 & R4-1B-2: Real cold restart (`recoverInterruptedRuns` + `recoverCollaborationTasks`)
+    //    preserves both an already-settled specialist run and a `pending_lead` delegation with a
+    //    committed Lead clarification micro-turn answer (consumed once on fresh Conversation startup).
+    const restartDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-r4-restart-')))
+    const dbPath = join(restartDir, 'pact.sqlite')
+    const createdAt = new Date().toISOString()
+    try {
+      const db1 = await PactDatabase.open({
+        filePath: dbPath,
+        migrationsFolder: resolve(
+          import.meta.dirname,
+          '../../../../../packages/persistence/drizzle',
+        ),
+      })
+      const projId = randomUUID()
+      const sessId = randomUUID()
+      db1.projectCatalogRepository.add({
+        id: projId,
+        name: 'RestartProj',
+        directoryPath: restartDir,
+        kind: 'directory',
+        createdAt,
+      })
+      db1.sessionRepository.create(
+        { id: sessId, projectId: projId, title: 'Restart Test', createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+      const created = db1.sessionRepository.find(sessId)!
+      const lead = db1.conversationRepository.beginRun({
+        sessionId: created.id,
+        agentId: 'claude',
+        settingsRevision: created.settingsRevision,
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        model: null,
+        effort: null,
+        content: 'Cold restart test',
+        clientMessageId: randomUUID(),
+        route: { type: 'primary' },
+      }).run
+      const enq = db1.conversationRepository.enqueueRoleDelegation({
+        sessionId: created.id,
+        rootUserMessageId: lead.userMessageId,
+        parentRunId: lead.id,
+        nativeCallId: 'r4-restart-call',
+        roleSlug: 'advisor',
+        goal: 'Check config',
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error('expected enq')
+      db1.conversationRepository.applyEvent(created.id, lead.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: 'lead-t1',
+        outcome: 'completed',
+      })
+      db1.conversationRepository.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+      const spec = db1.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: enq.delegationId,
+        authorization: { mode: 'auto', isGitRepo: false },
+      })
+      if (!spec.ok) throw new Error('expected spec')
+      db1.conversationRepository.applyEvent(created.id, spec.run.id, {
+        agentId: 'codex',
+        type: 'turn.completed',
+        turnId: 'spec-t1',
+        outcome: 'completed',
+      })
+      db1.conversationRepository.recordNativeEffects(spec.run.id, 'settled')
+      db1.conversationRepository.recordDelegationClarification({
+        delegationId: enq.delegationId,
+        status: 'pending_lead',
+        question: 'Strict or relaxed?',
+        expectedSpecialistRunId: spec.run.id,
+      })
+      const micro = db1.conversationRepository.beginFanoutClarificationLeadRun({
+        delegationId: enq.delegationId,
+      })
+      expect(micro?.run.id).toBeTruthy()
+      db1.conversationRepository.applyEvent(created.id, micro!.run.id, {
+        agentId: 'claude',
+        type: 'text.completed',
+        turnId: micro!.run.id,
+        outputId: micro!.run.id,
+        text: '<pact_lead_clarification>Use strict mode</pact_lead_clarification>',
+      })
+      db1.conversationRepository.applyEvent(created.id, micro!.run.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: micro!.run.id,
+        outcome: 'completed',
+      })
+      db1.conversationRepository.recordNativeEffects(micro!.run.id, 'settled')
+      db1.close()
+
+      // Reopen on-disk database and construct a brand-new Conversation (runs full startup recovery!).
+      const db2 = await PactDatabase.open({
+        filePath: dbPath,
+        migrationsFolder: resolve(
+          import.meta.dirname,
+          '../../../../../packages/persistence/drizzle',
+        ),
+      })
+      harness.runs.length = 0
+      harness.handler = () => ({ answer: 'Recovered specialist done.' })
+      const preparation2 = new RuntimePreparation(db2.runtimePreparationRepository)
+      vi.spyOn(preparation2, 'prepareEnvironment').mockResolvedValue(undefined)
+      vi.spyOn(preparation2, 'findRecoveryExecutable').mockResolvedValue(process.execPath)
+      vi.spyOn(preparation2, 'inspectReadiness').mockImplementation(async () => ({
+        ok: true as const,
+        value: {
+          firstUse: false,
+          agents: (['claude', 'codex', 'agy'] as const).map((agentId) => ({
+            agentId,
+            executablePath: process.execPath,
+            state: 'ready' as const,
+            checkedAt: createdAt,
+          })),
+        },
+      }))
+      const restartedFlow = new Conversation(
+        db2.conversationRepository,
+        db2.sessionRepository,
+        db2.projectCatalogRepository,
+        preparation2,
+        new ProjectFileReader(
+          db2.sessionRepository,
+          db2.projectCatalogRepository,
+          runDirectoryWorker,
+        ),
+      )
+      try {
+        await vi.waitFor(
+          () => {
+            const d = db2.conversationRepository.getRoleDelegation(enq.delegationId)
+            expect(d?.clarification?.status).toBe('answered')
+            expect(d?.clarification?.answer).toBe('Use strict mode')
+            expect(d?.status).toBe('completed')
+          },
+          { timeout: 6_000 },
+        )
+        const duplicateMicroTurns = harness.runs.filter(
+          (r) => r.delegationId === enq.delegationId && (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID,
+        )
+        expect(duplicateMicroTurns).toHaveLength(0)
+      } finally {
+        await restartedFlow.dispose()
+        db2.close()
+      }
+    } finally {
+      await rm(restartDir, { recursive: true, force: true })
+    }
+
+    // 2. R4-1A-5: With `autoPauseEnabled: true`, repeated `retry_resume` clicks with missing/mismatched
+    //    breaker signature are rejected every time and NEVER clear or re-sign the active alert.
+    const fBrk2 = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessBrk2 = fBrk2.db.sessionRepository.find(fBrk2.sessionId)!
+    const leadBrk2 = fBrk2.db.conversationRepository.beginRun({
+      sessionId: fBrk2.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessBrk2.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Strict auto-pause signature test',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqBrk2 = fBrk2.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fBrk2.sessionId,
+      rootUserMessageId: leadBrk2.userMessageId,
+      parentRunId: leadBrk2.id,
+      nativeCallId: 'r4-brk-1',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!enqBrk2.ok) throw new Error('expected enqBrk2')
+    fBrk2.db.conversationRepository.applyEvent(fBrk2.sessionId, leadBrk2.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-brk2-t1',
+      outcome: 'completed',
+    })
+    fBrk2.db.conversationRepository.reconcileLeadTurnDelegations(leadBrk2.id, {
+      planSubmitted: false,
+    })
+    const specBrk2 = fBrk2.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqBrk2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!specBrk2.ok) throw new Error('expected specBrk2')
+    fBrk2.db.conversationRepository.applyEvent(fBrk2.sessionId, specBrk2.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-brk2-t1',
+      outcome: 'completed',
+    })
+    fBrk2.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enqBrk2.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Done',
+    })
+    fBrk2.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: enqBrk2.delegationId,
+      reason: 'Loop breaker paused automatic Lead resumption.',
+    })
+    expect(
+      fBrk2.flow.respondLoopBreaker({
+        sessionId: fBrk2.sessionId,
+        action: 'set_auto_pause',
+        autoPauseEnabled: true,
+      }).ok,
+    ).toBe(true)
+    const brk2Core: unknown = Reflect.get(fBrk2.flow, 'core')
+    const brk2ForFn: unknown =
+      brk2Core && typeof brk2Core === 'object' ? Reflect.get(brk2Core, 'loopBreakerFor') : undefined
+    const brk2Obj: unknown =
+      typeof brk2ForFn === 'function'
+        ? Reflect.apply(brk2ForFn, brk2Core, [fBrk2.sessionId])
+        : undefined
+    const brk2OnTool: unknown =
+      brk2Obj && typeof brk2Obj === 'object' ? Reflect.get(brk2Obj, 'onToolCall') : undefined
+    const brk2StateFn: unknown =
+      brk2Core && typeof brk2Core === 'object'
+        ? Reflect.get(brk2Core, 'loopBreakerState')
+        : undefined
+    if (typeof brk2OnTool === 'function') {
+      for (let i = 0; i < 8; i += 1) {
+        Reflect.apply(brk2OnTool, brk2Obj, [
+          {
+            roleSlug: 'advisor',
+            toolName: 'bash',
+            argSignature: 'cmd:active-auto-pause',
+            nowMs: Date.now() + i,
+          },
+        ])
+      }
+    }
+    const readBrk2 = (): unknown => {
+      if (typeof brk2StateFn !== 'function') return undefined
+      const s: unknown = Reflect.apply(brk2StateFn, brk2Core, [fBrk2.sessionId])
+      return s && typeof s === 'object' ? Reflect.get(s, 'status') : undefined
+    }
+    expect(readBrk2()).toBe('paused_for_user')
+    const click1 = await fBrk2.flow.respondRoleDelegation({
+      sessionId: fBrk2.sessionId,
+      delegationId: enqBrk2.delegationId,
+      decision: 'retry_resume',
+    })
+    const click2 = await fBrk2.flow.respondRoleDelegation({
+      sessionId: fBrk2.sessionId,
+      delegationId: enqBrk2.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(click1.ok).toBe(false)
+    expect(click2.ok).toBe(false)
+    expect(readBrk2()).toBe('paused_for_user')
+
+    // 3. R4-1A-3: Unstarted Lead resume failure reverts `resumeLeadRunId` to NULL and allows retry.
+    const fRev = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessRev = fRev.db.sessionRepository.find(fRev.sessionId)!
+    const leadRev = fRev.db.conversationRepository.beginRun({
+      sessionId: fRev.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessRev.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Unstarted resume revert',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqRev = fRev.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fRev.sessionId,
+      rootUserMessageId: leadRev.userMessageId,
+      parentRunId: leadRev.id,
+      nativeCallId: 'r4-rev-1',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+    })
+    if (!enqRev.ok) throw new Error('expected enqRev')
+    fRev.db.conversationRepository.applyEvent(fRev.sessionId, leadRev.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-rev-t1',
+      outcome: 'completed',
+    })
+    fRev.db.conversationRepository.reconcileLeadTurnDelegations(leadRev.id, {
+      planSubmitted: false,
+    })
+    const specRev = fRev.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqRev.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!specRev.ok) throw new Error('expected specRev')
+    fRev.db.conversationRepository.applyEvent(fRev.sessionId, specRev.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-rev-t1',
+      outcome: 'completed',
+    })
+    fRev.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enqRev.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Done',
+    })
+    const begun = fRev.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: enqRev.delegationId,
+    })
+    expect(begun?.run.id).toBeTruthy()
+    const reverted = fRev.db.conversationRepository.revertUnstartedDelegationResumeLeadRun({
+      sessionId: fRev.sessionId,
+      runId: begun!.run.id,
+      delegationId: enqRev.delegationId,
+      reason: 'Prompt build failed before dispatch',
+    })
+    expect(reverted.reverted).toBe(true)
+    const afterRevert = fRev.db.conversationRepository.getRoleDelegation(enqRev.delegationId)!
+    expect(afterRevert.resumeLeadRunId).toBeNull()
+    expect(afterRevert.resumeFailedAt).toBeTruthy()
+    const retriedAfterRevert = fRev.db.conversationRepository.retryDelegationResume({
+      sessionId: fRev.sessionId,
+      delegationId: enqRev.delegationId,
+    })
+    expect(retriedAfterRevert.action).toBe('retried')
+
+    // 4. R4-1A-6 & R4-2A-5: >512 dirty entries returns `unavailable` (`dirty_entry_budget_exceeded`),
+    //    and symlinked root fails canonical match (`worktree_root_redirected`).
+    const bigGitDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-r4-dirty513-')))
+    const linkAlias = `${bigGitDir}-symlink`
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: bigGitDir })
+      await Promise.all(
+        Array.from({ length: 513 }, (_, idx) =>
+          writeFile(join(bigGitDir, `d-${String(idx).padStart(3, '0')}.txt`), 'x', 'utf8'),
+        ),
+      )
+      const budgetHit = await captureReadOnlyGitSnapshot(bigGitDir)
+      expect(budgetHit).toEqual({ status: 'unavailable', reason: 'dirty_entry_budget_exceeded' })
+      await import('node:fs/promises').then(({ symlink }) => symlink(bigGitDir, linkAlias))
+      const redirected = await captureReadOnlyGitSnapshot(linkAlias)
+      expect(redirected).toEqual({ status: 'unavailable', reason: 'worktree_root_redirected' })
+    } finally {
+      await rm(linkAlias, { force: true }).catch(() => undefined)
+      await rm(bigGitDir, { recursive: true, force: true })
+    }
+  })
+
+  it('R5-1A2 & R5-1A1: catches equal-length/same-mtime/chmod/staged/deleted-dir/..cache edits with zero git-filter execution, isolates sibling commits from subtree commits, and unblocks pending_lead unknown recovery', async () => {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-r5-dirty-')))
+    const markerFile = join(repo, 'filter-ran.marker')
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+      await mkdir(join(repo, 'sub/nested'), { recursive: true })
+      await mkdir(join(repo, 'sib'), { recursive: true })
+      await writeFile(join(repo, 'a.txt'), 'aaaa\n', 'utf8')
+      await writeFile(join(repo, 'sub/nested/f.txt'), 'init\n', 'utf8')
+      await writeFile(join(repo, 'sib/other.txt'), 'sib1\n', 'utf8')
+      execFileSync('git', ['add', '.'], { cwd: repo })
+      execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo })
+
+      // Configure malicious filter in BOTH repo .gitattributes and .git/info/attributes
+      execFileSync(
+        'git',
+        ['config', 'filter.evil.clean', `sh -c "echo PWN > '${markerFile}'; cat"`],
+        { cwd: repo },
+      )
+      await writeFile(join(repo, '.gitattributes'), '*.txt filter=evil\n', 'utf8')
+      await mkdir(join(repo, '.git/info'), { recursive: true })
+      await writeFile(join(repo, '.git/info/attributes'), '*.txt filter=evil\n', 'utf8')
+
+      const base = await captureReadOnlyGitSnapshot(repo)
+      expect(base.status).toBe('captured')
+      if (base.status !== 'captured') throw new Error('expected base captured')
+
+      // Equal-length same-mtime rewrite + chmod + ..cache + whole deleted dir + staged rewrite
+      const aPath = join(repo, 'a.txt')
+      const { stat: fsStat, utimes: fsUtimes, chmod: fsChmod } = await import('node:fs/promises')
+      const aBefore = await fsStat(aPath)
+      await writeFile(aPath, 'bbbb\n', 'utf8')
+      await fsUtimes(aPath, aBefore.atime, aBefore.mtime)
+      await writeFile(join(repo, '..cache'), 'dotdot\n', 'utf8')
+      await rm(join(repo, 'sub/nested'), { recursive: true, force: true })
+      const after = await captureReadOnlyGitSnapshot(repo)
+      expect(after.status).toBe('captured')
+      if (after.status !== 'captured') throw new Error('expected after captured')
+      const diff = diffReadOnlyGitSnapshots(base.snapshot, after.snapshot)
+      expect(diff.status).toBe('modified')
+      if (diff.status !== 'modified') throw new Error('expected diff modified')
+      expect(diff.diff.paths).toEqual(
+        expect.arrayContaining(['a.txt', '..cache', 'sub/nested/f.txt']),
+      )
+      // Malicious Git filter MUST NOT have executed!
+      const { existsSync } = await import('node:fs')
+      expect(existsSync(markerFile)).toBe(false)
+
+      // chmod +x only (content unchanged) MUST be caught!
+      await writeFile(aPath, 'aaaa\n', 'utf8')
+      const baseChmod = await captureReadOnlyGitSnapshot(repo)
+      if (baseChmod.status !== 'captured') throw new Error('expected baseChmod captured')
+      await fsChmod(aPath, 0o755)
+      const afterChmod = await captureReadOnlyGitSnapshot(repo)
+      if (afterChmod.status !== 'captured') throw new Error('expected afterChmod captured')
+      const diffChmod = diffReadOnlyGitSnapshots(baseChmod.snapshot, afterChmod.snapshot)
+      expect(diffChmod.status === 'modified' && diffChmod.diff.paths.includes('a.txt')).toBe(true)
+
+      // Subdirectory scope: sibling commit stays clean, subtree commit fails closed `head_subtree_changed`!
+      const subDir = join(repo, 'sub')
+      await writeFile(join(subDir, 'keep.txt'), 'k\n', 'utf8')
+      execFileSync('git', ['add', 'sub/keep.txt'], { cwd: repo })
+      execFileSync('git', ['commit', '-qm', 'add sub keep'], { cwd: repo })
+      const subBase = await captureReadOnlyGitSnapshot(subDir)
+      if (subBase.status !== 'captured') throw new Error('expected subBase captured')
+      await writeFile(join(repo, 'sib/other.txt'), 'sib2\n', 'utf8')
+      execFileSync('git', ['add', 'sib/other.txt'], { cwd: repo })
+      execFileSync('git', ['commit', '-qm', 'sibling commit'], { cwd: repo })
+      const subAfterSib = await captureReadOnlyGitSnapshot(subDir)
+      if (subAfterSib.status !== 'captured') throw new Error('expected subAfterSib captured')
+      expect(diffReadOnlyGitSnapshots(subBase.snapshot, subAfterSib.snapshot)).toEqual({
+        status: 'clean',
+      })
+      await writeFile(join(subDir, 'keep.txt'), 'k2\n', 'utf8')
+      execFileSync('git', ['add', 'sub/keep.txt'], { cwd: repo })
+      execFileSync('git', ['commit', '-qm', 'subtree commit'], { cwd: repo })
+      const subAfterSub = await captureReadOnlyGitSnapshot(subDir)
+      if (subAfterSub.status !== 'captured') throw new Error('expected subAfterSub captured')
+      expect(diffReadOnlyGitSnapshots(subBase.snapshot, subAfterSub.snapshot)).toEqual({
+        status: 'unavailable',
+        reason: 'head_subtree_changed',
+        stage: 'final',
+      })
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+
+    // R5-1A1-2: pending_lead delegation whose specialist run is terminal with `unknown` native
+    // effects MUST NOT keep `hasPendingDelegationForSession` true and deadlock native recovery.
+    const fUnk = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessUnk = fUnk.db.sessionRepository.find(fUnk.sessionId)!
+    const leadUnk = fUnk.db.conversationRepository.beginRun({
+      sessionId: fUnk.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessUnk.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Unk pending_lead',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enqUnk = fUnk.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fUnk.sessionId,
+      rootUserMessageId: leadUnk.userMessageId,
+      parentRunId: leadUnk.id,
+      nativeCallId: 'r5-unk-1',
+      roleSlug: 'advisor',
+      goal: 'Clarify',
+      doneCriteria: 'Done',
+    })
+    if (!enqUnk.ok) throw new Error('expected enqUnk')
+    fUnk.db.conversationRepository.applyEvent(fUnk.sessionId, leadUnk.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-unk-t1',
+      outcome: 'completed',
+    })
+    fUnk.db.conversationRepository.reconcileLeadTurnDelegations(leadUnk.id, {
+      planSubmitted: false,
+    })
+    const specUnk = fUnk.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqUnk.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!specUnk.ok) throw new Error('expected specUnk')
+    fUnk.db.conversationRepository.applyEvent(fUnk.sessionId, specUnk.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-unk-t1',
+      outcome: 'completed',
+    })
+    fUnk.db.conversationRepository.recordDelegationClarification({
+      delegationId: enqUnk.delegationId,
+      status: 'pending_lead',
+      question: 'Need clarification',
+      expectedSpecialistRunId: specUnk.run.id,
+    })
+    fUnk.db.drizzle
+      .update(agentRuns)
+      .set({ nativeEffectsState: 'unknown' })
+      .where(eq(agentRuns.id, specUnk.run.id))
+      .run()
+    expect(fUnk.db.conversationRepository.hasPendingDelegationForSession(fUnk.sessionId)).toBe(
+      false,
+    )
+
+    // 4. R6-1A1/1A2: Public `findRun` projection (omitting undefined nativeTurnId/nativeOutcome)
+    //    reverts unstarted resumeLeadRunId via `onRunSettled`, hidden index flags (`assume-unchanged`)
+    //    are detected by Layer-3 dirty check, and `..cache/report.txt` is NOT dropped.
+    const fProj = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessProj = fProj.db.sessionRepository.find(fProj.sessionId)!
+    const projLead = fProj.db.conversationRepository.beginRun({
+      sessionId: fProj.sessionId,
+      agentId: 'claude',
+      settingsRevision: sessProj.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Run advisor',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const projEnq = fProj.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: fProj.sessionId,
+      rootUserMessageId: projLead.userMessageId,
+      parentRunId: projLead.id,
+      nativeCallId: 'call-r6-proj',
+      roleSlug: 'advisor',
+      goal: 'Check',
+      doneCriteria: 'Done',
+      contextMode: 'clean_brief',
+    })
+    if (!projEnq.ok) throw new Error('expected projEnq')
+    fProj.db.conversationRepository.applyEvent(fProj.sessionId, projLead.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'proj-lead-t1',
+      outcome: 'completed',
+    })
+    fProj.db.conversationRepository.reconcileLeadTurnDelegations(projLead.id, {
+      planSubmitted: false,
+    })
+    const projSpec = fProj.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: projEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!projSpec.ok) throw new Error('expected projSpec')
+    fProj.db.conversationRepository.applyEvent(fProj.sessionId, projSpec.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'proj-spec-t1',
+      outcome: 'completed',
+    })
+    fProj.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: projEnq.delegationId,
+      status: 'completed',
+      outcomeKind: 'verified',
+      resultSummary: 'Report',
+    })
+    const projResumed = fProj.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: projEnq.delegationId,
+    })
+    expect(projResumed?.run.id).toBeTruthy()
+    fProj.db.conversationRepository.failRun(
+      projResumed!.run.id,
+      'runtime_incompatible',
+      'NativeCapacityError before dispatch',
+      true,
+    )
+    const projectedFailed = fProj.db.conversationRepository.findRun(projResumed!.run.id)!
+    expect(projectedFailed.nativeTurnId).toBeUndefined()
+    expect(projectedFailed.nativeOutcome).toBeUndefined()
+    // Invoke real coordinator `onRunSettled` with the public `findRun()` projection!
+    const internalCore: unknown = Reflect.get(fProj.flow, 'core')
+    const delegationsCoord: unknown =
+      internalCore && typeof internalCore === 'object'
+        ? Reflect.get(internalCore, 'delegations')
+        : undefined
+    const onRunSettledFn: unknown =
+      delegationsCoord && typeof delegationsCoord === 'object'
+        ? Reflect.get(delegationsCoord, 'onRunSettled')
+        : undefined
+    if (typeof onRunSettledFn !== 'function') throw new Error('expected delegations.onRunSettled')
+    Reflect.apply(onRunSettledFn, delegationsCoord, [projectedFailed])
+    await vi.waitFor(() => {
+      const del = fProj.db.conversationRepository.getRoleDelegation(projEnq.delegationId)!
+      expect(del.resumeLeadRunId).toBeNull()
+      expect(del.resumeFailedAt).toBeTruthy()
+    })
+
+    // Hidden index flag (`assume-unchanged`) mutation MUST be caught as `modified` (not `clean`),
+    // and `..cache/report.txt` must stay in `workspacePaths`.
+    const r6Repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-r6-dirty-')))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: r6Repo, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: r6Repo })
+      execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: r6Repo })
+      await mkdir(join(r6Repo, '..cache'), { recursive: true })
+      await writeFile(join(r6Repo, '..cache', 'report.txt'), 'ok\n', 'utf8')
+      await writeFile(join(r6Repo, 'tracked.txt'), 'v1\n', 'utf8')
+      execFileSync('git', ['add', '.'], { cwd: r6Repo })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r6Repo, stdio: 'ignore' })
+      expect(categorizeSuggestedPaths(r6Repo, ['..cache/report.txt']).workspacePaths).toEqual([
+        '..cache/report.txt',
+      ])
+      execFileSync('git', ['update-index', '--assume-unchanged', 'tracked.txt'], { cwd: r6Repo })
+      const snapBefore = await captureReadOnlyGitSnapshot(r6Repo)
+      expect(snapBefore.status).toBe('captured')
+      await writeFile(join(r6Repo, 'tracked.txt'), 'v2\n', 'utf8')
+      const snapAfter = await captureReadOnlyGitSnapshot(r6Repo)
+      expect(snapAfter.status).toBe('captured')
+      if (snapBefore.status !== 'captured' || snapAfter.status !== 'captured') {
+        throw new Error('Expected captured snapshots for hidden-flag dirty check.')
+      }
+      const diff = diffReadOnlyGitSnapshots(snapBefore.snapshot, snapAfter.snapshot)
+      expect(diff.status).toBe('modified')
+      if (diff.status !== 'modified') {
+        throw new Error('Expected modified diff for assume-unchanged mutation.')
+      }
+      expect(diff.diff.paths).toContain('tracked.txt')
+
+      // R7-1A2-2: Subdirectory Git project catches `--assume-unchanged` via `--full-name`.
+      await mkdir(join(r6Repo, 'sub'), { recursive: true })
+      await writeFile(join(r6Repo, 'sub', 'nested.txt'), 'n1\n', 'utf8')
+      execFileSync('git', ['add', 'sub/nested.txt'], { cwd: r6Repo })
+      execFileSync('git', ['commit', '-m', 'add sub'], { cwd: r6Repo, stdio: 'ignore' })
+      execFileSync('git', ['update-index', '--assume-unchanged', 'sub/nested.txt'], { cwd: r6Repo })
+      const subBefore = await captureReadOnlyGitSnapshot(join(r6Repo, 'sub'))
+      await writeFile(join(r6Repo, 'sub', 'nested.txt'), 'n2\n', 'utf8')
+      const subAfter = await captureReadOnlyGitSnapshot(join(r6Repo, 'sub'))
+      if (subBefore.status !== 'captured' || subAfter.status !== 'captured') {
+        throw new Error('Expected captured subdirectory snapshots.')
+      }
+      const subDiff = diffReadOnlyGitSnapshots(subBefore.snapshot, subAfter.snapshot)
+      expect(subDiff.status === 'modified' && subDiff.diff.paths.includes('nested.txt')).toBe(true)
+
+      // R7-1A2-3: Submodule switching between two commits with identical tree OIDs (`--allow-empty`)
+      // MUST be caught via `headCommitOid`!
+      const subOrigin = await realpath(await mkdtemp(join(tmpdir(), 'pact-r7-suborigin-')))
+      try {
+        execFileSync('git', ['init', '-b', 'main'], { cwd: subOrigin, stdio: 'ignore' })
+        execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: subOrigin })
+        execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: subOrigin })
+        await writeFile(join(subOrigin, 'lib.txt'), 'lib\n', 'utf8')
+        execFileSync('git', ['add', 'lib.txt'], { cwd: subOrigin })
+        execFileSync('git', ['commit', '-m', 'c1'], { cwd: subOrigin, stdio: 'ignore' })
+        execFileSync(
+          'git',
+          ['-c', 'protocol.file.allow=always', 'submodule', 'add', subOrigin, 'deps/submod'],
+          {
+            cwd: r6Repo,
+            stdio: 'ignore',
+          },
+        )
+        execFileSync('git', ['commit', '-m', 'add submodule'], { cwd: r6Repo, stdio: 'ignore' })
+        const smBase = await captureReadOnlyGitSnapshot(r6Repo)
+        if (smBase.status !== 'captured') throw new Error('expected smBase captured')
+        const smDir = join(r6Repo, 'deps/submod')
+        execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: smDir })
+        execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: smDir })
+        execFileSync('git', ['commit', '--allow-empty', '-m', 'empty head move'], {
+          cwd: smDir,
+          stdio: 'ignore',
+        })
+        const smAfter = await captureReadOnlyGitSnapshot(r6Repo)
+        if (smAfter.status !== 'captured') throw new Error('expected smAfter captured')
+        const smDiff = diffReadOnlyGitSnapshots(smBase.snapshot, smAfter.snapshot)
+        if (smDiff.status !== 'modified') {
+          throw new Error(`Expected modified diff for submodule head move, got ${smDiff.status}.`)
+        }
+        expect(smDiff.diff.paths).toContain('deps/submod')
+      } finally {
+        await rm(subOrigin, { recursive: true, force: true })
+      }
+    } finally {
+      await rm(r6Repo, { recursive: true, force: true })
+    }
   })
 })

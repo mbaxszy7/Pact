@@ -42,6 +42,24 @@ export const runtimeReadinessStateSchema = z.enum([
 ])
 export type RuntimeReadinessState = z.infer<typeof runtimeReadinessStateSchema>
 
+export function isConfirmedHardRuntimeFailure(
+  agent: Pick<RuntimeAgentReadiness, 'state'>,
+): boolean {
+  return (
+    agent.state === 'missing' ||
+    agent.state === 'unsupported_version' ||
+    agent.state === 'authentication_required' ||
+    agent.state === 'startup_failed'
+  )
+}
+
+export const runtimePreparationInvalidatedEventSchema = z.strictObject({
+  agentId: runtimeAgentIdSchema.optional(),
+})
+export type RuntimePreparationInvalidatedEvent = z.infer<
+  typeof runtimePreparationInvalidatedEventSchema
+>
+
 export const runtimeAgentReadinessSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
   state: runtimeReadinessStateSchema,
@@ -70,6 +88,8 @@ export type RuntimePreparation = z.infer<typeof runtimePreparationSchema>
 
 export const runtimePreparationGetInputSchema = z.strictObject({
   forceRefresh: z.boolean().optional(),
+  scopeAgents: z.array(runtimeAgentIdSchema).min(1).max(AGENTS.length).optional(),
+  expectedHostKey: z.string().min(1).max(128).optional(),
 })
 export type RuntimePreparationGetInput = z.infer<typeof runtimePreparationGetInputSchema>
 
