@@ -3,13 +3,18 @@
 import type { ComponentProps } from 'react'
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useEffect, useState } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode, useEffect, useState } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type {
+  AgentActivity,
+  AgentRun,
   CollaborationSession,
+  ConversationPage,
+  DesktopBridge,
   Project,
+  RoleDelegationSummary,
   RpcResult,
   SessionPage,
   SessionPageInput,
@@ -17,10 +22,10 @@ import type {
 
 import { SESSION_CATALOG_PAGE_ITEMS, defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
-import type { DecisionAnswerDraft } from '../conversation/useConversation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { CollaborationQuestionCard } from '../conversation/CollaborationQuestionCard'
+import { useConversation, type DecisionAnswerDraft } from '../conversation/useConversation'
 import { InputReplacement } from '../ui/InputReplacement'
 import { useSessionWorkspace } from './useSessionWorkspace'
 import { WorkspaceView } from './WorkspaceView'
@@ -41,16 +46,19 @@ vi.mock('../conversation/ConversationView', () => ({ ConversationView: Conversat
 const conversationHookCapture = {
   onRequestRestoreCheckpoint: undefined as ((checkpointId: string) => void) | undefined,
   onUndoWorkspaceChanges: undefined as ((changeSetId: string) => Promise<boolean>) | undefined,
+  onSelectSpecialistRun: undefined as ((runId: string) => void) | undefined,
 }
 
 function ConversationFixture(props: {
   onRequestRestoreCheckpoint?: ((checkpointId: string) => void) | undefined
   onUndoWorkspaceChanges?: ((changeSetId: string) => Promise<boolean>) | undefined
+  onSelectSpecialistRun?: ((runId: string) => void) | undefined
 }) {
   useEffect(() => {
     conversationHookCapture.onRequestRestoreCheckpoint = props.onRequestRestoreCheckpoint
     conversationHookCapture.onUndoWorkspaceChanges = props.onUndoWorkspaceChanges
-  }, [props.onRequestRestoreCheckpoint, props.onUndoWorkspaceChanges])
+    conversationHookCapture.onSelectSpecialistRun = props.onSelectSpecialistRun
+  }, [props.onRequestRestoreCheckpoint, props.onUndoWorkspaceChanges, props.onSelectSpecialistRun])
   const [decision] = useState(() => ({
     reference: {
       taskId: crypto.randomUUID(),
@@ -110,6 +118,9 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  conversationHookCapture.onRequestRestoreCheckpoint = undefined
+  conversationHookCapture.onUndoWorkspaceChanges = undefined
+  conversationHookCapture.onSelectSpecialistRun = undefined
   vi.unstubAllGlobals()
 })
 
@@ -769,4 +780,465 @@ it('wires onForkSessionStarted into CheckpointRestoreModal and refreshes Whole s
       else Reflect.deleteProperty(HTMLDialogElement.prototype, name)
     }
   }
+})
+
+it('inspects parallel fan-out specialists with real useConversation without crashing on update depth and releases reading state on switch and close', async () => {
+  const props = fixture()
+  const session = props.sessions[0]!
+  const timestamp = '2026-12-12T06:30:00.000Z'
+  const incarnation = crypto.randomUUID()
+  const userMessageId = crypto.randomUUID()
+  const leadRunId = crypto.randomUUID()
+  const batchId = crypto.randomUUID()
+  const triageRunAId = crypto.randomUUID()
+  const triageRunBId = crypto.randomUUID()
+  const delegationAId = crypto.randomUUID()
+  const delegationBId = crypto.randomUUID()
+  const targetRoleId = crypto.randomUUID()
+
+  const specialistRunA: AgentRun = {
+    id: triageRunAId,
+    sessionId: session.id,
+    userMessageId,
+    agentId: 'agy',
+    status: 'completed',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    roleId: targetRoleId,
+    roleSlug: 'triage',
+    roleDisplayName: 'Triage specialist',
+    delegationId: delegationAId,
+    fanoutBatchId: batchId,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+  const specialistRunB: AgentRun = {
+    id: triageRunBId,
+    sessionId: session.id,
+    userMessageId,
+    agentId: 'agy',
+    status: 'completed',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    roleId: targetRoleId,
+    roleSlug: 'triage',
+    roleDisplayName: 'Triage specialist',
+    delegationId: delegationBId,
+    fanoutBatchId: batchId,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+  const delegations: RoleDelegationSummary[] = [
+    {
+      id: delegationAId,
+      sessionId: session.id,
+      rootUserMessageId: userMessageId,
+      parentRunId: leadRunId,
+      turnSequenceOrdinal: 1,
+      targetRoleId,
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage specialist',
+      targetRoleRevision: 1,
+      targetAgentId: 'agy',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      goal: 'Triage build group A',
+      doneCriteria: 'Report per-build verdicts.',
+      status: 'completed',
+      specialistRunId: triageRunAId,
+      fanoutBatchId: batchId,
+      outcomeKind: 'partial',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    },
+    {
+      id: delegationBId,
+      sessionId: session.id,
+      rootUserMessageId: userMessageId,
+      parentRunId: leadRunId,
+      turnSequenceOrdinal: 2,
+      targetRoleId,
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage specialist',
+      targetRoleRevision: 1,
+      targetAgentId: 'agy',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      goal: 'Triage build group B',
+      doneCriteria: 'Report per-build verdicts.',
+      status: 'completed',
+      specialistRunId: triageRunBId,
+      fanoutBatchId: batchId,
+      outcomeKind: 'partial',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    },
+  ]
+
+  const activitiesByRun = new Map<string, AgentActivity[]>([
+    [
+      triageRunAId,
+      [
+        {
+          id: crypto.randomUUID(),
+          sessionId: session.id,
+          runId: triageRunAId,
+          agentId: 'agy',
+          nativeId: 'tool-a-1',
+          kind: 'tool',
+          toolName: 'read_file',
+          title: 'Inspect build A trace',
+          status: 'completed',
+          sequence: 1,
+          detailRevision: 0,
+          segmentOrdinal: 0,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      ],
+    ],
+    [
+      triageRunBId,
+      [
+        {
+          id: crypto.randomUUID(),
+          sessionId: session.id,
+          runId: triageRunBId,
+          agentId: 'agy',
+          nativeId: 'tool-b-1',
+          kind: 'tool',
+          toolName: 'read_file',
+          title: 'Inspect build B trace',
+          status: 'completed',
+          sequence: 1,
+          detailRevision: 0,
+          segmentOrdinal: 0,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      ],
+    ],
+  ])
+
+  const messagesPage: ConversationPage = {
+    scope: 'messages',
+    sessionId: session.id,
+    observation: { incarnation, sequence: 1 },
+    header: {
+      session: {
+        id: session.id,
+        title: session.title,
+        titleSource: 'local',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: timestamp,
+      },
+      commentsRevision: 0,
+      delegations,
+    },
+    messages: [
+      {
+        kind: 'complete',
+        message: {
+          id: userMessageId,
+          sessionId: session.id,
+          role: 'user',
+          content: 'Check failed builds',
+          contentRevision: 1,
+          state: 'complete',
+          sequence: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+        hasComments: false,
+      },
+      {
+        kind: 'complete',
+        message: {
+          id: crypto.randomUUID(),
+          sessionId: session.id,
+          role: 'assistant',
+          agentId: 'agy',
+          runId: triageRunAId,
+          content: 'Findings for build group A',
+          contentRevision: 1,
+          state: 'complete',
+          sequence: 2,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+        hasComments: false,
+      },
+      {
+        kind: 'complete',
+        message: {
+          id: crypto.randomUUID(),
+          sessionId: session.id,
+          role: 'assistant',
+          agentId: 'agy',
+          runId: triageRunBId,
+          content: 'Findings for build group B',
+          contentRevision: 1,
+          state: 'complete',
+          sequence: 3,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+        hasComments: false,
+      },
+    ],
+    runs: [specialistRunA, specialistRunB],
+    hasOlder: false,
+    hasNewer: false,
+  }
+
+  let activeIncarnation = incarnation
+  const makeMessagesPage = (): ConversationPage => ({
+    ...messagesPage,
+    observation: { incarnation: activeIncarnation, sequence: 1 },
+  })
+
+  const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => {
+    if (input.scope === 'activities') {
+      const items = activitiesByRun.get(input.runId) ?? []
+      return {
+        ok: true as const,
+        value: {
+          scope: 'activities' as const,
+          sessionId: session.id,
+          runId: input.runId,
+          segmentOrdinal: input.segmentOrdinal ?? 0,
+          observation: { incarnation: activeIncarnation, sequence: 1 },
+          activities: items.map((activity) => ({ kind: 'complete' as const, activity })),
+          truncated: false,
+        },
+      }
+    }
+    if (input.scope === 'drafts') {
+      return {
+        ok: true as const,
+        value: {
+          scope: 'drafts' as const,
+          sessionId: session.id,
+          observation: { incarnation: activeIncarnation, sequence: 1 },
+          commentsRevision: 0,
+          comments: [],
+          hasMore: false,
+        },
+      }
+    }
+    return { ok: true as const, value: makeMessagesPage() }
+  })
+
+  vi.stubGlobal('pact', {
+    getConversation,
+    setConversationInterest: vi
+      .fn<DesktopBridge['setConversationInterest']>()
+      .mockResolvedValue({ ok: true as const, value: { ready: true } }),
+    markSessionRead: vi.fn<DesktopBridge['markSessionRead']>().mockResolvedValue({
+      ok: true as const,
+      value: { kind: 'change' as const, revision: 1, session },
+    }),
+    onConversationChanged: vi.fn<DesktopBridge['onConversationChanged']>(() => () => undefined),
+  })
+
+  const segmentCapture = { current: {} as Record<string, unknown> }
+  const snapshotReady = { current: false }
+  const retryReadCapture = { current: undefined as (() => void) | undefined }
+  function LiveConversationWorkspace({
+    visible = true,
+    mountWorkspace = true,
+  }: {
+    visible?: boolean
+    mountWorkspace?: boolean
+  }) {
+    const conversation = useConversation(session.id, () => undefined, visible)
+    const activitySegments = conversation.history.window?.activitySegments
+    const hasSnapshot = Boolean(conversation.snapshot)
+    const retryRead = conversation.history.retryRead
+    useEffect(() => {
+      segmentCapture.current = activitySegments ?? {}
+      snapshotReady.current = hasSnapshot
+      retryReadCapture.current = retryRead
+    }, [activitySegments, hasSnapshot, retryRead])
+    if (!mountWorkspace) return <div data-testid="runtime-setup-placeholder" />
+    return (
+      <WorkspaceFixture
+        {...props}
+        conversationVisible={visible}
+        conversation={conversation.snapshot}
+        conversationHistory={conversation.history}
+      />
+    )
+  }
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const view = render(
+    <StrictMode>
+      <QueryClientProvider client={client}>
+        <LiveConversationWorkspace />
+      </QueryClientProvider>
+    </StrictMode>,
+  )
+
+  await waitFor(() => {
+    expect(conversationHookCapture.onSelectSpecialistRun).toBeDefined()
+    expect(snapshotReady.current).toBe(true)
+  })
+
+  const activityCallsFor = (runId: string) =>
+    getConversation.mock.calls.filter(
+      ([call]) => call.scope === 'activities' && call.runId === runId,
+    ).length
+
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(triageRunAId)
+  })
+
+  await screen.findByText('Findings for build group A')
+  await screen.findByText('Inspect build A trace')
+  expect(
+    view.container.querySelector(`[data-pact-specialist-panel="${triageRunAId}"]`),
+  ).toBeTruthy()
+  await waitFor(() => expect(segmentCapture.current[`${triageRunAId}:0`]).toBeDefined())
+  // StrictMode runs setup->cleanup->setup once, so activity fetches stay strictly bounded (<= 2).
+  expect(activityCallsFor(triageRunAId)).toBeLessThanOrEqual(2)
+
+  // Utility recovery / incarnation change while the panel is open must re-fetch activities cleanly.
+  const callsBeforeRecovery = activityCallsFor(triageRunAId)
+  activeIncarnation = crypto.randomUUID()
+  act(() => {
+    retryReadCapture.current?.()
+  })
+  await waitFor(() => expect(activityCallsFor(triageRunAId)).toBeGreaterThan(callsBeforeRecovery))
+  await screen.findByText('Inspect build A trace')
+  await waitFor(() => expect(segmentCapture.current[`${triageRunAId}:0`]).toBeDefined())
+
+  // Switching specialists releases the previous reading lease and loads the next specialist.
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(triageRunBId)
+  })
+
+  await screen.findByText('Findings for build group B')
+  await screen.findByText('Inspect build B trace')
+  await waitFor(() => {
+    expect(segmentCapture.current[`${triageRunAId}:0`]).toBeUndefined()
+    expect(segmentCapture.current[`${triageRunBId}:0`]).toBeDefined()
+  })
+  expect(activityCallsFor(triageRunBId)).toBeLessThanOrEqual(2)
+
+  // Closing the specialist detail pane releases its reading lease cleanly.
+  fireEvent.click(screen.getByRole('button', { name: 'Close specialist details' }))
+  await waitFor(() =>
+    expect(
+      view.container.querySelector(`[data-pact-specialist-panel="${triageRunBId}"]`),
+    ).toBeNull(),
+  )
+  await waitFor(() => expect(segmentCapture.current[`${triageRunBId}:0`]).toBeUndefined())
+
+  // Same-frame WorkspaceView unmount with visible=false (e.g. openRuntimeSetup) must still release the lease.
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(triageRunBId)
+  })
+  await waitFor(() => expect(segmentCapture.current[`${triageRunBId}:0`]).toBeDefined())
+  view.rerender(
+    <StrictMode>
+      <QueryClientProvider client={client}>
+        <LiveConversationWorkspace visible={false} mountWorkspace={false} />
+      </QueryClientProvider>
+    </StrictMode>,
+  )
+  await waitFor(() => expect(segmentCapture.current[`${triageRunBId}:0`]).toBeUndefined())
+})
+
+it('does not re-run specialist activity loading when a caller passes unstable history callback identities', async () => {
+  const props = fixture()
+  const session = props.sessions[0]!
+  const timestamp = '2026-12-12T06:30:00.000Z'
+  const incarnation = crypto.randomUUID()
+  const specialistRunId = crypto.randomUUID()
+  const loadCalls: string[] = []
+  const releaseCalls: string[] = []
+
+  const specialistRun: AgentRun = {
+    id: specialistRunId,
+    sessionId: session.id,
+    userMessageId: crypto.randomUUID(),
+    agentId: 'agy',
+    status: 'completed',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    roleSlug: 'triage',
+    roleDisplayName: 'Triage specialist',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+
+  function UnstableCallbacksHarness() {
+    const [, setTick] = useState(0)
+    return (
+      <WorkspaceFixture
+        {...props}
+        conversation={{
+          sessionId: session.id,
+          session: {
+            id: session.id,
+            title: session.title,
+            titleSource: 'local',
+            status: 'idle',
+            activity: { state: 'idle' },
+            hasUnread: false,
+            updatedAt: timestamp,
+          },
+          observation: { incarnation, sequence: 1 },
+          commentsRevision: 0,
+          messages: [],
+          draftComments: [],
+          nativeContexts: [],
+          activities: [],
+          runs: [specialistRun],
+        }}
+        conversationHistory={{
+          ...props.conversationHistory,
+          loadActivities: (runId) => {
+            loadCalls.push(runId)
+            setTick((value) => value + 1)
+            return Promise.resolve()
+          },
+          setActivityReading: (runId, reading) => {
+            if (!reading) {
+              releaseCalls.push(runId)
+              setTick((value) => value + 1)
+            }
+          },
+        }}
+      />
+    )
+  }
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <UnstableCallbacksHarness />
+    </QueryClientProvider>,
+  )
+
+  await waitFor(() => expect(conversationHookCapture.onSelectSpecialistRun).toBeDefined())
+  act(() => {
+    conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+  })
+
+  await waitFor(() => expect(loadCalls).toEqual([specialistRunId]))
+  expect(releaseCalls).toEqual([])
+
+  fireEvent.click(screen.getByRole('button', { name: 'Close specialist details' }))
+  await waitFor(() => expect(releaseCalls).toEqual([specialistRunId]))
+  expect(loadCalls).toEqual([specialistRunId])
 })

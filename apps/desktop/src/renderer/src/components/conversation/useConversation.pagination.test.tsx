@@ -1678,3 +1678,39 @@ it('invokes onSessionRead after markSessionRead succeeds in markSelectedRead and
   await waitFor(() => expect(markSessionRead).toHaveBeenCalledTimes(2))
   await waitFor(() => expect(onSessionRead).toHaveBeenCalledWith(readSession))
 })
+
+it('preserves referential stability for projection-backed history callbacks across re-renders', async () => {
+  const f = historyFixture()
+  await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+
+  const before = {
+    setActivityReading: f.result.current.history.setActivityReading,
+    loadActivities: f.result.current.history.loadActivities,
+    loadOlder: f.result.current.history.loadOlder,
+    loadLatest: f.result.current.history.loadLatest,
+    recoverLatest: f.result.current.history.recoverLatest,
+    loadMoreDrafts: f.result.current.history.loadMoreDrafts,
+    firstDraftPage: f.result.current.history.firstDraftPage,
+    retryDrafts: f.result.current.history.retryDrafts,
+    retryComments: f.result.current.history.retryComments,
+    cachePatch: f.result.current.history.cachePatch,
+    closeRunArtifacts: f.result.current.history.closeRunArtifacts,
+  }
+
+  act(() => {
+    f.result.current.history.setActivityReading?.(crypto.randomUUID(), true, 0)
+  })
+  f.rerender({ selected: f.page().sessionId })
+
+  expect(f.result.current.history.setActivityReading).toBe(before.setActivityReading)
+  expect(f.result.current.history.loadActivities).toBe(before.loadActivities)
+  expect(f.result.current.history.loadOlder).toBe(before.loadOlder)
+  expect(f.result.current.history.loadLatest).toBe(before.loadLatest)
+  expect(f.result.current.history.recoverLatest).toBe(before.recoverLatest)
+  expect(f.result.current.history.loadMoreDrafts).toBe(before.loadMoreDrafts)
+  expect(f.result.current.history.firstDraftPage).toBe(before.firstDraftPage)
+  expect(f.result.current.history.retryDrafts).toBe(before.retryDrafts)
+  expect(f.result.current.history.retryComments).toBe(before.retryComments)
+  expect(f.result.current.history.cachePatch).toBe(before.cachePatch)
+  expect(f.result.current.history.closeRunArtifacts).toBe(before.closeRunArtifacts)
+})
