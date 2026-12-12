@@ -11,6 +11,7 @@ import {
   remoteControlSasConfirmInputSchema,
   remoteControlSidebarOrderInputSchema,
   remoteControlStatusSchema,
+  remoteHostCatalogEventSchema,
   remoteHostCatalogSnapshotSchema,
   remoteRelaySettingsInputSchema,
 } from '@pact/contracts'
@@ -159,6 +160,14 @@ export function registerRemoteControlIpcHandlers(
     }
   })
 
+  const unsubscribeHostCatalog =
+    router?.subscribeRemoteHostCatalog((catalogEvent) => {
+      const payload = remoteHostCatalogEventSchema.parse(catalogEvent)
+      for (const window of trust.trustedWindows()) {
+        window.webContents.send(IPC_CHANNELS.remoteHostCatalogChanged, payload)
+      }
+    }) ?? (() => undefined)
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlGetStatus)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlSaveRelay)
@@ -177,5 +186,6 @@ export function registerRemoteControlIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlSetSidebarOrder)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlReadHostCatalog)
     unsubscribe()
+    unsubscribeHostCatalog()
   }
 }

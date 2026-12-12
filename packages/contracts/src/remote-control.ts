@@ -326,6 +326,20 @@ export const remoteHostCatalogSnapshotSchema = z.strictObject({
 })
 export type RemoteHostCatalogSnapshot = z.infer<typeof remoteHostCatalogSnapshotSchema>
 
+export const remoteHostCatalogEventSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('session-patch'),
+    hostId: remoteDeviceIdSchema,
+    session: conversationPatchSchema.shape.session,
+  }),
+  z.strictObject({
+    kind: z.literal('catalog-push'),
+    hostId: remoteDeviceIdSchema,
+    event: sessionCatalogPushEventSchema,
+  }),
+])
+export type RemoteHostCatalogEvent = z.infer<typeof remoteHostCatalogEventSchema>
+
 export const remoteControlStatusSchema = z.strictObject({
   relayConfigured: z.boolean(),
   relayUrl: z.string().max(512).optional(),

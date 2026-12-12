@@ -1459,6 +1459,66 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     )
     controller.dispose()
 
+    // Regression: a send patch carrying comments.revision = N+1 AND resync.drafts = true MUST
+    // commit the new commentsRevision before syncing drafts, avoiding a stale expectedRevision=N CONFLICT.
+    const sendDraftsHarness = createHarness()
+    const sendSessionId = crypto.randomUUID()
+    const sendIncarnation = crypto.randomUUID()
+    const draftReadRevisions: Array<number | undefined> = []
+    sendDraftsHarness.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'messages') {
+        return {
+          ok: true,
+          value: createMessagePage(sendSessionId, sendIncarnation, 1),
+        }
+      }
+      if (input.scope === 'drafts') {
+        draftReadRevisions.push(input.expectedRevision)
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sendSessionId,
+            observation: { incarnation: sendIncarnation, sequence: 2 },
+            commentsRevision: input.expectedRevision ?? 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      throw new Error(`Unexpected scope ${input.scope}`)
+    })
+    const sendController = new ConversationProjectionController({
+      sessionId: sendSessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: sendDraftsHarness.onNotice,
+      onErrorNotice: sendDraftsHarness.onErrorNotice,
+      transport: sendDraftsHarness.transport,
+    })
+    sendController.startListening()
+    await sendController.loadInitial()
+    await vi.waitFor(() => expect(sendController.getSnapshot().draftsReadyRevision).toBe(0))
+    draftReadRevisions.length = 0
+
+    sendDraftsHarness.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sendSessionId,
+      observation: { incarnation: sendIncarnation, sequence: 2 },
+      session: createSession(sendSessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      comments: { revision: 1, upserts: [], removedIds: [] },
+      resync: { messages: false, drafts: true, activityRunIds: [] },
+    })
+
+    await vi.waitFor(() => expect(sendController.getSnapshot().draftsReadyRevision).toBe(1))
+    expect(draftReadRevisions).toEqual([1])
+    sendController.dispose()
+
     // Aborting uploadLargeConversationInput after window.pact is torn down must reject cleanly with cancel error.
     const beginGate =
       Promise.withResolvers<RpcResult<import('@pact/contracts').ConversationInputState>>()

@@ -12,6 +12,7 @@ import type {
   CollaborationSession,
   ConversationPatch,
   RuntimeAgentId,
+  SessionCatalogChange,
   SkillSelection,
 } from '@pact/contracts'
 
@@ -68,6 +69,8 @@ export function useConversation(
     ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
     waitForInterest?: (() => Promise<boolean>) | undefined
     onSessionRead?: ((session: CollaborationSession) => void) | undefined
+    onCatalogSessionPatch?: ((session: ConversationPatch['session']) => void) | undefined
+    onCatalogSessionRead?: ((change: SessionCatalogChange) => void) | undefined
     projectionActive?: boolean | undefined
   },
 ): ConversationFlow {
@@ -87,8 +90,12 @@ export function useConversation(
     onNotice,
     onErrorNotice,
     onSessionRead: hookOptions?.onSessionRead,
-    onCatalogSessionPatch: (session) => patchCatalogSession(queryClient, session),
-    onCatalogSessionRead: (change) => acceptSessionCatalogChange(queryClient, change),
+    onCatalogSessionPatch:
+      hookOptions?.onCatalogSessionPatch ??
+      ((session) => patchCatalogSession(queryClient, session)),
+    onCatalogSessionRead:
+      hookOptions?.onCatalogSessionRead ??
+      ((change) => acceptSessionCatalogChange(queryClient, change)),
     onAcknowledgePatch: (patch) => composerStore.acknowledgePatch(patch),
     // React settles query.data.header.receivedInputIds in its dedicated effect below so receipts
     // settle even while a background refetch is in flight or fails; pure TS callers still use
@@ -129,8 +136,12 @@ export function useConversation(
       onNotice,
       onErrorNotice,
       onSessionRead: hookOptions?.onSessionRead,
-      onCatalogSessionPatch: (session) => patchCatalogSession(queryClient, session),
-      onCatalogSessionRead: (change) => acceptSessionCatalogChange(queryClient, change),
+      onCatalogSessionPatch:
+        hookOptions?.onCatalogSessionPatch ??
+        ((session) => patchCatalogSession(queryClient, session)),
+      onCatalogSessionRead:
+        hookOptions?.onCatalogSessionRead ??
+        ((change) => acceptSessionCatalogChange(queryClient, change)),
       onAcknowledgePatch: (patch) => composerStore.acknowledgePatch(patch),
       onWindowCommitted: (next) => {
         const pending = composerStore.getPendingSubmission(next.view.sessionId)
@@ -155,6 +166,8 @@ export function useConversation(
     composerStore,
     disableAutoInterest,
     hookOptions?.ensureSessionInterest,
+    hookOptions?.onCatalogSessionPatch,
+    hookOptions?.onCatalogSessionRead,
     hookOptions?.onSessionRead,
     hookOptions?.waitForInterest,
     onErrorNotice,

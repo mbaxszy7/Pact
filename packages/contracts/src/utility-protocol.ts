@@ -9,6 +9,7 @@ import type {
   RemoteControlSasConfirmInput,
   RemoteControlSidebarOrderInput,
   RemoteControlStatus,
+  RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
   RemoteRelaySettingsInput,
 } from './remote-control.js'
@@ -2083,6 +2084,7 @@ export interface DesktopBridge {
   runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
   getRemoteControlStatus?(): Promise<RpcResult<RemoteControlStatus>>
   onRemoteControlChanged?(listener: (status: RemoteControlStatus) => void): () => void
+  onRemoteHostCatalogChanged?(listener: (event: RemoteHostCatalogEvent) => void): () => void
   saveRemoteRelaySettings?(input: RemoteRelaySettingsInput): Promise<RpcResult<RemoteControlStatus>>
   clearRemoteRelaySettings?(): Promise<RpcResult<RemoteControlStatus>>
   setRemoteHostEnabled?(

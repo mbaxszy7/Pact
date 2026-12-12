@@ -2700,4 +2700,87 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       },
     })
   })
+
+  it('readPage includes all concurrent active fan-out specialist runs and unsettled batch siblings before assistant messages exist', async () => {
+    const env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const leadRun = beginLeadRun(env.db, env.sessionId, 'Run 3 read-only checks in parallel')
+    const d1 = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: leadRun.userMessageId,
+      parentRunId: leadRun.id,
+      nativeCallId: 'sync-fan-1',
+      roleSlug: 'advisor',
+      goal: 'Inspect trace 1',
+      doneCriteria: 'Report trace 1',
+    })
+    const d2 = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: leadRun.userMessageId,
+      parentRunId: leadRun.id,
+      nativeCallId: 'sync-fan-2',
+      roleSlug: 'advisor',
+      goal: 'Inspect trace 2',
+      doneCriteria: 'Report trace 2',
+    })
+    const d3 = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: leadRun.userMessageId,
+      parentRunId: leadRun.id,
+      nativeCallId: 'sync-fan-3',
+      roleSlug: 'advisor',
+      goal: 'Inspect trace 3',
+      doneCriteria: 'Report trace 3',
+    })
+    if (!d1.ok || !d2.ok || !d3.ok) throw new Error('expected 3 delegations')
+    completeRun(env.db, env.sessionId, leadRun.id, 'claude', 'Dispatching 3 specialists.')
+    env.db.conversationRepository.reconcileLeadTurnDelegations(leadRun.id, {
+      planSubmitted: false,
+    })
+
+    const s1 = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const s2 = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: d2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!s1.ok || !s2.ok) throw new Error('expected s1 and s2 to start')
+
+    // Neither specialist has emitted an assistant message yet; readPage must still return BOTH active runs.
+    const twoRunningPage = env.db.conversationRepository.readPage({
+      sessionId: env.sessionId,
+      scope: 'messages',
+    })
+    if (twoRunningPage.scope !== 'messages') throw new Error('expected messages page')
+    const twoRunningIds = new Set(twoRunningPage.runs.map((run) => run.id))
+    expect(twoRunningIds.has(s1.run.id)).toBe(true)
+    expect(twoRunningIds.has(s2.run.id)).toBe(true)
+
+    // Add a 3rd concurrent specialist and settle s1 without writing an assistant message; all 3 batch runs stay present.
+    const s3 = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: d3.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!s3.ok) throw new Error('expected s3 to start')
+    env.db.conversationRepository.failRun(
+      s1.run.id,
+      'agent_process_crash',
+      'tool timeout before text',
+    )
+    env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      status: 'failed',
+    })
+
+    const threeBatchPage = env.db.conversationRepository.readPage({
+      sessionId: env.sessionId,
+      scope: 'messages',
+    })
+    if (threeBatchPage.scope !== 'messages') throw new Error('expected messages page')
+    const threeBatchIds = new Set(threeBatchPage.runs.map((run) => run.id))
+    expect(threeBatchIds.has(s1.run.id)).toBe(true)
+    expect(threeBatchIds.has(s2.run.id)).toBe(true)
+    expect(threeBatchIds.has(s3.run.id)).toBe(true)
+  })
 })

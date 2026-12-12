@@ -842,12 +842,6 @@ export class ConversationProjectionController {
   private applyPatchToProjection(patch: ConversationPatch): void {
     if (this.disposed || !this.projectionActive) return
     if (patch.sessionId !== this.sessionId) return
-    if (patch.resync?.drafts) {
-      this.draftsReadyRevision = undefined
-      this.draftReloadToken += 1
-      this.emit()
-      this.syncDraftsLoad()
-    }
     const current = this.window
     if (!current || current.view.sessionId !== patch.sessionId) {
       const pending = this.initialPatches
@@ -872,6 +866,10 @@ export class ConversationProjectionController {
       this.draftsReadyRevision === current.view.commentsRevision
     const merged = mergeConversationPatch(current, patch)
     if (merged.applied) {
+      if (patch.resync?.drafts) {
+        this.draftsReadyRevision = undefined
+        this.draftReloadToken += 1
+      }
       if (patch.comments) {
         this.draftLimitExceeded = false
         if (patch.resync?.drafts || merged.resyncMessages) {

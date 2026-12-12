@@ -38,6 +38,7 @@ import {
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   stripOversizedPatchRunFields,
   type AgentRun,
   type CollaborationDocument,
@@ -118,6 +119,7 @@ import { readDelegationBrief } from './role-delegation-queries.js'
 
 export { projectNativeContext, toRun }
 import {
+  activeRunStatuses,
   BODY_CHUNK_CHARS,
   BODY_INTERNAL_READ_BYTES,
   BODY_PREVIEW_CHARS,
@@ -1068,11 +1070,87 @@ export function readPage(
       repo.database,
       candidates.filter((row) => row.role === 'assistant').map((row) => row.id),
     )
-    const workLogSummaries = readWorkLogSummariesBatch(
-      repo.database,
-      input.sessionId,
-      candidateRunIds,
+    const activeSessionRuns = repo.database
+      .select(publicRunColumns)
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, input.sessionId),
+          isNull(agentRuns.forkSourceRunId),
+          ne(agentRuns.controlDisposition, 'abandoned'),
+          inArray(agentRuns.status, [...activeRunStatuses]),
+        ),
+      )
+      .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+      .limit(MAX_PARALLEL_READ_ONLY_FANOUT * 2)
+      .all()
+    const liveHeaderDelegations = (header.delegations ?? []).filter(
+      (entry) =>
+        entry.status === 'queued_on_turn' ||
+        entry.status === 'awaiting_approval' ||
+        entry.status === 'approved' ||
+        entry.status === 'running' ||
+        entry.clarification?.status === 'pending_lead' ||
+        entry.clarification?.status === 'pending_user' ||
+        (entry.resumeFailedAt != null && entry.resumeLeadRunId == null),
     )
+    const liveSupplementById = new Map(activeSessionRuns.map((run) => [run.id, run]))
+    const missingLiveDelegationRunIds = [
+      ...new Set(
+        liveHeaderDelegations.flatMap((entry) =>
+          entry.specialistRunId && !liveSupplementById.has(entry.specialistRunId)
+            ? [entry.specialistRunId]
+            : [],
+        ),
+      ),
+    ]
+    if (missingLiveDelegationRunIds.length > 0) {
+      const delegationRunRows = repo.database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, input.sessionId),
+            inArray(agentRuns.id, missingLiveDelegationRunIds),
+          ),
+        )
+        .all()
+      for (const runRow of delegationRunRows) liveSupplementById.set(runRow.id, runRow)
+    }
+    const liveFanoutBatchIds = [
+      ...new Set([
+        ...activeSessionRuns.flatMap((run) => (run.fanoutBatchId ? [run.fanoutBatchId] : [])),
+        ...liveHeaderDelegations.flatMap((entry) =>
+          entry.fanoutBatchId ? [entry.fanoutBatchId] : [],
+        ),
+      ]),
+    ].slice(0, MAX_PARALLEL_READ_ONLY_FANOUT)
+    if (liveFanoutBatchIds.length > 0) {
+      const batchSiblingRows = repo.database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, input.sessionId),
+            inArray(agentRuns.fanoutBatchId, liveFanoutBatchIds),
+            isNull(agentRuns.forkSourceRunId),
+            ne(agentRuns.controlDisposition, 'abandoned'),
+          ),
+        )
+        .orderBy(asc(agentRuns.createdAt), asc(sql`rowid`))
+        .limit(MAX_PARALLEL_READ_ONLY_FANOUT * 2)
+        .all()
+      for (const runRow of batchSiblingRows) {
+        if (!liveSupplementById.has(runRow.id)) liveSupplementById.set(runRow.id, runRow)
+      }
+    }
+    const liveSupplementRuns = [...liveSupplementById.values()].slice(
+      0,
+      MAX_PARALLEL_READ_ONLY_FANOUT * 2,
+    )
+    const workLogSummaries = readWorkLogSummariesBatch(repo.database, input.sessionId, [
+      ...new Set([...candidateRunIds, ...liveSupplementRuns.map((run) => run.id)]),
+    ])
     const candidatePreStartDelegations = readTerminalPreStartDelegationsForCandidates(
       repo.database,
       input.sessionId,
@@ -1101,6 +1179,11 @@ export function readPage(
     for (const candidate of candidates) {
       if (candidate.delegationId && !headerDelegationIds.has(candidate.delegationId)) {
         candidatePageDelegationIds.push(candidate.delegationId)
+      }
+    }
+    for (const runRow of liveSupplementRuns) {
+      if (runRow.delegationId && !headerDelegationIds.has(runRow.delegationId)) {
+        candidatePageDelegationIds.push(runRow.delegationId)
       }
     }
     const candidatePageDelegationsById = readDelegationSummariesByIds(
@@ -1304,6 +1387,36 @@ export function readPage(
         ),
       )
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
+    for (const liveRow of liveSupplementRuns) {
+      if (runIds.has(liveRow.id) || page.runs.length >= CONVERSATION_PAGE_ITEMS) continue
+      const summary = toRun(repo, liveRow, workLogSummaries)
+      delete summary.failureMessage
+      const previousPageDelegations = page.pageDelegations ? [...page.pageDelegations] : undefined
+      page.runs.push(summary)
+      let addedDelegationId: string | undefined
+      if (
+        liveRow.delegationId &&
+        !admittedPageDelegationIds.has(liveRow.delegationId) &&
+        (page.pageDelegations?.length ?? 0) < CONVERSATION_PAGE_ITEMS
+      ) {
+        const delegationSummary = candidatePageDelegationsById.get(liveRow.delegationId)
+        if (delegationSummary) {
+          page.pageDelegations = [...(page.pageDelegations ?? []), delegationSummary]
+          addedDelegationId = delegationSummary.id
+        }
+      }
+      if (!fitsPage(page)) {
+        page.runs.pop()
+        if (previousPageDelegations) {
+          page.pageDelegations = previousPageDelegations
+        } else {
+          delete page.pageDelegations
+        }
+        continue
+      }
+      runIds.add(liveRow.id)
+      if (addedDelegationId) admittedPageDelegationIds.add(addedDelegationId)
+    }
     attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsPage)
     if (target && input.includeHistoricalSource && !target.visible) page.hasNewer = true
     return page

@@ -797,6 +797,79 @@ describe('Conversation interest IPC owner', () => {
       drafts: false,
       activityRunIds: [],
     })
+
+    // Hidden window stripping delegations or active specialist runs must also set resync.messages=true
+    sender.send.mockClear()
+    const delegationPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [
+        {
+          id: randomUUID(),
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex' as const,
+          roleId: 'builtin:advisor',
+          roleSlug: 'advisor',
+          roleDisplayName: 'Advisor',
+          roleCapability: 'read_only' as const,
+          rolePersistence: 'ephemeral_cold' as const,
+          turnWriteAccess: 'read_only' as const,
+          status: 'running' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+      delegations: [
+        {
+          id: randomUUID(),
+          sessionId,
+          rootUserMessageId: randomUUID(),
+          parentRunId: randomUUID(),
+          turnSequenceOrdinal: 1,
+          targetRoleId: 'builtin:advisor',
+          targetRoleSlug: 'advisor',
+          targetRoleDisplayName: 'Advisor',
+          targetRoleRevision: 1,
+          targetAgentId: 'codex' as const,
+          capability: 'read_only' as const,
+          turnWriteAccess: 'read_only' as const,
+          status: 'running' as const,
+          goal: 'Inspect traces',
+          doneCriteria: 'Report causes',
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    }
+    f.publish(delegationPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentDelegation = sender.send.mock.calls[0]![1]
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'delegations')
+        : null,
+    ).toBeUndefined()
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'runs')
+        : null,
+    ).toEqual([])
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'resync')
+        : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
   })
 
   it('validates conversationResolveLeadHandoff behind trusted main-frame access and releases it on dispose', async () => {

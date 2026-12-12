@@ -1183,4 +1183,175 @@ describe('Conversation resident window', () => {
       expect(pruned.activitySegments[activitySegmentKey(run.id, 0)]).toBeDefined()
     }
   })
+
+  it('retains all concurrent active fan-out specialist runs across windowFromPage, incremental patches, activity deltas, gaps, and page resyncs', () => {
+    const user = message(0)
+    const leadRunId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+    const run1Id = crypto.randomUUID()
+    const run2Id = crypto.randomUUID()
+    const run3Id = crypto.randomUUID()
+    const run4Id = crypto.randomUUID()
+    const del1Id = crypto.randomUUID()
+    const del2Id = crypto.randomUUID()
+    const del3Id = crypto.randomUUID()
+
+    const makeSpecRun = (
+      id: string,
+      delegationId: string,
+      status: 'running' | 'completed' = 'running',
+    ): AgentRun => ({
+      id,
+      sessionId,
+      userMessageId: user.id,
+      agentId: 'codex',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      roleDisplayName: 'Advisor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      delegationId,
+      fanoutBatchId: batchId,
+      status,
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: 'gpt-5.3-codex',
+      effort: 'high',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+
+    const makeDel = (
+      id: string,
+      specialistRunId: string,
+      ordinal: number,
+      status: 'running' | 'completed' = 'running',
+    ) => ({
+      id,
+      sessionId,
+      rootUserMessageId: user.id,
+      parentRunId: leadRunId,
+      fanoutBatchId: batchId,
+      turnSequenceOrdinal: ordinal,
+      targetRoleId: 'builtin:advisor',
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex' as const,
+      capability: 'read_only' as const,
+      turnWriteAccess: 'read_only' as const,
+      contextMode: 'clean_brief' as const,
+      status,
+      goal: `Check target ${ordinal}`,
+      doneCriteria: 'Report findings',
+      specialistRunId,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+
+    const run1 = makeSpecRun(run1Id, del1Id, 'running')
+    const run2 = makeSpecRun(run2Id, del2Id, 'running')
+    const del1 = makeDel(del1Id, run1Id, 1, 'running')
+    const del2 = makeDel(del2Id, run2Id, 2, 'running')
+
+    // 1. Initial page with 2 active fan-out runs (no assistant messages yet): windowFromPage + boundRunArtifacts keep BOTH.
+    const initialPage = page([user], { observationSequence: 1 })
+    initialPage.runs = [run1, run2]
+    initialPage.header.latestRun = run2
+    initialPage.header.delegations = [del1, del2]
+    const initialWindow = windowFromPage(initialPage)
+    expect(initialWindow.view.runs.map((r) => r.id).toSorted()).toEqual([run1Id, run2Id].toSorted())
+
+    // 2. Patch 2 adds a 3rd specialist run (patch.runs only carries the new run): run1 and run2 MUST NOT be evicted!
+    const run3 = makeSpecRun(run3Id, del3Id, 'running')
+    const del3 = makeDel(del3Id, run3Id, 3, 'running')
+    const afterThird = mergeConversationPatch(initialWindow, {
+      ...patch(2),
+      runs: [run3],
+      latestRunId: run3Id,
+      delegations: [del1, del2, del3],
+    }).window
+    expect(afterThird.view.runs.map((r) => r.id).toSorted()).toEqual(
+      [run1Id, run2Id, run3Id].toSorted(),
+    )
+
+    // 3. Streaming activity delta for run1 is admitted because run1 was retained in view.runs.
+    const act1Id = crypto.randomUUID()
+    const afterAct1 = mergeConversationPatch(afterThird, {
+      ...patch(3),
+      runs: [],
+      activities: [
+        {
+          mode: 'replace',
+          activity: {
+            id: act1Id,
+            sessionId,
+            runId: run1Id,
+            agentId: 'codex',
+            nativeId: 'call-1',
+            kind: 'tool',
+            toolName: 'read_file',
+            title: 'Reading trace 1',
+            status: 'running',
+            sequence: 1,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            detailRevision: 1,
+          },
+          detail: 'Reading trace 1',
+          detailBytes: 15,
+        },
+      ],
+    }).window
+    expect(afterAct1.view.activities.some((a) => a.id === act1Id && a.runId === run1Id)).toBe(true)
+
+    // 4. Even if run1 completes with no message while run2/run3 are still active, run1 remains in the batch.
+    const run1Done = makeSpecRun(run1Id, del1Id, 'completed')
+    const del1Done = makeDel(del1Id, run1Id, 1, 'completed')
+    const afterRun1Done = mergeConversationPatch(afterAct1, {
+      ...patch(4),
+      runs: [run1Done],
+      latestRunId: run3Id,
+      delegations: [del1Done, del2, del3],
+    }).window
+    expect(afterRun1Done.view.runs.map((r) => r.id).toSorted()).toEqual(
+      [run1Id, run2Id, run3Id].toSorted(),
+    )
+
+    // 5. A sequence gap carrying a 4th active run retains run4 immediately and triggers resyncMessages.
+    const del4Id = crypto.randomUUID()
+    const run4 = makeSpecRun(run4Id, del4Id, 'running')
+    const del4 = makeDel(del4Id, run4Id, 4, 'running')
+    const gapMerged = mergeConversationPatch(afterRun1Done, {
+      ...patch(7),
+      runs: [run4],
+      latestRunId: run4Id,
+      delegations: [del1Done, del2, del3, del4],
+    })
+    expect(gapMerged.resyncMessages).toBe(true)
+    expect(gapMerged.window.view.runs.map((r) => r.id).toSorted()).toEqual(
+      [run1Id, run2Id, run3Id, run4Id].toSorted(),
+    )
+
+    // 6. Resync page merge retains all 4 fan-out runs (and a stale older page does not evict newer live runs).
+    const stalePage = page([user], { observationSequence: 5 })
+    stalePage.runs = [run1Done, run2]
+    stalePage.header.latestRun = run2
+    stalePage.header.delegations = [del1Done, del2]
+    const afterStaleResync = mergeMessagePage(gapMerged.window, stalePage, 'around')
+    expect(afterStaleResync.view.runs.map((r) => r.id).toSorted()).toEqual(
+      [run1Id, run2Id, run3Id, run4Id].toSorted(),
+    )
+
+    const freshPage = page([user], { observationSequence: 8 })
+    freshPage.runs = [run1Done, run2, run3, run4]
+    freshPage.header.latestRun = run4
+    freshPage.header.delegations = [del1Done, del2, del3, del4]
+    const afterFreshResync = mergeMessagePage(afterStaleResync, freshPage, 'around')
+    expect(afterFreshResync.view.runs.map((r) => r.id).toSorted()).toEqual(
+      [run1Id, run2Id, run3Id, run4Id].toSorted(),
+    )
+  })
 })
