@@ -12,6 +12,7 @@ import {
   collaborationTaskSchema,
   CONVERSATION_PATCH_TEXT_BYTES,
   counterpartAgent,
+  crossSessionTargetExceedsSourcePrivilege,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
@@ -19,7 +20,6 @@ import {
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
-  permissionModePrivilegeRank,
   terminalAttachmentSnapshotsSchema,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
@@ -75,6 +75,7 @@ import {
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata, toMessageRoute } from './helpers.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
+import { clearStaleDelegationResumeFailuresTx } from './role-delegation-resume-queries.js'
 import {
   activeRunStatuses,
   HANDOFF_SOURCE_IDS_BYTES,
@@ -703,12 +704,19 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               return { model: revRow.leadModel, effort: revRow.leadEffort }
             })()
           : undefined
+      const isAskOnlyReceived = receivedMeta?.replyIntentBasis?.kind === 'ask_only'
+      const isStrictFrozenRun =
+        (session.parentSessionId !== null && runTurnWriteAccess === 'read_only') ||
+        Boolean(
+          input.collaboration &&
+          (isAskOnlyReceived ||
+            !['implement', 'repair', 'collaborate'].includes(input.collaboration.stage)),
+        )
       const resolvedRunSettings = legacyPendingOrigRun
         ? {
-            permissionMode:
-              runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
-                ? ('ask' as const)
-                : legacyPendingOrigRun.permissionMode,
+            permissionMode: isStrictFrozenRun
+              ? ('ask' as const)
+              : legacyPendingOrigRun.permissionMode,
             speed: legacyPendingOrigRun.speed ?? ('native' as const),
           }
         : (() => {
@@ -719,10 +727,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
               runRoleId,
             )
             return {
-              permissionMode:
-                runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only'
-                  ? ('ask' as const)
-                  : resolved.permissionMode,
+              permissionMode: isStrictFrozenRun ? ('ask' as const) : resolved.permissionMode,
               speed: resolved.speed,
             }
           })()
@@ -743,15 +748,15 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             .get(),
         )
         if (!hasManualResume) {
-          const sourceRank = permissionModePrivilegeRank(
-            effectiveOriginCrossSession.sourcePermissionMode,
-            effectiveOriginCrossSession.sourceReadOnly === true,
-          )
-          const targetRank = permissionModePrivilegeRank(
-            resolvedRunSettings.permissionMode ?? 'ask',
-            runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only',
-          )
-          if (targetRank > sourceRank) {
+          if (
+            crossSessionTargetExceedsSourcePrivilege({
+              sourceMode: effectiveOriginCrossSession.sourcePermissionMode,
+              sourceReadOnly: effectiveOriginCrossSession.sourceReadOnly === true,
+              targetMode: resolvedRunSettings.permissionMode ?? 'ask',
+              targetReadOnly:
+                runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only',
+            })
+          ) {
             throw new RunOperationConflictError(
               'Received from a lower-permission session. Resume in this session when ready.',
             )
@@ -761,6 +766,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       supersededHandoffRunIds = input.leadHandoffRunId
         ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
         : supersedePendingLeadHandoffProposalsTx(transaction, input.sessionId)
+      clearStaleDelegationResumeFailuresTx(transaction, input.sessionId, createdAt)
       transaction
         .insert(agentRuns)
         .values({
@@ -1118,12 +1124,18 @@ export function beginRoutedContinuation(
       input.turnWriteAccess === 'read_only' || continuationCapability === 'read_only'
         ? 'read_only'
         : (input.turnWriteAccess ?? 'write')
+    const continuationSession = transaction
+      .select({ parentSessionId: sessions.parentSessionId })
+      .from(sessions)
+      .where(eq(sessions.id, input.sessionId))
+      .get()
     const continuationSettings = repo.runSettingsAt(
       input.sessionId,
       input.agentId,
       input.settingsRevision,
       continuationRoleId,
     )
+    clearStaleDelegationResumeFailuresTx(transaction, input.sessionId, createdAt)
     transaction
       .insert(agentRuns)
       .values({
@@ -1150,7 +1162,7 @@ export function beginRoutedContinuation(
         attemptCount: 1,
         settingsRevision: input.settingsRevision,
         permissionMode:
-          continuationCapability === 'read_only' || continuationWriteAccess === 'read_only'
+          continuationSession?.parentSessionId !== null && continuationWriteAccess === 'read_only'
             ? 'ask'
             : continuationSettings.permissionMode,
         speed: continuationSettings.speed,

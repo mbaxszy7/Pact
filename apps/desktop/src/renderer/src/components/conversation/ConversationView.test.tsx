@@ -5431,4 +5431,198 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(leadArticle?.closest('li')?.dataset.pactTurnKey).toBeUndefined()
     expect(advisorArticle?.closest('li')?.dataset.pactTurnKey).toBeUndefined()
   })
+
+  it('unifies concurrent native permission and clarification into the 1/N Composer Pending Dock with @role crest and renders single-specialist resume recovery', async () => {
+    window.pact = Object.assign(window.pact ?? {}, {
+      readNativeInput: vi.fn<DesktopBridge['readNativeInput']>(async () => ({
+        ok: true,
+        value: {
+          kind: 'approval',
+          title: 'Run trace fetch',
+          detail: 'python jk.py download-trace --build 57',
+          actions: [
+            { id: 'allow', kind: 'allow', label: 'Allow once' },
+            { id: 'deny', kind: 'decline', label: 'Deny' },
+          ],
+        },
+      })),
+    })
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = base.session.createdAt
+    const userMessageId = crypto.randomUUID()
+    const leadRunId = crypto.randomUUID()
+    const triageRunId = crypto.randomUUID()
+    const singleRunId = crypto.randomUUID()
+    const triageRoleId = crypto.randomUUID()
+    const clarDelId = crypto.randomUUID()
+    const singleDelId = crypto.randomUUID()
+    const onRespondRoleDelegation = vi
+      .fn<NonNullable<ComponentProps<typeof ConversationView>['onRespondRoleDelegation']>>()
+      .mockResolvedValue(true)
+
+    base.onRespondRoleDelegation = onRespondRoleDelegation
+    base.snapshot!.messages = [
+      {
+        id: userMessageId,
+        sessionId,
+        role: 'user',
+        content: 'Triage and check patch',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId: singleRunId,
+        role: 'assistant',
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Chief Advisor',
+        roleCapability: 'read_only',
+        delegationId: singleDelId,
+        content: 'Audit done.\n<pact_outcome status="partial" reason="edge case"/>',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: triageRunId,
+        sessionId,
+        userMessageId,
+        agentId: 'agy',
+        roleId: triageRoleId,
+        roleSlug: 'triage',
+        roleDisplayName: 'Trace Triage',
+        roleCapability: 'read_only',
+        status: 'running',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: singleRunId,
+        sessionId,
+        userMessageId,
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: BUILTIN_ADVISOR_SLUG,
+        roleDisplayName: 'Chief Advisor',
+        roleCapability: 'read_only',
+        delegationId: singleDelId,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.pendingNativeInteractions = [
+      {
+        agentId: 'agy',
+        roleId: triageRoleId,
+        roleSlug: 'triage',
+        roleDisplayName: 'Trace Triage',
+        bindingGeneration: 1,
+        request: {
+          id: 'perm-1',
+          operationId: triageRunId,
+          kind: 'approval',
+          title: 'Run trace fetch',
+          detail: 'python jk.py download-trace --build 57',
+          createdAt,
+        },
+      },
+    ]
+    base.snapshot!.delegations = [
+      {
+        id: clarDelId,
+        sessionId,
+        rootUserMessageId: userMessageId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 1,
+        targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        targetRoleSlug: BUILTIN_ADVISOR_SLUG,
+        targetRoleDisplayName: 'Chief Advisor',
+        targetRoleRevision: 1,
+        targetAgentId: 'codex',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        status: 'awaiting_approval',
+        goal: 'Check startup order',
+        doneCriteria: 'Return findings',
+        clarification: {
+          status: 'pending_user',
+          question: 'Include popup handoff?',
+        },
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: singleDelId,
+        sessionId,
+        rootUserMessageId: userMessageId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 2,
+        targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+        targetRoleSlug: BUILTIN_ADVISOR_SLUG,
+        targetRoleDisplayName: 'Chief Advisor',
+        targetRoleRevision: 1,
+        targetAgentId: 'codex',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        status: 'completed',
+        outcomeKind: 'partial',
+        specialistRunId: singleRunId,
+        goal: 'Review init barrier patch',
+        doneCriteria: 'Done',
+        declineReason: 'loop_breaker_paused',
+        resumeFailedAt: createdAt,
+        resumeFailureReason: 'Loop breaker paused automatic Lead resumption.',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} planPanelExpanded />)
+    const dock = view.container.querySelector<HTMLElement>('[data-pact-unified-pending-dock]')
+    expect(dock).not.toBeNull()
+    expect(dock?.querySelector('[data-pact-dock-counter]')?.textContent).toContain('1 / 2')
+
+    // Active item 1: @triage native permission preserving immutable E2E region aria-label
+    const permCard = within(dock!).getByRole('region', {
+      name: 'Antigravity permission request',
+    })
+    expect(permCard.textContent).toContain('@triage')
+    expect(permCard.textContent).toContain('Antigravity needs approval')
+
+    // Switch to item 2: @advisor clarification MUST remain visible even when planPanelExpanded is true!
+    fireEvent.click(dock!.querySelector('[data-pact-dock-next]')!)
+    expect(dock?.querySelector('[data-pact-dock-counter]')?.textContent).toContain('2 / 2')
+    expect(dock?.textContent).toContain('Include popup handoff?')
+
+    // Single-specialist row strips <pact_outcome/> and exposes Resume Lead recovery bar
+    expect(view.container.textContent).not.toContain('<pact_outcome')
+    const retryBtn = view.container.querySelector<HTMLButtonElement>(
+      `[data-pact-retry-resume="${singleDelId}"]`,
+    )
+    expect(retryBtn).not.toBeNull()
+    fireEvent.click(retryBtn!)
+    await waitFor(() => {
+      expect(onRespondRoleDelegation).toHaveBeenCalledWith(singleDelId, 'retry_resume')
+    })
+  })
 })

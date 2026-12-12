@@ -143,6 +143,7 @@ import {
   type SessionMarkReadInput,
   type SessionMembership,
   type SessionMembershipInput,
+  type RuntimePreparationInvalidatedEvent,
   type SessionCatalogPushEvent,
   type SessionNotificationEvent,
   type SessionUsageGetInput,
@@ -512,6 +513,9 @@ export interface UtilityProcessClient {
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
   subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
   subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
+  subscribeRuntimePreparationInvalidated?(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
   readProjectImage(
     input: ProjectImageReadInput,
@@ -704,6 +708,11 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
   subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
     return this.transport.subscribeSessionCatalogPush(listener)
+  }
+  subscribeRuntimePreparationInvalidated(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void {
+    return this.transport.subscribeRuntimePreparationInvalidated(listener)
   }
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
     return this.transport.subscribeTerminalOutput(listener)

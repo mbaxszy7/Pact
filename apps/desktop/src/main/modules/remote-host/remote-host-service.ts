@@ -16,6 +16,7 @@ import type {
   RemoteRelayErrorCode,
   RemoteRelaySettingsInput,
   RpcResult,
+  RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
 import type { Spake2ClientSession } from '@pact/remote-relay/crypto'
@@ -159,6 +160,9 @@ interface ActivePeerSession {
   readonly activeImagePrefetches: Set<string>
   confirmed: boolean
   unconfirmedTimer?: ReturnType<typeof setTimeout> | undefined
+  pendingReadinessInvalidation?: RuntimePreparationInvalidatedEvent['agentId'] | 'all' | undefined
+  readinessRetryTimer?: ReturnType<typeof setTimeout> | undefined
+  readinessRetryAttempts?: number | undefined
   inFlightRpcs: number
   nextStreamId: number
   latencyMs?: number | undefined
@@ -229,6 +233,7 @@ export class RemoteHostService {
   private activeHostContext: RemoteActiveHostContext
   private unsubscribeConversation: (() => void) | undefined
   private unsubscribeCatalogPush: (() => void) | undefined
+  private unsubscribeRuntimePrepInvalidated: (() => void) | undefined
   private disposed = false
 
   constructor(options: RemoteHostServiceOptions) {
@@ -274,9 +279,16 @@ export class RemoteHostService {
     this.unsubscribeConversation = this.utilityClient.subscribeConversation((patch, progress) => {
       this.broadcastConversationPatch(patch, progress)
     })
-    this.unsubscribeCatalogPush = this.utilityClient.subscribeSessionCatalogPush?.((event) => {
+    const rawCatalogUnsub = this.utilityClient.subscribeSessionCatalogPush?.((event) => {
       this.broadcastSessionCatalogPush(event)
     })
+    this.unsubscribeCatalogPush =
+      typeof rawCatalogUnsub === 'function' ? rawCatalogUnsub : undefined
+    const rawPrepUnsub = this.utilityClient.subscribeRuntimePreparationInvalidated?.((event) => {
+      this.broadcastRuntimePreparationInvalidated(event)
+    })
+    this.unsubscribeRuntimePrepInvalidated =
+      typeof rawPrepUnsub === 'function' ? rawPrepUnsub : undefined
 
     if (snap.relayUrl && snap.hostEnabled) {
       this.connectHostRelay()
@@ -1144,6 +1156,8 @@ export class RemoteHostService {
     this.unsubscribeConversation = undefined
     this.unsubscribeCatalogPush?.()
     this.unsubscribeCatalogPush = undefined
+    this.unsubscribeRuntimePrepInvalidated?.()
+    this.unsubscribeRuntimePrepInvalidated = undefined
     this.cancelPairingInternal(false)
     this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
@@ -1852,9 +1866,11 @@ export class RemoteHostService {
     const msg = parsed.data
     if (msg.kind === 'session.ping') {
       this.sendEncryptedToPeer(peerId, { kind: 'session.pong', sentAtMs: msg.sentAtMs })
+      this.flushPendingReadinessInvalidation(peer)
       return
     }
     if (msg.kind === 'rpc.request') {
+      this.flushPendingReadinessInvalidation(peer)
       void this.handleEncryptedRpcRequest(peer, msg.requestId, msg.method, msg.payload)
     }
   }
@@ -1880,6 +1896,9 @@ export class RemoteHostService {
     method: string,
     payload: Record<string, unknown> | undefined,
   ): Promise<void> {
+    // Reject immediately if a preceding readiness flush or teardown already detached this peer
+    // so a torn-down connection owner can never re-admit new RPCs or Usage/input resources.
+    if (this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
     if (peer.inFlightRpcs >= MAX_CONCURRENT_PEER_RPCS) {
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',
@@ -1950,6 +1969,7 @@ export class RemoteHostService {
       msg.kind === 'push.conversation_patch' ||
       msg.kind === 'push.conversation_patch_batch' ||
       msg.kind === 'push.session_catalog' ||
+      msg.kind === 'push.runtime_preparation_invalidated' ||
       msg.kind === 'push.image_prefetch_chunk'
     if (isPush && (this.hostWs.bufferedAmount ?? 0) >= REMOTE_OUTBOUND_BUFFER_MAX_BYTES) {
       return false
@@ -1993,6 +2013,86 @@ export class RemoteHostService {
       if (!peer.confirmed) continue
       this.sendEncryptedToPeer(peer.peerId, { kind: 'push.session_catalog', event })
     }
+  }
+
+  private broadcastRuntimePreparationInvalidated(event: RuntimePreparationInvalidatedEvent): void {
+    if (this.peers.size === 0) return
+    // Forward only the minimal `{ agentId? }` signal — never host paths or diagnostics.
+    const sanitized: RuntimePreparationInvalidatedEvent = event.agentId
+      ? { agentId: event.agentId }
+      : {}
+    for (const peer of this.peers.values()) {
+      if (!peer.confirmed) continue
+      this.deliverOrQueueReadinessInvalidation(peer, sanitized, false)
+    }
+  }
+
+  private flushPendingReadinessInvalidation(peer: ActivePeerSession): void {
+    const pending = peer.pendingReadinessInvalidation
+    if (pending === undefined || this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
+    this.deliverOrQueueReadinessInvalidation(
+      peer,
+      pending === 'all' ? {} : { agentId: pending },
+      false,
+    )
+  }
+
+  private deliverOrQueueReadinessInvalidation(
+    peer: ActivePeerSession,
+    event: RuntimePreparationInvalidatedEvent,
+    isRetry: boolean,
+  ): void {
+    if (this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
+    // Merge FIRST with any previously queued invalidation so a newer single-agent event can never
+    // silently drop an earlier queued invalidation for a different agent.
+    const incoming: RuntimePreparationInvalidatedEvent['agentId'] | 'all' = event.agentId ?? 'all'
+    const merged: RuntimePreparationInvalidatedEvent['agentId'] | 'all' =
+      peer.pendingReadinessInvalidation === undefined
+        ? incoming
+        : peer.pendingReadinessInvalidation === incoming
+          ? incoming
+          : 'all'
+    peer.pendingReadinessInvalidation = merged
+    const sent = this.sendEncryptedToPeer(peer.peerId, {
+      kind: 'push.runtime_preparation_invalidated',
+      event: merged === 'all' ? {} : { agentId: merged },
+    })
+    if (sent) {
+      peer.pendingReadinessInvalidation = undefined
+      peer.readinessRetryAttempts = 0
+      if (peer.readinessRetryTimer) {
+        clearTimeout(peer.readinessRetryTimer)
+        peer.readinessRetryTimer = undefined
+      }
+      return
+    }
+    // Peer may have been torn down by sendEncryptedToPeer on protocol/socket failure.
+    if (this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
+    const attempts = isRetry
+      ? (peer.readinessRetryAttempts ?? 0) + 1
+      : (peer.readinessRetryAttempts ?? 0)
+    peer.readinessRetryAttempts = attempts
+    // Bounded backoff: 10 fast 500ms retries (5s), then up to 11 slow 5s retries (~60s total).
+    // If backpressure stays wedged past 60s, cleanly disconnect the peer so client reconnect triggers full resync.
+    if (attempts >= 21) {
+      this.sendHostWs({ type: 'relay.disconnect_peer', peerId: peer.peerId, reason: 'timeout' })
+      this.teardownPeer(peer.peerId)
+      this.emitStatus()
+      return
+    }
+    if (peer.readinessRetryTimer) return
+    const delayMs = attempts < 10 ? 500 : 5_000
+    peer.readinessRetryTimer = setTimeout(() => {
+      peer.readinessRetryTimer = undefined
+      const pending = peer.pendingReadinessInvalidation
+      if (!pending || this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
+      this.deliverOrQueueReadinessInvalidation(
+        peer,
+        pending === 'all' ? {} : { agentId: pending },
+        true,
+      )
+    }, delayMs)
+    peer.readinessRetryTimer.unref?.()
   }
 
   /**
@@ -2100,6 +2200,11 @@ export class RemoteHostService {
       clearTimeout(peer.unconfirmedTimer)
       peer.unconfirmedTimer = undefined
     }
+    if (peer.readinessRetryTimer) {
+      clearTimeout(peer.readinessRetryTimer)
+      peer.readinessRetryTimer = undefined
+    }
+    peer.pendingReadinessInvalidation = undefined
     peer.activeImagePrefetches.clear()
     peer.coalescer.dispose()
     peer.reassembler.clear()

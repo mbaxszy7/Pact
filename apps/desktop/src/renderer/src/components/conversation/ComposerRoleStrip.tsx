@@ -2,13 +2,18 @@ import { ChevronDown, Pencil } from 'lucide-react'
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
+  agentDisplayName,
+  isConfirmedHardRuntimeFailure,
   LEAD_ROLE_ID,
   type RoleCapability,
   type RuntimeAgentId,
+  type RuntimeAgentReadiness,
+  type RuntimePreparation,
   type SessionSettings,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { runtimeReadinessUnavailableReason } from '../runtime-preparation/RuntimePreparationView'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
 export interface ComposerRoleSummary {
@@ -68,6 +73,7 @@ export function buildComposerRoleSummaries(
 export function ComposerRoleStrip({
   sessionId,
   settings,
+  runtimePreparation,
   disabled,
   insertDisabled,
   visible = true,
@@ -76,6 +82,7 @@ export function ComposerRoleStrip({
 }: {
   sessionId: string
   settings: SessionSettings
+  runtimePreparation?: RuntimePreparation | undefined
   disabled?: boolean | undefined
   insertDisabled?: boolean | undefined
   visible?: boolean | undefined
@@ -87,6 +94,13 @@ export function ComposerRoleStrip({
   const anchorName = `--roster-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'session'}`
   const popoverRef = useRef<HTMLDivElement>(null)
   const [popoverOpen, setPopoverOpen] = useState(false)
+  const readinessByAgent = useMemo(
+    () =>
+      new Map<RuntimeAgentId, RuntimeAgentReadiness>(
+        runtimePreparation?.agents.map((agent) => [agent.agentId, agent]) ?? [],
+      ),
+    [runtimePreparation],
+  )
 
   const roles = useMemo(
     () =>
@@ -208,6 +222,23 @@ export function ComposerRoleStrip({
             const modelMeta = role.effortLabel
               ? `${role.cliShort} · ${role.modelLabel} · ${role.effortLabel}`
               : `${role.cliShort} · ${role.modelLabel}`
+            const agentReadiness = readinessByAgent.get(role.agentId)
+            const hasHardFailure = Boolean(
+              agentReadiness && isConfirmedHardRuntimeFailure(agentReadiness),
+            )
+            const hardFailureReason = hasHardFailure
+              ? runtimeReadinessUnavailableReason(agentReadiness, t)
+              : undefined
+            const dotClass = hasHardFailure
+              ? 'bg-status-warning ring-2 ring-status-warning-muted'
+              : speakerDotClass(role.agentId)
+            const dotTitle =
+              hasHardFailure && hardFailureReason
+                ? t('onboarding.degraded.role_hard_failure', {
+                    agent: agentDisplayName(role.agentId),
+                    reason: hardFailureReason,
+                  })
+                : undefined
 
             if (role.slug && canInsertRole && onInsertRoleMention) {
               const slug = role.slug
@@ -217,7 +248,9 @@ export function ComposerRoleStrip({
                   type="button"
                   data-pact-role-roster-row={role.id}
                   data-pact-role-roster-insert={slug}
+                  data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
                   aria-label={t('conversation.composer.roster_insert_role_aria', { slug })}
+                  title={dotTitle}
                   onClick={() => {
                     hidePopoverSafely(popoverRef.current)
                     onInsertRoleMention(slug)
@@ -227,7 +260,7 @@ export function ComposerRoleStrip({
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span
                       aria-hidden="true"
-                      className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
+                      className={`size-1.5 shrink-0 rounded-full ${dotClass}`}
                     />
                     <span className="truncate font-medium text-primary">{role.label}</span>
                     {capabilityLabel ? (
@@ -236,8 +269,13 @@ export function ComposerRoleStrip({
                       </span>
                     ) : null}
                   </span>
-                  <span className="min-w-0 truncate text-right text-tertiary" title={modelMeta}>
-                    {modelMeta}
+                  <span
+                    className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
+                    title={dotTitle ?? modelMeta}
+                  >
+                    {hasHardFailure && hardFailureReason
+                      ? `${role.cliShort} · ${hardFailureReason}`
+                      : modelMeta}
                   </span>
                 </button>
               )
@@ -247,12 +285,14 @@ export function ComposerRoleStrip({
               <div
                 key={role.id}
                 data-pact-role-roster-row={role.id}
+                data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
+                title={dotTitle}
                 className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5"
               >
                 <span className="flex min-w-0 items-center gap-1.5">
                   <span
                     aria-hidden="true"
-                    className={`size-1.5 shrink-0 rounded-full ${speakerDotClass(role.agentId)}`}
+                    className={`size-1.5 shrink-0 rounded-full ${dotClass}`}
                   />
                   <span className="truncate font-medium text-primary">{role.label}</span>
                   {capabilityLabel ? (
@@ -261,8 +301,13 @@ export function ComposerRoleStrip({
                     </span>
                   ) : null}
                 </span>
-                <span className="min-w-0 truncate text-right text-tertiary" title={modelMeta}>
-                  {modelMeta}
+                <span
+                  className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
+                  title={dotTitle ?? modelMeta}
+                >
+                  {hasHardFailure && hardFailureReason
+                    ? `${role.cliShort} · ${hardFailureReason}`
+                    : modelMeta}
                 </span>
               </div>
             )

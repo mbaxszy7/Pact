@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
   resolveConfiguredAgents,
@@ -28,6 +28,7 @@ import { foundationQueryKeys, projectCatalogQueryKeys, unwrapRpcResult } from '.
 export interface RuntimePreparationFlow {
   appInfo: AppInfo | undefined
   preparation: RuntimePreparation | undefined
+  localPreparation: RuntimePreparation | undefined
   workspaceBootstrapped: boolean
   loading: boolean
   preparationError: string | undefined
@@ -47,23 +48,44 @@ export interface RuntimePreparationFlow {
 }
 
 export function useRuntimePreparationFlow({
-  documentVisible,
   settingsPage,
   activeHostKey = 'local',
+  hostResolved = true,
+  getFocusRelevantAgents,
 }: {
-  documentVisible: boolean
   settingsPage: SettingsPage
   activeHostKey?: string | undefined
+  hostResolved?: boolean | undefined
+  getFocusRelevantAgents?: (() => readonly RuntimeAgentId[] | undefined) | undefined
 }): RuntimePreparationFlow {
   const queryClient = useQueryClient()
   const [isRuntimePreparationOpen, setIsRuntimePreparationOpen] = useState(false)
   const [showFirstUseDefaults, setShowFirstUseDefaults] = useState(false)
   const [choosingAgent, setChoosingAgent] = useState<RuntimeAgentId | undefined>()
   const forceNextRuntimeRefreshRef = useRef(false)
+  const pendingFocusScopeRef = useRef<readonly RuntimeAgentId[] | undefined>(undefined)
+  const lastHostKeyRef = useRef(activeHostKey)
+  const hostEpochRef = useRef(0)
+  useLayoutEffect(() => {
+    if (lastHostKeyRef.current !== activeHostKey) {
+      lastHostKeyRef.current = activeHostKey
+      hostEpochRef.current += 1
+      forceNextRuntimeRefreshRef.current = false
+      pendingFocusScopeRef.current = undefined
+    }
+  }, [activeHostKey])
+  const getFocusRelevantAgentsRef = useRef(getFocusRelevantAgents)
+  useEffect(() => {
+    getFocusRelevantAgentsRef.current = getFocusRelevantAgents
+  }, [getFocusRelevantAgents])
   const isRemoteHost = activeHostKey !== 'local'
-  const runtimePreparationQueryKey = isRemoteHost
-    ? ([...foundationQueryKeys.runtimePreparation, activeHostKey] as const)
-    : foundationQueryKeys.runtimePreparation
+  const runtimePreparationQueryKey = useMemo(
+    () =>
+      isRemoteHost
+        ? ([...foundationQueryKeys.runtimePreparation, activeHostKey] as const)
+        : foundationQueryKeys.runtimePreparation,
+    [activeHostKey, isRemoteHost],
+  )
 
   const appInfoQuery = useQuery({
     queryKey: foundationQueryKeys.appInfo,
@@ -73,21 +95,90 @@ export function useRuntimePreparationFlow({
 
   const runtimePreparationQuery = useQuery({
     queryKey: runtimePreparationQueryKey,
+    enabled: hostResolved,
     queryFn: async () => {
+      const startEpoch = hostEpochRef.current
+      const expectedHostKey = activeHostKey
       const forceRefresh = forceNextRuntimeRefreshRef.current
       forceNextRuntimeRefreshRef.current = false
-      return unwrapRpcResult(
+      const focusScope = pendingFocusScopeRef.current
+      pendingFocusScopeRef.current = undefined
+      const result = await window.pact.getRuntimePreparation(
         forceRefresh
-          ? await window.pact.getRuntimePreparation({ forceRefresh: true })
-          : await window.pact.getRuntimePreparation(),
+          ? { forceRefresh: true, expectedHostKey }
+          : focusScope && focusScope.length > 0
+            ? { scopeAgents: [...focusScope], expectedHostKey }
+            : { expectedHostKey },
       )
+      if (hostEpochRef.current !== startEpoch) {
+        throw new Error('Active host changed during readiness read.')
+      }
+      return unwrapRpcResult(result)
     },
     retry: 0,
-    staleTime: 15_000,
+    staleTime: Number.POSITIVE_INFINITY,
     gcTime: isRemoteHost ? 5 * 60_000 : Number.POSITIVE_INFINITY,
-    refetchOnWindowFocus: true,
-    refetchInterval: documentVisible ? 60_000 : false,
+    refetchOnWindowFocus: false,
+    refetchInterval: false,
   })
+
+  const prevRemoteHostRef = useRef(isRemoteHost)
+
+  // Deterministic local readiness resync when returning from a remote host across any open window:
+  // guarantees local readiness reflects invalidations that occurred while viewing remote regardless
+  // of Main IPC / React effect mount ordering.
+  useEffect(() => {
+    const returnedToLocal = prevRemoteHostRef.current && !isRemoteHost
+    prevRemoteHostRef.current = isRemoteHost
+    if (returnedToLocal && hostResolved) {
+      void queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
+    }
+  }, [hostResolved, isRemoteHost, queryClient])
+
+  // Zero-polling readiness sync: invalidate the active host's RuntimePreparation query immediately
+  // when local Utility or the active remote Host pushes a readiness invalidation. (Remote catalog
+  // summaries are updated in parallel by useRemoteControl; switching hosts cleanly re-subscribes.)
+  useEffect(() => {
+    if (!hostResolved || typeof window.pact?.onRuntimePreparationInvalidated !== 'function') {
+      return undefined
+    }
+    return window.pact.onRuntimePreparationInvalidated(() => {
+      void queryClient.invalidateQueries({ queryKey: runtimePreparationQueryKey })
+    })
+  }, [hostResolved, queryClient, runtimePreparationQueryKey])
+
+  // Event-driven focus recovery: on window focus, pass `scopeAgents` for the active workspace's
+  // required agents (or defaultConfiguredAgents when no session is open) so Utility performs O(1)
+  // fs.stat fingerprint checks on ready CLIs (catching binary downgrades/upgrades) and re-probes
+  // only degraded active-workspace CLIs — spawning ZERO cold subprocesses for idle uninstalled CLIs.
+  useEffect(() => {
+    const onFocus = (): void => {
+      if (document.hidden || isRemoteHost || !hostResolved) return
+      const state = queryClient.getQueryState<RuntimePreparation>(runtimePreparationQueryKey)
+      const data = state?.data
+      if (isRuntimePreparationOpen || state?.status === 'error' || data?.firstUse === true) {
+        pendingFocusScopeRef.current = undefined
+      } else {
+        const focusScope = getFocusRelevantAgentsRef.current?.() ?? data?.defaultConfiguredAgents
+        if (!focusScope || focusScope.length === 0) return
+        pendingFocusScopeRef.current = focusScope
+      }
+      void queryClient.refetchQueries(
+        { queryKey: runtimePreparationQueryKey, type: 'active' },
+        { cancelRefetch: false },
+      )
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [
+    hostResolved,
+    isRemoteHost,
+    isRuntimePreparationOpen,
+    queryClient,
+    runtimePreparationQueryKey,
+  ])
 
   const localPreparation = isRemoteHost
     ? queryClient.getQueryData<RuntimePreparation>(foundationQueryKeys.runtimePreparation)
@@ -104,9 +195,12 @@ export function useRuntimePreparationFlow({
     try {
       const result = await window.pact.chooseRuntimeExecutable(agentId)
       if (result.ok) {
-        queryClient.setQueryData<RuntimePreparation>(runtimePreparationQueryKey, result.value)
+        queryClient.setQueryData<RuntimePreparation>(
+          foundationQueryKeys.runtimePreparation,
+          result.value,
+        )
       } else {
-        await runtimePreparationQuery.refetch()
+        await queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
       }
     } finally {
       setChoosingAgent(undefined)
@@ -128,14 +222,22 @@ export function useRuntimePreparationFlow({
     options?: { confirmedFullAccess?: boolean | undefined },
   ): Promise<void> => {
     if (!(await defaultSessionSettings.save(nextSettings, options))) return
-    if (preparation?.firstUse) {
-      await runtimePreparationQuery.refetch()
+    const currentLocal = queryClient.getQueryData<RuntimePreparation>(
+      foundationQueryKeys.runtimePreparation,
+    )
+    if (currentLocal?.firstUse) {
+      await queryClient.refetchQueries({
+        queryKey: foundationQueryKeys.runtimePreparation,
+        exact: true,
+      })
       setShowFirstUseDefaults(false)
     } else {
-      queryClient.setQueryData<RuntimePreparation>(runtimePreparationQueryKey, (current) =>
-        current
-          ? { ...current, defaultConfiguredAgents: resolveConfiguredAgents(nextSettings) }
-          : current,
+      queryClient.setQueryData<RuntimePreparation>(
+        foundationQueryKeys.runtimePreparation,
+        (current) =>
+          current
+            ? { ...current, defaultConfiguredAgents: resolveConfiguredAgents(nextSettings) }
+            : current,
       )
     }
   }
@@ -143,8 +245,9 @@ export function useRuntimePreparationFlow({
   return {
     appInfo: appInfoQuery.data,
     preparation,
+    localPreparation,
     workspaceBootstrapped,
-    loading: runtimePreparationQuery.isFetching,
+    loading: !hostResolved || runtimePreparationQuery.isFetching,
     preparationError,
     readyAgentSet,
     isRuntimePreparationOpen,

@@ -321,7 +321,7 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
     expect(repo.list(project.id)).toEqual([])
   })
 
-  it('4D: enforces confirmedFullAccess for default permission, inherits on new sessions only, and unifies writable role permission while clamping read-only roles', async () => {
+  it('4D: enforces confirmedFullAccess for default permission, inherits on new sessions only, and preserves session permission while recording read-only turnWriteAccess', async () => {
     db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
     const project = seedProject(db, 'Perm Project')
     const defaultsRepo = db.defaultSessionSettingsRepository
@@ -420,7 +420,8 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
       outcome: 'completed',
     })
 
-    // Read-only @advisor stays hard-clamped to 'ask' even when session permission is 'full'.
+    // Read-only @advisor preserves session 'full' permission while recording turnWriteAccess='read_only'
+    // so 3-CLI read-only isolation guards workspace writes without spurious command prompts.
     const advisorRun = db.conversationRepository.beginRun({
       sessionId: newSession.id,
       clientMessageId: randomUUID(),
@@ -439,7 +440,9 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
       effort: 'medium',
       route: { type: 'agent', agentId: 'claude' },
     }).run
-    expect(advisorRun.permissionMode).toBe('ask')
+    expect(advisorRun.permissionMode).toBe('full')
+    expect(advisorRun.roleCapability).toBe('read_only')
+    expect(advisorRun.turnWriteAccess).toBe('read_only')
     db.conversationRepository.applyEvent(newSession.id, advisorRun.id, {
       agentId: 'claude',
       turnId: 't-adv-perm',
@@ -447,7 +450,7 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
       outcome: 'completed',
     })
 
-    // Read-only turn on a writable role also stays hard-clamped to 'ask'.
+    // Read-only turn on a writable role also preserves session permission while recording read_only turnWriteAccess.
     const readOnlyTurnRun = db.conversationRepository.beginRun({
       sessionId: newSession.id,
       clientMessageId: randomUUID(),
@@ -466,9 +469,10 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
       effort: 'medium',
       route: { type: 'agent', agentId: 'claude' },
     }).run
-    expect(readOnlyTurnRun.permissionMode).toBe('ask')
+    expect(readOnlyTurnRun.permissionMode).toBe('full')
+    expect(readOnlyTurnRun.turnWriteAccess).toBe('read_only')
 
-    // Read-only Lead stays hard-clamped to 'ask' even if session setting has 'full'.
+    // Read-only Lead preserves session permission while recording read_only capability and turnWriteAccess.
     const readOnlyLeadSession = seedSession(db, project.id, {
       permissionMode: 'full',
       lead: {
@@ -498,7 +502,9 @@ describe('M4-1 persistence: 4A usage snapshot, 4C project scripts, 4D default & 
       effort: 'medium',
       route: { type: 'agent', agentId: 'codex' },
     }).run
-    expect(readOnlyLeadRun.permissionMode).toBe('ask')
+    expect(readOnlyLeadRun.permissionMode).toBe('full')
+    expect(readOnlyLeadRun.roleCapability).toBe('read_only')
+    expect(readOnlyLeadRun.turnWriteAccess).toBe('read_only')
 
     // Downgrading default permission to 'ask':
     // 1) A Codex session creation omitting permissionMode MUST inherit persisted default 'ask' (NOT 'native').

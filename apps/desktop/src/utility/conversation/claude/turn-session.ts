@@ -17,6 +17,7 @@ import {
   awaitWithinStopBudget,
   readRunStopAbortReason,
   remainingStopBudgetMs,
+  resolveReadOnlyModeFlags,
   RunLifecycleKernel,
   type RunStopAbortReason,
   validateSourceGrant,
@@ -43,6 +44,7 @@ import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import {
   CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
+  CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
   CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
   buildClaudeReadOnlySubagentDefinitions,
   collaborationInputResultAllowed,
@@ -126,6 +128,8 @@ export class ClaudeTurnSession {
   private readonly nativeReview: boolean
   private readonly nativeInputResult: boolean
   private readonly readOnlyStage: boolean
+  private readonly strictFrozenReadOnly: boolean
+  private readonly roleReadOnly: boolean
   private readonly effectiveReadOnly: boolean
   private readonly isLeadRoot: boolean
   private readonly allowLeadInteractiveQuestions: boolean
@@ -187,6 +191,7 @@ export class ClaudeTurnSession {
   private rootObservationUnknown = false
   private deliveryAttempted = false
   private interruptRequested = false
+  private backgroundStopRequested = false
   private actorObserved = false
   private actorExited = false
   private readerSettled = false
@@ -298,13 +303,22 @@ export class ClaudeTurnSession {
     this.nativeReview = collaborationReviewMode(this.workflow, this.authorization)
     this.nativeInputResult = collaborationInputResultAllowed(this.workflow, this.authorization)
     this.readOnlyStage = collaborationReadOnly(this.workflow, this.authorization)
-    this.effectiveReadOnly = input.turnWriteAccess === 'read_only' || this.readOnlyStage
+    const roFlags = resolveReadOnlyModeFlags({
+      strictFrozenReadOnly: input.strictFrozenReadOnly,
+      readOnlyStage: this.readOnlyStage,
+      isSideChat: input.isSideChat,
+      turnWriteAccess: input.turnWriteAccess,
+      roleCapability: input.roleCapability,
+    })
+    this.strictFrozenReadOnly = roFlags.strictFrozenReadOnly
+    this.roleReadOnly = roFlags.roleReadOnly
+    this.effectiveReadOnly = roFlags.effectiveReadOnly
     const askOnlyStage = Boolean(
       this.workflow && collaborationAskMode(this.workflow, this.authorization),
     )
     this.allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !this.nativeReview
     this.allowReadOnlySubagents = !this.workflow && this.effectiveReadOnly
-    this.effectivePermissionMode = this.effectiveReadOnly ? 'ask' : input.permissionMode
+    this.effectivePermissionMode = this.strictFrozenReadOnly ? 'ask' : input.permissionMode
     this.mcpServerName = resolvePactMcpServerName({
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
@@ -419,6 +433,8 @@ export class ClaudeTurnSession {
       nativeReview: this.nativeReview,
       nativeInputResult: this.nativeInputResult,
       readOnlyStage: this.readOnlyStage,
+      strictFrozenReadOnly: this.strictFrozenReadOnly,
+      roleReadOnly: this.roleReadOnly,
       effectiveReadOnly: this.effectiveReadOnly,
       allowLeadInteractiveQuestions: this.allowLeadInteractiveQuestions,
       allowReadOnlySubagents: this.allowReadOnlySubagents,
@@ -441,6 +457,7 @@ export class ClaudeTurnSession {
       observationSignal: this.observation.signal,
       isTerminalOrReleased: () =>
         this.terminalKnown || this.transportReleased || this.foregroundReleased,
+      isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
       getProjectionFailure: () => this.projectionFailure,
       setProjectionFailure: (failure) => {
         this.projectionFailure = failure
@@ -503,6 +520,9 @@ export class ClaudeTurnSession {
       failProjection: (error, defer) => this.failProjection(error, defer),
       onObservedBackgroundActivity: () => {
         this.observedBackgroundActivity = true
+      },
+      onWakeAttributionContradicted: () => {
+        this.planCapture.clearPendingWakeDelegations()
       },
       onNativeQueueCancellationSupported: (supported) => {
         this.nativeQueueCancellationSupported = supported
@@ -653,6 +673,10 @@ export class ClaudeTurnSession {
   }
 
   private async stopBackgroundWork(stopSignal: AbortSignal): Promise<void> {
+    // Permanently revoke post-terminal wake delegation admission BEFORE the first await so any
+    // late PreToolUse or already-admitted MCP call racing with Stop cannot enqueue a new delegation.
+    this.backgroundStopRequested = true
+    this.planCapture.clearPendingWakeDelegations()
     const queryOwner = this.session
     if (!queryOwner || this.backgroundWork() !== 'stoppable')
       throw new Error('The original Claude background work is no longer available to stop.')
@@ -997,6 +1021,27 @@ export class ClaudeTurnSession {
     return this.releaseExitedTask
   }
 
+  private isPostTerminalWakeDelegationAllowed(): boolean {
+    return (
+      this.isLeadRoot &&
+      !this.input.isSideChat &&
+      this.delegateRoleAllowed &&
+      this.terminalKnown &&
+      this.terminalOutcome === 'completed' &&
+      this.foregroundReleased &&
+      !this.transportReleased &&
+      !this.runtime.disposed &&
+      !this.signal.aborted &&
+      !this.observation.signal.aborted &&
+      !this.interruptRequested &&
+      !this.backgroundStopRequested &&
+      !this.rootObservationUnknown &&
+      !this.projectionFailure &&
+      !this.permissionWait.waiting &&
+      this.projector.hasAttributableBackgroundWakeEvidence()
+    )
+  }
+
   private waitForActorExit(stopAbort: RunStopAbortReason): Promise<boolean> {
     if (!this.actorObserved || this.actorExited) return Promise.resolve(true)
     const remainingMs = remainingStopBudgetMs(stopAbort)
@@ -1190,6 +1235,12 @@ export class ClaudeTurnSession {
             },
           )
         },
+        undefined,
+        this.isLeadRoot &&
+          this.delegateRoleAllowed &&
+          Boolean(this.input.promptEnvelope.compactRoster?.trim())
+          ? { omitCompactRoster: true }
+          : undefined,
       )) {
         rootYielded = true
         yield message
@@ -1275,6 +1326,8 @@ export class ClaudeTurnSession {
               cwd: this.input.cwd,
               permissionMode: this.effectivePermissionMode,
               readOnly: this.effectiveReadOnly,
+              strictFrozenReadOnly: this.strictFrozenReadOnly,
+              roleReadOnly: this.roleReadOnly,
               allowAskUserQuestion: this.allowLeadInteractiveQuestions,
               allowReadOnlySubagents: this.allowReadOnlySubagents,
               allowDeferredToolSearch: hasDeferredMcpTools,
@@ -1351,7 +1404,7 @@ export class ClaudeTurnSession {
                 disallowedTools: ['Agent'],
                 strictMcpConfig: true,
               }
-            : this.effectiveReadOnly
+            : this.strictFrozenReadOnly
               ? {
                   permissionMode: 'default' as const,
                   tools: [
@@ -1369,7 +1422,17 @@ export class ClaudeTurnSession {
                     : {}),
                   strictMcpConfig: true,
                 }
-              : permissionOptions(this.input.permissionMode)),
+              : this.roleReadOnly
+                ? {
+                    ...permissionOptions(this.effectivePermissionMode),
+                    disallowedTools: this.allowReadOnlySubagents
+                      ? [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS]
+                      : [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+                    ...(this.allowReadOnlySubagents
+                      ? { agents: buildClaudeReadOnlySubagentDefinitions() }
+                      : {}),
+                  }
+                : permissionOptions(this.input.permissionMode)),
           onElicitation: elicitationHandler(
             {
               requestUserInput: this.input.host?.interactions?.requestUserInput,
@@ -1392,6 +1455,13 @@ export class ClaudeTurnSession {
             const roleInstructions = this.input.roleInstructions?.trim()
             if (roleInstructions) {
               appendParts.push(`Role instructions:\n${roleInstructions}`)
+            }
+            const compactRoster =
+              this.isLeadRoot && this.delegateRoleAllowed
+                ? this.input.promptEnvelope.compactRoster?.trim()
+                : undefined
+            if (compactRoster) {
+              appendParts.push(compactRoster)
             }
             const append = appendParts.join('\n\n')
             return {
@@ -1432,6 +1502,7 @@ export class ClaudeTurnSession {
 
       this.runtime.backgroundRuns.set(this.input.runId, {
         observation: this.observation,
+        isDetached: () => this.foregroundReleased,
         sourceGrant: this.sourceGrant,
         sourceReader: this.sourceReader,
         executorId: this.nativeExecutorId,
@@ -1725,6 +1796,9 @@ export class ClaudeTurnSession {
         this.terminalKnown ||
         this.foregroundReleased ||
         this.signal.aborted,
+      isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
+      consumeAdmittedWakeDelegationCall: (toolUseId, args) =>
+        this.planCapture.consumeAdmittedWakeDelegationCall(toolUseId, args),
       canRetainPlan: () =>
         !this.runtime.disposed &&
         !this.transportReleased &&
@@ -1737,6 +1811,8 @@ export class ClaudeTurnSession {
       isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
       recordValidatedDelegation: (args, toolUseId, capability) =>
         this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
+      recordRejectedDelegationCall: (toolUseId, args) =>
+        this.planCapture.recordRejectedDelegationCall(toolUseId, args),
       recordValidatedInputResult: (outcome, toolUseId) =>
         this.planCapture.recordValidatedInputResult(outcome, toolUseId),
       stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),

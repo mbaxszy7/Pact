@@ -7,27 +7,45 @@ import {
   appearanceSnapshotSchema,
   appInfoSchema,
   buildBoundedDelegationSummary,
+  buildDelegateRoleToolDescription,
   buildLeadCompactRosterPrompt,
   BUILTIN_ADVISOR_ROLE_ID,
+  classifySpecialistOutcome,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanMode,
   collaborationReceivedMetadataSchema,
   collaborationTaskSchema,
+  conversationPageSchema,
   conversationSendInputSchema,
+  crossSessionTargetExceedsSourcePrivilege,
+  DELEGATION_READ_ONLY_AUTO_LIMIT,
+  DELEGATION_READ_ONLY_MAX_LIMIT,
+  decodeDelegationResumeFailure,
+  delegateRoleInputSchema,
+  delegateRoleResultSchema,
   defaultBuiltInAdvisorRole,
   defaultBuiltInSessionAdvisorRole,
   defaultSessionSettingsGetInputSchema,
   deriveRolePersistence,
+  fitsLeadCompactRosterBudget,
+  isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
   MAX_COMPACT_ROSTER_BYTES,
+  MAX_DELEGATION_BRIEF_BYTES,
   MAX_DELEGATION_SUMMARY_BYTES,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
   MAX_ROLE_INSTRUCTIONS_BYTES,
+  parseSpecialistNeedsLeadTag,
+  parseSpecialistOutcomeTag,
+  pendingNativeInteractionSchema,
   requestedAgentsInputSchema,
+  roleDelegationSummarySchema,
   runtimePreparationSchema,
   runtimeHealthSchema,
   serializeCompactRoster,
   sessionCreationPrepareInputSchema,
   sessionSettingsInputSchema,
+  stripSpecialistOutcomeTag,
   utf8ByteLength,
   IPC_TRAFFIC_UNIT,
   ipcTrafficSchema,
@@ -552,10 +570,10 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }).success,
     ).toBe(false)
 
-    // 25 verbose roles exceed 4 KiB compact roster budget and fail validation cleanly.
+    // 32 verbose roles exceed 6 KiB compact roster budget and fail validation cleanly.
     const oversizedRoles = [
       defaultBuiltInAdvisorRole('claude'),
-      ...Array.from({ length: 24 }, (_, idx) => ({
+      ...Array.from({ length: 31 }, (_, idx) => ({
         id: uuid(500 + idx),
         slug: `specialist-${idx}`,
         isBuiltin: false,
@@ -846,7 +864,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     // 1. Adv 1: validateRolesCollection measures the actual rendered buildLeadCompactRosterPrompt bytes (including header/footer)
     const rolesNearLimit = [
       defaultBuiltInAdvisorRole('codex'),
-      ...Array.from({ length: 12 }, (_, idx) => ({
+      ...Array.from({ length: 20 }, (_, idx) => ({
         id: uuid(200 + idx),
         slug: `specialist-${idx}`,
         isBuiltin: false,
@@ -1029,5 +1047,549 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(deriveRolePersistence(BUILTIN_ADVISOR_ROLE_ID, 'read_only', 'read_only')).toBe(
       'ephemeral_cold',
     )
+
+    // 7. M1: buildBoundedDelegationSummary keeps extreme CJK + clarification + resumeFailureReason +
+    //    repoModifiedPaths strictly within MAX_DELEGATION_SUMMARY_BYTES (1_536 B) and schema-valid.
+    const extremeSummary = buildBoundedDelegationSummary({
+      id: uuid(10),
+      sessionId: uuid(9),
+      rootUserMessageId: uuid(8),
+      parentRunId: uuid(11),
+      specialistRunId: uuid(12),
+      resumeLeadRunId: null,
+      fanoutBatchId: uuid(13),
+      turnSequenceOrdinal: 3,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleRevision: 2,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: '首席架构评审顾问角色名称超长测试',
+      targetAgentId: 'claude',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      outcomeKind: 'blocked',
+      goal: '深度排查整个工作区并发锁与持久化事务边界并给出完整修复方案'.repeat(8),
+      doneCriteria: '输出完整证据链、受影响文件及最小化修复建议'.repeat(8),
+      declineReason: '背景任务活跃或外部依赖不可用导致恢复暂停'.repeat(8),
+      resumeFailureReason: '恢复主控代理前环境探测超时请点击重试继续'.repeat(8),
+      resumeFailedAt: '2026-12-11T10:00:00.000Z',
+      repoModifiedPaths: [
+        'apps/desktop/src/utility/conversation/coordinators/role-delegation-coordinator-中文路径测试一.ts',
+        'apps/desktop/src/utility/conversation/coordinators/role-delegation-coordinator-中文路径测试二.ts',
+        'apps/desktop/src/utility/conversation/coordinators/role-delegation-coordinator-中文路径测试三.ts',
+        'apps/desktop/src/utility/conversation/coordinators/role-delegation-coordinator-中文路径测试四.ts',
+        'apps/desktop/src/utility/conversation/coordinators/role-delegation-coordinator-中文路径测试五.ts',
+      ],
+      repoModifiedCount: 5,
+      clarification: {
+        status: 'pending_user',
+        question: '是否需要针对存量所有旧会话强制启用严格只读隔离并在失败时自动暂停恢复？'.repeat(
+          6,
+        ),
+        options: [
+          {
+            label: '方案一：严格隔离并自动暂停等待用户确认'.repeat(3),
+            recommended: true,
+          },
+          {
+            label: '方案二：仅对新发起的并行只读扇出批次启用'.repeat(3),
+          },
+          {
+            label: '方案三：允许只读诊断脚本在临时目录写入缓存'.repeat(3),
+          },
+          {
+            label: '方案四：跳过此分支交由主控代理人工决策'.repeat(3),
+          },
+        ],
+      },
+      createdAt: '2026-12-11T09:59:00.000Z',
+      updatedAt: '2026-12-11T10:00:00.000Z',
+    })
+    expect(() => roleDelegationSummarySchema.parse(extremeSummary)).not.toThrow()
+    expect(utf8ByteLength(JSON.stringify(extremeSummary))).toBeLessThanOrEqual(
+      MAX_DELEGATION_SUMMARY_BYTES,
+    )
+    expect(extremeSummary.outcomeKind).toBe('blocked')
+    expect(extremeSummary.repoModifiedCount).toBe(5)
+    expect((extremeSummary.repoModifiedPaths ?? []).length).toBeLessThanOrEqual(4)
+
+    // 8. M2: quota calibration & honest specialist outcome classification + <pact_needs_lead> strip order
+    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(6)
+    expect(DELEGATION_READ_ONLY_MAX_LIMIT).toBe(20)
+    expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(4)
+
+    expect(
+      parseSpecialistOutcomeTag(
+        'Checked logs.\n<pact_outcome status="blocked" reason="Missing VPN"/>',
+      ),
+    ).toEqual({ status: 'blocked', reason: 'Missing VPN' })
+    expect(
+      parseSpecialistOutcomeTag(
+        'Quoted example <pact_outcome status="blocked"/> inside prose.\nFinal verified summary.',
+      ),
+    ).toBeUndefined()
+    expect(
+      stripSpecialistOutcomeTag(
+        'Done inspecting.\n<pact_outcome status="partial" reason="1 check skipped"/>',
+      ),
+    ).toBe('Done inspecting.')
+    expect(
+      parseSpecialistNeedsLeadTag(
+        'Need clarification.\n<pact_needs_lead>{"question":"Use staging?","needsUserDecision":false}</pact_needs_lead>\n<pact_outcome status="blocked" reason="ambiguous"/>',
+      ),
+    ).toEqual({ question: 'Use staging?', needsUserDecision: false })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'Status: Blocked\nCould not reach staging.',
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'blocked' })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'Status: Partial\nVerified unit tests only.',
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'partial' })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'Completed with a declined shell command.',
+        permissionDeniedCount: 1,
+      }),
+    ).toEqual({ outcomeKind: 'partial' })
+    expect(
+      parseSpecialistOutcomeTag(
+        'Checked logs.\n<pact_outcome status="blocked" reason="git status -> permission denied"/>',
+      ),
+    ).toEqual({ status: 'blocked', reason: 'git status -> permission denied' })
+    expect(
+      stripSpecialistOutcomeTag(
+        'Checked logs.\n<pact_outcome status="blocked" reason="git status -> permission denied"/>',
+      ),
+    ).toBe('Checked logs.')
+    expect(
+      classifySpecialistOutcome({
+        headText: 'Status: Blocked\nCould not reach staging.',
+        tailText: 'x'.repeat(9_000),
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'blocked' })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'All verified with exact file citations.',
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'verified' })
+
+    // R6-A10: Status lines inside Markdown code fences must never override verified outcome.
+    expect(
+      classifySpecialistOutcome({
+        headText: [
+          'Verified service error formatting.',
+          '```log',
+          'Status: Blocked',
+          '```',
+          'All checks passed.',
+        ].join('\n'),
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'verified' })
+    expect(
+      classifySpecialistOutcome({
+        headText: '~~~\nStatus: Partial\n~~~\nVerified cleanly.',
+        permissionDeniedCount: 0,
+      }),
+    ).toEqual({ outcomeKind: 'verified' })
+
+    // R6-A1: Shared confirmed-unstarted predicate treats null and undefined identically and
+    // honors `settled` + `workflow_input_withheld` / `native_turn_not_started`.
+    expect(
+      isConfirmedUnstartedRunFields(
+        {
+          status: 'failed',
+          dispatchPhase: 'not_sent',
+          nativeEffectsState: 'not_dispatched',
+          nativeTurnId: undefined,
+          nativeOutcome: undefined,
+        },
+        true,
+      ),
+    ).toBe(true)
+    expect(
+      isConfirmedUnstartedRunFields(
+        {
+          status: 'failed',
+          dispatchPhase: 'rejected',
+          nativeEffectsState: 'settled',
+          nativeEffectsReason: 'workflow_input_withheld',
+        },
+        true,
+      ),
+    ).toBe(true)
+    expect(
+      isConfirmedUnstartedRunFields(
+        {
+          status: 'failed',
+          dispatchPhase: 'not_sent',
+          nativeEffectsState: 'settled',
+          nativeEffectsReason: 'native_work_drained',
+        },
+        true,
+      ),
+    ).toBe(false)
+
+    // 9. M2: 2D cross-session privilege partial order (non-frozen read_only preserves shell/MCP mode rank)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({
+        sourceMode: 'ask',
+        sourceReadOnly: false,
+        targetMode: 'full',
+        targetReadOnly: true,
+      }),
+    ).toBe(true)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({
+        sourceMode: 'auto',
+        sourceReadOnly: true,
+        targetMode: 'ask',
+        targetReadOnly: false,
+      }),
+    ).toBe(true)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({
+        sourceMode: 'full',
+        sourceReadOnly: false,
+        targetMode: 'full',
+        targetReadOnly: true,
+      }),
+    ).toBe(false)
+    expect(
+      crossSessionTargetExceedsSourcePrivilege({
+        sourceMode: 'auto',
+        sourceReadOnly: true,
+        targetMode: 'auto',
+        targetReadOnly: true,
+      }),
+    ).toBe(false)
+
+    // 10. M3: 16 KiB multi-line brief, droppedPaths receipt, 6 KiB enriched adaptive roster & dynamic tool description
+    expect(MAX_COMPACT_ROSTER_BYTES).toBe(6 * 1024)
+    expect(MAX_DELEGATION_BRIEF_BYTES).toBe(16 * 1024)
+    expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Inspect traces',
+        doneCriteria: 'Cite exact failing test',
+        brief: 'Line 1\n\tIndented line 2\nLine 3',
+      }).success,
+    ).toBe(true)
+    expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Inspect traces',
+        doneCriteria: 'Done',
+        brief: 'bad\u0000nul',
+      }).success,
+    ).toBe(false)
+    expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Inspect traces',
+        doneCriteria: 'Done',
+        brief: 'x'.repeat(MAX_DELEGATION_BRIEF_BYTES + 1),
+      }).success,
+    ).toBe(false)
+    expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Inspect traces',
+        doneCriteria: 'Done',
+        // Many quotes push JSON-escaped length past 24 KiB even though UTF-8 is <= 16 KiB.
+        brief: '"'.repeat(13_000),
+      }).success,
+    ).toBe(false)
+    expect(
+      delegateRoleResultSchema.safeParse({
+        ok: true,
+        delegationId: uuid(901),
+        targetRoleSlug: 'advisor',
+        status: 'queued_on_turn',
+        idempotentReplay: false,
+        droppedPaths: ['/etc/passwd'],
+      }).success,
+    ).toBe(true)
+
+    const enrichedRoster = buildLeadCompactRosterPrompt([
+      defaultBuiltInAdvisorRole('codex', {
+        model: 'gpt-5.4',
+        instructions: 'Always check concurrency invariants.',
+      }),
+    ])
+    expect(enrichedRoster).toContain('codex · gpt-5.4')
+    expect(enrichedRoster).toContain('custom playbook')
+    expect(buildDelegateRoleToolDescription(enrichedRoster)).toContain('@advisor (read-only)')
+
+    // Carbon M3 #3 & #4: bracketed model IDs (opus[1m]) & displayName brackets preserve exact capability;
+    // readOnlyOnly (/plan) filters out write roles and suppresses write-delegation prompt text.
+    const bracketedRoster = buildLeadCompactRosterPrompt([
+      defaultBuiltInAdvisorRole('claude', {
+        displayName: 'Reviewer [write]',
+        model: 'claude-opus-4-6[1m]',
+      }),
+      {
+        slug: 'coder',
+        displayName: 'Core Coder',
+        specialty: 'Implements backend fixes',
+        capability: 'write',
+        writeScope: ['src/**'],
+        agentId: 'claude',
+        model: 'sonnet[1m]',
+        instructions: '',
+      },
+    ])
+    const bracketedDesc = buildDelegateRoleToolDescription(bracketedRoster)
+    expect(bracketedDesc).toContain('@advisor (read-only)')
+    expect(bracketedDesc).toContain('@coder (write)')
+    expect(bracketedDesc).not.toContain('@advisor (write)')
+    const planOnlyRoster = buildLeadCompactRosterPrompt(
+      [
+        defaultBuiltInAdvisorRole('claude', { model: 'claude-opus-4-6[1m]' }),
+        {
+          slug: 'coder',
+          displayName: 'Core Coder',
+          specialty: 'Implements backend fixes',
+          capability: 'write',
+          writeScope: ['src/**'],
+        },
+      ],
+      { readOnlyOnly: true },
+    )
+    expect(planOnlyRoster).toContain('@advisor')
+    expect(planOnlyRoster).not.toContain('@coder')
+    expect(buildDelegateRoleToolDescription(planOnlyRoster)).toContain(
+      'file-editing roles disabled during planning',
+    )
+
+    // Adaptive compaction: a team whose full metadata exceeds 6 KiB drops metadata cleanly to fit <= 6 KiB.
+    const adaptiveTeam = [
+      defaultBuiltInAdvisorRole('claude', {
+        model: 'claude-sonnet-5-5',
+        instructions: 'Playbook.',
+      }),
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        id: uuid(600 + idx),
+        slug: `role-${idx}`,
+        isBuiltin: false,
+        displayName: `Specialist ${idx}`,
+        specialty: 'S'.repeat(100),
+        capability: 'read_only' as const,
+        agentId: 'claude' as const,
+        model: 'claude-opus-5-5-extended-model-id',
+        effort: null,
+        instructions: 'Custom playbook instructions.',
+        position: idx + 1,
+      })),
+    ]
+    const fullWithMetaBytes = utf8ByteLength(
+      `Available session roles (delegate_role: up to 4 read-only in parallel, or 1 write per turn):\n${serializeCompactRoster(adaptiveTeam, { includeMetadata: true })}\n\n${buildLeadCompactRosterPrompt(
+        [defaultBuiltInAdvisorRole('claude')],
+      )
+        .split('\n\n')
+        .slice(1)
+        .join('\n\n')}`,
+    )
+    expect(fullWithMetaBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)
+    const adaptedPrompt = buildLeadCompactRosterPrompt(adaptiveTeam)
+    expect(utf8ByteLength(adaptedPrompt)).toBeLessThanOrEqual(MAX_COMPACT_ROSTER_BYTES)
+    expect(adaptedPrompt).not.toContain('custom playbook')
+    // S1-11: shared fitsLeadCompactRosterBudget agrees with adaptive compaction & schema validation.
+    expect(fitsLeadCompactRosterBudget(adaptiveTeam)).toBe(true)
+
+    // S1-10 + R2-1A-9: Chinese/English Markdown-bold status lines and attribute-order tag parsing.
+    expect(classifySpecialistOutcome({ headText: '状态：受阻\n无法访问 staging 环境' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: '状态：部分完成，已完成日志排查' })).toEqual({
+      outcomeKind: 'partial',
+    })
+    expect(classifySpecialistOutcome({ headText: '状态：未验证（缺少只读凭据）' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: '**Status**: Blocked\nMissing creds' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(
+      classifySpecialistOutcome({ headText: '**Status:** **Blocked**\nMissing creds' }),
+    ).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(
+      classifySpecialistOutcome({ headText: '**Status:** *Unverified*\nSkipped check' }),
+    ).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: '**状态**：受阻\n缺少只读凭据' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(
+      classifySpecialistOutcome({ headText: '**状态：** **部分完成**\n已完成部分检查' }),
+    ).toEqual({
+      outcomeKind: 'partial',
+    })
+    // R5-1B-5: unemphasized label followed by emphasized value + bullet prefix + snake_case negative
+    expect(classifySpecialistOutcome({ headText: '状态：**未验证**\n缺少凭据' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: '状态：__部分完成__\n已排查部分日志' })).toEqual({
+      outcomeKind: 'partial',
+    })
+    expect(classifySpecialistOutcome({ headText: 'Status:__Blocked__\nMissing token' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(
+      classifySpecialistOutcome({ headText: '* **Status:** **Blocked**\nMissing token' }),
+    ).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: 'Status: blocked_by_default' })).toEqual({
+      outcomeKind: 'verified',
+    })
+    expect(
+      classifySpecialistOutcome({
+        tailText:
+          'All checks passed.\n<pact_outcome reason="quoted status=\'blocked\' in prose" status="verified"/>',
+      }),
+    ).toEqual({
+      outcomeKind: 'verified',
+      reason: "quoted status='blocked' in prose",
+    })
+
+    // delegation-brief page validates UTF-8 byte length <= 16 KiB (not UTF-16 code units)
+    const cjkWithinBytes = '中'.repeat(Math.floor(MAX_DELEGATION_BRIEF_BYTES / 3))
+    const cjkOverBytes = '中'.repeat(Math.floor(MAX_DELEGATION_BRIEF_BYTES / 3) + 1)
+    expect(
+      conversationPageSchema.safeParse({
+        scope: 'delegation-brief',
+        sessionId: uuid(700),
+        delegationId: uuid(701),
+        brief: cjkWithinBytes,
+      }).success,
+    ).toBe(true)
+    expect(
+      conversationPageSchema.safeParse({
+        scope: 'delegation-brief',
+        sessionId: uuid(700),
+        delegationId: uuid(701),
+        brief: cjkOverBytes,
+      }).success,
+    ).toBe(false)
+
+    // R4-1B-1: queued parallelTargets allows up to MAX_PARALLEL_READ_ONLY_FANOUT (4) and rejects 5.
+    const makeTarget = (n: number) => ({
+      roleId: uuid(710 + n),
+      roleSlug: `role-${n}`,
+      agentId: 'codex' as const,
+    })
+    expect(
+      collaborationReceivedMetadataSchema.safeParse({
+        commentIds: [],
+        parallelTargets: [makeTarget(1), makeTarget(2), makeTarget(3), makeTarget(4)],
+      }).success,
+    ).toBe(true)
+    expect(
+      collaborationReceivedMetadataSchema.safeParse({
+        commentIds: [],
+        parallelTargets: [
+          makeTarget(1),
+          makeTarget(2),
+          makeTarget(3),
+          makeTarget(4),
+          makeTarget(5),
+        ],
+      }).success,
+    ).toBe(false)
+
+    // R4-1B-6: paired underscore/asterisk Markdown emphasis matches identically while excluding identifiers.
+    expect(classifySpecialistOutcome({ headText: '__Status:__ __Blocked__\nMissing env' })).toEqual(
+      { outcomeKind: 'blocked' },
+    )
+    expect(classifySpecialistOutcome({ headText: 'Status: _Partial_ — only checked A' })).toEqual({
+      outcomeKind: 'partial',
+    })
+    expect(classifySpecialistOutcome({ headText: '__状态：__ __未验证__\n无法访问' })).toEqual({
+      outcomeKind: 'blocked',
+    })
+    expect(classifySpecialistOutcome({ headText: 'Status: blocked_by_default' })).toEqual({
+      outcomeKind: 'verified',
+    })
+    // Advisory: preserve leading/trailing whitespace on valid filenames in repoModifiedPaths.
+    const spacedSummary = buildBoundedDelegationSummary({
+      id: uuid(720),
+      sessionId: uuid(721),
+      rootUserMessageId: uuid(722),
+      parentRunId: uuid(723),
+      turnSequenceOrdinal: 1,
+      targetRoleId: uuid(724),
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      goal: 'Inspect',
+      doneCriteria: 'Done',
+      repoModifiedPaths: [' report.txt'],
+      repoModifiedCount: 1,
+      createdAt: '2026-12-11T00:00:00.000Z',
+      updatedAt: '2026-12-11T00:00:00.000Z',
+    })
+    expect(spacedSummary.repoModifiedPaths).toEqual([' report.txt'])
+
+    // R7-1B1-2 & R7-1B1-3: legacy roleSlug passes pendingNativeInteractionSchema, and
+    // decodeDelegationResumeFailure + buildBoundedDelegationSummary emit localized codes cleanly.
+    expect(
+      pendingNativeInteractionSchema.safeParse({
+        agentId: 'codex',
+        roleSlug: 'legacy:codex',
+        bindingGeneration: 1,
+        request: {
+          id: uuid(730),
+          kind: 'approval',
+          title: 'Run command',
+          detail: 'git status',
+          actions: [{ id: 'allow', label: 'Allow', kind: 'allow' }],
+          createdAt: '2026-12-12T00:00:00.000Z',
+        },
+      }).success,
+    ).toBe(true)
+    expect(decodeDelegationResumeFailure('loop_breaker_paused')).toEqual({
+      code: 'loop_breaker_paused',
+    })
+    expect(decodeDelegationResumeFailure('CLI offline before resume')).toEqual({
+      detail: 'CLI offline before resume',
+    })
+    const codeSummary = buildBoundedDelegationSummary({
+      id: uuid(735),
+      sessionId: uuid(736),
+      rootUserMessageId: uuid(737),
+      parentRunId: uuid(738),
+      turnSequenceOrdinal: 1,
+      targetRoleId: uuid(739),
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      goal: 'Inspect',
+      doneCriteria: 'Done',
+      resumeFailureReason: 'restart_interrupted',
+      resumeFailedAt: '2026-12-12T00:00:00.000Z',
+      createdAt: '2026-12-12T00:00:00.000Z',
+      updatedAt: '2026-12-12T00:00:00.000Z',
+    })
+    expect(codeSummary.resumeFailureCode).toBe('restart_interrupted')
+    expect(codeSummary.resumeFailureReason).toBeUndefined()
   })
 })

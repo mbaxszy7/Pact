@@ -590,14 +590,10 @@ if (state.agyBehavior === 'hold_usage') {
   ]
   let configSeed = 'config-1'
   const fullReadinessSpy = vi.spyOn(runtime, 'inspectReadiness')
-  vi.spyOn(runtime, 'inspectProviderReadiness').mockImplementation(async (provider) => {
+  const providerReadinessSpy = vi.spyOn(runtime, 'inspectProviderReadiness')
+  vi.spyOn(runtime, 'resolveExecutableForUsage').mockImplementation(async (provider) => {
     const found = readinessAgents.find((candidate) => candidate.agentId === provider)
-    return found
-      ? { ok: true, value: found }
-      : {
-          ok: true,
-          value: { agentId: provider, state: 'missing', checkedAt: new Date().toISOString() },
-        }
+    return found?.executablePath ? { ok: true, executablePath: found.executablePath } : { ok: true }
   })
   vi.spyOn(runtime, 'providerConfigurationKey').mockImplementation(
     (provider) => `${provider}:${configSeed}`,
@@ -624,6 +620,7 @@ if (state.agyBehavior === 'hold_usage') {
     concurrencyFactsPath,
     releasePath,
     fullReadinessSpy,
+    providerReadinessSpy,
     readFacts,
     setConfigSeed(next: string) {
       configSeed = next
@@ -1345,9 +1342,10 @@ describe.skipIf(process.platform === 'win32')('ProviderUsage utility owner', () 
     )
     expect(probeRootEntries.filter((name) => name.startsWith('agy-'))).toEqual([])
     expect(f.fullReadinessSpy).not.toHaveBeenCalled()
+    expect(f.providerReadinessSpy).not.toHaveBeenCalled()
   })
 
-  it('holds Usage permits when version/auth subprocesses in inspectProviderReadiness fail physical close confirmation on timeout/abort', async () => {
+  it('holds Usage permits when readiness lookup/cleanup probes fail physical close confirmation on timeout/abort', async () => {
     const f = await createUsageFixture()
     const ownerId = crypto.randomUUID()
 
@@ -1383,14 +1381,9 @@ describe.skipIf(process.platform === 'win32')('ProviderUsage utility owner', () 
       }
       return []
     })
-    vi.spyOn(f.runtime, 'inspectProviderReadiness').mockImplementation(async (provider) => ({
+    vi.spyOn(f.runtime, 'resolveExecutableForUsage').mockImplementation(async () => ({
       ok: true,
-      value: {
-        agentId: provider,
-        state: 'cannot_verify',
-        detail: 'Version check cleanup could not be confirmed.',
-        checkedAt: new Date().toISOString(),
-      },
+      blockedByCleanup: true,
     }))
 
     // 1. Both claude and codex fail physical exit confirmation during inspectProviderReadiness -> occupy all 2 App-wide permits!
@@ -1658,6 +1651,107 @@ describe.skipIf(process.platform === 'win32')('ProviderUsage utility owner', () 
         await chmod(lockedDisposeDir, 0o700).catch(() => undefined)
       }
       await rm(dedicatedStorage, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('Astra S2-11: returns unsupported with zero Usage spawns when RuntimePreparation observed unsupported_version for the same binary fingerprint', async () => {
+    const f = await createUsageFixture({
+      codexBehavior: 'both',
+      claudeBehavior: 'both',
+      agyBehavior: 'multi_pool',
+    })
+    const ownerId = crypto.randomUUID()
+    vi.spyOn(f.runtime, 'resolveExecutableForUsage').mockResolvedValueOnce({
+      ok: true,
+      executablePath: '/fake/old-codex',
+      unsupportedVersion: true,
+    })
+    const res = await f.usage.refresh({
+      ownerId,
+      provider: 'codex',
+      requestId: crypto.randomUUID(),
+    })
+    expect(res).toMatchObject({
+      ok: true,
+      value: { provider: 'codex', status: 'unsupported', message: 'Update CLI' },
+    })
+    expect(await f.readFacts(f.codexFactsPath)).toHaveLength(0)
+  })
+
+  it('R5-2B-5: auth error on superseded config A never leaks cooldown to config B across read(B) then refresh(B)', async () => {
+    const f = await createUsageFixture({
+      codexBehavior: 'both',
+      claudeBehavior: 'both',
+      agyBehavior: 'multi_pool',
+    })
+    const ownerId = crypto.randomUUID()
+    let releaseA: (() => void) | undefined
+    const gateA = new Promise<void>((done) => {
+      releaseA = done
+    })
+    let probeCalls = 0
+    const origRun: unknown = Reflect.get(f.usage, 'probeCodexUsage')
+    Reflect.set(f.usage, 'probeCodexUsage', async (...args: unknown[]) => {
+      probeCalls += 1
+      if (probeCalls === 1) {
+        await gateA
+        throw new Error('401 Unauthorized: sign in required')
+      }
+      if (typeof origRun !== 'function') throw new Error('expected probeCodexUsage function')
+      return Reflect.apply(origRun, f.usage, args)
+    })
+
+    try {
+      const refreshA = f.usage.refresh({
+        ownerId,
+        provider: 'codex',
+        requestId: crypto.randomUUID(),
+      })
+      await vi.waitFor(() => expect(probeCalls).toBe(1))
+      // Switch config A -> B while A is in flight, then fail A with an auth error.
+      f.setConfigSeed('config-2')
+      releaseA?.()
+      await refreshA
+      // Calling read(B) first must NOT preserve any cooldown from A for the following refresh(B).
+      const readB = f.usage.read('codex')
+      expect(readB).toMatchObject({ ok: true, value: { provider: 'codex', status: 'idle' } })
+      const refreshB = await f.usage.refresh({
+        ownerId,
+        provider: 'codex',
+        requestId: crypto.randomUUID(),
+      })
+      expect(probeCalls).toBe(2)
+      expect(refreshB).toMatchObject({
+        ok: true,
+        value: { provider: 'codex', status: 'ready' },
+      })
+
+      // R6-2B-9: Normal completion of superseded config A returns current config's neutral projection (NOT unavailable!).
+      let releaseA2: (() => void) | undefined
+      const gateA2 = new Promise<void>((done) => {
+        releaseA2 = done
+      })
+      Reflect.set(f.usage, 'probeCodexUsage', async (...args: unknown[]) => {
+        await gateA2
+        if (typeof origRun !== 'function') throw new Error('expected probeCodexUsage function')
+        return Reflect.apply(origRun, f.usage, args)
+      })
+      f.setConfigSeed('config-3')
+      const refreshA2 = f.usage.refresh({
+        ownerId,
+        provider: 'codex',
+        requestId: crypto.randomUUID(),
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      f.setConfigSeed('config-4')
+      releaseA2?.()
+      const supersededOkRes = await refreshA2
+      expect(supersededOkRes).toMatchObject({
+        ok: true,
+        value: { provider: 'codex', status: 'idle' },
+      })
+    } finally {
+      Reflect.deleteProperty(f.usage, 'probeCodexUsage')
     }
   })
 })

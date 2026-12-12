@@ -246,6 +246,7 @@ export interface AgyOrderedSessionStream extends AsyncIterableIterator<AgyIngres
   readonly sessionId: string
   shift(): AgyIngress | undefined
   nextIngress(timeoutMs?: number, signal?: AbortSignal): Promise<AgyIngress>
+  latestEnqueuedSeq?(): number
   close(): void
   abandon(): void
   [Symbol.asyncIterator](): AgyOrderedSessionStream
@@ -312,6 +313,7 @@ export interface SessionNotificationConsumer {
   readonly ordered: boolean
   readonly queue: Array<QueuedIngressItem | undefined>
   head: number
+  latestEnqueuedSeq: number
   waiter: NotificationWaiter | undefined
   ingressWaiter: IngressWaiter | undefined
   producerSealed: boolean

@@ -392,6 +392,7 @@ export interface AgentDelegationEnqueueInput {
   readonly roleSlug: string
   readonly goal: string
   readonly doneCriteria: string
+  readonly brief?: string | undefined
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
   readonly contextMode?: ContextMode | undefined
@@ -403,6 +404,7 @@ export type AgentDelegationValidationResult =
       readonly ok: true
       readonly targetRoleSlug: string
       readonly capability?: 'read_only' | 'write' | undefined
+      readonly droppedPaths?: readonly string[] | undefined
     }
   | Extract<DelegateRoleResult, { readonly ok: false }>
 
@@ -419,6 +421,11 @@ export interface RunWorkflowSink {
       ) => AgentDelegationValidationResult)
     | undefined
   enqueueDelegation?:
+    | ((
+        input: AgentDelegationEnqueueInput,
+      ) => Promise<AgentDelegationEnqueueResult> | AgentDelegationEnqueueResult)
+    | undefined
+  enqueueWakeDelegation?:
     | ((
         input: AgentDelegationEnqueueInput,
       ) => Promise<AgentDelegationEnqueueResult> | AgentDelegationEnqueueResult)
@@ -513,8 +520,15 @@ export interface AgentRunInput {
   roleSlug?: string | undefined
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
-  /** Frozen effective write authority for this exact Turn (`'read_only'` physically locks down CLIs). */
+  /** Frozen effective write authority for this exact Turn (`'read_only'` locks out repository file edits). */
   turnWriteAccess?: TurnWriteAccess | undefined
+  /**
+   * True strictly for frozen collaboration stages (`/plan` draft, formal reviews, `reply`/`askOnly`),
+   * specialists delegated from a frozen workflow stage, Side Chats, and silent Lead clarification
+   * micro-turns. When false while `turnWriteAccess === 'read_only'`, adapters apply `roleReadOnly`
+   * (inheriting session permission mode & external MCPs while denying repository file-edit tools).
+   */
+  strictFrozenReadOnly?: boolean | undefined
   /** Nesting depth (`0` for Lead root turns, `1` for delegated specialists). */
   subagentDepth?: number | undefined
   delegationId?: string | undefined
@@ -544,6 +558,46 @@ export interface AgentOpenPlanFinalIntent {
 /** An immutable Pact image resolved inside Utility, never a Renderer-supplied path. */
 export interface AgentPromptImage extends ConversationImage {
   path: string
+}
+
+export interface ReadOnlyModeFlags {
+  readonly strictFrozenReadOnly: boolean
+  readonly roleReadOnly: boolean
+  readonly effectiveReadOnly: boolean
+}
+
+/**
+ * Single authoritative two-tier read-only mode classifier shared across Claude, AGY, and Codex.
+ * Preserves fail-closed strict frozen isolation whenever a caller supplies legacy `readOnly: true`
+ * without opting into `roleReadOnly: true`, or when `isSideChat` / `readOnlyStage` is active.
+ */
+export function resolveReadOnlyModeFlags(input: {
+  readonly strictFrozenReadOnly?: boolean | undefined
+  readonly roleReadOnly?: boolean | undefined
+  readonly readOnly?: boolean | undefined
+  readonly readOnlyStage?: boolean | undefined
+  readonly isSideChat?: boolean | undefined
+  readonly turnWriteAccess?: TurnWriteAccess | undefined
+  readonly roleCapability?: RoleCapability | undefined
+}): ReadOnlyModeFlags {
+  const isReadOnlyTurn =
+    input.roleReadOnly === true ||
+    input.readOnly === true ||
+    input.turnWriteAccess === 'read_only' ||
+    input.roleCapability === 'read_only'
+  const strictFrozenReadOnly =
+    input.strictFrozenReadOnly === true ||
+    input.readOnlyStage === true ||
+    (input.isSideChat === true && isReadOnlyTurn) ||
+    (input.strictFrozenReadOnly === undefined &&
+      input.readOnly === true &&
+      input.roleReadOnly !== true)
+  const roleReadOnly = !strictFrozenReadOnly && isReadOnlyTurn
+  return {
+    strictFrozenReadOnly,
+    roleReadOnly,
+    effectiveReadOnly: strictFrozenReadOnly || roleReadOnly,
+  }
 }
 
 export function createUnavailableAgentAdapter(id: AgentId, reason: string): AgentAdapter {

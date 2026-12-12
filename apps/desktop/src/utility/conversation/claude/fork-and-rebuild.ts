@@ -408,6 +408,7 @@ export class ClaudeLifecycleCoordinator {
       this.runtime.backgroundRuns.set(input.operationId, {
         observation,
         executorId,
+        isDetached: () => true,
       })
       const owned = session
       const work = (async (): Promise<AgentNativeForkResult> => {
@@ -918,6 +919,7 @@ export class ClaudeLifecycleCoordinator {
       this.runtime.backgroundRuns.set(input.rebuildId, {
         observation,
         executorId: nativeExecutorId,
+        isDetached: () => true,
       })
       const ownedSession = session
       const work = (async (): Promise<AgentNativeContextRebuildResult> => {

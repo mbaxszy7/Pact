@@ -1679,6 +1679,7 @@ rl.on('close', () => process.exit(0))
         {
           agySessionHook: {
             onNotification: expect.any(Function),
+            onReset: expect.any(Function),
             inspectSession: expect.any(Function),
           },
         },

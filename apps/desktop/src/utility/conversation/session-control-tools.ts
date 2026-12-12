@@ -29,11 +29,11 @@ import {
   SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   clampCreatedSessionPermissionMode,
   createSessionToolInputSchema,
+  crossSessionTargetExceedsSourcePrivilege,
   defaultLeadPermissionMode,
   listSessionsToolInputSchema,
   listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
-  permissionModePrivilegeRank,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readSessionToolInputSchema,
@@ -1388,12 +1388,12 @@ export class SessionControlToolBroker {
               let shouldSchedule = false
 
               if (input.initialPrompt) {
-                const sourceRank = permissionModePrivilegeRank(sourcePermission, sourceReadOnly)
-                const targetRank = permissionModePrivilegeRank(
-                  clampedPermission,
-                  clampedSettings.lead.capability === 'read_only',
-                )
-                const pauseForPrivilege = targetRank > sourceRank
+                const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
+                  sourceMode: sourcePermission,
+                  sourceReadOnly,
+                  targetMode: clampedPermission,
+                  targetReadOnly: clampedSettings.lead.capability === 'read_only',
+                })
                 const originCrossSession: OriginCrossSession = {
                   kind: 'created_starter',
                   sourceSessionId: sourceSession.id,
@@ -1621,12 +1621,14 @@ export class SessionControlToolBroker {
                 context.sourcePermissionMode ?? sourceSession.settings.lead.permissionMode ?? 'ask'
               const sourceReadOnly =
                 context.sourceReadOnly ?? sourceSession.settings.lead.capability === 'read_only'
-              const sourceRank = permissionModePrivilegeRank(sourcePermission, sourceReadOnly)
-              const targetRank = permissionModePrivilegeRank(
-                targetSession.settings.lead.permissionMode ?? 'ask',
-                targetSession.settings.lead.capability === 'read_only',
-              )
-              const pauseForPrivilege = targetRank > sourceRank
+              const targetPermission = targetSession.settings.lead.permissionMode ?? 'ask'
+              const targetReadOnly = targetSession.settings.lead.capability === 'read_only'
+              const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
+                sourceMode: sourcePermission,
+                sourceReadOnly,
+                targetMode: targetPermission,
+                targetReadOnly,
+              })
               const targetTask = this.deps.conversations.collaboration(targetSession.id)
               const pauseForWorkflow = Boolean(
                 targetTask &&
@@ -1648,15 +1650,14 @@ export class SessionControlToolBroker {
               const activeTargetRun = activeTargetRunId
                 ? this.deps.conversations.findRun(activeTargetRunId)
                 : undefined
-              const activeRunRank = activeTargetRun
-                ? permissionModePrivilegeRank(
-                    activeTargetRun.permissionMode ??
-                      targetSession.settings.lead.permissionMode ??
-                      'ask',
-                    activeTargetRun.turnWriteAccess === 'read_only',
-                  )
-                : targetRank
-              const activeRunExceedsSourcePrivilege = activeRunRank > sourceRank
+              const activeRunExceedsSourcePrivilege = activeTargetRun
+                ? crossSessionTargetExceedsSourcePrivilege({
+                    sourceMode: sourcePermission,
+                    sourceReadOnly,
+                    targetMode: activeTargetRun.permissionMode ?? targetPermission,
+                    targetReadOnly: activeTargetRun.turnWriteAccess === 'read_only',
+                  })
+                : pauseForPrivilege
               const runAcceptsLiveSteer = Boolean(
                 activeTargetRun &&
                 activeTargetRun.status === 'running' &&
@@ -2271,7 +2272,6 @@ export class SessionControlToolBroker {
       run.permissionMode ?? childSession.settings.lead.permissionMode ?? 'ask'
     const childReadOnly =
       run.turnWriteAccess === 'read_only' || childSession.settings.lead.capability === 'read_only'
-    const childRank = permissionModePrivilegeRank(childPerm, childReadOnly)
 
     const diffSummary =
       run.workspaceChanges &&
@@ -2328,8 +2328,12 @@ export class SessionControlToolBroker {
         const parentPerm: SessionPermissionMode =
           parentSession.settings.lead.permissionMode ?? 'ask'
         const parentReadOnly = parentSession.settings.lead.capability === 'read_only'
-        const parentRank = permissionModePrivilegeRank(parentPerm, parentReadOnly)
-        const pauseForPrivilege = parentRank > childRank
+        const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
+          sourceMode: childPerm,
+          sourceReadOnly: childReadOnly,
+          targetMode: parentPerm,
+          targetReadOnly: parentReadOnly,
+        })
         const parentTask = this.deps.conversations.collaboration(parentSession.id)
         const pauseForWorkflow = Boolean(
           parentTask &&

@@ -223,7 +223,7 @@ export function collaborationInstructions(
     stage === 'plan'
       ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
       : leadReadOnly && ['implement', 'repair', 'collaborate'].includes(stage) && !askOnly
-        ? 'This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (at most once per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.'
+        ? 'This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (up to 4 read-only roles in parallel or at most 1 write-capable role per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.'
         : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
     !openMode && task.kind === 'plan'
       ? `In initial planning phase: Lead authors the plan and /plan @<read_only_role> chooses the independent reviewer (default @advisor); implementation remains locked until the plan is accepted and explicitly approved.`
@@ -322,6 +322,29 @@ export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
   'EnterPlanMode',
   'ExitPlanMode',
 ] as const
+
+/**
+ * Tools hard-denied for non-frozen `roleReadOnly` turns on Claude Code: direct repository file
+ * edits and plan/worktree mode switches are blocked, while `Bash`, external MCPs, and read tools
+ * operate under the inherited session permission mode.
+ */
+export const CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS = [
+  'Write',
+  'Edit',
+  'NotebookEdit',
+  'EnterWorktree',
+  'ExitWorktree',
+  'EnterPlanMode',
+  'ExitPlanMode',
+] as const
+
+const CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOL_SET: ReadonlySet<string> = new Set(
+  CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
+)
+
+export function isClaudeRoleReadOnlyDisallowedTool(name: string): boolean {
+  return CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOL_SET.has(name)
+}
 
 export const PACT_CLAUDE_READ_ONLY_SUBAGENT_TYPE = 'pact_read_only' as const
 

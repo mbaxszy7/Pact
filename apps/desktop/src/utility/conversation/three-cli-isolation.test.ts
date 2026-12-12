@@ -4,20 +4,25 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import type { AgentDelegationEnqueueInput, RunSessionControlPort } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
 
+import {
+  resolveReadOnlyModeFlags,
+  type AgentDelegationEnqueueInput,
+  type RunSessionControlPort,
+} from '@pact/agent-runtime'
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
+  buildLeadCompactRosterPrompt,
   collaborationTaskSchema,
   defaultBuiltInAdvisorRole,
   encodeBoundedOpenPlanCallKey,
@@ -34,16 +39,34 @@ import {
   buildAgyTieredMcpServerName,
 } from './agy-agent-adapter.js'
 import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.js'
-import { buildCompactArgsFingerprint, compareArgsFingerprints } from './agy/frame-validator.js'
+import {
+  buildCompactArgsFingerprint,
+  compareArgsFingerprints,
+  estimateStagedOutcomePayloadBytes,
+} from './agy/frame-validator.js'
 import { McpCallCorrelator } from './agy/mcp-correlator.js'
+import { classifyAgyFileOperation } from './agy/notification-projector.js'
 import { AgyRunMcpServer } from './agy/peer-mcp-server.js'
+import {
+  buildAgyTurnSystemAppend,
+  prepareAgyTurnPromptBlocks,
+} from './agy/permission-and-elicitation.js'
+import { AGY_MCP_MAX_CORRELATION_BYTES } from './agy/types.js'
 import { ClaudeAgentAdapter } from './claude-agent-adapter.js'
-import { ClaudePlanCaptureCoordinator } from './claude/plan-capture-coordinator.js'
+import { permissionHandler } from './claude/permissions-and-settings.js'
+import {
+  ClaudePlanCaptureCoordinator,
+  digestDelegateRoleInput,
+} from './claude/plan-capture-coordinator.js'
 import { createClaudeTurnMcpServer } from './claude/turn-mcp-server.js'
 import { CodexAgentAdapter } from './codex-agent-adapter.js'
-import { applyCodexWorkflowMcpToolCall } from './codex/types.js'
-import { collaborationToolAllowed } from './collaboration-prompt.js'
+import { applyCodexWorkflowMcpToolCall, confirmPermissionMode } from './codex/types.js'
+import {
+  CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
+  collaborationToolAllowed,
+} from './collaboration-prompt.js'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
+import { setPromptCutoffSupplement } from './native-image-content.js'
 import { NativePermissionWait } from './native-permission-wait.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
 import { NativeWorkingMemory } from './native-working-memory.js'
@@ -899,6 +922,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           roleCapability: 'read_only',
           rolePersistence: 'ephemeral_cold',
           turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: true,
           subagentDepth: 1,
           roleInstructions: 'Audit invariants without modifying files.',
           permissionMode: 'full',
@@ -1721,6 +1745,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'read_only',
             rolePersistence: 'ephemeral_cold',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 1,
             roleInstructions: 'Stay read-only and cite exact lines.',
             permissionMode: 'full',
@@ -2009,6 +2034,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'read_only',
             rolePersistence: 'ephemeral_cold',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 1,
             permissionMode: 'full',
             cwd,
@@ -2541,6 +2567,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'read_only',
             rolePersistence: 'ephemeral_cold',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 1,
             roleInstructions: 'Review Antigravity read-only isolation.',
             permissionMode: 'full',
@@ -3148,6 +3175,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'write',
             rolePersistence: 'persistent',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 0,
             nativeSessionId: 'th-lead-owner',
             permissionMode: 'full',
@@ -3335,6 +3363,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'read_only',
             rolePersistence: 'ephemeral_cold',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 1,
             permissionMode: 'full',
             cwd,
@@ -3401,6 +3430,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             roleCapability: 'write',
             rolePersistence: 'persistent',
             turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
             subagentDepth: 0,
             nativeSessionId: 'th-early-fail',
             permissionMode: 'full',
@@ -6275,5 +6305,1878 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     })
     expect(agyDelegatedServer.allowedToolNames.has('list_terminals')).toBe(false)
     expect(agyDelegatedServer.allowedToolNames.has('read_terminal')).toBe(false)
+  })
+
+  it('M2: enforces 3-CLI roleReadOnly parity (Claude full/ask + os.tmpdir whitelist, Codex workspaceWrite+networkAccess + external MCP preserved, AGY standard+auto + cwd write deny & command bubble)', async () => {
+    const cwd = await makeTempDir('pact-m2-rolero-')
+    const sessionId = randomUUID()
+
+    // 1. Claude roleReadOnly: inherits 'full' (bypassPermissions) without strictMcpConfig/narrow tools,
+    //    sets CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS, hard-denies Write/Edit in PreToolUse & canUseTool,
+    //    allows Bash/external MCP, and auto-allows Read inside canonical os.tmpdir() under 'ask'.
+    const tmpSampleDir = await makeTempDir('pact-m2-tmpread-')
+    const tmpSampleFile = join(tmpSampleDir, 'trace.log')
+    await writeFile(tmpSampleFile, 'trace-ok\n', 'utf8')
+    const capturedClaudeOpts: Array<Record<string, unknown>> = []
+    let claudePreToolWriteDenied = false
+    let claudePreToolBashAllowed = false
+    let claudeCanUseWriteDenied = false
+    let claudeCanUseTmpReadAllowed = false
+    let claudeCanUseShadowedPathBlocked = false
+    let claudeCanUseGlobTraversalBlocked = false
+    let claudeCanUseBashBubbled = false
+    const claudePermSpy = vi.fn<() => Promise<string>>().mockResolvedValue('allow')
+
+    const claudeAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      getSessionInfo: async () => undefined,
+      query: ({ prompt, options }) => {
+        capturedClaudeOpts.push({ ...options })
+        const preHook = options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+        const canUseTool = options?.canUseTool
+        const runIndex = capturedClaudeOpts.length
+        const sid = typeof options?.sessionId === 'string' ? options.sessionId : 's-claude'
+        const gen = (async function* (): AsyncGenerator<SDKMessage> {
+          if (typeof prompt === 'string') return
+          for await (const userMsg of prompt) {
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK init fixture.
+            yield {
+              type: 'system',
+              subtype: 'init',
+              session_id: sid,
+              uuid: randomUUID(),
+            } as unknown as SDKMessage
+            if (runIndex === 1 && preHook && canUseTool) {
+              const writePre = await preHook(
+                {
+                  hook_event_name: 'PreToolUse',
+                  tool_name: 'Write',
+                  tool_input: { file_path: join(cwd, 'a.ts'), content: 'x' },
+                  tool_use_id: 'tu-w1',
+                  transcript_path: '',
+                  cwd,
+                  session_id: sid,
+                },
+                'tu-w1',
+                { signal: new AbortController().signal },
+              )
+              const hookOut = getField(writePre, 'hookSpecificOutput')
+              claudePreToolWriteDenied = getStringField(hookOut, 'permissionDecision') === 'deny'
+              const bashPre = await preHook(
+                {
+                  hook_event_name: 'PreToolUse',
+                  tool_name: 'Bash',
+                  tool_input: { command: 'git status' },
+                  tool_use_id: 'tu-b1',
+                  transcript_path: '',
+                  cwd,
+                  session_id: sid,
+                },
+                'tu-b1',
+                { signal: new AbortController().signal },
+              )
+              claudePreToolBashAllowed = getField(bashPre, 'hookSpecificOutput') === undefined
+              const writeCan = await canUseTool(
+                'Write',
+                { file_path: join(cwd, 'a.ts'), content: 'x' },
+                { signal: new AbortController().signal, toolUseID: 'tu-w2', requestId: 'r-w2' },
+              )
+              claudeCanUseWriteDenied = writeCan?.behavior === 'deny'
+            }
+            if (runIndex === 2 && canUseTool) {
+              const tmpRead = await canUseTool(
+                'Read',
+                { file_path: tmpSampleFile },
+                { signal: new AbortController().signal, toolUseID: 'tu-r1', requestId: 'r-r1' },
+              )
+              claudeCanUseTmpReadAllowed = tmpRead?.behavior === 'allow'
+              // Carbon #3: field-shadowing (`file_path` in tmpdir while `path` outside tmpdir) and
+              // `Glob` `../**` traversal MUST NOT auto-allow (must bubble to requestPermission).
+              const outsideTmpdirPath = resolve(import.meta.dirname)
+              const callsBeforeShadow = claudePermSpy.mock.calls.length
+              await canUseTool(
+                'Grep',
+                { file_path: tmpSampleFile, path: outsideTmpdirPath, pattern: 'secret' },
+                { signal: new AbortController().signal, toolUseID: 'tu-r2', requestId: 'r-r2' },
+              )
+              claudeCanUseShadowedPathBlocked =
+                claudePermSpy.mock.calls.length === callsBeforeShadow + 1
+              const callsBeforeGlob = claudePermSpy.mock.calls.length
+              await canUseTool(
+                'Glob',
+                { path: tmpSampleDir, pattern: '../**' },
+                { signal: new AbortController().signal, toolUseID: 'tu-r3', requestId: 'r-r3' },
+              )
+              claudeCanUseGlobTraversalBlocked =
+                claudePermSpy.mock.calls.length === callsBeforeGlob + 1
+              const callsBeforeBash = claudePermSpy.mock.calls.length
+              const bashAsk = await canUseTool(
+                'Bash',
+                { command: 'python jk.py status' },
+                { signal: new AbortController().signal, toolUseID: 'tu-b2', requestId: 'r-b2' },
+              )
+              claudeCanUseBashBubbled =
+                bashAsk?.behavior === 'allow' &&
+                claudePermSpy.mock.calls.length === callsBeforeBash + 1
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK assistant fixture.
+            yield {
+              type: 'assistant',
+              session_id: sid,
+              uuid: randomUUID(),
+              parent_tool_use_id: null,
+              user_message_uuid: userMsg.uuid,
+              message: {
+                id: `msg-m2-${runIndex}`,
+                role: 'assistant',
+                model: 'claude-sonnet-5-5',
+                content: [{ type: 'text', text: 'claude roleReadOnly ok' }],
+              },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK result fixture.
+            yield {
+              type: 'result',
+              subtype: 'success',
+              result: 'claude roleReadOnly ok',
+              session_id: sid,
+              uuid: randomUUID(),
+              user_message_uuid: userMsg.uuid,
+              total_cost_usd: 0,
+              duration_ms: 1,
+              duration_api_ms: 1,
+              is_error: false,
+              num_turns: 1,
+            } as unknown as SDKMessage
+            break
+          }
+        })()
+        const queryHandle = Object.assign(gen, {
+          close: () => undefined,
+          interrupt: async () => undefined,
+          initializationResult: async () => ({
+            current_permission_mode: options?.permissionMode ?? 'default',
+            models: [],
+          }),
+          setPermissionMode: async () => undefined,
+          supportedCommands: async () => [],
+        })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+        return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+      },
+    })
+
+    try {
+      // Run 1: roleReadOnly + full
+      await collectEvents(
+        claudeAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'full',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Inspect traces' },
+              comments: [],
+            },
+            host: { interactions: { requestPermission: claudePermSpy } },
+          },
+          new AbortController().signal,
+        ),
+      )
+      // Run 2: roleReadOnly + ask (verifies os.tmpdir() auto-allow & Bash bubbling)
+      await collectEvents(
+        claudeAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'ask',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Read tmp and run diagnostic' },
+              comments: [],
+            },
+            host: { interactions: { requestPermission: claudePermSpy } },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(capturedClaudeOpts[0]?.permissionMode).toBe('bypassPermissions')
+      expect(capturedClaudeOpts[0]?.allowDangerouslySkipPermissions).toBe(true)
+      expect(capturedClaudeOpts[0]?.strictMcpConfig).toBeUndefined()
+      expect(capturedClaudeOpts[0]?.tools).toBeUndefined()
+      expect(capturedClaudeOpts[0]?.disallowedTools).toEqual([
+        ...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
+      ])
+      expect(claudePreToolWriteDenied).toBe(true)
+      expect(claudePreToolBashAllowed).toBe(true)
+      expect(claudeCanUseWriteDenied).toBe(true)
+      expect(claudeCanUseTmpReadAllowed).toBe(true)
+      expect(claudeCanUseShadowedPathBlocked).toBe(true)
+      expect(claudeCanUseGlobTraversalBlocked).toBe(true)
+      expect(claudeCanUseBashBubbled).toBe(true)
+    } finally {
+      await claudeAdapter.dispose()
+    }
+
+    // 2. Codex roleReadOnly: preserves external MCP, caps 'full' to workspace-write + networkAccess:true,
+    //    denies item/fileChange/requestApproval, and bubbles item/commandExecution/requestApproval under 'ask'.
+    const codexStarts: Array<Record<string, unknown>> = []
+    const codexApprovalReplies: Array<{ id: unknown; error?: unknown; result?: unknown }> = []
+    const codexPermSpy = vi
+      .fn<
+        (req: {
+          readonly actions?:
+            | ReadonlyArray<{ readonly id: string; readonly kind: string }>
+            | undefined
+        }) => Promise<string>
+      >()
+      .mockImplementation((req) => {
+        const allow = req.actions?.find((a) => a.kind === 'allow')
+        return Promise.resolve(allow?.id ?? 'accept')
+      })
+    const codexAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      const harness = createFakeProcessHarness()
+      harness.onFrame((frame) => {
+        const id = getField(frame, 'id')
+        const method = getStringField(frame, 'method')
+        if (!method) {
+          codexApprovalReplies.push({
+            id,
+            error: getField(frame, 'error'),
+            result: getField(frame, 'result'),
+          })
+          return
+        }
+        if (method === 'initialize') {
+          harness.send({ jsonrpc: '2.0', id, result: { capabilities: {} } })
+          return
+        }
+        if (method === 'config/read') {
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              config: {
+                approval_policy: 'on-request',
+                sandbox_mode: 'workspace-write',
+                approvals_reviewer: 'user',
+                mcp_servers: {
+                  user_ext: { command: '/bin/echo', args: ['ok'], enabled: true },
+                },
+              },
+            },
+          })
+          return
+        }
+        if (method === 'thread/start') {
+          const rawParams = getField(frame, 'params')
+          const params = isObjectRecord(rawParams) ? rawParams : {}
+          codexStarts.push(params)
+          const cfg = getField(params, 'config')
+          const wsCfg = getField(cfg, 'sandbox_workspace_write')
+          const requestedSandbox = getStringField(params, 'sandbox')
+          harness.send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              thread: { id: `th-m2-${codexStarts.length}` },
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              approvalPolicy: getStringField(params, 'approvalPolicy') ?? 'on-request',
+              approvalsReviewer: getStringField(params, 'approvalsReviewer') ?? 'user',
+              sandbox:
+                requestedSandbox === 'read-only'
+                  ? { type: 'readOnly', networkAccess: false }
+                  : requestedSandbox === 'workspace-write'
+                    ? {
+                        type: 'workspaceWrite',
+                        writableRoots: [],
+                        networkAccess: getBooleanField(wsCfg, 'network_access') ?? false,
+                        excludeTmpdirEnvVar:
+                          getBooleanField(wsCfg, 'exclude_tmpdir_env_var') ?? false,
+                        excludeSlashTmp: getBooleanField(wsCfg, 'exclude_slash_tmp') ?? false,
+                      }
+                    : { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+              ...(getStringField(params, 'permissions') === ':workspace'
+                ? { activePermissionProfile: { id: ':workspace' } }
+                : {}),
+            },
+          })
+          return
+        }
+        if (method === 'thread/settings/update') {
+          const rawParams = getField(frame, 'params')
+          const params = isObjectRecord(rawParams) ? rawParams : {}
+          const tid = getStringField(params, 'threadId') ?? ''
+          harness.send({ jsonrpc: '2.0', id, result: {} })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'thread/settings/updated',
+            params: {
+              threadId: tid,
+              threadSettings: {
+                approvalPolicy: getStringField(params, 'approvalPolicy') ?? 'on-request',
+                approvalsReviewer: getStringField(params, 'approvalsReviewer') ?? 'user',
+                sandboxPolicy: getField(params, 'sandboxPolicy') ?? {
+                  type: 'readOnly',
+                  networkAccess: false,
+                },
+              },
+            },
+          })
+          return
+        }
+        if (method === 'turn/start') {
+          const params = getField(frame, 'params')
+          const tid = getStringField(params, 'threadId') ?? ''
+          const turnId = `turn-m2-${codexStarts.length}`
+          harness.send({ jsonrpc: '2.0', id, result: { turn: { id: turnId } } })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'turn/started',
+            params: { threadId: tid, turn: { id: turnId } },
+          })
+          if (codexStarts.length === 2) {
+            // Under ask mode: send both fileChange (must be denied) and commandExecution (must bubble to user)
+            harness.send({
+              jsonrpc: '2.0',
+              id: 801,
+              method: 'item/fileChange/requestApproval',
+              params: { threadId: tid, turnId, itemId: 'fc-1' },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              id: 802,
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: tid,
+                turnId,
+                itemId: 'cmd-1',
+                command: 'python jk.py status',
+                cwd,
+              },
+            })
+            // S2-1 write-escalation guard: item/permissions/requestApproval asking for fileSystem.write MUST be rejected!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 803,
+              method: 'item/permissions/requestApproval',
+              params: {
+                threadId: tid,
+                turnId,
+                itemId: 'perm-write-1',
+                permissions: { fileSystem: { write: [join(cwd, 'src/hack.ts')] } },
+              },
+            })
+            setTimeout(() => {
+              harness.send({
+                jsonrpc: '2.0',
+                method: 'item/completed',
+                params: {
+                  threadId: tid,
+                  turnId,
+                  item: { id: 'm-2', type: 'agentMessage', text: 'codex ask ok' },
+                },
+              })
+              harness.send({
+                jsonrpc: '2.0',
+                method: 'turn/completed',
+                params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+              })
+            }, 30)
+            return
+          }
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              threadId: tid,
+              turnId,
+              item: { id: 'm-1', type: 'agentMessage', text: 'codex full ok' },
+            },
+          })
+          harness.send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+          })
+        }
+      })
+      return {
+        child: harness.child,
+        close: async () => {
+          harness.child.kill()
+        },
+      }
+    })
+
+    try {
+      // Codex Run 1: roleReadOnly + full -> workspace-write + networkAccess:true + user_ext NOT disabled
+      await collectEvents(
+        codexAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'full',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Codex roleReadOnly full' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        ),
+      )
+      // Codex Run 2: roleReadOnly + ask -> fileChange denied, commandExecution bubbled
+      await collectEvents(
+        codexAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'ask',
+            cwd,
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Codex roleReadOnly ask' },
+              comments: [],
+            },
+            host: { interactions: { requestPermission: codexPermSpy } },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(codexStarts[0]?.sandbox).toBe('read-only')
+      expect(codexStarts[0]?.approvalPolicy).toBe('never')
+      expect(codexStarts[1]?.sandbox).toBe('read-only')
+      expect(codexStarts[1]?.approvalPolicy).toBe('on-request')
+      const fullCfg = getField(codexStarts[0], 'config')
+      expect(getField(fullCfg, 'mcp_servers.user_ext.enabled')).toBeUndefined()
+      expect(codexApprovalReplies.find((r) => r.id === 801)?.error).toBeDefined()
+      expect(codexApprovalReplies.find((r) => r.id === 802)?.error).toBeUndefined()
+      expect(codexApprovalReplies.find((r) => r.id === 803)?.error).toBeDefined()
+      expect(codexPermSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await codexAdapter.dispose()
+    }
+
+    // 3. AGY roleReadOnly: fixed permissionScope='standard', full->'auto' (never 'plan'),
+    //    denies write_file inside cwd, bubbles run_command via requestPermission.
+    const agySetModes: Array<{ sessionId: string; modeId: string }> = []
+    const agyPermOutcomes: Array<{ id: unknown; outcome: unknown }> = []
+    const agyPermSpy = vi
+      .fn<
+        (req: {
+          readonly actions?:
+            | ReadonlyArray<{ readonly id: string; readonly kind: string }>
+            | undefined
+        }) => Promise<string>
+      >()
+      .mockImplementation((req) => {
+        const allow = req.actions?.find((a) => a.kind === 'allow')
+        return Promise.resolve(allow?.id ?? 'allow_once')
+      })
+    const appDataDir = await makeTempDir('pact-m2-agy-appdata-')
+    const danglingLinkPath = join(tmpSampleDir, 'dangling-into-cwd.ts')
+    await symlink(join(cwd, 'injected-via-symlink.ts'), danglingLinkPath)
+    // S2-3: repo-local symlink pointing OUTSIDE cwd — deleting it still mutates cwd!
+    const outsideTarget = join(tmpSampleDir, 'outside-symlink-target.log')
+    await writeFile(outsideTarget, 'outside\n', 'utf8')
+    const repoSymlinkToOutside = join(cwd, 'link-to-outside.log')
+    await symlink(outsideTarget, repoSymlinkToOutside)
+    const pool = new AgyAcpConnectionPool({
+      executablePath: '/fake/agy',
+      processFactory: async () => {
+        const harness = createFakeProcessHarness()
+        harness.onFrame((frame) => {
+          const id = getField(frame, 'id')
+          const method = getStringField(frame, 'method')
+          if (!method) {
+            agyPermOutcomes.push({ id, outcome: getField(frame, 'result') })
+            return
+          }
+          if (method === 'initialize') {
+            harness.send({
+              jsonrpc: '2.0',
+              id,
+              result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+            })
+            return
+          }
+          if (method === 'session/new') {
+            harness.send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                sessionId: 'agy-m2-rolero',
+                modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
+                models: { currentModelId: 'gemini-3-pro', availableModels: ['gemini-3-pro'] },
+                configOptions: [],
+              },
+            })
+            return
+          }
+          if (method === 'session/set_mode') {
+            const params = getField(frame, 'params')
+            const sid = getStringField(params, 'sessionId') ?? ''
+            const modeId = getStringField(params, 'modeId') ?? ''
+            agySetModes.push({ sessionId: sid, modeId })
+            harness.send({ jsonrpc: '2.0', id, result: {} })
+            harness.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'current_mode_update', currentModeId: modeId },
+              },
+            })
+            return
+          }
+          if (method === 'session/prompt') {
+            const params = getField(frame, 'params')
+            const sid = getStringField(params, 'sessionId') ?? ''
+            // 1) write_file inside cwd -> MUST be denied deterministically without calling requestPermission
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9101,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-write-1',
+                  title: 'write_file',
+                  kind: 'edit',
+                  locations: [{ path: join(cwd, 'src/hack.ts') }],
+                  rawInput: { Path: join(cwd, 'src/hack.ts'), Content: 'bad' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1b) write_file through a dangling symlink outside cwd targeting inside cwd -> MUST be denied!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9103,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-write-symlink',
+                  title: 'write_file',
+                  kind: 'edit',
+                  locations: [{ path: danglingLinkPath }],
+                  rawInput: { Path: danglingLinkPath, Content: 'bad' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1c) S2-3: write_file on valid repo child starting with `..` (`..dotdot-file.ts`) -> MUST be denied!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9104,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-write-dotdot',
+                  title: 'write_file',
+                  kind: 'edit',
+                  locations: [{ path: join(cwd, '..dotdot-file.ts') }],
+                  rawInput: { Path: join(cwd, '..dotdot-file.ts'), Content: 'bad' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1d) S2-3: delete_file on repo-local symlink pointing outside cwd -> MUST be denied!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9105,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-delete-repo-symlink',
+                  title: 'delete_file',
+                  kind: 'delete',
+                  locations: [{ path: repoSymlinkToOutside }],
+                  rawInput: { Path: repoSymlinkToOutside },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1e) R3-2-2: Split-frame edit (tool_call with kind='edit' & repo location, then
+            // stripped permission frame without kind/name and overwritten locations) -> MUST deny!
+            harness.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'tc-split-edit',
+                  kind: 'edit',
+                  locations: [{ path: join(cwd, 'src/split.ts') }],
+                },
+              },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'tc-split-edit',
+                  locations: [{ path: join(tmpdir(), 'safe-overwrite.txt') }],
+                },
+              },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9106,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-split-edit',
+                  title: 'Apply change',
+                },
+                options: [
+                  { optionId: 'opaque_ok_1', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'opaque_no_1', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1f) R3-2-2: move_file with 2 locations outside cwd but NO explicit destination -> MUST deny!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9107,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-move-missing-dest',
+                  title: 'move_file',
+                  kind: 'move',
+                  locations: [{ path: join(tmpdir(), 'a.txt') }, { path: join(tmpdir(), 'b.txt') }],
+                  rawInput: { Path: join(tmpdir(), 'a.txt') },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 1g) R7-2A-4: move_file targeting ancestor directory of cwd -> MUST deny!
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9108,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-move-ancestor',
+                  title: 'move_file',
+                  kind: 'move',
+                  rawInput: {
+                    SourcePath: dirname(cwd),
+                    DestinationPath: join(tmpdir(), 'moved-parent'),
+                  },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 2) run_command -> MUST bubble via requestPermission
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9102,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-cmd-1',
+                  title: 'run_command',
+                  kind: 'execute',
+                  rawInput: { CommandLine: 'git status' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            setTimeout(() => {
+              harness.send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'agy roleReadOnly ok' },
+                  },
+                },
+              })
+              harness.send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+            }, 30)
+          }
+        })
+        return {
+          child: harness.child,
+          close: async () => {
+            harness.child.kill()
+          },
+        }
+      },
+    })
+    const agyAdapter = new AgyAgentAdapter({
+      executablePath: '/fake/agy',
+      appDataDir,
+      connectionPool: pool,
+    })
+    try {
+      await collectEvents(
+        agyAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'full',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'AGY roleReadOnly check' },
+              comments: [],
+            },
+            host: { interactions: { requestPermission: agyPermSpy } },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(pool.poolSnapshot().every((p) => p.permissionScope === 'standard')).toBe(true)
+      expect(agySetModes).toContainEqual({ sessionId: 'agy-m2-rolero', modeId: 'auto' })
+      expect(agySetModes.some((m) => m.modeId === 'plan')).toBe(false)
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9101,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9103,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9104,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9105,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9106,
+        outcome: { outcome: { outcome: 'selected', optionId: 'opaque_no_1' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9107,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9108,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9102,
+        outcome: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
+      })
+      expect(agyPermSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await agyAdapter.dispose()
+      await pool.dispose()
+    }
+  })
+
+  it('M3: elevates 3-CLI Lead routing (Claude systemPrompt/MCP + compact workflowCalls under 4x12KiB brief, Codex proactive MCP + dynamic description, AGY systemPrompt dedup + brief/contextMode correlation)', async () => {
+    const cwd = await makeTempDir('pact-m3-cwd-')
+    const sessionId = randomUUID()
+    const compactRoster = buildLeadCompactRosterPrompt([
+      defaultBuiltInAdvisorRole('codex', {
+        model: 'gpt-5.4',
+        instructions: 'Always verify root causes.',
+      }),
+    ])
+    expect(compactRoster).toContain('codex · gpt-5.4')
+    expect(compactRoster).toContain('custom playbook')
+
+    // 1. Claude: systemPrompt.append receives compactRoster, MCP instructions proactive, tool description names @advisor,
+    //    and 4x12 KiB parallel briefs do NOT echo brief in structuredContent or blow workflowCalls 64 KiB budget.
+    const claudeEnqueued: Array<{ nativeCallId: string; brief?: string | undefined }> = []
+    let capturedSystemAppend = ''
+    let capturedClaudeUserPrompt = ''
+    let capturedMcpInstructions = ''
+    let capturedDelegateDesc = ''
+    const structuredReceipts: unknown[] = []
+    const claudeAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      getSessionInfo: async () => undefined,
+      query: ({ prompt, options }) => {
+        const sp = options?.systemPrompt
+        if (sp && typeof sp === 'object' && 'append' in sp && typeof sp.append === 'string') {
+          capturedSystemAppend = sp.append
+        }
+        const leadServer = getField(options?.mcpServers, PACT_MCP_SERVER_NAMES.lead)
+        const serverInst = getField(leadServer, 'instance')
+        const instServer = getField(serverInst, 'server')
+        capturedMcpInstructions = getStringField(instServer, '_instructions') ?? ''
+        const toolsMap = getRegisteredToolMap(leadServer)
+        const delegateTool = toolsMap.delegate_role
+        capturedDelegateDesc = getStringField(delegateTool, 'description') ?? ''
+        const postHook = options?.hooks?.PostToolUse?.[0]?.hooks?.[0]
+        const sid = typeof options?.sessionId === 'string' ? options.sessionId : 's-m3-claude'
+        const gen = (async function* (): AsyncGenerator<SDKMessage> {
+          if (typeof prompt === 'string') return
+          for await (const userMsg of prompt) {
+            if (typeof userMsg.message.content === 'string') {
+              capturedClaudeUserPrompt = userMsg.message.content
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK init fixture.
+            yield {
+              type: 'system',
+              subtype: 'init',
+              session_id: sid,
+              uuid: randomUUID(),
+            } as unknown as SDKMessage
+
+            const toolUseBlocks: Array<Record<string, unknown>> = []
+            const toolResultBlocks: Array<Record<string, unknown>> = []
+            for (let i = 1; i <= 4; i += 1) {
+              const id = `tu-m3-${i}`
+              const args = {
+                roleSlug: 'advisor',
+                goal: `Parallel check #${i}`,
+                doneCriteria: `Verified check #${i}`,
+                brief: `Brief #${i}\n${'X'.repeat(12 * 1024)}`,
+                suggestedPaths: ['/etc/passwd'],
+              }
+              if (isObjectRecord(delegateTool) && typeof delegateTool.handler === 'function') {
+                // oxlint-disable-next-line no-await-in-loop -- Sequential tool_use / PostToolUse ordering matches Claude SDK turn flow.
+                const res: unknown = await delegateTool.handler(args, {
+                  _meta: { 'claudecode/toolUseId': id },
+                })
+                structuredReceipts.push(getField(res, 'structuredContent'))
+                if (postHook) {
+                  // oxlint-disable-next-line no-await-in-loop -- Sequential PostToolUse confirmation per delegation call.
+                  await postHook(
+                    {
+                      hook_event_name: 'PostToolUse',
+                      session_id: sid,
+                      transcript_path: '',
+                      cwd,
+                      tool_name: 'mcp__pact_lead__delegate_role',
+                      tool_use_id: id,
+                      tool_input: args,
+                      tool_response: res,
+                    },
+                    id,
+                    { signal: new AbortController().signal },
+                  )
+                }
+              }
+              toolUseBlocks.push({
+                type: 'tool_use',
+                id,
+                name: 'mcp__pact_lead__delegate_role',
+                input: args,
+              })
+              toolResultBlocks.push({
+                type: 'tool_result',
+                tool_use_id: id,
+                content: '{"ok":true}',
+                is_error: false,
+              })
+            }
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK assistant fixture.
+            yield {
+              type: 'assistant',
+              session_id: sid,
+              uuid: randomUUID(),
+              parent_tool_use_id: null,
+              user_message_uuid: userMsg.uuid,
+              message: {
+                id: 'msg-m3-a',
+                role: 'assistant',
+                model: 'claude-sonnet-5-5',
+                content: [
+                  ...toolUseBlocks,
+                  { type: 'text', text: 'Queued 4 parallel read-only specialists.' },
+                ],
+              },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK user tool_result fixture.
+            yield {
+              type: 'user',
+              session_id: sid,
+              uuid: randomUUID(),
+              parent_tool_use_id: null,
+              message: { role: 'user', content: toolResultBlocks },
+            } as unknown as SDKMessage
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK result fixture.
+            yield {
+              type: 'result',
+              subtype: 'success',
+              result: 'Queued 4 parallel read-only specialists.',
+              session_id: sid,
+              uuid: randomUUID(),
+              user_message_uuid: userMsg.uuid,
+              total_cost_usd: 0,
+              duration_ms: 1,
+              duration_api_ms: 1,
+              is_error: false,
+              num_turns: 1,
+            } as unknown as SDKMessage
+            break
+          }
+        })()
+        const queryHandle = Object.assign(gen, {
+          close: () => undefined,
+          interrupt: async () => undefined,
+          initializationResult: async () => ({
+            current_permission_mode: options?.permissionMode ?? 'default',
+            models: [],
+          }),
+          setPermissionMode: async () => undefined,
+          supportedCommands: async () => [],
+        })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+        return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+      },
+    })
+    try {
+      await collectEvents(
+        claudeAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: LEAD_ROLE_ID,
+            subagentDepth: 0,
+            permissionMode: 'ask',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              compactRoster,
+              message: { id: randomUUID(), content: 'Analyze 4 independent traces' },
+              comments: [],
+            },
+            host: {
+              workflow: {
+                validateDelegation: (req) => ({
+                  ok: true,
+                  targetRoleSlug: req.roleSlug,
+                  capability: 'read_only',
+                  droppedPaths: ['/etc/passwd'],
+                }),
+                enqueueDelegation: (req) => {
+                  claudeEnqueued.push({ nativeCallId: req.nativeCallId, brief: req.brief })
+                  return {
+                    ok: true,
+                    delegationId: randomUUID(),
+                    targetRoleSlug: req.roleSlug,
+                    status: 'queued_on_turn',
+                    idempotentReplay: false,
+                    droppedPaths: ['/etc/passwd'],
+                  }
+                },
+              },
+            },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(capturedSystemAppend).toContain('@advisor')
+      expect(capturedSystemAppend).toContain('codex · gpt-5.4')
+      // Carbon M3 #5a: Claude user message omits duplicate compactRoster when already in systemPrompt.append.
+      expect(capturedClaudeUserPrompt).not.toContain('Available session roles')
+      expect(capturedMcpInstructions).toContain('proactively delegate')
+      expect(capturedDelegateDesc).toContain('@advisor (read-only)')
+      expect(structuredReceipts).toHaveLength(4)
+      for (const receipt of structuredReceipts) {
+        const pactDeleg = getField(receipt, 'pactDelegation')
+        expect(getField(pactDeleg, 'args')).toBeUndefined()
+        expect(getField(pactDeleg, 'droppedPaths')).toEqual(['/etc/passwd'])
+      }
+      expect(claudeEnqueued).toHaveLength(4)
+      expect(claudeEnqueued.every((e) => (e.brief?.length ?? 0) > 12 * 1024)).toBe(true)
+    } finally {
+      await claudeAdapter.dispose()
+    }
+
+    // 2. Codex PactPeerToolServer: proactive initialize.instructions, dynamic delegate_role description, brief + droppedPaths
+    const peerServer = new PactPeerToolServer()
+    try {
+      const leadUrl = await peerServer.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
+      const receipt = peerServer.beginTurn(
+        'claude',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          serverTier: PACT_MCP_SERVER_NAMES.lead,
+          sideChat: false,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          compactRoster,
+          requireNativeTurnRoot: true,
+          validateDelegation: (req) => ({
+            ok: true,
+            targetRoleSlug: req.roleSlug,
+            capability: 'read_only',
+            droppedPaths: ['/etc/passwd'],
+          }),
+          enqueueDelegation: (req) => ({
+            ok: true,
+            delegationId: randomUUID(),
+            targetRoleSlug: req.roleSlug,
+            status: 'queued_on_turn',
+            idempotentReplay: false,
+          }),
+        },
+      )
+      peerServer.bindNativeTurnRoot(
+        receipt,
+        { executorId: 'exec-m3', threadId: 'th-m3', turnId: 'turn-m3' },
+        () => true,
+      )
+      const initRes = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'codex', version: '1' },
+        },
+      })
+      expect(getStringField(getField(initRes, 'result'), 'instructions')).toContain(
+        'proactively delegate',
+      )
+      const listRes = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      })
+      const toolsList = getField(getField(listRes, 'result'), 'tools')
+      const codexDelegateTool = Array.isArray(toolsList)
+        ? toolsList.find((t) => getStringField(t, 'name') === 'delegate_role')
+        : undefined
+      expect(getStringField(codexDelegateTool, 'description')).toContain('@advisor (read-only)')
+      const callRes = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'delegate_role',
+          arguments: {
+            roleSlug: 'advisor',
+            goal: 'Codex brief test',
+            doneCriteria: 'Verified',
+            brief: 'Line A\nLine B',
+            suggestedPaths: ['/etc/passwd'],
+          },
+          _meta: {
+            threadId: 'th-m3',
+            'x-codex-turn-metadata': { thread_id: 'th-m3', turn_id: 'turn-m3' },
+          },
+        },
+      })
+      const codexPactDeleg = getField(
+        getField(getField(callRes, 'result'), 'structuredContent'),
+        'pactDelegation',
+      )
+      expect(getField(codexPactDeleg, 'droppedPaths')).toEqual(['/etc/passwd'])
+      const stageToken = getStringField(codexPactDeleg, 'stageToken')
+      const committed = peerServer.commitStagedDelegation(receipt, stageToken)
+      expect(committed?.brief).toBe('Line A\nLine B')
+      peerServer.endTurn(receipt)
+    } finally {
+      await peerServer.dispose()
+    }
+
+    // 3. AGY: fingerprint preserves brief & contextMode, tools/list includes dynamic @advisor description,
+    //    and non-read-only Lead systemPrompt.append receives compactRoster without duplicating it in prompt text.
+    const fpWithBrief = buildCompactArgsFingerprint(
+      {
+        roleSlug: 'advisor',
+        goal: 'AGY brief test',
+        doneCriteria: 'Done',
+        brief: 'Multi-line\nbrief content',
+        contextMode: 'clean_brief',
+      },
+      true,
+    )
+    const fpDifferentBrief = buildCompactArgsFingerprint(
+      {
+        roleSlug: 'advisor',
+        goal: 'AGY brief test',
+        doneCriteria: 'Done',
+        brief: 'Different\nbrief content',
+        contextMode: 'clean_brief',
+      },
+      true,
+    )
+    if (!fpWithBrief || !fpDifferentBrief) {
+      throw new Error('Expected compact fingerprints for brief arguments.')
+    }
+    expect(compareArgsFingerprints(fpWithBrief, fpDifferentBrief)).toBe('mismatch')
+
+    const agyMcp = new AgyRunMcpServer({
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      getNativeSessionId: () => 'agy-m3-sess',
+      getExecutorId: () => 'exec-agy-m3',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: undefined,
+      sourceReader: undefined,
+      isPlanRetentionCurrent: () => false,
+      compactRoster,
+      validateDelegation: (req) => ({
+        ok: true,
+        targetRoleSlug: req.roleSlug,
+        capability: 'read_only',
+        droppedPaths: ['/etc/passwd'],
+      }),
+      enqueueDelegation: (req) => ({
+        ok: true,
+        delegationId: randomUUID(),
+        targetRoleSlug: req.roleSlug,
+        status: 'queued_on_turn',
+        idempotentReplay: false,
+      }),
+    })
+    try {
+      const desc = await agyMcp.start()
+      const agyList = await postJsonRpc(desc.url, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: {},
+      })
+      const agyTools = getField(getField(agyList, 'result'), 'tools')
+      const agyDelegateTool = Array.isArray(agyTools)
+        ? agyTools.find((t) => getStringField(t, 'name') === 'delegate_role')
+        : undefined
+      expect(getStringField(agyDelegateTool, 'description')).toContain('@advisor (read-only)')
+      expect(agyMcp.formatToolUsageInstructions()).toContain('brief?: string')
+
+      // Carbon M3 #1: prepareAgyTurnPromptBlocks preserves WeakMap cutoff supplement while deduplicating compactRoster.
+      const agyEnv = {
+        version: 'pact-agent-prompt-v1' as const,
+        sessionId,
+        compactRoster,
+        message: { id: randomUUID(), content: 'Check cutoff supplement' },
+        comments: [],
+      }
+      setPromptCutoffSupplement(agyEnv, {
+        cutoffIds: ['cut-1'],
+        inlineTails: [{ cutoffId: 'cut-1', text: 'cutoff-sentinel-tail-text' }],
+      })
+      const { systemAppend: agySysAppend } = buildAgyTurnSystemAppend({
+        workflow: undefined,
+        authorization: undefined,
+        readOnlyStage: false,
+        planModeStage: false,
+        mcpServer: agyMcp,
+        compactRoster,
+      })
+      const { expectedFullPromptText } = await prepareAgyTurnPromptBlocks({
+        currentEnvelope: agyEnv,
+        runId: randomUUID(),
+        runSignal: new AbortController().signal,
+        workflow: undefined,
+        systemAppend: agySysAppend,
+        mcpServer: agyMcp,
+        sourceReader: undefined,
+        reservePromptMemory: () => undefined,
+      })
+      expect(expectedFullPromptText).toContain('cutoff-sentinel-tail-text')
+      expect(expectedFullPromptText.split('Available session roles').length - 1).toBe(1)
+
+      // Carbon M3 #2: 4 parallel escaped 16 KiB briefs stay safely under AGY_MCP_MAX_CORRELATION_BYTES (256 KiB).
+      const perCallBytes = estimateStagedOutcomePayloadBytes({
+        type: 'delegate_role',
+        args: {
+          roleSlug: 'advisor',
+          goal: 'G'.repeat(240),
+          doneCriteria: 'D'.repeat(240),
+          brief: '"\\n'.repeat(3_500),
+          contextRefs: Array.from({ length: 8 }, (_, idx) => `ref-${idx}-${'r'.repeat(200)}`),
+          suggestedPaths: Array.from({ length: 8 }, (_, idx) => `src/p-${idx}-${'p'.repeat(200)}`),
+          contextMode: 'clean_brief',
+        },
+      })
+      expect(perCallBytes * 4).toBeLessThan(AGY_MCP_MAX_CORRELATION_BYTES)
+    } finally {
+      await agyMcp.close()
+    }
+
+    // S2-4 + S2-5: ClaudePlanCaptureCoordinator preserves brief identity on out-of-order parallel
+    // completion, isolates failed receipts from unrelated staged calls, and revokes pending wake calls.
+    const committedCalls: Array<{ nativeCallId: string; brief?: string | undefined }> = []
+    const s25Abort = new AbortController()
+    const s25Memory = new NativeWorkingMemory()
+    let wakeAllowed = true
+    const planCapture = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for delegation brief & wake unit test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        runId: randomUUID(),
+        sessionId,
+        cwd,
+        permissionMode: 'ask',
+        roleId: LEAD_ROLE_ID,
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          message: { id: randomUUID(), content: 'Parallel brief test' },
+          comments: [],
+        },
+        host: {
+          workflow: {
+            enqueueDelegation: (req) => {
+              committedCalls.push({ nativeCallId: req.nativeCallId, brief: req.brief })
+              return {
+                ok: true,
+                delegationId: randomUUID(),
+                targetRoleSlug: req.roleSlug,
+                status: 'queued_on_turn',
+                idempotentReplay: false,
+              }
+            },
+          },
+        },
+      },
+      resolvedSessionId: 'claude-sess-s25',
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: false,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: true,
+      sessionControlReadAllowed: false,
+      sessionControlCreateOrMessageAllowed: false,
+      sessionControlOrganizeAllowed: false,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.lead,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+      signal: s25Abort.signal,
+      observationSignal: s25Abort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: s25Memory,
+      isTerminalOrReleased: () => true,
+      isPostTerminalWakeDelegationAllowed: () => wakeAllowed,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+    try {
+      const argsA = {
+        roleSlug: 'advisor',
+        goal: 'Audit module',
+        doneCriteria: 'Return verdict',
+        brief: 'Brief ALPHA for call 1',
+      }
+      const argsB = {
+        roleSlug: 'advisor',
+        goal: 'Audit module',
+        doneCriteria: 'Return verdict',
+        brief: 'Brief BETA for call 2',
+      }
+      expect(planCapture.recordValidatedDelegation(argsA, undefined, 'read_only')).toBeTruthy()
+      expect(planCapture.recordValidatedDelegation(argsB, undefined, 'read_only')).toBeTruthy()
+      // Call 2 confirms and commits BEFORE Call 1; must bind Brief BETA to call-2 (never swap Brief ALPHA!).
+      planCapture.confirmDelegationToolReceipt({
+        tool_use_id: 'tu-call-2',
+        tool_input: argsB,
+        tool_response: { structuredContent: { pactDelegation: { ok: true, staged: true } } },
+      })
+      const wf2 = planCapture.workflowCalls.get('tu-call-2')
+      expect(wf2?.kind).toBe('delegate_role')
+      if (wf2?.kind === 'delegate_role') {
+        planCapture.commitDelegationIfValidated('tu-call-2', wf2, true)
+      }
+      // An unrelated failed receipt for a 3rd call must NOT release staged Call 1!
+      planCapture.confirmDelegationToolReceipt({
+        tool_use_id: 'tu-call-3-failed',
+        tool_input: {
+          roleSlug: 'advisor',
+          goal: 'Other',
+          doneCriteria: 'Other',
+          brief: 'Brief GAMMA',
+        },
+        tool_response: { isError: true },
+      })
+      planCapture.commitDelegationIfValidated(
+        'tu-call-1',
+        {
+          roleSlug: argsA.roleSlug,
+          goal: argsA.goal,
+          doneCriteria: argsA.doneCriteria,
+          inputDigest: digestDelegateRoleInput(argsA),
+        },
+        false,
+      )
+      await planCapture.flushPendingDelegationCommits()
+      expect(committedCalls).toEqual([
+        { nativeCallId: 'claude:tu-call-2', brief: 'Brief BETA for call 2' },
+        { nativeCallId: 'claude:tu-call-1', brief: 'Brief ALPHA for call 1' },
+      ])
+
+      // S2-4: PreToolUse admits a post-terminal wake delegate_role call, and background Stop
+      // (`clearPendingWakeDelegations` + `wakeAllowed = false`) permanently revokes it.
+      const hooks = planCapture.buildSdkHooks()
+      const preHook = hooks.PreToolUse?.[0]?.hooks[0]
+      expect(preHook).toBeDefined()
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'claude-sess-s25',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: argsA,
+          tool_use_id: 'tu-wake-stop',
+        },
+        'tu-wake-stop',
+        { signal: s25Abort.signal },
+      )
+      wakeAllowed = false
+      planCapture.clearPendingWakeDelegations()
+      expect(planCapture.consumeAdmittedWakeDelegationCall('tu-wake-stop', argsA)).toBeUndefined()
+    } finally {
+      planCapture.dispose()
+    }
+
+    // R2-2-5: PostToolUseFailure on an unkeyed write delegation releases the slot via inputDigest
+    // so the same turn can delegate again.
+    const failCaptureAbort = new AbortController()
+    const failCaptureMemory = new NativeWorkingMemory()
+    const failPlanCapture = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for PostToolUseFailure slot release test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        runId: randomUUID(),
+        sessionId,
+        cwd,
+        permissionMode: 'ask',
+        roleId: LEAD_ROLE_ID,
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          message: { id: randomUUID(), content: 'Write failure slot release test' },
+          comments: [],
+        },
+      },
+      resolvedSessionId: 'claude-sess-r2-fail',
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: false,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: true,
+      sessionControlReadAllowed: false,
+      sessionControlCreateOrMessageAllowed: false,
+      sessionControlOrganizeAllowed: false,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.lead,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+      signal: failCaptureAbort.signal,
+      observationSignal: failCaptureAbort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: failCaptureMemory,
+      isTerminalOrReleased: () => false,
+      isPostTerminalWakeDelegationAllowed: () => false,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+    try {
+      const writeArgs = {
+        roleSlug: 'coder',
+        goal: 'Apply patch',
+        doneCriteria: 'Tests pass',
+      }
+      // R3-2-3 / R4-2A-4: Identical-args Call B rejected by slot capacity MUST NOT release Call A's
+      // unkeyed slot regardless of whether error `tool_result` or `PostToolUseFailure` arrives first!
+      const stageTokenA = failPlanCapture.recordValidatedDelegation(writeArgs, undefined, 'write')
+      expect(typeof stageTokenA).toBe('string')
+      expect(failPlanCapture.recordValidatedDelegation(writeArgs, undefined, 'write')).toBe(false)
+      failPlanCapture.recordRejectedDelegationCall(undefined, writeArgs)
+      expect(failPlanCapture.isDelegationSlotTaken('read_only')).toBe(true)
+      // Simulate error `tool_result` arriving BEFORE `PostToolUseFailure` for Call B:
+      failPlanCapture.handleDelegationCallFailure(
+        'tu-write-capacity-rejected',
+        digestDelegateRoleInput(writeArgs),
+      )
+      expect(failPlanCapture.isDelegationSlotTaken('read_only')).toBe(true)
+      const failHooks = failPlanCapture.buildSdkHooks()
+      const failHook = failHooks.PostToolUseFailure?.[0]?.hooks[0]
+      expect(failHook).toBeDefined()
+      await failHook!(
+        {
+          hook_event_name: 'PostToolUseFailure',
+          session_id: 'claude-sess-r2-fail',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: writeArgs,
+          tool_use_id: 'tu-write-capacity-rejected',
+          error: 'Delegation slot capacity full',
+        },
+        'tu-write-capacity-rejected',
+        { signal: failCaptureAbort.signal },
+      )
+      // Call A's write slot is STILL preserved after BOTH error tool_result and PostToolUseFailure!
+      expect(failPlanCapture.isDelegationSlotTaken('read_only')).toBe(true)
+      // Now Call A itself genuinely fails -> releases the write slot cleanly.
+      await failHook!(
+        {
+          hook_event_name: 'PostToolUseFailure',
+          session_id: 'claude-sess-r2-fail',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: writeArgs,
+          tool_use_id: 'tu-write-failed',
+          error: 'MCP transport error',
+        },
+        'tu-write-failed',
+        { signal: failCaptureAbort.signal },
+      )
+      expect(failPlanCapture.isDelegationSlotTaken('read_only')).toBe(false)
+
+      // R5-2A-7: Two identical unkeyed read-only calls admitted via PreToolUse that BOTH fail via
+      // PostToolUseFailure release BOTH staged slots cleanly (zero leak, zero premature eviction).
+      const preHook = failHooks.PreToolUse?.[0]?.hooks[0]
+      expect(preHook).toBeDefined()
+      const roDupArgs = {
+        roleSlug: 'advisor',
+        goal: 'Inspect traces',
+        doneCriteria: 'List root cause',
+      }
+      const roDupDigest = digestDelegateRoleInput(roDupArgs)
+      for (const tuId of ['tu-ro-dup-1', 'tu-ro-dup-2']) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential PreToolUse admission setup.
+        await preHook!(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: 'claude-sess-r2-fail',
+            transcript_path: '/tmp/t.jsonl',
+            cwd,
+            tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+            tool_input: roDupArgs,
+            tool_use_id: tuId,
+          },
+          tuId,
+          { signal: failCaptureAbort.signal },
+        )
+      }
+      expect(
+        typeof failPlanCapture.recordValidatedDelegation(roDupArgs, undefined, 'read_only'),
+      ).toBe('string')
+      expect(
+        typeof failPlanCapture.recordValidatedDelegation(roDupArgs, undefined, 'read_only'),
+      ).toBe('string')
+      // First failure releases only 1 slot (keeping sibling alive); second failure releases the 2nd!
+      failPlanCapture.handleDelegationCallFailure('tu-ro-dup-1', roDupDigest)
+      expect(failPlanCapture.isDelegationSlotTaken('write')).toBe(true)
+      failPlanCapture.handleDelegationCallFailure('tu-ro-dup-2', roDupDigest)
+      expect(failPlanCapture.isDelegationSlotTaken('write')).toBe(false)
+    } finally {
+      failPlanCapture.dispose()
+    }
+
+    // R2-2-6: Claude Glob/Grep with omitted `path` resolves to workspace `cwd` (outside `os.tmpdir()`)
+    // and MUST NOT be auto-allowed even when `options.blockedPath` happens to point inside `os.tmpdir()`.
+    const tmpProbeFile = join(tmpdir(), `pact-r2-glob-probe-${randomUUID()}.log`)
+    await writeFile(tmpProbeFile, 'probe\n', 'utf8')
+    let globPermissionPrompted = false
+    try {
+      const globHandler = permissionHandler(
+        {
+          cwd: process.cwd(),
+          permissionMode: 'ask',
+          roleReadOnly: true,
+          strictFrozenReadOnly: false,
+          requestPermission: async () => {
+            globPermissionPrompted = true
+            return 'decline'
+          },
+        },
+        new AbortController().signal,
+        new NativePermissionWait(),
+      )
+      const globDecision = await globHandler(
+        'Glob',
+        { pattern: '*.ts' },
+        {
+          signal: new AbortController().signal,
+          requestId: 'req-glob-default-cwd',
+          toolUseID: 'tu-glob-default-cwd',
+          blockedPath: tmpProbeFile,
+        },
+      )
+      expect(globPermissionPrompted).toBe(true)
+      expect(globDecision?.behavior).toBe('deny')
+    } finally {
+      await rm(tmpProbeFile, { force: true })
+    }
+
+    // R2-2-11: Codex frozen readOnly confirmation rejects `networkAccess: true`.
+    expect(() =>
+      confirmPermissionMode(
+        {
+          result: {
+            approvalPolicy: 'never',
+            approvalsReviewer: 'user',
+            sandbox: { type: 'readOnly', networkAccess: true },
+          },
+        },
+        'ask',
+        true,
+      ),
+    ).toThrow(/did not confirm read-only sandbox permissions/iu)
+    expect(() =>
+      confirmPermissionMode(
+        {
+          result: {
+            approvalPolicy: 'never',
+            approvalsReviewer: 'user',
+            sandbox: { type: 'readOnly', networkAccess: false },
+          },
+        },
+        'ask',
+        true,
+      ),
+    ).not.toThrow()
+
+    // R5-2A-5: Writable Side Chat keeps strictFrozenReadOnly=false; read-only Side Chat freezes!
+    expect(
+      resolveReadOnlyModeFlags({
+        turnWriteAccess: 'write',
+        isSideChat: true,
+      }),
+    ).toEqual({ strictFrozenReadOnly: false, roleReadOnly: false, effectiveReadOnly: false })
+    expect(
+      resolveReadOnlyModeFlags({
+        turnWriteAccess: 'read_only',
+        isSideChat: true,
+      }),
+    ).toEqual({ strictFrozenReadOnly: true, roleReadOnly: false, effectiveReadOnly: true })
+
+    // R5-2A-8: Non-file MCP query tools with generic `{ source, to }` stay non-move; nameless move stays move!
+    expect(
+      classifyAgyFileOperation({
+        verifiedName: 'mcp__jira__search_issues',
+        verifiedKind: 'other',
+        hasDiff: false,
+        hasUnambiguousMoveKey: false,
+        hasGenericMoveKey: true,
+      }),
+    ).toEqual({ isMoveOrRename: false, isFileEditTool: false })
+    expect(
+      classifyAgyFileOperation({
+        verifiedName: '',
+        verifiedKind: undefined,
+        hasDiff: false,
+        hasUnambiguousMoveKey: false,
+        hasGenericMoveKey: true,
+      }),
+    ).toEqual({ isMoveOrRename: true, isFileEditTool: true })
+
+    // R6-2A-5: External `remove_label` is NOT a file move; nameless `kind: 'other'` stays fail-closed; native `move_file` is move!
+    expect(
+      classifyAgyFileOperation({
+        verifiedName: 'mcp__issues__remove_label',
+        verifiedKind: 'other',
+        hasDiff: false,
+        hasUnambiguousMoveKey: false,
+        hasGenericMoveKey: true,
+      }),
+    ).toEqual({ isMoveOrRename: false, isFileEditTool: false })
+    expect(
+      classifyAgyFileOperation({
+        verifiedName: '',
+        verifiedKind: 'other',
+        hasDiff: false,
+        hasUnambiguousMoveKey: false,
+        hasGenericMoveKey: true,
+      }),
+    ).toEqual({ isMoveOrRename: true, isFileEditTool: true })
+    expect(
+      classifyAgyFileOperation({
+        verifiedName: 'move_file',
+        verifiedKind: 'other',
+        hasDiff: false,
+        hasUnambiguousMoveKey: false,
+        hasGenericMoveKey: true,
+      }),
+    ).toEqual({ isMoveOrRename: true, isFileEditTool: true })
+
+    // R6-2A-2: PreToolUse admits identical write calls A & B -> A stages unbound, A fails,
+    // B rejected by capacity, B fails -> releases A's write slot cleanly!
+    const abMemory = new NativeWorkingMemory()
+    const abAbort = new AbortController()
+    const abCapture = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for PreToolUse identical-write slot release test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        runId: randomUUID(),
+        sessionId,
+        cwd,
+        permissionMode: 'ask',
+        roleId: LEAD_ROLE_ID,
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          message: { id: randomUUID(), content: 'Identical write failure slot release test' },
+          comments: [],
+        },
+      },
+      resolvedSessionId: 'claude-sess-r6-ab',
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: false,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: true,
+      sessionControlReadAllowed: false,
+      sessionControlCreateOrMessageAllowed: false,
+      sessionControlOrganizeAllowed: false,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.lead,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+      signal: abAbort.signal,
+      observationSignal: abAbort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: abMemory,
+      isTerminalOrReleased: () => false,
+      isPostTerminalWakeDelegationAllowed: () => false,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+    try {
+      const abArgs = { roleSlug: 'coder', goal: 'Fix bug', doneCriteria: 'Pass' }
+      const abDigest = digestDelegateRoleInput(abArgs)
+      const abHooks = abCapture.buildSdkHooks()
+      const preHook = abHooks.PreToolUse?.[0]?.hooks[0]
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'claude-sess-r6-ab',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: abArgs,
+          tool_use_id: 'tu-ab-1',
+        },
+        'tu-ab-1',
+        { signal: abAbort.signal },
+      )
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'claude-sess-r6-ab',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: abArgs,
+          tool_use_id: 'tu-ab-2',
+        },
+        'tu-ab-2',
+        { signal: abAbort.signal },
+      )
+      // A stages unbound write slot; A fails (B still alive -> slot held); B rejected by slot -> B fails -> slot released!
+      expect(typeof abCapture.recordValidatedDelegation(abArgs, undefined, 'write')).toBe('string')
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(true)
+      abCapture.handleDelegationCallFailure('tu-ab-1', abDigest)
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(true)
+      expect(abCapture.recordValidatedDelegation(abArgs, undefined, 'write')).toBe(false)
+      abCapture.recordRejectedDelegationCall(undefined, abArgs)
+      abCapture.handleDelegationCallFailure('tu-ab-2', abDigest)
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(false)
+      // Duplicate failure receipt is idempotent.
+      abCapture.handleDelegationCallFailure('tu-ab-2', abDigest)
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(false)
+
+      // R7-2A-8: PostToolUseFailure with PreToolUse-mutated tool_input uses hook.tool_input digest first
+      // to release the unbound write slot cleanly!
+      const rawBeforeHook = { roleSlug: 'coder', goal: 'Original goal', doneCriteria: 'Pass' }
+      const mutatedByHook = { roleSlug: 'coder', goal: 'Mutated goal', doneCriteria: 'Pass' }
+      const postFailureHook = abHooks.PostToolUseFailure?.[0]?.hooks[0]
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: 'claude-sess-r6-ab',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: rawBeforeHook,
+          tool_use_id: 'tu-mut-1',
+        },
+        'tu-mut-1',
+        { signal: abAbort.signal },
+      )
+      expect(typeof abCapture.recordValidatedDelegation(mutatedByHook, undefined, 'write')).toBe(
+        'string',
+      )
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(true)
+      await postFailureHook!(
+        {
+          hook_event_name: 'PostToolUseFailure',
+          session_id: 'claude-sess-r6-ab',
+          transcript_path: '/tmp/t.jsonl',
+          cwd,
+          tool_name: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+          tool_input: mutatedByHook,
+          tool_use_id: 'tu-mut-1',
+          error: 'MCP transport failed',
+        },
+        'tu-mut-1',
+        { signal: abAbort.signal },
+      )
+      expect(abCapture.isDelegationSlotTaken('write')).toBe(false)
+    } finally {
+      abCapture.dispose()
+    }
   })
 })

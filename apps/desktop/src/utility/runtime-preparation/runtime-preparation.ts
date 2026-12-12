@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { access, opendir, realpath, stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, isAbsolute } from 'node:path'
 
 import type {
   RpcResult,
@@ -10,70 +9,61 @@ import type {
   RuntimeAgentReadiness,
   RuntimeExecutablePathUpdate,
   RuntimePreparation as RuntimePreparationSnapshot,
+  RuntimePreparationInvalidatedEvent,
 } from '@pact/contracts'
 import type { RuntimePreparationRepository } from '@pact/persistence'
 
-import { RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
+import { isConfirmedHardRuntimeFailure } from '@pact/contracts'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { OwnedProcessGroup } from '../owned-process-group'
 import {
-  AgyProbeError,
   isAgyProbeSettled,
-  isUnsafeWindowsCmdPath,
-  reconcileSettledAgyProbeArtifact,
-  removeDirConfirmed,
-  resolveTrustedWindowsCmdExe,
-  runAgyAcpProbe,
   type AgyAcpSessionContext,
   type UnconfirmedAgyProbeArtifact,
 } from './agy-acp-probe'
+import {
+  awaitAllWithinDeadline,
+  CLI_PROBE_CLEANUP_RESERVE_MS,
+  MAX_CAPTURE_BYTES,
+  MAX_IN_FLIGHT_FS_OPS,
+  MAX_UNCONFIRMED_AGY_PROBE_DIRS,
+  PreSpawnBudgetExhaustedError,
+  PreSpawnUnverifiableError,
+  READINESS_RPC_BUDGET_MS,
+  runtimeAgentDisplayName,
+  RuntimeCliProbeEngine,
+  waitWithAbortAndDeadline,
+  type AgentProbeExecution,
+  type AgySessionHookDispatch,
+  type ExecutableDiscoverySource,
+  type ExecutableFingerprint,
+  type PriorityLookupResult,
+  type ReadinessDiagnosticReason,
+} from './cli-probe-engine'
 
-const PROBE_TIMEOUT_MS = 4_000
-const AGY_ACP_INIT_TIMEOUT_MS = 4_000
-const AGY_ACP_SESSION_TIMEOUT_MS = 22_000
+export { runtimeAgentDisplayName }
+
 const AGY_ACP_EXTENDED_BUDGET_MS = 38_000
-const AGY_ACP_EXTENDED_SESSION_TIMEOUT_MS = 32_000
-const AGY_ACP_MAX_FRAME_BYTES = 256 * 1024
-const AGY_ACP_MAX_TOTAL_BYTES = 2 * 1024 * 1024
-const READINESS_RPC_BUDGET_MS = 27_500
-const AGY_ACP_CLEANUP_RESERVE_MS = 4_500
-const CLI_PROBE_CLEANUP_RESERVE_MS = 4_000
-const READINESS_REPLY_MARGIN_MS = 500
-const MAX_CAPTURE_BYTES = 64 * 1024
-const INSTALLATION_DISCOVERY_MS = 1_000
-const INSTALLATION_DISCOVERY_ENTRIES = 128
-const INSTALLATION_DISCOVERY_BYTES = 64 * 1024
+const SELECT_EXECUTABLE_BUDGET_MS = 25_000
 const SHELL_EXECUTION_MS = 2_000
 const SHELL_TOTAL_MS = 3_000
 const MAX_PATH_ENTRIES = 128
-const MAX_ACTIVE_AGY_PROBES = 2
-const MAX_UNCONFIRMED_AGY_PROBE_DIRS = 16
-const MAX_ACTIVE_CLI_PROBES_PER_AGENT = 4
-const CLI_READY_CACHE_TTL_MS = 30_000
-const AGY_READY_CACHE_TTL_MS = 180_000
-const AGY_TRANSIENT_TIMEOUT_GRACE_MS = 10 * 60 * 1000
-const AGY_MAX_CONSECUTIVE_ABSORBED_TIMEOUTS = 1
+const MAX_CONSECUTIVE_TIMEOUTS = 2
+const INVALIDATION_COALESCE_MS = 250
 const READY_CACHE_MAX_ENTRIES = 3
 const READY_CACHE_MAX_BYTES = 16 * 1024
-
-interface ExecutableFingerprint {
-  readonly executablePath: string
-  readonly size: number
-  readonly mtimeMs: number
-  readonly ctimeMs: number
-  readonly ino: number
-}
 
 interface CachedReadyReadiness {
   readonly configKey: string
   readonly generation: number
+  readonly readinessGeneration: number
+  readonly conclusionVersion: number
   readonly selectedPath: string | undefined
+  readonly discoverySource: ExecutableDiscoverySource
   readonly fingerprint: ExecutableFingerprint
   readonly readiness: RuntimeAgentReadiness
   readonly cachedAt: number
-  expiresAt: number
-  readonly graceExpiresAt: number
   readonly bytes: number
   consecutiveTimeouts: number
 }
@@ -81,10 +71,13 @@ interface CachedReadyReadiness {
 interface AgentProbeOutcome {
   readonly raw: RuntimeAgentReadiness
   readonly gracefulReady?: RuntimeAgentReadiness
+  readonly conclusionVersion?: number
+  readonly stale?: boolean
 }
 
 export interface AgyReadinessSessionHook {
   readonly onNotification?: (method: string, params: unknown) => void
+  readonly onReset?: () => void
   readonly inspectSession: (
     context: AgyAcpSessionContext,
     cliVersion: string | undefined,
@@ -96,71 +89,18 @@ interface AttachedAgySessionHook {
   readonly signal?: AbortSignal | undefined
 }
 
-interface AgySessionHookDispatch {
-  readonly useExtendedTimeout: boolean
-  readonly onNotification: (method: string, params: unknown) => void
-  readonly runHooks: (
-    context: AgyAcpSessionContext,
-    cliVersion: string | undefined,
-  ) => Promise<void>
-}
-
-type FixedCliProbeCommand = 'version' | 'claude_auth' | 'codex_auth'
-type FixedLookupCommand =
-  | 'where_claude'
-  | 'where_codex'
-  | 'where_agy'
-  | 'zsh_claude'
-  | 'zsh_codex'
-  | 'zsh_agy'
-
-interface ProbeCommandResult {
-  exitCode: number | null
-  output: string
-  timedOut: boolean
-  failedToStart: boolean
-  closeUnconfirmed?: boolean
-}
-
 interface InFlightAgentProbe {
   readonly generation: number
+  readonly readinessGeneration: number
   readonly selectedPath: string | undefined
   readonly controller: AbortController
   readonly subscribers: Set<symbol>
+  readonly forcedSubscribers: Set<symbol>
   closing: boolean
   agyHooksStarted: boolean
   readonly agySessionHooks: Set<AttachedAgySessionHook>
   readonly promise: Promise<AgentProbeOutcome>
   readonly settled: Promise<void>
-}
-
-export function runtimeAgentDisplayName(agentId: RuntimeAgentId): string {
-  if (agentId === 'claude') return 'Claude Code'
-  if (agentId === 'codex') return 'Codex'
-  return 'Antigravity'
-}
-
-function fixedCliProbeArgs(command: FixedCliProbeCommand): {
-  readonly argv: readonly string[]
-  readonly windowsCmdSuffix: string
-} {
-  if (command === 'version') return { argv: ['--version'], windowsCmdSuffix: '--version' }
-  if (command === 'claude_auth')
-    return { argv: ['auth', 'status'], windowsCmdSuffix: 'auth status' }
-  return { argv: ['login', 'status'], windowsCmdSuffix: 'login status' }
-}
-
-function fixedLookupArgs(command: FixedLookupCommand): {
-  readonly executable: string
-  readonly argv: readonly string[]
-} {
-  if (command === 'where_claude') return { executable: 'where.exe', argv: ['claude'] }
-  if (command === 'where_codex') return { executable: 'where.exe', argv: ['codex'] }
-  if (command === 'where_agy') return { executable: 'where.exe', argv: ['agy'] }
-  if (command === 'zsh_claude')
-    return { executable: '/bin/zsh', argv: ['-lc', 'command -v claude'] }
-  if (command === 'zsh_codex') return { executable: '/bin/zsh', argv: ['-lc', 'command -v codex'] }
-  return { executable: '/bin/zsh', argv: ['-lc', 'command -v agy'] }
 }
 
 export class RuntimePreparation {
@@ -181,6 +121,7 @@ export class RuntimePreparation {
     ['agy', new Set()],
   ])
   private readonly unconfirmedAgyProbeDirs = new Set<string>()
+  private readonly activeAgyDirCleanups = new Map<string, Promise<boolean>>()
   private disposeFlushDeadlineAt: number | undefined
   private readonly cliProbes = new Map<RuntimeAgentId, Set<OwnedProcessGroup>>([
     ['claude', new Set()],
@@ -194,14 +135,74 @@ export class RuntimePreparation {
   ])
   private readonly readyCache = new Map<RuntimeAgentId, CachedReadyReadiness>()
   private readyCacheBytes = 0
+  private readonly agentReadinessGeneration = new Map<RuntimeAgentId, number>()
+  private readonly agentConclusionVersion = new Map<RuntimeAgentId, number>()
+  private readonly lastPublishedState = new Map<RuntimeAgentId, RuntimeAgentReadiness['state']>()
+  private readonly inFlightFsOps = new Set<Promise<void>>()
+  private readonly lastObservedReadiness = new Map<
+    RuntimeAgentId,
+    {
+      readonly configKey: string
+      readonly generation: number
+      readonly readinessGeneration: number
+      readonly conclusionVersion: number
+      readonly selectedPath: string | undefined
+      readonly fingerprint?: ExecutableFingerprint
+      readonly readiness: RuntimeAgentReadiness
+    }
+  >()
+  /** Bounded (<= 3 entries) confirmed `unsupported_version` evidence preserved across transient `cannot_verify` probes. */
+  private readonly confirmedUnsupportedVersions = new Map<
+    RuntimeAgentId,
+    {
+      readonly configKey: string
+      readonly generation: number
+      readonly readinessGeneration: number
+      readonly selectedPath: string | undefined
+      readonly fingerprint: ExecutableFingerprint
+    }
+  >()
+  private readonly invalidationListeners = new Set<
+    (event: RuntimePreparationInvalidatedEvent) => void
+  >()
+  private readonly pendingInvalidationTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly selectExecutableGenerations = new Map<RuntimeAgentId, number>()
   private lastAcpAgentInfoVersion: string | undefined
   private disposed = false
   private disposal: Promise<void> | undefined
+  private readonly probeEngine: RuntimeCliProbeEngine
 
   constructor(
     private readonly repository: RuntimePreparationRepository,
     private readonly options: { discoverShellPath?: boolean; env?: NodeJS.ProcessEnv } = {},
-  ) {}
+  ) {
+    this.probeEngine = new RuntimeCliProbeEngine({
+      options: this.options,
+      environmentAbort: this.environmentAbort,
+      agyProbes: this.agyProbes,
+      unconfirmedAgyProbes: this.unconfirmedAgyProbes,
+      pendingArtifactCleanupsByProvider: this.pendingArtifactCleanupsByProvider,
+      unconfirmedAgyProbeDirs: this.unconfirmedAgyProbeDirs,
+      activeAgyDirCleanups: this.activeAgyDirCleanups,
+      cliProbes: this.cliProbes,
+      unconfirmedCliProbes: this.unconfirmedCliProbes,
+      inFlightFsOps: this.inFlightFsOps,
+      isDisposed: () => this.disposed,
+      getDisposeFlushDeadlineAt: () => this.disposeFlushDeadlineAt,
+      setLastAcpAgentInfoVersion: (version) => {
+        this.lastAcpAgentInfoVersion = version
+      },
+      effectiveEnv: () => this.effectiveEnv(),
+      pruneSettledCliProbes: (provider) => this.pruneSettledCliProbes(provider),
+      unconfirmedProviderProbes: (provider) => this.unconfirmedProviderProbes(provider),
+      hasUnconfirmedCleanup: (agentId) => this.hasUnconfirmedCleanup(agentId),
+      fingerprintExecutable: (executablePath, signal, deadlineAt) =>
+        this.fingerprintExecutable(executablePath, signal, deadlineAt),
+      findExecutable: (agentId, selectedPath, signal, deadlineAt) =>
+        this.findExecutable(agentId, selectedPath, signal, deadlineAt),
+      runTrackedFsOp: (fn, signal, deadlineAt) => this.runTrackedFsOp(fn, signal, deadlineAt),
+    })
+  }
 
   static canCompleteOnboarding(preparation: Pick<RuntimePreparationSnapshot, 'agents'>): boolean {
     return preparation.agents.filter((agent) => agent.state === 'ready').length >= 1
@@ -238,89 +239,57 @@ export class RuntimePreparation {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('Runtime preparation is shutting down.')
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      throw new Error('Runtime preparation deadline reached.')
+      throw new PreSpawnBudgetExhaustedError()
     }
     if (!this.options.discoverShellPath || process.platform !== 'darwin') return
     this.environmentTask ??= this.resolveShellPath()
     if (!signal && deadlineAt === undefined) await this.environmentTask
     else {
-      await RuntimePreparation.waitWithAbortAndDeadline(this.environmentTask, signal, deadlineAt)
+      await waitWithAbortAndDeadline(this.environmentTask, signal, deadlineAt)
     }
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('Runtime preparation is shutting down.')
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      throw new Error('Runtime preparation deadline reached.')
+      throw new PreSpawnBudgetExhaustedError()
     }
   }
 
-  private static async waitWithAbortAndDeadline(
-    target: Promise<unknown>,
+  private async runTrackedFsOp<T>(
+    fn: () => Promise<T>,
     signal?: AbortSignal,
     deadlineAt?: number,
-  ): Promise<void> {
+  ): Promise<T> {
+    while (this.inFlightFsOps.size >= MAX_IN_FLIGHT_FS_OPS) {
+      // oxlint-disable-next-line no-await-in-loop -- Wait for a tracked FS slot within caller deadline.
+      await waitWithAbortAndDeadline(Promise.race(this.inFlightFsOps), signal, deadlineAt)
+    }
     signal?.throwIfAborted()
-    const waiters: Array<Promise<never>> = []
-    let onAbort: (() => void) | undefined
-    let timer: ReturnType<typeof setTimeout> | undefined
-    if (signal) {
-      waiters.push(
-        new Promise<never>((_, reject) => {
-          onAbort = () => reject(signal.reason)
-          signal.addEventListener('abort', onAbort, { once: true })
-          if (signal.aborted) onAbort()
-        }),
-      )
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PreSpawnBudgetExhaustedError()
     }
-    if (deadlineAt !== undefined) {
-      const remainingMs = deadlineAt - Date.now()
-      if (remainingMs <= 0) {
-        if (onAbort && signal) signal.removeEventListener('abort', onAbort)
-        throw new Error('Runtime preparation deadline reached.')
-      }
-      waiters.push(
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error('Runtime preparation deadline reached.')),
-            remainingMs,
-          )
-        }),
-      )
+    const op = fn()
+    const slotToken: Promise<void> = op.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.inFlightFsOps.add(slotToken)
+    void slotToken.finally(() => {
+      this.inFlightFsOps.delete(slotToken)
+    })
+    if (!signal && deadlineAt === undefined) {
+      return await op
     }
-    try {
-      await Promise.race([target, ...waiters])
-    } finally {
-      if (onAbort && signal) signal.removeEventListener('abort', onAbort)
-      clearTimeout(timer)
-    }
-  }
-
-  private static async awaitAllWithinDeadline(
-    promises: readonly Promise<unknown>[],
-    flushDeadlineAt?: number,
-  ): Promise<boolean> {
-    if (promises.length === 0) return true
-    const allSettled = Promise.allSettled(promises).then(() => true)
-    if (flushDeadlineAt === undefined) {
-      return await allSettled
-    }
-    const remainingMs = flushDeadlineAt - Date.now()
-    if (remainingMs <= 0) return false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      return await Promise.race([
-        allSettled,
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), remainingMs)
-        }),
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
+    return await waitWithAbortAndDeadline(op, signal, deadlineAt)
   }
 
   dispose(flushDeadlineAt?: number): Promise<void> {
     this.disposed = true
     this.disposeFlushDeadlineAt = flushDeadlineAt
+    for (const timer of this.pendingInvalidationTimers.values()) clearTimeout(timer)
+    this.pendingInvalidationTimers.clear()
+    this.invalidationListeners.clear()
+    this.lastObservedReadiness.clear()
+    this.confirmedUnsupportedVersions.clear()
     this.deleteReadyCache()
     const flightWaiters = new Set<Promise<void>>(this.closingAgentProbes)
     for (const entry of this.inFlightAgentProbes.values()) {
@@ -340,7 +309,7 @@ export class RuntimePreparation {
               flushDeadlineAt,
               Date.now() + Math.max(0, Math.min(1_250, flushDeadlineAt - Date.now() - 1_250)),
             )
-      await RuntimePreparation.awaitAllWithinDeadline([...flightWaiters], gracefulDeadlineAt)
+      await awaitAllWithinDeadline([...flightWaiters], gracefulDeadlineAt)
       const allCliProbes: OwnedProcessGroup[] = []
       for (const set of this.cliProbes.values()) {
         allCliProbes.push(...set)
@@ -349,21 +318,15 @@ export class RuntimePreparation {
         ...[...this.agyProbes].map((probe) => probe.close(flushDeadlineAt)),
         ...allCliProbes.map((probe) => probe.close(flushDeadlineAt)),
       ])
-      const flightsSettled = await RuntimePreparation.awaitAllWithinDeadline(
-        [...flightWaiters],
-        flushDeadlineAt,
-      )
-      await this.reconcileUnconfirmedAgyProbes()
-      await this.reconcileUnconfirmedAgyProbeDirs()
+      const flightsSettled = await awaitAllWithinDeadline([...flightWaiters], flushDeadlineAt)
+      await this.reconcileUnconfirmedAgyProbes(flushDeadlineAt)
+      await this.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
       const allArtifactCleanups: Array<Promise<unknown>> = []
       for (const set of this.pendingArtifactCleanupsByProvider.values()) {
         allArtifactCleanups.push(...set)
       }
-      const artifactsSettled = await RuntimePreparation.awaitAllWithinDeadline(
-        allArtifactCleanups,
-        flushDeadlineAt,
-      )
-      await this.reconcileUnconfirmedAgyProbeDirs()
+      const artifactsSettled = await awaitAllWithinDeadline(allArtifactCleanups, flushDeadlineAt)
+      await this.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
       const remainingArtifactCleanups = (['claude', 'codex', 'agy'] as const).some(
         (agentId) => (this.pendingArtifactCleanupsByProvider.get(agentId)?.size ?? 0) > 0,
       )
@@ -588,13 +551,216 @@ export class RuntimePreparation {
       selected && (await this.isExecutable(selected))
         ? selected
         : ((agentId === 'claude' ? await this.findWindowsDesktopClaude(signal) : undefined) ??
-          (await this.findOnInheritedPath(agentId, 128)))
+          (await (async () => {
+            const pathHit = await this.findOnInheritedPathPrioritized(agentId, { signal })
+            return pathHit.kind === 'found' ? pathHit.executablePath : undefined
+          })()))
     signal.throwIfAborted()
     return executable
   }
 
+  subscribeInvalidated(listener: (event: RuntimePreparationInvalidatedEvent) => void): () => void {
+    this.invalidationListeners.add(listener)
+    return () => {
+      this.invalidationListeners.delete(listener)
+    }
+  }
+
+  private emitInvalidated(agentId?: RuntimeAgentId): void {
+    if (this.disposed || this.invalidationListeners.size === 0) return
+    const key = agentId ?? 'all'
+    if (this.pendingInvalidationTimers.has(key)) return
+    const timer = setTimeout(() => {
+      this.pendingInvalidationTimers.delete(key)
+      if (this.disposed) return
+      const payload: RuntimePreparationInvalidatedEvent = agentId ? { agentId } : {}
+      for (const listener of this.invalidationListeners) {
+        try {
+          listener(payload)
+        } catch {
+          // Listener errors must never disrupt readiness cache management.
+        }
+      }
+    }, INVALIDATION_COALESCE_MS)
+    this.pendingInvalidationTimers.set(key, timer)
+  }
+
+  private readinessGenerationOf(agentId: RuntimeAgentId): number {
+    return this.agentReadinessGeneration.get(agentId) ?? 0
+  }
+
+  private conclusionVersionOf(agentId: RuntimeAgentId): number {
+    return this.agentConclusionVersion.get(agentId) ?? 0
+  }
+
+  private bumpConclusionVersion(agentId: RuntimeAgentId): number {
+    const next = this.conclusionVersionOf(agentId) + 1
+    this.agentConclusionVersion.set(agentId, next)
+    return next
+  }
+
+  private bumpReadinessGeneration(agentId?: RuntimeAgentId): void {
+    const targets: readonly RuntimeAgentId[] = agentId ? [agentId] : ['claude', 'codex', 'agy']
+    for (const id of targets) {
+      this.agentReadinessGeneration.set(id, this.readinessGenerationOf(id) + 1)
+      this.bumpConclusionVersion(id)
+    }
+  }
+
+  /**
+   * Notifies subscribed windows to reread snapshot metadata (e.g. `firstUse` or
+   * `defaultConfiguredAgents` committed by `DefaultSessionSettings.saveDefaults`) WITHOUT
+   * invalidating cached physical CLI readiness evidence.
+   */
+  notifySnapshotMetadataChanged(agentId?: RuntimeAgentId): void {
+    this.emitInvalidated(agentId)
+  }
+
   invalidateAgentReadiness(agentId?: RuntimeAgentId): void {
+    this.bumpReadinessGeneration(agentId)
     this.deleteReadyCache(agentId)
+    if (agentId) {
+      this.lastObservedReadiness.delete(agentId)
+      this.confirmedUnsupportedVersions.delete(agentId)
+      if (this.lastPublishedState.get(agentId) === 'ready') {
+        this.lastPublishedState.set(agentId, 'cannot_verify')
+      }
+    } else {
+      this.lastObservedReadiness.clear()
+      this.confirmedUnsupportedVersions.clear()
+      for (const [id, state] of this.lastPublishedState.entries()) {
+        if (state === 'ready') {
+          this.lastPublishedState.set(id, 'cannot_verify')
+        }
+      }
+    }
+    this.emitInvalidated(agentId)
+  }
+
+  private async reconcileAgyCleanupIfNeeded(
+    agentId: RuntimeAgentId,
+    signal?: AbortSignal,
+    deadlineAt?: number,
+  ): Promise<void> {
+    if (
+      agentId === 'agy' &&
+      (this.unconfirmedAgyProbes.size > 0 || this.unconfirmedAgyProbeDirs.size > 0)
+    ) {
+      const work = Promise.all([
+        this.reconcileUnconfirmedAgyProbes(),
+        this.reconcileUnconfirmedAgyProbeDirs(),
+      ])
+      if (!signal && deadlineAt === undefined) {
+        await work
+        return
+      }
+      try {
+        await waitWithAbortAndDeadline(work, signal, deadlineAt)
+      } catch (error) {
+        if (error instanceof PreSpawnBudgetExhaustedError) return
+        throw error
+      }
+    }
+  }
+
+  /**
+   * Resolves a provider executable for ProviderUsage without triggering `--version` / auth
+   * readiness subprocesses or mutating `readyCache`, while preserving PATH initialization,
+   * unconfirmed-cleanup gating, generation fencing, and full platform lookup (including Windows `where.exe`).
+   */
+  async resolveExecutableForUsage(
+    provider: RuntimeAgentId,
+    signal?: AbortSignal,
+    deadlineAt?: number,
+  ): Promise<
+    | {
+        readonly ok: true
+        readonly configKey?: string
+        readonly executablePath?: string
+        readonly blockedByCleanup?: boolean
+        readonly unsupportedVersion?: boolean
+      }
+    | { readonly ok: false; readonly reason: 'config_superseded' }
+    | { readonly ok: false; readonly reason?: 'resolution_failed'; readonly configKey?: string }
+  > {
+    const effectiveDeadlineAt = deadlineAt ?? Date.now() + READINESS_RPC_BUDGET_MS
+    let lockedConfigKey = this.providerConfigurationKey(provider)
+    try {
+      await this.prepareEnvironment(signal, effectiveDeadlineAt)
+      signal?.throwIfAborted()
+      await this.reconcileAgyCleanupIfNeeded(provider, signal, effectiveDeadlineAt)
+      signal?.throwIfAborted()
+      const startGeneration = this.configurationGeneration
+      lockedConfigKey = this.providerConfigurationKey(provider)
+      if (this.isUsageBlockedByCleanup(provider)) {
+        return { ok: true, configKey: lockedConfigKey, blockedByCleanup: true }
+      }
+      const selectedPath = this.repository.readSelectedExecutablePath(provider)
+      const isSuperseded = (): boolean =>
+        this.configurationGeneration !== startGeneration ||
+        this.providerConfigurationKey(provider) !== lockedConfigKey
+      const cached = await this.lookupReadyCache(
+        provider,
+        selectedPath,
+        signal,
+        effectiveDeadlineAt,
+      )
+      if (isSuperseded()) {
+        return { ok: false, reason: 'config_superseded' }
+      }
+      if (cached?.readiness.executablePath) {
+        return {
+          ok: true,
+          configKey: lockedConfigKey,
+          executablePath: cached.readiness.executablePath,
+        }
+      }
+      const executablePath = await this.findExecutable(
+        provider,
+        selectedPath,
+        signal,
+        effectiveDeadlineAt,
+      )
+      signal?.throwIfAborted()
+      if (isSuperseded()) {
+        return { ok: false, reason: 'config_superseded' }
+      }
+      if (!executablePath) return { ok: true, configKey: lockedConfigKey }
+      const unsupportedEvidence = this.confirmedUnsupportedVersions.get(provider)
+      if (
+        unsupportedEvidence &&
+        unsupportedEvidence.generation === startGeneration &&
+        unsupportedEvidence.readinessGeneration === this.readinessGenerationOf(provider) &&
+        unsupportedEvidence.selectedPath === selectedPath &&
+        unsupportedEvidence.configKey === lockedConfigKey
+      ) {
+        const currentFp = await this.fingerprintExecutable(
+          executablePath,
+          signal,
+          effectiveDeadlineAt,
+        )
+        signal?.throwIfAborted()
+        if (isSuperseded()) {
+          return { ok: false, reason: 'config_superseded' }
+        }
+        if (
+          currentFp &&
+          RuntimePreparation.fingerprintsMatch(unsupportedEvidence.fingerprint, currentFp)
+        ) {
+          return { ok: true, configKey: lockedConfigKey, executablePath, unsupportedVersion: true }
+        }
+      }
+      return { ok: true, configKey: lockedConfigKey, executablePath }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (this.isUsageBlockedByCleanup(provider)) {
+        return { ok: true, configKey: lockedConfigKey, blockedByCleanup: true }
+      }
+      if (this.providerConfigurationKey(provider) !== lockedConfigKey) {
+        return { ok: false, reason: 'config_superseded' }
+      }
+      return { ok: false, reason: 'resolution_failed', configKey: lockedConfigKey }
+    }
   }
 
   private deleteReadyCache(agentId?: RuntimeAgentId): void {
@@ -609,20 +775,52 @@ export class RuntimePreparation {
     this.readyCacheBytes = 0
   }
 
+  private revokeReadyCacheEvidence(
+    agentId: RuntimeAgentId,
+    expectedEntry: CachedReadyReadiness,
+  ): void {
+    if (this.readyCache.get(agentId) !== expectedEntry) return
+    this.deleteReadyCache(agentId)
+    const observed = this.lastObservedReadiness.get(agentId)
+    if (observed?.readiness.state === 'ready') {
+      this.lastObservedReadiness.delete(agentId)
+    }
+    this.bumpConclusionVersion(agentId)
+    if (this.lastPublishedState.get(agentId) === 'ready') {
+      this.lastPublishedState.set(agentId, 'cannot_verify')
+    }
+    this.emitInvalidated(agentId)
+  }
+
   private hasUnconfirmedCleanup(agentId: RuntimeAgentId): boolean {
     return (
       this.unconfirmedProviderProbes(agentId).length > 0 ||
       (agentId === 'agy' &&
-        (this.unconfirmedAgyProbes.size > 0 || this.unconfirmedAgyProbeDirs.size > 0))
+        (this.unconfirmedAgyProbes.size > 0 ||
+          this.unconfirmedAgyProbeDirs.size > 0 ||
+          (this.pendingArtifactCleanupsByProvider.get('agy')?.size ?? 0) > 0))
+    )
+  }
+
+  private isUsageBlockedByCleanup(agentId: RuntimeAgentId): boolean {
+    return (
+      this.unconfirmedProviderProbes(agentId).length > 0 ||
+      (agentId === 'agy' &&
+        (this.unconfirmedAgyProbes.size > 0 ||
+          this.unconfirmedAgyProbeDirs.size +
+            (this.pendingArtifactCleanupsByProvider.get('agy')?.size ?? 0) >=
+            MAX_UNCONFIRMED_AGY_PROBE_DIRS))
     )
   }
 
   private async fingerprintExecutable(
     executablePath: string,
+    signal?: AbortSignal,
+    deadlineAt?: number,
   ): Promise<ExecutableFingerprint | undefined> {
-    if (!(await this.isExecutable(executablePath))) return undefined
+    if (!(await this.isExecutable(executablePath, signal, deadlineAt))) return undefined
     try {
-      const info = await stat(executablePath)
+      const info = await this.runTrackedFsOp(() => stat(executablePath), signal, deadlineAt)
       if (!info.isFile()) return undefined
       return {
         executablePath,
@@ -631,7 +829,8 @@ export class RuntimePreparation {
         ctimeMs: info.ctimeMs,
         ino: info.ino,
       }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || error instanceof PreSpawnBudgetExhaustedError) throw error
       return undefined
     }
   }
@@ -653,13 +852,15 @@ export class RuntimePreparation {
     agentId: RuntimeAgentId,
     configKey: string,
     generation: number,
+    readinessGeneration: number,
+    conclusionVersion: number,
     selectedPath: string | undefined,
+    discoverySource: ExecutableDiscoverySource,
     fingerprint: ExecutableFingerprint,
     readiness: RuntimeAgentReadiness,
   ): void {
     this.deleteReadyCache(agentId)
     const now = Date.now()
-    const ttlMs = agentId === 'agy' ? AGY_READY_CACHE_TTL_MS : CLI_READY_CACHE_TTL_MS
     const bytes =
       Buffer.byteLength(JSON.stringify(readiness), 'utf8') +
       Buffer.byteLength(fingerprint.executablePath, 'utf8') +
@@ -682,12 +883,13 @@ export class RuntimePreparation {
     this.readyCache.set(agentId, {
       configKey,
       generation,
+      readinessGeneration,
+      conclusionVersion,
       selectedPath,
+      discoverySource,
       fingerprint,
       readiness,
       cachedAt: now,
-      expiresAt: now + ttlMs,
-      graceExpiresAt: now + AGY_TRANSIENT_TIMEOUT_GRACE_MS,
       bytes,
       consecutiveTimeouts: 0,
     })
@@ -699,31 +901,94 @@ export class RuntimePreparation {
     selectedPath: string | undefined,
     signal?: AbortSignal,
     deadlineAt?: number,
-  ): Promise<RuntimeAgentReadiness | undefined> {
+  ): Promise<
+    { readonly readiness: RuntimeAgentReadiness; readonly conclusionVersion: number } | undefined
+  > {
     const cached = this.readyCache.get(agentId)
     if (!cached) return undefined
     const configKey = this.providerConfigurationKey(agentId)
     if (
       cached.generation !== this.configurationGeneration ||
+      cached.readinessGeneration !== this.readinessGenerationOf(agentId) ||
+      cached.conclusionVersion !== this.conclusionVersionOf(agentId) ||
       cached.selectedPath !== selectedPath ||
-      cached.configKey !== configKey ||
-      Date.now() >= cached.expiresAt
+      cached.configKey !== configKey
     ) {
       return undefined
     }
-    const currentFingerprint = await this.fingerprintExecutable(cached.fingerprint.executablePath)
+    // If we previously fell back to automatic discovery while an explicit selectedPath was missing,
+    // verify the selectedPath has not reappeared on disk.
+    if (
+      cached.discoverySource !== 'selected' &&
+      selectedPath &&
+      (await this.isExecutable(selectedPath, signal, deadlineAt))
+    ) {
+      this.revokeReadyCacheEvidence(agentId, cached)
+      return undefined
+    }
+    signal?.throwIfAborted()
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PreSpawnBudgetExhaustedError()
+    }
+    // On Windows, side-by-side Claude Desktop upgrades leave the older executable intact; re-run
+    // bounded filesystem-only discovery (0 subprocesses) so the newest completed install wins.
+    // Never swallow Desktop enumeration errors/overflows into a false cache hit!
+    let windowsDesktopClaudeWon = false
+    if (
+      agentId === 'claude' &&
+      process.platform === 'win32' &&
+      cached.discoverySource !== 'selected'
+    ) {
+      const desktopCheck = await this.checkWindowsDesktopClaudePrioritized(signal, deadlineAt)
+      signal?.throwIfAborted()
+      if (desktopCheck.kind === 'unverifiable') {
+        throw new PreSpawnUnverifiableError(desktopCheck.reason)
+      }
+      if (desktopCheck.kind === 'found') {
+        if (desktopCheck.executablePath !== cached.fingerprint.executablePath) {
+          this.revokeReadyCacheEvidence(agentId, cached)
+          return undefined
+        }
+        windowsDesktopClaudeWon = true
+      }
+    }
+    // For PATH / fallback-discovered entries, verify no higher-priority executable has appeared
+    // earlier on the inherited PATH up to the cached candidate (bounded fs-only check, 0 subprocesses).
+    if (cached.discoverySource !== 'selected' && !windowsDesktopClaudeWon) {
+      const pathCheck = await this.findOnInheritedPathPrioritized(agentId, {
+        stopAtPath: cached.fingerprint.executablePath,
+        signal,
+        deadlineAt,
+      })
+      signal?.throwIfAborted()
+      if (pathCheck.kind === 'unverifiable') {
+        throw new PreSpawnBudgetExhaustedError(pathCheck.reason)
+      }
+      if (
+        pathCheck.kind === 'found' &&
+        pathCheck.executablePath !== cached.fingerprint.executablePath
+      ) {
+        this.revokeReadyCacheEvidence(agentId, cached)
+        return undefined
+      }
+    }
+    const currentFingerprint = await this.fingerprintExecutable(
+      cached.fingerprint.executablePath,
+      signal,
+      deadlineAt,
+    )
     signal?.throwIfAborted()
     if (this.disposed) {
       throw new Error('Runtime preparation is shutting down.')
     }
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      throw new Error('Runtime preparation deadline reached.')
+      throw new PreSpawnBudgetExhaustedError()
     }
     if (
       this.readyCache.get(agentId) !== cached ||
-      this.inFlightAgentProbes.has(agentId) ||
-      this.hasUnconfirmedCleanup(agentId) ||
       cached.generation !== this.configurationGeneration ||
+      cached.readinessGeneration !== this.readinessGenerationOf(agentId) ||
+      cached.conclusionVersion !== this.conclusionVersionOf(agentId) ||
       this.providerConfigurationKey(agentId) !== configKey
     ) {
       return undefined
@@ -732,102 +997,329 @@ export class RuntimePreparation {
       !currentFingerprint ||
       !RuntimePreparation.fingerprintsMatch(cached.fingerprint, currentFingerprint)
     ) {
-      this.deleteReadyCache(agentId)
+      this.revokeReadyCacheEvidence(agentId, cached)
+      return undefined
+    }
+    if (this.inFlightAgentProbes.has(agentId) || this.hasUnconfirmedCleanup(agentId)) {
       return undefined
     }
     this.readyCache.delete(agentId)
     this.readyCache.set(agentId, cached)
-    return { ...cached.readiness }
+    return { readiness: { ...cached.readiness }, conclusionVersion: cached.conclusionVersion }
+  }
+
+  private recordReadinessProbeDiagnostic(
+    agent: RuntimeAgentReadiness,
+    input: {
+      readonly phase: 'ready' | 'blocked'
+      readonly level: 'info' | 'warn'
+      readonly durationMs: number
+      readonly reason?: ReadinessDiagnosticReason | undefined
+      readonly exitCode?: number | null | undefined
+    },
+  ): void {
+    const cliVersion = agent.version?.match(/\b\d{1,5}\.\d{1,5}\.\d{1,5}\b/u)?.[0]
+    recordDiagnostic({
+      operation: 'readiness',
+      phase: input.phase,
+      level: input.level,
+      agentId: agent.agentId,
+      durationMs: Math.max(0, Math.round(input.durationMs)),
+      ...(cliVersion ? { cliVersion } : {}),
+      ...(input.reason ? { readinessReason: input.reason } : {}),
+      ...(typeof input.exitCode === 'number' ? { exitCode: input.exitCode } : {}),
+    })
   }
 
   private async evaluateFlightOutcome(
     agentId: RuntimeAgentId,
     createdGeneration: number,
+    createdReadinessGeneration: number,
     createdSelectedPath: string | undefined,
     createdConfigKey: string,
     startedWithAgyHook: boolean,
     controller: AbortController,
-    raw: RuntimeAgentReadiness,
+    flightDeadlineAt: number,
+    isForced: () => boolean,
+    execution: AgentProbeExecution,
   ): Promise<AgentProbeOutcome> {
-    if (
-      this.disposed ||
-      controller.signal.aborted ||
-      createdGeneration !== this.configurationGeneration ||
-      this.providerConfigurationKey(agentId) !== createdConfigKey
-    ) {
-      return { raw }
+    const { raw, reason, durationMs, exitCode, discoverySource, preFingerprint } = execution
+    const isStillCurrent = (): boolean =>
+      !this.disposed &&
+      !controller.signal.aborted &&
+      createdGeneration === this.configurationGeneration &&
+      createdReadinessGeneration === this.readinessGenerationOf(agentId) &&
+      this.providerConfigurationKey(agentId) === createdConfigKey
+
+    const staleOutcome = (detail: string): AgentProbeOutcome => ({
+      raw: {
+        agentId: raw.agentId,
+        state: 'cannot_verify',
+        detail,
+        checkedAt: new Date().toISOString(),
+      },
+      stale: true,
+    })
+
+    if (!isStillCurrent()) {
+      return staleOutcome('Runtime state changed during verification.')
     }
-    if (
-      raw.state === 'ready' &&
-      raw.executablePath &&
-      !startedWithAgyHook &&
-      !this.hasUnconfirmedCleanup(agentId)
-    ) {
-      const fingerprint = await this.fingerprintExecutable(raw.executablePath)
-      if (
-        fingerprint &&
-        !this.disposed &&
-        !controller.signal.aborted &&
-        createdGeneration === this.configurationGeneration &&
-        this.providerConfigurationKey(agentId) === createdConfigKey &&
-        !this.hasUnconfirmedCleanup(agentId)
-      ) {
+
+    const commitPublished = (
+      readiness: RuntimeAgentReadiness,
+      fingerprint?: ExecutableFingerprint,
+      options?: { readonly preserveConclusionVersion?: boolean },
+    ): number => {
+      const prevPublished = this.lastPublishedState.get(agentId)
+      const conclusionVersion = options?.preserveConclusionVersion
+        ? this.conclusionVersionOf(agentId)
+        : this.bumpConclusionVersion(agentId)
+      this.lastObservedReadiness.set(agentId, {
+        configKey: createdConfigKey,
+        generation: createdGeneration,
+        readinessGeneration: createdReadinessGeneration,
+        conclusionVersion,
+        selectedPath: createdSelectedPath,
+        ...(fingerprint ? { fingerprint } : {}),
+        readiness,
+      })
+      if (readiness.state === 'unsupported_version' && fingerprint) {
+        this.confirmedUnsupportedVersions.set(agentId, {
+          configKey: createdConfigKey,
+          generation: createdGeneration,
+          readinessGeneration: createdReadinessGeneration,
+          selectedPath: createdSelectedPath,
+          fingerprint,
+        })
+      } else if (readiness.state !== 'cannot_verify') {
+        this.confirmedUnsupportedVersions.delete(agentId)
+      }
+      this.lastPublishedState.set(agentId, readiness.state)
+      if (prevPublished !== undefined && prevPublished !== readiness.state) {
+        this.emitInvalidated(agentId)
+      }
+      return conclusionVersion
+    }
+
+    if (raw.state === 'ready' && raw.executablePath) {
+      let postFingerprint: ExecutableFingerprint | undefined
+      try {
+        postFingerprint = await this.fingerprintExecutable(
+          raw.executablePath,
+          controller.signal,
+          flightDeadlineAt,
+        )
+      } catch (error) {
+        if (error instanceof PreSpawnBudgetExhaustedError) {
+          return staleOutcome('Runtime verification deadline reached during fingerprint check.')
+        }
+        throw error
+      }
+      if (!isStillCurrent()) {
+        return staleOutcome('Runtime state changed during verification.')
+      }
+      // Guard against executable swap mid-probe: pre-probe and post-probe fingerprints must match.
+      const identityConsistent = Boolean(
+        preFingerprint &&
+        postFingerprint &&
+        RuntimePreparation.fingerprintsMatch(preFingerprint, postFingerprint),
+      )
+      if (!identityConsistent) {
+        const existingReady = this.readyCache.get(agentId)
+        if (existingReady) {
+          this.revokeReadyCacheEvidence(agentId, existingReady)
+        } else {
+          const observed = this.lastObservedReadiness.get(agentId)
+          if (observed?.readiness.state === 'ready') {
+            this.lastObservedReadiness.delete(agentId)
+          }
+          this.bumpConclusionVersion(agentId)
+          if (this.lastPublishedState.get(agentId) === 'ready') {
+            this.lastPublishedState.set(agentId, 'cannot_verify')
+          }
+          this.emitInvalidated(agentId)
+        }
+        return staleOutcome('Executable changed during verification.')
+      }
+      if (this.hasUnconfirmedCleanup(agentId)) {
+        // Do not cache ready while cleanup is unconfirmed, but return the current verified probe result.
+        this.deleteReadyCache(agentId)
+        const conclusionVersion = commitPublished(raw, postFingerprint)
+        this.recordReadinessProbeDiagnostic(raw, { phase: 'ready', level: 'info', durationMs })
+        return { raw, conclusionVersion }
+      }
+      const conclusionVersion = commitPublished(raw, postFingerprint)
+      if (!startedWithAgyHook) {
         this.storeReadyCache(
           agentId,
           createdConfigKey,
           createdGeneration,
+          createdReadinessGeneration,
+          conclusionVersion,
           createdSelectedPath,
-          fingerprint,
+          discoverySource ?? 'discovered',
+          postFingerprint!,
           raw,
         )
+      } else {
+        const existingReady = this.readyCache.get(agentId)
+        if (
+          existingReady &&
+          existingReady.configKey === createdConfigKey &&
+          existingReady.generation === createdGeneration &&
+          existingReady.readinessGeneration === createdReadinessGeneration &&
+          existingReady.selectedPath === createdSelectedPath &&
+          RuntimePreparation.fingerprintsMatch(existingReady.fingerprint, postFingerprint!)
+        ) {
+          this.storeReadyCache(
+            agentId,
+            createdConfigKey,
+            createdGeneration,
+            createdReadinessGeneration,
+            conclusionVersion,
+            createdSelectedPath,
+            existingReady.discoverySource,
+            postFingerprint!,
+            raw,
+          )
+        }
       }
-      return { raw }
+      this.recordReadinessProbeDiagnostic(raw, { phase: 'ready', level: 'info', durationMs })
+      return { raw, conclusionVersion }
     }
+
+    const isRealTimeout = reason === 'version_timeout' || reason === 'auth_timeout'
     if (
-      agentId === 'agy' &&
-      raw.state === 'startup_failed' &&
-      raw.detail === 'Authentication check timed out.' &&
+      raw.state === 'cannot_verify' &&
+      isRealTimeout &&
       this.repository.hasCompletedFirstUseSetup() &&
-      !startedWithAgyHook &&
-      !this.hasUnconfirmedCleanup('agy')
+      !this.hasUnconfirmedCleanup(agentId)
     ) {
-      const prior = this.readyCache.get('agy')
-      const now = Date.now()
+      const prior = this.readyCache.get(agentId)
       if (
         prior &&
         prior.configKey === createdConfigKey &&
         prior.generation === createdGeneration &&
+        prior.readinessGeneration === createdReadinessGeneration &&
         prior.selectedPath === createdSelectedPath &&
-        now < prior.graceExpiresAt
+        preFingerprint &&
+        RuntimePreparation.fingerprintsMatch(prior.fingerprint, preFingerprint)
       ) {
-        const currentFingerprint = await this.fingerprintExecutable(
-          prior.fingerprint.executablePath,
-        )
+        let currentFingerprint: ExecutableFingerprint | undefined
+        try {
+          currentFingerprint = await this.fingerprintExecutable(
+            prior.fingerprint.executablePath,
+            controller.signal,
+            flightDeadlineAt,
+          )
+        } catch (error) {
+          if (error instanceof PreSpawnBudgetExhaustedError) {
+            return staleOutcome('Runtime verification deadline reached during fingerprint check.')
+          }
+          throw error
+        }
+        if (!isStillCurrent()) {
+          return staleOutcome('Runtime state changed during verification.')
+        }
+        if (this.hasUnconfirmedCleanup(agentId)) {
+          return {
+            raw: {
+              agentId: raw.agentId,
+              state: 'cannot_verify',
+              ...(raw.executablePath ? { executablePath: raw.executablePath } : {}),
+              detail: 'Runtime probe cleanup could not be confirmed.',
+              checkedAt: new Date().toISOString(),
+            },
+          }
+        }
         if (
-          this.readyCache.get('agy') === prior &&
+          this.readyCache.get(agentId) === prior &&
           currentFingerprint &&
-          RuntimePreparation.fingerprintsMatch(prior.fingerprint, currentFingerprint) &&
-          !this.disposed &&
-          !controller.signal.aborted &&
-          createdGeneration === this.configurationGeneration &&
-          this.providerConfigurationKey('agy') === createdConfigKey &&
-          !this.hasUnconfirmedCleanup('agy')
+          RuntimePreparation.fingerprintsMatch(prior.fingerprint, currentFingerprint)
         ) {
+          // Every physical timeout probe (forced OR non-forced, including Agy catalog hooks)
+          // consumes 1 timeout budget; the 2nd consecutive timeout evicts Ready.
           prior.consecutiveTimeouts += 1
-          if (prior.consecutiveTimeouts <= AGY_MAX_CONSECUTIVE_ABSORBED_TIMEOUTS) {
-            // Expire positive TTL immediately so the next check/Send still probes fresh instead of masking sustained hangs.
-            prior.expiresAt = now
-            return { raw, gracefulReady: { ...prior.readiness } }
+          const evicted = prior.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
+          if (evicted) {
+            this.deleteReadyCache(agentId)
+            const conclusionVersion = commitPublished(raw, preFingerprint)
+            this.recordReadinessProbeDiagnostic(raw, {
+              phase: 'blocked',
+              level: 'warn',
+              durationMs,
+              reason,
+              exitCode,
+            })
+            return { raw, conclusionVersion }
+          }
+          if (isForced()) {
+            this.recordReadinessProbeDiagnostic(raw, {
+              phase: 'blocked',
+              level: 'warn',
+              durationMs,
+              reason,
+              exitCode,
+            })
+            return {
+              raw,
+              gracefulReady: { ...prior.readiness },
+              conclusionVersion: prior.conclusionVersion,
+            }
+          }
+          commitPublished(prior.readiness, prior.fingerprint, { preserveConclusionVersion: true })
+          this.recordReadinessProbeDiagnostic(raw, {
+            phase: 'ready',
+            level: 'warn',
+            durationMs,
+            reason: 'timeout_absorbed',
+          })
+          return {
+            raw,
+            gracefulReady: { ...prior.readiness },
+            conclusionVersion: prior.conclusionVersion,
           }
         }
       }
-      this.deleteReadyCache('agy')
-      return { raw }
+    }
+
+    if (!isStillCurrent()) {
+      return staleOutcome('Runtime state changed during verification.')
     }
     if (!startedWithAgyHook || raw.state !== 'ready') {
       this.deleteReadyCache(agentId)
     }
-    return { raw }
+    const conclusionVersion = commitPublished(raw, preFingerprint)
+    this.recordReadinessProbeDiagnostic(raw, {
+      phase: raw.state === 'ready' ? 'ready' : 'blocked',
+      level: raw.state === 'ready' ? 'info' : 'warn',
+      durationMs,
+      ...(raw.state !== 'ready' ? { reason: reason ?? 'cannot_verify', exitCode } : {}),
+    })
+    return { raw, conclusionVersion }
+  }
+
+  private buildPreSpawnCannotVerifySnapshot(
+    requestedAgents: readonly RuntimeAgentId[],
+    detail: string,
+  ): RuntimePreparationSnapshot {
+    const checkedAt = new Date().toISOString()
+    const firstUse = !this.repository.hasCompletedFirstUseSetup()
+    const defaultConfiguredAgents = firstUse
+      ? undefined
+      : this.repository.readDefaultConfiguredAgents?.()
+    return {
+      firstUse,
+      agents: requestedAgents.map((agentId) => ({
+        agentId,
+        state: 'cannot_verify',
+        detail,
+        checkedAt,
+      })),
+      ...(defaultConfiguredAgents && defaultConfiguredAgents.length > 0
+        ? { defaultConfiguredAgents }
+        : {}),
+    }
   }
 
   async inspectReadiness(
@@ -837,6 +1329,7 @@ export class RuntimePreparation {
     options?: {
       readonly agySessionHook?: AgyReadinessSessionHook
       readonly forceRefresh?: boolean
+      readonly scopeAgents?: readonly RuntimeAgentId[]
     },
   ): Promise<RpcResult<RuntimePreparationSnapshot>> {
     const maxBudgetMs = options?.agySessionHook
@@ -857,9 +1350,24 @@ export class RuntimePreparation {
           effectiveDeadlineAt,
           options?.agySessionHook,
           options?.forceRefresh === true,
+          options?.scopeAgents,
         ),
       }
-    } catch {
+    } catch (error) {
+      if (
+        (error instanceof PreSpawnBudgetExhaustedError ||
+          error instanceof PreSpawnUnverifiableError) &&
+        !this.disposed &&
+        !signal?.aborted
+      ) {
+        return {
+          ok: true,
+          value: this.buildPreSpawnCannotVerifySnapshot(
+            RuntimePreparation.normalizeRequestedAgents(agentIds),
+            error.message,
+          ),
+        }
+      }
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
@@ -876,7 +1384,7 @@ export class RuntimePreparation {
     try {
       await this.prepareEnvironment(signal, deadlineAt)
       signal?.throwIfAborted()
-      const agent = await this.probeAgentCoalesced(
+      const { readiness: agent } = await this.probeAgentCoalesced(
         provider,
         this.repository.readSelectedExecutablePath(provider),
         signal,
@@ -885,15 +1393,24 @@ export class RuntimePreparation {
         options?.forceRefresh === true,
       )
       signal?.throwIfAborted()
-      const cliVersion = agent.version?.match(/\b\d{1,5}\.\d{1,5}\.\d{1,5}\b/u)?.[0]
-      recordDiagnostic({
-        operation: 'readiness',
-        phase: agent.state === 'ready' ? 'ready' : 'blocked',
-        agentId: agent.agentId,
-        ...(cliVersion ? { cliVersion } : {}),
-      })
       return { ok: true, value: agent }
-    } catch {
+    } catch (error) {
+      if (
+        (error instanceof PreSpawnBudgetExhaustedError ||
+          error instanceof PreSpawnUnverifiableError) &&
+        !this.disposed &&
+        !signal?.aborted
+      ) {
+        return {
+          ok: true,
+          value: {
+            agentId: provider,
+            state: 'cannot_verify',
+            detail: error.message,
+            checkedAt: new Date().toISOString(),
+          },
+        }
+      }
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
@@ -904,17 +1421,76 @@ export class RuntimePreparation {
   async selectExecutable(
     input: RuntimeExecutablePathUpdate,
   ): Promise<RpcResult<RuntimePreparationSnapshot>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Runtime preparation is shutting down.' },
+      }
+    }
+    const deadlineAt = Date.now() + SELECT_EXECUTABLE_BUDGET_MS
+    const selectionGeneration = (this.selectExecutableGenerations.get(input.agentId) ?? 0) + 1
+    this.selectExecutableGenerations.set(input.agentId, selectionGeneration)
+    const isSupersededOrExpired = (): boolean =>
+      this.disposed ||
+      this.selectExecutableGenerations.get(input.agentId) !== selectionGeneration ||
+      Date.now() >= deadlineAt
+
     try {
-      await this.prepareEnvironment()
-    } catch {
+      await waitWithAbortAndDeadline(this.prepareEnvironment(), undefined, deadlineAt)
+    } catch (error) {
+      if (error instanceof PreSpawnBudgetExhaustedError || isSupersededOrExpired()) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Executable selection was superseded or timed out before saving.',
+          },
+        }
+      }
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
       }
     }
+    if (isSupersededOrExpired()) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Executable selection was superseded or timed out before saving.',
+        },
+      }
+    }
     // Persist only a validated absolute executable path, then immediately re-run the same
     // readiness path used at startup so manual selection cannot bypass authentication checks.
-    if (!(await this.isExecutable(input.executablePath))) {
+    let executableOk = false
+    try {
+      executableOk = await this.isExecutable(input.executablePath, undefined, deadlineAt)
+    } catch (error) {
+      if (error instanceof PreSpawnBudgetExhaustedError || isSupersededOrExpired()) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Executable selection was superseded or timed out before saving.',
+          },
+        }
+      }
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
+      }
+    }
+    if (isSupersededOrExpired()) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Executable selection was superseded or timed out before saving.',
+        },
+      }
+    }
+    if (!executableOk) {
       return {
         ok: false,
         error: { code: 'VALIDATION', message: 'Choose an executable file for this Agent.' },
@@ -922,14 +1498,17 @@ export class RuntimePreparation {
     }
     this.repository.saveSelectedExecutablePath(input.agentId, input.executablePath)
     this.configurationGeneration += 1
+    this.bumpReadinessGeneration()
     this.deleteReadyCache()
+    // Notify other open windows even when readiness transitions Ready -> Ready on a new path.
+    this.emitInvalidated(input.agentId)
     const existing = this.inFlightAgentProbes.get(input.agentId)
     if (existing && existing.subscribers.size === 0) {
       existing.closing = true
       this.closingAgentProbes.add(existing.settled)
       existing.controller.abort()
     }
-    return this.inspectReadiness(undefined, undefined, undefined, { forceRefresh: true })
+    return this.inspectReadiness(undefined, undefined, deadlineAt, { forceRefresh: true })
   }
 
   private static normalizeRequestedAgents(
@@ -945,12 +1524,38 @@ export class RuntimePreparation {
 
   private async probeAgentCoalesced(
     agentId: RuntimeAgentId,
-    selectedPath: string | undefined,
+    _initialSelectedPath: string | undefined,
     signal?: AbortSignal,
     deadlineAt?: number,
     agySessionHook?: AgyReadinessSessionHook,
     forceRefresh = false,
-  ): Promise<RuntimeAgentReadiness> {
+    retryDepth = 0,
+  ): Promise<{
+    readonly readiness: RuntimeAgentReadiness
+    readonly witness: {
+      readonly generation: number
+      readonly readinessGeneration: number
+      readonly conclusionVersion: number
+      readonly selectedPath: string | undefined
+      readonly configKey: string
+      readonly stale?: true
+    }
+  }> {
+    const buildCannotVerifyResult = (detail: string, selectedPath: string | undefined) => ({
+      readiness: {
+        agentId,
+        state: 'cannot_verify' as const,
+        detail,
+        checkedAt: new Date().toISOString(),
+      },
+      witness: {
+        generation: this.configurationGeneration,
+        readinessGeneration: this.readinessGenerationOf(agentId),
+        conclusionVersion: this.conclusionVersionOf(agentId),
+        selectedPath,
+        configKey: this.providerConfigurationKey(agentId),
+      },
+    })
     let entry!: InFlightAgentProbe
     let attachedAgyHookEntry: AttachedAgySessionHook | undefined
     while (true) {
@@ -958,32 +1563,65 @@ export class RuntimePreparation {
       if (this.disposed) {
         throw new Error('Runtime preparation is shutting down.')
       }
+      // Always re-read the live selected executable path on every iteration (including after
+      // awaiting an older superseded flight) so stale choices never pair with a new generation.
+      const currentSelectedPath = this.repository.readSelectedExecutablePath(agentId)
       if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-        throw new Error('Runtime preparation deadline reached.')
+        return buildCannotVerifyResult('Runtime preparation deadline reached.', currentSelectedPath)
       }
 
       if (
         !forceRefresh &&
         !(agentId === 'agy' && agySessionHook !== undefined) &&
-        !this.inFlightAgentProbes.has(agentId) &&
-        !this.hasUnconfirmedCleanup(agentId)
+        !this.inFlightAgentProbes.has(agentId)
       ) {
-        // oxlint-disable-next-line no-await-in-loop -- Verify cached executable metadata on disk before bypassing probe.
-        const cachedReadiness = await this.lookupReadyCache(
-          agentId,
-          selectedPath,
-          signal,
-          deadlineAt,
-        )
-        if (cachedReadiness) {
-          return cachedReadiness
+        // oxlint-disable-next-line no-await-in-loop -- Reconcile settled agy probes/dirs before cache check within caller budget.
+        await this.reconcileAgyCleanupIfNeeded(agentId, signal, deadlineAt)
+        if (!this.hasUnconfirmedCleanup(agentId)) {
+          let cachedHit:
+            | { readonly readiness: RuntimeAgentReadiness; readonly conclusionVersion: number }
+            | undefined
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- Verify cached executable metadata on disk before bypassing probe.
+            cachedHit = await this.lookupReadyCache(
+              agentId,
+              currentSelectedPath,
+              signal,
+              deadlineAt,
+            )
+          } catch (error) {
+            if (
+              (error instanceof PreSpawnBudgetExhaustedError ||
+                error instanceof PreSpawnUnverifiableError) &&
+              !this.disposed &&
+              !signal?.aborted
+            ) {
+              return buildCannotVerifyResult(error.message, currentSelectedPath)
+            }
+            throw error
+          }
+          if (cachedHit) {
+            return {
+              readiness: cachedHit.readiness,
+              witness: {
+                generation: this.configurationGeneration,
+                readinessGeneration: this.readinessGenerationOf(agentId),
+                conclusionVersion: cachedHit.conclusionVersion,
+                selectedPath: currentSelectedPath,
+                configKey: this.providerConfigurationKey(agentId),
+              },
+            }
+          }
         }
         signal?.throwIfAborted()
         if (this.disposed) {
           throw new Error('Runtime preparation is shutting down.')
         }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-          throw new Error('Runtime preparation deadline reached.')
+          return buildCannotVerifyResult(
+            'Runtime preparation deadline reached.',
+            currentSelectedPath,
+          )
         }
       }
 
@@ -992,7 +1630,8 @@ export class RuntimePreparation {
         if (
           !existing.closing &&
           existing.generation === this.configurationGeneration &&
-          existing.selectedPath === selectedPath &&
+          existing.readinessGeneration === this.readinessGenerationOf(agentId) &&
+          existing.selectedPath === currentSelectedPath &&
           !existing.controller.signal.aborted
         ) {
           if (agentId === 'agy' && agySessionHook && !existing.agyHooksStarted) {
@@ -1004,14 +1643,23 @@ export class RuntimePreparation {
         }
         // Wait for any closing or superseded physical probe of the same agent to finish before
         // spawning a replacement so concurrent ACP count stays strictly bounded and stale results
-        // are never reused.
-        // oxlint-disable-next-line no-await-in-loop -- Wait on closing/superseded physical flight before retry.
-        await RuntimePreparation.waitWithAbortAndDeadline(existing.settled, signal, deadlineAt)
+        // are never reused. Pre-spawn deadline exhaustion returns `cannot_verify` for THIS agent
+        // without aborting the shared flight or rejecting sibling agents.
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- Wait on closing/superseded physical flight before retry.
+          await waitWithAbortAndDeadline(existing.settled, signal, deadlineAt)
+        } catch (error) {
+          if (error instanceof PreSpawnBudgetExhaustedError && !this.disposed && !signal?.aborted) {
+            return buildCannotVerifyResult(error.message, currentSelectedPath)
+          }
+          throw error
+        }
         continue
       }
 
       const controller = new AbortController()
       const subscribers = new Set<symbol>()
+      const forcedSubscribers = new Set<symbol>()
       const agySessionHooks = new Set<AttachedAgySessionHook>()
       if (agentId === 'agy' && agySessionHook) {
         attachedAgyHookEntry = { hook: agySessionHook, signal }
@@ -1026,7 +1674,11 @@ export class RuntimePreparation {
         controller.abort(this.environmentAbort.signal.reason)
       }
       this.environmentAbort.signal.addEventListener('abort', onEnvAbort, { once: true })
-      const flightDeadlineAt = deadlineAt ?? Date.now() + READINESS_RPC_BUDGET_MS
+      const standardFlightBudgetMs =
+        agentId === 'agy' && agySessionHook !== undefined
+          ? AGY_ACP_EXTENDED_BUDGET_MS
+          : READINESS_RPC_BUDGET_MS
+      const flightDeadlineAt = Math.max(Date.now() + standardFlightBudgetMs, deadlineAt ?? 0)
       const flightCleanupTasks = new Set<Promise<void>>()
       const trackCleanupTask = (task: Promise<void>): void => {
         flightCleanupTasks.add(task)
@@ -1063,27 +1715,37 @@ export class RuntimePreparation {
             }
           : undefined
       const createdGeneration = this.configurationGeneration
-      const createdSelectedPath = selectedPath
+      const createdReadinessGeneration = this.readinessGenerationOf(agentId)
+      const createdSelectedPath = currentSelectedPath
       const createdConfigKey = this.providerConfigurationKey(agentId)
       const startedWithAgyHook = agentId === 'agy' && agySessionHook !== undefined
       const promise = this.probeAgent(
         agentId,
-        selectedPath,
+        currentSelectedPath,
         controller.signal,
         flightDeadlineAt,
         trackCleanupTask,
         agySessionDispatch,
-      ).then((raw) =>
-        this.evaluateFlightOutcome(
-          agentId,
-          createdGeneration,
-          createdSelectedPath,
-          createdConfigKey,
-          startedWithAgyHook,
-          controller,
-          raw,
-        ),
       )
+        .then((execution) =>
+          this.evaluateFlightOutcome(
+            agentId,
+            createdGeneration,
+            createdReadinessGeneration,
+            createdSelectedPath,
+            createdConfigKey,
+            startedWithAgyHook,
+            controller,
+            flightDeadlineAt,
+            () => Boolean(createdEntry && createdEntry.forcedSubscribers.size > 0),
+            execution,
+          ),
+        )
+        .finally(() => {
+          // Seal coalescing BEFORE subscriber `await entry.promise` continuations resume so a
+          // sequential follow-up (e.g. `forceRefresh`) never coalesces onto an already-finished flight.
+          if (createdEntry) createdEntry.closing = true
+        })
       const settled = promise
         .then(
           () => undefined,
@@ -1109,10 +1771,12 @@ export class RuntimePreparation {
       // Prevent unhandled rejections if every subscriber detaches via AbortSignal before settle.
       void promise.catch(() => undefined)
       createdEntry = {
-        generation: this.configurationGeneration,
-        selectedPath,
+        generation: createdGeneration,
+        readinessGeneration: createdReadinessGeneration,
+        selectedPath: createdSelectedPath,
         controller,
         subscribers,
+        forcedSubscribers,
         closing: false,
         agyHooksStarted: false,
         agySessionHooks,
@@ -1131,28 +1795,35 @@ export class RuntimePreparation {
 
     const token = Symbol()
     entry.subscribers.add(token)
-    if (!signal) {
-      try {
-        const outcome = await entry.promise
-        return forceRefresh ? outcome.raw : (outcome.gracefulReady ?? outcome.raw)
-      } finally {
-        entry.subscribers.delete(token)
-        if (attachedAgyHookEntry) {
-          entry.agySessionHooks.delete(attachedAgyHookEntry)
-        }
-      }
-    }
-
+    if (forceRefresh) entry.forcedSubscribers.add(token)
+    let waitResult:
+      | { readonly kind: 'outcome'; readonly outcome: AgentProbeOutcome }
+      | { readonly kind: 'deadline' }
     try {
-      return await new Promise<RuntimeAgentReadiness>((resolve, reject) => {
+      waitResult = await new Promise<
+        | { readonly kind: 'outcome'; readonly outcome: AgentProbeOutcome }
+        | { readonly kind: 'deadline' }
+      >((resolve, reject) => {
         let callerSettled = false
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+        const detachSubscriber = (): void => {
+          entry.subscribers.delete(token)
+          entry.forcedSubscribers.delete(token)
+          if (attachedAgyHookEntry) {
+            entry.agySessionHooks.delete(attachedAgyHookEntry)
+          }
+        }
         const cleanup = (): void => {
-          signal.removeEventListener('abort', onCallerAbort)
+          if (signal) signal.removeEventListener('abort', onCallerAbort)
+          if (deadlineTimer !== undefined) {
+            clearTimeout(deadlineTimer)
+            deadlineTimer = undefined
+          }
         }
         const buildAbortError = (): Error => {
-          if (signal.reason instanceof Error) return signal.reason
+          if (signal?.reason instanceof Error) return signal.reason
           const error = new Error('Runtime preparation probe was aborted.', {
-            cause: signal.reason,
+            cause: signal?.reason,
           })
           error.name = 'AbortError'
           return error
@@ -1160,42 +1831,82 @@ export class RuntimePreparation {
         const abortCaller = (): void => {
           if (callerSettled) return
           callerSettled = true
-          entry.subscribers.delete(token)
-          if (attachedAgyHookEntry) {
-            entry.agySessionHooks.delete(attachedAgyHookEntry)
-          }
+          cleanup()
+          detachSubscriber()
           const abortErr = buildAbortError()
           if (entry.subscribers.size === 0) {
             entry.closing = true
             this.closingAgentProbes.add(entry.settled)
-            entry.controller.abort(signal.reason)
+            entry.controller.abort(signal?.reason)
+            if (deadlineAt !== undefined) {
+              const remainingMs = Math.max(0, deadlineAt - Date.now())
+              if (remainingMs <= 0) {
+                reject(abortErr)
+                return
+              }
+              let abortWaitTimer: ReturnType<typeof setTimeout> | undefined
+              void Promise.race([
+                entry.settled,
+                new Promise<void>((resolveWait) => {
+                  abortWaitTimer = setTimeout(resolveWait, remainingMs)
+                  abortWaitTimer.unref?.()
+                }),
+              ]).finally(() => {
+                clearTimeout(abortWaitTimer)
+                reject(abortErr)
+              })
+              return
+            }
             void entry.settled.finally(() => reject(abortErr))
             return
           }
           reject(abortErr)
         }
-        const onCallerAbort = (): void => abortCaller()
-        signal.addEventListener('abort', onCallerAbort, { once: true })
-        if (signal.aborted) {
+        const expireCaller = (): void => {
+          if (callerSettled) return
+          callerSettled = true
           cleanup()
-          abortCaller()
-          return
+          detachSubscriber()
+          agySessionHook?.onReset?.()
+          if (entry.subscribers.size === 0) {
+            entry.closing = true
+            this.closingAgentProbes.add(entry.settled)
+            entry.controller.abort(new PreSpawnBudgetExhaustedError())
+          }
+          resolve({ kind: 'deadline' })
+        }
+        const onCallerAbort = (): void => abortCaller()
+        if (signal) {
+          signal.addEventListener('abort', onCallerAbort, { once: true })
+          if (signal.aborted) {
+            abortCaller()
+            return
+          }
+        }
+        if (deadlineAt !== undefined) {
+          const remainingMs = deadlineAt - Date.now()
+          if (remainingMs <= 0) {
+            expireCaller()
+            return
+          }
+          deadlineTimer = setTimeout(expireCaller, remainingMs)
+          deadlineTimer.unref?.()
         }
         void (async () => {
           try {
-            const outcome = await entry.promise
+            const flightOutcome = await entry.promise
             cleanup()
             if (callerSettled) return
-            if (signal.aborted) {
+            if (signal?.aborted) {
               abortCaller()
               return
             }
             callerSettled = true
-            resolve(forceRefresh ? outcome.raw : (outcome.gracefulReady ?? outcome.raw))
+            resolve({ kind: 'outcome', outcome: flightOutcome })
           } catch (error: unknown) {
             cleanup()
             if (callerSettled) return
-            if (signal.aborted) {
+            if (signal?.aborted) {
               abortCaller()
               return
             }
@@ -1206,9 +1917,62 @@ export class RuntimePreparation {
       })
     } finally {
       entry.subscribers.delete(token)
+      entry.forcedSubscribers.delete(token)
       if (attachedAgyHookEntry) {
         entry.agySessionHooks.delete(attachedAgyHookEntry)
       }
+    }
+
+    if (waitResult.kind === 'deadline') {
+      return buildCannotVerifyResult('Runtime preparation deadline reached.', entry.selectedPath)
+    }
+    const { outcome } = waitResult
+
+    if (outcome.stale) {
+      agySessionHook?.onReset?.()
+    }
+    if (
+      outcome.stale &&
+      retryDepth < 1 &&
+      !this.disposed &&
+      !signal?.aborted &&
+      (deadlineAt === undefined || deadlineAt - Date.now() > CLI_PROBE_CLEANUP_RESERVE_MS)
+    ) {
+      try {
+        await waitWithAbortAndDeadline(entry.settled, signal, deadlineAt)
+      } catch (error) {
+        if (error instanceof PreSpawnBudgetExhaustedError && !this.disposed && !signal?.aborted) {
+          return buildCannotVerifyResult(
+            error.message,
+            this.repository.readSelectedExecutablePath(agentId),
+          )
+        }
+        throw error
+      }
+      const latestSelectedPath = this.repository.readSelectedExecutablePath(agentId)
+      return this.probeAgentCoalesced(
+        agentId,
+        latestSelectedPath,
+        signal,
+        deadlineAt,
+        agySessionHook,
+        forceRefresh,
+        retryDepth + 1,
+      )
+    }
+    if (outcome.raw.state !== 'ready') {
+      agySessionHook?.onReset?.()
+    }
+    return {
+      readiness: forceRefresh ? outcome.raw : (outcome.gracefulReady ?? outcome.raw),
+      witness: {
+        generation: entry.generation,
+        readinessGeneration: entry.readinessGeneration,
+        conclusionVersion: outcome.conclusionVersion ?? -1,
+        selectedPath: entry.selectedPath,
+        configKey: this.providerConfigurationKey(agentId),
+        ...(outcome.stale ? { stale: true as const } : {}),
+      },
     }
   }
 
@@ -1218,32 +1982,154 @@ export class RuntimePreparation {
     deadlineAt?: number,
     agySessionHook?: AgyReadinessSessionHook,
     forceRefresh = false,
+    scopeAgents?: readonly RuntimeAgentId[],
   ): Promise<RuntimePreparationSnapshot> {
     const requestedAgents = RuntimePreparation.normalizeRequestedAgents(agentIds)
-    // The probes are independent and bounded, so startup latency is the slowest probe rather than
-    // the sum of all active CLIs.
-    const agents = await Promise.all(
-      requestedAgents.map((agentId) =>
-        this.probeAgentCoalesced(
-          agentId,
-          this.repository.readSelectedExecutablePath(agentId),
-          signal,
-          deadlineAt,
-          agentId === 'agy' ? agySessionHook : undefined,
-          forceRefresh,
-        ),
-      ),
-    )
-    signal?.throwIfAborted()
-    for (const agent of agents) {
-      const cliVersion = agent.version?.match(/\b\d{1,5}\.\d{1,5}\.\d{1,5}\b/u)?.[0]
-      recordDiagnostic({
-        operation: 'readiness',
-        phase: agent.state === 'ready' ? 'ready' : 'blocked',
-        agentId: agent.agentId,
-        ...(cliVersion ? { cliVersion } : {}),
-      })
+    const scopeSet =
+      !forceRefresh && scopeAgents && scopeAgents.length > 0 ? new Set(scopeAgents) : undefined
+    const isWitnessCurrent = (
+      agentId: RuntimeAgentId,
+      witness: {
+        readonly generation: number
+        readonly readinessGeneration: number
+        readonly conclusionVersion: number
+        readonly selectedPath: string | undefined
+        readonly configKey: string
+        readonly stale?: true | undefined
+      },
+    ): boolean =>
+      witness.stale !== true &&
+      witness.generation === this.configurationGeneration &&
+      witness.readinessGeneration === this.readinessGenerationOf(agentId) &&
+      witness.conclusionVersion === this.conclusionVersionOf(agentId) &&
+      witness.selectedPath === this.repository.readSelectedExecutablePath(agentId) &&
+      witness.configKey === this.providerConfigurationKey(agentId)
+    const probeOne = (
+      agentId: RuntimeAgentId,
+    ): ReturnType<RuntimePreparation['probeAgentCoalesced']> => {
+      const selectedPath = this.repository.readSelectedExecutablePath(agentId)
+      if (scopeSet && !scopeSet.has(agentId) && !(agentId === 'agy' && agySessionHook)) {
+        const observed = this.lastObservedReadiness.get(agentId)
+        if (
+          observed &&
+          observed.readiness.state !== 'ready' &&
+          observed.generation === this.configurationGeneration &&
+          observed.readinessGeneration === this.readinessGenerationOf(agentId) &&
+          observed.conclusionVersion === this.conclusionVersionOf(agentId) &&
+          observed.selectedPath === selectedPath &&
+          observed.configKey === this.providerConfigurationKey(agentId)
+        ) {
+          return Promise.resolve({
+            readiness: { ...observed.readiness },
+            witness: {
+              generation: observed.generation,
+              readinessGeneration: observed.readinessGeneration,
+              conclusionVersion: observed.conclusionVersion,
+              selectedPath: observed.selectedPath,
+              configKey: observed.configKey,
+            },
+          })
+        }
+      }
+      return this.probeAgentCoalesced(
+        agentId,
+        selectedPath,
+        signal,
+        deadlineAt,
+        agentId === 'agy' ? agySessionHook : undefined,
+        forceRefresh,
+      )
     }
+    // The probes are independent and bounded, so startup latency is the slowest probe rather than
+    // the sum of all active CLIs. When scoped (e.g. passive window focus), idle non-ready CLIs
+    // reuse their last observed verdict instead of spawning cold subprocesses, while ready CLIs
+    // still run fast O(1) fs.stat fingerprint checks to catch on-disk upgrades/downgrades.
+    const settled = await Promise.all(requestedAgents.map((agentId) => probeOne(agentId)))
+    signal?.throwIfAborted()
+    // Re-validate every actionable verdict (`ready`, `missing`, `authentication_required`,
+    // `unsupported_version`, and published `cannot_verify`) against live generations,
+    // conclusionVersion, and selectedPath after multi-agent fan-out settles so any agent
+    // superseded while awaiting a slower sibling gets one bounded re-probe pass.
+    const staleIndices: number[] = []
+    for (let index = 0; index < settled.length; index += 1) {
+      const item = settled[index]!
+      const checkable =
+        item.readiness.state !== 'cannot_verify' ||
+        item.witness.conclusionVersion >= 0 ||
+        item.witness.stale === true
+      if (checkable && !isWitnessCurrent(item.readiness.agentId, item.witness)) {
+        staleIndices.push(index)
+      }
+    }
+    if (staleIndices.length > 0) {
+      const agyStale = staleIndices.some((index) => requestedAgents[index] === 'agy')
+      if (agyStale) {
+        agySessionHook?.onReset?.()
+      }
+      const canReprobe =
+        !this.disposed &&
+        !signal?.aborted &&
+        (deadlineAt === undefined || deadlineAt - Date.now() > CLI_PROBE_CLEANUP_RESERVE_MS)
+      if (canReprobe) {
+        const reprobed = await Promise.all(
+          staleIndices.map((index) => {
+            const agentId = requestedAgents[index]!
+            return this.probeAgentCoalesced(
+              agentId,
+              this.repository.readSelectedExecutablePath(agentId),
+              signal,
+              deadlineAt,
+              agentId === 'agy' ? agySessionHook : undefined,
+              forceRefresh,
+            )
+          }),
+        )
+        signal?.throwIfAborted()
+        for (let i = 0; i < staleIndices.length; i += 1) {
+          const targetIndex = staleIndices[i]!
+          settled[targetIndex] = reprobed[i]!
+        }
+      }
+    }
+    // Final synchronous whole-snapshot gate after the last async await: EVERY checkable verdict
+    // (including published `cannot_verify` with `conclusionVersion >= 0`) must match live
+    // configuration and conclusionVersion at return time; if stale, adopt any confirmed matching
+    // hard failure or downgrade to a neutral `cannot_verify` with stale path/version stripped.
+    for (let index = 0; index < settled.length; index += 1) {
+      const item = settled[index]!
+      const checkable =
+        item.readiness.state !== 'cannot_verify' ||
+        item.witness.conclusionVersion >= 0 ||
+        item.witness.stale === true
+      if (checkable && !isWitnessCurrent(item.readiness.agentId, item.witness)) {
+        if (item.readiness.agentId === 'agy') {
+          agySessionHook?.onReset?.()
+        }
+        const liveObserved = this.lastObservedReadiness.get(item.readiness.agentId)
+        const liveSelectedPath = this.repository.readSelectedExecutablePath(item.readiness.agentId)
+        const liveConfigKey = this.providerConfigurationKey(item.readiness.agentId)
+        const adoptConfirmedFailure =
+          liveObserved &&
+          liveObserved.generation === this.configurationGeneration &&
+          liveObserved.readinessGeneration === this.readinessGenerationOf(item.readiness.agentId) &&
+          liveObserved.conclusionVersion === this.conclusionVersionOf(item.readiness.agentId) &&
+          liveObserved.selectedPath === liveSelectedPath &&
+          liveObserved.configKey === liveConfigKey &&
+          isConfirmedHardRuntimeFailure(liveObserved.readiness)
+        settled[index] = {
+          readiness: adoptConfirmedFailure
+            ? { ...liveObserved.readiness }
+            : {
+                agentId: item.readiness.agentId,
+                state: 'cannot_verify',
+                detail: 'Runtime state changed during verification.',
+                checkedAt: new Date().toISOString(),
+              },
+          witness: item.witness,
+        }
+      }
+    }
+    const agents = settled.map((item) => item.readiness)
     const firstUse = !this.repository.hasCompletedFirstUseSetup()
     const defaultConfiguredAgents = firstUse
       ? undefined
@@ -1257,791 +2143,71 @@ export class RuntimePreparation {
     }
   }
 
-  private async probeAgent(
+  private probeAgent(
     agentId: RuntimeAgentId,
     selectedPath: string | undefined,
     signal?: AbortSignal,
     deadlineAt?: number,
     trackCleanupTask?: (task: Promise<void>) => void,
     agySessionDispatch?: AgySessionHookDispatch,
-  ): Promise<RuntimeAgentReadiness> {
-    const checkedAt = new Date().toISOString()
-    let executablePath: string | undefined
-    try {
-      signal?.throwIfAborted()
-      if (this.unconfirmedProviderProbes(agentId).length > 0) {
-        return {
-          agentId,
-          state: 'cannot_verify',
-          ...(selectedPath ? { executablePath: selectedPath } : {}),
-          detail: `${runtimeAgentDisplayName(agentId)} check could not be confirmed.`,
-          checkedAt,
-        }
-      }
-      executablePath = await this.findExecutable(agentId, selectedPath, signal, deadlineAt)
-      signal?.throwIfAborted()
-      if (!executablePath) {
-        return {
-          agentId,
-          state: 'missing',
-          detail: selectedPath
-            ? 'Saved executable path was not found. Choose a valid path or reinstall.'
-            : 'No executable was found.',
-          checkedAt,
-        }
-      }
-
-      // --version is both the version source and the bounded "can this executable start?" probe. It
-      // deliberately avoids a model request, network quota, or workspace access.
-      const version = await this.runCliProbeCommand(
-        agentId,
-        executablePath,
-        'version',
-        signal,
-        deadlineAt,
-      )
-      signal?.throwIfAborted()
-      if (version.closeUnconfirmed) {
-        return {
-          agentId,
-          state: 'cannot_verify',
-          executablePath,
-          detail: `${runtimeAgentDisplayName(agentId)} version check cleanup could not be confirmed.`,
-          checkedAt,
-        }
-      }
-      if (version.failedToStart || version.timedOut || version.exitCode !== 0) {
-        return {
-          agentId,
-          state: 'startup_failed',
-          executablePath,
-          detail: version.timedOut ? 'Version check timed out.' : 'The executable could not start.',
-          checkedAt,
-        }
-      }
-
-      const versionText = this.parseVersionLine(version.output)
-      const minimumVersion = RUNTIME_MINIMUM_VERSIONS[agentId]
-      const agentName = runtimeAgentDisplayName(agentId)
-      const compatibility = this.versionCompatibility(versionText, minimumVersion)
-      if (compatibility !== 'supported') {
-        return {
-          agentId,
-          state: compatibility === 'outdated' ? 'unsupported_version' : 'cannot_verify',
-          executablePath,
-          ...(versionText ? { version: versionText } : {}),
-          detail:
-            compatibility === 'outdated'
-              ? `Requires ${agentName} ${minimumVersion} or later. Upgrade ${agentName}, then check again.`
-              : `Could not read the ${agentName} version. Version ${minimumVersion} or later is required. Upgrade or select a supported installation, then check again.`,
-          checkedAt,
-        }
-      }
-
-      if (agentId === 'agy') {
-        return await this.probeAgyAuthentication(
-          executablePath,
-          versionText,
-          checkedAt,
-          signal,
-          deadlineAt,
-          trackCleanupTask,
-          agySessionDispatch,
-        )
-      }
-
-      // Each CLI owns its authentication truth. Exit 0 means the CLI accepted an effective login or
-      // API configuration; Pact does not inspect credential files itself.
-      const auth = await this.runCliProbeCommand(
-        agentId,
-        executablePath,
-        agentId === 'claude' ? 'claude_auth' : 'codex_auth',
-        signal,
-        deadlineAt,
-      )
-      signal?.throwIfAborted()
-      if (auth.closeUnconfirmed) {
-        return {
-          agentId,
-          state: 'cannot_verify',
-          executablePath,
-          ...(versionText ? { version: versionText } : {}),
-          detail: `${agentName} authentication check cleanup could not be confirmed.`,
-          checkedAt,
-        }
-      }
-      if (auth.exitCode === 0 && !auth.timedOut && !auth.failedToStart) {
-        return {
-          agentId,
-          state: 'ready',
-          executablePath,
-          ...(versionText ? { version: versionText } : {}),
-          checkedAt,
-        }
-      }
-
-      if (auth.exitCode === 1 && !auth.timedOut && !auth.failedToStart) {
-        return {
-          agentId,
-          state: 'authentication_required',
-          executablePath,
-          ...(versionText ? { version: versionText } : {}),
-          detail:
-            agentId === 'claude'
-              ? 'Run claude auth login in your terminal, or set up a login or compatible API configuration.'
-              : 'Run codex login in your terminal, then check again.',
-          checkedAt,
-        }
-      }
-
-      return {
-        agentId,
-        state: auth.failedToStart || auth.timedOut ? 'startup_failed' : 'cannot_verify',
-        executablePath,
-        ...(versionText ? { version: versionText } : {}),
-        detail: auth.timedOut
-          ? 'Authentication check timed out.'
-          : auth.failedToStart
-            ? 'Authentication check could not start.'
-            : 'This CLI version did not return a recognized authentication status.',
-        checkedAt,
-      }
-    } catch (error) {
-      signal?.throwIfAborted()
-      if (this.disposed) {
-        throw new Error('Runtime preparation is shutting down.', { cause: error })
-      }
-      return {
-        agentId,
-        state: 'cannot_verify',
-        ...(executablePath ? { executablePath } : {}),
-        detail: `Could not verify ${runtimeAgentDisplayName(agentId)} installation.`,
-        checkedAt,
-      }
-    }
-  }
-
-  private recordUnconfirmedAgyProbeDir(dirPath: string): void {
-    this.unconfirmedAgyProbeDirs.add(dirPath)
-  }
-
-  private async reconcileUnconfirmedAgyProbeDirs(): Promise<boolean> {
-    const pending = [...this.unconfirmedAgyProbeDirs]
-    if (pending.length === 0) return false
-    await Promise.allSettled(
-      pending.map(async (dirPath) => {
-        if (await removeDirConfirmed(dirPath)) {
-          this.unconfirmedAgyProbeDirs.delete(dirPath)
-        }
-      }),
-    )
-    return this.unconfirmedAgyProbeDirs.size >= MAX_UNCONFIRMED_AGY_PROBE_DIRS
-  }
-
-  private async reconcileUnconfirmedAgyProbes(): Promise<boolean> {
-    const settledEntries: Array<[OwnedProcessGroup, UnconfirmedAgyProbeArtifact]> = []
-    for (const entry of this.unconfirmedAgyProbes.entries()) {
-      if (isAgyProbeSettled(entry[0])) settledEntries.push(entry)
-    }
-    await Promise.allSettled(
-      settledEntries.map(async ([probe, artifact]) => {
-        this.unconfirmedAgyProbes.delete(probe)
-        this.agyProbes.delete(probe)
-        const removed = await reconcileSettledAgyProbeArtifact(artifact).catch(() => false)
-        if (!removed) {
-          this.recordUnconfirmedAgyProbeDir(artifact.probeRoot)
-        }
-      }),
-    )
-    return this.unconfirmedAgyProbes.size > 0
-  }
-
-  private ownAgyProbe(
-    signal: AbortSignal,
-    onCloseInput: () => void | Promise<void>,
-  ): OwnedProcessGroup {
-    signal.throwIfAborted()
-    for (const candidate of this.agyProbes) {
-      if (isAgyProbeSettled(candidate) && !this.unconfirmedAgyProbes.has(candidate)) {
-        this.agyProbes.delete(candidate)
-      }
-    }
-    if (this.disposed || this.agyProbes.size >= MAX_ACTIVE_AGY_PROBES) {
-      throw new AgyProbeError('close_unconfirmed', 'Antigravity probe capacity is unavailable.')
-    }
-    const probe = new OwnedProcessGroup({ signal, onCloseInput })
-    this.agyProbes.add(probe)
-    return probe
-  }
-
-  private async probeAgyAuthentication(
-    executablePath: string,
-    cliVersion: string | undefined,
-    checkedAt: string,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-    trackCleanupTask?: (task: Promise<void>) => void,
-    agySessionDispatch?: AgySessionHookDispatch,
-  ): Promise<RuntimeAgentReadiness> {
-    const [probesUnconfirmed, dirsBlocked] = await Promise.all([
-      this.reconcileUnconfirmedAgyProbes(),
-      this.reconcileUnconfirmedAgyProbeDirs(),
-    ])
-    if (probesUnconfirmed || dirsBlocked) {
-      return {
-        agentId: 'agy',
-        state: 'cannot_verify',
-        executablePath,
-        ...(cliVersion ? { version: cliVersion } : {}),
-        detail: 'Antigravity authentication check could not be confirmed.',
-        checkedAt,
-      }
-    }
-
-    const effectiveDeadlineAt = deadlineAt ?? Date.now() + READINESS_RPC_BUDGET_MS
-    const businessDeadlineAt = effectiveDeadlineAt - AGY_ACP_CLEANUP_RESERVE_MS
-    const closeDeadlineAt = Math.floor(
-      Math.max(Date.now() + 1, effectiveDeadlineAt - READINESS_REPLY_MARGIN_MS),
-    )
-    if (businessDeadlineAt <= Date.now()) {
-      return {
-        agentId: 'agy',
-        state: 'startup_failed',
-        executablePath,
-        ...(cliVersion ? { version: cliVersion } : {}),
-        detail: 'Authentication check timed out.',
-        checkedAt,
-      }
-    }
-
-    const combinedAbort = new AbortController()
-    const onAbort = (): void => combinedAbort.abort(signal?.reason)
-    this.environmentAbort.signal.addEventListener('abort', onAbort, { once: true })
-    signal?.addEventListener('abort', onAbort, { once: true })
-    if (this.environmentAbort.signal.aborted || signal?.aborted) {
-      combinedAbort.abort(signal?.reason ?? this.environmentAbort.signal.reason)
-    }
-
-    let discoveredAgentInfoVersion: string | undefined
-    try {
-      await runAgyAcpProbe<void>({
-        executablePath,
-        ...(this.options.env ? { env: this.options.env } : {}),
-        signal: combinedAbort.signal,
-        initializeTimeoutMs: Math.min(
-          AGY_ACP_INIT_TIMEOUT_MS,
-          Math.max(0, businessDeadlineAt - Date.now()),
-        ),
-        timeoutMs: agySessionDispatch?.useExtendedTimeout
-          ? Math.min(
-              AGY_ACP_EXTENDED_SESSION_TIMEOUT_MS,
-              Math.max(0, businessDeadlineAt - Date.now()),
-            )
-          : AGY_ACP_SESSION_TIMEOUT_MS,
-        businessDeadlineAt,
-        closeDeadlineAt,
-        getShutdownDeadlineAt: () => this.disposeFlushDeadlineAt,
-        maxFrameBytes: AGY_ACP_MAX_FRAME_BYTES,
-        maxTotalBytes: AGY_ACP_MAX_TOTAL_BYTES,
-        ownProbe: (probeSignal, onCloseInput) => this.ownAgyProbe(probeSignal, onCloseInput),
-        onAgentInfoVersion: (agentInfoVersion) => {
-          // Record ACP server version separately; RuntimeAgentReadiness.version always reflects CLI --version.
-          discoveredAgentInfoVersion = agentInfoVersion
-          this.lastAcpAgentInfoVersion = agentInfoVersion
-        },
-        onNotification: (method, params) => agySessionDispatch?.onNotification(method, params),
-        inspectSession: async (context) => {
-          if (agySessionDispatch) {
-            await agySessionDispatch.runHooks(context, cliVersion)
-          }
-        },
-        onCloseError: (_error, probe, artifact) => {
-          if (!isAgyProbeSettled(probe)) {
-            this.unconfirmedAgyProbes.set(probe, artifact)
-          }
-        },
-        onProbeSettled: (probe) => {
-          if (isAgyProbeSettled(probe)) {
-            this.unconfirmedAgyProbes.delete(probe)
-            this.agyProbes.delete(probe)
-          }
-        },
-        reconcileArtifact: async (artifact) => {
-          const agyCleanups = this.pendingArtifactCleanupsByProvider.get('agy')!
-          const task = reconcileSettledAgyProbeArtifact(artifact)
-            .catch(() => false)
-            .then((removed) => {
-              if (!removed) {
-                this.recordUnconfirmedAgyProbeDir(artifact.probeRoot)
-              }
-              return removed
-            })
-            .finally(() => {
-              agyCleanups.delete(task)
-            })
-          agyCleanups.add(task)
-          trackCleanupTask?.(task.then(() => undefined))
-          const remainingForArtifact = effectiveDeadlineAt - Date.now() - 100
-          if (remainingForArtifact <= 0) return false
-          let timer: ReturnType<typeof setTimeout> | undefined
-          try {
-            return await Promise.race([
-              task,
-              new Promise<boolean>((resolve) => {
-                timer = setTimeout(() => resolve(false), remainingForArtifact)
-              }),
-            ])
-          } finally {
-            clearTimeout(timer)
-          }
-        },
-      })
-      signal?.throwIfAborted()
-      return {
-        agentId: 'agy',
-        state: 'ready',
-        executablePath,
-        ...(cliVersion ? { version: cliVersion } : {}),
-        ...(discoveredAgentInfoVersion ? { agentInfoVersion: discoveredAgentInfoVersion } : {}),
-        checkedAt,
-      }
-    } catch (error) {
-      signal?.throwIfAborted()
-      if (this.disposed) {
-        throw new Error('Runtime preparation is shutting down.', { cause: error })
-      }
-      const versionFields = {
-        ...(cliVersion ? { version: cliVersion } : {}),
-        ...(discoveredAgentInfoVersion ? { agentInfoVersion: discoveredAgentInfoVersion } : {}),
-      }
-      if (error instanceof AgyProbeError) {
-        if (error.kind === 'unauthenticated') {
-          return {
-            agentId: 'agy',
-            state: 'authentication_required',
-            executablePath,
-            ...versionFields,
-            detail: 'Run agy to sign in in your terminal, then check again.',
-            checkedAt,
-          }
-        }
-        if (error.kind === 'start_failed') {
-          return {
-            agentId: 'agy',
-            state: 'startup_failed',
-            executablePath,
-            ...versionFields,
-            detail: 'Authentication check could not start.',
-            checkedAt,
-          }
-        }
-        if (error.kind === 'timeout') {
-          return {
-            agentId: 'agy',
-            state: 'startup_failed',
-            executablePath,
-            ...versionFields,
-            detail: 'Authentication check timed out.',
-            checkedAt,
-          }
-        }
-        if (error.kind === 'close_unconfirmed') {
-          return {
-            agentId: 'agy',
-            state: 'cannot_verify',
-            executablePath,
-            ...versionFields,
-            detail: 'Antigravity authentication check could not be confirmed.',
-            checkedAt,
-          }
-        }
-      }
-      return {
-        agentId: 'agy',
-        state: 'cannot_verify',
-        executablePath,
-        ...versionFields,
-        detail: 'This CLI version did not return a recognized authentication status.',
-        checkedAt,
-      }
-    } finally {
-      this.environmentAbort.signal.removeEventListener('abort', onAbort)
-      signal?.removeEventListener('abort', onAbort)
-    }
-  }
-
-  private async findExecutable(
-    agentId: RuntimeAgentId,
-    selectedPath: string | undefined,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<string | undefined> {
-    // An explicit user choice wins while it remains executable; automatic discovery is only the
-    // recovery path when no saved choice exists or the saved file disappeared.
-    if (selectedPath && (await this.isExecutable(selectedPath))) return selectedPath
-    signal?.throwIfAborted()
-    return (
-      (agentId === 'claude' ? await this.findWindowsDesktopClaude(signal) : undefined) ??
-      (await this.findOnInheritedPath(agentId)) ??
-      (await this.findWithPlatformLookup(agentId, signal, deadlineAt))
-    )
-  }
-
-  /** Desktop updates its native CLI separately from PATH installations. Never replace an explicit choice. */
-  private async findWindowsDesktopClaude(signal?: AbortSignal): Promise<string | undefined> {
-    const localAppData = this.effectiveEnv().LOCALAPPDATA
-    if (process.platform !== 'win32' || !localAppData || !isAbsolute(localAppData)) return undefined
-    const deadline = Date.now() + INSTALLATION_DISCOVERY_MS
-    let entries = 0,
-      bytes = 0
-    const check = (): void => {
-      signal?.throwIfAborted()
-      if (Date.now() >= deadline) throw new Error('Native installation discovery timed out.')
-    }
-    const directories = async (path: string, pattern: RegExp): Promise<string[]> => {
-      check()
-      let directory
-      try {
-        directory = await opendir(path, { bufferSize: 16 })
-      } catch (error) {
-        check()
-        if (
-          typeof error === 'object' &&
-          error !== null &&
-          'code' in error &&
-          error.code === 'ENOENT'
-        )
-          return []
-        throw error
-      }
-      const names: string[] = []
-      for await (const entry of directory) {
-        check()
-        bytes += Buffer.byteLength(entry.name)
-        if (++entries > INSTALLATION_DISCOVERY_ENTRIES || bytes > INSTALLATION_DISCOVERY_BYTES)
-          throw new Error('Native installation discovery exceeds its capacity.')
-        if (entry.isDirectory() && pattern.test(entry.name)) names.push(entry.name)
-      }
-      check()
-      return names
-    }
-    const root = join(localAppData, 'Claude-Data')
-    const installations: Array<{ path: string; version: number[] }> = []
-    for (const profile of await directories(root, /^claude_[a-z0-9]+$/u)) {
-      const runtimeRoot = join(root, profile, 'claude-code')
-      // oxlint-disable-next-line no-await-in-loop -- One bounded directory handle at a time.
-      for (const version of await directories(runtimeRoot, /^\d{1,5}\.\d{1,5}\.\d{1,5}$/u))
-        installations.push({
-          path: join(runtimeRoot, version),
-          version: version.split('.').map(Number),
-        })
-    }
-    installations.sort((left, right) => {
-      for (let component = 0; component < 3; component++) {
-        const difference = right.version[component]! - left.version[component]!
-        if (difference) return difference
-      }
-      return left.path.localeCompare(right.path)
-    })
-    for (const installation of installations) {
-      // oxlint-disable-next-line no-await-in-loop -- Newest completed installation wins within the same discovery budget.
-      const builds = await directories(installation.path, /^[a-f0-9]{12,64}$/u)
-      for (const build of builds.toSorted()) {
-        const executable = join(installation.path, build, 'claude.exe')
-        // oxlint-disable-next-line no-await-in-loop -- Do not speculate on executable startup or authentication during lookup.
-        if (await this.isExecutable(executable)) {
-          check()
-          return executable
-        }
-      }
-    }
-    check()
-    return undefined
-  }
-
-  // The inherited PATH is the cheapest lookup and preserves the environment used to launch Pact.
-  private async findOnInheritedPath(
-    agentId: RuntimeAgentId,
-    directoryLimit?: number,
-  ): Promise<string | undefined> {
-    const candidates = (this.effectiveEnv().PATH ?? '')
-      .split(delimiter)
-      .filter(Boolean)
-      .slice(0, directoryLimit)
-      .flatMap((directory) =>
-        this.candidateExecutableNames(agentId).map((name) => join(directory, name)),
-      )
-    const matches = await Promise.all(
-      candidates.map(async (candidate) =>
-        (await this.isExecutable(candidate)) ? candidate : undefined,
-      ),
-    )
-    return matches.find(Boolean)
-  }
-
-  // GUI applications can have a different PATH from the user's terminal. Use the platform's
-  // normal command lookup as a fallback without sourcing arbitrary project scripts.
-  private async findWithPlatformLookup(
-    agentId: RuntimeAgentId,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<string | undefined> {
-    if (process.platform === 'win32') {
-      const lookupCommand: FixedLookupCommand =
-        agentId === 'claude' ? 'where_claude' : agentId === 'codex' ? 'where_codex' : 'where_agy'
-      const result = await this.runLookupCommand(agentId, lookupCommand, signal, deadlineAt)
-      if (result.closeUnconfirmed) {
-        throw new Error('Platform executable lookup cleanup could not be confirmed.')
-      }
-      const candidates = result.output
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter((candidate) => /\.(?:exe|cmd)$/iu.test(candidate))
-      const matches = await Promise.all(
-        candidates.map(async (candidate) =>
-          (await this.isExecutable(candidate)) ? candidate : undefined,
-        ),
-      )
-      return matches.find(Boolean)
-    }
-    if (process.platform === 'darwin') {
-      if (this.options.discoverShellPath) return undefined
-      const lookupCommand: FixedLookupCommand =
-        agentId === 'claude' ? 'zsh_claude' : agentId === 'codex' ? 'zsh_codex' : 'zsh_agy'
-      const result = await this.runLookupCommand(agentId, lookupCommand, signal, deadlineAt)
-      if (result.closeUnconfirmed) {
-        throw new Error('Platform executable lookup cleanup could not be confirmed.')
-      }
-      const candidate = result.output.split(/\r?\n/u).find(Boolean)?.trim()
-      return candidate && (await this.isExecutable(candidate)) ? candidate : undefined
-    }
-    return undefined
-  }
-
-  private candidateExecutableNames(agentId: RuntimeAgentId): string[] {
-    return process.platform === 'win32' ? [`${agentId}.exe`, `${agentId}.cmd`] : [agentId]
-  }
-
-  private async isExecutable(filePath: string): Promise<boolean> {
-    if (!isAbsolute(filePath)) return false
-    try {
-      await access(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  private parseVersionLine(output: string): string | undefined {
-    const firstLine = output.split(/\r?\n/u).find(Boolean)?.trim()
-    return firstLine ? firstLine.slice(0, 160) : undefined
-  }
-
-  private versionCompatibility(
-    version: string | undefined,
-    minimumVersion: string,
-  ): 'supported' | 'outdated' | 'unknown' {
-    // Match a complete version token from any CLI's first output line, never a partial or
-    // malformed number. Build metadata does not affect ordering; prereleases precede a release.
-    const match = version?.match(
-      /(?:^|\s)(\d{1,5})\.(\d{1,5})\.(\d{1,5})(-[\da-z]+(?:[.-][\da-z]+)*)?(?:\+[\da-z]+(?:[.-][\da-z]+)*)?(?=$|\s|\()/iu,
-    )
-    if (!match) return 'unknown'
-    const minimum = minimumVersion.split('.').map(Number)
-    for (let index = 0; index < 3; index++) {
-      const difference = Number(match[index + 1]) - minimum[index]!
-      if (difference !== 0) return difference > 0 ? 'supported' : 'outdated'
-    }
-    return match[4] ? 'outdated' : 'supported'
-  }
-
-  private runCliProbeCommand(
-    agentId: RuntimeAgentId,
-    executablePath: string,
-    command: FixedCliProbeCommand,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<ProbeCommandResult> {
-    const spec = fixedCliProbeArgs(command)
-    const isWindowsCommand = process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
-    if (isWindowsCommand && isUnsafeWindowsCmdPath(executablePath)) {
-      return Promise.resolve({
-        exitCode: null,
-        output: '',
-        timedOut: false,
-        failedToStart: true,
-      })
-    }
-    const targetExecutable = isWindowsCommand
-      ? resolveTrustedWindowsCmdExe(this.effectiveEnv())
-      : executablePath
-    if (isWindowsCommand && !targetExecutable) {
-      return Promise.resolve({
-        exitCode: null,
-        output: '',
-        timedOut: false,
-        failedToStart: true,
-      })
-    }
-    return this.spawnBoundedProbe(
+  ): Promise<AgentProbeExecution> {
+    return this.probeEngine.probeAgent(
       agentId,
-      targetExecutable ?? executablePath,
-      isWindowsCommand
-        ? ['/d', '/s', '/c', `""${executablePath}" ${spec.windowsCmdSuffix}"`]
-        : spec.argv,
-      isWindowsCommand,
+      selectedPath,
       signal,
       deadlineAt,
+      trackCleanupTask,
+      agySessionDispatch,
     )
   }
 
-  private runLookupCommand(
-    agentId: RuntimeAgentId,
-    command: FixedLookupCommand,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<ProbeCommandResult> {
-    const spec = fixedLookupArgs(command)
-    return this.spawnBoundedProbe(agentId, spec.executable, spec.argv, false, signal, deadlineAt)
+  private reconcileUnconfirmedAgyProbeDirs(deadlineAt?: number): Promise<boolean> {
+    return this.probeEngine.reconcileUnconfirmedAgyProbeDirs(deadlineAt)
   }
 
-  // Run only fixed CLI probes inside OwnedProcessGroup so timed-out/cancelled children never
-  // unref and leak past caller concurrency permits while still alive.
-  private async spawnBoundedProbe(
+  private reconcileUnconfirmedAgyProbes(deadlineAt?: number): Promise<boolean> {
+    return this.probeEngine.reconcileUnconfirmedAgyProbes(deadlineAt)
+  }
+
+  private findExecutable(
     agentId: RuntimeAgentId,
-    targetExecutable: string,
-    args: readonly string[],
-    windowsVerbatimArguments: boolean,
+    selectedPath: string | undefined,
     signal?: AbortSignal,
     deadlineAt?: number,
-  ): Promise<ProbeCommandResult> {
-    if (signal?.aborted || this.disposed || this.environmentAbort.signal.aborted) {
-      return { exitCode: null, output: '', timedOut: true, failedToStart: false }
-    }
-    const execBudgetMs =
-      deadlineAt === undefined
-        ? PROBE_TIMEOUT_MS
-        : Math.min(
-            PROBE_TIMEOUT_MS,
-            Math.max(0, deadlineAt - Date.now() - CLI_PROBE_CLEANUP_RESERVE_MS),
-          )
-    if (execBudgetMs <= 0) {
-      return { exitCode: null, output: '', timedOut: true, failedToStart: false }
-    }
-    this.pruneSettledCliProbes(agentId)
-    const activeSet = this.cliProbes.get(agentId)!
-    const unconfirmedSet = this.unconfirmedCliProbes.get(agentId)!
-    if (activeSet.size >= MAX_ACTIVE_CLI_PROBES_PER_AGENT || unconfirmedSet.size > 0) {
-      return {
-        exitCode: null,
-        output: '',
-        timedOut: false,
-        failedToStart: true,
-        closeUnconfirmed: true,
-      }
-    }
+  ): Promise<string | undefined> {
+    return this.probeEngine.findExecutable(agentId, selectedPath, signal, deadlineAt)
+  }
 
-    let exitCode: number | null = null
-    let output = ''
-    let outputBytes = 0
-    let failedToStart = false
-    let timedOut = false
-    let closeUnconfirmed = false
-    const probeAbort = new AbortController()
-    const probe = new OwnedProcessGroup({ signal: probeAbort.signal })
-    activeSet.add(probe)
+  private checkWindowsDesktopClaudePrioritized(
+    signal?: AbortSignal,
+    deadlineAt?: number,
+  ): Promise<PriorityLookupResult> {
+    return this.probeEngine.checkWindowsDesktopClaudePrioritized(signal, deadlineAt)
+  }
 
-    const onExternalAbort = (): void => {
-      timedOut = true
-      probeAbort.abort(signal?.reason ?? this.environmentAbort.signal.reason)
-    }
-    signal?.addEventListener('abort', onExternalAbort, { once: true })
-    this.environmentAbort.signal.addEventListener('abort', onExternalAbort, { once: true })
+  private findOnInheritedPathPrioritized(
+    agentId: RuntimeAgentId,
+    options?: {
+      readonly stopAtPath?: string | undefined
+      readonly signal?: AbortSignal | undefined
+      readonly deadlineAt?: number | undefined
+    },
+  ): Promise<PriorityLookupResult> {
+    return this.probeEngine.findOnInheritedPathPrioritized(agentId, options)
+  }
 
-    try {
-      if (signal?.aborted || this.disposed || this.environmentAbort.signal.aborted) {
-        timedOut = true
-        probeAbort.abort()
-      } else {
-        let child: ReturnType<OwnedProcessGroup['spawn']> | undefined
-        try {
-          child = probe.spawn(targetExecutable, [...args], {
-            ...(this.options.env ? { env: this.options.env } : {}),
-            windowsHide: true,
-            windowsVerbatimArguments,
-          })
-        } catch {
-          failedToStart = true
-        }
-        if (child) {
-          const spawnedChild = child
-          if (!spawnedChild.stdin.destroyed) spawnedChild.stdin.end()
+  private findWindowsDesktopClaude(
+    signal?: AbortSignal,
+    deadlineAt?: number,
+  ): Promise<string | undefined> {
+    return this.probeEngine.findWindowsDesktopClaude(signal, deadlineAt)
+  }
 
-          exitCode = await new Promise<number | null>((resolve) => {
-            let settled = false
-            const capture = (chunk: Buffer, isStdout: boolean): void => {
-              const length = Math.min(chunk.length, MAX_CAPTURE_BYTES - outputBytes)
-              if (length > 0) {
-                if (isStdout) output += chunk.subarray(0, length).toString('utf8')
-                outputBytes += length
-              }
-            }
-            const onStdout = (chunk: Buffer): void => capture(chunk, true)
-            const onStderr = (chunk: Buffer): void => capture(chunk, false)
-            const finish = (code: number | null): void => {
-              if (settled) return
-              settled = true
-              clearTimeout(timeout)
-              probeAbort.signal.removeEventListener('abort', onProbeAborted)
-              spawnedChild.stdout.off('data', onStdout)
-              spawnedChild.stderr.off('data', onStderr)
-              resolve(code)
-            }
-            const onProbeAborted = (): void => {
-              timedOut = true
-              finish(null)
-            }
-            const timeout = setTimeout(() => {
-              timedOut = true
-              probeAbort.abort()
-              finish(null)
-            }, execBudgetMs)
-            spawnedChild.stdout.on('data', onStdout)
-            spawnedChild.stderr.on('data', onStderr)
-            spawnedChild.once('error', () => {
-              failedToStart = true
-              finish(null)
-            })
-            spawnedChild.once('close', (code) => finish(code))
-            probeAbort.signal.addEventListener('abort', onProbeAborted, { once: true })
-            if (probeAbort.signal.aborted) onProbeAborted()
-          })
-        }
-      }
-    } finally {
-      signal?.removeEventListener('abort', onExternalAbort)
-      this.environmentAbort.signal.removeEventListener('abort', onExternalAbort)
-      const closeDeadlineAt =
-        deadlineAt === undefined
-          ? undefined
-          : Math.floor(Math.max(Date.now() + 1, deadlineAt - READINESS_REPLY_MARGIN_MS))
-      await probe.close(closeDeadlineAt).catch(() => {
-        closeUnconfirmed = true
-      })
-      if (closeUnconfirmed || !isAgyProbeSettled(probe)) {
-        closeUnconfirmed = true
-        unconfirmedSet.add(probe)
-      } else {
-        activeSet.delete(probe)
-      }
-    }
-
-    return {
-      exitCode,
-      output,
-      timedOut,
-      failedToStart,
-      ...(closeUnconfirmed ? { closeUnconfirmed: true } : {}),
-    }
+  private isExecutable(
+    filePath: string,
+    signal?: AbortSignal,
+    deadlineAt?: number,
+  ): Promise<boolean> {
+    return this.probeEngine.isExecutable(filePath, signal, deadlineAt)
   }
 }

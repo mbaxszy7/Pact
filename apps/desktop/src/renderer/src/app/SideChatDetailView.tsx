@@ -1,12 +1,13 @@
 import { GitBranch } from 'lucide-react'
 
-import type {
-  AnchoredComment,
-  CollaborationSession,
-  RuntimeAgentId,
-  RuntimePreparation,
-  SideChatSyncMainReceipt,
-  SkillSelection,
+import {
+  isConfirmedHardRuntimeFailure,
+  type AnchoredComment,
+  type CollaborationSession,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+  type SideChatSyncMainReceipt,
+  type SkillSelection,
 } from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
@@ -141,6 +142,11 @@ export function SideChatDetailView({
           ['waiting_user', 'checking', 'rebuilding'].includes(ctx.continuationState ?? ''),
       ),
     )
+  const hardFailedAgentSet = new Set(
+    (preparation?.agents ?? [])
+      .filter((agent) => isConfirmedHardRuntimeFailure(agent))
+      .map((agent) => agent.agentId),
+  )
   const sideChatAgentActionsEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
@@ -150,8 +156,8 @@ export function SideChatDetailView({
           readyAgentSet.has(agentId),
         )
       : Boolean(preparation) &&
-        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every((agentId) =>
-          readyAgentSet.has(agentId),
+        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every(
+          (agentId) => !hardFailedAgentSet.has(agentId),
         )) &&
     sideSession.status !== 'archived'
   const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree

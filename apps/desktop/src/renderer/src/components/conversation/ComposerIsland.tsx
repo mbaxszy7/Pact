@@ -486,6 +486,8 @@ export interface ComposerIslandProps {
   collaborationActionBar?: ReactNode
   leadHandoffBar?: ReactNode
   planRecoveryCard?: ReactNode
+  runtimePreparation?: import('@pact/contracts').RuntimePreparation | undefined
+  runtimeRecoveryBar?: ReactNode
   reviewRepairSelection?: ReviewRepairSelection | undefined
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
@@ -644,6 +646,8 @@ export function ComposerIsland({
   collaborationActionBar,
   leadHandoffBar,
   planRecoveryCard,
+  runtimePreparation,
+  runtimeRecoveryBar,
   reviewRepairSelection,
   onClearReviewRepairSelection,
   fixSubmitting = false,
@@ -799,6 +803,7 @@ export function ComposerIsland({
       />
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
         {remoteConnectionNotice}
+        {runtimeRecoveryBar}
         {worktreeMissing && effectiveWorktree ? (
           <section
             aria-label={t('conversation.composer.worktree_recovery_aria')}
@@ -973,6 +978,8 @@ export function ComposerIsland({
             />
           ) : null}
 
+          {delegationProposalBar}
+
           <InputReplacement
             key={session.id}
             onHeightDelta={onInputHeightDelta}
@@ -982,9 +989,11 @@ export function ComposerIsland({
                     key: `native:${nativeQuestions.map(({ request }) => `${request.operationId}:${request.id}`).join(':')}`,
                     content: (
                       <div className="max-h-[min(60vh,36rem)] space-y-2 overflow-auto">
-                        {nativeQuestions.map(({ agentId, request }) => {
+                        {nativeQuestions.map((interaction) => {
+                          const { agentId, request } = interaction
                           const requestRun =
-                            activeRun && activeRun.agentId === agentId ? activeRun : undefined
+                            (request.operationId ? runsById.get(request.operationId) : undefined) ??
+                            (activeRun?.id === request.operationId ? activeRun : undefined)
                           return (
                             <NativeInputCard
                               key={`${request.operationId}:${request.id}`}
@@ -992,7 +1001,13 @@ export function ComposerIsland({
                               agentId={agentId}
                               speakerLabel={resolveSessionRoleLabel(
                                 session.settings,
-                                requestRun ?? { agentId },
+                                {
+                                  agentId,
+                                  roleId: interaction.roleId ?? requestRun?.roleId,
+                                  roleSlug: interaction.roleSlug ?? requestRun?.roleSlug,
+                                  roleDisplayName:
+                                    interaction.roleDisplayName ?? requestRun?.roleDisplayName,
+                                },
                                 { t },
                               )}
                               onRespond={onRespondNativeInput}
@@ -1123,8 +1138,6 @@ export function ComposerIsland({
               {!planPanelExpanded ? commentEditorView : null}
 
               {!planPanelExpanded ? activeReviewDock : null}
-
-              {!planPanelExpanded ? delegationProposalBar : null}
 
               {!planPanelExpanded && !delegationProposalBar ? collaborationActionBar : null}
 
@@ -2116,6 +2129,7 @@ export function ComposerIsland({
                     <ComposerRoleStrip
                       sessionId={session.id}
                       settings={session.settings}
+                      runtimePreparation={runtimePreparation}
                       disabled={sessionSettingsSaving || recoveryLocked}
                       insertDisabled={composerDisabled || inputTakeover}
                       visible={visible && !nativePresentationSuspended && !inputTakeover}

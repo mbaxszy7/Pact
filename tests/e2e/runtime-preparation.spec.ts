@@ -199,7 +199,7 @@ test(
 )
 
 test(
-  'visible runtime readiness refreshes each minute without a user action',
+  'healthy runtime readiness skips periodic polling and recovers immediately on focus when degraded',
   { tag: '@ui' },
   async () => {
     const fixture = await createRuntimeFixture()
@@ -215,11 +215,29 @@ test(
       )
       const supported = await readFile(codexPath, 'utf8')
       await writeFile(codexPath, supported.replace('0.159.2', '0.159.1'))
+      // Healthy sessions do NOT poll on a 60s timer.
       await window.clock.fastForward(60_000)
+      await expect(window.getByRole('alert')).toHaveCount(0)
+      await expect(window.locator('[data-agent-actions="enabled"]')).toBeVisible()
+
+      // Explicit force refresh (Check again / runtime invalidation) detects the downgrade immediately.
+      const downgraded = await window.evaluate(() => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        return bridge.getRuntimePreparation({ forceRefresh: true })
+      })
+      expect(downgraded.ok).toBe(true)
+      await window.evaluate(() => {
+        globalThis.dispatchEvent(new Event('focus'))
+      })
+      await window.reload()
       await expect(window.getByRole('alert')).toContainText('Upgrade required: Codex 0.159.2+')
       await expect(window.locator('[data-agent-actions="disabled"]')).toBeVisible()
+
+      // Once degraded, restoring the CLI and refocusing the window recovers automatically without polling.
       await writeFile(codexPath, supported)
-      await window.clock.fastForward(60_000)
+      await window.evaluate(() => {
+        globalThis.dispatchEvent(new Event('focus'))
+      })
       await expect(window.getByRole('alert')).toHaveCount(0)
       await expect(window.locator('[data-agent-actions="enabled"]')).toBeVisible()
     } finally {

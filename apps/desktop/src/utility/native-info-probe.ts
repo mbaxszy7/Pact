@@ -8,6 +8,10 @@ import {
 import { createInterface } from 'node:readline'
 
 import { OwnedProcessGroup } from './owned-process-group'
+import {
+  isUnsafeWindowsCmdPath,
+  resolveTrustedWindowsCmdExe,
+} from './runtime-preparation/agy-acp-probe'
 
 /**
  * High-volume Codex app-server streaming notifications that non-streaming probes
@@ -176,10 +180,17 @@ function startCodexAppServer(
   env?: NodeJS.ProcessEnv,
 ): ChildProcessWithoutNullStreams {
   const isWindowsCommand = process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
-  if (isWindowsCommand && /[&|<>^%!"\r\n]/u.test(executablePath)) {
+  if (isWindowsCommand && isUnsafeWindowsCmdPath(executablePath)) {
     throw new Error('Unsafe Windows executable path.')
   }
-  const target = isWindowsCommand ? (process.env.ComSpec ?? 'cmd.exe') : executablePath
+  let target = executablePath
+  if (isWindowsCommand) {
+    const trustedCmd = resolveTrustedWindowsCmdExe()
+    if (!trustedCmd) {
+      throw new Error('Trusted Windows command interpreter could not be verified.')
+    }
+    target = trustedCmd
+  }
   const args = isWindowsCommand
     ? ['/d', '/s', '/c', `""${executablePath}" app-server"`]
     : ['app-server']

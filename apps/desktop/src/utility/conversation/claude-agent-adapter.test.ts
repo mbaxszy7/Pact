@@ -2335,6 +2335,39 @@ describe('Claude Agent lifecycle', () => {
     }
   })
 
+  it('reports no-arg hasActiveBackgroundWork as false during foreground execution and true once detached', async () => {
+    const f = cancellationFixture()
+    try {
+      await f.ready()
+      // Foreground run is active, NOT detached background work — sibling fan-out runs must not be blocked.
+      expect(f.adapter.hasActiveBackgroundWork()).toBe(false)
+      expect(f.adapter.hasActiveBackgroundWork(runInput().runId)).toBe(true)
+
+      // Detach into background drain via cancellation; now no-arg hasActiveBackgroundWork() must be true.
+      f.controller.abort()
+      await f.outcome
+      expect(f.adapter.hasActiveBackgroundWork()).toBe(true)
+
+      // Clean terminal + child exit releases both detached drain and work fence.
+      f.finishResult({
+        done: false,
+        value: {
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          terminal_reason: 'aborted_tools',
+          errors: ['Interrupted'],
+          session_id: runInput().nativeSessionId,
+          user_message_uuid: runInput().runId,
+        } as SDKMessage,
+      })
+      f.child.emit('close', 1, null)
+      await vi.waitFor(() => expect(f.adapter.hasActiveBackgroundWork()).toBe(false))
+    } finally {
+      await f.dispose()
+    }
+  })
+
   it.each(['completed-root', 'unfinished-hook'] as const)(
     'does not treat an actor exit error as a complete background drain: %s',
     async (mode) => {
@@ -6776,6 +6809,286 @@ describe('Claude structured review findings settlement', () => {
         },
       })
     } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('M4: stages post-terminal wake delegate_role calls from root drain while denying subagents, unadmitted calls, and surfacing turn_superseded', async () => {
+    const leadInput: AgentRunInput & { nativeSessionId: string } = {
+      ...runInput(),
+      roleId: 'lead',
+      subagentDepth: 0,
+      permissionMode: 'full',
+    }
+    const wakeEnqueued: Array<{
+      nativeCallId: string
+      roleSlug: string
+      brief?: string | undefined
+    }> = []
+    let wakeResponseOverride:
+      | { ok: false; code: 'turn_superseded'; message: string; nextStep: string }
+      | undefined
+    const recordedBackgroundReports: string[] = []
+    const holdDrain = Promise.withResolvers<void>()
+    let capturedPreHook:
+      | ((
+          hook: Record<string, unknown>,
+          toolUseId: string | undefined,
+          options: { signal: AbortSignal },
+        ) => Promise<unknown>)
+      | undefined
+    let capturedDelegateHandler: ((raw: unknown, extra: unknown) => Promise<unknown>) | undefined
+
+    const query = vi.fn((params: Parameters<typeof sdkQuery>[0]) => {
+      capturedPreHook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0] as typeof capturedPreHook
+      const leadServer = params.options?.mcpServers?.pact_lead as
+        | { instance?: object | undefined }
+        | undefined
+      const registeredTools: unknown = leadServer?.instance
+        ? Reflect.get(leadServer.instance, '_registeredTools')
+        : undefined
+      const delegateTool: unknown =
+        registeredTools && typeof registeredTools === 'object'
+          ? Reflect.get(registeredTools, 'delegate_role')
+          : undefined
+      capturedDelegateHandler =
+        delegateTool && typeof delegateTool === 'object'
+          ? (Reflect.get(delegateTool, 'handler') as typeof capturedDelegateHandler)
+          : undefined
+      const gen = (async function* (): AsyncGenerator<SDKMessage> {
+        if (typeof params.prompt !== 'string') {
+          for await (const msg of params.prompt) {
+            void msg
+            break
+          }
+        }
+        // Start a background native subagent task so foreground finishes while drain stays alive.
+        yield {
+          type: 'system',
+          subtype: 'task_started',
+          session_id: leadInput.nativeSessionId,
+          task_id: 'bg-sub-1',
+          description: 'Analyze logs in background',
+        } as unknown as SDKMessage
+        yield {
+          type: 'assistant',
+          session_id: leadInput.nativeSessionId,
+          uuid: randomUUID(),
+          parent_tool_use_id: null,
+          user_message_uuid: leadInput.runId,
+          message: {
+            id: 'msg-fg',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'Foreground turn done; background subagent running.' }],
+          },
+        } as unknown as SDKMessage
+        yield {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: leadInput.nativeSessionId,
+          user_message_uuid: leadInput.runId,
+          result: 'Foreground turn done; background subagent running.',
+        } as unknown as SDKMessage
+
+        // Hold stream open inside startDrain() while test exercises wake delegation gates.
+        await holdDrain.promise
+
+        // Background subagent finishes and wake turn emits normal backgroundReport text.
+        yield {
+          type: 'system',
+          subtype: 'task_notification',
+          session_id: leadInput.nativeSessionId,
+          task_id: 'bg-sub-1',
+          status: 'completed',
+          summary: 'Logs analyzed.',
+        } as unknown as SDKMessage
+        yield {
+          type: 'assistant',
+          session_id: leadInput.nativeSessionId,
+          uuid: randomUUID(),
+          parent_tool_use_id: null,
+          message: {
+            id: 'msg-bg-wake',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'Queued @advisor follow-up from background wake.' }],
+          },
+        } as unknown as SDKMessage
+        yield {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: leadInput.nativeSessionId,
+          result: 'Queued @advisor follow-up from background wake.',
+        } as unknown as SDKMessage
+      })()
+      return Object.assign(gen, {
+        close: () => undefined,
+        interrupt: async () => undefined,
+        initializationResult: async () => ({
+          current_permission_mode: 'bypassPermissions',
+          models: [],
+        }),
+        setPermissionMode: async () => undefined,
+        supportedCommands: async () => [],
+      }) as unknown as ReturnType<typeof sdkQuery>
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      const hostLeadInput: AgentRunInput = {
+        ...leadInput,
+        host: {
+          effects: {
+            recordBackgroundReport: async (report) => {
+              recordedBackgroundReports.push(report.text)
+            },
+          },
+          workflow: {
+            validateDelegation: (req) => ({
+              ok: true,
+              targetRoleSlug: req.roleSlug,
+              capability: 'read_only',
+            }),
+            enqueueDelegation: (req) => ({
+              ok: true,
+              delegationId: randomUUID(),
+              targetRoleSlug: req.roleSlug,
+              status: 'queued_on_turn',
+              idempotentReplay: false,
+            }),
+            enqueueWakeDelegation: (req) => {
+              if (wakeResponseOverride) return wakeResponseOverride
+              wakeEnqueued.push({
+                nativeCallId: req.nativeCallId,
+                roleSlug: req.roleSlug,
+                brief: req.brief,
+              })
+              return {
+                ok: true,
+                delegationId: randomUUID(),
+                targetRoleSlug: req.roleSlug,
+                status: 'queued_on_turn',
+                idempotentReplay: false,
+                droppedPaths: ['/etc/passwd'],
+              }
+            },
+          },
+        },
+      }
+      for await (const event of adapter.run(hostLeadInput, new AbortController().signal)) {
+        void event
+      }
+      // Foreground exited; background drain is active.
+      expect(adapter.hasActiveBackgroundWork(leadInput.runId)).toBe(true)
+      expect(capturedPreHook).toBeDefined()
+      expect(capturedDelegateHandler).toBeDefined()
+
+      const wakeArgs = {
+        roleSlug: 'advisor',
+        goal: 'Review background findings',
+        doneCriteria: 'Verify root cause',
+        brief: 'Line 1\nLine 2 from task-notification',
+        suggestedPaths: ['/etc/passwd'],
+      }
+
+      // 1. Subagent cannot call delegate_role during wake drain.
+      const subDecision = await capturedPreHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: leadInput.nativeSessionId,
+          agent_id: 'bg-sub-1',
+          tool_name: 'mcp__pact_lead__delegate_role',
+          tool_use_id: 'tu-wake-sub',
+          tool_input: wakeArgs,
+        },
+        'tu-wake-sub',
+        { signal: new AbortController().signal },
+      )
+      expect(subDecision).toMatchObject({
+        hookSpecificOutput: { permissionDecision: 'deny' },
+      })
+
+      // 2. Unadmitted handler call (skipping PreToolUse) is rejected.
+      const unadmittedRes = (await capturedDelegateHandler!(wakeArgs, {
+        _meta: { 'claudecode/toolUseId': 'tu-unadmitted' },
+      })) as { isError?: boolean; structuredContent?: { pactDelegation?: { code?: string } } }
+      expect(unadmittedRes.isError).toBe(true)
+      expect(unadmittedRes.structuredContent?.pactDelegation?.code).toBe('unauthorized_caller')
+
+      // 3. Root PreToolUse admission + handler invokes enqueueWakeDelegation and omits brief from structuredContent.
+      const rootDecision = await capturedPreHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: leadInput.nativeSessionId,
+          tool_name: 'mcp__pact_lead__delegate_role',
+          tool_use_id: 'tu-wake-1',
+          tool_input: wakeArgs,
+        },
+        'tu-wake-1',
+        { signal: new AbortController().signal },
+      )
+      expect(rootDecision).toEqual({})
+      const okRes = (await capturedDelegateHandler!(wakeArgs, {
+        _meta: { 'claudecode/toolUseId': 'tu-wake-1' },
+      })) as {
+        isError?: boolean
+        structuredContent?: { pactDelegation?: Record<string, unknown> }
+      }
+      expect(okRes.isError).toBe(false)
+      expect(okRes.structuredContent?.pactDelegation).toMatchObject({
+        ok: true,
+        status: 'staged_pending_completion',
+        targetRoleSlug: 'advisor',
+        staged: true,
+        droppedPaths: ['/etc/passwd'],
+      })
+      expect(okRes.structuredContent?.pactDelegation?.args).toBeUndefined()
+      expect(wakeEnqueued).toEqual([
+        {
+          nativeCallId: 'claude:wake:tu-wake-1',
+          roleSlug: 'advisor',
+          brief: 'Line 1\nLine 2 from task-notification',
+        },
+      ])
+
+      // 4. Superseded wake returns structured turn_superseded error.
+      wakeResponseOverride = {
+        ok: false,
+        code: 'turn_superseded',
+        message: 'A newer turn superseded this wake.',
+        nextStep: 'Wait for the next user turn.',
+      }
+      expect(
+        await capturedPreHook!(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: leadInput.nativeSessionId,
+            tool_name: 'mcp__pact_lead__delegate_role',
+            tool_use_id: 'tu-wake-2',
+            tool_input: wakeArgs,
+          },
+          'tu-wake-2',
+          { signal: new AbortController().signal },
+        ),
+      ).toEqual({})
+      const supersededRes = (await capturedDelegateHandler!(wakeArgs, {
+        _meta: { 'claudecode/toolUseId': 'tu-wake-2' },
+      })) as { isError?: boolean; structuredContent?: { pactDelegation?: { code?: string } } }
+      expect(supersededRes.isError).toBe(true)
+      expect(supersededRes.structuredContent?.pactDelegation?.code).toBe('turn_superseded')
+
+      // Release drain and confirm backgroundReport archival still ran cleanly.
+      holdDrain.resolve()
+      await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork(leadInput.runId)).toBe(false))
+      expect(recordedBackgroundReports).toContain('Queued @advisor follow-up from background wake.')
+    } finally {
+      holdDrain.resolve()
       await adapter.dispose()
     }
   })

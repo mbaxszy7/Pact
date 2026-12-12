@@ -846,8 +846,8 @@ export class AgySessionBootstrapper {
   async runWithConcurrentReplayDrain(
     requestPromise: Promise<object>,
     stream: AgyOrderedSessionStream,
-    onNotification: (notification: object) => void,
-    onReply?: (value: object) => void,
+    onNotification: (notification: object, seq?: number) => void,
+    onReply?: (value: object, seq?: number) => void,
     requestId?: number,
     onServerRequest?: (req: Extract<AgyIngress, { kind: 'server_request' }>) => void,
   ): Promise<object> {
@@ -881,7 +881,7 @@ export class AgySessionBootstrapper {
       if (drainState.observerFailed) return false
       if (item.kind === 'notification') {
         try {
-          onNotification(item.message)
+          onNotification(item.message, item.seq)
         } catch (error) {
           recordObserverFailure(error)
           throw error
@@ -901,7 +901,7 @@ export class AgySessionBootstrapper {
         if (requestId === undefined || item.requestId === requestId) {
           drainState.replyObserved = true
           try {
-            onReply?.(item.message)
+            onReply?.(item.message, item.seq)
           } catch (error) {
             recordObserverFailure(error)
             throw error
@@ -997,7 +997,8 @@ export class AgySessionBootstrapper {
     stream: AgyOrderedSessionStream | undefined
     shiftPendingEvent: () => NormalizedAgentEvent | undefined
     setWakeup: (fn: (() => void) | undefined) => void
-    onNotification: (notification: object) => void
+    onNotification: (notification: object, seq?: number) => void
+    onReplySeq?: ((seq: number) => void) | undefined
     onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
   }): AsyncGenerator<NormalizedAgentEvent, TResult, void> {
     const {
@@ -1007,6 +1008,7 @@ export class AgySessionBootstrapper {
       shiftPendingEvent,
       setWakeup,
       onNotification,
+      onReplySeq,
       onServerRequest,
     } = params
     const drainAbort = new AbortController()
@@ -1047,7 +1049,7 @@ export class AgySessionBootstrapper {
       if (drainState.observerFailed) return false
       if (item.kind === 'notification') {
         try {
-          onNotification(item.message)
+          onNotification(item.message, item.seq)
         } catch (error) {
           recordObserverFailure(error)
           throw error
@@ -1064,6 +1066,7 @@ export class AgySessionBootstrapper {
         return true
       }
       if (item.kind === 'reply') {
+        onReplySeq?.(item.seq)
         if (requestId === undefined || item.requestId === requestId) {
           drainState.replyObserved = true
           return false
@@ -1206,7 +1209,8 @@ export class AgySessionBootstrapper {
     signal: AbortSignal,
     options?: {
       sessionStream?: AgyOrderedSessionStream | undefined
-      onMetadataNotification?: ((notification: object) => void) | undefined
+      onMetadataNotification?: ((notification: object, seq?: number) => void) | undefined
+      onReplySeq?: ((seq: number) => void) | undefined
       onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
     },
   ): Promise<void> {
@@ -1224,8 +1228,10 @@ export class AgySessionBootstrapper {
       ? await this.runWithConcurrentReplayDrain(
           op.result,
           sessionStream,
-          (note) => options?.onMetadataNotification?.(note),
-          undefined,
+          (note, seq) => options?.onMetadataNotification?.(note, seq),
+          (_reply, seq) => {
+            if (seq !== undefined) options?.onReplySeq?.(seq)
+          },
           op.requestId,
           options?.onServerRequest,
         )
@@ -1247,9 +1253,11 @@ export class AgySessionBootstrapper {
     descriptor: AcpSessionDescriptor
     sessionState: SessionModeState
     sessionStream?: AgyOrderedSessionStream | undefined
-    onMetadataNotification?: ((notification: object) => void) | undefined
+    onMetadataNotification?: ((notification: object, seq?: number) => void) | undefined
+    onReplySeq?: ((seq: number) => void) | undefined
     onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
     readOnlyStage: boolean
+    roleReadOnly?: boolean | undefined
     permissionMode: SessionPermissionMode
     signal: AbortSignal
   }): Promise<void> {
@@ -1260,14 +1268,16 @@ export class AgySessionBootstrapper {
       sessionState,
       sessionStream,
       onMetadataNotification,
+      onReplySeq,
       onServerRequest,
       readOnlyStage,
+      roleReadOnly = false,
       permissionMode,
       signal,
     } = params
-    const drainOptions = { sessionStream, onMetadataNotification, onServerRequest }
+    const drainOptions = { sessionStream, onMetadataNotification, onReplySeq, onServerRequest }
 
-    if (readOnlyStage) {
+    if (readOnlyStage && !roleReadOnly) {
       if (descriptor.availableModes && !descriptor.availableModes.includes('plan')) {
         throw new PermissionModeRejectedError(
           'Antigravity does not advertise native Plan mode required for read-only collaboration stages.',
@@ -1279,7 +1289,7 @@ export class AgySessionBootstrapper {
       return
     }
 
-    // Non-read-only stage: ALWAYS retire stale `plan` mode explicitly before any prompt!
+    // Non-frozen stage (including `roleReadOnly`): ALWAYS retire stale `plan` mode explicitly before any prompt!
     const needsPlanRetirement =
       sessionState.enteredPlanModeByPact ||
       sessionState.currentModeId === 'plan' ||
@@ -1292,7 +1302,7 @@ export class AgySessionBootstrapper {
       return
     }
 
-    if (permissionMode === 'auto') {
+    if (permissionMode === 'auto' || (roleReadOnly && permissionMode === 'full')) {
       if (descriptor.availableModes && !descriptor.availableModes.includes('auto')) {
         throw new PermissionModeRejectedError(
           'Antigravity does not offer Auto permission mode for this session.',
@@ -1325,7 +1335,8 @@ export class AgySessionBootstrapper {
     sessionId: string
     descriptor: AcpSessionDescriptor
     sessionStream: AgyOrderedSessionStream | undefined
-    onMetadataNotification: (notification: object) => void
+    onMetadataNotification: (notification: object, seq?: number) => void
+    onReplySeq?: ((seq: number) => void) | undefined
     onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
     requestedModel: string | null
     requestedEffort: string | null
@@ -1337,6 +1348,7 @@ export class AgySessionBootstrapper {
       descriptor,
       sessionStream,
       onMetadataNotification,
+      onReplySeq,
       onServerRequest,
       requestedModel,
       requestedEffort,
@@ -1358,8 +1370,12 @@ export class AgySessionBootstrapper {
           onServerRequest?.(item)
           continue
         }
+        if (item.kind === 'reply') {
+          onReplySeq?.(item.seq)
+          continue
+        }
         if (item.kind !== 'notification') continue
-        onMetadataNotification(item.message)
+        onMetadataNotification(item.message, item.seq)
         const parsed = this.extractConfigOptionsFromNotification(item.message, sessionId)
         if (parsed && (!accept || accept(parsed))) latest = parsed
       }
@@ -1444,6 +1460,7 @@ export class AgySessionBootstrapper {
             value: targetFamily,
             sessionStream,
             onMetadataNotification,
+            onReplySeq,
             onServerRequest,
             modelAttribution,
             signal,
@@ -1539,12 +1556,15 @@ export class AgySessionBootstrapper {
           ? await this.runWithConcurrentReplayDrain(
               setModelReq,
               sessionStream,
-              (note) => {
-                onMetadataNotification(note)
+              (note, seq) => {
+                onMetadataNotification(note, seq)
                 const parsed = this.extractConfigOptionsFromNotification(note, sessionId)
                 if (parsed) recordSetModelOptions(parsed)
               },
-              observeSetModelReply,
+              (resp, seq) => {
+                observeSetModelReply(resp)
+                if (seq !== undefined) onReplySeq?.(seq)
+              },
               setModelOp.requestId,
               onServerRequest,
             )
@@ -1593,8 +1613,12 @@ export class AgySessionBootstrapper {
               onServerRequest?.(item)
               continue
             }
+            if (item.kind === 'reply') {
+              onReplySeq?.(item.seq)
+              continue
+            }
             if (item.kind !== 'notification') continue
-            onMetadataNotification(item.message)
+            onMetadataNotification(item.message, item.seq)
             const parsed = this.extractConfigOptionsFromNotification(item.message, sessionId)
             if (parsed) recordSetModelOptions(parsed)
           }
@@ -1616,6 +1640,7 @@ export class AgySessionBootstrapper {
               },
               onServerRequest,
               sessionId,
+              onReplySeq,
             )
             if (awaited !== undefined) {
               if (classifySetModelOptions(awaited) === 'conflict') {
@@ -1644,6 +1669,7 @@ export class AgySessionBootstrapper {
           value: requestedModel,
           sessionStream,
           onMetadataNotification,
+          onReplySeq,
           onServerRequest,
           modelAttribution,
           signal,
@@ -1723,6 +1749,7 @@ export class AgySessionBootstrapper {
           value: effectiveRequestedEffort,
           sessionStream,
           onMetadataNotification,
+          onReplySeq,
           onServerRequest,
           modelAttribution,
           signal,
@@ -1771,12 +1798,13 @@ export class AgySessionBootstrapper {
 
   async awaitPostReplyConfigOptionUpdate(
     sessionStream: AgyOrderedSessionStream,
-    onMetadataNotification: (notification: object) => void,
+    onMetadataNotification: (notification: object, seq?: number) => void,
     signal: AbortSignal,
     windowMs = AGY_CONFIG_OPTION_POST_REPLY_WINDOW_MS,
     matches?: (options: AcpConfigOptionEntry[]) => boolean,
     onServerRequest?: (req: Extract<AgyIngress, { kind: 'server_request' }>) => void,
     sessionId?: string,
+    onReplySeq?: (seq: number) => void,
   ): Promise<AcpConfigOptionEntry[] | undefined> {
     const deadlineAt = Date.now() + windowMs
     let latest: AcpConfigOptionEntry[] | undefined
@@ -1788,9 +1816,13 @@ export class AgySessionBootstrapper {
           onServerRequest?.(buffered)
           continue
         }
+        if (buffered.kind === 'reply') {
+          onReplySeq?.(buffered.seq)
+          continue
+        }
         if (buffered.kind === 'end') return matches ? undefined : latest
         if (buffered.kind !== 'notification') continue
-        onMetadataNotification(buffered.message)
+        onMetadataNotification(buffered.message, buffered.seq)
         const parsed = this.extractConfigOptionsFromNotification(buffered.message, sessionId)
         if (parsed) {
           latest = parsed
@@ -1810,9 +1842,13 @@ export class AgySessionBootstrapper {
         onServerRequest?.(nextItem)
         continue
       }
+      if (nextItem.kind === 'reply') {
+        onReplySeq?.(nextItem.seq)
+        continue
+      }
       if (nextItem.kind === 'end') return matches ? undefined : latest
       if (nextItem.kind !== 'notification') continue
-      onMetadataNotification(nextItem.message)
+      onMetadataNotification(nextItem.message, nextItem.seq)
       const parsed = this.extractConfigOptionsFromNotification(nextItem.message, sessionId)
       if (parsed) {
         latest = parsed
@@ -1827,7 +1863,8 @@ export class AgySessionBootstrapper {
     configId: 'model' | 'thought_level'
     value: string
     sessionStream: AgyOrderedSessionStream | undefined
-    onMetadataNotification: (notification: object) => void
+    onMetadataNotification: (notification: object, seq?: number) => void
+    onReplySeq?: ((seq: number) => void) | undefined
     onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
     modelAttribution?: {
       didSwitchModel: boolean
@@ -1846,6 +1883,7 @@ export class AgySessionBootstrapper {
       value,
       sessionStream,
       onMetadataNotification,
+      onReplySeq,
       onServerRequest,
       modelAttribution,
       signal,
@@ -1858,8 +1896,12 @@ export class AgySessionBootstrapper {
           onServerRequest?.(buffered)
           continue
         }
+        if (buffered.kind === 'reply') {
+          onReplySeq?.(buffered.seq)
+          continue
+        }
         if (buffered.kind !== 'notification') continue
-        onMetadataNotification(buffered.message)
+        onMetadataNotification(buffered.message, buffered.seq)
       }
     }
     const isStalePriorModel = (notifiedModel: string): boolean => {
@@ -1957,12 +1999,15 @@ export class AgySessionBootstrapper {
       ? await this.runWithConcurrentReplayDrain(
           requestPromise,
           sessionStream,
-          (note) => {
-            onMetadataNotification(note)
+          (note, seq) => {
+            onMetadataNotification(note, seq)
             const parsed = this.extractConfigOptionsFromNotification(note, sessionId)
             if (parsed) observeAsyncConfigOptions(parsed)
           },
-          observeReplyOptions,
+          (resp, seq) => {
+            observeReplyOptions(resp)
+            if (seq !== undefined) onReplySeq?.(seq)
+          },
           setOptionOp.requestId,
           onServerRequest,
         )
@@ -1998,8 +2043,12 @@ export class AgySessionBootstrapper {
           onServerRequest?.(buffered)
           continue
         }
+        if (buffered.kind === 'reply') {
+          onReplySeq?.(buffered.seq)
+          continue
+        }
         if (buffered.kind !== 'notification') continue
-        onMetadataNotification(buffered.message)
+        onMetadataNotification(buffered.message, buffered.seq)
         const parsed = this.extractConfigOptionsFromNotification(buffered.message, sessionId)
         if (parsed) observeAsyncConfigOptions(parsed)
       }
@@ -2026,12 +2075,16 @@ export class AgySessionBootstrapper {
               onServerRequest?.(buffered)
               continue
             }
+            if (buffered.kind === 'reply') {
+              onReplySeq?.(buffered.seq)
+              continue
+            }
             if (buffered.kind === 'end') {
               sawEnd = true
               break
             }
             if (buffered.kind !== 'notification') continue
-            onMetadataNotification(buffered.message)
+            onMetadataNotification(buffered.message, buffered.seq)
             const parsed = this.extractConfigOptionsFromNotification(buffered.message, sessionId)
             if (parsed) observeAsyncConfigOptions(parsed)
           }
@@ -2050,9 +2103,13 @@ export class AgySessionBootstrapper {
             onServerRequest?.(nextItem)
             continue
           }
+          if (nextItem.kind === 'reply') {
+            onReplySeq?.(nextItem.seq)
+            continue
+          }
           if (nextItem.kind === 'end') break
           if (nextItem.kind !== 'notification') continue
-          onMetadataNotification(nextItem.message)
+          onMetadataNotification(nextItem.message, nextItem.seq)
           const parsed = this.extractConfigOptionsFromNotification(nextItem.message, sessionId)
           if (parsed) observeAsyncConfigOptions(parsed)
         }

@@ -13,11 +13,13 @@ import { CONVERSATION_WINDOW_MESSAGES, conversationPatchSchema } from '@pact/con
 
 import {
   activitySegmentKey,
+  collectActiveProtectedSegmentKeys,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
   mergeSentComments,
   nativeRecoveryTargets,
+  pruneResidentActivityState,
   windowFromPage,
 } from './conversation-window'
 
@@ -1114,5 +1116,71 @@ describe('Conversation resident window', () => {
       observationSequence: 1,
     })
     expect(mergeMessagePage(current, restartedPage, 'around').view.loopBreaker).toBeUndefined()
+  })
+
+  it('protects all concurrent active fan-out segments from LRU eviction in pruneResidentActivityState', () => {
+    const activeRuns = Array.from({ length: 4 }, (_, i) => ({
+      id: crypto.randomUUID(),
+      sessionId,
+      userMessageId: crypto.randomUUID(),
+      agentId: 'codex' as const,
+      status: 'running' as const,
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      roleSlug: `spec-${i}`,
+    }))
+    const idleRunIds = Array.from({ length: 5 }, () => crypto.randomUUID())
+    const retainedRunIds = new Set([...activeRuns.map((r) => r.id), ...idleRunIds])
+    const activitySegments: Record<
+      string,
+      {
+        key: string
+        runId: string
+        segmentOrdinal: number
+        truncated: boolean
+        observation: { incarnation: string; sequence: number }
+        lastUsedAt: number
+      }
+    > = {}
+    activeRuns.forEach((run, idx) => {
+      const key = activitySegmentKey(run.id, 0)
+      activitySegments[key] = {
+        key,
+        runId: run.id,
+        segmentOrdinal: 0,
+        truncated: false,
+        observation: { incarnation, sequence: 1 },
+        lastUsedAt: idx + 1,
+      }
+    })
+    idleRunIds.forEach((runId, idx) => {
+      const key = activitySegmentKey(runId, 0)
+      activitySegments[key] = {
+        key,
+        runId,
+        segmentOrdinal: 0,
+        truncated: false,
+        observation: { incarnation, sequence: 1 },
+        lastUsedAt: 100 + idx,
+      }
+    })
+
+    const protectedKeys = collectActiveProtectedSegmentKeys(activeRuns)
+    const pruned = pruneResidentActivityState({
+      activities: [],
+      activityMeta: {},
+      activityBodyResync: {},
+      activitySegments,
+      retainedRunIds,
+      protectedSegmentKeys: protectedKeys,
+    })
+    expect(Object.keys(pruned.activitySegments)).toHaveLength(6)
+    for (const run of activeRuns) {
+      expect(pruned.activitySegments[activitySegmentKey(run.id, 0)]).toBeDefined()
+    }
   })
 })

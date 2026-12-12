@@ -1,9 +1,9 @@
-import { ArrowLeft, FolderOpen, Plus } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, FolderOpen, Plus, X } from 'lucide-react'
 
 import type { RuntimeAgentId, RuntimeAgentReadiness, RuntimePreparation } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
-import { RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
+import { isConfirmedHardRuntimeFailure, RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
 import { createI18n } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -362,23 +362,36 @@ export function RuntimePreparationView({
                     : t('onboarding.footer.connect_one')}
                 </span>
               </output>
-              <button
-                className="primary-action-button"
-                type="button"
-                disabled={loading}
-                data-busy={loading}
-                aria-busy={loading}
-                onClick={ready ? onContinue : onRetry}
-              >
-                {loading ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-                {loading
-                  ? t('onboarding.cta.checking')
-                  : ready
-                    ? canReturnToWorkspace
-                      ? t('onboarding.back_to_workspace')
-                      : t('onboarding.cta.continue')
-                    : t('onboarding.cta.check_again')}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {ready ? (
+                  <button
+                    className="pact-pressable h-9 cursor-pointer rounded-control border border-border-strong bg-surface-raised px-3.5 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                    type="button"
+                    data-pact-runtime-recheck
+                    disabled={loading}
+                    onClick={onRetry}
+                  >
+                    {loading ? t('onboarding.cta.checking') : t('onboarding.cta.check_again')}
+                  </button>
+                ) : null}
+                <button
+                  className="primary-action-button"
+                  type="button"
+                  disabled={loading}
+                  data-busy={loading}
+                  aria-busy={loading}
+                  onClick={ready ? onContinue : onRetry}
+                >
+                  {loading ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
+                  {loading
+                    ? t('onboarding.cta.checking')
+                    : ready
+                      ? canReturnToWorkspace
+                        ? t('onboarding.back_to_workspace')
+                        : t('onboarding.cta.continue')
+                      : t('onboarding.cta.check_again')}
+                </button>
+              </div>
             </footer>
           </main>
         </div>
@@ -387,36 +400,81 @@ export function RuntimePreparationView({
   )
 }
 
+function buildDegradedReasonText(
+  hardFailed: readonly RuntimeAgentReadiness[],
+  t: I18nRuntime['t'],
+  formatters: ReturnType<typeof useI18n>['formatters'],
+): string {
+  const outdated = hardFailed.filter((agent) => agent.state === 'unsupported_version')
+  const authRequired = hardFailed.filter((agent) => agent.state === 'authentication_required')
+  const missing = hardFailed.filter((agent) => agent.state === 'missing')
+  const startupFailed = hardFailed.filter((agent) => agent.state === 'startup_failed')
+
+  const parts: string[] = []
+  if (outdated.length > 0) {
+    const upgradeDetails = formatters.formatList(
+      outdated.map(
+        (agent) => `${agentMeta[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
+      ),
+    )
+    parts.push(t('onboarding.degraded.upgrade_prefix', { details: upgradeDetails }))
+  }
+  const rest = hardFailed.filter((agent) => agent.state !== 'unsupported_version')
+  if (rest.length > 0) {
+    if (authRequired.length === rest.length) {
+      parts.push(
+        t('onboarding.degraded.auth_required', {
+          count: authRequired.length,
+          names: formatters.formatList(authRequired.map((agent) => agentMeta[agent.agentId].name)),
+        }),
+      )
+    } else if (missing.length === rest.length) {
+      parts.push(
+        t('onboarding.degraded.missing', {
+          count: missing.length,
+          names: formatters.formatList(missing.map((agent) => agentMeta[agent.agentId].name)),
+        }),
+      )
+    } else if (startupFailed.length === rest.length) {
+      parts.push(
+        t('onboarding.degraded.startup_failed', {
+          count: startupFailed.length,
+          names: formatters.formatList(startupFailed.map((agent) => agentMeta[agent.agentId].name)),
+        }),
+      )
+    } else {
+      parts.push(
+        t('onboarding.degraded.needs_attention', {
+          count: rest.length,
+          names: formatters.formatList(rest.map((agent) => agentMeta[agent.agentId].name)),
+        }),
+      )
+    }
+  }
+  return parts.join(' ')
+}
+
 export function RuntimeDegradedNotice({
   preparation,
   relevantAgentIds,
   onReview,
   onRetry,
+  onDismiss,
 }: {
   preparation: RuntimePreparation
   relevantAgentIds?: readonly RuntimeAgentId[] | undefined
   onReview: () => void
   onRetry: () => void
+  onDismiss?: (() => void) | undefined
 }): React.JSX.Element | null {
   const { t, formatters } = useI18n()
   const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
-  const unavailable = preparation.agents.filter(
-    (agent) => agent.state !== 'ready' && (!relevantSet || relevantSet.has(agent.agentId)),
+  const hardFailed = preparation.agents.filter(
+    (agent) =>
+      isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
   )
-  if (unavailable.length === 0) return null
-  const unavailableNames = formatters.formatList(
-    unavailable.map((agent) => agentMeta[agent.agentId].name),
-  )
-  const outdated = unavailable.filter((agent) => agent.state === 'unsupported_version')
-  const upgradeDetails = formatters.formatList(
-    outdated.map(
-      (agent) => `${agentMeta[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
-    ),
-  )
-  const otherUnavailable = unavailable.filter((agent) => agent.state !== 'unsupported_version')
-  const otherUnavailableNames = formatters.formatList(
-    otherUnavailable.map((agent) => agentMeta[agent.agentId].name),
-  )
+  if (hardFailed.length === 0) return null
+  const reasonText = buildDegradedReasonText(hardFailed, t, formatters)
   return (
     <div
       className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-group border-b border-status-warning bg-status-warning-muted px-section py-2 text-status-warning-foreground"
@@ -430,41 +488,85 @@ export function RuntimeDegradedNotice({
           !
         </span>
         <p className="min-w-0 text-caption">
-          <strong className="font-medium">{t('onboarding.degraded.paused')}</strong>{' '}
-          {outdated.length > 0 ? (
-            <>
-              {t('onboarding.degraded.upgrade_prefix', { details: upgradeDetails })}
-              {otherUnavailable.length > 0
-                ? ` ${t('onboarding.degraded.needs_attention', {
-                    count: otherUnavailable.length,
-                    names: otherUnavailableNames,
-                  })}`
-                : ''}
-            </>
-          ) : (
-            t('onboarding.degraded.needs_attention', {
-              count: unavailable.length,
-              names: unavailableNames,
-            })
-          )}
+          <strong className="font-medium">{t('onboarding.degraded.paused')}</strong> {reasonText}
         </p>
       </div>
       <div className="flex items-center gap-2">
         <button
-          className="h-7 rounded-control px-2.5 text-caption font-medium hover:bg-surface-raised/50"
+          className="h-7 cursor-pointer rounded-control px-2.5 text-caption font-medium hover:bg-surface-raised/50"
           type="button"
           onClick={onRetry}
         >
           {t('onboarding.degraded.retry')}
         </button>
         <button
-          className="h-7 rounded-control border border-current px-2.5 text-caption font-medium hover:bg-surface-raised/50"
+          className="h-7 cursor-pointer rounded-control border border-current px-2.5 text-caption font-medium hover:bg-surface-raised/50"
           type="button"
           onClick={onReview}
         >
           {t('onboarding.degraded.review_setup')}
         </button>
+        {onDismiss ? (
+          <button
+            className="grid size-7 cursor-pointer place-items-center rounded-control hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+            type="button"
+            data-pact-degraded-dismiss
+            aria-label={t('onboarding.degraded.dismiss_aria')}
+            onClick={onDismiss}
+          >
+            <X aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
+          </button>
+        ) : null}
       </div>
     </div>
+  )
+}
+
+export function RuntimeInlineRecoveryBar({
+  preparation,
+  relevantAgentIds,
+  onReview,
+  onRetry,
+}: {
+  preparation: RuntimePreparation
+  relevantAgentIds?: readonly RuntimeAgentId[] | undefined
+  onReview: () => void
+  onRetry: () => void
+}): React.JSX.Element | null {
+  const { t, formatters } = useI18n()
+  const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
+  const hardFailed = preparation.agents.filter(
+    (agent) =>
+      isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
+  )
+  if (hardFailed.length === 0) return null
+  const reasonText = buildDegradedReasonText(hardFailed, t, formatters)
+  return (
+    <section
+      aria-label={t('onboarding.degraded.inline_recovery_aria')}
+      data-pact-runtime-inline-recovery
+      className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-status-warning/40 bg-status-warning-muted px-3 py-1.5 text-caption text-status-warning-foreground"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.9} />
+        <span className="truncate font-medium">{reasonText}</span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onRetry}
+          className="h-6 cursor-pointer rounded-control px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+        >
+          {t('onboarding.degraded.retry')}
+        </button>
+        <button
+          type="button"
+          onClick={onReview}
+          className="h-6 cursor-pointer rounded-control border border-current px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+        >
+          {t('onboarding.degraded.review_setup')}
+        </button>
+      </div>
+    </section>
   )
 }

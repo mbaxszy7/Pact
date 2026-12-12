@@ -1816,10 +1816,17 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
       'Focus strictly on trust boundaries, permission lattices, and concrete failure paths. Report verified evidence only.'
 
     // --- 1. Claude ---
-    const claudeLeadPrompt = serializeAgentPromptEnvelope({
-      ...leadEnvelope,
-      targetAgentId: 'claude',
-    })
+    // Claude Lead turns inject compactRoster in systemPrompt.append and omit it from the user prompt.
+    const claudeLeadPrompt = serializeAgentPromptEnvelope(
+      {
+        ...leadEnvelope,
+        targetAgentId: 'claude',
+      },
+      undefined,
+      { omitCompactRoster: true },
+    )
+    const claudeLeadSystemAppendBytes = Buffer.byteLength(compactRoster, 'utf8')
+    expect(claudeLeadPrompt).not.toContain('Available session roles')
     const claudeLeadTools = await listClaudeSdkServerTools(
       createClaudeTurnMcpServer({
         serverName: PACT_MCP_SERVER_NAMES.lead,
@@ -1859,7 +1866,8 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
       ),
       'utf8',
     )
-    const claudeLeadPromptBytes = Buffer.byteLength(claudeLeadPrompt, 'utf8')
+    const claudeLeadPromptBytes =
+      Buffer.byteLength(claudeLeadPrompt, 'utf8') + claudeLeadSystemAppendBytes
     expect(claudeLeadPromptBytes).toBeLessThanOrEqual(8 * 1024)
     expect(claudeLeadAlwaysLoadedBytes + claudeLeadPromptBytes).toBeLessThanOrEqual(10 * 1024)
 
@@ -2284,6 +2292,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         roleCapability: 'read_only',
         rolePersistence: 'ephemeral_cold',
         turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
         subagentDepth: 0,
         permissionMode: 'native',
         cwd: '/tmp/pact-budget-guard',
@@ -2362,6 +2371,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         roleCapability: 'read_only',
         rolePersistence: 'ephemeral_cold',
         turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
         subagentDepth: 1,
         delegationId: randomUUID(),
         permissionMode: 'native',

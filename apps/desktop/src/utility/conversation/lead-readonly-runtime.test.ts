@@ -402,12 +402,14 @@ async function createFixture(
           pendingDel,
           taskRunning: task?.status === 'running',
           awaiting: task?.awaitingDelegationId,
+          activeExecutions: flow.diagnostics().activeExecutions,
         }).toEqual({
           label,
           statusOk: true,
           pendingDel: false,
           taskRunning: false,
           awaiting: undefined,
+          activeExecutions: 0,
         })
       },
       { timeout: 8_000 },
@@ -453,7 +455,8 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     expect(roImplPrompt).toContain('delegate_role')
 
     // 1b. Codex relay permission input allows interactive questions on Read-only Lead root turns,
-    //     clamps permissionMode to 'ask', and blocks interactive questions on specialists / review stages.
+    //     inherits permissionMode on non-frozen roleReadOnly, clamps permissionMode to 'ask' on
+    //     strictFrozenReadOnly, and blocks interactive questions on specialists / review stages.
     const relaySessionId = randomUUID()
     const basePromptEnvelope: AgentRunInput['promptEnvelope'] = {
       version: 'pact-agent-prompt-v1',
@@ -474,8 +477,26 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       promptEnvelope: basePromptEnvelope,
     })
     expect(leadRoRelay.readOnly).toBe(true)
-    expect(leadRoRelay.permissionMode).toBe('ask')
+    expect(leadRoRelay.roleReadOnly).toBe(true)
+    expect(leadRoRelay.strictFrozenReadOnly).toBe(false)
+    expect(leadRoRelay.permissionMode).toBe('full')
     expect(leadRoRelay.allowInteractiveQuestions).toBe(true)
+
+    const frozenLeadRoRelay = relayPermissionInputFromRun({
+      sessionId: relaySessionId,
+      runId: randomUUID(),
+      cwd: '/tmp',
+      permissionMode: 'full',
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      turnWriteAccess: 'read_only',
+      strictFrozenReadOnly: true,
+      model: null,
+      effort: null,
+      promptEnvelope: basePromptEnvelope,
+    })
+    expect(frozenLeadRoRelay.strictFrozenReadOnly).toBe(true)
+    expect(frozenLeadRoRelay.permissionMode).toBe('ask')
 
     const specialistRoRelay = relayPermissionInputFromRun({
       sessionId: relaySessionId,
@@ -490,7 +511,8 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       promptEnvelope: basePromptEnvelope,
     })
     expect(specialistRoRelay.readOnly).toBe(true)
-    expect(specialistRoRelay.permissionMode).toBe('ask')
+    expect(specialistRoRelay.roleReadOnly).toBe(true)
+    expect(specialistRoRelay.permissionMode).toBe('full')
     expect(specialistRoRelay.allowInteractiveQuestions).toBe(false)
 
     // 1c. Agy effective settings fingerprint changes when readOnly toggles
@@ -628,12 +650,13 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     releaseSpecialist()
     await f.waitForIdle()
 
-    // The resumed Lead run MUST have been monotonically clamped to read_only + ask!
+    // The resumed Lead run MUST have been monotonically clamped to turnWriteAccess='read_only'
+    // (while non-frozen roleReadOnly inherits session leadPermissionMode).
     const leadRuns = harness.runs.filter((r) => (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID)
     expect(leadRuns.length).toBeGreaterThanOrEqual(2)
     const resumedLead = leadRuns.at(-1)!
     expect(resumedLead.turnWriteAccess).toBe('read_only')
-    expect(resumedLead.permissionMode).toBe('ask')
+    expect(resumedLead.permissionMode).toBe('full')
 
     // 2b. Upgrading read_only -> write while a Lead message is queued pauses the queue (no silent escalation)
     let releaseLeadRun!: () => void
@@ -809,11 +832,12 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     ).toBe(true)
     await f.waitForIdle()
 
-    // Both specialist delegations completed, and Lead stayed read_only on every turn
+    // Both specialist delegations completed, and Lead stayed read_only on every turn:
+    // frozen /plan stage clamped to 'ask' + strictFrozenReadOnly, while implement coordinator inherits 'full'.
     const leadRuns = harness.runs.filter((r) => (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID)
     for (const run of leadRuns) {
       expect(run.turnWriteAccess).toBe('read_only')
-      expect(run.permissionMode).toBe('ask')
+      expect(run.permissionMode).toBe(run.strictFrozenReadOnly ? 'ask' : 'full')
     }
     const coderRuns = harness.runs.filter((r) => r.roleSlug === 'coder')
     expect(coderRuns).toHaveLength(2)
@@ -1060,7 +1084,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     expect(task.review?.resolvedByRunId).toBeTruthy()
   }, 30_000)
 
-  it('Check #5: Read-only + full main session clamps Side-Chat, resolveSessionRoleConfig, and Fork to ask + readOnly', async () => {
+  it('Check #5: Read-only + full main session inherits full for non-frozen Lead while clamping Side-Chat and Fork to ask + readOnly', async () => {
     const f = await createFixture({
       leadAgent: 'codex',
       leadCapability: 'read_only',
@@ -1070,14 +1094,15 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     const session = f.db.sessionRepository.find(f.sessionId)!
     const resolved = resolveSessionRoleConfig(session.settings, 'codex', LEAD_ROLE_ID)
     expect(resolved.roleCapability).toBe('read_only')
-    expect(resolved.permissionMode).toBe('ask')
+    expect(resolved.permissionMode).toBe('full')
 
-    // Run one main turn so native session exists for Side-Chat & Fork
+    // Run one main turn so native session exists for Side-Chat & Fork (non-frozen roleReadOnly inherits 'full')
     harness.queue.push({ answer: 'Main read-only answer.' })
     expect((await f.flow.send(f.makeSendInput('Inspect architecture'))).ok).toBe(true)
     await f.waitForIdle()
-    expect(harness.runs[0]?.permissionMode).toBe('ask')
+    expect(harness.runs[0]?.permissionMode).toBe('full')
     expect(harness.runs[0]?.turnWriteAccess).toBe('read_only')
+    expect(harness.runs[0]?.strictFrozenReadOnly).toBe(false)
 
     // Create Side-Chat and send a question -> MUST run with permissionMode='ask' and turnWriteAccess='read_only'
     const sideCreated = await f.flow.createSideChat({

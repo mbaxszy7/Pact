@@ -90,6 +90,13 @@ export const AGY_READ_ONLY_STAGE_INSTRUCTIONS = [
   '- Always write a non-empty natural-language response in your assistant message (never only in internal thoughts) before ending your turn so Pact has a complete visible report to settle.',
 ].join('\n')
 
+export const AGY_ROLE_READ_ONLY_INSTRUCTIONS = [
+  'Antigravity read-only role rules:',
+  '- Do NOT modify repository files (`write_file`, `edit_file`, or mutating shell commands inside the workspace). Pact denies workspace file edits for read-only roles.',
+  '- You may inspect files, run read-only diagnostic commands, and use configured MCP tools under the session permission policy.',
+  '- Always write a non-empty natural-language response in your assistant message before ending your turn.',
+].join('\n')
+
 export interface AgyRebuildSeedChunkRecord {
   chunk: NativeContextRebuildChunk
   resolvedImages?: ReadonlyMap<string, AgentPromptImage>
@@ -404,6 +411,19 @@ export interface AgyToolState {
   startedEmitted: boolean
   completedEmitted: boolean
   suppressToolActivity?: boolean | undefined
+  observedKind?: 'edit' | 'write' | 'delete' | 'move' | 'read' | 'execute' | 'other' | undefined
+  observedFileEdit?: boolean | undefined
+  observedMoveOrRename?: boolean | undefined
+  observedTargetPaths?: string[] | undefined
+  observedMoveSourcePaths?: string[] | undefined
+  observedMoveDestPaths?: string[] | undefined
+  observedGenericPaths?: string[] | undefined
+  observedGenericTargetPaths?: string[] | undefined
+  observedArgsFingerprint?: CompactArgsFingerprint | undefined
+  observedEvidenceBytes?: number | undefined
+  pendingPermissionCount?: number | undefined
+  observedTargetEvidenceIncomplete?: boolean | undefined
+  denyPendingPermissions?: boolean | undefined
 }
 
 export interface AgySteerEntry {

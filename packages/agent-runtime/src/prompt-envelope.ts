@@ -6,6 +6,7 @@ import type {
   CollaborationTurnAuthorization,
   ContextMode,
   ConversationMessage,
+  DelegationOutcomeKind,
   FrozenSkillInvocation,
   HandoffCrossSessionOrigin,
   OriginCrossSession,
@@ -74,11 +75,14 @@ export interface AgentDelegationResolution {
   targetRoleDisplayName: string
   capability: 'read_only' | 'write'
   status: 'completed' | 'declined' | 'failed' | 'cancelled'
+  outcomeKind?: DelegationOutcomeKind | undefined
   goal: string
   doneCriteria: string
   summary?: string | undefined
   reportRef?: CollaborationDocument | undefined
   declineReason?: string | undefined
+  repoModifiedPaths?: readonly string[] | undefined
+  repoModifiedCount?: number | undefined
   workspaceChanges?:
     | {
         fileCount: number
@@ -142,7 +146,7 @@ export interface AgentPromptEnvelope {
   handoffSpine?: HandoffSpineEntry[] | undefined
   /** Bounded current plan/review status and optional latest plan excerpt (derived projection). */
   planSummary?: AgentPromptPlanSummary | undefined
-  /** Zero-truncation <= 4 KiB UTF-8 active custom roles roster + planning rules (Lead turns only). */
+  /** Zero-truncation <= MAX_COMPACT_ROSTER_BYTES (6 KiB) UTF-8 active custom roles roster + planning rules (Lead turns only). */
   compactRoster?: string | undefined
   /** Structured untrusted-output resolution payload when resuming Lead after a role delegation. */
   delegationResolution?: AgentDelegationResolution | undefined
@@ -559,6 +563,7 @@ function formatTerminalAttachmentsSection(
 export function serializeAgentPromptEnvelope(
   envelope: AgentPromptEnvelope,
   navigate?: AgentSourceNavigation,
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ): string {
   const invocation = envelope.skillInvocation
   const hasImages = (envelope.message.images?.length ?? 0) > 0
@@ -811,7 +816,7 @@ export function serializeAgentPromptEnvelope(
   ].join('\n')
   return [
     headerLines,
-    ...(envelope.compactRoster ? [envelope.compactRoster] : []),
+    ...(!options?.omitCompactRoster && envelope.compactRoster ? [envelope.compactRoster] : []),
     ...(initialRequestSection ? [initialRequestSection] : []),
     ...(recentActivitySection ? [recentActivitySection] : []),
     ...(peerWorkspaceChangesSection ? [peerWorkspaceChangesSection] : []),

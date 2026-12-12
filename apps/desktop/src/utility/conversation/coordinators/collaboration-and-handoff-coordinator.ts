@@ -21,7 +21,7 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
-  permissionModePrivilegeRank,
+  crossSessionTargetExceedsSourcePrivilege,
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleById,
@@ -551,15 +551,14 @@ export class CollaborationAndHandoffCoordinator {
       !input.manuallyResumed &&
       input.metadata.originCrossSession?.sourcePermissionMode
     ) {
-      const sourceRank = permissionModePrivilegeRank(
-        input.metadata.originCrossSession.sourcePermissionMode,
-        input.metadata.originCrossSession.sourceReadOnly === true,
-      )
-      const targetRank = permissionModePrivilegeRank(
-        session.settings.lead.permissionMode ?? 'ask',
-        session.settings.lead.capability === 'read_only',
-      )
-      if (targetRank > sourceRank) {
+      if (
+        crossSessionTargetExceedsSourcePrivilege({
+          sourceMode: input.metadata.originCrossSession.sourcePermissionMode,
+          sourceReadOnly: input.metadata.originCrossSession.sourceReadOnly === true,
+          targetMode: session.settings.lead.permissionMode ?? 'ask',
+          targetReadOnly: session.settings.lead.capability === 'read_only',
+        })
+      ) {
         this.core.publish(
           this.core.conversations.pauseConversationQueue(
             sessionId,

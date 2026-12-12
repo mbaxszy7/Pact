@@ -28,6 +28,7 @@ import {
   readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
   buildBoundedNativePlanId,
+  buildDelegateRoleToolDescription,
   codexCollaborationSourceWireReadSchema,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
@@ -116,6 +117,7 @@ export interface AgyMcpServerConfig {
   recordOpenPlanFinalIntent?: ((intent: AgentOpenPlanFinalIntent) => boolean | void) | undefined
   validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
+  compactRoster?: string | undefined
   reserveCorrelationBytes?: (nextBytes: number) => boolean
 }
 
@@ -459,7 +461,7 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('delegate_role')) {
       contracts.push(
-        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, contextMode?: "clean_brief"|"incremental_handoff", contextRefs?: string[], suggestedPaths?: string[] })`,
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, contextMode?: "clean_brief"|"incremental_handoff", contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
     if (this.allowedToolNames.has('list_sessions')) {
@@ -870,8 +872,7 @@ export class AgyRunMcpServer {
     if (this.allowedToolNames.has('delegate_role')) {
       tools.push({
         name: 'delegate_role',
-        description:
-          'Delegate a focused deliverable to one active custom role (such as @advisor or another configured role). Provide roleSlug, goal, and verifiable doneCriteria, then end this short Lead turn so Pact can enforce policy/approval, run the specialist, and resume you.',
+        description: buildDelegateRoleToolDescription(this.config.compactRoster),
         inputSchema: delegateRoleInputSchema.toJSONSchema(),
       })
     }
@@ -1443,6 +1444,7 @@ export class AgyRunMcpServer {
         roleSlug: parsed.data.roleSlug,
         goal: parsed.data.goal,
         doneCriteria: parsed.data.doneCriteria,
+        ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
         ...(parsed.data.contextRefs !== undefined ? { contextRefs: parsed.data.contextRefs } : {}),
         ...(parsed.data.suggestedPaths !== undefined
           ? { suggestedPaths: parsed.data.suggestedPaths }
@@ -1478,6 +1480,7 @@ export class AgyRunMcpServer {
         status: 'staged_pending_completion' as const,
         targetRoleSlug: parsed.data.roleSlug,
         staged: true,
+        ...(precheck.droppedPaths?.length ? { droppedPaths: precheck.droppedPaths } : {}),
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(receipt) }],

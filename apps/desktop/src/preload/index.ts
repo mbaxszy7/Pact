@@ -52,6 +52,7 @@ import {
   sessionReminderStateSchema,
   sessionCatalogChangeSchema,
   sessionCatalogPushEventSchema,
+  runtimePreparationInvalidatedEventSchema,
   sessionDeletePreviewSchema,
   sessionDeleteReceiptSchema,
   providerUsageCancelInputSchema,
@@ -292,6 +293,12 @@ const onSessionCatalogChanged = eventSubscription(
   'business',
 )
 
+const onRuntimePreparationInvalidated = eventSubscription(
+  IPC_CHANNELS.runtimePreparationInvalidated,
+  runtimePreparationInvalidatedEventSchema,
+  'business',
+)
+
 const onTerminalOutputFallback = eventSubscription(
   IPC_CHANNELS.terminalOutput,
   terminalOutputEventSchema,
@@ -468,6 +475,7 @@ const bridge: DesktopBridge = {
     input === undefined
       ? invoke(IPC_CHANNELS.runtimePreparationGet)
       : invoke(IPC_CHANNELS.runtimePreparationGet, runtimePreparationGetInputSchema.parse(input)),
+  onRuntimePreparationInvalidated,
   chooseRuntimeExecutable: (agentId) => invoke(IPC_CHANNELS.runtimeExecutableChoose, agentId),
   getDefaultSessionSettingsEditorState: (requestedAgents) =>
     requestedAgents !== undefined

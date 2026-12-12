@@ -3,9 +3,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { resolve as resolvePath } from 'node:path'
 
-import type { AgentShutdownSettlement } from '@pact/agent-runtime'
 import type { PactMcpServerName, SessionPermissionMode } from '@pact/contracts'
 
+import { resolveReadOnlyModeFlags, type AgentShutdownSettlement } from '@pact/agent-runtime'
 import { PACT_MCP_SERVER_NAMES, nativePermissionRequestSchema } from '@pact/contracts'
 
 import { OwnedProcessGroup } from '../../owned-process-group'
@@ -279,12 +279,55 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       )
       return
     }
-    if (input.readOnly) {
+    const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags(input)
+    if (strictFrozenReadOnly) {
       await connection.respondError(
         id,
         'This turn is physically read-only. Workspace edits, shell commands, and permission escalations are denied.',
       )
       return
+    }
+    const fileApproval = method.includes('fileChange') || method === 'applyPatchApproval'
+    if (roleReadOnly && fileApproval) {
+      await connection.respondError(
+        id,
+        'Direct repository file edits are disabled for this read-only role.',
+      )
+      return
+    }
+    if (roleReadOnly) {
+      const requestedProfile = Reflect.get(
+        params,
+        permissions ? 'permissions' : 'additionalPermissions',
+      )
+      if (permissions || requestedProfile != null) {
+        const parsedLines =
+          requestedProfile != null ? nativeProfileLines(requestedProfile) : undefined
+        const files: unknown =
+          requestedProfile && typeof requestedProfile === 'object'
+            ? Reflect.get(requestedProfile, 'fileSystem')
+            : undefined
+        const writeList: unknown =
+          files && typeof files === 'object' ? Reflect.get(files, 'write') : undefined
+        const fileEntries: unknown =
+          files && typeof files === 'object' ? Reflect.get(files, 'entries') : undefined
+        const requestsFileWrite =
+          !parsedLines ||
+          (Array.isArray(writeList) && writeList.length > 0) ||
+          (Array.isArray(fileEntries) &&
+            fileEntries.some((entry) => {
+              if (!entry || typeof entry !== 'object') return true
+              const access = String(Reflect.get(entry, 'access') ?? '').toLowerCase()
+              return access !== 'read' && access !== 'deny'
+            }))
+        if (requestsFileWrite) {
+          await connection.respondError(
+            id,
+            'Filesystem write permission escalations are disabled for this read-only role.',
+          )
+          return
+        }
+      }
     }
     if (input.permissionMode === 'full') {
       await connection.respondError(
@@ -293,7 +336,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       )
       return
     }
-    const fileApproval = method.includes('fileChange') || method === 'applyPatchApproval'
     const network = Reflect.get(params, 'networkApprovalContext')
     const stdin = Reflect.get(params, 'kind') === 'writeStdin'
     const title = fileApproval
@@ -1207,6 +1249,8 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     options: {
       readonly serverName?: PactMcpServerName | undefined
       readonly readOnly?: boolean | undefined
+      readonly strictFrozenReadOnly?: boolean | undefined
+      readonly roleReadOnly?: boolean | undefined
     } = {},
   ): Promise<{
     config: object
@@ -1215,7 +1259,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     hasExternalMcpServers: boolean
   }> {
     const serverName = options.serverName ?? PACT_MCP_SERVER_NAMES.lead
-    const readOnly = options.readOnly === true
+    const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags(options)
     const response = await connection.request(
       'config/read',
       { cwd, includeLayers: false },
@@ -1235,7 +1279,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         ? Object.keys(servers).filter((existingName) => existingName !== serverName)
         : []
     const disabledExternalMcpOverrides: Record<string, boolean> = {}
-    if (readOnly) {
+    if (strictFrozenReadOnly) {
       for (const existingName of externalMcpNames) {
         const formattedKey = /^[A-Za-z0-9_-]+$/u.test(existingName)
           ? `mcp_servers.${existingName}.enabled`
@@ -1261,54 +1305,90 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             .filter((root) => root !== resolvePath(cwd))
             .toSorted()
         : undefined
-    const policy = readOnly
+    // Codex v2 `ReadOnlySandboxPolicy` supports `{ type: 'readOnly', networkAccess: boolean }`:
+    // enforce physical repository read-only at the kernel sandbox layer for EVERY non-frozen
+    // `roleReadOnly` turn (covering `full`, `ask`, `auto`, and `native`) while preserving network
+    // diagnostics (`networkAccess: true` unless native sandbox explicitly restricted it) and
+    // configured external MCP servers, and readback-verify before `turn/start`.
+    const nativeNetworkAllowed =
+      sandbox === 'danger-full-access' ||
+      (sandbox === 'workspace-write' &&
+        Boolean(
+          workspacePolicy &&
+          typeof workspacePolicy === 'object' &&
+          Reflect.get(workspacePolicy, 'network_access') === true,
+        ))
+    const roleReadOnlySandboxPolicy = {
+      type: 'readOnly',
+      networkAccess: mode === 'native' ? nativeNetworkAllowed : true,
+    }
+    const roleReadOnlyApprovalPolicy =
+      mode === 'full'
+        ? 'never'
+        : mode === 'native'
+          ? (approvalPolicy ?? 'on-request')
+          : 'on-request'
+    const roleReadOnlyReviewer =
+      mode === 'auto' ? 'auto_review' : mode === 'native' ? reviewer : 'user'
+    const policy = strictFrozenReadOnly
       ? { type: 'readOnly', networkAccess: false }
-      : mode === 'native'
-        ? sandbox === 'danger-full-access'
-          ? { type: 'dangerFullAccess' }
-          : sandbox === 'read-only'
-            ? { type: 'readOnly', networkAccess: false }
-            : sandbox === 'workspace-write' &&
-                workspacePolicy &&
-                typeof workspacePolicy === 'object' &&
-                normalizedRoots
-              ? {
-                  type: 'workspaceWrite',
-                  writableRoots: normalizedRoots,
-                  networkAccess: Reflect.get(workspacePolicy, 'network_access') ?? false,
-                  excludeTmpdirEnvVar:
-                    Reflect.get(workspacePolicy, 'exclude_tmpdir_env_var') ?? false,
-                  excludeSlashTmp: Reflect.get(workspacePolicy, 'exclude_slash_tmp') ?? false,
-                }
-              : undefined
-        : mode === 'full'
-          ? { type: 'dangerFullAccess' }
-          : undefined
-    const settingsPolicy = readOnly
+      : roleReadOnly
+        ? roleReadOnlySandboxPolicy
+        : mode === 'native'
+          ? sandbox === 'danger-full-access'
+            ? { type: 'dangerFullAccess' }
+            : sandbox === 'read-only'
+              ? { type: 'readOnly', networkAccess: false }
+              : sandbox === 'workspace-write' &&
+                  workspacePolicy &&
+                  typeof workspacePolicy === 'object' &&
+                  normalizedRoots
+                ? {
+                    type: 'workspaceWrite',
+                    writableRoots: normalizedRoots,
+                    networkAccess: Reflect.get(workspacePolicy, 'network_access') ?? false,
+                    excludeTmpdirEnvVar:
+                      Reflect.get(workspacePolicy, 'exclude_tmpdir_env_var') ?? false,
+                    excludeSlashTmp: Reflect.get(workspacePolicy, 'exclude_slash_tmp') ?? false,
+                  }
+                : undefined
+          : mode === 'full'
+            ? { type: 'dangerFullAccess' }
+            : undefined
+    const settingsPolicy = strictFrozenReadOnly
       ? {
           approvalPolicy: 'never',
           approvalsReviewer: 'user',
           sandboxPolicy: { type: 'readOnly', networkAccess: false },
         }
-      : mode === 'native'
-        ? approvalPolicy != null && (typeof profile === 'string' || policy)
-          ? {
-              approvalPolicy,
-              approvalsReviewer: reviewer,
-              ...(typeof profile === 'string'
-                ? { permissions: profile }
-                : { sandboxPolicy: policy }),
-            }
-          : undefined
-        : {
-            approvalPolicy: mode === 'full' ? 'never' : 'on-request',
-            approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
-            ...(mode === 'full' ? { sandboxPolicy: policy } : { permissions: ':workspace' }),
+      : roleReadOnly
+        ? {
+            approvalPolicy: roleReadOnlyApprovalPolicy,
+            approvalsReviewer: roleReadOnlyReviewer,
+            sandboxPolicy: roleReadOnlySandboxPolicy,
           }
+        : mode === 'native'
+          ? approvalPolicy != null && (typeof profile === 'string' || policy)
+            ? {
+                approvalPolicy,
+                approvalsReviewer: reviewer,
+                ...(typeof profile === 'string'
+                  ? { permissions: profile }
+                  : { sandboxPolicy: policy }),
+              }
+            : undefined
+          : {
+              approvalPolicy: mode === 'full' ? 'never' : 'on-request',
+              approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
+              ...(mode === 'full' ? { sandboxPolicy: policy } : { permissions: ':workspace' }),
+            }
     return {
-      // Capability-scoped Pact endpoint; read-only turns also explicitly disable all user MCP servers.
+      // Capability-scoped Pact endpoint; strict frozen read-only turns also disable user MCP servers.
       config: {
-        ...(!readOnly && Object.hasOwn(config, 'sandbox_workspace_write') && workspace != null
+        ...(!strictFrozenReadOnly &&
+        !roleReadOnly &&
+        Object.hasOwn(config, 'sandbox_workspace_write') &&
+        workspace != null
           ? { sandbox_workspace_write: workspace }
           : {}),
         ...disabledExternalMcpOverrides,
@@ -1318,30 +1398,36 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           tool_timeout_sec: 10,
         },
       },
-      // Read-only turns unconditionally force sandbox='read-only' + approvalPolicy='never' across all paths.
-      nativePolicy: readOnly
+      // Both strict frozen and roleReadOnly enforce native `sandbox: 'read-only'` on project root.
+      nativePolicy: strictFrozenReadOnly
         ? {
             approvalPolicy: 'never',
             approvalsReviewer: 'user',
             sandbox: 'read-only',
           }
-        : mode === 'native'
+        : roleReadOnly
           ? {
-              ...(approvalPolicy == null ? {} : { approvalPolicy }),
-              approvalsReviewer: reviewer,
-              ...(typeof profile === 'string'
-                ? { permissions: profile }
-                : sandbox == null
-                  ? {}
-                  : { sandbox }),
+              approvalPolicy: roleReadOnlyApprovalPolicy,
+              approvalsReviewer: roleReadOnlyReviewer,
+              sandbox: 'read-only',
             }
-          : {
-              approvalPolicy: mode === 'full' ? 'never' : 'on-request',
-              approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
-              ...(mode === 'full'
-                ? { sandbox: 'danger-full-access' }
-                : { permissions: ':workspace' }),
-            },
+          : mode === 'native'
+            ? {
+                ...(approvalPolicy == null ? {} : { approvalPolicy }),
+                approvalsReviewer: reviewer,
+                ...(typeof profile === 'string'
+                  ? { permissions: profile }
+                  : sandbox == null
+                    ? {}
+                    : { sandbox }),
+              }
+            : {
+                approvalPolicy: mode === 'full' ? 'never' : 'on-request',
+                approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
+                ...(mode === 'full'
+                  ? { sandbox: 'danger-full-access' }
+                  : { permissions: ':workspace' }),
+              },
       settingsPolicy,
       hasExternalMcpServers: externalMcpNames.length > 0,
     }

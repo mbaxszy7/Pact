@@ -161,6 +161,7 @@ export class AgySessionStreamRouter {
       ordered,
       queue: [],
       head: 0,
+      latestEnqueuedSeq: 0,
       waiter: undefined,
       ingressWaiter: undefined,
       producerSealed: false,
@@ -173,6 +174,9 @@ export class AgySessionStreamRouter {
       const entry = this.notificationQueue[i]
       if (!entry || entry.sessionId !== sessionId) continue
       this.notificationQueue[i] = undefined
+      if (entry.ingress.seq > consumer.latestEnqueuedSeq) {
+        consumer.latestEnqueuedSeq = entry.ingress.seq
+      }
       consumer.queue.push(entry)
     }
     const remaining = this.notificationQueue
@@ -205,6 +209,7 @@ export class AgySessionStreamRouter {
         shift: () => this.shiftSessionIngress(consumer),
         nextIngress: (timeoutMs?: number, signal?: AbortSignal) =>
           this.nextSessionIngress(consumer, timeoutMs, signal),
+        latestEnqueuedSeq: () => consumer.latestEnqueuedSeq,
         next: () => this.nextOrderedIteratorResult(consumer),
         return: () => {
           abandon()
@@ -242,6 +247,9 @@ export class AgySessionStreamRouter {
     heldBytes: number,
     reservation: NativeMemoryReservation,
   ): boolean {
+    if (ingress.seq > consumer.latestEnqueuedSeq) {
+      consumer.latestEnqueuedSeq = ingress.seq
+    }
     if (consumer.ordered) {
       if (consumer.ingressWaiter) {
         const waiter = consumer.ingressWaiter

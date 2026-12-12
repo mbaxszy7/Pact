@@ -59,12 +59,16 @@ import type {
   SessionRepository,
 } from '@pact/persistence'
 
-import { LoopCircuitBreaker, type AgentAdapter, type AgentPromptImage } from '@pact/agent-runtime'
+import {
+  createRunStopAbortReason,
+  LoopCircuitBreaker,
+  type AgentAdapter,
+  type AgentPromptImage,
+} from '@pact/agent-runtime'
 import {
   agentDisplayName,
   buildBoundedNativePlanId,
   collaborationMarkdownPageSchema,
-  CONVERSATION_PATCH_BYTES,
   conversationInterestsSchema,
   conversationPatchSchema,
   conversationStreamTraceSchema,
@@ -74,7 +78,6 @@ import {
   resolveActiveRoles,
   resolveConfiguredAgents,
   STREAM_TRACE_TTL_MS,
-  stripOversizedPatchRunFields,
 } from '@pact/contracts'
 import {
   HandoffSourceUnavailableError,
@@ -227,6 +230,7 @@ export class ConversationRuntimeCore {
   readonly unrecordedArchiveFailures = new Map<string, { sessionId: string; error: unknown }>()
   unrecordedArchiveFailureOverflow = false
   readonly nativeChecks = new Map<string, ActiveNativeCheck>()
+  private readonly runPermissionDeniedCounts = new Map<string, number>()
   adapterSlotTail: Promise<void> = Promise.resolve()
   pendingContinuationScheduled = false
   pendingContinuationWakeAgain = false
@@ -596,10 +600,18 @@ export class ConversationRuntimeCore {
         ? [session.settings.lead.agentId, ...extraRequiredAgents]
         : [session.settings.lead.agentId],
     )
-    const readiness = await this.runtimePreparation.inspectReadiness(signal, [...requiredAgents])
+    const requiredAgentList = [...requiredAgents]
+    const preparationDeadlineAt =
+      Date.now() + this.sessionPreparationTimeoutMs(sessionId, requiredAgentList)
+    const readiness = await this.runtimePreparation.inspectReadiness(
+      signal,
+      requiredAgentList,
+      preparationDeadlineAt,
+    )
     if (!readiness.ok) return readiness
     if (this.conversations.archives.blocksSession(sessionId)) return this.archiveBusy()
     const discoveredPaths: Partial<Record<RuntimeAgentId, string>> = {}
+    const agentsById = new Map(readiness.value.agents.map((agent) => [agent.agentId, agent]))
     for (const agent of readiness.value.agents) {
       if (agent.state === 'ready' && agent.executablePath) {
         discoveredPaths[agent.agentId] = agent.executablePath
@@ -607,11 +619,14 @@ export class ConversationRuntimeCore {
     }
     for (const requiredAgent of requiredAgents) {
       if (!discoveredPaths[requiredAgent]) {
+        const detail = agentsById.get(requiredAgent)?.detail?.trim()
         return {
           ok: false,
           error: {
             code: 'RUNTIME_UNAVAILABLE',
-            message: `${agentDisplayName(requiredAgent)} must be ready.`,
+            message: detail
+              ? `${agentDisplayName(requiredAgent)}: ${detail}`
+              : `${agentDisplayName(requiredAgent)} must be ready.`,
           },
         }
       }
@@ -2218,6 +2233,24 @@ export class ConversationRuntimeCore {
     return true
   }
 
+  recordRunPermissionDenied(runId: string): void {
+    if (!this.runPermissionDeniedCounts.has(runId) && this.runPermissionDeniedCounts.size >= 256) {
+      const oldest = this.runPermissionDeniedCounts.keys().next().value
+      if (oldest !== undefined) this.runPermissionDeniedCounts.delete(oldest)
+    }
+    this.runPermissionDeniedCounts.set(runId, (this.runPermissionDeniedCounts.get(runId) ?? 0) + 1)
+  }
+
+  consumeRunPermissionDeniedCount(runId: string): number {
+    const count = this.runPermissionDeniedCounts.get(runId) ?? 0
+    this.runPermissionDeniedCounts.delete(runId)
+    return count
+  }
+
+  clearRunPermissionDeniedCount(runId: string): void {
+    this.runPermissionDeniedCounts.delete(runId)
+  }
+
   observeBreakerEvent(
     sessionId: string,
     runId: string,
@@ -2288,7 +2321,11 @@ export class ConversationRuntimeCore {
       this.publish(patch)
     }
     if (decision.shouldAutoPause) {
-      this.stopSession(sessionId)
+      if (this.delegations.onAutoPauseSession(sessionId)) {
+        this.abortActiveExecutionsForAutoPause(sessionId)
+      } else {
+        this.stopSession(sessionId)
+      }
     }
   }
 
@@ -2332,10 +2369,23 @@ export class ConversationRuntimeCore {
       this.publish(patch)
     }
     if (decision.shouldAutoPause) {
-      this.stopSession(sessionId)
+      // Gracefully signal any still-running sibling executions in this Session to stop without
+      // marking them `user_stopped`, so active parallel specialists drain immediately while
+      // RoleDelegationCoordinator.handleAutoPausedSettlement cancels unstarted siblings as
+      // `loop_breaker_paused` and preserves one-click Resume Lead recovery.
+      this.abortActiveExecutionsForAutoPause(sessionId)
       return true
     }
     return false
+  }
+
+  abortActiveExecutionsForAutoPause(sessionId: string): void {
+    for (const execution of this.activeExecutions.forSession(sessionId)) {
+      execution.autoPausedByBreaker = true
+      if (!execution.abortController.signal.aborted) {
+        execution.abortController.abort(createRunStopAbortReason('timeout'))
+      }
+    }
   }
 
   resetBreakerOnUserInput(sessionId: string): void {
@@ -2406,88 +2456,6 @@ export class ConversationRuntimeCore {
   }
 }
 
-export function boundConversationPatchToBudget(patch: ConversationPatch): ConversationPatch {
-  const fits = (): boolean =>
-    Buffer.byteLength(JSON.stringify(patch), 'utf8') <= CONVERSATION_PATCH_BYTES
-  if (fits()) return patch
+import { boundConversationPatchToBudget } from './conversation-patch-budget'
 
-  const activityRunIds = [
-    ...new Set([
-      ...patch.activities.map((item) => item.activity.runId),
-      ...(patch.resync?.activityRunIds ?? []),
-    ]),
-  ].slice(0, 4)
-  const hadMessages = patch.messages.length > 0 || (patch.removedMessageIds?.length ?? 0) > 0
-  // Preserve durable user send ACK identity before clearing message deltas so background sessions
-  // still settle pending submissions when a patch shrinks to resync mode.
-  if (!patch.receivedInputIds?.length) {
-    for (let i = patch.messages.length - 1; i >= 0; i -= 1) {
-      const change = patch.messages[i]
-      if (change?.message.role === 'user') {
-        patch.receivedInputIds = [change.message.id]
-        break
-      }
-    }
-  }
-  // Align with persistence createPatch: drop message/activity deltas (forcing message resync)
-  // while retaining bounded run summaries (keeping workspaceChanges unless budget forces stripping).
-  patch.messages = []
-  delete patch.removedMessageIds
-  patch.runs = patch.runs.slice(0, 4).map((run) => {
-    const { failureMessage: _failureMessage, speedDetail: _speedDetail, ...bounded } = run
-    return bounded
-  })
-  patch.activities = []
-  if (patch.comments) {
-    patch.comments = {
-      revision: patch.comments.revision,
-      upserts: [],
-      removedIds: [],
-      ...(patch.comments.sent ? { sent: patch.comments.sent } : {}),
-    }
-  }
-  patch.resync = {
-    messages: hadMessages || patch.runs.length > 0 || Boolean(patch.resync?.messages),
-    drafts: Boolean(patch.comments) || Boolean(patch.resync?.drafts),
-    activityRunIds,
-  }
-
-  stripOversizedPatchRunFields(patch, fits)
-
-  // If stacked runtime overlays still push the patch past 64 KiB, progressively shed non-empty
-  // re-readable optional fields while preserving tiny explicit clearing sentinels (`null` / `[]`).
-  const sheddableKeys = [
-    'documentProjection',
-    'comments',
-    'delegations',
-    'collaborationNotification',
-    'queue',
-    'rebuildInputRecovery',
-    'pendingNativeInteractions',
-    'forkOperation',
-    'rebuildOperations',
-    'nativeContexts',
-    'sessionIssues',
-    'loopBreaker',
-  ] as const
-  for (const key of sheddableKeys) {
-    if (fits()) break
-    const value = patch[key]
-    if (value === undefined || value === null || (Array.isArray(value) && value.length === 0)) {
-      continue
-    }
-    delete patch[key]
-    patch.resync.messages = true
-    if (key === 'comments') patch.resync.drafts = true
-  }
-  if (!fits() && patch.runs.length > 1) {
-    patch.runs = patch.runs.slice(-1)
-    patch.resync.messages = true
-  }
-  if (!fits() && patch.runs.length > 0) {
-    patch.runs = []
-    patch.resync.messages = true
-  }
-  conversationPatchSchema.parse(patch)
-  return patch
-}
+export { boundConversationPatchToBudget }

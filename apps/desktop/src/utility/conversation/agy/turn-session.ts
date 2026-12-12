@@ -6,6 +6,7 @@ import type { NormalizedAgentEvent, SessionPermissionMode } from '@pact/contract
 import {
   readRunStopAbortReason,
   remainingStopBudgetMs,
+  resolveReadOnlyModeFlags,
   RunLifecycleKernel,
   validateSourceGrant,
 } from '@pact/agent-runtime'
@@ -60,6 +61,7 @@ import {
   AgyPrePromptReplayTracker,
   AgyTurnFrameAdmitter,
 } from './turn-frame-admitter'
+import { AgyPermissionFrameSync, AgyPrePromptIngressDrainer } from './turn-ingress-sync'
 import {
   AGY_CONTROL_DRAIN_HANDOFF_MS,
   AGY_MAX_TOOL_STATE_BYTES,
@@ -136,11 +138,17 @@ export class AgyTurnSession {
     const workflow = input.promptEnvelope.collaboration
     const authorization = input.promptEnvelope.collaborationAuthorization ?? workflow?.authorization
     const readOnlyStage = collaborationReadOnly(workflow, authorization)
-    const effectiveReadOnly = input.turnWriteAccess === 'read_only' || readOnlyStage
+    const { strictFrozenReadOnly, roleReadOnly, effectiveReadOnly } = resolveReadOnlyModeFlags({
+      strictFrozenReadOnly: input.strictFrozenReadOnly,
+      readOnlyStage,
+      isSideChat: input.isSideChat,
+      turnWriteAccess: input.turnWriteAccess,
+      roleCapability: input.roleCapability,
+    })
     const planModeStage = isLeadRoot && collaborationPlanMode(workflow, authorization)
     const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
     const isReviewStage = collaborationReviewMode(workflow, authorization)
-    const effectivePermissionMode: SessionPermissionMode = effectiveReadOnly
+    const effectivePermissionMode: SessionPermissionMode = strictFrozenReadOnly
       ? 'ask'
       : (input.permissionMode ?? 'native')
     const permissionScope =
@@ -314,6 +322,7 @@ export class AgyTurnSession {
       recordOpenPlanFinalIntent: input.host?.workflow?.recordOpenPlanFinalIntent,
       validateDelegation: input.host?.workflow?.validateDelegation,
       enqueueDelegation: input.host?.workflow?.enqueueDelegation,
+      compactRoster: input.promptEnvelope.compactRoster,
       reserveCorrelationBytes: (nextBytes) => {
         if (!mcpCorrelationMemoryReservation) return true
         try {
@@ -343,7 +352,20 @@ export class AgyTurnSession {
 
     let replayingHistory = false
     let promptCutoffSeq: number | undefined
+    const permissionFrameSync = new AgyPermissionFrameSync({
+      getLatestEnqueuedSeq: () => sessionStream?.latestEnqueuedSeq?.() ?? 0,
+      hasStagedPreBindNotifications: () =>
+        Boolean(activeRun && activeRun.stagedPreBindNotifications.length > 0),
+      isDisposed: () => this.runtime.disposed,
+    })
+    const isPermissionFramesCurrent = permissionFrameSync.isCurrent
+    const notifyPermissionFrameSyncWaiters = permissionFrameSync.notifyWaiters
+    const markOrderedIngressProcessed = permissionFrameSync.markOrderedIngressProcessed
+    const waitForPermissionFramesCurrent = permissionFrameSync.waitForCurrent
     let pushPendingEventForRouter: ((event: NormalizedAgentEvent) => void) | undefined
+    let resizeToolStateBytesForRouter:
+      | ((state: AgyToolState, nextBytes: number) => void)
+      | undefined
     const interactionRouter = new AgyTurnInteractionRouter({
       runtime: this.runtime,
       kernel: this.kernel,
@@ -354,7 +376,8 @@ export class AgyTurnSession {
       onBrainPlanWriteApproved: (toolCallId) => {
         collaboration.onBrainPlanWriteApproved(toolCallId)
       },
-      readOnlyStage: effectiveReadOnly,
+      readOnlyStage: strictFrozenReadOnly,
+      roleReadOnly,
       planModeStage,
       askOnlyStage,
       readOnlyNonInteractive: effectiveReadOnly && (!isLeadRoot || askOnlyStage || isReviewStage),
@@ -367,6 +390,9 @@ export class AgyTurnSession {
       isRootTerminal: () => rootTerminal,
       isReplayingHistory: () => replayingHistory,
       getPromptCutoffSeq: () => promptCutoffSeq,
+      arePermissionFramesCurrent: isPermissionFramesCurrent,
+      waitForPermissionFramesCurrent,
+      resizeToolStateBytes: (state, nextBytes) => resizeToolStateBytesForRouter?.(state, nextBytes),
       onRequestTurnCancel: () =>
         requestTurnCancel({
           onError: () => {
@@ -748,11 +774,13 @@ export class AgyTurnSession {
       const { systemAppend, systemPromptMeta } = buildAgyTurnSystemAppend({
         workflow,
         authorization,
-        readOnlyStage: effectiveReadOnly,
+        readOnlyStage: strictFrozenReadOnly,
+        roleReadOnly,
         planModeStage,
         leadReadOnly: effectiveReadOnly && isLeadRoot,
         mcpServer,
         roleInstructions: input.roleInstructions,
+        compactRoster: input.promptEnvelope.compactRoster,
       })
 
       lease = await this.runtime.pool.acquire({
@@ -823,13 +851,15 @@ export class AgyTurnSession {
 
       const handleOrderedServerRequest = (
         req: Extract<AgyIngress, { kind: 'server_request' }>,
-      ): boolean =>
-        interactionRouter.handleOrderedServerRequest({
+      ): boolean => {
+        markOrderedIngressProcessed(req.seq)
+        return interactionRouter.handleOrderedServerRequest({
           connection,
           canonicalCwd: lease!.canonicalCwd,
           permissionWait,
           req,
         })
+      }
 
       // Register this Run in the connection's server-request owner registry for its full lifetime so
       // concurrent sessions sharing one connection properly reject ambiguous unscoped requests (-32601),
@@ -908,14 +938,16 @@ export class AgyTurnSession {
             setWakeup: (fn) => {
               eventQueue.wakeEventLoop = fn
             },
-            onNotification: (replayed) => {
+            onNotification: (replayed, seq) => {
               observePrePromptNotification(replayed, input.nativeSessionId!)
               const notifiedOptions = this.runtime.bootstrap.extractConfigOptionsFromNotification(
                 replayed,
                 input.nativeSessionId,
               )
               if (notifiedOptions) replayConfigOptions = notifiedOptions
+              markOrderedIngressProcessed(seq)
             },
+            onReplySeq: markOrderedIngressProcessed,
             onServerRequest: (req) => {
               handleOrderedServerRequest(req)
             },
@@ -987,6 +1019,10 @@ export class AgyTurnSession {
             handleOrderedServerRequest(initialItem)
             continue
           }
+          if (initialItem.kind === 'reply') {
+            markOrderedIngressProcessed(initialItem.seq)
+            continue
+          }
           if (initialItem.kind !== 'notification') continue
           observePrePromptNotification(initialItem.message, resolvedSessionId)
           const notifiedOptions = this.runtime.bootstrap.extractConfigOptionsFromNotification(
@@ -994,6 +1030,7 @@ export class AgyTurnSession {
             resolvedSessionId,
           )
           if (notifiedOptions) descriptor.configOptions = notifiedOptions
+          markOrderedIngressProcessed(initialItem.seq)
         }
       }
 
@@ -1009,13 +1046,16 @@ export class AgyTurnSession {
         descriptor,
         sessionState,
         sessionStream,
-        onMetadataNotification: (note) => {
+        onMetadataNotification: (note, seq) => {
           observePrePromptNotification(note, resolvedSessionId!)
+          markOrderedIngressProcessed(seq)
         },
+        onReplySeq: markOrderedIngressProcessed,
         onServerRequest: (req) => {
           handleOrderedServerRequest(req)
         },
-        readOnlyStage: effectiveReadOnly,
+        readOnlyStage: strictFrozenReadOnly,
+        roleReadOnly,
         permissionMode: effectivePermissionMode,
         signal: runSignal,
       })
@@ -1027,9 +1067,11 @@ export class AgyTurnSession {
           sessionId: resolvedSessionId,
           descriptor,
           sessionStream,
-          onMetadataNotification: (note) => {
+          onMetadataNotification: (note, seq) => {
             observePrePromptNotification(note, resolvedSessionId!)
+            markOrderedIngressProcessed(seq)
           },
+          onReplySeq: markOrderedIngressProcessed,
           onServerRequest: (req) => {
             handleOrderedServerRequest(req)
           },
@@ -1038,87 +1080,23 @@ export class AgyTurnSession {
           signal: runSignal,
         })
 
-      let prePromptStreamEnd: Extract<AgyIngress, { kind: 'end' }> | undefined
-      const handlePrePromptIngressItem = (item: AgyIngress): boolean => {
-        if (item.kind === 'end') {
-          prePromptStreamEnd ??= item
-          return false
-        }
-        if (item.kind === 'server_request') {
+      const prePromptDrainer = new AgyPrePromptIngressDrainer({
+        connection,
+        sessionStream,
+        resolvedSessionId,
+        onServerRequest: (item) => {
           handleOrderedServerRequest(item)
-          return true
-        }
-        if (item.kind === 'notification') {
-          observePrePromptNotification(item.message, resolvedSessionId!)
-        }
-        return true
-      }
-      const drainPrePromptBuffered = (): void => {
-        if (!sessionStream || prePromptStreamEnd) return
-        while (true) {
-          const item = sessionStream.shift()
-          if (!item) break
-          if (!handlePrePromptIngressItem(item)) break
-        }
-      }
-      let prePromptDrainAbort: AbortController | undefined
-      let prePromptDrainTask: Promise<void> | undefined
-      stopPrePromptDrain = async (drainRemaining = true): Promise<void> => {
-        const abort = prePromptDrainAbort
-        const task = prePromptDrainTask
-        prePromptDrainAbort = undefined
-        prePromptDrainTask = undefined
-        abort?.abort()
-        if (task) {
-          await task.catch(() => undefined)
-        }
-        if (drainRemaining) {
-          drainPrePromptBuffered()
-        }
-      }
-      if (sessionStream) {
-        const activePrePromptStream = sessionStream
-        const drainAbort = new AbortController()
-        prePromptDrainAbort = drainAbort
-        prePromptDrainTask = (async () => {
-          while (!drainAbort.signal.aborted && !prePromptStreamEnd) {
-            drainPrePromptBuffered()
-            if (drainAbort.signal.aborted || prePromptStreamEnd) break
-            let nextItem: AgyIngress
-            try {
-              // oxlint-disable-next-line no-await-in-loop -- Drain trailing session/load replay continuously across pre-prompt setup.
-              nextItem = await activePrePromptStream.nextIngress(undefined, drainAbort.signal)
-            } catch (err) {
-              if (drainAbort.signal.aborted) break
-              prePromptStreamEnd ??= {
-                kind: 'end',
-                seq: 0,
-                cause: 'transport',
-                incomplete: true,
-                detail: err instanceof Error ? err.message : String(err),
-              }
-              break
-            }
-            handlePrePromptIngressItem(nextItem)
-          }
-        })()
-      }
-      const throwIfPrePromptStreamClosed = async (): Promise<void> => {
-        if (!prePromptStreamEnd && connection.isOpen) return
-        await stopPrePromptDrain?.(false)
-        recordHostBeforeRootStart()
-        this.kernel.recordDispatch('rejected', resolvedSessionId, activeExecutorId)
-        if (connection.closeReason instanceof AgentExecutionError) {
-          throw connection.closeReason
-        }
-        throw new AgentExecutionError(
-          prePromptStreamEnd?.cause === 'deadline' ? 'transient_transport' : 'agent_process_crash',
-          prePromptStreamEnd?.detail ??
-            connection.closeReason?.message ??
-            'Antigravity ACP connection closed before prompt dispatch.',
-          prePromptStreamEnd?.cause === 'deadline',
-        )
-      }
+        },
+        onNotification: observePrePromptNotification,
+        onIngressProcessed: markOrderedIngressProcessed,
+        onBeforeCloseError: () => {
+          recordHostBeforeRootStart()
+          this.kernel.recordDispatch('rejected', resolvedSessionId, activeExecutorId)
+        },
+      })
+      stopPrePromptDrain = prePromptDrainer.stop
+      prePromptDrainer.start()
+      const throwIfPrePromptStreamClosed = (): Promise<void> => prePromptDrainer.throwIfClosed()
 
       let earlyEvent = shiftPendingEvent()
       while (earlyEvent !== undefined) {
@@ -1660,17 +1638,19 @@ export class AgyTurnSession {
         const clamped = Math.max(0, nextBytes)
         const delta = clamped - state.reservedBytes
         if (delta === 0) return
-        if (totalToolStateBytes + delta > AGY_MAX_TOOL_STATE_BYTES) {
+        const nextTotal = Math.max(0, totalToolStateBytes + delta)
+        if (nextTotal > AGY_MAX_TOOL_STATE_BYTES) {
           throw new AgentExecutionError(
             'response_too_large',
             'Antigravity in-flight tool call payloads exceeded the 8 MiB working-memory budget.',
             false,
           )
         }
-        totalToolStateBytes = Math.max(0, totalToolStateBytes + delta)
+        toolStateMemoryReservation?.resize(nextTotal)
+        totalToolStateBytes = nextTotal
         state.reservedBytes = clamped
-        toolStateMemoryReservation?.resize(totalToolStateBytes)
       }
+      resizeToolStateBytesForRouter = resizeToolStateBytes
       const reasoningItems = new Map<string, string>()
       let reasoningBytes = 0
       let currentMessageIndex = 0
@@ -1751,6 +1731,7 @@ export class AgyTurnSession {
         releaseStagedPreBindReservation: () => {
           stagedPreBindMemoryReservation?.release()
           stagedPreBindMemoryReservation = undefined
+          notifyPermissionFrameSyncWaiters()
         },
         getForeignExecIdsReservation: () => foreignExecIdsMemoryReservation,
         releaseForeignExecIdsReservation: () => {
@@ -1771,6 +1752,7 @@ export class AgyTurnSession {
         for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
           pushPendingEvent(ev)
         }
+        notifyPermissionFrameSyncWaiters()
       }
 
       let foregroundResourcesCleaned = false
@@ -1848,10 +1830,12 @@ export class AgyTurnSession {
               )
             }
           }
+          permissionFrameSync.markStreamClosed()
           return
         }
 
         if (item.kind === 'reply') {
+          permissionFrameSync.advanceSeq(item.seq)
           if (item.requestId === promptOp.requestId && promptCutoffSeq === undefined) {
             promptCutoffSeq = item.seq
             flushSteerReplyBarrierWaiters()
@@ -1891,6 +1875,7 @@ export class AgyTurnSession {
               seenSteerReplyIds.add(item.requestId)
             }
           }
+          notifyPermissionFrameSyncWaiters()
           return
         }
 
@@ -1899,6 +1884,7 @@ export class AgyTurnSession {
         // into the serialized background observer without blocking or contaminating foreground state.
         if (promptCutoffSeq !== undefined) {
           routePostCutoffIngress(item)
+          notifyPermissionFrameSyncWaiters()
           return
         }
 
@@ -1906,6 +1892,7 @@ export class AgyTurnSession {
         mcpServer.beginWakeBatch()
         try {
           if (item.kind === 'server_request') {
+            permissionFrameSync.advanceSeq(item.seq)
             handleOrderedServerRequest(item)
             return
           }
@@ -1921,6 +1908,7 @@ export class AgyTurnSession {
               if (resolvedSessionId !== undefined) {
                 observePrePromptNotification(item.message, resolvedSessionId)
               }
+              permissionFrameSync.advanceSeq(item.seq)
               return
             }
           }
@@ -1933,8 +1921,10 @@ export class AgyTurnSession {
           for (const ev of frameAdmitter.admitAndProject(validated)) {
             pushPendingEvent(ev)
           }
+          permissionFrameSync.advanceSeq(item.seq)
         } finally {
           mcpServer.endWakeBatch()
+          notifyPermissionFrameSyncWaiters()
         }
       }
 
@@ -2016,6 +2006,7 @@ export class AgyTurnSession {
         } finally {
           if (activeRun) activeRun.steerReplyStream = undefined
           flushSteerReplyBarrierWaiters()
+          notifyPermissionFrameSyncWaiters()
         }
       })()
 
@@ -2024,6 +2015,7 @@ export class AgyTurnSession {
         for (const ev of frameAdmitter.drainStagedPreBindNotes()) {
           pushPendingEvent(ev)
         }
+        notifyPermissionFrameSyncWaiters()
       }
       const bindRootExecutionAndDrain = (executionId?: string): void => {
         if (!activeRun) return
@@ -2481,6 +2473,7 @@ export class AgyTurnSession {
       }
       throw error
     } finally {
+      permissionFrameSync.markStreamClosed()
       await finalizeRun({ emergency: false })
     }
   }

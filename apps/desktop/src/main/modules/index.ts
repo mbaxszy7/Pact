@@ -45,12 +45,6 @@ export function registerDesktopModules(
   macSigning?: MacSigningKind,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
-  const runtimePreparation = createRuntimePreparationController(
-    utilityClient,
-    undefined,
-    undefined,
-    getLocale,
-  )
   const nativeLaunchSlot = new NativeLaunchSlot()
   const projectCatalog = createProjectCatalogController(
     utilityClient,
@@ -88,6 +82,13 @@ export function registerDesktopModules(
   const workspaceClient = activeHostRouter
     ? activeHostRouter.createRoutedWorkspaceClient()
     : utilityClient
+  const runtimePreparation = createRuntimePreparationController(
+    workspaceClient,
+    undefined,
+    undefined,
+    getLocale,
+    utilityClient,
+  )
   const conversation = registerConversationIpcHandlers(trust, workspaceClient, getLocale, {
     localUtilityClient: utilityClient,
     isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,

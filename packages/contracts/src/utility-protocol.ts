@@ -247,6 +247,8 @@ import {
 import {
   runtimePreparationSchema,
   runtimePreparationGetInputSchema,
+  runtimePreparationInvalidatedEventSchema,
+  type RuntimePreparationInvalidatedEvent,
   runtimeExecutablePathUpdateSchema,
   defaultSessionSettingsStateSchema,
   defaultSessionSettingsGetInputSchema,
@@ -1762,6 +1764,10 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
     event: sessionNotificationEventSchema,
   }),
   z.strictObject({
+    type: z.literal('runtime-preparation.invalidated.event'),
+    event: runtimePreparationInvalidatedEventSchema,
+  }),
+  z.strictObject({
     type: z.literal('session-catalog.push.event'),
     event: sessionCatalogPushEventSchema,
   }),
@@ -1825,6 +1831,9 @@ export interface DesktopBridge {
   getAppInfo(): Promise<RpcResult<AppInfo>>
   getRuntimeHealth(): Promise<RpcResult<RuntimeHealth>>
   getRuntimePreparation(input?: RuntimePreparationGetInput): Promise<RpcResult<RuntimePreparation>>
+  onRuntimePreparationInvalidated?(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void
   chooseRuntimeExecutable(agentId: RuntimeAgentId): Promise<RpcResult<RuntimePreparation>>
   getDefaultSessionSettingsEditorState(
     requestedAgents?: RequestedAgentsInput,

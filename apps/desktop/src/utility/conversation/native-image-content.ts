@@ -78,8 +78,9 @@ function serializeAgentPromptEnvelopeWithCutoffs(
   envelope: AgentPromptEnvelope,
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ): string {
-  const baseText = serializeAgentPromptEnvelope(envelope, navigate)
+  const baseText = serializeAgentPromptEnvelope(envelope, navigate, options)
   const cutoffSections = buildCutoffSupplementSections(envelope, navigateCutoff)
   if (cutoffSections.length === 0) {
     return baseText
@@ -217,8 +218,14 @@ export async function claudePromptContent(
   signal?: AbortSignal,
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ) {
-  const serialized = serializeAgentPromptEnvelopeWithCutoffs(envelope, navigate, navigateCutoff)
+  const serialized = serializeAgentPromptEnvelopeWithCutoffs(
+    envelope,
+    navigate,
+    navigateCutoff,
+    options,
+  )
   // Pact already owns workflow commands and the Adapter selects native Plan mode.
   // Keep the original request as text, not a headless Claude slash-command invocation.
   const text = envelope.collaboration ? `Pact user request:\n${serialized}` : serialized
@@ -255,8 +262,9 @@ function serializeAgyPromptEnvelope(
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,
   pactRunId?: string,
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ): string {
-  const baseText = serializeAgentPromptEnvelope(envelope, navigate)
+  const baseText = serializeAgentPromptEnvelope(envelope, navigate, options)
   const cutoffSections = buildCutoffSupplementSections(envelope, navigateCutoff)
   const jsonNewlineIdx = baseText.lastIndexOf('\n')
   const headerMarker = `\n\n${PACT_CONTEXT_HEADER}`
@@ -298,13 +306,17 @@ export async function agyPromptInput(
   signal?: AbortSignal,
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,
-  options?: { pactRunId?: string | undefined },
+  options?: {
+    pactRunId?: string | undefined
+    omitCompactRoster?: boolean | undefined
+  },
 ): Promise<AgyPromptContentBlock[]> {
   const serialized = serializeAgyPromptEnvelope(
     envelope,
     navigate,
     navigateCutoff,
     options?.pactRunId,
+    options?.omitCompactRoster ? { omitCompactRoster: true } : undefined,
   )
   // Pact owns workflow commands (/plan, /build, /review) while the Adapter configures native Plan mode.
   // Keep the user request as text rather than triggering Antigravity ACP slash-command expansion.

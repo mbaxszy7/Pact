@@ -27,6 +27,7 @@ import type {
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  buildDelegateRoleToolDescription,
   nativeCodexSkillListSchema,
   resolvePactMcpServerName,
 } from '@pact/contracts'
@@ -684,9 +685,10 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           sessionId: input.sessionId,
           roleId: LEAD_ROLE_ID,
           mcpServerName: PACT_MCP_SERVER_NAMES.lead,
-          externalMcpDisabled: false,
-          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          externalMcpDisabled: input.readOnly === true,
+          loadedWithExternalMcpServers: input.readOnly !== true && toolConfig.hasExternalMcpServers,
           sideChat: false,
+          delegateRoleDescription: buildDelegateRoleToolDescription(undefined),
         })
       }
       let witness: AgentNativeForkWitness = input.witness ?? {
@@ -763,9 +765,10 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           sessionId: input.sessionId,
           roleId: LEAD_ROLE_ID,
           mcpServerName: PACT_MCP_SERVER_NAMES.lead,
-          externalMcpDisabled: false,
-          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          externalMcpDisabled: input.readOnly === true,
+          loadedWithExternalMcpServers: input.readOnly !== true && toolConfig.hasExternalMcpServers,
           sideChat: false,
+          delegateRoleDescription: buildDelegateRoleToolDescription(undefined),
         },
       )
       this.runtime.connections.rememberThread(threadId!, {
@@ -1172,14 +1175,15 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       const peerToolUrl = await this.runtime.peerToolServer.start(rebuildServerName, {
         sideChat: isSideChat,
       })
-      const effectiveRebuildPermission = input.readOnly ? 'ask' : input.permissionMode
+      const rebuildReadOnly = input.readOnly === true || isSideChat
+      const effectiveRebuildPermission = rebuildReadOnly ? 'ask' : input.permissionMode
       const toolConfig = await this.runtime.connections.pactToolConfig(
         connection,
         peerToolUrl,
         input.cwd,
         signal,
         effectiveRebuildPermission,
-        { serverName: rebuildServerName, readOnly: input.readOnly === true },
+        { serverName: rebuildServerName, readOnly: rebuildReadOnly },
       )
       let rejectionCheckPending = false
       inspectRejectedIdle = async () => {
@@ -1347,7 +1351,8 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           ephemeral: false,
           allowProviderModelFallback: false,
           config: toolConfig.config,
-          ...(input.permissionMode && input.permissionMode !== 'native'
+          ...(rebuildReadOnly ||
+          (effectiveRebuildPermission && effectiveRebuildPermission !== 'native')
             ? toolConfig.nativePolicy
             : {}),
           ...(input.model ? { model: input.model } : {}),
@@ -1392,9 +1397,12 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           sessionId: input.sessionId,
           roleId: input.roleId ?? LEAD_ROLE_ID,
           mcpServerName: rebuildServerName,
-          externalMcpDisabled: false,
-          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          externalMcpDisabled: rebuildReadOnly,
+          loadedWithExternalMcpServers: !rebuildReadOnly && toolConfig.hasExternalMcpServers,
           sideChat: isSideChat,
+          ...(rebuildServerName === PACT_MCP_SERVER_NAMES.lead && !isSideChat
+            ? { delegateRoleDescription: buildDelegateRoleToolDescription(undefined) }
+            : {}),
         })
       }
       this.rememberNativeRebuild(input.rebuildId, {
@@ -1408,7 +1416,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       await input.onNativeSessionCreated?.(threadId)
 
       try {
-        confirmPermissionMode(started, input.permissionMode)
+        confirmPermissionMode(started, effectiveRebuildPermission, rebuildReadOnly)
       } catch (error) {
         permissionRejected = true
         await inspectRejectedIdle()
@@ -1545,9 +1553,12 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           sessionId: input.sessionId,
           roleId: input.roleId ?? LEAD_ROLE_ID,
           mcpServerName: rebuildServerName,
-          externalMcpDisabled: false,
-          loadedWithExternalMcpServers: toolConfig.hasExternalMcpServers,
+          externalMcpDisabled: rebuildReadOnly,
+          loadedWithExternalMcpServers: !rebuildReadOnly && toolConfig.hasExternalMcpServers,
           sideChat: isSideChat,
+          ...(rebuildServerName === PACT_MCP_SERVER_NAMES.lead && !isSideChat
+            ? { delegateRoleDescription: buildDelegateRoleToolDescription(undefined) }
+            : {}),
         },
       )
       this.settleNativeRebuild(input.rebuildId)

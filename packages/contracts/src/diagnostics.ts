@@ -288,6 +288,36 @@ export const diagnosticEventSchema = z.strictObject({
     .optional(),
   sourceRead: sourceReadDiagnosticSchema.optional(),
   planStage: z.enum(['capture', 'submission']).optional(),
+  delegationStage: z
+    .enum(['evaluate', 'dispatch', 'settlement', 'resume', 'retry_resume'])
+    .optional(),
+  readinessReason: z
+    .enum([
+      'version_timeout',
+      'auth_timeout',
+      'not_signed_in',
+      'startup_failed',
+      'unsupported_version',
+      'missing',
+      'cannot_verify',
+      'close_unconfirmed',
+      'timeout_absorbed',
+    ])
+    .optional(),
+  delegationReason: z
+    .enum([
+      'prep_timeout',
+      'role_cli_unavailable',
+      'role_definition_changed',
+      'background_work_active',
+      'native_recovery_required',
+      'dispatch_failed',
+      'handoff_failed',
+      'settings_changed',
+      'loop_breaker_paused',
+      'resume_failed',
+    ])
+    .optional(),
   planReason: z
     .enum([
       'captured',
@@ -408,6 +438,7 @@ export const diagnosticEventSchema = z.strictObject({
     'renderer',
     'debug',
     'queue',
+    'delegation',
     'shutdown',
     'process',
   ]),

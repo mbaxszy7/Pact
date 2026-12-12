@@ -1,23 +1,26 @@
-import { Sparkles, Square, X } from 'lucide-react'
-import { useState } from 'react'
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Sparkles, Square, X } from 'lucide-react'
+import { useRef, useState } from 'react'
 
-import type {
-  AgentActivity,
-  AgentRun,
-  ConversationMessage,
-  RoleDelegationSummary,
+import {
+  stripSpecialistOutcomeTag,
+  type AgentActivity,
+  type AgentRun,
+  type ConversationMessage,
+  type RoleDelegationSummary,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { AgentActivityList } from './AgentActivityList'
 import { agentName, speakerCrestClasses } from './conversation-view-helpers'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
+import { outcomeBadgeMeta, ReadOnlyRepoChangedStrip } from './ParallelFanoutCard'
 
 export interface SpecialistDetailPanelProps {
   readonly run: AgentRun
   readonly message?: ConversationMessage | undefined
   readonly delegation?: RoleDelegationSummary | undefined
   readonly activities: readonly AgentActivity[]
+  readonly activitiesLoading?: boolean | undefined
   readonly disabled?: boolean | undefined
   readonly onClose: () => void
   readonly onOpenProjectFile: (target: ProjectFileTarget) => void
@@ -35,6 +38,7 @@ export function SpecialistDetailPanel({
   message,
   delegation,
   activities,
+  activitiesLoading = false,
   disabled = false,
   onClose,
   onOpenProjectFile,
@@ -42,6 +46,55 @@ export function SpecialistDetailPanel({
 }: SpecialistDetailPanelProps): React.JSX.Element {
   const { t } = useI18n()
   const [stopping, setStopping] = useState(false)
+  const [expandedBriefDelegationId, setExpandedBriefDelegationId] = useState<string | undefined>(
+    undefined,
+  )
+  const [briefState, setBriefState] = useState<
+    | { readonly delegationId: string; readonly status: 'loading' }
+    | { readonly delegationId: string; readonly status: 'ready'; readonly brief: string | null }
+    | { readonly delegationId: string; readonly status: 'error' }
+    | undefined
+  >(undefined)
+  const briefRequestSeqRef = useRef(0)
+
+  const delegationId = delegation?.id
+  const hasBrief = Boolean(delegation?.hasBrief && delegationId)
+  const briefExpanded = Boolean(delegationId && expandedBriefDelegationId === delegationId)
+
+  const toggleBrief = (): void => {
+    if (!delegationId || !hasBrief) return
+    if (briefExpanded) {
+      setExpandedBriefDelegationId(undefined)
+      return
+    }
+    setExpandedBriefDelegationId(delegationId)
+    if (briefState?.delegationId === delegationId && briefState.status === 'ready') return
+    if (typeof window.pact?.getConversation !== 'function') {
+      setBriefState({ delegationId, status: 'error' })
+      return
+    }
+    const seq = (briefRequestSeqRef.current += 1)
+    setBriefState({ delegationId, status: 'loading' })
+    void (async () => {
+      try {
+        const res = await window.pact.getConversation({
+          scope: 'delegation-brief',
+          sessionId: run.sessionId,
+          delegationId,
+        })
+        if (briefRequestSeqRef.current !== seq) return
+        if (res.ok && res.value.scope === 'delegation-brief') {
+          setBriefState({ delegationId, status: 'ready', brief: res.value.brief })
+        } else {
+          setBriefState({ delegationId, status: 'error' })
+        }
+      } catch {
+        if (briefRequestSeqRef.current === seq) {
+          setBriefState({ delegationId, status: 'error' })
+        }
+      }
+    })()
+  }
 
   const active = ACTIVE_RUN_STATUSES.has(run.status)
   const slug = run.roleSlug ?? delegation?.targetRoleSlug ?? run.agentId
@@ -51,7 +104,11 @@ export function SpecialistDetailPanel({
       ? `@${delegation.targetRoleSlug}`
       : (run.roleDisplayName ?? agentName(run.agentId))
   const isCleanBrief = run.contextMode === 'clean_brief'
-  const content = message?.content?.trim() ?? ''
+  const rawContent = message?.content?.trim() ?? ''
+  const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
+  const completedOutcome =
+    !active && run.status === 'completed' ? outcomeBadgeMeta(delegation?.outcomeKind, t) : undefined
+  const activeBriefState = briefState?.delegationId === delegationId ? briefState : undefined
 
   const handleStop = (): void => {
     if (!onStopSpecialist || disabled || stopping) return
@@ -77,6 +134,19 @@ export function SpecialistDetailPanel({
             {run.roleDisplayName && run.roleDisplayName !== crestLabel ? (
               <span className="truncate text-caption font-medium text-primary">
                 {run.roleDisplayName}
+              </span>
+            ) : null}
+            {completedOutcome ? (
+              <span
+                data-pact-specialist-outcome={delegation?.outcomeKind ?? 'verified'}
+                className={`inline-flex items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium ${completedOutcome.className}`}
+              >
+                {completedOutcome.icon === 'check' ? (
+                  <Check aria-hidden="true" className="size-3 shrink-0" strokeWidth={2.2} />
+                ) : (
+                  <AlertTriangle aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+                )}
+                <span>{completedOutcome.label}</span>
               </span>
             ) : null}
           </div>
@@ -106,9 +176,61 @@ export function SpecialistDetailPanel({
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
         {delegation?.goal ? (
-          <p className="rounded-control border border-border/75 bg-surface-raised px-3 py-2 text-caption leading-relaxed text-secondary">
-            {delegation.goal}
-          </p>
+          <div className="space-y-1.5">
+            {hasBrief ? (
+              <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
+                {t('conversation.specialist_pane.brief_heading')}
+              </h3>
+            ) : null}
+            <div className="overflow-hidden rounded-control border border-border/75 bg-surface-raised">
+              <div className="px-3 py-2 text-caption leading-relaxed text-secondary">
+                {delegation.goal}
+              </div>
+              {hasBrief ? (
+                <>
+                  <button
+                    type="button"
+                    data-pact-specialist-brief-toggle
+                    aria-expanded={briefExpanded}
+                    onClick={toggleBrief}
+                    className="flex w-full cursor-pointer items-center justify-between border-t border-border/70 px-3 py-1.5 text-[11.5px] font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    <span>
+                      {briefExpanded
+                        ? t('conversation.specialist_pane.collapse_brief')
+                        : t('conversation.specialist_pane.expand_brief')}
+                    </span>
+                    {briefExpanded ? (
+                      <ChevronDown aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <ChevronRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                  {briefExpanded ? (
+                    <div
+                      data-pact-specialist-brief-body
+                      className="max-h-56 overflow-y-auto border-t border-border/70 bg-code-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-secondary"
+                    >
+                      {activeBriefState?.status === 'loading'
+                        ? t('conversation.specialist_pane.brief_loading')
+                        : activeBriefState?.status === 'ready' && activeBriefState.brief
+                          ? activeBriefState.brief
+                          : t('conversation.specialist_pane.brief_unavailable')}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {delegation?.repoModifiedPaths?.length || (delegation?.repoModifiedCount ?? 0) > 0 ? (
+          <div className="overflow-hidden rounded-control border border-status-warning/35">
+            <ReadOnlyRepoChangedStrip
+              paths={delegation?.repoModifiedPaths ?? []}
+              totalCount={delegation?.repoModifiedCount}
+            />
+          </div>
         ) : null}
 
         <div className="space-y-1.5">
@@ -125,7 +247,11 @@ export function SpecialistDetailPanel({
             />
           ) : (
             <p className="text-caption text-tertiary">
-              {t('conversation.specialist_pane.no_steps')}
+              {activitiesLoading
+                ? t('conversation.specialist_pane.loading_steps')
+                : active
+                  ? t('conversation.specialist_pane.no_steps')
+                  : t('conversation.specialist_pane.no_steps_completed')}
             </p>
           )}
         </div>

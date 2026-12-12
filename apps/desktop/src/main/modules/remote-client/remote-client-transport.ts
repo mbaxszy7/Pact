@@ -9,6 +9,7 @@ import type {
   RemoteEncryptedAppMessage,
   RemoteHostConnectionState,
   RpcResult,
+  RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
 import type {
@@ -67,6 +68,7 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
   'workspace-changes.read.request',
   'workspace-changes.file-read.request',
   'skill-document.read.request',
+  'runtime-preparation.get.request',
 ])
 
 export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
@@ -184,6 +186,9 @@ export interface RemoteClientTransportOptions {
   readonly onConnected?: (() => void) | undefined
   readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
   readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  readonly onRuntimePreparationInvalidated?:
+    | ((event: RuntimePreparationInvalidatedEvent) => void)
+    | undefined
 }
 
 /**
@@ -204,6 +209,9 @@ export class RemoteClientTransport {
   private readonly onConnected: (() => void) | undefined
   private readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
   private readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  private readonly onRuntimePreparationInvalidated:
+    | ((event: RuntimePreparationInvalidatedEvent) => void)
+    | undefined
 
   readonly imageCache = new RemoteImageCache()
   private ws: WebSocket | undefined
@@ -243,6 +251,7 @@ export class RemoteClientTransport {
     this.onConnected = options.onConnected
     this.onConversationPatch = options.onConversationPatch
     this.onSessionCatalogPush = options.onSessionCatalogPush
+    this.onRuntimePreparationInvalidated = options.onRuntimePreparationInvalidated
     this.connect()
   }
 
@@ -764,6 +773,11 @@ export class RemoteClientTransport {
 
     if (msg.kind === 'push.session_catalog') {
       this.onSessionCatalogPush(msg.event)
+      return
+    }
+
+    if (msg.kind === 'push.runtime_preparation_invalidated') {
+      this.onRuntimePreparationInvalidated?.(msg.event)
       return
     }
 

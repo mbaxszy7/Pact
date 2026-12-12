@@ -396,6 +396,13 @@ async function bootstrap(
   const unsubscribeCatalogPush = conversation.subscribeSessionCatalogPush((event) => {
     parentPort.postMessage(utilityEventSchema.parse({ type: 'session-catalog.push.event', event }))
   })
+  const unsubscribeRuntimePreparationInvalidated = runtimePreparation.subscribeInvalidated(
+    (event) => {
+      parentPort.postMessage(
+        utilityEventSchema.parse({ type: 'runtime-preparation.invalidated.event', event }),
+      )
+    },
+  )
   conversation.subscribe((patch, progress) => {
     parentPort.postMessage(
       utilityEventSchema.parse({ type: 'conversation.patch.event', patch, progress }),
@@ -452,6 +459,7 @@ async function bootstrap(
     if (databaseClosed) return
     databaseClosed = true
     unsubscribeCatalogPush()
+    unsubscribeRuntimePreparationInvalidated()
     agyStorageTransport.dispose()
     configureDefaultAgyStorageTransport(undefined)
     directoryOwner.dispose()

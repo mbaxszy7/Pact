@@ -726,6 +726,7 @@ export const roleDelegations = sqliteTable(
     contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     goal: text('goal').notNull(),
     doneCriteria: text('done_criteria').notNull(),
+    brief: text('brief'),
     contextRefsJson: text('context_refs_json').notNull().default('[]'),
     suggestedPathsJson: text('suggested_paths_json').notNull().default('[]'),
     status: text('status', {
@@ -740,6 +741,8 @@ export const roleDelegations = sqliteTable(
         'cancelled',
       ],
     }).notNull(),
+    outcomeKind: text('outcome_kind', { enum: ['verified', 'partial', 'blocked'] }),
+    repoModifiedPathsJson: text('repo_modified_paths_json'),
     approvalKind: text('approval_kind', {
       enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_read_only', 'limit_write'],
     }),
@@ -750,6 +753,8 @@ export const roleDelegations = sqliteTable(
       onDelete: 'set null',
     }),
     resumeClaimedAt: text('resume_claimed_at'),
+    resumeFailureReason: text('resume_failure_reason'),
+    resumeFailedAt: text('resume_failed_at'),
     resultSummary: text('result_summary'),
     declineReason: text('decline_reason'),
     clarificationJson: text('clarification_json'),
@@ -784,6 +789,14 @@ export const roleDelegations = sqliteTable(
     index('role_delegations_fanout_batch_idx')
       .on(table.sessionId, table.fanoutBatchId)
       .where(sql`${table.fanoutBatchId} IS NOT NULL`),
+    index('role_delegations_session_resume_failed_idx')
+      .on(table.sessionId, table.updatedAt, table.id)
+      .where(sql`${table.resumeFailedAt} IS NOT NULL AND ${table.resumeLeadRunId} IS NULL`),
+    index('role_delegations_session_settled_summary_idx')
+      .on(table.sessionId, table.updatedAt, table.id)
+      .where(
+        sql`${table.resumeClaimedAt} IS NOT NULL AND ${table.resumeFailedAt} IS NULL AND ((${table.status} IN ('completed', 'failed', 'declined') AND ((${table.fanoutBatchId} IS NOT NULL AND ${table.clarificationJson} IS NOT NULL) OR ${table.outcomeKind} IS NOT NULL OR ${table.repoModifiedPathsJson} IS NOT NULL)) OR (${table.status} = 'cancelled' AND ${table.repoModifiedPathsJson} IS NOT NULL))`,
+      ),
     check('role_delegations_agent_check', sql.raw("target_agent_id IN ('claude', 'codex', 'agy')")),
     check('role_delegations_capability_check', sql.raw("capability IN ('read_only', 'write')")),
     check(

@@ -51,7 +51,7 @@ export const DELIVERY_RECONCILIATION_TIMEOUT_MS = 10_000
 export const MAX_AGENT_OPERATIONS = 5
 export const BACKGROUND_INPUT_REASON = 'Check the background work before sending another message.'
 export const MAX_ADAPTER_SLOTS = 5
-export const PREPARATION_TIMEOUT_MS = 10_000
+export const PREPARATION_TIMEOUT_MS = 20_000
 export const AGY_PREPARATION_TIMEOUT_MS = 38_000
 export const AGY_SKILL_DISCOVERY_OPERATION_MS = 36_000
 export const AGY_SKILL_DOCUMENT_OPERATION_MS = 38_000
@@ -66,6 +66,7 @@ export interface ActiveExecution {
   deliveryPossible: boolean
   enteredNativeAdapter?: boolean | undefined
   cancelledByUser?: boolean | undefined
+  autoPausedByBreaker?: boolean | undefined
   abortController: AbortController
   continuationAbortController?: AbortController | undefined
   streamBuffer?: AgentStreamBuffer | undefined
@@ -73,6 +74,7 @@ export interface ActiveExecution {
   completion?: Promise<void> | undefined
   currentRunSettled?: { runId: string; promise: Promise<void> } | undefined
   promptEnvelope?: AgentPromptEnvelope | undefined
+  deferredWorkspaceFinalizeError?: unknown
   steering?:
     | {
         operationId: string
@@ -454,9 +456,7 @@ export function resolveSessionRoleConfig(
       effort: settings.lead.effort,
       speed: settings.lead.speed ?? 'native',
       permissionMode:
-        leadCapability === 'read_only'
-          ? 'ask'
-          : (settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId)),
+        settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
       instructions: '',
     }
   }
@@ -483,9 +483,7 @@ export function resolveSessionRoleConfig(
       effort: matchedRole.effort,
       speed: matchedRole.speed ?? 'native',
       permissionMode:
-        matchedRole.capability === 'write'
-          ? (settings.lead.permissionMode ?? defaultLeadPermissionMode(matchedRole.agentId))
-          : 'ask',
+        settings.lead.permissionMode ?? defaultLeadPermissionMode(matchedRole.agentId),
       instructions: matchedRole.instructions,
     }
   }

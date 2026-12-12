@@ -100,6 +100,7 @@ import * as messageWindowQueries from './conversation-repository/message-window-
 import * as nativeControlQueries from './conversation-repository/native-control-queries.js'
 import * as nativeRebuildQueries from './conversation-repository/native-rebuild-queries.js'
 import * as queueAndSteerQueries from './conversation-repository/queue-and-steer-queries.js'
+import * as roleDelegationLifecycleQueries from './conversation-repository/role-delegation-lifecycle-queries.js'
 import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
 import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
@@ -1798,6 +1799,7 @@ export class ConversationRepository {
       source?: 'user' | 'expired' | 'aborted'
       actionId?: string
       actionKind?: 'allow' | 'decline' | 'cancel' | 'rule'
+      interactionKind?: 'approval' | 'questions' | 'form' | 'url'
     },
     scope?: {
       bindingGeneration: number
@@ -1910,8 +1912,11 @@ export class ConversationRepository {
     return nativeRebuildQueries.nativeContexts(this.host, sessionId)
   }
 
-  nativeRecoveryBlocksInput(sessionId: string): boolean {
-    return nativeRebuildQueries.nativeRecoveryBlocksInput(this.host, sessionId)
+  nativeRecoveryBlocksInput(
+    sessionId: string,
+    options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
+  ): boolean {
+    return nativeRebuildQueries.nativeRecoveryBlocksInput(this.host, sessionId, options)
   }
 
   unacknowledgedNativeRun(
@@ -1922,8 +1927,17 @@ export class ConversationRepository {
     return nativeControlQueries.unacknowledgedNativeRun(this.host, sessionId, agentId, roleId)
   }
 
-  unsettledColdNativeRun(sessionId: string, agentId?: RuntimeAgentId): AgentRun | undefined {
-    return nativeControlQueries.unsettledColdNativeRun(this.host, sessionId, agentId)
+  unsettledColdNativeRun(
+    sessionId: string,
+    agentId?: RuntimeAgentId,
+    excludePendingFanoutBatchId?: string | null,
+  ): AgentRun | undefined {
+    return nativeControlQueries.unsettledColdNativeRun(
+      this.host,
+      sessionId,
+      agentId,
+      excludePendingFanoutBatchId,
+    )
   }
 
   markNativeContextsMissing(
@@ -1982,6 +1996,23 @@ export class ConversationRepository {
     return roleDelegationQueries.enqueueRoleDelegation(this.host, input)
   }
 
+  enqueueWakeRoleDelegation(
+    input: Omit<EnqueueRoleDelegationInput, 'allowCompletedWake'>,
+  ): DelegateRoleResult {
+    return roleDelegationQueries.enqueueWakeRoleDelegation(this.host, input)
+  }
+
+  cancelUnstartedDelegationsForParentRun(
+    parentRunId: string,
+    declineReason: string,
+  ): ConversationPatch | undefined {
+    return roleDelegationQueries.cancelUnstartedDelegationsForParentRun(
+      this.host,
+      parentRunId,
+      declineReason,
+    )
+  }
+
   listDelegationsForParentRun(parentRunId: string): RoleDelegationSummary[] {
     return roleDelegationResumeQueries.listDelegationsForParentRun(this.host, parentRunId)
   }
@@ -1998,8 +2029,21 @@ export class ConversationRepository {
     return roleDelegationQueries.findPendingDelegationForSession(this.host, sessionId)
   }
 
-  hasPendingDelegationForSession(sessionId: string): boolean {
-    return roleDelegationQueries.hasPendingDelegationForSession(this.host, sessionId)
+  hasPendingDelegationForSession(
+    sessionId: string,
+    options?: { readonly forNativeRecoveryRunId?: string | undefined },
+  ): boolean {
+    return roleDelegationQueries.hasPendingDelegationForSession(this.host, sessionId, options)
+  }
+
+  isDelegationBatchBreakerPaused(
+    sessionId: string,
+    target: {
+      readonly fanoutBatchId?: string | null | undefined
+      readonly delegationId?: string | undefined
+    },
+  ): boolean {
+    return roleDelegationResumeQueries.isDelegationBatchBreakerPaused(this.host, sessionId, target)
   }
 
   countRootDelegationUsage(sessionId: string, rootUserMessageId: string) {
@@ -2014,7 +2058,7 @@ export class ConversationRepository {
     delegationId: string,
     approvalKind: import('@pact/contracts').RoleDelegationApprovalKind,
   ) {
-    return roleDelegationQueries.markDelegationAwaitingApproval(
+    return roleDelegationLifecycleQueries.markDelegationAwaitingApproval(
       this.host,
       delegationId,
       approvalKind,
@@ -2028,11 +2072,11 @@ export class ConversationRepository {
     readonly isGitRepo: boolean
     readonly expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind | undefined
   }) {
-    return roleDelegationQueries.recordDelegationDecision(this.host, input)
+    return roleDelegationLifecycleQueries.recordDelegationDecision(this.host, input)
   }
 
   revokeDelegationPolicy(input: import('@pact/contracts').RevokeDelegationPolicyInput) {
-    return roleDelegationQueries.revokeDelegationPolicy(this.host, input)
+    return roleDelegationLifecycleQueries.revokeDelegationPolicy(this.host, input)
   }
 
   beginDelegatedSpecialistRun(input: {
@@ -2046,18 +2090,42 @@ export class ConversationRepository {
       | { readonly mode: 'user_approved'; readonly isGitRepo?: boolean | undefined }
       | { readonly mode: 'auto'; readonly isGitRepo: boolean }
   }) {
-    return roleDelegationQueries.beginDelegatedSpecialistRun(this.host, input)
+    return roleDelegationLifecycleQueries.beginDelegatedSpecialistRun(this.host, input)
   }
 
-  settleDelegatedSpecialistRun(input: {
-    readonly delegationId: string
-    readonly status: 'completed' | 'failed' | 'cancelled'
-    readonly resultSummary?: string | undefined
-    readonly declineReason?: string | undefined
-    readonly suppressLeadResume?: boolean | undefined
-    readonly pauseNotice?: string | undefined
-  }) {
-    return roleDelegationQueries.settleDelegatedSpecialistRun(this.host, input)
+  settleDelegatedSpecialistRun(
+    input: Parameters<typeof roleDelegationLifecycleQueries.settleDelegatedSpecialistRun>[1],
+  ): ReturnType<typeof roleDelegationLifecycleQueries.settleDelegatedSpecialistRun> {
+    return roleDelegationLifecycleQueries.settleDelegatedSpecialistRun(this.host, input)
+  }
+
+  recordDelegationRepoModifiedPaths(
+    delegationId: string,
+    repoModifiedPaths: readonly string[],
+    repoModifiedTotalCount?: number,
+    expectedSpecialistRunId?: string,
+    repoModifiedPathHashes?: readonly string[],
+  ) {
+    return roleDelegationQueries.recordDelegationRepoModifiedPaths(
+      this.host,
+      delegationId,
+      repoModifiedPaths,
+      repoModifiedTotalCount,
+      expectedSpecialistRunId,
+      repoModifiedPathHashes,
+    )
+  }
+
+  recordDirectReadOnlyWorkspaceModified(
+    input: Parameters<typeof roleDelegationQueries.recordDirectReadOnlyWorkspaceModified>[1],
+  ) {
+    return roleDelegationQueries.recordDirectReadOnlyWorkspaceModified(this.host, input)
+  }
+
+  recordReadOnlyGitAuditUnavailable(
+    input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditUnavailable>[1],
+  ) {
+    return roleDelegationQueries.recordReadOnlyGitAuditUnavailable(this.host, input)
   }
 
   beginDelegationResumeLeadRun(input: {
@@ -2070,11 +2138,21 @@ export class ConversationRepository {
     return roleDelegationResumeQueries.beginDelegationResumeLeadRun(this.host, input)
   }
 
+  revertUnstartedDelegationResumeLeadRun(
+    input: Parameters<typeof roleDelegationResumeQueries.revertUnstartedDelegationResumeLeadRun>[1],
+  ) {
+    return roleDelegationResumeQueries.revertUnstartedDelegationResumeLeadRun(this.host, input)
+  }
+
   pausePlanOnDelegationResumeFailure(input: {
     readonly delegationId: string
     readonly reason: string
   }) {
     return roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure(this.host, input)
+  }
+
+  retryDelegationResume(input: { readonly sessionId: string; readonly delegationId: string }) {
+    return roleDelegationResumeQueries.retryDelegationResume(this.host, input)
   }
 
   workflowPlanHasUnansweredInput(runId: string): boolean {
@@ -2133,6 +2211,14 @@ export class ConversationRepository {
     return fanoutDelegationQueries.resolveDelegationClarification(this.host, input)
   }
 
+  findLatestFanoutClarificationLeadRun(sessionId: string, delegationId: string) {
+    return fanoutDelegationQueries.findLatestFanoutClarificationLeadRun(
+      this.host,
+      sessionId,
+      delegationId,
+    )
+  }
+
   beginFanoutClarificationLeadRun(
     input: Parameters<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun>[1],
   ): ReturnType<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun> {
@@ -2147,6 +2233,29 @@ export class ConversationRepository {
 
   hasCommittedUserStop(runId: string): boolean {
     return this.host.hasCommittedUserStop(runId)
+  }
+
+  recordReadOnlyGitAuditRequired(
+    input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditRequired>[1],
+  ): void {
+    roleDelegationQueries.recordReadOnlyGitAuditRequired(this.host, input)
+  }
+
+  recordReadOnlyGitAuditResult(
+    input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditResult>[1],
+  ): ReturnType<typeof roleDelegationQueries.recordReadOnlyGitAuditResult> {
+    return roleDelegationQueries.recordReadOnlyGitAuditResult(this.host, input)
+  }
+
+  readPersistedRunAuditEvidence(
+    runId: string,
+    delegationId?: string,
+  ): ReturnType<typeof roleDelegationQueries.readPersistedRunAuditEvidence> {
+    return roleDelegationQueries.readPersistedRunAuditEvidence(this.host, runId, delegationId)
+  }
+
+  hasDelegationsForResumeLeadRun(runId: string): boolean {
+    return roleDelegationResumeQueries.hasDelegationsForResumeLeadRun(this.host, runId)
   }
 
   readSessionUsageSnapshot(sessionId: string): SessionUsageSnapshot {

@@ -1224,7 +1224,16 @@ export class NativeRecoveryCoordinator {
       if (input.intent === 'inspect') {
         return this.inspectPreviousRun(coldRecoveryRun)
       }
-      if (this.core.gate.hasSessionOperation(input.sessionId)) {
+      if (
+        this.core.gate.hasSessionOperation(
+          input.sessionId,
+          false,
+          undefined,
+          false,
+          false,
+          coldRecoveryRun.id,
+        )
+      ) {
         return {
           ok: false,
           error: {
@@ -1242,6 +1251,7 @@ export class NativeRecoveryCoordinator {
           abandon: input.abandon === true,
         })
         this.core.publish(patch)
+        this.core.delegations.reconcilePendingSessions()
         return { ok: true, value: patch }
       } catch (error) {
         return this.core.sendFailure(error)
@@ -1647,20 +1657,22 @@ export class NativeRecoveryCoordinator {
         executorId: dispatchedExecutorId,
         valid: () => current(),
       })
+      const rebuildIsSideChat = Boolean(prepared.value.session.parentSessionId)
+      const rebuildReadOnly = rebuildIsSideChat || roleConfig.roleCapability === 'read_only'
       const result = await adapter.rebuildNativeContext(
         {
           rebuildId: rebuild.rebuildId,
           sessionId,
           roleId: rebuild.roleId,
-          isSideChat: Boolean(prepared.value.session.parentSessionId),
+          isSideChat: rebuildIsSideChat,
           resolveImage: (id, _signal) => this.core.resolveRebuildImage(sessionId, id),
           cwd: prepared.value.projectDirectory,
           model: roleConfig.model,
           effort: roleConfig.effort,
           sourceHash,
 
-          permissionMode: roleConfig.permissionMode,
-          ...(roleConfig.roleCapability === 'read_only' ? { readOnly: true } : {}),
+          permissionMode: rebuildReadOnly ? 'ask' : roleConfig.permissionMode,
+          ...(rebuildReadOnly ? { readOnly: true } : {}),
           ...(operation.provisionalNativeSessionId
             ? { nativeSessionId: operation.provisionalNativeSessionId }
             : {}),

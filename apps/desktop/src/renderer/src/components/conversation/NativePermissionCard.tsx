@@ -3,12 +3,16 @@ import { useState } from 'react'
 
 import {
   agentDisplayName,
+  LEAD_ROLE_ID,
   type NativePermissionDecision,
   type NativePermissionRequest,
+  type RoleId,
+  type RoleSlug,
   type RuntimeAgentId,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { speakerCrestClasses } from './conversation-view-helpers'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
 function focusConfirmationCancel(button: HTMLButtonElement | null): void {
@@ -19,11 +23,19 @@ export function NativePermissionCard({
   request,
   agentId,
   operationId,
+  roleId,
+  roleSlug,
+  roleDisplayName,
+  docked = false,
   onRespond,
 }: {
   request: NativePermissionRequest
   agentId: RuntimeAgentId
   operationId: string
+  roleId?: RoleId | undefined
+  roleSlug?: RoleSlug | undefined
+  roleDisplayName?: string | undefined
+  docked?: boolean | undefined
   onRespond: (
     operationId: string,
     permissionId: string,
@@ -43,11 +55,35 @@ export function NativePermissionCard({
     void onRespond(operationId, request.id, decision).finally(() => setResponding(false))
   }
   const agentName = agentDisplayName(agentId)
+  const isSpecialistRole = Boolean(
+    (roleSlug || roleDisplayName) && (!roleId || roleId !== LEAD_ROLE_ID),
+  )
+  const specialistCrest = isSpecialistRole && roleSlug ? `@${roleSlug}` : undefined
+  const heading =
+    isSpecialistRole && !specialistCrest && roleDisplayName
+      ? confirmation
+        ? t('conversation.native_permission.role_confirm_heading', {
+            role: roleDisplayName,
+            agent: agentName,
+          })
+        : t('conversation.native_permission.role_needs_approval', {
+            role: roleDisplayName,
+            agent: agentName,
+          })
+      : confirmation
+        ? t('conversation.native_permission.confirm_heading', { agent: agentName })
+        : t('conversation.native_permission.needs_approval', { agent: agentName })
+
   return (
     <section
-      className="mt-group rounded-message border border-border bg-surface-raised p-group text-caption"
+      className={
+        docked
+          ? 'rounded-panel border border-status-warning/35 bg-surface-raised p-3 text-caption shadow-xs'
+          : 'mt-group rounded-message border border-border bg-surface-raised p-group text-caption'
+      }
       aria-label={t('conversation.native_permission.aria', { agent: agentName })}
       data-pact-native-permission={request.id}
+      data-pact-native-permission-role={roleSlug}
       aria-busy={responding}
     >
       <div className="flex items-start gap-2">
@@ -57,11 +93,17 @@ export function NativePermissionCard({
           strokeWidth={1.75}
         />
         <div className="min-w-0 flex-1">
-          <p className="font-medium text-primary">
-            {confirmation
-              ? t('conversation.native_permission.confirm_heading', { agent: agentName })
-              : t('conversation.native_permission.needs_approval', { agent: agentName })}
-          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {specialistCrest ? (
+              <span
+                className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-pill px-2 text-[11px] font-medium ${speakerCrestClasses(agentId)}`}
+              >
+                <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                <span>{specialistCrest}</span>
+              </span>
+            ) : null}
+            <p className="font-medium text-primary">{heading}</p>
+          </div>
           {!confirmation ? (
             <p className="mt-1 break-words text-primary">
               {details?.title ??
@@ -71,7 +113,7 @@ export function NativePermissionCard({
             </p>
           ) : null}
           {!confirmation && details?.detail ? (
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-code text-secondary">
+            <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-control border border-border/70 bg-code-surface px-2.5 py-1.5 font-mono text-code text-secondary">
               {details.detail}
             </pre>
           ) : null}

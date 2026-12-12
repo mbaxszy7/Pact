@@ -30,8 +30,10 @@ import {
 import {
   activitySegmentKey,
   closeRunArtifacts as closeWindowRunArtifacts,
+  collectActiveProtectedSegmentKeys,
   conversationWindowStartOrder,
   isRunResponseComplete,
+  MAX_RESIDENT_ACTIVITY_SEGMENTS,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
@@ -769,31 +771,37 @@ export class ConversationProjectionController {
   ): void {
     if (!this.visible || page.sessionId !== this.sessionId) return
     const activeWindow = this.window?.view.sessionId === page.sessionId ? this.window : undefined
-    const run = activeWindow?.latestRun ?? page.header.latestRun
-    const key = `${page.sessionId}:${dataUpdatedAt}:${activeWindow?.view.observation.incarnation ?? page.observation.incarnation}:${activeWindow?.view.observation.sequence ?? page.observation.sequence}:${run?.id ?? ''}`
+    const latestRun = activeWindow?.latestRun ?? page.header.latestRun
+    const candidateRuns = activeWindow?.view.runs ?? page.runs
+    const activeTargets: Array<{ runId: string; segmentOrdinal: number; key: string }> = []
+    const seenKeys = new Set<string>()
+    const addActiveRun = (
+      candidate: Extract<ConversationPage, { scope: 'messages' }>['runs'][number] | undefined,
+    ): void => {
+      if (!candidate || !['starting', 'running', 'recovering'].includes(candidate.status)) return
+      const segmentOrdinal = candidate.steerSummary?.activeSegmentOrdinal ?? 0
+      const segKey = activitySegmentKey(candidate.id, segmentOrdinal)
+      if (seenKeys.has(segKey) || activeTargets.length >= MAX_RESIDENT_ACTIVITY_SEGMENTS) return
+      seenKeys.add(segKey)
+      activeTargets.push({ runId: candidate.id, segmentOrdinal, key: segKey })
+    }
+    addActiveRun(latestRun)
+    for (const candidate of candidateRuns) addActiveRun(candidate)
+
+    const activeIdsSignature = activeTargets.map((item) => item.key).join(',')
+    const key = `${page.sessionId}:${dataUpdatedAt}:${activeWindow?.view.observation.incarnation ?? page.observation.incarnation}:${activeWindow?.view.observation.sequence ?? page.observation.sequence}:${activeIdsSignature}`
     if (this.lastActivityRestoreKey === key) return
     this.lastActivityRestoreKey = key
     const manualSegments = Object.values(activeWindow?.activitySegments ?? {}).filter(
       (segment) => segment.manual,
     )
-    // Selection restores durable progress once, rather than waiting for another
-    // Delta to recreate it. Reuse the bounded, generation-fenced Work log reader.
-    const activeSegmentOrdinal = run?.steerSummary?.activeSegmentOrdinal ?? 0
-    const activeDispatched = Boolean(
-      run && ['starting', 'running', 'recovering'].includes(run.status),
-    )
-    if (activeDispatched && run) {
-      void this.loadActivities(run.id, activeSegmentOrdinal, true)
+    // Selection restores durable progress once across all active runs (including parallel fan-out),
+    // rather than waiting for another Delta to recreate it.
+    for (const target of activeTargets) {
+      void this.loadActivities(target.runId, target.segmentOrdinal, true)
     }
     for (const segment of manualSegments) {
-      if (
-        activeDispatched &&
-        run &&
-        segment.runId === run.id &&
-        segment.segmentOrdinal === activeSegmentOrdinal
-      ) {
-        continue
-      }
+      if (seenKeys.has(segment.key)) continue
       void this.loadActivities(segment.runId, segment.segmentOrdinal, true)
     }
   }
@@ -1015,18 +1023,12 @@ export class ConversationProjectionController {
     const key = activitySegmentKey(runId, segmentOrdinal)
     const existing = current.activitySegments[key]
     if (!reading && !automatic && !existing) return
-    const activeRun =
-      current.latestRun && ['starting', 'running', 'recovering'].includes(current.latestRun.status)
-        ? current.latestRun
-        : undefined
-    const activeKey = activeRun
-      ? activitySegmentKey(activeRun.id, activeRun.steerSummary?.activeSegmentOrdinal ?? 0)
-      : undefined
+    const activeKeys = collectActiveProtectedSegmentKeys(current.view.runs, current.latestRun)
     const nextSegments: Record<string, ResidentActivitySegment> = { ...current.activitySegments }
     let clock = current.activitySegmentClock
     if (!reading && !automatic) {
       this.pendingActivityLoads = this.pendingActivityLoads.filter((entry) => entry.key !== key)
-      if (key === activeKey && existing) {
+      if (activeKeys.has(key) && existing) {
         nextSegments[key] = { ...existing, manual: undefined }
       } else {
         delete nextSegments[key]
@@ -1050,7 +1052,7 @@ export class ConversationProjectionController {
       activityBodyResync: current.activityBodyResync,
       activitySegments: nextSegments,
       retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
-      protectedSegmentKey: activeKey,
+      protectedSegmentKeys: activeKeys,
     })
     if (
       this.expandedActivityBody &&
@@ -1449,24 +1451,27 @@ export class ConversationProjectionController {
         this.commitWindow(next)
         this.callbacks.onCatalogSessionPatch?.(next.view.session)
         if (isGapRecoveryRun || incarnationChanged) {
-          const activeRun = next.latestRun
-          const activeOrdinal = activeRun?.steerSummary?.activeSegmentOrdinal ?? 0
-          const activeDispatched = Boolean(
-            activeRun && ['starting', 'running', 'recovering'].includes(activeRun.status),
-          )
-          if (activeDispatched && activeRun) {
-            void this.loadActivities(activeRun.id, activeOrdinal, true)
+          const activeSeen = new Set<string>()
+          const activeList: Array<{ runId: string; ordinal: number; key: string }> = []
+          const addActive = (
+            candidate: ConversationWindow['view']['runs'][number] | undefined,
+          ): void => {
+            if (!candidate || !['starting', 'running', 'recovering'].includes(candidate.status))
+              return
+            const ordinal = candidate.steerSummary?.activeSegmentOrdinal ?? 0
+            const segKey = activitySegmentKey(candidate.id, ordinal)
+            if (activeSeen.has(segKey) || activeList.length >= MAX_RESIDENT_ACTIVITY_SEGMENTS)
+              return
+            activeSeen.add(segKey)
+            activeList.push({ runId: candidate.id, ordinal, key: segKey })
+          }
+          addActive(next.latestRun)
+          for (const candidate of next.view.runs) addActive(candidate)
+          for (const item of activeList) {
+            void this.loadActivities(item.runId, item.ordinal, true)
           }
           for (const segment of Object.values(next.activitySegments)) {
-            if (!segment.manual) continue
-            if (
-              activeDispatched &&
-              activeRun &&
-              segment.runId === activeRun.id &&
-              segment.segmentOrdinal === activeOrdinal
-            ) {
-              continue
-            }
+            if (!segment.manual || activeSeen.has(segment.key)) continue
             void this.loadActivities(segment.runId, segment.segmentOrdinal, true)
           }
         } else {

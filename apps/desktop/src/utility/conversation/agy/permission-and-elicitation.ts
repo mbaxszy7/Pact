@@ -40,6 +40,7 @@ import { validateAgyFrame } from './frame-validator'
 import {
   AGY_PLAN_SUBMISSION_INSTRUCTIONS,
   AGY_READ_ONLY_STAGE_INSTRUCTIONS,
+  AGY_ROLE_READ_ONLY_INSTRUCTIONS,
   asString,
   isPlainObject,
   type AcpConfigOptionEntry,
@@ -193,6 +194,7 @@ export function buildAgyPermissionCard(
 ): {
   request: Omit<NativePermissionRequest, 'id' | 'createdAt'>
   responses: Map<string, object>
+  allowDecisionIds: ReadonlySet<string>
 } {
   const toolCall = isPlainObject(params.toolCall) ? params.toolCall : {}
   const toolName = asString(toolCall.name) ?? asString(toolCall.title) ?? 'tool'
@@ -264,6 +266,10 @@ export function buildAgyPermissionCard(
     createdAt: new Date().toISOString(),
   })
 
+  const allowDecisionIds = new Set<string>(
+    actions.filter((action) => action.kind === 'allow').map((action) => action.id),
+  )
+
   return {
     request: {
       kind: 'approval',
@@ -273,6 +279,7 @@ export function buildAgyPermissionCard(
       defaultToNo: true,
     },
     responses,
+    allowDecisionIds,
   }
 }
 
@@ -461,10 +468,12 @@ export function buildAgyTurnSystemAppend(params: {
   readonly workflow: CollaborationTask | undefined
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly readOnlyStage: boolean
+  readonly roleReadOnly?: boolean | undefined
   readonly planModeStage: boolean
   readonly leadReadOnly?: boolean | undefined
   readonly mcpServer: AgyRunMcpServer
   readonly roleInstructions?: string | undefined
+  readonly compactRoster?: string | undefined
 }): {
   readonly systemAppend: string
   readonly systemPromptMeta: Record<string, unknown>
@@ -473,15 +482,23 @@ export function buildAgyTurnSystemAppend(params: {
     workflow,
     authorization,
     readOnlyStage,
+    roleReadOnly = false,
     planModeStage,
     leadReadOnly,
     mcpServer,
     roleInstructions,
+    compactRoster,
   } = params
   const systemAppendParts: string[] = []
+  const effectiveReadOnly = readOnlyStage || roleReadOnly
   const delegateRoleLine =
-    readOnlyStage && mcpServer.allowedToolNames.has('delegate_role')
+    effectiveReadOnly && mcpServer.allowedToolNames.has('delegate_role')
       ? '- When delegation is helpful or file edits are needed, invoke Pact’s MCP tool delegate_role (never native subagents) targeting a matching session role.'
+      : undefined
+  const readOnlyBlock = readOnlyStage
+    ? AGY_READ_ONLY_STAGE_INSTRUCTIONS
+    : roleReadOnly
+      ? AGY_ROLE_READ_ONLY_INSTRUCTIONS
       : undefined
   if (workflow) {
     systemAppendParts.push(
@@ -489,19 +506,15 @@ export function buildAgyTurnSystemAppend(params: {
         leadReadOnly,
       }),
     )
-    if (readOnlyStage) {
-      systemAppendParts.push(
-        [AGY_READ_ONLY_STAGE_INSTRUCTIONS, delegateRoleLine].filter(Boolean).join('\n'),
-      )
+    if (readOnlyBlock) {
+      systemAppendParts.push([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
     }
     if (planModeStage) {
       systemAppendParts.push(AGY_PLAN_SUBMISSION_INSTRUCTIONS)
     }
   } else {
-    if (readOnlyStage) {
-      systemAppendParts.push(
-        [AGY_READ_ONLY_STAGE_INSTRUCTIONS, delegateRoleLine].filter(Boolean).join('\n'),
-      )
+    if (readOnlyBlock) {
+      systemAppendParts.push([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
     }
     if (mcpServer.allowedToolNames.has('read_collaboration_source')) {
       systemAppendParts.push(buildSourceInstructions(mcpServer.sourceCapability))
@@ -510,6 +523,12 @@ export function buildAgyTurnSystemAppend(params: {
   const trimmedRoleInstructions = roleInstructions?.trim()
   if (trimmedRoleInstructions) {
     systemAppendParts.push(`Role instructions:\n${trimmedRoleInstructions}`)
+  }
+  const trimmedCompactRoster = mcpServer.allowedToolNames.has('delegate_role')
+    ? compactRoster?.trim()
+    : undefined
+  if (trimmedCompactRoster) {
+    systemAppendParts.push(trimmedCompactRoster)
   }
   if (mcpServer.hasTools) {
     systemAppendParts.push(mcpServer.formatToolUsageInstructions())
@@ -566,8 +585,14 @@ export async function prepareAgyTurnPromptBlocks(params: {
   reservePromptMemory(
     64 * 1024 + Buffer.byteLength(systemAppend, 'utf8') * 2 + nativeImagePreparationBytes(images),
   )
+  const omitCompactRoster = Boolean(
+    mcpServer.allowedToolNames.has('delegate_role') &&
+    currentEnvelope.compactRoster?.trim() &&
+    systemAppend,
+  )
   const promptBlocks = await agyPromptInput(currentEnvelope, runSignal, navigate, navigateCutoff, {
     pactRunId: runId,
+    ...(omitCompactRoster ? { omitCompactRoster: true } : {}),
   })
   if ((workflow || mcpServer.hasTools) && systemAppend && promptBlocks[0]?.type === 'text') {
     promptBlocks[0] = {
@@ -595,6 +620,7 @@ export interface AgyTurnInteractionRouterHost {
   >
   readonly onBrainPlanWriteApproved: (toolCallId: string) => void
   readonly readOnlyStage: boolean
+  readonly roleReadOnly?: boolean | undefined
   readonly planModeStage: boolean
   readonly askOnlyStage: boolean
   readonly readOnlyNonInteractive: boolean
@@ -607,6 +633,11 @@ export interface AgyTurnInteractionRouterHost {
   readonly isRootTerminal: () => boolean
   readonly isReplayingHistory: () => boolean
   readonly getPromptCutoffSeq: () => number | undefined
+  readonly arePermissionFramesCurrent?: (() => boolean) | undefined
+  readonly waitForPermissionFramesCurrent?:
+    | ((signal: AbortSignal, timeoutMs: number) => Promise<boolean>)
+    | undefined
+  readonly resizeToolStateBytes?: ((state: AgyToolState, nextBytes: number) => void) | undefined
   readonly onRequestTurnCancel?: ((signal: AbortSignal) => Promise<void> | undefined) | undefined
   readonly pushPendingEvent: (event: NormalizedAgentEvent) => void
 }
@@ -837,9 +868,13 @@ export class AgyTurnInteractionRouter {
           getSessionId: this.host.getResolvedSessionId,
           mcpServer: this.host.mcpServer,
           tools: this.host.tools,
+          resizeToolStateBytes: this.host.resizeToolStateBytes,
+          arePermissionFramesCurrent: this.host.arePermissionFramesCurrent,
+          waitForPermissionFramesCurrent: this.host.waitForPermissionFramesCurrent,
           approvedBrainPlanCalls: this.host.approvedBrainPlanCalls,
           onBrainPlanWriteApproved: this.host.onBrainPlanWriteApproved,
           readOnlyStage: this.host.readOnlyStage,
+          roleReadOnly: this.host.roleReadOnly,
           planModeStage: this.host.planModeStage,
           permissionMode: this.host.permissionMode,
           permissionWait,

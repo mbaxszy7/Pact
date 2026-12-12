@@ -504,12 +504,14 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
     expect(mockAdapterState.preflightCalls.at(-1)).toEqual({
       runId: started.run.id,
       turnWriteAccess: 'read_only',
-      roleInstructions: 'Audit component boundaries strictly without editing files.',
+      roleInstructions:
+        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.',
     })
     expect(mockAdapterState.calls.at(-1)).toMatchObject({
       runId: started.run.id,
       turnWriteAccess: 'read_only',
-      roleInstructions: 'Audit component boundaries strictly without editing files.',
+      roleInstructions:
+        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.',
     })
   })
 })

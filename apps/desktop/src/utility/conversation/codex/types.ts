@@ -29,6 +29,7 @@ import type {
 import {
   containsPactPromptEnvelopeMarker,
   NATIVE_TERMINAL_FAILURE_MAX_CHARS,
+  resolveReadOnlyModeFlags,
   sanitizeNativeTerminalFailure,
 } from '@pact/agent-runtime'
 import {
@@ -76,6 +77,7 @@ export interface CodexLoadedThreadOwner {
   readonly loadedWithExternalMcpServers: boolean
   readonly sideChat: boolean
   readonly sessionControlMask?: string | undefined
+  readonly delegateRoleDescription?: string | undefined
 }
 
 export interface CodexSettingsBarrier {
@@ -90,6 +92,8 @@ export interface CodexRelayPermissionInput {
   readonly requestUserInput?: NativeUserInputRequester | undefined
   readonly permissionMode?: SessionPermissionMode | undefined
   readonly readOnly?: boolean | undefined
+  readonly strictFrozenReadOnly?: boolean | undefined
+  readonly roleReadOnly?: boolean | undefined
   readonly allowInteractiveQuestions?: boolean | undefined
   readonly promptEnvelope?: AgentRunInput['promptEnvelope'] | undefined
 }
@@ -236,6 +240,8 @@ export interface CodexConnectionManagerPort {
     options?: {
       readonly serverName?: PactMcpServerName | undefined
       readonly readOnly?: boolean | undefined
+      readonly strictFrozenReadOnly?: boolean | undefined
+      readonly roleReadOnly?: boolean | undefined
     },
   ): Promise<{
     config: object
@@ -350,15 +356,22 @@ export function relayPermissionInputFromRun(input: AgentRunInput): CodexRelayPer
     (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
   const workflow = input.promptEnvelope.collaboration
   const authorization = input.promptEnvelope.collaborationAuthorization
-  const effectiveReadOnly =
-    input.turnWriteAccess === 'read_only' || collaborationReadOnly(workflow, authorization)
+  const { strictFrozenReadOnly, roleReadOnly, effectiveReadOnly } = resolveReadOnlyModeFlags({
+    strictFrozenReadOnly: input.strictFrozenReadOnly,
+    readOnlyStage: collaborationReadOnly(workflow, authorization),
+    isSideChat: input.isSideChat,
+    turnWriteAccess: input.turnWriteAccess,
+    roleCapability: input.roleCapability,
+  })
   const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
   const isReviewStage = collaborationReviewMode(workflow, authorization)
   return {
     requestPermission: input.host?.interactions?.requestPermission,
     requestUserInput: input.host?.interactions?.requestUserInput,
-    permissionMode: effectiveReadOnly ? 'ask' : input.permissionMode,
+    permissionMode: strictFrozenReadOnly ? 'ask' : input.permissionMode,
     readOnly: effectiveReadOnly,
+    strictFrozenReadOnly,
+    roleReadOnly,
     allowInteractiveQuestions: isLeadRoot && !askOnlyStage && !isReviewStage,
     promptEnvelope: input.promptEnvelope,
   }
@@ -959,8 +972,30 @@ export function interruptArgs(inventory: string): string[] {
   return ['--enable', 'code_mode_interrupt', 'app-server']
 }
 
-export function confirmPermissionMode(message: object, mode?: SessionPermissionMode): void {
+export function confirmPermissionMode(
+  message: object,
+  mode?: SessionPermissionMode,
+  readOnly = false,
+): void {
   const result = Reflect.get(message, 'result')
+  const sandbox = result && Reflect.get(result, 'sandbox')
+  const actualSandbox = sandbox && Reflect.get(sandbox, 'type')
+  if (readOnly) {
+    if (
+      !result ||
+      Reflect.get(result, 'approvalPolicy') !== 'never' ||
+      Reflect.get(result, 'approvalsReviewer') !== 'user' ||
+      actualSandbox !== 'readOnly' ||
+      Reflect.get(sandbox, 'networkAccess') !== false
+    ) {
+      throw new AgentExecutionError(
+        'runtime_incompatible',
+        'Codex did not confirm read-only sandbox permissions. No task was submitted.',
+        false,
+      )
+    }
+    return
+  }
   if (!mode || mode === 'native') {
     if (
       !result ||
@@ -975,8 +1010,6 @@ export function confirmPermissionMode(message: object, mode?: SessionPermissionM
       )
     return
   }
-  const sandbox = result && Reflect.get(result, 'sandbox')
-  const actualSandbox = sandbox && Reflect.get(sandbox, 'type')
   if (
     !result ||
     Reflect.get(result, 'approvalPolicy') !== (mode === 'full' ? 'never' : 'on-request') ||

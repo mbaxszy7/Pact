@@ -39,6 +39,7 @@ export const IPC_CHANNELS = {
   localeUpdate: 'pact:locale:update',
   localeChanged: 'pact:locale:changed',
   runtimePreparationGet: 'pact:runtime-preparation:get',
+  runtimePreparationInvalidated: 'pact:runtime-preparation:invalidated',
   runtimeExecutableChoose: 'pact:runtime-preparation:choose-executable',
   defaultSessionSettingsGet: 'pact:default-session-settings:get',
   providerUsageGet: 'pact:provider-usage:get',

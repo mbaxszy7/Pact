@@ -103,7 +103,6 @@ describe('remote host cache isolation and zero-flash switching', () => {
     const { result, rerender } = renderHook(
       ({ activeHostKey }: { activeHostKey: string }) =>
         useRuntimePreparationFlow({
-          documentVisible: true,
           settingsPage: null,
           activeHostKey,
         }),
@@ -136,5 +135,120 @@ describe('remote host cache isolation and zero-flash switching', () => {
     rerender({ activeHostKey: 'local' })
     expect(result.current.workspaceBootstrapped).toBe(true)
     expect(result.current.preparation?.firstUse).toBe(false)
+  })
+
+  it('R4-2B-6: invalidates active remote runtimePreparation query when remote host pushes readiness invalidation', async () => {
+    const queryClient = createRendererQueryClient()
+    let invalidatedCb: ((event: { agentId?: 'claude' | 'codex' | 'agy' }) => void) | undefined
+    const getRuntimePreparation = vi
+      .fn<DesktopBridge['getRuntimePreparation']>()
+      .mockResolvedValueOnce({ ok: true, value: makePreparation(false) })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          firstUse: false,
+          agents: [
+            { agentId: 'claude', state: 'authentication_required', checkedAt: timestamp },
+            { agentId: 'codex', state: 'ready', checkedAt: timestamp },
+            { agentId: 'agy', state: 'ready', checkedAt: timestamp },
+          ],
+        },
+      })
+
+    vi.stubGlobal('pact', {
+      getAppInfo: vi.fn<DesktopBridge['getAppInfo']>(async () => ({
+        ok: true,
+        value: {
+          name: 'Pact',
+          version: '0.4.0',
+          platform: 'darwin',
+          arch: 'arm64',
+          packaged: false,
+        },
+      })),
+      getRuntimePreparation,
+      onRuntimePreparationInvalidated: vi.fn<
+        NonNullable<DesktopBridge['onRuntimePreparationInvalidated']>
+      >((cb) => {
+        invalidatedCb = cb
+        return () => {
+          invalidatedCb = undefined
+        }
+      }),
+    })
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+
+    const { result } = renderHook(
+      () =>
+        useRuntimePreparationFlow({
+          settingsPage: null,
+          activeHostKey: 'remote:host-1',
+        }),
+      { wrapper },
+    )
+
+    await waitFor(() =>
+      expect(result.current.preparation?.agents.find((a) => a.agentId === 'claude')?.state).toBe(
+        'ready',
+      ),
+    )
+    expect(invalidatedCb).toBeDefined()
+
+    act(() => {
+      invalidatedCb?.({ agentId: 'claude' })
+    })
+
+    await waitFor(() =>
+      expect(result.current.preparation?.agents.find((a) => a.agentId === 'claude')?.state).toBe(
+        'authentication_required',
+      ),
+    )
+    expect(getRuntimePreparation).toHaveBeenCalledTimes(2)
+  })
+
+  it('R5-2B-7: gates readiness reads until hostResolved is true and tags reads with expectedHostKey', async () => {
+    const queryClient = createRendererQueryClient()
+    const getRuntimePreparation = vi
+      .fn<DesktopBridge['getRuntimePreparation']>()
+      .mockResolvedValue({ ok: true, value: makePreparation(false) })
+    vi.stubGlobal('pact', {
+      getAppInfo: vi.fn<DesktopBridge['getAppInfo']>(async () => ({
+        ok: true,
+        value: {
+          name: 'Pact',
+          version: '0.4.0',
+          platform: 'darwin',
+          arch: 'arm64',
+          packaged: false,
+        },
+      })),
+      getRuntimePreparation,
+    })
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const { result, rerender } = renderHook(
+      ({ hostKey, resolved }: { hostKey: string; resolved: boolean }) =>
+        useRuntimePreparationFlow({
+          settingsPage: null,
+          activeHostKey: hostKey,
+          hostResolved: resolved,
+        }),
+      { initialProps: { hostKey: 'local', resolved: false }, wrapper },
+    )
+
+    expect(result.current.loading).toBe(true)
+    expect(getRuntimePreparation).not.toHaveBeenCalled()
+    expect(queryClient.getQueryData(foundationQueryKeys.runtimePreparation)).toBeUndefined()
+
+    // Initial remote control status resolves directly to remote:host-B.
+    rerender({ hostKey: 'remote:host-B', resolved: true })
+    await waitFor(() => expect(getRuntimePreparation).toHaveBeenCalledTimes(1))
+    expect(getRuntimePreparation).toHaveBeenCalledWith({ expectedHostKey: 'remote:host-B' })
+    expect(queryClient.getQueryData(foundationQueryKeys.runtimePreparation)).toBeUndefined()
   })
 })

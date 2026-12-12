@@ -115,6 +115,8 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'session_settings.can_edit_files': '可编辑文件',
   'session_settings.can_edit_short': '可编辑',
   'session_settings.read_only': '只读',
+  'session_settings.read_only_hint': '不修改仓库代码。',
+  'session_settings.can_edit_hint': '可修改仓库代码。',
   'session_settings.lead_readonly_hint':
     '主 Agent 将不会直接编辑文件。如需委派修改代码，请添加一个「可编辑文件」角色。',
   'session_settings.default_permission': '默认权限',
@@ -192,7 +194,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'role_editor.err.instructions_too_long': '角色指令超过 16 KiB 上限，请精简内容。',
   'role_editor.err.invalid': '角色配置无效。',
   'role_editor.err.roster_budget':
-    '已配置的角色总大小超出 Pact 4 KiB 限制，请精简专长说明/范围或移除闲置角色。',
+    '已配置的角色总大小超出 Pact 6 KiB 限制，请精简专长说明/范围或移除闲置角色。',
 
   // Onboarding / Runtime preparation
   'onboarding.back_to_workspace': '返回工作区',
@@ -236,11 +238,23 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'onboarding.cta.check_again': '重新检查',
   'onboarding.degraded.paused': 'Agent 操作已暂停。',
   'onboarding.degraded.upgrade_prefix': '需要升级：{details}。',
+  'onboarding.degraded.auth_required': {
+    other: '{names} 需要登录。',
+  },
+  'onboarding.degraded.missing': {
+    other: '{names} 未安装。',
+  },
+  'onboarding.degraded.startup_failed': {
+    other: '{names} 无法启动。',
+  },
   'onboarding.degraded.needs_attention': {
     other: '{names} 需要处理。',
   },
   'onboarding.degraded.retry': '重试',
   'onboarding.degraded.review_setup': '查看环境配置',
+  'onboarding.degraded.dismiss_aria': '关闭 Agent 就绪提醒',
+  'onboarding.degraded.inline_recovery_aria': '需要配置 Agent 环境',
+  'onboarding.degraded.role_hard_failure': '{agent}：{reason}',
 
   // Archive Confirmation & Notice
   'archive.subject.session': '会话',

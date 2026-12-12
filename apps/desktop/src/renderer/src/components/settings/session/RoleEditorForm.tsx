@@ -7,15 +7,14 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   BUILTIN_ADVISOR_SLUG,
   defaultRoleSchema,
+  fitsLeadCompactRosterBudget,
   isReservedRoleSlug,
-  MAX_COMPACT_ROSTER_BYTES,
   MAX_ROLE_DISPLAY_NAME_CHARS,
   MAX_ROLE_INSTRUCTIONS_BYTES,
   MAX_ROLE_SPECIALTY_CHARS,
   MAX_WRITE_SCOPE_CHARS,
   MAX_WRITE_SCOPE_GLOBS,
   ROLE_SLUG_PATTERN,
-  serializeCompactRoster,
   type AgentModelCatalog,
   type DefaultRole,
   type RoleCapability,
@@ -233,9 +232,7 @@ export function RoleEditorForm({
     const mergedRoster = isEdit
       ? allActiveRoles.map((entry) => (entry.id === parsedRole.data.id ? parsedRole.data : entry))
       : [...allActiveRoles, parsedRole.data]
-    if (
-      utf8Encoder.encode(serializeCompactRoster(mergedRoster)).byteLength > MAX_COMPACT_ROSTER_BYTES
-    ) {
+    if (!fitsLeadCompactRosterBudget(mergedRoster)) {
       setValidationError(t('role_editor.err.roster_budget'))
       return
     }
@@ -352,6 +349,11 @@ export function RoleEditorForm({
             {t('session_settings.can_edit_files')}
           </button>
         </div>
+        <p className="text-caption text-tertiary">
+          {capability === 'write'
+            ? t('session_settings.can_edit_hint')
+            : t('session_settings.read_only_hint')}
+        </p>
       </fieldset>
 
       {capability === 'write' && !isBuiltin ? (

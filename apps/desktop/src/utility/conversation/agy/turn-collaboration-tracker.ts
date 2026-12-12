@@ -171,6 +171,7 @@ export class AgyTurnCollaborationTracker {
               roleSlug: args.roleSlug,
               goal: args.goal,
               doneCriteria: args.doneCriteria,
+              ...(args.brief !== undefined ? { brief: args.brief } : {}),
               ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
               ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
               ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
