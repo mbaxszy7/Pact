@@ -8,7 +8,12 @@ import {
   useSyncExternalStore,
 } from 'react'
 
-import type { CollaborationSession, RuntimeAgentId, SkillSelection } from '@pact/contracts'
+import type {
+  CollaborationSession,
+  ConversationPatch,
+  RuntimeAgentId,
+  SkillSelection,
+} from '@pact/contracts'
 
 import { conversationQueryKeys } from '../../query-client'
 import { acceptSessionCatalogChange, patchCatalogSession } from '../workspace/session-catalog-cache'
@@ -344,6 +349,23 @@ export function useConversation(
       projection.loadActivities(runId, segmentOrdinal, automatic),
     [projection],
   )
+  const setActivityReading = useCallback(
+    (runId: string, reading: boolean, segmentOrdinal = 0): void =>
+      projection.selectActivityReading(runId, reading, segmentOrdinal),
+    [projection],
+  )
+  const loadMoreDrafts = useCallback((): void => projection.loadMoreDrafts(), [projection])
+  const firstDraftPage = useCallback((): void => projection.firstDraftPage(), [projection])
+  const retryDrafts = useCallback((): void => projection.retryDrafts(), [projection])
+  const retryComments = useCallback((): void => projection.retryComments(), [projection])
+  const cachePatch = useCallback(
+    (patch: ConversationPatch): void => projection.cachePatch(patch),
+    [projection],
+  )
+  const loadOlder = useCallback((): Promise<void> => projection.loadOlder(), [projection])
+  const loadLatest = useCallback((): Promise<void> => projection.loadLatest(), [projection])
+  const recoverLatest = useCallback((): Promise<void> => projection.recoverLatest(), [projection])
+  const closeRunArtifacts = useCallback((): void => projection.closeRunArtifacts(), [projection])
   const loadCommentPage = useCallback(
     (messageId: string, first = false): void => projection.loadCommentPage(messageId, first),
     [projection],
@@ -463,15 +485,15 @@ export function useConversation(
         hasMore: projectionSnapshot.draftHasMore,
         hasEarlier: projectionSnapshot.draftHasEarlier,
       },
-      loadMoreDrafts: () => projection.loadMoreDrafts(),
-      firstDraftPage: () => projection.firstDraftPage(),
+      loadMoreDrafts,
+      firstDraftPage,
       draftsLoading:
         !visibleWindow ||
         projectionSnapshot.draftsReadyRevision !== visibleWindow.view.commentsRevision,
       draftError: Boolean(visibleWindow && projectionSnapshot.draftError),
-      retryDrafts: () => projection.retryDrafts(),
-      retryComments: () => projection.retryComments(),
-      cachePatch: (patch) => projection.cachePatch(patch),
+      retryDrafts,
+      retryComments,
+      cachePatch,
       commentPages: projectionSnapshot.commentPages,
       loadingCommentsFor: projectionSnapshot.loadingCommentsFor,
       loadCommentPage,
@@ -479,17 +501,16 @@ export function useConversation(
       expandedActivityBody: visibleWindow ? projectionSnapshot.expandedActivityBody : undefined,
       pageError: visibleWindow ? projectionSnapshot.pageError : undefined,
       activityError: visibleWindow ? projectionSnapshot.activityError : undefined,
-      loadOlder: () => projection.loadOlder(),
-      loadLatest: () => projection.loadLatest(),
-      recoverLatest: () => projection.recoverLatest(),
+      loadOlder,
+      loadLatest,
+      recoverLatest,
       recoverFromGap,
       historyResyncToken: visibleWindow ? projectionSnapshot.historyResyncToken : 0,
       ensureMessage,
       loadActivities,
-      setActivityReading: (runId, reading, segmentOrdinal = 0) =>
-        projection.selectActivityReading(runId, reading, segmentOrdinal),
+      setActivityReading,
       loadRunArtifacts,
-      closeRunArtifacts: () => projection.closeRunArtifacts(),
+      closeRunArtifacts,
       loadingArtifacts: visibleWindow ? projectionSnapshot.loadingArtifacts : undefined,
       artifactError: visibleWindow ? projectionSnapshot.artifactError : undefined,
       loadMoreActivityBody,

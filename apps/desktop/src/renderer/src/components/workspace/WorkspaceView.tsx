@@ -4,6 +4,7 @@ import {
   isValidElement,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -535,19 +536,29 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const activeSpecialistRunId = activeSpecialistRun?.id
   const activeSpecialistSegmentOrdinal =
     activeSpecialistRun?.steerSummary?.activeSegmentOrdinal ?? 0
-  const loadConversationActivities = props.conversationHistory.loadActivities
-  const setConversationActivityReading = props.conversationHistory.setActivityReading
+  const activeSpecialistIncarnation = activeSpecialistRun
+    ? props.conversation?.observation.incarnation
+    : undefined
+  const activeSpecialistCanLoad = Boolean(activeSpecialistRunId && props.conversationVisible)
+  const acquireSpecialistActivities = useEffectEvent(
+    (runId: string, segmentOrdinal: number): (() => void) => {
+      const history = props.conversationHistory
+      void history.loadActivities(runId, segmentOrdinal, false)
+      return () => {
+        history.setActivityReading?.(runId, false, segmentOrdinal)
+      }
+    },
+  )
   useEffect(() => {
-    if (!activeSpecialistRunId) return undefined
-    void loadConversationActivities(activeSpecialistRunId, activeSpecialistSegmentOrdinal, false)
-    return () => {
-      setConversationActivityReading?.(activeSpecialistRunId, false, activeSpecialistSegmentOrdinal)
+    if (!activeSpecialistCanLoad || !activeSpecialistRunId || !activeSpecialistIncarnation) {
+      return undefined
     }
+    return acquireSpecialistActivities(activeSpecialistRunId, activeSpecialistSegmentOrdinal)
   }, [
+    activeSpecialistCanLoad,
     activeSpecialistRunId,
     activeSpecialistSegmentOrdinal,
-    loadConversationActivities,
-    setConversationActivityReading,
+    activeSpecialistIncarnation,
   ])
   const activeLinkedAction =
     selectedSession && inspectedLinkedAction?.sessionId === selectedSession.id

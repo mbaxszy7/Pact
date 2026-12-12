@@ -1019,7 +1019,7 @@ export class ConversationProjectionController {
 
   setActivityReading(runId: string, reading: boolean, segmentOrdinal = 0, automatic = false): void {
     const current = this.window
-    if (!current || !this.visible) return
+    if (!current || ((reading || automatic) && !this.visible)) return
     const key = activitySegmentKey(runId, segmentOrdinal)
     const existing = current.activitySegments[key]
     if (!reading && !automatic && !existing) return
