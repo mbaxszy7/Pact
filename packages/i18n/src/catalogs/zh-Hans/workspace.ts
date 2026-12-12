@@ -23,12 +23,19 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'workspace.ready.new_session': '新建会话',
   'workspace.loading_projects': '正在加载项目',
 
-  // Conversation error boundary
+  // Conversation, panel, and root error boundaries
   'workspace.error_boundary.title': '无法显示此对话',
   'workspace.error_boundary.desc_locked': '该视图持续出错，你可以切换到其他会话或重新加载应用。',
   'workspace.error_boundary.desc_retryable': '你的草稿仍已保留。',
   'workspace.error_boundary.reload_app': '重新加载应用',
   'workspace.error_boundary.reload_hint': '重新加载可能会丢失尚未发送的内容。',
+  'workspace.panel_error_boundary.title': '无法显示此面板',
+  'workspace.panel_error_boundary.desc_retryable': '该面板暂时出现异常，主对话与草稿不受影响。',
+  'workspace.panel_error_boundary.desc_locked': '该面板持续出错，你可以关闭面板或重新加载应用。',
+  'workspace.panel_error_boundary.close_panel': '关闭面板',
+  'workspace.root_error_boundary.title': '应用窗口暂时无法显示',
+  'workspace.root_error_boundary.desc':
+    '界面遇到意外错误。重新加载窗口即可恢复，你的历史对话与记录已安全保存。',
 
   // WorkspaceShell chrome
   'workspace.shell.workspace_aria': '工作区',

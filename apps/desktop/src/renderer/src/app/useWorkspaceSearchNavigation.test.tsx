@@ -163,6 +163,7 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
     })
     const panels = {
       clearContextPanels: vi.fn<WorkspacePanelsFlow['clearContextPanels']>(),
+      clearInspectionTargets: vi.fn<WorkspacePanelsFlow['clearInspectionTargets']>(),
       dismissInspectorForMainFocus: vi.fn<WorkspacePanelsFlow['dismissInspectorForMainFocus']>(),
       setMessageNavigation: vi.fn<WorkspacePanelsFlow['setMessageNavigation']>(),
       navigateMainMessageTarget: vi.fn<WorkspacePanelsFlow['navigateMainMessageTarget']>(),
@@ -1602,5 +1603,94 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
     })
     expect(result.current.messageNavigation).toBeUndefined()
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 })
+  })
+
+  it('clears specialist/worktree inspection targets on same-session file, plan, and Side Chat search hits without closing plan overlay on plan hits', async () => {
+    // 1. Same-session file search hit invokes clearInspectionTargets before opening project file.
+    const navFile = setupNavigation({ selectedSessionId: ROOT_A })
+    act(() => {
+      navFile.handleSelect({
+        id: 'file:src/app.ts',
+        kind: 'file',
+        title: 'src/app.ts',
+        snippet: 'src/app.ts',
+        projectId: PROJECT_ID,
+        filePath: 'src/app.ts',
+      })
+    })
+    expect(navFile.panels.clearInspectionTargets).toHaveBeenCalledTimes(1)
+    expect(navFile.panels.openProjectFile).toHaveBeenCalledWith({ path: 'src/app.ts' }, ROOT_A)
+
+    // 2. Same-parent Side Chat search hit invokes clearInspectionTargets alongside clearContextPanels.
+    const rootSession = makeSession({ id: ROOT_A, title: 'Root A' })
+    const sideSession = makeSession({ id: SIDE_B, parentSessionId: ROOT_A, title: 'Side B' })
+    const navSide = setupNavigation({
+      selectedSessionId: ROOT_A,
+      catalogSessions: [rootSession],
+      resolveNativeSession: async () => ({
+        ok: true,
+        value: { kind: 'change', revision: 2, session: rootSession, resolvedSideChat: sideSession },
+      }),
+    })
+    act(() => {
+      navSide.handleSelect({
+        id: `session:${SIDE_B}`,
+        kind: 'session',
+        title: 'Side B',
+        snippet: 'Side B',
+        projectId: PROJECT_ID,
+        sessionId: SIDE_B,
+        parentSessionId: ROOT_A,
+      })
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(navSide.panels.clearInspectionTargets).toHaveBeenCalledTimes(1)
+
+    // 3. Same-session plan hit calls dismissInspectorForMainFocus({ closePlanOverlay: false }):
+    //    useWorkspacePanels MUST bump inspectionResetToken while leaving overlayCloseToken unchanged.
+    type PanelsInput = Parameters<typeof useWorkspacePanels>[0]
+    const { result } = renderHook(() =>
+      useWorkspacePanels({
+        selectedSessionId: ROOT_A,
+        selectedSessionIdRef: { current: ROOT_A },
+        activeSideChatId: undefined,
+        previewBackToSideChatId: undefined,
+        workspaceChangesPanel: undefined,
+        setWorkspaceChangesPanel: vi.fn<PanelsInput['setWorkspaceChangesPanel']>(),
+        projectFileSessionId: undefined,
+        setProjectFileSessionId: vi.fn<PanelsInput['setProjectFileSessionId']>(),
+        inspectorNavigationEpochRef: { current: 1 },
+        onInspectorNavigate: vi.fn<() => void>(),
+        conversation: {
+          snapshot: undefined,
+          saveCommentDraft: vi.fn<PanelsInput['conversation']['saveCommentDraft']>(),
+        },
+        sideChatConversation: {
+          snapshot: undefined,
+          saveCommentDraft: vi.fn<PanelsInput['sideChatConversation']['saveCommentDraft']>(),
+        },
+        setSessionSettingsOpen: vi.fn<PanelsInput['setSessionSettingsOpen']>(),
+        setSessionSettingsEditorState: vi.fn<PanelsInput['setSessionSettingsEditorState']>(),
+        setSideChatsOpen: vi.fn<PanelsInput['setSideChatsOpen']>(),
+        setActiveSideChatId: vi.fn<PanelsInput['setActiveSideChatId']>(),
+        setPreviewBackToSideChatId: vi.fn<PanelsInput['setPreviewBackToSideChatId']>(),
+        maybeDiscardEmptySideChat: vi.fn<PanelsInput['maybeDiscardEmptySideChat']>(() => false),
+        openSideChatDetail: vi.fn<PanelsInput['openSideChatDetail']>(),
+        showToast: vi.fn<PanelsInput['showToast']>(),
+      }),
+    )
+    const initialOverlayToken = result.current.overlayCloseToken
+    const initialInspectionToken = result.current.inspectionResetToken
+    act(() => {
+      result.current.dismissInspectorForMainFocus({
+        clearMessageNavigation: false,
+        closePlanOverlay: false,
+      })
+    })
+    expect(result.current.overlayCloseToken).toBe(initialOverlayToken)
+    expect(result.current.inspectionResetToken).toBe(initialInspectionToken + 1)
   })
 })
