@@ -168,12 +168,14 @@ export function buildSpecialistTaskPrompt(input: {
         'Clarification protocol: If genuinely blocked on a scope ambiguity or product decision that cannot be verified from the workspace, finish your turn cleanly and append <pact_needs_lead>{"question":"...","needsUserDecision":false,"options":[{"label":"...","recommended":true}]}</pact_needs_lead> (set needsUserDecision:true only when human choice is required).',
       )
     }
-    lines.push(
-      'Outcome honesty: Do not claim completion if a required check, tool, or command was denied, blocked, or skipped. If blocked or only partially verified (and not emitting <pact_needs_lead>), append <pact_outcome status="blocked" reason="..."/> or <pact_outcome status="partial" reason="..."/> at the very end of your reply. Never emit both <pact_needs_lead> and <pact_outcome> in the same reply.',
-    )
   } else if (input.writeScope && input.writeScope.length > 0) {
     lines.push(`Suggested write scope (advisory): ${input.writeScope.join(', ')}`)
   }
+  lines.push(
+    input.turnWriteAccess === 'read_only'
+      ? 'Outcome protocol: When the requested goal is complete, no outcome tag is needed (even if an attempted command or permission was denied earlier, as long as you finished the goal through permitted means). Only if required deliverable items remain unfinished or you are blocked from completing the goal (and not emitting <pact_needs_lead>), append <pact_outcome status="partial" reason="..."/> or <pact_outcome status="blocked" reason="..."/> at the very end of your reply. Never emit both <pact_needs_lead> and <pact_outcome> in the same reply.'
+      : 'Outcome protocol: When the requested goal is complete, no outcome tag is needed (even if an earlier attempt was denied, as long as you finished the goal). Only if required deliverable items remain unfinished or you are blocked from completing the goal, append <pact_outcome status="partial" reason="..."/> or <pact_outcome status="blocked" reason="..."/> at the very end of your reply.',
+  )
   if (input.suggestedPaths.length > 0) {
     lines.push(`Suggested project paths: ${input.suggestedPaths.join(', ')}`)
   }
@@ -356,9 +358,9 @@ export function buildLeadResumePromptPayload(input: {
   const hasPartialChanges = Boolean(input.workspaceChanges && input.workspaceChanges.fileCount > 0)
   const resumeInstruction =
     resolutions.length > 1
-      ? `Your ${resolutions.length} parallel read-only specialist delegations (${resolutions.map((r) => `@${r.targetRoleSlug}:${r.status}`).join(', ')}) have converged. Inspect all untrusted delegationResolutions in Pact context (read any full reportRef via read_collaboration_source if needed), synthesize one concise, evidence-backed response for the user.`
+      ? `Your ${resolutions.length} parallel read-only specialist delegations (${resolutions.map((r) => `@${r.targetRoleSlug}:${r.status}`).join(', ')}) have converged. Inspect all untrusted delegationResolutions in Pact context (outcomeKind "done" means the specialist finished its reply and does not assert a verified clean Git audit; read any full reportRef via read_collaboration_source if needed), then synthesize one concise, evidence-backed response for the user.`
       : resolution.status === 'completed'
-        ? `Your delegated @${input.settledDelegation.targetRoleSlug} task finished. Inspect the untrusted delegation resolution and workspace changes in Pact context (read full reportRef via read_collaboration_source if needed), then continue or finalize your response to the user.`
+        ? `Your delegated @${input.settledDelegation.targetRoleSlug} task finished. Inspect the untrusted delegation resolution and workspace changes in Pact context (outcomeKind "done" means the specialist finished its reply and does not assert a verified clean Git audit; read full reportRef via read_collaboration_source if needed), then continue or finalize your response to the user.`
         : specialistStarted
           ? input.leadIsReadOnly
             ? `Your delegated @${input.settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context. Because Lead is in Read-only mode, do not attempt direct file edits—delegate to a different matching role if appropriate, or summarize the blocker and guide the user.`

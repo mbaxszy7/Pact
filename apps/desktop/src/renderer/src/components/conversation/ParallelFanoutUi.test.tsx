@@ -277,7 +277,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
           id: 'del-perf',
           targetRoleSlug: 'perf',
           status: 'completed',
-          outcomeKind: 'verified',
+          outcomeKind: 'done',
           goal: 'Check wait timeouts',
         }),
       },
@@ -321,8 +321,15 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
 
     expect(container.textContent).not.toContain('<pact_outcome')
     expect(container.textContent).toContain('python jk.py download-trace')
-    expect(container.textContent).toContain('Verified')
+    expect(container.textContent).toContain('Done')
+    expect(container.textContent).not.toContain('Verified')
     expect(container.textContent).toContain('Blocked')
+    expect(container.querySelector('[data-pact-fanout-row="run-perf"]')?.textContent).toContain(
+      'Done',
+    )
+    expect(container.querySelector('[data-pact-fanout-row="run-sec"]')?.textContent).toContain(
+      'Blocked',
+    )
     expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
       'docs/trace-cache.log',
     )
@@ -439,7 +446,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     expect(loadingView.container.textContent).toContain('Loading execution trace')
 
-    // S1-8: missing/legacy outcomeKind renders neutral "Done" rather than claiming "Verified".
+    // Neutral 'done' and missing/legacy outcomeKind both render neutral "Done" (never "Verified").
     cleanup()
     const legacyView = render(
       <LocaleProvider>
@@ -455,5 +462,21 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     expect(legacyView.container.textContent).toContain('Done')
     expect(legacyView.container.textContent).not.toContain('Verified')
+
+    cleanup()
+    const doneView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={{ ...message, content: 'Finished output with explicit done.' }}
+          delegation={{ ...delegation, outcomeKind: 'done' }}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(doneView.container.textContent).toContain('Done')
+    expect(doneView.container.textContent).not.toContain('Verified')
   })
 })

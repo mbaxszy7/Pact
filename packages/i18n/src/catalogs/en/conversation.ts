@@ -174,7 +174,6 @@ export const enConversationCatalog = {
   'conversation.fanout.expand': 'Details',
   'conversation.fanout.status.running': 'Running',
   'conversation.fanout.status.done': 'Done',
-  'conversation.fanout.status.verified': 'Verified',
   'conversation.fanout.status.partial': 'Partial',
   'conversation.fanout.status.blocked': 'Blocked',
   'conversation.fanout.status.needs_approval': 'Needs approval',

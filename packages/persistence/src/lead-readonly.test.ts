@@ -1424,7 +1424,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     planEnv.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: planDel.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Schema checked.',
     })
     planEnv.db.conversationRepository.pausePlanOnDelegationResumeFailure({
@@ -1501,7 +1501,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       histEnv.db.conversationRepository.settleDelegatedSpecialistRun({
         delegationId: del.delegationId,
         status: 'completed',
-        outcomeKind: idx === 0 ? 'blocked' : 'verified',
+        outcomeKind: idx === 0 ? 'blocked' : 'done',
         repoModifiedPaths: idx === 0 ? ['docs/leaked.log'] : undefined,
         resultSummary: `Summary ${idx}`,
       })
@@ -1785,7 +1785,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     r3Env.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: delA.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       expectedSpecialistRunId: specB.run.id,
       repoModifiedPaths: batch2Paths,
       repoModifiedTotalCount: 65,
@@ -1953,7 +1953,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     const replayWhilePending = r4Env.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: r4Del.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Premature replay',
       repoModifiedPaths: ['run2.txt'],
       repoModifiedPathHashes: hashesRun2,
@@ -2042,7 +2042,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     env1.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: d1.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'A ok',
     })
     env1.db.conversationRepository.pausePlanOnDelegationResumeFailure({
@@ -2133,7 +2133,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     env2.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: dp.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Constraints checked',
     })
     const resumed = env2.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2207,7 +2207,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     envArch.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: archEnq.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Report',
     })
     const archResumed = envArch.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2258,7 +2258,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     envStop.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: stopEnq.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Report',
     })
     const stopResumed = envStop.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2430,7 +2430,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     envBrk.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: bd1.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'A ok',
     })
     envBrk.db.conversationRepository.failRun(
@@ -2782,5 +2782,81 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(threeBatchIds.has(s1.run.id)).toBe(true)
     expect(threeBatchIds.has(s2.run.id)).toBe(true)
     expect(threeBatchIds.has(s3.run.id)).toBe(true)
+  })
+
+  it('normalizes legacy SQLite outcome_kind=verified to done across summary and record readers while preserving partial/done rows', async () => {
+    const env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead = beginLeadRun(env.db, env.sessionId, 'Legacy outcome check')
+    const dLegacy = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'legacy-verified-1',
+      roleSlug: 'advisor',
+      goal: 'Legacy verified row',
+      doneCriteria: 'Done',
+    })
+    const dPartial = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'legacy-partial-2',
+      roleSlug: 'advisor',
+      goal: 'Partial row',
+      doneCriteria: 'Done',
+    })
+    if (!dLegacy.ok || !dPartial.ok) throw new Error('expected delegations')
+    completeRun(env.db, env.sessionId, lead.id, 'claude', 'Dispatched.')
+    env.db.conversationRepository.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+    const s1 = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: dLegacy.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const s2 = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: dPartial.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!s1.ok || !s2.ok) throw new Error('expected specialist runs')
+    completeRun(env.db, env.sessionId, s1.run.id, 'codex', 'Checked.')
+    completeRun(env.db, env.sessionId, s2.run.id, 'codex', 'Partial.')
+    env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: dLegacy.delegationId,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Checked.',
+    })
+    env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: dPartial.delegationId,
+      status: 'completed',
+      outcomeKind: 'partial',
+      resultSummary: 'Partial.',
+    })
+
+    // Simulate pre-existing SQLite row written by older Pact build with outcome_kind = 'verified'.
+    env.db.drizzle.run(
+      sql`UPDATE role_delegations SET outcome_kind = 'verified' WHERE id = ${dLegacy.delegationId}`,
+    )
+
+    // Both full record reader (`toDelegationRecord`) and summary readers (`toDelegationSummary`) normalize 'verified' -> 'done'.
+    expect(env.db.conversationRepository.getRoleDelegation(dLegacy.delegationId)?.outcomeKind).toBe(
+      'done',
+    )
+    expect(
+      env.db.conversationRepository.getRoleDelegation(dPartial.delegationId)?.outcomeKind,
+    ).toBe('partial')
+    const summaries = env.db.conversationRepository.listDelegationsForSession(env.sessionId)
+    expect(summaries.find((item) => item.id === dLegacy.delegationId)?.outcomeKind).toBe('done')
+    expect(summaries.find((item) => item.id === dPartial.delegationId)?.outcomeKind).toBe('partial')
+
+    const page = env.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env.sessionId,
+    })
+    if (page.scope !== 'messages') throw new Error('expected messages page')
+    const pageCombined = [...(page.header.delegations ?? []), ...(page.pageDelegations ?? [])]
+    expect(pageCombined.find((item) => item.id === dLegacy.delegationId)?.outcomeKind).toBe('done')
+    expect(pageCombined.find((item) => item.id === dPartial.delegationId)?.outcomeKind).toBe(
+      'partial',
+    )
   })
 })

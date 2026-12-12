@@ -77,22 +77,59 @@ export class RunExecutor {
     return audit
   }
 
+  private recordReadOnlyAuditDiagnostic(
+    run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId'>,
+    stage: 'baseline' | 'final',
+    reason: string,
+    exitCode?: number,
+  ): void {
+    if (reason === 'snapshot_aborted') return
+    const safeReason = /^[a-z0-9_]{1,64}$/u.test(reason) ? reason : 'snapshot_failed'
+    recordDiagnostic({
+      operation: 'delegation',
+      phase: safeReason === 'snapshot_timeout_or_aborted' ? 'timeout' : 'failed',
+      level: 'warn',
+      scope: 'run',
+      delegationStage: 'readonly_audit',
+      readonlyAuditStage: stage,
+      readonlyAuditReason: safeReason,
+      sessionId: run.sessionId,
+      runId: run.id,
+      agentId: run.agentId,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+    })
+  }
+
   private async finalizeReadOnlyGitSnapshot(run: AgentRun): Promise<void> {
     const entry = this.readOnlyGitSnapshots.get(run.id)
     if (!entry) return
     this.readOnlyGitSnapshots.delete(run.id)
     if (this.core.disposed) return
+    const baselineUnavailable = entry.baseline.status === 'unavailable'
     let audit: ReadOnlyGitAuditOutcome
     if (entry.baseline.status === 'unavailable') {
-      audit = { status: 'unavailable', reason: entry.baseline.reason, stage: 'baseline' }
+      audit = {
+        status: 'unavailable',
+        reason: entry.baseline.reason,
+        stage: 'baseline',
+        ...(entry.baseline.exitCode !== undefined ? { exitCode: entry.baseline.exitCode } : {}),
+      }
     } else {
       const after = await captureReadOnlyGitSnapshot(entry.cwd).catch(
-        (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+        (): ReadOnlyGitSnapshotResult => ({
+          status: 'unavailable',
+          reason: 'snapshot_failed',
+        }),
       )
       if (this.core.disposed) return
       audit =
         after.status === 'unavailable'
-          ? { status: 'unavailable', reason: after.reason, stage: 'final' }
+          ? {
+              status: 'unavailable',
+              reason: after.reason,
+              stage: 'final',
+              ...(after.exitCode !== undefined ? { exitCode: after.exitCode } : {}),
+            }
           : diffReadOnlyGitSnapshots(entry.baseline.snapshot, after.snapshot)
     }
     if (audit.status === 'clean') {
@@ -116,6 +153,16 @@ export class RunExecutor {
         if (cleanPatch && !this.core.disposed) this.core.publish(cleanPatch)
         return
       }
+    }
+    if (audit.status === 'unavailable' && !baselineUnavailable) {
+      this.recordReadOnlyAuditDiagnostic(run, audit.stage, audit.reason, audit.exitCode)
+    } else if (audit.status === 'modified' && audit.diff.auditGapReason) {
+      this.recordReadOnlyAuditDiagnostic(
+        run,
+        'final',
+        audit.diff.auditGapReason,
+        audit.diff.auditGapExitCode,
+      )
     }
     // Always persist the terminal audit result durably BEFORE handing off in memory so
     // workspaceChanges.finish() failures or Utility restarts never lose modified paths or
@@ -1000,9 +1047,6 @@ export class RunExecutor {
       owner.sourceReader?.retire()
       this.core.recovery.clearBackgroundStop(owner)
       this.core.nativeObservations.delete(run.id)
-      if (!run.delegationId) {
-        this.core.clearRunPermissionDeniedCount(run.id)
-      }
       void this.finalizeWorkspaceChanges(run.id).then(
         () => {
           if (this.core.disposed) {
@@ -1829,24 +1873,8 @@ export class RunExecutor {
                 },
         },
         interactions: {
-          requestPermission: async (request, ioSignal) => {
-            const decision = await this.core.interactions.requestNativePermission(
-              interactionOwner(),
-              request,
-              ioSignal,
-            )
-            const chosen = request.actions?.find((action) => action.id === decision)
-            if (
-              decision === 'decline' ||
-              decision === 'cancel' ||
-              decision === 'deny' ||
-              chosen?.kind === 'decline' ||
-              chosen?.kind === 'cancel'
-            ) {
-              this.core.recordRunPermissionDenied(run.id)
-            }
-            return decision
-          },
+          requestPermission: (request, ioSignal) =>
+            this.core.interactions.requestNativePermission(interactionOwner(), request, ioSignal),
           requestUserInput: (request, ioSignal) =>
             this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
         },
@@ -1935,7 +1963,10 @@ export class RunExecutor {
         !this.readOnlyGitSnapshots.has(run.id)
       ) {
         const baseline = await captureReadOnlyGitSnapshot(cwd, signal).catch(
-          (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+          (): ReadOnlyGitSnapshotResult => ({
+            status: 'unavailable',
+            reason: 'snapshot_failed',
+          }),
         )
         if (this.ownsExecution(execution, run.id) && !this.core.disposed) {
           this.core.conversations.recordReadOnlyGitAuditRequired({
@@ -1944,6 +1975,7 @@ export class RunExecutor {
             delegationId: run.delegationId ?? undefined,
           })
           if (baseline.status === 'unavailable') {
+            this.recordReadOnlyAuditDiagnostic(run, 'baseline', baseline.reason, baseline.exitCode)
             const baselinePatch = this.core.conversations.recordReadOnlyGitAuditResult({
               sessionId: run.sessionId,
               runId: run.id,

@@ -1263,7 +1263,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(leadTurns).toBe(2)
   }, 15_000)
 
-  it('M2: inherits session permissionMode for non-frozen roleReadOnly, detects Layer 3 Git dirty changes, and settles honest outcomeKind (tag + permissionDenied fallback)', async () => {
+  it('M2: inherits session permissionMode for non-frozen roleReadOnly, detects Layer 3 Git dirty changes, and settles explicit-tag-only outcomeKind (done/partial/blocked)', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -1272,6 +1272,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       extraRoles: [
         makeRole({ slug: 'triage', agentId: 'claude', capability: 'read_only', position: 2 }),
         makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+        makeRole({ slug: 'auditor', agentId: 'codex', capability: 'read_only', position: 4 }),
       ],
     })
 
@@ -1292,6 +1293,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
               { roleSlug: 'advisor', goal: 'Check staging API', doneCriteria: 'Cite response' },
               { roleSlug: 'triage', goal: 'Inspect trace cache', doneCriteria: 'Summarize traces' },
               { roleSlug: 'perf', goal: 'Measure query timing', doneCriteria: 'Report timing' },
+              { roleSlug: 'auditor', goal: 'Check trace coverage', doneCriteria: 'List gaps' },
             ],
           }
         }
@@ -1318,7 +1320,14 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           answer: 'Traces inspected cleanly.',
         }
       }
-      // @perf declines a permission prompt -> permissionDeniedCount fallback classifies as 'partial'
+      if (input.roleSlug === 'auditor') {
+        return {
+          answer:
+            'Checked primary traces; secondary trace archive was truncated.\n<pact_outcome status="partial" reason="Secondary trace archive truncated"/>',
+        }
+      }
+      // @perf declines a permission prompt without an explicit <pact_outcome/> tag -> settles as
+      // neutral 'done' (never silently downgraded to 'partial') while still recording the denial fact.
       return {
         onStarted: async (runInput) => {
           const permPromise = runInput.host?.interactions?.requestPermission?.(
@@ -1354,7 +1363,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           )
           await permPromise
         },
-        answer: 'Command was declined so timing is incomplete.',
+        answer: 'Status: Partial\nCommand was declined, used cached metrics instead.',
       }
     }
 
@@ -1363,7 +1372,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(leadTurns).toBe(2)
 
     // Non-frozen custom read-only roles inherit 'full' permissionMode with strictFrozenReadOnly === false
-    expect(observedSpecialists).toHaveLength(3)
+    expect(observedSpecialists).toHaveLength(4)
     for (const s of observedSpecialists) {
       expect(s.permissionMode).toBe('full')
       expect(s.strictFrozenReadOnly).toBe(false)
@@ -1380,18 +1389,32 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const perfDel = f.db.conversationRepository.getRoleDelegation(
       delegations.find((d) => d.targetRoleSlug === 'perf')!.id,
     )!
+    const auditorDel = f.db.conversationRepository.getRoleDelegation(
+      delegations.find((d) => d.targetRoleSlug === 'auditor')!.id,
+    )!
     expect(advisorDel.outcomeKind).toBe('blocked')
     expect(advisorDel.resultSummary).not.toContain('<pact_outcome')
-    expect(triageDel.outcomeKind).toBe('verified')
+    expect(triageDel.outcomeKind).toBe('done')
     expect(triageDel.repoModifiedPaths).toContain('docs-trace-cache.log')
-    expect(perfDel.outcomeKind).toBe('partial')
+    expect(perfDel.outcomeKind).toBe('done')
+    expect(auditorDel.outcomeKind).toBe('partial')
+    expect(auditorDel.resultSummary).not.toContain('<pact_outcome')
+    // Permission denial fact remains durably recorded in journal even though outcomeKind stays 'done'.
+    expect(
+      f.db.conversationRepository.readPersistedRunAuditEvidence(perfDel.specialistRunId!)
+        .permissionDeniedCount,
+    ).toBe(1)
 
     // Verify Lead received outcomeKind + repoModifiedPaths in delegationResolutions
     expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'advisor')?.outcomeKind).toBe(
       'blocked',
     )
-    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'perf')?.outcomeKind).toBe('partial')
+    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'perf')?.outcomeKind).toBe('done')
+    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'auditor')?.outcomeKind).toBe(
+      'partial',
+    )
     const triageRes = resumeResolutions?.find((r) => r.targetRoleSlug === 'triage')
+    expect(triageRes?.outcomeKind).toBe('done')
     expect(triageRes?.repoModifiedPaths).toContain('docs-trace-cache.log')
     expect(triageRes?.repoModifiedCount).toBeGreaterThanOrEqual(1)
   }, 15_000)

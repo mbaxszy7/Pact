@@ -1138,24 +1138,23 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         'Need clarification.\n<pact_needs_lead>{"question":"Use staging?","needsUserDecision":false}</pact_needs_lead>\n<pact_outcome status="blocked" reason="ambiguous"/>',
       ),
     ).toEqual({ question: 'Use staging?', needsUserDecision: false })
+    // Module 1: explicit trailing <pact_outcome/> tag is the sole non-done signal; prose and
+    // permission denials settle as neutral 'done'.
     expect(
       classifySpecialistOutcome({
         tailText: 'Status: Blocked\nCould not reach staging.',
-        permissionDeniedCount: 0,
       }),
-    ).toEqual({ outcomeKind: 'blocked' })
+    ).toEqual({ outcomeKind: 'done' })
     expect(
       classifySpecialistOutcome({
         tailText: 'Status: Partial\nVerified unit tests only.',
-        permissionDeniedCount: 0,
       }),
-    ).toEqual({ outcomeKind: 'partial' })
+    ).toEqual({ outcomeKind: 'done' })
     expect(
       classifySpecialistOutcome({
         tailText: 'Completed with a declined shell command.',
-        permissionDeniedCount: 1,
       }),
-    ).toEqual({ outcomeKind: 'partial' })
+    ).toEqual({ outcomeKind: 'done' })
     expect(
       parseSpecialistOutcomeTag(
         'Checked logs.\n<pact_outcome status="blocked" reason="git status -> permission denied"/>',
@@ -1168,37 +1167,77 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ).toBe('Checked logs.')
     expect(
       classifySpecialistOutcome({
-        headText: 'Status: Blocked\nCould not reach staging.',
-        tailText: 'x'.repeat(9_000),
-        permissionDeniedCount: 0,
+        tailText:
+          'Checked logs.\n<pact_outcome status="blocked" reason="git status -> permission denied"/>',
       }),
-    ).toEqual({ outcomeKind: 'blocked' })
+    ).toEqual({ outcomeKind: 'blocked', reason: 'git status -> permission denied' })
     expect(
       classifySpecialistOutcome({
-        tailText: 'All verified with exact file citations.',
-        permissionDeniedCount: 0,
+        tailText:
+          'Verified unit tests only.\n<pact_outcome status="partial" reason="skipped e2e"/>',
       }),
-    ).toEqual({ outcomeKind: 'verified' })
+    ).toEqual({ outcomeKind: 'partial', reason: 'skipped e2e' })
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'All checked with exact file citations.',
+      }),
+    ).toEqual({ outcomeKind: 'done' })
 
-    // R6-A10: Status lines inside Markdown code fences must never override verified outcome.
+    // Markdown fences and quoted prose never override neutral 'done'.
     expect(
       classifySpecialistOutcome({
-        headText: [
-          'Verified service error formatting.',
+        tailText: [
+          'Checked service error formatting.',
           '```log',
           'Status: Blocked',
           '```',
           'All checks passed.',
         ].join('\n'),
-        permissionDeniedCount: 0,
       }),
-    ).toEqual({ outcomeKind: 'verified' })
+    ).toEqual({ outcomeKind: 'done' })
     expect(
       classifySpecialistOutcome({
-        headText: '~~~\nStatus: Partial\n~~~\nVerified cleanly.',
-        permissionDeniedCount: 0,
+        tailText: '~~~\nStatus: Partial\n~~~\nChecked cleanly.',
       }),
-    ).toEqual({ outcomeKind: 'verified' })
+    ).toEqual({ outcomeKind: 'done' })
+    // Legacy wire/prompt <pact_outcome status="verified"/> strips cleanly and normalizes to 'done'.
+    expect(stripSpecialistOutcomeTag('Checked.\n<pact_outcome status="verified"/>')).toBe(
+      'Checked.',
+    )
+    expect(
+      classifySpecialistOutcome({
+        tailText: 'Checked.\n<pact_outcome status="verified"/>',
+      }),
+    ).toEqual({ outcomeKind: 'done' })
+    // Cross-version wire normalization: legacy 'verified' -> 'done', unknown enum rejected.
+    const legacySummaryBase = {
+      id: uuid(690),
+      sessionId: uuid(691),
+      rootUserMessageId: uuid(692),
+      parentRunId: uuid(693),
+      turnSequenceOrdinal: 1,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Chief Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex' as const,
+      capability: 'read_only' as const,
+      turnWriteAccess: 'read_only' as const,
+      contextMode: 'clean_brief' as const,
+      goal: 'Check logs',
+      doneCriteria: 'Cite lines',
+      status: 'completed' as const,
+      createdAt: '2026-12-12T00:00:00.000Z',
+      updatedAt: '2026-12-12T00:00:00.000Z',
+    }
+    expect(
+      roleDelegationSummarySchema.parse({ ...legacySummaryBase, outcomeKind: 'verified' })
+        .outcomeKind,
+    ).toBe('done')
+    expect(
+      roleDelegationSummarySchema.safeParse({ ...legacySummaryBase, outcomeKind: 'invalid_state' })
+        .success,
+    ).toBe(false)
 
     // R6-A1: Shared confirmed-unstarted predicate treats null and undefined identically and
     // honors `settled` + `workflow_input_withheld` / `native_turn_not_started`.
@@ -1404,54 +1443,21 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     // S1-11: shared fitsLeadCompactRosterBudget agrees with adaptive compaction & schema validation.
     expect(fitsLeadCompactRosterBudget(adaptiveTeam)).toBe(true)
 
-    // S1-10 + R2-1A-9: Chinese/English Markdown-bold status lines and attribute-order tag parsing.
-    expect(classifySpecialistOutcome({ headText: '状态：受阻\n无法访问 staging 环境' })).toEqual({
-      outcomeKind: 'blocked',
+    // Module 1: prose/markdown status headings (EN/ZH) never misclassify as partial/blocked;
+    // attribute-order <pact_outcome/> tags remain supported and legacy 'verified' normalizes to 'done'.
+    expect(classifySpecialistOutcome({ tailText: '状态：受阻\n无法访问 staging 环境' })).toEqual({
+      outcomeKind: 'done',
     })
-    expect(classifySpecialistOutcome({ headText: '状态：部分完成，已完成日志排查' })).toEqual({
-      outcomeKind: 'partial',
-    })
-    expect(classifySpecialistOutcome({ headText: '状态：未验证（缺少只读凭据）' })).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(classifySpecialistOutcome({ headText: '**Status**: Blocked\nMissing creds' })).toEqual({
-      outcomeKind: 'blocked',
+    expect(classifySpecialistOutcome({ tailText: '状态：部分完成，已完成日志排查' })).toEqual({
+      outcomeKind: 'done',
     })
     expect(
-      classifySpecialistOutcome({ headText: '**Status:** **Blocked**\nMissing creds' }),
+      classifySpecialistOutcome({ tailText: '**Status:** **Blocked**\nMissing creds' }),
     ).toEqual({
-      outcomeKind: 'blocked',
+      outcomeKind: 'done',
     })
-    expect(
-      classifySpecialistOutcome({ headText: '**Status:** *Unverified*\nSkipped check' }),
-    ).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(classifySpecialistOutcome({ headText: '**状态**：受阻\n缺少只读凭据' })).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(
-      classifySpecialistOutcome({ headText: '**状态：** **部分完成**\n已完成部分检查' }),
-    ).toEqual({
-      outcomeKind: 'partial',
-    })
-    // R5-1B-5: unemphasized label followed by emphasized value + bullet prefix + snake_case negative
-    expect(classifySpecialistOutcome({ headText: '状态：**未验证**\n缺少凭据' })).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(classifySpecialistOutcome({ headText: '状态：__部分完成__\n已排查部分日志' })).toEqual({
-      outcomeKind: 'partial',
-    })
-    expect(classifySpecialistOutcome({ headText: 'Status:__Blocked__\nMissing token' })).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(
-      classifySpecialistOutcome({ headText: '* **Status:** **Blocked**\nMissing token' }),
-    ).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(classifySpecialistOutcome({ headText: 'Status: blocked_by_default' })).toEqual({
-      outcomeKind: 'verified',
+    expect(classifySpecialistOutcome({ tailText: 'UNFINISHED: None' })).toEqual({
+      outcomeKind: 'done',
     })
     expect(
       classifySpecialistOutcome({
@@ -1459,8 +1465,17 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
           'All checks passed.\n<pact_outcome reason="quoted status=\'blocked\' in prose" status="verified"/>',
       }),
     ).toEqual({
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       reason: "quoted status='blocked' in prose",
+    })
+    expect(
+      classifySpecialistOutcome({
+        tailText:
+          'Only checked trace A.\n<pact_outcome reason="trace B missing" status="partial"/>',
+      }),
+    ).toEqual({
+      outcomeKind: 'partial',
+      reason: 'trace B missing',
     })
 
     // delegation-brief page validates UTF-8 byte length <= 16 KiB (not UTF-16 code units)
@@ -1508,18 +1523,15 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }).success,
     ).toBe(false)
 
-    // R4-1B-6: paired underscore/asterisk Markdown emphasis matches identically while excluding identifiers.
-    expect(classifySpecialistOutcome({ headText: '__Status:__ __Blocked__\nMissing env' })).toEqual(
-      { outcomeKind: 'blocked' },
+    // Non-tag Markdown emphasis prose stays neutral 'done'.
+    expect(classifySpecialistOutcome({ tailText: '__Status:__ __Blocked__\nMissing env' })).toEqual(
+      { outcomeKind: 'done' },
     )
-    expect(classifySpecialistOutcome({ headText: 'Status: _Partial_ — only checked A' })).toEqual({
-      outcomeKind: 'partial',
+    expect(classifySpecialistOutcome({ tailText: 'Status: _Partial_ — only checked A' })).toEqual({
+      outcomeKind: 'done',
     })
-    expect(classifySpecialistOutcome({ headText: '__状态：__ __未验证__\n无法访问' })).toEqual({
-      outcomeKind: 'blocked',
-    })
-    expect(classifySpecialistOutcome({ headText: 'Status: blocked_by_default' })).toEqual({
-      outcomeKind: 'verified',
+    expect(classifySpecialistOutcome({ tailText: '__状态：__ __未验证__\n无法访问' })).toEqual({
+      outcomeKind: 'done',
     })
     // Advisory: preserve leading/trailing whitespace on valid filenames in repoModifiedPaths.
     const spacedSummary = buildBoundedDelegationSummary({

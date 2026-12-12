@@ -15,6 +15,7 @@ import {
   delegateRoleInputSchema,
   delegationClarificationSchema,
   deriveRolePersistence,
+  normalizeDelegationOutcomeKind,
   resolveLeadDelegationPolicy,
   writeApprovalGrantSchema,
   type CollaborationTask,
@@ -349,8 +350,10 @@ export function toDelegationSummary(row: RoleDelegationSummaryRow): RoleDelegati
     row.hasBriefFlag !== undefined
       ? Boolean(row.hasBriefFlag)
       : Boolean(row.brief && row.brief.trim().length > 0)
+  const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind)
   return buildBoundedDelegationSummary({
     ...row,
+    outcomeKind: normalizedOutcomeKind ?? null,
     ...(hasBrief ? { hasBrief: true } : {}),
     ...(evidence.count > 0
       ? { repoModifiedPaths: displayModifiedPaths, repoModifiedCount: evidence.count }
@@ -373,12 +376,13 @@ export function toDelegationRecord(
   const displayModifiedPaths = evidence.paths
     .slice(0, 32)
     .map((entry) => entry.slice(0, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS))
+  const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind) ?? null
   return {
     ...toDelegationSummary(row),
     goal: row.goal,
     doneCriteria: row.doneCriteria,
     brief: row.brief ?? null,
-    outcomeKind: row.outcomeKind ?? null,
+    outcomeKind: normalizedOutcomeKind,
     repoModifiedPaths: displayModifiedPaths,
     repoModifiedCount: evidence.count,
     ...(row.declineReason !== null ? { declineReason: row.declineReason } : {}),

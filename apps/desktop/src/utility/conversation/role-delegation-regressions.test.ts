@@ -1,7 +1,15 @@
 import { and, eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink as createSymlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -41,6 +49,14 @@ import {
   diffReadOnlyGitSnapshots,
 } from './coordinators/read-only-dirty-check.js'
 import { categorizeSuggestedPaths } from './coordinators/role-delegation-prompt.js'
+
+const findReadOnlySnapshotEntry = (
+  snap: Extract<
+    Awaited<ReturnType<typeof captureReadOnlyGitSnapshot>>,
+    { status: 'captured' }
+  >['snapshot'],
+  displayPath: string,
+) => [...snap.entries.entries()].find(([, entry]) => entry.displayPath === displayPath)
 
 interface TurnDirective {
   readonly delegate?: {
@@ -1036,7 +1052,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     f2.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enq2.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Done',
     })
     const resumed2 = f2.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -1151,7 +1167,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     f3.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enq3.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Done',
     })
     f3.db.conversationRepository.pausePlanOnDelegationResumeFailure({
@@ -1507,7 +1523,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     fBrk.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enqBrk.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Done',
     })
     // Pause with historical breaker text WITHOUT any in-memory breakerPauseSnapshots signature
@@ -1783,7 +1799,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     fBrk2.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enqBrk2.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Done',
     })
     fBrk2.db.conversationRepository.pausePlanOnDelegationResumeFailure({
@@ -1895,7 +1911,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     fRev.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enqRev.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Done',
     })
     const begun = fRev.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2151,7 +2167,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     fProj.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: projEnq.delegationId,
       status: 'completed',
-      outcomeKind: 'verified',
+      outcomeKind: 'done',
       resultSummary: 'Report',
     })
     const projResumed = fProj.db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2271,6 +2287,173 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       }
     } finally {
       await rm(r6Repo, { recursive: true, force: true })
+    }
+  })
+
+  it('Layer-3 Git audit hashes >256 KiB files, preserves >4 MiB audit gaps across add/delete/resize/small-edit, and budgets symlinks', async () => {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-l3-budget-')))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: repo })
+      execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: repo })
+      await writeFile(join(repo, 'base.txt'), 'init\n', 'utf8')
+      execFileSync('git', ['add', 'base.txt'], { cwd: repo })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+
+      // 1. >256 KiB (300 KiB) untracked dirty file hashes cleanly and catches same-size/same-mtime rewrite.
+      const mediumFile = join(repo, 'medium-300k.bin')
+      const fixedTime = new Date('2026-06-01T00:00:00.000Z')
+      await writeFile(mediumFile, Buffer.alloc(300 * 1024, 0x41))
+      await utimes(mediumFile, fixedTime, fixedTime)
+      const medBefore = await captureReadOnlyGitSnapshot(repo)
+      expect(medBefore.status).toBe('captured')
+      if (medBefore.status !== 'captured') throw new Error('expected medBefore captured')
+      expect(
+        findReadOnlySnapshotEntry(medBefore.snapshot, 'medium-300k.bin')?.[1].digestCoverage,
+      ).toBe('hashed')
+
+      const medUnchanged = await captureReadOnlyGitSnapshot(repo)
+      if (medUnchanged.status !== 'captured') throw new Error('expected medUnchanged captured')
+      expect(diffReadOnlyGitSnapshots(medBefore.snapshot, medUnchanged.snapshot)).toEqual({
+        status: 'clean',
+      })
+
+      await writeFile(mediumFile, Buffer.alloc(300 * 1024, 0x42))
+      await utimes(mediumFile, fixedTime, fixedTime)
+      const medAfter = await captureReadOnlyGitSnapshot(repo)
+      if (medAfter.status !== 'captured') throw new Error('expected medAfter captured')
+      const medDiff = diffReadOnlyGitSnapshots(medBefore.snapshot, medAfter.snapshot)
+      expect(medDiff.status).toBe('modified')
+      if (medDiff.status !== 'modified') throw new Error('expected modified medDiff')
+      expect(medDiff.diff.paths).toContain('medium-300k.bin')
+      expect(medDiff.diff.auditGapReason).toBeUndefined()
+      await rm(mediumFile)
+
+      // 2. >4 MiB file degrades to metadata_only and preserves auditGapReason across unchanged,
+      //    added, deleted, resized, and simultaneous small-file edits.
+      const cleanSnap = await captureReadOnlyGitSnapshot(repo)
+      if (cleanSnap.status !== 'captured') throw new Error('expected cleanSnap')
+
+      const hugeFile = join(repo, 'huge-5m.bin')
+      await writeFile(hugeFile, Buffer.alloc(4 * 1024 * 1024 + 64, 0x55))
+      const withHugeBefore = await captureReadOnlyGitSnapshot(repo)
+      if (withHugeBefore.status !== 'captured') throw new Error('expected withHugeBefore')
+      expect(
+        findReadOnlySnapshotEntry(withHugeBefore.snapshot, 'huge-5m.bin')?.[1].digestCoverage,
+      ).toBe('metadata_only')
+
+      // 2a. Newly added >4 MiB file -> modified + auditGapReason
+      const addHugeDiff = diffReadOnlyGitSnapshots(cleanSnap.snapshot, withHugeBefore.snapshot)
+      expect(addHugeDiff.status).toBe('modified')
+      if (addHugeDiff.status !== 'modified') throw new Error('expected modified addHugeDiff')
+      expect(addHugeDiff.diff.paths).toContain('huge-5m.bin')
+      expect(addHugeDiff.diff.auditGapReason).toBe('dirty_file_read_budget_exceeded')
+
+      // 2b. Unchanged >4 MiB file -> unavailable (never false clean!)
+      const withHugeSame = await captureReadOnlyGitSnapshot(repo)
+      if (withHugeSame.status !== 'captured') throw new Error('expected withHugeSame')
+      expect(diffReadOnlyGitSnapshots(withHugeBefore.snapshot, withHugeSame.snapshot)).toEqual({
+        status: 'unavailable',
+        reason: 'dirty_file_read_budget_exceeded',
+        stage: 'final',
+      })
+
+      // 2c. Simultaneous small-file edit alongside untouched >4 MiB file -> modified + auditGapReason
+      await writeFile(join(repo, 'small-edit.txt'), 'edited\n', 'utf8')
+      const withHugeAndSmall = await captureReadOnlyGitSnapshot(repo)
+      if (withHugeAndSmall.status !== 'captured') throw new Error('expected withHugeAndSmall')
+      const smallAndHugeDiff = diffReadOnlyGitSnapshots(
+        withHugeBefore.snapshot,
+        withHugeAndSmall.snapshot,
+      )
+      expect(smallAndHugeDiff.status).toBe('modified')
+      if (smallAndHugeDiff.status !== 'modified') throw new Error('expected smallAndHugeDiff')
+      expect(smallAndHugeDiff.diff.paths).toContain('small-edit.txt')
+      expect(smallAndHugeDiff.diff.auditGapReason).toBe('dirty_file_read_budget_exceeded')
+      await rm(join(repo, 'small-edit.txt'))
+
+      // 2d. Resized >4 MiB file -> modified + auditGapReason
+      await writeFile(hugeFile, Buffer.alloc(4 * 1024 * 1024 + 128, 0x56))
+      const withHugeResized = await captureReadOnlyGitSnapshot(repo)
+      if (withHugeResized.status !== 'captured') throw new Error('expected withHugeResized')
+      const resizedDiff = diffReadOnlyGitSnapshots(
+        withHugeBefore.snapshot,
+        withHugeResized.snapshot,
+      )
+      expect(resizedDiff.status).toBe('modified')
+      if (resizedDiff.status !== 'modified') throw new Error('expected resizedDiff')
+      expect(resizedDiff.diff.paths).toContain('huge-5m.bin')
+      expect(resizedDiff.diff.auditGapReason).toBe('dirty_file_read_budget_exceeded')
+
+      // 2e. Deleted >4 MiB file -> modified + auditGapReason
+      await rm(hugeFile)
+      const afterHugeDeleted = await captureReadOnlyGitSnapshot(repo)
+      if (afterHugeDeleted.status !== 'captured') throw new Error('expected afterHugeDeleted')
+      const deletedDiff = diffReadOnlyGitSnapshots(
+        withHugeResized.snapshot,
+        afterHugeDeleted.snapshot,
+      )
+      expect(deletedDiff.status).toBe('modified')
+      if (deletedDiff.status !== 'modified') throw new Error('expected deletedDiff')
+      expect(deletedDiff.diff.paths).toContain('huge-5m.bin')
+      expect(deletedDiff.diff.auditGapReason).toBe('dirty_file_read_budget_exceeded')
+
+      // 2f. Coverage transition hashed <-> metadata_only with identical metadataFingerprint -> unavailable (not false modified)
+      const [existingKey, existingBase] = findReadOnlySnapshotEntry(
+        withHugeBefore.snapshot,
+        'huge-5m.bin',
+      )!
+      const syntheticBefore = {
+        ...withHugeBefore.snapshot,
+        entries: new Map([
+          [
+            existingKey,
+            {
+              ...existingBase,
+              digestCoverage: 'hashed' as const,
+              contentDigest: 'f'.repeat(64),
+            },
+          ],
+        ]),
+      }
+      const syntheticAfter = {
+        ...withHugeBefore.snapshot,
+        entries: new Map([[existingKey, existingBase]]),
+      }
+      expect(diffReadOnlyGitSnapshots(syntheticBefore, syntheticAfter)).toEqual({
+        status: 'unavailable',
+        reason: 'dirty_file_read_budget_exceeded',
+        stage: 'final',
+      })
+
+      // 3. Symlink target hashing shares the 4 MiB total audit byte budget (POSIX).
+      const nearCapFile = join(repo, '00-near-cap.bin')
+      await writeFile(nearCapFile, Buffer.alloc(4 * 1024 * 1024 - 16, 0x33))
+      if (process.platform !== 'win32') {
+        const linkPath = join(repo, 'zz-budget-link')
+        await createSymlink(`target/${'a'.repeat(57)}`, linkPath)
+      }
+      const symSnap = await captureReadOnlyGitSnapshot(repo)
+      if (symSnap.status !== 'captured') throw new Error('expected symSnap captured')
+      expect(
+        findReadOnlySnapshotEntry(symSnap.snapshot, '00-near-cap.bin')?.[1].digestCoverage,
+      ).toBe('hashed')
+      expect(
+        process.platform === 'win32'
+          ? 'metadata_only'
+          : findReadOnlySnapshotEntry(symSnap.snapshot, 'zz-budget-link')?.[1].digestCoverage,
+      ).toBe('metadata_only')
+      expect(
+        process.platform === 'win32'
+          ? { status: 'unavailable', reason: 'dirty_file_read_budget_exceeded', stage: 'final' }
+          : diffReadOnlyGitSnapshots(symSnap.snapshot, symSnap.snapshot),
+      ).toEqual({
+        status: 'unavailable',
+        reason: 'dirty_file_read_budget_exceeded',
+        stage: 'final',
+      })
+    } finally {
+      await rm(repo, { recursive: true, force: true })
     }
   })
 })
