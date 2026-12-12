@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { closeRealWorkspace } from './real-harness.js'
@@ -36,15 +37,8 @@ async function seedSessions(fixture: RuntimeFixture, count: number): Promise<str
           createdAt: `2026-09-28T00:00:${String(index).padStart(2, '0')}.000Z`,
         },
         {
-          primaryAgentId: 'codex',
-          agents: {
-            claude: { model: null, effort: null },
-            codex: { model: null, effort: null },
-          },
-          maxDiscussionRounds: 6,
-          runningMessagePolicy: 'immediate_safe_point',
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
     }

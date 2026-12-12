@@ -1,149 +1,331 @@
-import { utilityProcess, type UtilityProcess } from 'electron'
-import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
-
-import type {
-  WorkspaceArchivePrepareInput,
-  WorkspaceArchiveOperationInput,
-  WorkspaceArchivePreview,
-  WorkspaceArchiveReceipt,
-  AppError,
-  CommentDraftRemoveInput,
-  CommentDraftSaveInput,
-  CommentSourceResolution,
-  ConversationGetInput,
-  ConversationInputWrite,
-  ConversationInputState,
-  ConversationPage,
-  ConversationPatch,
-  ConversationRetryInput,
-  ConversationSendInput,
-  ConversationStopInput,
-  ConversationQueueActionInput,
-  ConversationQueueReturnInput,
-  ConversationQueueEnabledInput,
-  NativeContextRebuildInput,
-  PeerProposalAcceptInput,
-  PeerProposalDismissInput,
-  DefaultSessionSettingsEditorState,
-  DefaultSessionSettingsSaveInput,
-  DefaultSessionSettingsState,
-  ProjectArchiveInput,
-  ProjectCatalogState,
-  ProjectDirectoryAddInput,
-  ProjectNameChange,
-  ProjectContext,
-  ProjectContextInput,
-  ProjectFile,
-  ProjectFileReadInput,
-  RpcResult,
-  RuntimeExecutablePathUpdate,
-  RuntimeHealth,
-  RuntimePreparation,
-  SessionArchiveInput,
-  SessionCatalogChange,
-  SessionCatalogPage,
-  SessionCatalogPageInput,
-  SessionCreateInput,
-  SessionForkInput,
-  SessionForkResult,
-  SessionCreationPrepareInput,
-  SessionMarkReadInput,
-  SessionRenameInput,
-  SessionSettingsEditorState,
-  SessionSettingsSaveResult,
-  SessionSettingsInput,
-  SessionSettingsSaveInput,
-  SessionPermissionSaveInput,
-  SessionSpeedSaveInput,
-  UtilityRequest,
-  UtilityResponse,
-  WorkspaceChangeFileReadInput,
-  WorkspaceChangeFilePreview,
-  WorkspaceChangesPage,
-  WorkspaceChangesReadInput,
-  WorkspaceChangesUndoInput,
-} from '@pact/contracts'
+import { app, type MessagePortMain } from 'electron'
+import { join } from 'node:path'
 
 import {
-  rpcResultSchema,
-  nativePresenceSnapshotSchema,
   nativeAttentionPageSchema,
-  sessionCatalogChangeSchema,
-  nativeSessionOpenedResultSchema,
   nativeJumpListSuppressionResultSchema,
-  nativeQuitPreparationSchema,
+  NATIVE_METADATA_TIMEOUT_MS,
+  nativePresenceSnapshotSchema,
   nativeQuitCancelledResultSchema,
+  nativeQuitPreparationSchema,
+  nativeSessionOpenedResultSchema,
+  sessionCatalogChangeSchema,
+  SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
+  WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
+  type RequestedAgentsInput,
+  type SessionDeleteConfirmInput,
+  type SessionDeletePrepareInput,
+  type SessionDeletePreview,
+  type SessionDeleteReceipt,
+  type CollaborationAction,
+  type CollaborationActionInput,
+  type RevokeDelegationPolicyInput,
+  type RoleDelegationRespondInput,
+  type CommentDraftRemoveInput,
+  type CommentDraftSaveInput,
+  type CommentSourceResolution,
+  type ConversationGetInput,
+  type ConversationImage,
+  type ConversationInputState,
+  type ConversationInputWrite,
+  type ConversationPage,
+  type ConversationPatch,
+  type ConversationQueueActionInput,
+  type ConversationQueueEnabledInput,
+  type ConversationQueueReturnInput,
+  type ConversationRetryInput,
+  type ConversationSendInput,
+  type ConversationStopInput,
+  type CreateSessionGroupInput,
+  type CreateSideChatInput,
+  type CreateSideChatReceipt,
+  type DefaultSessionSettingsEditorState,
+  type DefaultSessionSettingsSaveInput,
+  type DefaultSessionSettingsState,
+  type DiscardEmptySideChatInput,
+  type DiscardEmptySideChatResult,
+  type DissolveSessionGroupInput,
+  type ImageReadInput,
+  type ImageReadPart,
+  type ImageWriteInput,
+  type ImageWriteState,
+  type ListSideChatsInput,
+  type ListSideChatsPage,
+  type LoopBreakerActionInput,
+  type LoopBreakerActionResult,
+  type LocatedSessionNavigation,
+  type LocateSessionNavigationInput,
+  type MoveSessionGroupInput,
+  type NativeAttentionPage,
+  type NativeAttentionReadInput,
+  type NativeContextRebuildInput,
+  type NativeInputRead,
+  type NativeInputRespond,
+  type NativeInteractionDetails,
+  type NativeJumpListSuppressionInput,
+  type NativePermissionRespondInput,
   type NativePresenceSnapshot,
   type NativePresenceVersion,
-  type NativeSessionRow,
-  type NativeAttentionReadInput,
-  type NativeAttentionPage,
-  type NativeSessionResolveInput,
-  type NativeSessionOpenInput,
-  type NativeJumpListSuppressionInput,
   type NativeQuitOperationInput,
-  type NativeQuitPreparation,
-  type NativeResultSchema,
-  NATIVE_METADATA_TIMEOUT_MS,
-  utilityEventSchema,
-  utilityResponseSchema,
-  utilityRequestSchema,
-  diagnosticPacketSchema,
-  runtimeStartupFailureAckSchema,
-  directoryFileOperationMessageSchema,
-  workspaceStorageRootSchema,
-  WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
+  type NativeSessionOpenInput,
+  type NativeSessionResolveInput,
+  type NativeSessionRow,
+  type ExternalEditorTargetRootInput,
+  type ExternalEditorTargetRootResult,
+  type PersistableExternalEditorId,
+  type PreferredEditorUpdateInput,
+  type ProjectArchiveInput,
+  type ProjectCatalogState,
+  type ProjectContext,
+  type ProjectContextInput,
+  type ProjectDirectoryAddInput,
+  type ProjectFile,
+  type ProjectFileReadInput,
+  type ProjectImage,
+  type ProjectImageReadInput,
+  type ProjectNameChange,
+  type ProjectScript,
+  type ProjectScriptDeleteInput,
+  type ProjectScriptDeleteResult,
+  type ProjectScriptPackageJsonPreviewInput,
+  type ProjectScriptPackageJsonPreviewResult,
+  type ProjectScriptReorderInput,
+  type ProjectScriptRunInput,
+  type ProjectScriptRunResult,
+  type ProjectScriptSaveInput,
+  type ProjectScriptsListInput,
+  type ProjectScriptsListResult,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsGetInput,
+  type ProjectSessionDefaultsResetInput,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsState,
+  type ProjectWorktreeListInput,
+  type ProjectWorktreeOverview,
+  type ProviderUsageCancelResult,
+  type ProviderUsageReadInput,
+  type ProviderUsageSnapshot,
+  type ProviderUsageUtilityCancelInput,
+  type ProviderUsageUtilityRefreshInput,
+  type ReadSideChatReceiptInput,
+  type ResolveLeadHandoffProposalInput,
+  type RpcResult,
+  type RuntimeExecutablePathUpdate,
+  type RuntimeHealth,
+  type RuntimePreparation,
+  type RuntimePreparationGetInput,
+  type SessionArchiveInput,
+  type SessionCatalogChange,
+  type SessionCatalogPage,
+  type SessionCatalogPageInput,
+  type SessionCheckpointRestoreAndForkInput,
+  type SessionCheckpointRestoreAndForkResult,
+  type SessionCheckpointRestoreInput,
+  type SessionCheckpointRestorePreview,
+  type SessionCheckpointRestorePreviewInput,
+  type SessionCheckpointRestoreResult,
+  type SessionCheckpointsList,
+  type SessionCheckpointsListInput,
+  type SessionCreateInput,
+  type SessionCreationPrepareInput,
+  type SessionCreationState,
+  type SessionCreationStateInput,
+  type SessionDiffFileReadInput,
+  type SessionDiffPage,
+  type SessionDiffReadInput,
+  type SessionForkInput,
+  type SessionForkResult,
+  type SessionGroupDetail,
+  type SessionGroupDetailInput,
+  type SessionGroupMutation,
+  type SessionGroupPage,
+  type SessionGroupPageInput,
+  type SessionMarkReadInput,
+  type SessionMembership,
+  type SessionMembershipInput,
+  type RuntimePreparationInvalidatedEvent,
+  type SessionCatalogPushEvent,
+  type SessionNotificationEvent,
+  type SessionUsageGetInput,
+  type SessionUsageSnapshot,
+  type SessionPage,
+  type SessionPageInput,
+  type SessionPermissionSaveInput,
+  type SessionPinInput,
+  type SessionRenameInput,
+  type SessionSettingsEditorState,
+  type SessionSettingsInput,
+  type SessionSettingsSaveInput,
+  type SessionSettingsSaveResult,
+  type SessionSidebarHiddenInput,
+  type SessionSpeedSaveInput,
+  type SessionWorktreeBindInput,
+  type SessionWorktreeMutationResult,
+  type SessionWorktreeRecreateInput,
+  type SetSessionGroupInput,
+  type SideChatSyncMainInput,
+  type SideChatSyncMainReceipt,
+  type SkillCatalogPage,
+  type SkillCatalogRead,
+  type SkillDocument,
+  type SkillDocumentRead,
+  type TerminalCloseInput,
+  type TerminalCloseResult,
+  type TerminalCreateInput,
+  type TerminalListInput,
+  type TerminalListResult,
+  type TerminalOutputEvent,
+  type TerminalPortRevokedEvent,
+  type TerminalResizeInput,
+  type TerminalResizeResult,
+  type TerminalSnapshotInput,
+  type TerminalSnapshotResult,
+  type TerminalStateEvent,
+  type TerminalSummary,
+  type TerminalTailReadInput,
+  type TerminalTailReadResult,
+  type TerminalVisibilityInput,
+  type TerminalVisibilityResult,
+  type TerminalWriteInput,
+  type TerminalWriteResult,
+  type UpdateSessionGroupInput,
+  type UtilityResponse,
+  type WorkingTreeDiffFileReadInput,
+  type WorkingTreeDiffPage,
+  type WorkingTreeDiffReadInput,
+  type WorkspaceArchiveOperationInput,
+  type WorkspaceArchivePrepareInput,
+  type WorkspaceArchivePreview,
+  type WorkspaceArchiveReceipt,
+  type WorkspaceChangeFilePreview,
+  type WorkspaceChangeFileReadInput,
+  type WorkspaceChangesPage,
+  type WorkspaceChangesReadInput,
+  type WorkspaceChangesUndoInput,
+  type WorkspaceFileSearchInput,
+  type WorkspaceFileSearchResult,
+  type WorkspaceSearchInput,
+  type WorkspaceSearchResult,
+  type WorktreeCommitInput,
+  type WorktreeCommitResult,
+  type WorktreeDeliveryInspectInput,
+  type WorktreeDeliveryStatus,
+  type WorktreeSquashMergeInput,
+  type WorktreeSquashMergeResult,
+  type WorktreeUndoMergeInput,
+  type WorktreeUndoMergeResult,
 } from '@pact/contracts'
 
-import type { DiagnosticLogs } from '../modules/diagnostics'
-
+import { HostReverseChannels } from './host-reverse-channels'
 import {
-  hasLogicalIpcFixtureNonce,
-  LogicalIpcTrafficCollector,
-  LogicalIpcWorkerTraffic,
-  logicalIpcTrafficSnapshot,
-} from '../../shared/logical-ipc-traffic'
-import { DirectoryFileOperations } from './directory-file-operations'
+  SessionOrganizationRecoveryState,
+  type SessionGroupMutationRequest,
+} from './session-organization-recovery'
+import { TrackedTerminalMirror } from './tracked-terminal-mirror'
+import {
+  UtilityTransportCore,
+  type NativeQuitPreparationAttempt,
+  type UtilityProcessStartOptions,
+  type UtilityRequestPayload,
+  type UtilityTransportResult,
+} from './transport-core'
 
-const REQUEST_TIMEOUT_MS = 2_000
-const STARTUP_TIMEOUT_MS = 10_000
-const RUNTIME_PREPARATION_TIMEOUT_MS = 12_000
-const DEFAULT_SESSION_SETTINGS_TIMEOUT_MS = 25_000
+export type { UtilityProcessStartOptions, UtilityRequestPayload, UtilityTransportResult }
+
+const RUNTIME_PREPARATION_TIMEOUT_MS = 30_000
+const CONVERSATION_PREPARATION_IPC_TIMEOUT_MS = 40_000
+// Send composes optional 15s advice with preparation (up to 38s for Antigravity) and transport margin.
+const CONVERSATION_SEND_TIMEOUT_MS = 15_000 + CONVERSATION_PREPARATION_IPC_TIMEOUT_MS
+// A sealed input may first use the existing bounded 10s complete body read.
+const CONVERSATION_SEND_BODY_READ_MS = 10_000
+const DEFAULT_SESSION_SETTINGS_TIMEOUT_MS = 45_000
+const PROVIDER_USAGE_REFRESH_TIMEOUT_MS = 40_000
+const SKILL_OPERATION_TIMEOUT_MS = 40_000
 const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
-const WORKSPACE_FILE_READ_TIMEOUT_MS = 15_000
-const diagnosticUuid = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/iu.test(value)
+const WORKSPACE_IPC_READ_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 5_000
+const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 10_000
+const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 45_000
+const WORKTREE_IPC_TIMEOUT_MS = SESSION_WORKTREE_OPERATION_TIMEOUT_MS + 10_000
 
-const DIRECTORY_REQUEST_LIMIT = 20
-
-export interface UtilityProcessStartOptions {
-  traffic?: LogicalIpcWorkerTraffic
-  databaseFile: string
-  migrationsFolder: string
-  workspaceStorageRoot?: string
-  simulateAppearanceWriteFailure?: boolean
-  onExit?: () => void
-  diagnostics?: Pick<DiagnosticLogs, 'identity' | 'record' | 'attachUtility' | 'acceptUtility'>
-  onStartupFailed?: (failure: import('@pact/contracts').RuntimeStartupFailure) => void
+const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
+  execute: CONVERSATION_SEND_TIMEOUT_MS,
+  review_plan: CONVERSATION_SEND_TIMEOUT_MS,
+  continue_plan_review: CONVERSATION_SEND_TIMEOUT_MS,
+  rebind_plan_reviewer: CONVERSATION_SEND_TIMEOUT_MS,
+  review_code: CONVERSATION_SEND_TIMEOUT_MS,
+  fix: CONVERSATION_SEND_TIMEOUT_MS,
+  resume: CONVERSATION_SEND_TIMEOUT_MS,
+  retry: CONVERSATION_SEND_TIMEOUT_MS,
+  recover_plan: CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
 }
 
-type WithoutRequestId<Request> = Request extends unknown ? Omit<Request, 'requestId'> : never
-
-export type UtilityRequestPayload = WithoutRequestId<UtilityRequest>
-
-export type UtilityTransportResult =
-  | { kind: 'response'; response: UtilityResponse }
-  | { kind: 'not-sent'; error: AppError }
-  | { kind: 'unknown-delivery'; error: AppError }
-
-export type NativeQuitPreparationAttempt =
-  | { kind: 'not-sent'; error: AppError }
-  | { kind: 'attempted'; result: RpcResult<NativeQuitPreparation> }
-
 export interface UtilityProcessClient {
+  readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
+  readWorkspaceChangeFile(
+    input: WorkspaceChangeFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  undoWorkspaceChanges(
+    input: WorkspaceChangesUndoInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>>
+  listSessionCheckpoints?(
+    input: SessionCheckpointsListInput,
+  ): Promise<RpcResult<SessionCheckpointsList>>
+  previewSessionCheckpointRestore?(
+    input: SessionCheckpointRestorePreviewInput,
+  ): Promise<RpcResult<SessionCheckpointRestorePreview>>
+  restoreSessionCheckpoint?(
+    input: SessionCheckpointRestoreInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionCheckpointRestoreResult>>
+  restoreAndForkSessionCheckpoint?(
+    input: SessionCheckpointRestoreAndForkInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
+  readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
+  readSessionDiffFile?(
+    input: SessionDiffFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  readWorkingTreeDiff?(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>>
+  readWorkingTreeDiffFile?(
+    input: WorkingTreeDiffFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
+  getPreferredEditor?(): Promise<RpcResult<PersistableExternalEditorId | null>>
+  setPreferredEditor?(
+    input: PreferredEditorUpdateInput,
+  ): Promise<RpcResult<PersistableExternalEditorId | null>>
+  resolveExternalEditorRoot?(
+    input: ExternalEditorTargetRootInput,
+  ): Promise<RpcResult<ExternalEditorTargetRootResult>>
+  listProjectWorktrees?(
+    input: ProjectWorktreeListInput,
+  ): Promise<RpcResult<ProjectWorktreeOverview>>
+  bindSessionWorktree?(
+    input: SessionWorktreeBindInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  recreateSessionWorktree?(
+    input: SessionWorktreeRecreateInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>>
+  inspectWorktreeDelivery?(
+    input: WorktreeDeliveryInspectInput,
+  ): Promise<RpcResult<WorktreeDeliveryStatus>>
+  commitWorktree?(
+    input: WorktreeCommitInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeCommitResult>>
+  squashMergeWorktree?(
+    input: WorktreeSquashMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeSquashMergeResult>>
+  undoWorktreeMerge?(
+    input: WorktreeUndoMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeUndoMergeResult>>
+
   getNativePresence(): Promise<RpcResult<NativePresenceSnapshot>>
   readNativeAttention(input: NativeAttentionReadInput): Promise<RpcResult<NativeAttentionPage>>
   resolveNativeSession(input: NativeSessionResolveInput): Promise<RpcResult<SessionCatalogChange>>
@@ -171,30 +353,34 @@ export interface UtilityProcessClient {
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>>
   saveSessionPermission(input: SessionPermissionSaveInput): Promise<RpcResult<SessionCatalogChange>>
   saveSessionSpeed(input: SessionSpeedSaveInput): Promise<RpcResult<SessionCatalogChange>>
-  readNativeInput(
-    input: import('@pact/contracts').NativeInputRead,
-  ): Promise<RpcResult<import('@pact/contracts').NativeInteractionDetails>>
-  respondNativeInput(
-    input: import('@pact/contracts').NativeInputRespond,
-  ): Promise<RpcResult<ConversationPatch>>
-  confirmNativeInputURL(
-    input: import('@pact/contracts').NativeInputRead,
-  ): Promise<RpcResult<ConversationPatch>>
+  readNativeInput(input: NativeInputRead): Promise<RpcResult<NativeInteractionDetails>>
+  respondNativeInput(input: NativeInputRespond): Promise<RpcResult<ConversationPatch>>
+  confirmNativeInputURL(input: NativeInputRead): Promise<RpcResult<ConversationPatch>>
   respondNativePermission(
-    input: import('@pact/contracts').NativePermissionRespondInput,
+    input: NativePermissionRespondInput,
   ): Promise<RpcResult<ConversationPatch>>
   start(options: UtilityProcessStartOptions): void
   /** Wait for this child to install its request handler; never restarts it. */
   waitUntilReady(): Promise<RpcResult<{ ready: true }>>
   getHealth(): Promise<RpcResult<RuntimeHealth>>
-  getRuntimePreparation(): Promise<RpcResult<RuntimePreparation>>
+  getRuntimePreparation(input?: RuntimePreparationGetInput): Promise<RpcResult<RuntimePreparation>>
   updateRuntimeExecutablePath(
     input: RuntimeExecutablePathUpdate,
   ): Promise<RpcResult<RuntimePreparation>>
-  getDefaultSessionSettingsEditorState(): Promise<RpcResult<DefaultSessionSettingsEditorState>>
+  getDefaultSessionSettingsEditorState(
+    requestedAgents?: RequestedAgentsInput,
+  ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
   saveDefaultSessionSettings(
     input: DefaultSessionSettingsSaveInput,
   ): Promise<RpcResult<DefaultSessionSettingsState>>
+  getProviderUsage(input: ProviderUsageReadInput): Promise<RpcResult<ProviderUsageSnapshot>>
+  refreshProviderUsage(
+    input: ProviderUsageUtilityRefreshInput,
+  ): Promise<RpcResult<ProviderUsageSnapshot>>
+  cancelProviderUsage(
+    input: ProviderUsageUtilityCancelInput,
+  ): Promise<RpcResult<ProviderUsageCancelResult>>
+  releaseProviderUsageOwner(ownerId: string): Promise<RpcResult<{ ready: true }>>
   getProjectCatalog(): Promise<RpcResult<ProjectCatalogState>>
   readProjectContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>>
   addProjectDirectory(input: ProjectDirectoryAddInput): Promise<RpcResult<ProjectCatalogState>>
@@ -202,6 +388,22 @@ export interface UtilityProcessClient {
   restoreProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>>
   renameProject(input: ProjectNameChange): Promise<RpcResult<ProjectNameChange>>
   getSessionCatalog(input: SessionCatalogPageInput): Promise<RpcResult<SessionCatalogPage>>
+  getSessionPage(input: SessionPageInput): Promise<RpcResult<SessionPage>>
+  getSessionGroups(input: SessionGroupPageInput): Promise<RpcResult<SessionGroupPage>>
+  getSessionGroup(input: SessionGroupDetailInput): Promise<RpcResult<SessionGroupDetail>>
+  getSessionMembership(input: SessionMembershipInput): Promise<RpcResult<SessionMembership>>
+  locateSessionNavigation(
+    input: LocateSessionNavigationInput,
+  ): Promise<RpcResult<LocatedSessionNavigation>>
+  recoverSessionOrganization(): Promise<RpcResult<{ ready: true }>>
+  getSessionCreationState(
+    input: SessionCreationStateInput,
+  ): Promise<RpcResult<SessionCreationState>>
+  createSessionGroup(input: CreateSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
+  updateSessionGroup(input: UpdateSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
+  moveSessionGroup(input: MoveSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
+  dissolveSessionGroup(input: DissolveSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
+  setSessionGroup(input: SetSessionGroupInput): Promise<RpcResult<SessionGroupMutation>>
   prepareSessionCreation(
     input: SessionCreationPrepareInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
@@ -210,35 +412,51 @@ export interface UtilityProcessClient {
   markSessionRead(input: SessionMarkReadInput): Promise<RpcResult<SessionCatalogChange>>
   archiveSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
   restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
+  prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
+  confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
+  setSessionSidebarHidden(
+    input: SessionSidebarHiddenInput,
+  ): Promise<RpcResult<SessionCatalogChange>>
+  setSessionPinned(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>>
+  getProjectSessionDefaultsEditorState(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>>
+  saveProjectSessionDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
+  resetProjectSessionDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>>
   getSessionSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>>
   saveSessionSettings(
     input: SessionSettingsSaveInput,
   ): Promise<RpcResult<SessionSettingsSaveResult>>
   cancelSkillCatalog(sessionId: string): Promise<RpcResult<{ ready: true }>>
   readSkillDocument(
-    input: import('@pact/contracts').SkillDocumentRead,
-  ): Promise<RpcResult<import('@pact/contracts').SkillDocument>>
+    input: SkillDocumentRead,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SkillDocument>>
   cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>>
-  readSkillCatalog(
-    input: import('@pact/contracts').SkillCatalogRead,
-  ): Promise<RpcResult<import('@pact/contracts').SkillCatalogPage>>
-  actOnCollaboration(
-    input: import('@pact/contracts').CollaborationActionInput,
+  readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>>
+  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
+  revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
+  resolveLeadHandoffProposal(
+    input: ResolveLeadHandoffProposalInput,
   ): Promise<RpcResult<ConversationPatch>>
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
+  getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
+  respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
   writeConversationImage(
-    input: import('@pact/contracts').ImageWriteInput,
+    input: ImageWriteInput,
     ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ImageWriteState>>
+  ): Promise<RpcResult<ImageWriteState>>
   chooseConversationImages(
     sessionId: string,
     paths: string[],
     ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ConversationImage[]>>
-  readConversationImage(
-    input: import('@pact/contracts').ImageReadInput,
-    ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ImageReadPart>>
+  ): Promise<RpcResult<ConversationImage[]>>
+  readConversationImage(input: ImageReadInput, ownerKey: string): Promise<RpcResult<ImageReadPart>>
   writeConversationInput(
     input: ConversationInputWrite,
     ownerKey: string,
@@ -264,13 +482,12 @@ export interface UtilityProcessClient {
   setConversationQueueEnabled(
     input: ConversationQueueEnabledInput,
   ): Promise<RpcResult<ConversationPatch>>
-  acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>>
-  dismissPeerProposal(input: PeerProposalDismissInput): Promise<RpcResult<ConversationPatch>>
   saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>>
   removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>>
   resolveCommentSource(
     sessionId: string,
     commentId: string,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CommentSourceResolution>>
   retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>>
   rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>>
@@ -278,13 +495,70 @@ export interface UtilityProcessClient {
     sessionIds: string[],
     timeoutMs?: number,
   ): Promise<RpcResult<{ ready: true }>>
+  createSideChat(input: CreateSideChatInput): Promise<RpcResult<CreateSideChatReceipt>>
+  readCreateSideChatReceipt(
+    input: ReadSideChatReceiptInput,
+  ): Promise<RpcResult<CreateSideChatReceipt | null>>
+  listSideChats(input: ListSideChatsInput): Promise<RpcResult<ListSideChatsPage>>
+  discardEmptySideChat(
+    input: DiscardEmptySideChatInput,
+  ): Promise<RpcResult<DiscardEmptySideChatResult>>
+  syncSideChatToMain(
+    input: SideChatSyncMainInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<SideChatSyncMainReceipt>>
+  readSyncSideChatReceipt(
+    input: ReadSideChatReceiptInput,
+  ): Promise<RpcResult<SideChatSyncMainReceipt | null>>
   subscribeConversation(listener: (patch: ConversationPatch, progress: boolean) => void): () => void
+  subscribeSessionNotifications?(listener: (event: SessionNotificationEvent) => void): () => void
+  subscribeSessionCatalogPush?(listener: (event: SessionCatalogPushEvent) => void): () => void
+  subscribeRuntimePreparationInvalidated?(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
-  readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
-  readWorkspaceChangeFile(
-    input: WorkspaceChangeFileReadInput,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
-  undoWorkspaceChanges(input: WorkspaceChangesUndoInput): Promise<RpcResult<ConversationPatch>>
+  readProjectImage(
+    input: ProjectImageReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ProjectImage>>
+  listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
+  createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
+  setTerminalVisibility(
+    input: TerminalVisibilityInput,
+  ): Promise<RpcResult<TerminalVisibilityResult>>
+  releaseProjectTerminalViews(projectId: string): Promise<RpcResult<{ released: true }>>
+  writeTerminal(input: TerminalWriteInput): Promise<RpcResult<TerminalWriteResult>>
+  resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>>
+  closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>>
+  readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>>
+  readTerminalTail?(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>>
+  listProjectScripts?(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>>
+  saveProjectScript?(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>>
+  deleteProjectScript?(
+    input: ProjectScriptDeleteInput,
+  ): Promise<RpcResult<ProjectScriptDeleteResult>>
+  reorderProjectScripts?(
+    input: ProjectScriptReorderInput,
+  ): Promise<RpcResult<ProjectScriptsListResult>>
+  previewPackageJsonScripts?(
+    input: ProjectScriptPackageJsonPreviewInput,
+  ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>>
+  runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
+  subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
+  subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
+  subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
+  subscribeUtilityExit?(listener: () => void): () => void
+  attachTerminalSubscriptionPort?(
+    input: { subscriptionId: string; terminalId: string },
+    port: MessagePortMain,
+  ): Promise<RpcResult<{ attached: true }>>
+  detachTerminalSubscriptionPort?(input: {
+    subscriptionId: string
+    terminalId: string
+    rendererRetained?: boolean | undefined
+  }): boolean
+  getTrackedTerminal?(terminalId: string): TerminalSummary | undefined
+  trackedOpenTerminalCount?(): number
   request(
     request: UtilityRequestPayload,
     expectedResponseType: UtilityResponse['type'],
@@ -292,124 +566,106 @@ export interface UtilityProcessClient {
   ): Promise<UtilityTransportResult>
   dispose(): void
   isRunning(): boolean
-  shutdown(): Promise<RpcResult<{ flushed: true }>>
-}
-
-interface InFlightRequest {
-  readonly child: UtilityProcess
-  readonly expectedResponseType: UtilityResponse['type']
-  readonly resolve: (result: UtilityTransportResult) => void
-  readonly timeout: ReturnType<typeof setTimeout>
-  sent: boolean
-  startedAt: number
-  diagnostic: import('@pact/contracts').DiagnosticEvent
+  shutdown(): Promise<
+    RpcResult<{
+      flushed: true
+      unconfirmedTerminals?: number | undefined
+    }>
+  >
+  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
+  searchWorkspaceFiles?(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>>
+  settlement(): Promise<void>
 }
 
 class ElectronUtilityProcessClient implements UtilityProcessClient {
-  async forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>> {
-    const result = await this.request(
-      { type: 'session.fork.request', input },
-      'session.fork.response',
-      input.action === 'prepare' ? 45_000 : 15_000,
-    )
-    if (result.kind !== 'response')
-      return {
-        ok: false,
-        error: {
-          ...result.error,
-          ...(result.kind === 'unknown-delivery' ? { code: 'UNCERTAIN' as const } : {}),
-        },
-      }
-    return result.response.type === 'session.fork.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected fork response.' } }
-  }
   private readonly utilityScriptPath = join(__dirname, 'utility/index.js')
-  private readonly directoryOperations = new DirectoryFileOperations(
-    join(dirname(this.utilityScriptPath), 'workspace-directory-worker.js'),
-  )
-  private readonly directoryRequests = new Map<
-    string,
-    { child: UtilityProcess; controller: AbortController }
-  >()
-  private shutdownTask: Promise<RpcResult<{ flushed: true }>> | undefined
-  private child: UtilityProcess | undefined
-  private readyChild: UtilityProcess | undefined
-  private startupDeadline: number | undefined
-  private startupWait:
-    | {
-        child: UtilityProcess
-        promise: Promise<RpcResult<{ ready: true }>>
-        resolve: (result: RpcResult<{ ready: true }>) => void
-        timeout: ReturnType<typeof setTimeout>
-      }
-    | undefined
-  private terminatingChild: UtilityProcess | undefined
-  private startupFailure: import('@pact/contracts').RuntimeStartupFailure | undefined
-  private startupFailureCallback: UtilityProcessStartOptions['onStartupFailed']
-  private diagnostics: UtilityProcessStartOptions['diagnostics']
-  private traffic: LogicalIpcTrafficCollector | undefined
-  private workerTraffic: LogicalIpcWorkerTraffic | undefined
-  private readonly inFlightRequests = new Map<string, InFlightRequest>()
-  private readonly conversationListeners = new Set<
-    (patch: ConversationPatch, progress: boolean) => void
-  >()
-  private readonly nativePresenceListeners = new Set<(version: NativePresenceVersion) => void>()
-  private readonly nativeQuitRecentListeners = new Set<
-    (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void
-  >()
+  private readonly reverseChannels = new HostReverseChannels(this.utilityScriptPath, app.isPackaged)
+  private readonly terminalMirror = new TrackedTerminalMirror()
+  private readonly organizationRecovery = new SessionOrganizationRecoveryState()
+  private readonly transport = new UtilityTransportCore({
+    utilityScriptPath: this.utilityScriptPath,
+    reverseChannels: this.reverseChannels,
+    terminalMirror: this.terminalMirror,
+  })
 
+  // ── Lifecycle & Raw Transport ───────────────────────────────────────────
+  start(options: UtilityProcessStartOptions): void {
+    this.transport.start(options)
+  }
+  waitUntilReady(): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.waitUntilReady()
+  }
+  getHealth(): Promise<RpcResult<RuntimeHealth>> {
+    return this.transport.getHealth()
+  }
+  request(
+    payload: UtilityRequestPayload,
+    expectedResponseType: UtilityResponse['type'],
+    timeoutMs?: number,
+  ): Promise<UtilityTransportResult> {
+    return this.transport.request(payload, expectedResponseType, timeoutMs)
+  }
+  isRunning(): boolean {
+    return this.transport.isRunning()
+  }
+  shutdown(): Promise<RpcResult<{ flushed: true; unconfirmedTerminals?: number | undefined }>> {
+    return this.transport.shutdown()
+  }
+  settlement(): Promise<void> {
+    return this.transport.settlement()
+  }
+  dispose(): void {
+    this.transport.dispose()
+  }
+
+  // ── Native Presence, Quit & Subscriptions ───────────────────────────────
   getNativePresence(): Promise<RpcResult<NativePresenceSnapshot>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-presence.read.request' },
       'native-presence.read.response',
       nativePresenceSnapshotSchema,
     )
   }
-
   readNativeAttention(input: NativeAttentionReadInput): Promise<RpcResult<NativeAttentionPage>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-attention.read.request', input },
       'native-attention.read.response',
       nativeAttentionPageSchema,
     )
   }
-
   resolveNativeSession(input: NativeSessionResolveInput): Promise<RpcResult<SessionCatalogChange>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-session.resolve.request', input },
       'native-session.resolve.response',
       sessionCatalogChangeSchema,
     )
   }
-
   recordNativeSessionOpened(input: NativeSessionOpenInput): Promise<RpcResult<{ recorded: true }>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-session.opened.request', input },
       'native-session.opened.response',
       nativeSessionOpenedResultSchema,
     )
   }
-
   updateNativeJumpListSuppression(
     input: NativeJumpListSuppressionInput,
   ): Promise<RpcResult<{ updated: true }>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-jump-list.suppression.request', input },
       'native-jump-list.suppression.response',
       nativeJumpListSuppressionResultSchema,
     )
   }
-
   async prepareNativeQuit(input: NativeQuitOperationInput): Promise<NativeQuitPreparationAttempt> {
-    if (!this.child || this.readyChild !== this.child)
+    if (!this.transport.isReady()) {
       return {
         kind: 'not-sent',
-        error: ElectronUtilityProcessClient.unavailable(
-          'Utility runtime is not ready to prepare exit.',
-        ),
+        error: UtilityTransportCore.unavailable('Pact background service is not ready to exit.'),
       }
-    const result = await this.request(
+    }
+    const result = await this.transport.request(
       { type: 'native-quit.prepare.request', input },
       'native-quit.prepare.response',
       NATIVE_METADATA_TIMEOUT_MS,
@@ -418,538 +674,413 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       ? result
       : {
           kind: 'attempted',
-          result: ElectronUtilityProcessClient.toNativeResult(
+          result: UtilityTransportCore.toNativeResult(
             result,
             'native-quit.prepare.response',
             nativeQuitPreparationSchema,
           ),
         }
   }
-
   cancelNativeQuit(
     input: NativeQuitOperationInput,
   ): Promise<RpcResult<{ operationId: string; cancelled: true }>> {
-    return this.nativeRequest(
+    return this.transport.callNative(
       { type: 'native-quit.cancel.request', input },
       'native-quit.cancel.response',
       nativeQuitCancelledResultSchema,
     )
   }
-
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {
-    this.nativePresenceListeners.add(listener)
-    return () => this.nativePresenceListeners.delete(listener)
+    return this.transport.subscribeNativePresence(listener)
   }
-
   subscribeNativeQuitRecent(
     listener: (version: NativePresenceVersion, sessions: NativeSessionRow[]) => void,
   ): () => void {
-    this.nativeQuitRecentListeners.add(listener)
-    return () => this.nativeQuitRecentListeners.delete(listener)
+    return this.transport.subscribeNativeQuitRecent(listener)
+  }
+  subscribeConversation(
+    listener: (patch: ConversationPatch, progress: boolean) => void,
+  ): () => void {
+    return this.transport.subscribeConversation(listener)
+  }
+  subscribeSessionNotifications(listener: (event: SessionNotificationEvent) => void): () => void {
+    return this.transport.subscribeSessionNotifications(listener)
+  }
+  subscribeSessionCatalogPush(listener: (event: SessionCatalogPushEvent) => void): () => void {
+    return this.transport.subscribeSessionCatalogPush(listener)
+  }
+  subscribeRuntimePreparationInvalidated(
+    listener: (event: RuntimePreparationInvalidatedEvent) => void,
+  ): () => void {
+    return this.transport.subscribeRuntimePreparationInvalidated(listener)
+  }
+  subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void {
+    return this.transport.subscribeTerminalOutput(listener)
+  }
+  subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void {
+    return this.transport.subscribeTerminalState(listener)
+  }
+  subscribeTerminalPortRevoked(listener: (event: TerminalPortRevokedEvent) => void): () => void {
+    return this.transport.subscribeTerminalPortRevoked(listener)
+  }
+  subscribeUtilityExit(listener: () => void): () => void {
+    return this.transport.subscribeUtilityExit(listener)
+  }
+  attachTerminalSubscriptionPort(
+    input: { subscriptionId: string; terminalId: string },
+    port: MessagePortMain,
+  ): Promise<RpcResult<{ attached: true }>> {
+    return this.transport.attachTerminalSubscriptionPort(input, port)
+  }
+  detachTerminalSubscriptionPort(input: {
+    subscriptionId: string
+    terminalId: string
+    rendererRetained?: boolean | undefined
+  }): boolean {
+    return this.transport.detachTerminalSubscriptionPort(input)
   }
 
-  private async nativeRequest<Value>(
-    payload: UtilityRequestPayload,
-    responseType: UtilityResponse['type'],
-    schema: NativeResultSchema<Value>,
-  ): Promise<RpcResult<Value>> {
-    const result = await this.request(payload, responseType, NATIVE_METADATA_TIMEOUT_MS)
-    return ElectronUtilityProcessClient.toNativeResult(result, responseType, schema)
-  }
-
-  private static toNativeResult<Value>(
-    result: UtilityTransportResult,
-    responseType: UtilityResponse['type'],
-    schema: NativeResultSchema<Value>,
-  ): RpcResult<Value> {
-    if (result.kind !== 'response')
-      return {
-        ok: false,
-        error: {
-          ...result.error,
-          ...(result.kind === 'unknown-delivery' ? { code: 'UNCERTAIN' as const } : {}),
-        },
-      }
-    if (result.response.type !== responseType || !('result' in result.response))
-      return {
-        ok: false,
-        error: { code: 'INTERNAL', message: 'Invalid native metadata response.' },
-      }
-    const parsed = rpcResultSchema(schema).safeParse(result.response.result)
-    return parsed.success
-      ? parsed.data
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid native metadata response.' } }
-  }
-
-  start(options: UtilityProcessStartOptions): void {
-    if (this.child) return
-    if (options.databaseFile !== ':memory:' && !isAbsolute(options.databaseFile)) {
-      throw new TypeError('Runtime database path must be absolute or :memory:.')
-    }
-    if (!isAbsolute(options.migrationsFolder)) {
-      throw new TypeError('Runtime migrations folder must be absolute.')
-    }
-    if (options.workspaceStorageRoot && !isAbsolute(options.workspaceStorageRoot))
-      throw new TypeError('Workspace storage must be an absolute private path.')
-    if (options.workspaceStorageRoot) workspaceStorageRootSchema.parse(options.workspaceStorageRoot)
-
-    this.diagnostics = options.diagnostics
-    this.shutdownTask = undefined
-    this.terminatingChild = undefined
-    this.readyChild = undefined
-    this.startupDeadline = performance.now() + STARTUP_TIMEOUT_MS
-    this.startupFailure = undefined
-    this.startupFailureCallback = options.onStartupFailed
-    const startedChild = utilityProcess.fork(
-      this.utilityScriptPath,
-      [
-        options.databaseFile,
-        options.migrationsFolder,
-        options.simulateAppearanceWriteFailure ? '1' : '0',
-        options.workspaceStorageRoot ?? '',
-        options.diagnostics ? JSON.stringify(options.diagnostics.identity) : '',
-      ],
-      { serviceName: 'Pact Utility Process' },
-    )
-    if (options.traffic) {
-      this.workerTraffic = options.traffic
-      this.traffic = options.traffic.collector('main-utility')
-      this.directoryOperations.configureTraffic(options.traffic.collector('main-directory'))
-    }
-    if (this.traffic) this.traffic.advanceTransportEpoch()
-    else if (
-      hasLogicalIpcFixtureNonce(process.env) &&
-      process.env.PACT_E2E_ROOT &&
-      options.databaseFile !== ':memory:'
-    ) {
-      try {
-        if (realpathSync(dirname(options.databaseFile)) === realpathSync(process.env.PACT_E2E_ROOT))
-          this.traffic = new LogicalIpcTrafficCollector('main-utility', randomUUID())
-      } catch {
-        // An unproved measurement root stays disabled; absence leaves instrumentation disabled.
-      }
-    }
-
-    this.child = startedChild
-    this.diagnostics?.attachUtility(startedChild)
-    this.diagnostics?.record({
-      operation: 'utility',
-      phase: 'started',
-      ...(startedChild.pid ? { pid: startedChild.pid } : {}),
-    })
-    startedChild.on('message', (message) => this.receiveResponse(startedChild, message))
-    startedChild.on('exit', (code) => {
-      this.diagnostics?.record({
-        operation: 'utility',
-        phase: 'closed',
-        level: this.shutdownTask ? 'info' : 'error',
-        exitCode: code,
-      })
-      this.cancelDirectoryRequests(startedChild)
-      if (this.child !== startedChild) return
-      this.child = undefined
-      this.readyChild = undefined
-      this.startupDeadline = undefined
-      this.settleStartup(startedChild, {
-        ok: false,
-        error: ElectronUtilityProcessClient.unavailable(
-          'Utility runtime exited before startup completed.',
-        ),
-      })
-      this.failChildRequests(
-        startedChild,
-        this.startupFailureError() ??
-          ElectronUtilityProcessClient.unavailable(`Utility runtime exited with code ${code}.`),
-      )
-      options.onExit?.()
-    })
-  }
-
-  waitUntilReady(): Promise<RpcResult<{ ready: true }>> {
-    const startupError = this.startupFailureError()
-    if (startupError) return Promise.resolve({ ok: false, error: startupError })
-    const target = this.child
-    if (!target || this.terminatingChild || this.shutdownTask)
-      return Promise.resolve({
-        ok: false,
-        error: ElectronUtilityProcessClient.unavailable(
-          'Utility runtime is not available for startup.',
-        ),
-      })
-    if (this.readyChild === target) return Promise.resolve({ ok: true, value: { ready: true } })
-    if (this.startupWait?.child === target) return this.startupWait.promise
-
-    // The first wait includes fork/module loading. Only an explicit caller retry
-    // starts another bounded wait; timeout never releases or restarts the child.
-    this.startupDeadline ??= performance.now() + STARTUP_TIMEOUT_MS
-    const completion = Promise.withResolvers<RpcResult<{ ready: true }>>()
-    const timeout = setTimeout(
-      () => {
-        this.startupDeadline = undefined
-        this.settleStartup(target, {
-          ok: false,
-          error: { code: 'TIMEOUT', message: 'Pact local runtime startup timed out.' },
-        })
-      },
-      Math.max(0, this.startupDeadline - performance.now()),
-    )
-    this.startupWait = {
-      child: target,
-      promise: completion.promise,
-      resolve: completion.resolve,
-      timeout,
-    }
-    return completion.promise
-  }
-
-  private settleStartup(target: UtilityProcess, result: RpcResult<{ ready: true }>): void {
-    const waiting = this.startupWait
-    if (waiting?.child !== target) return
-    clearTimeout(waiting.timeout)
-    this.startupWait = undefined
-    waiting.resolve(result)
-  }
-
-  request(
-    payload: UtilityRequestPayload,
-    expectedResponseType: UtilityResponse['type'],
-    timeoutMs = REQUEST_TIMEOUT_MS,
-  ): Promise<UtilityTransportResult> {
-    const startupError = this.startupFailureError()
-    if (startupError) return Promise.resolve({ kind: 'not-sent', error: startupError })
-    if (
-      this.terminatingChild ||
-      (this.shutdownTask && payload.type !== 'runtime.shutdown.request')
-    ) {
-      return Promise.resolve({
-        kind: 'not-sent',
-        error: ElectronUtilityProcessClient.unavailable('Utility runtime is shutting down.'),
-      })
-    }
-    const target = this.child
-    if (!target) {
-      return Promise.resolve({
-        kind: 'not-sent',
-        error: ElectronUtilityProcessClient.unavailable('Utility runtime is not running.'),
-      })
-    }
-
-    const requestId = randomUUID()
-    return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        const request = this.inFlightRequests.get(requestId)
-        if (request) {
-          this.finishRequest(
-            requestId,
-            ElectronUtilityProcessClient.requestFailure(
-              request,
-              ElectronUtilityProcessClient.timeoutError(),
-            ),
-          )
-        }
-      }, timeoutMs)
-      const request: InFlightRequest = {
-        child: target,
-        expectedResponseType,
-        resolve,
-        timeout,
-        sent: false,
-        startedAt: Date.now(),
-        diagnostic: this.requestDiagnostic(payload, requestId),
-      }
-      this.inFlightRequests.set(requestId, request)
-      this.diagnostics?.record(request.diagnostic)
-
-      try {
-        const packet = { ...payload, requestId }
-        target.postMessage(packet)
-        request.sent = true
-        const traffic = this.traffic
-        if (traffic) {
-          try {
-            const observed = utilityRequestSchema.safeParse(packet)
-            if (observed.success)
-              traffic.record(
-                'main-utility.request',
-                payload.type === 'runtime.health.request' ||
-                  payload.type === 'runtime.shutdown.request'
-                  ? 'control'
-                  : 'business',
-                packet,
-              )
-            else traffic.invalidate('unvalidated_message')
-          } catch {
-            traffic.invalidate('unvalidated_message')
-          }
-        }
-      } catch {
-        this.traffic?.invalidate('transport_error')
-        this.finishRequest(requestId, {
-          kind: 'not-sent',
-          error: ElectronUtilityProcessClient.unavailable(
-            'Utility runtime could not receive the request.',
-          ),
-        })
-      }
-    })
-  }
-
-  async getHealth(): Promise<RpcResult<RuntimeHealth>> {
-    const result = ElectronUtilityProcessClient.toHealthResult(
-      await this.request({ type: 'runtime.health.request' }, 'runtime.health.response'),
-    )
-    return result.ok && this.traffic
-      ? {
-          ok: true,
-          value: {
-            ...result.value,
-            ipcTraffic: logicalIpcTrafficSnapshot(this.traffic.snapshot(), [
-              ...(this.workerTraffic
-                ?.snapshots()
-                .filter((owner) => owner.owner !== 'main-utility') ?? []),
-              ...(result.value.ipcTraffic?.owners.filter((owner) =>
-                [
-                  'utility-markdown',
-                  'utility-image',
-                  'utility-native-json',
-                  'utility-native-fork',
-                ].includes(owner.owner),
-              ) ?? []),
-            ]),
-          },
-        }
-      : result
-  }
-
-  async getRuntimePreparation(): Promise<RpcResult<RuntimePreparation>> {
+  // ── Runtime Preparation, Default Settings & Provider Usage ──────────────
+  async getRuntimePreparation(
+    input?: RuntimePreparationGetInput,
+  ): Promise<RpcResult<RuntimePreparation>> {
     return ElectronUtilityProcessClient.toRuntimePreparationResult(
-      await this.request(
-        { type: 'runtime-preparation.get.request' },
+      await this.transport.request(
+        {
+          type: 'runtime-preparation.get.request',
+          ...(input !== undefined ? { input } : {}),
+        },
         'runtime-preparation.response',
         RUNTIME_PREPARATION_TIMEOUT_MS,
       ),
     )
   }
-
   async updateRuntimeExecutablePath(
     input: RuntimeExecutablePathUpdate,
   ): Promise<RpcResult<RuntimePreparation>> {
     return ElectronUtilityProcessClient.toRuntimePreparationResult(
-      await this.request(
+      await this.transport.request(
         { type: 'runtime-preparation.path.update.request', input },
         'runtime-preparation.response',
         RUNTIME_PREPARATION_TIMEOUT_MS,
       ),
     )
   }
-
-  async getDefaultSessionSettingsEditorState(): Promise<
-    RpcResult<DefaultSessionSettingsEditorState>
-  > {
-    return ElectronUtilityProcessClient.toDefaultSessionSettingsEditorStateResult(
-      await this.request(
-        { type: 'default-session-settings.get.request' },
-        'default-session-settings.get.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+  getDefaultSessionSettingsEditorState(
+    requestedAgents?: RequestedAgentsInput,
+  ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
+    return this.transport.callResult(
+      {
+        type: 'default-session-settings.get.request',
+        ...(requestedAgents ? { input: { requestedAgents } } : {}),
+      },
+      'default-session-settings.get.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected settings response.',
     )
   }
-
-  async saveDefaultSessionSettings(
+  saveDefaultSessionSettings(
     input: DefaultSessionSettingsSaveInput,
   ): Promise<RpcResult<DefaultSessionSettingsState>> {
-    return ElectronUtilityProcessClient.toDefaultSessionSaveResult(
-      await this.request(
-        { type: 'default-session-settings.save.request', input },
-        'default-session-settings.save.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+    return this.transport.callResult(
+      { type: 'default-session-settings.save.request', input },
+      'default-session-settings.save.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected save response.',
+    )
+  }
+  getProviderUsage(input: ProviderUsageReadInput): Promise<RpcResult<ProviderUsageSnapshot>> {
+    return this.transport.callResult(
+      { type: 'provider-usage.get.request', input },
+      'provider-usage.snapshot.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected usage response.',
+    )
+  }
+  refreshProviderUsage(
+    input: ProviderUsageUtilityRefreshInput,
+  ): Promise<RpcResult<ProviderUsageSnapshot>> {
+    return this.transport.callResult(
+      { type: 'provider-usage.refresh.request', input },
+      'provider-usage.snapshot.response',
+      PROVIDER_USAGE_REFRESH_TIMEOUT_MS,
+      'Unexpected usage refresh response.',
+    )
+  }
+  cancelProviderUsage(
+    input: ProviderUsageUtilityCancelInput,
+  ): Promise<RpcResult<ProviderUsageCancelResult>> {
+    return this.transport.callResult(
+      { type: 'provider-usage.cancel.request', input },
+      'provider-usage.cancel.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS + 1_000,
+      'Unexpected usage cancel response.',
+    )
+  }
+  releaseProviderUsageOwner(ownerId: string): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.callResult(
+      { type: 'provider-usage.release-owner.request', input: { ownerId } },
+      'provider-usage.release-owner.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS + 1_000,
+      'Unexpected usage cleanup response.',
     )
   }
 
-  async prepareWorkspaceArchive(
+  // ── Projects, Archive & Project Files ───────────────────────────────────
+  prepareWorkspaceArchive(
     input: WorkspaceArchivePrepareInput,
   ): Promise<RpcResult<WorkspaceArchivePreview>> {
-    const result = await this.request(
+    return this.transport.callResult(
       { type: 'workspace-archive.prepare.request', input },
       'workspace-archive.prepare.response',
-      5_000,
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid archive preview response.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-archive.prepare.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid archive preview response.' } }
   }
-
-  async readWorkspaceArchive(
+  readWorkspaceArchive(
     input: WorkspaceArchiveOperationInput,
   ): Promise<RpcResult<WorkspaceArchiveReceipt>> {
-    const result = await this.request(
+    return this.transport.callResult(
       { type: 'workspace-archive.read.request', input },
       'workspace-archive.receipt.response',
-      5_000,
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid archive receipt.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-archive.receipt.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid archive receipt.' } }
   }
-
-  async cancelWorkspaceArchive(
+  cancelWorkspaceArchive(
     input: WorkspaceArchiveOperationInput,
   ): Promise<RpcResult<WorkspaceArchiveReceipt>> {
-    const result = await this.request(
+    return this.transport.callResult(
       { type: 'workspace-archive.cancel.request', input },
       'workspace-archive.receipt.response',
-      5_000,
-    )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-archive.receipt.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid archive cancellation receipt.' } }
-  }
-
-  async getProjectCatalog(): Promise<RpcResult<ProjectCatalogState>> {
-    return ElectronUtilityProcessClient.toProjectCatalogResult(
-      await this.request(
-        { type: 'project-catalog.get.request' },
-        'project-catalog.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid archive cancellation receipt.',
     )
   }
-
-  async readProjectContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>> {
-    const result = await this.request(
+  getProjectCatalog(): Promise<RpcResult<ProjectCatalogState>> {
+    return this.transport.callResult(
+      { type: 'project-catalog.get.request' },
+      'project-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project response.',
+    )
+  }
+  readProjectContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>> {
+    return this.transport.callResult(
       { type: 'project-context.read.request', input },
       'project-context.read.response',
-      5_000,
-    )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'project-context.read.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid project context response.' } }
-  }
-
-  async addProjectDirectory(
-    input: ProjectDirectoryAddInput,
-  ): Promise<RpcResult<ProjectCatalogState>> {
-    return ElectronUtilityProcessClient.toProjectCatalogResult(
-      await this.request(
-        { type: 'project-catalog.add.request', input },
-        'project-catalog.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid project context response.',
     )
   }
-
-  async archiveProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>> {
-    const result = await this.request(
+  addProjectDirectory(input: ProjectDirectoryAddInput): Promise<RpcResult<ProjectCatalogState>> {
+    return this.transport.callResult(
+      { type: 'project-catalog.add.request', input },
+      'project-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project response.',
+    )
+  }
+  archiveProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>> {
+    return this.transport.callUncertain(
       { type: 'project-catalog.archive.request', input },
       'project-catalog.response',
       20_000,
-    )
-    if (result.kind === 'unknown-delivery')
-      return {
-        ok: false,
-        error: {
-          code: 'UNCERTAIN',
-          message: 'The archive result is unconfirmed. Check this operation before trying again.',
-        },
-      }
-    return ElectronUtilityProcessClient.toProjectCatalogResult(result)
-  }
-
-  async restoreProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>> {
-    return ElectronUtilityProcessClient.toProjectCatalogResult(
-      await this.request(
-        { type: 'project-catalog.restore.request', input },
-        'project-catalog.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+      'Unexpected project response.',
+      'The archive result is unconfirmed. Check this operation before trying again.',
     )
   }
-
-  async renameProject(input: ProjectNameChange): Promise<RpcResult<ProjectNameChange>> {
-    const result = await this.request(
+  restoreProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>> {
+    return this.transport.callResult(
+      { type: 'project-catalog.restore.request', input },
+      'project-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project response.',
+    )
+  }
+  renameProject(input: ProjectNameChange): Promise<RpcResult<ProjectNameChange>> {
+    return this.transport.callUncertain(
       { type: 'project-catalog.rename.request', input },
       'project-catalog.rename.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Project rename response.',
+      'Reload Projects to check whether the name was saved.',
     )
-    if (result.kind === 'unknown-delivery') {
-      return {
-        ok: false,
-        error: {
-          code: 'UNCERTAIN',
-          message: 'Reload Projects to check whether the name was saved.',
-        },
-      }
-    }
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'project-catalog.rename.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Project rename response.' } }
+  }
+  readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
+    return this.transport.callResult(
+      { type: 'project-file.read.request', input },
+      'project-file.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Project file response.',
+    )
+  }
+  readProjectImage(
+    input: ProjectImageReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ProjectImage>> {
+    return this.transport.callResult(
+      {
+        type: 'project-image.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'project-image.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Project image response.',
+    )
   }
 
+  // ── Session Catalog, Organization Recovery & Settings ───────────────────
   async getSessionCatalog(input: SessionCatalogPageInput): Promise<RpcResult<SessionCatalogPage>> {
     return ElectronUtilityProcessClient.toSessionCatalogPageResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session-catalog.get.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
-
-  async prepareSessionCreation(
+  getSessionPage(input: SessionPageInput): Promise<RpcResult<SessionPage>> {
+    return this.transport.callResult(
+      { type: 'session-page.get.request', input },
+      'session-page.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Session page.',
+    )
+  }
+  getSessionGroups(input: SessionGroupPageInput): Promise<RpcResult<SessionGroupPage>> {
+    return this.transport.callResult(
+      { type: 'session-groups.get.request', input },
+      'session-groups.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Session group page.',
+    )
+  }
+  async getSessionGroup(input: SessionGroupDetailInput): Promise<RpcResult<SessionGroupDetail>> {
+    const result = await this.transport.request(
+      { type: 'session-group.get.request', input },
+      'session-group.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    return this.organizationRecovery.verifySessionGroupDetail(input, result)
+  }
+  async getSessionMembership(input: SessionMembershipInput): Promise<RpcResult<SessionMembership>> {
+    const result = await this.transport.request(
+      { type: 'session-membership.get.request', input },
+      'session-membership.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    return this.organizationRecovery.verifySessionMembership(input, result)
+  }
+  locateSessionNavigation(
+    input: LocateSessionNavigationInput,
+  ): Promise<RpcResult<LocatedSessionNavigation>> {
+    return this.transport.callResult(
+      { type: 'session-navigation.locate.request', input },
+      'session-navigation.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Session location.',
+    )
+  }
+  async recoverSessionOrganization(): Promise<RpcResult<{ ready: true }>> {
+    if (this.transport.isRunning()) return this.transport.waitUntilReady()
+    if (
+      !this.organizationRecovery.hasPendingRecovery() ||
+      this.transport.hasShutdownTask() ||
+      !this.transport.hasRestartOptions()
+    ) {
+      return {
+        ok: false,
+        error: UtilityTransportCore.unavailable('Restart Pact to recover the local runtime.'),
+      }
+    }
+    // The exit handler alone clears the child. Consume pending recovery only after a new
+    // Utility child is actually started so transient teardown/fork failures stay retryable.
+    try {
+      if (!this.transport.restartWithSavedOptions()) {
+        return {
+          ok: false,
+          error: UtilityTransportCore.unavailable('Pact could not recover the local runtime.'),
+        }
+      }
+    } catch {
+      return {
+        ok: false,
+        error: UtilityTransportCore.unavailable('Pact could not recover the local runtime.'),
+      }
+    }
+    this.organizationRecovery.consumePendingRecovery()
+    return this.transport.waitUntilReady()
+  }
+  async getSessionCreationState(
+    input: SessionCreationStateInput,
+  ): Promise<RpcResult<SessionCreationState>> {
+    const result = await this.transport.request(
+      { type: 'session-creation.state.request', input },
+      'session-creation-state.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    return this.organizationRecovery.verifySessionCreationState(input, result)
+  }
+  createSessionGroup(input: CreateSessionGroupInput): Promise<RpcResult<SessionGroupMutation>> {
+    return this.sessionGroupMutation({ type: 'session-group.create.request', input })
+  }
+  updateSessionGroup(input: UpdateSessionGroupInput): Promise<RpcResult<SessionGroupMutation>> {
+    return this.sessionGroupMutation({ type: 'session-group.update.request', input })
+  }
+  moveSessionGroup(input: MoveSessionGroupInput): Promise<RpcResult<SessionGroupMutation>> {
+    return this.sessionGroupMutation({ type: 'session-group.move.request', input })
+  }
+  dissolveSessionGroup(input: DissolveSessionGroupInput): Promise<RpcResult<SessionGroupMutation>> {
+    return this.sessionGroupMutation({ type: 'session-group.dissolve.request', input })
+  }
+  setSessionGroup(input: SetSessionGroupInput): Promise<RpcResult<SessionGroupMutation>> {
+    return this.sessionGroupMutation({ type: 'session-group.set.request', input })
+  }
+  prepareSessionCreation(
     input: SessionCreationPrepareInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
-    return ElectronUtilityProcessClient.toSessionCreationResult(
-      await this.request(
-        { type: 'session-creation.prepare.request', input },
-        'session-creation.prepare.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+    return this.transport.callResult(
+      { type: 'session-creation.prepare.request', input },
+      'session-creation.prepare.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected Session response.',
     )
   }
-
   async createSession(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>> {
-    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
-        { type: 'session.create.request', input },
-        'session-catalog.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+    const result = await this.transport.request(
+      { type: 'session.create.request', input },
+      'session-catalog.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
     )
+    return this.organizationRecovery.verifyCreateSession(input, result)
   }
-
   async renameSession(input: SessionRenameInput): Promise<RpcResult<SessionCatalogChange>> {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session.rename.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
-
   async markSessionRead(input: SessionMarkReadInput): Promise<RpcResult<SessionCatalogChange>> {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session.mark-read.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
-
   async archiveSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>> {
-    const result = await this.request(
+    const result = await this.transport.request(
       { type: 'session.archive.request', input },
       'session-catalog.response',
-      20_000,
+      input.worktreeDisposition === 'remove' ? 45_000 : 20_000,
     )
-    if (result.kind === 'unknown-delivery')
+    if (result.kind === 'unknown-delivery') {
       return {
         ok: false,
         error: {
@@ -957,667 +1088,949 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
           message: 'The archive result is unconfirmed. Check this operation before trying again.',
         },
       }
+    }
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
   }
-
   async restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>> {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session.restore.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
-
-  async getSessionSettings(
-    input: SessionSettingsInput,
-  ): Promise<RpcResult<SessionSettingsEditorState>> {
-    return ElectronUtilityProcessClient.toSessionSettingsResult(
-      await this.request(
-        { type: 'session-settings.get.request', input },
-        'session-settings.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+  prepareDeleteSession(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>> {
+    return this.transport.callResult(
+      { type: 'session.delete.prepare.request', input },
+      'session.delete.prepare.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Invalid delete session preview response.',
     )
   }
-
-  async saveSessionSettings(
+  async confirmDeleteSession(
+    input: SessionDeleteConfirmInput,
+  ): Promise<RpcResult<SessionDeleteReceipt>> {
+    const result = await this.transport.request(
+      { type: 'session.delete.confirm.request', input },
+      'session.delete.confirm.response',
+      input.worktreeDisposition === 'remove' ? 45_000 : 20_000,
+    )
+    if (result.kind === 'unknown-delivery') {
+      return {
+        ok: false,
+        error: {
+          code: 'UNCERTAIN',
+          message:
+            'The deletion result could not be confirmed. Reload or check the sidebar before trying again.',
+        },
+      }
+    }
+    if (result.kind !== 'response') return { ok: false, error: result.error }
+    if (result.response.type !== 'session.delete.confirm.response') {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Invalid delete session receipt.' },
+      }
+    }
+    return result.response.result
+  }
+  async setSessionSidebarHidden(
+    input: SessionSidebarHiddenInput,
+  ): Promise<RpcResult<SessionCatalogChange>> {
+    const result = await this.transport.request(
+      { type: 'session-sidebar-hidden.set.request', input },
+      'session-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    if (result.kind === 'unknown-delivery') {
+      return { ok: false, error: { code: 'UNCERTAIN', message: result.error.message } }
+    }
+    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
+  }
+  async setSessionPinned(input: SessionPinInput): Promise<RpcResult<SessionCatalogChange>> {
+    const result = await this.transport.request(
+      { type: 'session-pin.set.request', input },
+      'session-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+    if (result.kind === 'unknown-delivery') {
+      return { ok: false, error: { code: 'UNCERTAIN', message: result.error.message } }
+    }
+    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
+  }
+  getProjectSessionDefaultsEditorState(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.get.request', input },
+      'project-session-defaults.get.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected project defaults response.',
+    )
+  }
+  saveProjectSessionDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.save.request', input },
+      'project-session-defaults.state.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected project defaults save response.',
+    )
+  }
+  resetProjectSessionDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    return this.transport.callResult(
+      { type: 'project-session-defaults.reset.request', input },
+      'project-session-defaults.state.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project defaults reset response.',
+    )
+  }
+  getSessionSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>> {
+    return this.transport.callResult(
+      { type: 'session-settings.get.request', input },
+      'session-settings.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected Session response.',
+    )
+  }
+  saveSessionSettings(
     input: SessionSettingsSaveInput,
   ): Promise<RpcResult<SessionSettingsSaveResult>> {
-    return ElectronUtilityProcessClient.toSessionSettingsSaveResult(
-      await this.request(
-        { type: 'session-settings.save.request', input },
-        'session-settings.save.response',
-        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
-      ),
+    return this.transport.callResult(
+      { type: 'session-settings.save.request', input },
+      'session-settings.save.response',
+      DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
+      'Unexpected Session response.',
     )
   }
-
   async saveSessionPermission(
     input: SessionPermissionSaveInput,
   ): Promise<RpcResult<SessionCatalogChange>> {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session-permission.save.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
-
   async saveSessionSpeed(input: SessionSpeedSaveInput): Promise<RpcResult<SessionCatalogChange>> {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.request(
+      await this.transport.request(
         { type: 'session-speed.save.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
       ),
     )
   }
+  forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>> {
+    return this.transport.callUncertain(
+      { type: 'session.fork.request', input },
+      'session.fork.response',
+      input.action === 'prepare' ? 45_000 : 15_000,
+      'Unexpected fork response.',
+    )
+  }
 
-  async cancelSkillCatalog(sessionId: string): Promise<RpcResult<{ ready: true }>> {
-    const result = await this.request(
+  // ── Conversation, Skills, Images, Inputs, Queue, Collaboration & Comments ─
+  cancelSkillCatalog(sessionId: string): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.callResult(
       { type: 'skills.cancel.request', input: { sessionId } },
       'conversation.interests.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Skill cancellation receipt.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.interests.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Unexpected Skill cancellation receipt.' },
-        }
   }
-
-  async readSkillCatalog(
-    input: import('@pact/contracts').SkillCatalogRead,
-  ): Promise<RpcResult<import('@pact/contracts').SkillCatalogPage>> {
-    const result = await this.request(
+  readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>> {
+    return this.transport.callResult(
       { type: 'skills.read.request', input },
       'skills.page.response',
-      RUNTIME_PREPARATION_TIMEOUT_MS,
+      SKILL_OPERATION_TIMEOUT_MS,
+      'Unexpected Skill catalog reply.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'skills.page.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Skill catalog reply.' } }
   }
-
-  async readSkillDocument(
-    input: import('@pact/contracts').SkillDocumentRead,
-  ): Promise<RpcResult<import('@pact/contracts').SkillDocument>> {
-    const result = await this.request(
-      { type: 'skill-document.read.request', input },
+  readSkillDocument(
+    input: SkillDocumentRead,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SkillDocument>> {
+    return this.transport.callResult(
+      {
+        type: 'skill-document.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'skill-document.read.response',
-      12_000,
+      SKILL_OPERATION_TIMEOUT_MS,
+      'Unexpected Skill document reply.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'skill-document.read.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Skill document reply.' } }
   }
-
-  async cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>> {
-    const result = await this.request(
+  cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.callResult(
       { type: 'skill-document.cancel.request', input: { requestId } },
       'skill-document.cancel.response',
       12_000,
+      'Unexpected Skill document cancellation.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'skill-document.cancel.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Unexpected Skill document cancellation.' },
-        }
   }
-
-  async actOnCollaboration(
-    input: import('@pact/contracts').CollaborationActionInput,
+  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'collaboration.action.request', input },
+      COLLABORATION_ACTION_TIMEOUT_MS[input.action],
+    )
+  }
+  respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'delegation.respond.request', input },
+      CONVERSATION_SEND_TIMEOUT_MS,
+    )
+  }
+  revokeDelegationPolicy(
+    input: RevokeDelegationPolicyInput,
   ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'collaboration.action.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+    return this.transport.callPatch(
+      { type: 'delegation.policy.revoke.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
-
-  async getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
-    return ElectronUtilityProcessClient.toConversationPageResult(
-      await this.request(
-        { type: 'conversation.get.request', input },
-        'conversation.page.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+  resolveLeadHandoffProposal(
+    input: ResolveLeadHandoffProposalInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.resolve-lead-handoff.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
-
-  async writeConversationImage(
-    input: import('@pact/contracts').ImageWriteInput,
+  getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
+    return this.transport.callResult(
+      { type: 'conversation.get.request', input },
+      'conversation.page.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Conversation page response.',
+    )
+  }
+  writeConversationImage(
+    input: ImageWriteInput,
     ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ImageWriteState>> {
-    const result = await this.request(
+  ): Promise<RpcResult<ImageWriteState>> {
+    return this.transport.callResult(
       { type: 'conversation.image.write.request', input, ownerKey },
       'conversation.image.write.response',
       12_000,
+      'Unexpected image upload reply.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.image.write.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected image upload reply.' } }
   }
-  async chooseConversationImages(
+  chooseConversationImages(
     sessionId: string,
     paths: string[],
     ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ConversationImage[]>> {
-    const result = await this.request(
+  ): Promise<RpcResult<ConversationImage[]>> {
+    return this.transport.callResult(
       { type: 'conversation.image.choose.request', sessionId, paths, ownerKey },
       'conversation.image.choose.response',
       30_000,
+      'Unexpected image selection reply.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.image.choose.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected image selection reply.' } }
   }
-  async readConversationImage(
-    input: import('@pact/contracts').ImageReadInput,
+  readConversationImage(
+    input: ImageReadInput,
     ownerKey: string,
-  ): Promise<RpcResult<import('@pact/contracts').ImageReadPart>> {
-    const result = await this.request(
+  ): Promise<RpcResult<ImageReadPart>> {
+    return this.transport.callResult(
       { type: 'conversation.image.read.request', input, ownerKey },
       'conversation.image.read.response',
       12_000,
+      'Unexpected image read reply.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.image.read.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected image read reply.' } }
   }
-  async writeConversationInput(
+  writeConversationInput(
     input: ConversationInputWrite,
     ownerKey: string,
   ): Promise<RpcResult<ConversationInputState>> {
-    const result = await this.request(
+    return this.transport.callResult(
       { type: 'conversation.input.request', input, ownerKey },
       'conversation.input.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected input write response.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.input.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected input write response.' } }
   }
-
-  async releaseConversationInputs(ownerKey: string): Promise<RpcResult<{ ready: true }>> {
-    const result = await this.request(
+  releaseConversationInputs(ownerKey: string): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.callResult(
       { type: 'conversation.input.release-owner.request', ownerKey },
       'conversation.input.release-owner.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected input release response.',
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.input.release-owner.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected input release response.' } }
   }
-
-  async sendConversationMessage(
+  sendConversationMessage(
     input: ConversationSendInput,
     ownerKey?: string,
   ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.send.request', input, ...(ownerKey ? { ownerKey } : {}) },
-        'conversation.patch.response',
-        RUNTIME_PREPARATION_TIMEOUT_MS,
-      ),
+    return this.transport.callPatch(
+      { type: 'conversation.send.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      CONVERSATION_SEND_TIMEOUT_MS + (input.inputId ? CONVERSATION_SEND_BODY_READ_MS : 0),
     )
   }
-
-  async steerQueuedConversationMessage(
+  steerQueuedConversationMessage(
     input: ConversationQueueActionInput,
   ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.queue.steer.request', input },
-        'conversation.patch.response',
-        RUNTIME_PREPARATION_TIMEOUT_MS,
-      ),
+    return this.transport.callPatch(
+      { type: 'conversation.queue.steer.request', input },
+      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
     )
   }
-
-  async returnQueuedConversationMessage(
+  returnQueuedConversationMessage(
     input: ConversationQueueReturnInput,
   ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.queue.return.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async removeQueuedConversationMessage(
-    input: ConversationQueueActionInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.queue.remove.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async resumeConversationQueue(
-    input: ConversationQueueActionInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.queue.resume.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async setConversationQueueEnabled(
-    input: ConversationQueueEnabledInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.queue.enabled.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.stop.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async acceptPeerProposal(input: PeerProposalAcceptInput): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'peer-proposal.accept.request', input },
-        'conversation.patch.response',
-        RUNTIME_PREPARATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async dismissPeerProposal(
-    input: PeerProposalDismissInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'peer-proposal.dismiss.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async respondNativePermission(
-    input: import('@pact/contracts').NativePermissionRespondInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'native-permission.respond.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async readNativeInput(
-    input: import('@pact/contracts').NativeInputRead,
-  ): Promise<RpcResult<import('@pact/contracts').NativeInteractionDetails>> {
-    const response = await this.request(
-      { type: 'native-input.read.request', input },
-      'native-input.read.response',
-      5000,
-    )
-    if (response.kind !== 'response') return { ok: false, error: response.error }
-    return response.response.type === 'native-input.read.response'
-      ? response.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'The native input response was invalid.' },
-        }
-  }
-
-  async respondNativeInput(
-    input: import('@pact/contracts').NativeInputRespond,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'native-input.respond.request', input },
-        'conversation.patch.response',
-        5000,
-      ),
-    )
-  }
-
-  async confirmNativeInputURL(
-    input: import('@pact/contracts').NativeInputRead,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'native-input.opened.request', input },
-        'conversation.patch.response',
-        5000,
-      ),
-    )
-  }
-
-  async retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'conversation.retry.request', input },
-        'conversation.patch.response',
-        RUNTIME_PREPARATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async rebuildNativeContext(
-    input: NativeContextRebuildInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'native-context.rebuild.request', input },
-        'conversation.patch.response',
-        RUNTIME_PREPARATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'comment-draft.save.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'comment-draft.remove.request', input },
-        'conversation.patch.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  async resolveCommentSource(
-    sessionId: string,
-    commentId: string,
-  ): Promise<RpcResult<CommentSourceResolution>> {
-    const result = await this.request(
-      { type: 'comment-source.resolve.request', sessionId, commentId },
-      'comment-source.response',
+    return this.transport.callPatch(
+      { type: 'conversation.queue.return.request', input },
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'comment-source.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Comment response.' } }
   }
-
-  async setConversationInterests(
+  removeQueuedConversationMessage(
+    input: ConversationQueueActionInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.queue.remove.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  resumeConversationQueue(
+    input: ConversationQueueActionInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.queue.resume.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  setConversationQueueEnabled(
+    input: ConversationQueueEnabledInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.queue.enabled.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.stop.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  respondNativePermission(
+    input: NativePermissionRespondInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'native-permission.respond.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  readNativeInput(input: NativeInputRead): Promise<RpcResult<NativeInteractionDetails>> {
+    return this.transport.callResult(
+      { type: 'native-input.read.request', input },
+      'native-input.read.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'The native input response was invalid.',
+    )
+  }
+  respondNativeInput(input: NativeInputRespond): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'native-input.respond.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  confirmNativeInputURL(input: NativeInputRead): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'native-input.opened.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.retry.request', input },
+      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
+    )
+  }
+  rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'native-context.rebuild.request', input },
+      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
+    )
+  }
+  getSessionUsage(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>> {
+    return this.transport.callResult(
+      { type: 'conversation.usage.get.request', input },
+      'conversation.usage.get.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected session usage response.',
+    )
+  }
+  respondLoopBreaker(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>> {
+    return this.transport.callResult(
+      { type: 'conversation.breaker.respond.request', input },
+      'conversation.breaker.respond.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected loop breaker response.',
+    )
+  }
+  saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'comment-draft.save.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'comment-draft.remove.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  resolveCommentSource(
+    sessionId: string,
+    commentId: string,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<CommentSourceResolution>> {
+    return this.transport.callResult(
+      {
+        type: 'comment-source.resolve.request',
+        sessionId,
+        commentId,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'comment-source.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Comment response.',
+    )
+  }
+  setConversationInterests(
     sessionIds: string[],
     timeoutMs = WORKSPACE_OPERATION_TIMEOUT_MS,
   ): Promise<RpcResult<{ ready: true }>> {
-    const result = await this.request(
+    return this.transport.callResult(
       { type: 'conversation.interests.request', input: { sessionIds } },
       'conversation.interests.response',
       Math.min(timeoutMs, WORKSPACE_OPERATION_TIMEOUT_MS),
-    )
-    return result.kind === 'response' && result.response.type === 'conversation.interests.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error:
-            result.kind === 'response'
-              ? { code: 'INTERNAL', message: 'Unexpected interest acknowledgement.' }
-              : result.error,
-        }
-  }
-
-  subscribeConversation(
-    listener: (patch: ConversationPatch, progress: boolean) => void,
-  ): () => void {
-    this.conversationListeners.add(listener)
-    return () => this.conversationListeners.delete(listener)
-  }
-
-  async readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
-    return ElectronUtilityProcessClient.toProjectFileResult(
-      await this.request(
-        { type: 'project-file.read.request', input },
-        'project-file.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+      'Unexpected interest acknowledgement.',
     )
   }
 
-  async readWorkspaceChanges(
-    input: WorkspaceChangesReadInput,
-  ): Promise<RpcResult<WorkspaceChangesPage>> {
-    const result = await this.request(
+  // ── Side Chats ──────────────────────────────────────────────────────────
+  createSideChat(input: CreateSideChatInput): Promise<RpcResult<CreateSideChatReceipt>> {
+    return this.transport.callUncertain(
+      { type: 'side-chat.create.request', input },
+      'side-chat.create.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected side chat response.',
+    )
+  }
+  readCreateSideChatReceipt(
+    input: ReadSideChatReceiptInput,
+  ): Promise<RpcResult<CreateSideChatReceipt | null>> {
+    return this.transport.callResult(
+      { type: 'side-chat.create-receipt.request', input },
+      'side-chat.create-receipt.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected side chat receipt response.',
+    )
+  }
+  listSideChats(input: ListSideChatsInput): Promise<RpcResult<ListSideChatsPage>> {
+    return this.transport.callResult(
+      { type: 'side-chat.list.request', input },
+      'side-chat.list.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected side chat list response.',
+    )
+  }
+  discardEmptySideChat(
+    input: DiscardEmptySideChatInput,
+  ): Promise<RpcResult<DiscardEmptySideChatResult>> {
+    return this.transport.callResult(
+      { type: 'side-chat.discard-empty.request', input },
+      'side-chat.discard-empty.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected side chat discard response.',
+    )
+  }
+  syncSideChatToMain(
+    input: SideChatSyncMainInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<SideChatSyncMainReceipt>> {
+    return this.transport.callUncertain(
+      { type: 'side-chat.sync-main.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      'side-chat.sync-main.response',
+      CONVERSATION_SEND_TIMEOUT_MS,
+      'Unexpected side chat sync response.',
+    )
+  }
+  readSyncSideChatReceipt(
+    input: ReadSideChatReceiptInput,
+  ): Promise<RpcResult<SideChatSyncMainReceipt | null>> {
+    return this.transport.callResult(
+      { type: 'side-chat.sync-main-receipt.request', input },
+      'side-chat.sync-main-receipt.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected side chat sync receipt response.',
+    )
+  }
+
+  // ── Workspace Changes, Checkpoints, Diffs & Worktree Delivery ───────────
+  readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>> {
+    return this.transport.callResult(
       { type: 'workspace-changes.read.request', input },
       'workspace-changes.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace changes response.',
+    )
+  }
+  readWorkspaceChangeFile(
+    input: WorkspaceChangeFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.transport.callResult(
+      {
+        type: 'workspace-changes.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'workspace-changes.file-response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected saved preview response.',
+    )
+  }
+  undoWorkspaceChanges(
+    input: WorkspaceChangesUndoInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      {
+        type: 'workspace-changes.undo.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      WORKSPACE_UNDO_TIMEOUT_MS,
+    )
+  }
+  listSessionCheckpoints(
+    input: SessionCheckpointsListInput,
+  ): Promise<RpcResult<SessionCheckpointsList>> {
+    return this.transport.callResult(
+      { type: 'session-checkpoints.list.request', input },
+      'session-checkpoints.list.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected checkpoints list response.',
+    )
+  }
+  previewSessionCheckpointRestore(
+    input: SessionCheckpointRestorePreviewInput,
+  ): Promise<RpcResult<SessionCheckpointRestorePreview>> {
+    return this.transport.callResult(
+      { type: 'session-checkpoints.preview-restore.request', input },
+      'session-checkpoints.preview-restore.response',
+      WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
+      'Unexpected restore preview response.',
+    )
+  }
+  restoreSessionCheckpoint(
+    input: SessionCheckpointRestoreInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionCheckpointRestoreResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'session-checkpoints.restore.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'session-checkpoints.restore.response',
+      WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
+      'Unexpected checkpoint restore response.',
+      'Checkpoint restore timed out or disconnected before confirmation. Inspect your workspace files before retrying.',
+    )
+  }
+  restoreAndForkSessionCheckpoint(
+    input: SessionCheckpointRestoreAndForkInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'session-checkpoints.restore-and-fork.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'session-checkpoints.restore-and-fork.response',
+      WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS,
+      'Unexpected restore-and-fork response.',
+      'Restore and fork timed out or disconnected before confirmation. Inspect your workspace files and sidebar before retrying.',
+    )
+  }
+  readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
+    return this.transport.callResult(
+      { type: 'session-diff.read.request', input },
+      'session-diff.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected session diff response.',
+    )
+  }
+  readSessionDiffFile(
+    input: SessionDiffFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.transport.callResult(
+      {
+        type: 'session-diff.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'workspace-changes.file-response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected session diff file response.',
+    )
+  }
+  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
+    return this.transport.callResult(
+      { type: 'working-tree-diff.read.request', input },
+      'working-tree-diff.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected working tree diff response.',
+    )
+  }
+  readWorkingTreeDiffFile(
+    input: WorkingTreeDiffFileReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
+    return this.transport.callResult(
+      {
+        type: 'working-tree-diff.file-read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'workspace-changes.file-response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected working tree diff file response.',
+    )
+  }
+  getPreferredEditor(): Promise<RpcResult<PersistableExternalEditorId | null>> {
+    return this.transport.callResult(
+      { type: 'preferred-editor.get.request' },
+      'preferred-editor.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected preferred editor response.',
+    )
+  }
+  setPreferredEditor(
+    input: PreferredEditorUpdateInput,
+  ): Promise<RpcResult<PersistableExternalEditorId | null>> {
+    return this.transport.callResult(
+      { type: 'preferred-editor.set.request', input },
+      'preferred-editor.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected preferred editor response.',
+    )
+  }
+  resolveExternalEditorRoot(
+    input: ExternalEditorTargetRootInput,
+  ): Promise<RpcResult<ExternalEditorTargetRootResult>> {
+    return this.transport.callResult(
+      { type: 'external-editor.resolve-root.request', input },
+      'external-editor.resolve-root.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected external editor root response.',
+    )
+  }
+  listProjectWorktrees(
+    input: ProjectWorktreeListInput,
+  ): Promise<RpcResult<ProjectWorktreeOverview>> {
+    return this.transport.callResult(
+      { type: 'project-worktrees.list.request', input },
+      'project-worktrees.list.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected project worktrees response.',
+    )
+  }
+  bindSessionWorktree(
+    input: SessionWorktreeBindInput,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>> {
+    return this.transport.callUncertain(
+      { type: 'session-worktree.bind.request', input },
+      'session-worktree.bind.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected session worktree response.',
+      'Worktree switch timed out before confirmation. Refresh the Session before retrying.',
+    )
+  }
+  recreateSessionWorktree(
+    input: SessionWorktreeRecreateInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionWorktreeMutationResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'session-worktree.recreate.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'session-worktree.recreate.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected worktree recreate response.',
+      'Worktree recreation timed out before confirmation. Refresh the Session before retrying.',
+    )
+  }
+  inspectWorktreeDelivery(
+    input: WorktreeDeliveryInspectInput,
+  ): Promise<RpcResult<WorktreeDeliveryStatus>> {
+    return this.transport.callResult(
+      { type: 'worktree-delivery.inspect.request', input },
+      'worktree-delivery.inspect.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected worktree delivery response.',
+    )
+  }
+  commitWorktree(
+    input: WorktreeCommitInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeCommitResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'worktree-delivery.commit.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'worktree-delivery.commit.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected worktree commit response.',
+      'Commit timed out before confirmation. Recheck status before retrying.',
+    )
+  }
+  squashMergeWorktree(
+    input: WorktreeSquashMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeSquashMergeResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'worktree-delivery.squash-merge.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'worktree-delivery.squash-merge.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected squash merge response.',
+      'Squash merge timed out before confirmation. Recheck status before retrying.',
+    )
+  }
+  undoWorktreeMerge(
+    input: WorktreeUndoMergeInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<WorktreeUndoMergeResult>> {
+    return this.transport.callUncertain(
+      {
+        type: 'worktree-delivery.undo-merge.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'worktree-delivery.undo-merge.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected undo merge response.',
+      'Undo merge timed out before confirmation. Recheck status before retrying.',
+    )
+  }
+
+  // ── Terminals & Tracked Mirror ──────────────────────────────────────────
+  async listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>> {
+    const result = await this.transport.callResult(
+      { type: 'terminal.list.request', input },
+      'terminal.list.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal list response.',
+    )
+    if (result.ok) {
+      this.terminalMirror.syncProjectList(input.projectId, result.value.terminals)
+    }
+    return result
+  }
+  createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>> {
+    return this.transport.callResult(
+      { type: 'terminal.create.request', input },
+      'terminal.create.response',
+      6_000,
+      'Unexpected terminal create response.',
+    )
+  }
+  setTerminalVisibility(
+    input: TerminalVisibilityInput,
+  ): Promise<RpcResult<TerminalVisibilityResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.visibility.request', input },
+      'terminal.visibility.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal visibility response.',
+    )
+  }
+  releaseProjectTerminalViews(projectId: string): Promise<RpcResult<{ released: true }>> {
+    return this.terminalMirror.releaseProjectViews(projectId, (input) =>
+      this.setTerminalVisibility(input),
+    )
+  }
+  writeTerminal(input: TerminalWriteInput): Promise<RpcResult<TerminalWriteResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.write.request', input },
+      'terminal.write.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal write response.',
+    )
+  }
+  resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.resize.request', input },
+      'terminal.resize.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal resize response.',
+    )
+  }
+  async closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>> {
+    const result = await this.transport.callResult(
+      { type: 'terminal.close.request', input },
+      'terminal.close.response',
+      6_000,
+      'Unexpected terminal close response.',
+    )
+    if (result.ok && result.value.closed) {
+      this.terminalMirror.recordClosed(input.terminalId)
+    }
+    return result
+  }
+  readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.snapshot.request', input },
+      'terminal.snapshot.response',
+      15_000,
+      'Unexpected terminal snapshot response.',
+    )
+  }
+  readTerminalTail(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.tail.request', input },
+      'terminal.tail.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal tail response.',
+    )
+  }
+  listProjectScripts(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.list.request', input },
+      'project-scripts.list.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected project scripts response.',
+    )
+  }
+  saveProjectScript(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.save.request', input },
+      'project-scripts.save.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected save project script response.',
+    )
+  }
+  deleteProjectScript(
+    input: ProjectScriptDeleteInput,
+  ): Promise<RpcResult<ProjectScriptDeleteResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.delete.request', input },
+      'project-scripts.delete.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected delete project script response.',
+    )
+  }
+  reorderProjectScripts(
+    input: ProjectScriptReorderInput,
+  ): Promise<RpcResult<ProjectScriptsListResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.reorder.request', input },
+      'project-scripts.reorder.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected reorder project scripts response.',
+    )
+  }
+  previewPackageJsonScripts(
+    input: ProjectScriptPackageJsonPreviewInput,
+  ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.preview-package-json.request', input },
+      'project-scripts.preview-package-json.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected package.json preview response.',
+    )
+  }
+  runProjectScript(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>> {
+    return this.transport.callResult(
+      { type: 'project-scripts.run.request', input },
+      'project-scripts.run.response',
+      10_000,
+      'Unexpected run project script response.',
+    )
+  }
+  getTrackedTerminal(terminalId: string): TerminalSummary | undefined {
+    return this.terminalMirror.get(terminalId)
+  }
+  trackedOpenTerminalCount(): number {
+    return this.terminalMirror.trackedOpenTerminalCount()
+  }
+  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.query.request', input },
+      'workspace-search.query.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace search response.',
+    )
+  }
+  searchWorkspaceFiles(
+    input: WorkspaceFileSearchInput,
+  ): Promise<RpcResult<WorkspaceFileSearchResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.files.request', input },
+      'workspace-search.files.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace file search response.',
+    )
+  }
+
+  // ── Private Helpers ─────────────────────────────────────────────────────
+  private async sessionGroupMutation(
+    request: SessionGroupMutationRequest,
+  ): Promise<RpcResult<SessionGroupMutation>> {
+    const result = await this.transport.request(
+      request,
+      'session-group-change.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-changes.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Unexpected workspace changes response.' },
-        }
-  }
-
-  async readWorkspaceChangeFile(
-    input: WorkspaceChangeFileReadInput,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    const result = await this.request(
-      { type: 'workspace-changes.file-read.request', input },
-      'workspace-changes.file-response',
-      WORKSPACE_FILE_READ_TIMEOUT_MS,
-    )
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'workspace-changes.file-response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected saved preview response.' } }
-  }
-
-  async undoWorkspaceChanges(
-    input: WorkspaceChangesUndoInput,
-  ): Promise<RpcResult<ConversationPatch>> {
-    return ElectronUtilityProcessClient.toConversationPatchResult(
-      await this.request(
-        { type: 'workspace-changes.undo.request', input },
-        'conversation.patch.response',
-        WORKSPACE_UNDO_TIMEOUT_MS,
-      ),
-    )
-  }
-
-  shutdown(): Promise<RpcResult<{ flushed: true }>> {
-    const target = this.child
-    if (target)
-      this.settleStartup(target, {
-        ok: false,
-        error: ElectronUtilityProcessClient.unavailable('Utility runtime is shutting down.'),
-      })
-    const deadline = performance.now() + WORKSPACE_OPERATION_TIMEOUT_MS
-    this.shutdownTask ??= this.request(
-      { type: 'runtime.shutdown.request' },
-      'runtime.shutdown.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS - 1_000,
-    ).then(async (result): Promise<RpcResult<{ flushed: true }>> => {
-      const acknowledged: RpcResult<{ flushed: true }> =
-        result.kind !== 'response'
-          ? { ok: false, error: result.error }
-          : result.response.type === 'runtime.shutdown.response'
-            ? result.response.result
-            : {
-                ok: false,
-                error: { code: 'INTERNAL', message: 'Unexpected shutdown acknowledgement.' },
-              }
-      this.dispose()
-      if (target && !(await this.waitForExit(target, deadline)))
-        return {
-          ok: false,
-          error: {
-            code: 'UNCERTAIN',
-            message: 'Utility runtime exit could not be confirmed. Its ownership is retained.',
-          },
-        }
-      return acknowledged
-    })
-    return this.shutdownTask
-  }
-
-  isRunning(): boolean {
-    return this.child !== undefined
-  }
-
-  private waitForExit(target: UtilityProcess, deadline: number): Promise<boolean> {
-    if (this.child !== target) return Promise.resolve(true)
-    return new Promise((resolve) => {
-      const completed = (exited: boolean): void => {
-        clearTimeout(timeout)
-        target.removeListener('exit', exitedHandler)
-        resolve(exited)
-      }
-      const exitedHandler = (): void => completed(true)
-      const timeout = setTimeout(() => completed(false), Math.max(0, deadline - performance.now()))
-      target.on('exit', exitedHandler)
-    })
-  }
-
-  dispose(): void {
-    // Main's measurement lives through child shutdown and diagnostic-log close. Its fixed
-    // counters survive late deliveries/restarts; disposing this client must not reset them.
-    this.conversationListeners.clear()
-    this.nativePresenceListeners.clear()
-    this.nativeQuitRecentListeners.clear()
-    const target = this.child
-    this.readyChild = undefined
-    this.startupDeadline = undefined
-    if (target)
-      this.settleStartup(target, {
-        ok: false,
-        error: ElectronUtilityProcessClient.unavailable('Utility runtime is shutting down.'),
-      })
-    for (const request of this.directoryRequests.values()) request.controller.abort()
-    void this.directoryOperations.dispose().catch(() => undefined)
-    if (!target || this.terminatingChild === target) return
-    this.terminatingChild = target
-    this.failChildRequests(
-      target,
-      ElectronUtilityProcessClient.unavailable('Utility runtime is shutting down.'),
-    )
-    try {
-      target.kill()
-    } catch {
-      // A failed kill request does not release the child or its profile ownership.
-    }
-  }
-
-  private static unavailable(message: string): AppError {
-    return { code: 'RUNTIME_UNAVAILABLE', message }
-  }
-
-  private static timeoutError(): AppError {
-    return { code: 'TIMEOUT', message: 'Utility runtime request timed out.' }
-  }
-
-  private static requestFailure(request: InFlightRequest, error: AppError): UtilityTransportResult {
-    return request.sent ? { kind: 'unknown-delivery', error } : { kind: 'not-sent', error }
-  }
-
-  private static toHealthResult(result: UtilityTransportResult): RpcResult<RuntimeHealth> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    if (result.response.type !== 'runtime.health.response') {
-      return {
-        ok: false,
-        error: {
-          code: 'INTERNAL',
-          message: 'Utility runtime returned an unexpected health response.',
-        },
-      }
-    }
-    return { ok: true, value: result.response.health }
+    return this.organizationRecovery.verifySessionGroupMutation(request, result)
   }
 
   private static toRuntimePreparationResult(
     result: UtilityTransportResult,
   ): RpcResult<RuntimePreparation> {
-    if (result.kind !== 'response')
+    if (result.kind !== 'response') {
       return {
         ok: false,
         error:
           result.error.code === 'RUNTIME_UNAVAILABLE'
             ? {
                 ...result.error,
-                message: 'Pact cannot reach its local runtime. Restart Pact and try again.',
+                message: 'Pact couldn’t reach its background service. Restart Pact and try again.',
               }
             : result.error,
       }
+    }
     if (result.response.type !== 'runtime-preparation.response') {
       return {
         ok: false,
-        error: { code: 'INTERNAL', message: 'Utility runtime returned an unexpected response.' },
+        error: {
+          code: 'INTERNAL',
+          message: 'Pact background service returned an unexpected response.',
+        },
       }
     }
     return result.response.result
-  }
-
-  private static toDefaultSessionSettingsEditorStateResult(
-    result: UtilityTransportResult,
-  ): RpcResult<DefaultSessionSettingsEditorState> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'default-session-settings.get.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected settings response.' } }
-  }
-
-  private static toDefaultSessionSaveResult(
-    result: UtilityTransportResult,
-  ): RpcResult<DefaultSessionSettingsState> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'default-session-settings.save.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected save response.' } }
-  }
-
-  private static toProjectCatalogResult(
-    result: UtilityTransportResult,
-  ): RpcResult<ProjectCatalogState> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'project-catalog.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected project response.' } }
   }
 
   private static toSessionCatalogPageResult(
@@ -1642,301 +2055,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       if (reply.value.kind === 'change') return { ok: true, value: reply.value }
     }
     return { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Session change.' } }
-  }
-
-  private static toSessionCreationResult(
-    result: UtilityTransportResult,
-  ): RpcResult<DefaultSessionSettingsEditorState> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'session-creation.prepare.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Session response.' } }
-  }
-
-  private static toSessionSettingsResult(
-    result: UtilityTransportResult,
-  ): RpcResult<SessionSettingsEditorState> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'session-settings.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Session response.' } }
-  }
-
-  private static toSessionSettingsSaveResult(
-    result: UtilityTransportResult,
-  ): RpcResult<SessionSettingsSaveResult> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'session-settings.save.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Session response.' } }
-  }
-
-  private static toConversationPatchResult(
-    result: UtilityTransportResult,
-  ): RpcResult<ConversationPatch> {
-    if (result.kind === 'unknown-delivery') {
-      return { ok: false, error: { code: 'UNCERTAIN', message: result.error.message } }
-    }
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.patch.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Conversation Patch.' } }
-  }
-
-  private static toConversationPageResult(
-    result: UtilityTransportResult,
-  ): RpcResult<ConversationPage> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'conversation.page.response'
-      ? result.response.result
-      : {
-          ok: false,
-          error: { code: 'INTERNAL', message: 'Unexpected Conversation page response.' },
-        }
-  }
-
-  private static toProjectFileResult(result: UtilityTransportResult): RpcResult<ProjectFile> {
-    if (result.kind !== 'response') return { ok: false, error: result.error }
-    return result.response.type === 'project-file.response'
-      ? result.response.result
-      : { ok: false, error: { code: 'INTERNAL', message: 'Unexpected Project file response.' } }
-  }
-
-  private finishRequest(requestId: string, result: UtilityTransportResult): void {
-    const request = this.inFlightRequests.get(requestId)
-    if (!request) return
-    clearTimeout(request.timeout)
-    const resultBody =
-      result.kind === 'response' ? Reflect.get(result.response, 'result') : undefined
-    const failed = result.kind !== 'response' || resultBody?.ok === false
-    const candidateCode = result.kind !== 'response' ? result.error.code : resultBody?.error?.code
-    this.diagnostics?.record({
-      ...request.diagnostic,
-      phase:
-        result.kind === 'unknown-delivery' ? 'unknown_delivery' : failed ? 'failed' : 'completed',
-      level: failed ? 'warn' : request.diagnostic.level,
-      durationMs: Date.now() - request.startedAt,
-      ...(candidateCode ? { code: candidateCode } : {}),
-    })
-    this.inFlightRequests.delete(requestId)
-    request.resolve(result)
-  }
-
-  private failChildRequests(target: UtilityProcess, error: AppError): void {
-    for (const [requestId, request] of this.inFlightRequests) {
-      if (request.child !== target) continue
-      this.finishRequest(requestId, ElectronUtilityProcessClient.requestFailure(request, error))
-    }
-  }
-
-  private receiveResponse(source: UtilityProcess, message: unknown): void {
-    let diagnosticAccepted = false
-    if (this.traffic) {
-      const diagnostic = diagnosticPacketSchema.safeParse(message)
-      if (diagnostic.success) {
-        this.traffic.record('utility-main.control', 'control', message)
-        diagnosticAccepted = true
-      }
-    }
-    if (this.diagnostics?.acceptUtility(source, message)) return
-    const directory = directoryFileOperationMessageSchema.safeParse(message)
-    if (directory.success) {
-      this.traffic?.record('utility-main.control', 'business', message)
-      if (source !== this.child) return
-      if (directory.data.type === 'workspace.directory.cancel') {
-        const pending = this.directoryRequests.get(directory.data.requestId)
-        if (pending?.child === source) pending.controller.abort()
-      } else if (directory.data.type === 'workspace.directory.request') {
-        const { requestId, input } = directory.data
-        if (this.directoryRequests.has(requestId)) return
-        if (this.directoryRequests.size >= DIRECTORY_REQUEST_LIMIT) {
-          try {
-            const packet = directoryFileOperationMessageSchema.parse({
-              type: 'workspace.directory.response',
-              requestId,
-              result: {
-                ok: false,
-                code: 'TOO_LARGE',
-                message: 'The directory request capacity is full.',
-              },
-            })
-            source.postMessage(packet)
-            this.traffic?.record('main-utility.control', 'business', packet)
-          } catch {
-            this.traffic?.invalidate('transport_error')
-            /* The requesting core has exited. */
-          }
-          return
-        }
-        const controller = new AbortController()
-        const pending = { child: source, controller }
-        this.directoryRequests.set(requestId, pending)
-        void this.directoryOperations
-          .execute(input, controller.signal)
-          .then((result) => {
-            if (this.child === source) {
-              try {
-                const packet = directoryFileOperationMessageSchema.parse({
-                  type: 'workspace.directory.response',
-                  requestId,
-                  result,
-                })
-                source.postMessage(packet)
-                this.traffic?.record('main-utility.control', 'business', packet)
-              } catch {
-                this.traffic?.invalidate('transport_error')
-                /* A departed core cannot receive a result; its request is never forwarded to a replacement. */
-              }
-            }
-            return undefined
-          })
-          .finally(() => {
-            if (this.directoryRequests.get(requestId) === pending)
-              this.directoryRequests.delete(requestId)
-          })
-      }
-      return
-    }
-    const event = utilityEventSchema.safeParse(message)
-    if (event.success) {
-      this.traffic?.record(
-        'utility-main.event',
-        event.data.type === 'runtime.startup-failed.event' ||
-          event.data.type === 'runtime.ready.event'
-          ? 'control'
-          : 'business',
-        message,
-      )
-      if (this.child !== source) return
-      if (event.data.type === 'runtime.startup-failed.event') {
-        if (this.startupFailure) return
-        this.startupFailure = event.data
-        const error = this.startupFailureError()!
-        this.settleStartup(source, { ok: false, error })
-        for (const [requestId, request] of this.inFlightRequests) {
-          if (request.child !== source) continue
-          this.finishRequest(
-            requestId,
-            event.data.stage === 'persistence'
-              ? { kind: 'not-sent', error }
-              : ElectronUtilityProcessClient.requestFailure(request, error),
-          )
-        }
-        try {
-          const packet = runtimeStartupFailureAckSchema.parse({
-            type: 'runtime.startup-failed.ack',
-            failureId: event.data.failureId,
-          })
-          source.postMessage(packet)
-          this.traffic?.record('main-utility.control', 'control', packet)
-        } catch {
-          this.traffic?.invalidate('transport_error')
-          /* The retained failure remains available even when the failed child has exited. */
-        }
-        try {
-          this.startupFailureCallback?.(event.data)
-        } catch {
-          this.diagnostics?.record({
-            operation: 'utility',
-            phase: 'failed',
-            level: 'error',
-            code: 'STARTUP_FAILURE_DISPLAY_FAILED',
-          })
-        }
-        return
-      }
-      if (event.data.type === 'runtime.ready.event') {
-        if (this.shutdownTask || this.terminatingChild) return
-        this.readyChild = source
-        this.startupDeadline = undefined
-        this.settleStartup(source, { ok: true, value: { ready: true } })
-      }
-      if (event.data.type === 'native-presence.quit-recent.event') {
-        for (const listener of this.nativeQuitRecentListeners)
-          listener(event.data.version, event.data.sessions)
-      }
-      if (event.data.type === 'native-presence.changed.event') {
-        for (const listener of this.nativePresenceListeners) listener(event.data.version)
-      }
-      if (event.data.type === 'conversation.patch.event') {
-        for (const listener of this.conversationListeners)
-          listener(event.data.patch, event.data.progress)
-      }
-      return
-    }
-    const parsed = utilityResponseSchema.safeParse(message)
-    if (!parsed.success) {
-      if (!diagnosticAccepted) this.traffic?.invalidate('unvalidated_message')
-      return
-    }
-    this.traffic?.record(
-      'utility-main.reply',
-      parsed.data.type === 'runtime.health.response' ||
-        parsed.data.type === 'runtime.shutdown.response'
-        ? 'control'
-        : 'business',
-      message,
-    )
-    if (this.child !== source) return
-
-    const request = this.inFlightRequests.get(parsed.data.requestId)
-    if (!request || request.child !== source || request.expectedResponseType !== parsed.data.type)
-      return
-    this.finishRequest(parsed.data.requestId, { kind: 'response', response: parsed.data })
-  }
-
-  private startupFailureError(): AppError | undefined {
-    if (!this.startupFailure) return undefined
-    return {
-      code: this.startupFailure.code,
-      message: `Pact stopped opening its data: ${this.startupFailure.reason}. Existing data and recovery files are preserved.`,
-    }
-  }
-
-  private requestDiagnostic(
-    payload: UtilityRequestPayload,
-    operationId: string,
-  ): import('@pact/contracts').DiagnosticEvent {
-    const type = payload.type
-    const operation =
-      type === 'conversation.send.request'
-        ? 'send'
-        : type === 'conversation.stop.request'
-          ? 'stop'
-          : type === 'conversation.retry.request'
-            ? 'native_check'
-            : type === 'session.fork.request'
-              ? 'fork'
-              : type.includes('rebuild')
-                ? 'native_rebuild'
-                : type.includes('undo')
-                  ? 'undo'
-                  : type.includes('runtime-preparation')
-                    ? 'readiness'
-                    : 'ipc'
-    const input = 'input' in payload ? payload.input : undefined
-    const sessionId =
-      input && typeof input === 'object'
-        ? Reflect.get(input, 'sessionId')
-        : 'sessionId' in payload
-          ? payload.sessionId
-          : undefined
-    const runId = input && typeof input === 'object' ? Reflect.get(input, 'runId') : undefined
-    return {
-      operation,
-      operationId,
-      requestType: type,
-      phase: 'started',
-      scope: 'request',
-      level: operation === 'ipc' ? 'debug' : 'info',
-      ...(diagnosticUuid(sessionId) ? { sessionId } : {}),
-      ...(diagnosticUuid(runId) ? { runId } : {}),
-    }
-  }
-
-  private cancelDirectoryRequests(source: UtilityProcess): void {
-    for (const request of this.directoryRequests.values())
-      if (request.child === source) request.controller.abort()
   }
 }
 

@@ -1,631 +1,577 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
-
-import type {
-  AppearanceSettingsUpdate,
-  AppearanceSnapshot,
-  AppearanceTheme,
-  AnchoredComment,
-  DefaultSessionSettings,
-  DefaultSessionSettingsEditorState,
-  NativeNavigationIntent,
-  NativeQuitState,
-  ProjectCatalogState,
-  RuntimeAgentId,
-  RuntimePreparation,
-  SessionSettingsEditorState,
-  SessionCatalogChange,
-  WindowMaterial,
-  SkillSelection,
-  WorkspaceArchivePreview,
-  WorkspaceArchiveReceipt,
-  WorkspaceArchiveScope,
-} from '@pact/contracts'
+import { useQueryClient } from '@tanstack/react-query'
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import {
-  MATERIAL_OPACITY_MAX,
-  MATERIAL_OPACITY_MIN,
-  NATIVE_METADATA_TIMEOUT_MS,
-  NATIVE_RECENT_CANDIDATES,
+  isConfirmedHardRuntimeFailure,
+  LEAD_ROLE_ID,
+  type AppearanceTheme,
+  type ProjectCatalogState,
+  type RuntimeAgentId,
+  type SessionCatalogChange,
+  type WindowMaterial,
 } from '@pact/contracts'
 
-import type { ProjectFileTarget } from './components/conversation/MessageMarkdown'
-import type { SkillDocumentPanelState } from './components/conversation/SkillDocumentPanel'
-import type { ProjectFilePanelState } from './components/project-file/ProjectFilePanel'
 import type { WorkspaceChangesPanelState } from './components/project-file/WorkspaceChangesPanel'
+import type { ContextInspectorTab } from './components/workspace/ContextInspector'
 import type { SessionCatalogCache } from './components/workspace/session-catalog-cache'
 import type { SettingsPage } from './components/workspace/SettingsNavigation'
 
-import {
-  commentDraftSaveSucceeded,
-  useConversation,
-} from './components/conversation/useConversation'
+import { requiredAgentsForSession } from './app/session-issues'
+import { SideChatDetailView } from './app/SideChatDetailView'
+import { useAppearanceSettings } from './app/useAppearanceSettings'
+import { useAppNotifications, useAutoDismissSessionReminder } from './app/useAppNotifications'
+import { useArchiveFlow } from './app/useArchiveFlow'
+import { useNativeNavigation, useWindowPresence } from './app/useNativePresenceFlow'
+import { useProjectDefaultsFlow } from './app/useProjectDefaultsFlow'
+import { useRemoteControl } from './app/useRemoteControl'
+import { useRuntimePreparationFlow, useSessionSettingsFlow } from './app/useSessionSettingsFlow'
+import { useSideChatFlow } from './app/useSideChatFlow'
+import { useWorkspacePanels } from './app/useWorkspacePanels'
+import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
+import { useConversation } from './components/conversation/useConversation'
 import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
 import {
   RuntimeDegradedNotice,
+  RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from './components/runtime-preparation/RuntimePreparationView'
 import { AppearanceSettingsView } from './components/settings/appearance/AppearanceSettingsView'
+import { RemoteControlSettingsView } from './components/settings/remote-control/RemoteControlSettingsView'
 import {
   DefaultSessionOnboardingView,
   DefaultSessionSettingsView,
 } from './components/settings/session/DefaultSessionSettingsView'
-import { useDefaultSessionSettings } from './components/settings/session/useDefaultSessionSettings'
 import { AboutUpdatesView } from './components/settings/updates/AboutUpdatesView'
 import { useAppUpdates } from './components/settings/updates/useAppUpdates'
-import { APP_TOAST_DURATION_MS, AppToast, type AppToastTone } from './components/workspace/AppToast'
+import { AppToast } from './components/workspace/AppToast'
 import { ArchiveConfirmation } from './components/workspace/ArchiveConfirmation'
+import { ArchiveNotice } from './components/workspace/ArchiveNotice'
+import { DeleteSessionConfirmation } from './components/workspace/DeleteSessionConfirmation'
+import { ProjectDefaultsView } from './components/workspace/ProjectDefaultsView'
 import {
-  ARCHIVE_RESULT_LIMIT,
-  ArchiveNotice,
-  type ArchiveAction,
-  type ArchivedItem,
-  type ArchiveResult,
-} from './components/workspace/ArchiveNotice'
-import { acceptSessionCatalogChange } from './components/workspace/session-catalog-cache'
+  acceptSessionCatalogChange,
+  sessionScope,
+} from './components/workspace/session-catalog-cache'
+import { SessionReminder } from './components/workspace/SessionReminder'
+import { SideChatsPanel } from './components/workspace/SideChatsPanel'
 import { useProjectCatalog } from './components/workspace/useProjectCatalog'
 import { useSessionWorkspace } from './components/workspace/useSessionWorkspace'
+import { useActiveSessionInterest } from './components/workspace/useSideChats'
 import { WorkspaceView } from './components/workspace/WorkspaceView'
+import { formatWorktreeEnvSkipNotice } from './components/workspace/worktree-ui-helpers'
+import { useI18n } from './i18n/LocaleProvider'
 import {
-  appearanceQueryKeys,
   foundationQueryKeys,
   projectCatalogQueryKeys,
   sessionWorkspaceQueryKeys,
-  unwrapRpcResult,
 } from './query-client'
 
-function archiveItem(item: WorkspaceArchivePreview): ArchivedItem {
-  return item.scope.kind === 'session'
-    ? { kind: 'session', id: item.scope.sessionId, title: item.title, projectId: item.projectId }
-    : { kind: 'project', id: item.scope.projectId, title: item.title }
-}
-
-interface NativeSessionOpening {
-  sessionId: string
-  openingId: string
-  selectionEpoch: number
-  deadline: number
-}
-
-interface NativeOpeningQueue {
-  active: boolean
-  inFlight?: NativeSessionOpening | undefined
-  pending: NativeSessionOpening[]
-}
+export { requiredAgentsForSession } from './app/session-issues'
 
 function App(): React.JSX.Element {
+  const { t } = useI18n()
   const queryClient = useQueryClient()
   const [settingsPage, setSettingsPage] = useState<SettingsPage>(null)
-  const [documentVisible, setDocumentVisible] = useState(() => !document.hidden)
-  useEffect(() => {
-    const updateVisibility = (): void => setDocumentVisible(!document.hidden)
-    document.addEventListener('visibilitychange', updateVisibility)
-    return () => document.removeEventListener('visibilitychange', updateVisibility)
-  }, [])
-  const [preview, setPreview] = useState<Omit<AppearanceSettingsUpdate, 'expectedRevision'> | null>(
-    null,
-  )
-  const [saving, setSaving] = useState(false)
-  const [isRuntimePreparationOpen, setIsRuntimePreparationOpen] = useState(false)
-  const [showFirstUseDefaults, setShowFirstUseDefaults] = useState(false)
-  const [choosingAgent, setChoosingAgent] = useState<RuntimeAgentId | undefined>()
-  const [saveError, setSaveError] = useState<string | undefined>()
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>()
-  const [nativeAttentionOpen, setNativeAttentionOpen] = useState(false)
-  const [nativeQuitState, setNativeQuitState] = useState<NativeQuitState | null>(null)
-  const userSelectionEpoch = useRef(0)
-  const nativeNavigationRequest = useRef(0)
-  const nativeNavigationIntent = useRef<NativeNavigationIntent | undefined>(undefined)
-  const acknowledgedNativeNavigation = useRef<string | undefined>(undefined)
-  const nativeQuitFocus = useRef<HTMLElement | undefined>(undefined)
-  const nativeQuitOperation = useRef<string | undefined>(undefined)
-  const nativeOpeningQueue = useRef<NativeOpeningQueue>({ active: true, pending: [] })
-  const [todoNavigation, setTodoNavigation] = useState<{
-    sessionId: string
-    taskId: string
-    todoId: string
-    todoRevision: number
-    navigationId: string
-    selection?: import('@pact/contracts').TodoCommentAnchor['selection']
-  }>()
-  const [messageNavigation, setMessageNavigation] = useState<
-    | {
-        sessionId: string
-        navigationId: string
-        messageId: string
-        startOffset: number
-        endOffset: number
-        textBasis?: import('@pact/contracts').MessageCommentAnchor['textBasis']
-        plan?: import('@pact/contracts').MessageCommentAnchor['plan']
-        report?: import('@pact/contracts').MessageCommentAnchor['report']
-      }
-    | undefined
-  >()
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>()
-  const [creatingProjectId, setCreatingProjectId] = useState<string | undefined>()
-  const [creationEditorState, setCreationEditorState] = useState<
-    DefaultSessionSettingsEditorState | undefined
-  >()
-  const [creationLoading, setCreationLoading] = useState(false)
-  const [sessionSettingsEditorState, setSessionSettingsEditorState] = useState<
-    SessionSettingsEditorState | undefined
-  >()
-  const [sessionSettingsLoading, setSessionSettingsLoading] = useState(false)
-  const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false)
-  const [projectFilePanel, setProjectFilePanel] = useState<ProjectFilePanelState | undefined>()
+  const [dismissedRuntimeNoticeKey, setDismissedRuntimeNoticeKey] = useState<string | undefined>()
+  const cannotVerifyRunBaselineRef = useRef<{
+    scopeKey: string
+    statuses: Map<string, string>
+  }>({ scopeKey: '', statuses: new Map() })
+  const cannotVerifyLastCheckedAtRef = useRef<Map<string, string>>(new Map())
+  const [sideChatsOpen, setSideChatsOpen] = useState(false)
+  const [activeSideChatId, setActiveSideChatId] = useState<string | undefined>()
+  const [previewBackToSideChatId, setPreviewBackToSideChatId] = useState<string | undefined>()
   const [workspaceChangesPanel, setWorkspaceChangesPanel] = useState<WorkspaceChangesPanelState>()
-  const [projectFilePanelExpanded, setProjectFilePanelExpanded] = useState(false)
-  const [archiveResults, setArchiveResults] = useState<ArchiveResult[]>([])
-  const archiveResultsRef = useRef<ArchiveResult[]>([])
-  const [archiveAction, setArchiveAction] = useState<ArchiveAction>()
-  const [archiveResultId, setArchiveResultId] = useState<string>()
-  const [archivePreview, setArchivePreview] = useState<WorkspaceArchivePreview>()
-  const [archiveReceipt, setArchiveReceipt] = useState<WorkspaceArchiveReceipt>()
-  const [archiveError, setArchiveError] = useState<string>()
-  const [archiveStopping, setArchiveStopping] = useState(false)
-  const archiveBusyRef = useRef(false)
-  const archiveStoppingRef = useRef(false)
-  const [toast, setToast] = useState<
-    { id: number; message: string; tone: AppToastTone } | undefined
+  const [projectFileSessionId, setProjectFileSessionId] = useState<string | undefined>()
+  const [inspectorState, setInspectorState] = useState<
+    { open: boolean; activeTab: ContextInspectorTab } | undefined
   >()
-  const savingRef = useRef(false)
-  const toastTimerRef = useRef<number | undefined>(undefined)
-  const pendingOpacityRef = useRef<number | undefined>(undefined)
+  const [utilityRecovery, setUtilityRecovery] = useState(0)
+  const inspectorNavigationEpochRef = useRef(0)
+  const [inspectorNavigationEpoch, setInspectorNavigationEpoch] = useState(0)
+  const bumpInspectorNavigationEpoch = useCallback((): void => {
+    inspectorNavigationEpochRef.current += 1
+    setInspectorNavigationEpoch(inspectorNavigationEpochRef.current)
+  }, [])
+  const ensureSessionInterestRef = useRef<(sessionId?: string) => Promise<boolean>>(
+    async () => true,
+  )
+  const ensureSessionInterest = useCallback(
+    (sessionId?: string): Promise<boolean> => ensureSessionInterestRef.current(sessionId),
+    [],
+  )
+  const waitForInterest = useCallback(
+    (): Promise<boolean> => ensureSessionInterestRef.current(),
+    [],
+  )
+
+  const handleInspectorStateChange = useCallback(
+    (next: { open: boolean; activeTab: ContextInspectorTab }): void => {
+      setInspectorState((current) =>
+        current && current.open === next.open && current.activeTab === next.activeTab
+          ? current
+          : next,
+      )
+    },
+    [],
+  )
+
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
-  const projectFileRequestRef = useRef(0)
-  const skillDocumentRequest = useRef<string | undefined>(undefined)
-  const [skillDocumentPanel, setSkillDocumentPanel] = useState<SkillDocumentPanelState>()
-  const invalidateContextRead = (): number => {
-    const request = skillDocumentRequest.current
-    skillDocumentRequest.current = undefined
-    if (request) void window.pact.cancelSkillDocument(request).catch(() => undefined)
-    setSkillDocumentPanel(undefined)
-    return ++projectFileRequestRef.current
-  }
-  useEffect(
-    () => () => {
-      if (skillDocumentRequest.current)
-        void window.pact.cancelSkillDocument(skillDocumentRequest.current).catch(() => undefined)
-    },
-    [],
-  )
-  const appInfoQuery = useQuery({
-    queryKey: foundationQueryKeys.appInfo,
-    queryFn: async () => unwrapRpcResult(await window.pact.getAppInfo()),
-    staleTime: Number.POSITIVE_INFINITY,
+  const selectedSessionIdRef = useRef<string | undefined>(selectedSessionId)
+  useLayoutEffect(() => {
+    selectedSessionIdRef.current = selectedSessionId
+  }, [selectedSessionId])
+
+  const notifications = useAppNotifications()
+  const appearance = useAppearanceSettings()
+  const remoteControl = useRemoteControl()
+  const presence = useWindowPresence({ showWarning: notifications.showWarning })
+  const focusRelevantAgentsRef = useRef<readonly RuntimeAgentId[] | undefined>(undefined)
+  const runtime = useRuntimePreparationFlow({
+    settingsPage,
+    activeHostKey: remoteControl.activeHostKey,
+    hostResolved: remoteControl.hostResolved,
+    getFocusRelevantAgents: () => focusRelevantAgentsRef.current,
   })
-  const runtimePreparationQuery = useQuery({
-    queryKey: foundationQueryKeys.runtimePreparation,
-    queryFn: async () => unwrapRpcResult(await window.pact.getRuntimePreparation()),
-    retry: 0,
-    staleTime: 0,
-  })
-  const defaultSessionSettings = useDefaultSessionSettings(
-    showFirstUseDefaults || settingsPage === 'session-defaults',
+  const localSidebarEnabled =
+    runtime.workspaceBootstrapped || (remoteControl.hostResolved && remoteControl.isRemoteActive)
+  const projectCatalog = useProjectCatalog(localSidebarEnabled)
+  const handleSessionDeletedPushRef = useRef<(sessionId: string, projectId: string) => void>(
+    () => undefined,
   )
-  const projectCatalog = useProjectCatalog(runtimePreparationQuery.data?.firstUse === false)
   const sessionWorkspace = useSessionWorkspace(
-    runtimePreparationQuery.data?.firstUse === false,
+    localSidebarEnabled,
     projectCatalog.catalog?.projects,
-  )
-  const showToast = useCallback((message: string, tone: AppToastTone = 'info'): void => {
-    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
-    setToast({ id: Date.now(), message, tone })
-    toastTimerRef.current = window.setTimeout(() => {
-      toastTimerRef.current = undefined
-      setToast(undefined)
-    }, APP_TOAST_DURATION_MS[tone])
-  }, [])
-  const showWarning = useCallback(
-    (message: string): void => showToast(message, 'warning'),
-    [showToast],
-  )
-  const showError = useCallback((message: string): void => showToast(message, 'error'), [showToast])
-  const dismissToast = useCallback((): void => {
-    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
-    toastTimerRef.current = undefined
-    setToast(undefined)
-  }, [])
-  const acknowledgeNativeNavigation = useCallback((navigationId: string): void => {
-    if (nativeNavigationIntent.current?.navigationId !== navigationId) return
-    nativeNavigationIntent.current = undefined
-    acknowledgedNativeNavigation.current = navigationId
-    // ACK is bounded to the current intent. An uncertain ACK is not retried:
-    // its stable opening ID also prevents a later redelivery from reordering MRU.
-    void window.pact.acknowledgeNativeNavigation({ navigationId }).catch(() => undefined)
-  }, [])
-  const beginUserSelection = useCallback((): number => {
-    nativeNavigationRequest.current++
-    const intent = nativeNavigationIntent.current
-    if (intent) acknowledgeNativeNavigation(intent.navigationId)
-    return ++userSelectionEpoch.current
-  }, [acknowledgeNativeNavigation])
-  const recordSessionOpened = useCallback(
-    (sessionId: string, openingId: string): void => {
-      const owner = nativeOpeningQueue.current
-      if (!owner.active || owner.inFlight?.openingId === openingId) return
-      if (owner.pending.some((item) => item.openingId === openingId)) return
-      // Only the latest uncommitted visit to the same Session is needed. The
-      // durable Utility receipt, rather than this queue, owns saved MRU order.
-      owner.pending = owner.pending.filter((item) => item.sessionId !== sessionId)
-      if (owner.pending.length >= NATIVE_RECENT_CANDIDATES) {
-        showWarning('This Session was not added to your recent list. You can keep reading it.')
-        return
-      }
-      owner.pending.push({
-        sessionId,
-        openingId,
-        selectionEpoch: userSelectionEpoch.current,
-        deadline: performance.now() + NATIVE_METADATA_TIMEOUT_MS,
-      })
-      owner.pending.sort((left, right) => left.selectionEpoch - right.selectionEpoch)
-      const drain = (): void => {
-        if (!owner.active) {
-          owner.pending = []
-          return
-        }
-        if (owner.inFlight) return
-        const next = owner.pending.shift()
-        if (!next) return
-        if (performance.now() >= next.deadline) {
-          showWarning(
-            'A Session was not added to your recent list. Open it again to update the list.',
-          )
-          drain()
-          return
-        }
-        owner.inFlight = next
-        void window.pact
-          .recordNativeSessionOpened({ sessionId: next.sessionId, openingId: next.openingId })
-          .then((result) => {
-            if (owner.active && !result.ok)
-              showWarning('Could not confirm the recent Session list. Your Session is still open.')
-            return undefined
-          })
-          .catch(() => {
-            if (owner.active)
-              showWarning('Could not confirm the recent Session list. Your Session is still open.')
-          })
-          .finally(() => {
-            owner.inFlight = undefined
-            drain()
-          })
-      }
-      drain()
+    () => setUtilityRecovery((current) => current + 1),
+    (event) => handleSessionDeletedPushRef.current(event.sessionId, event.projectId),
+    {
+      isRemoteActive: remoteControl.isRemoteActive,
+      activeHostKey: remoteControl.activeHostKey,
+      onRemoteSessionChange: remoteControl.upsertRemoteSession,
+      onRemoteSessionDeleted: remoteControl.removeRemoteSession,
     },
-    [showWarning],
   )
+
+  const retainSelectedNavigation = useEffectEvent((id: string | undefined) => {
+    sessionWorkspace.retainSelected(id)
+  })
   useEffect(() => {
-    const owner = nativeOpeningQueue.current
-    owner.active = true
-    return () => {
-      owner.active = false
-      owner.pending = []
-    }
-  }, [])
-  useEffect(
-    () => () => {
-      if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
+    retainSelectedNavigation(selectedSessionId)
+  }, [selectedSessionId])
+
+  const prepareCreationRef = useRef<() => void>(() => undefined)
+  const prepareSessionSettingsRef = useRef<() => void>(() => undefined)
+  const clearPanelsForSideChatRef = useRef<() => void>(() => undefined)
+  const selectParentSessionRef = useRef<(sessionId: string, projectId: string) => void>(
+    () => undefined,
+  )
+
+  const projectDefaults = useProjectDefaultsFlow({ onNotice: notifications.showToast })
+
+  const sessionSettings = useSessionSettingsFlow({
+    sessionWorkspace,
+    userSelectionEpochRef: presence.userSelectionEpochRef,
+    beginUserSelection: presence.beginUserSelection,
+    requestSessionLocation: presence.requestSessionLocation,
+    recordSessionOpened: presence.recordSessionOpened,
+    setSelectedProjectId,
+    setSelectedSessionId,
+    setSettingsPage,
+    setNativeAttentionOpen: presence.setNativeAttentionOpen,
+    onPrepareCreation: () => prepareCreationRef.current(),
+    onPrepareSessionSettings: () => prepareSessionSettingsRef.current(),
+    onNotice: notifications.showToast,
+    remoteContext: {
+      isRemoteActive: remoteControl.isRemoteActive,
+      remoteProjects: remoteControl.remoteCatalog?.projects ?? [],
+      onRemoteSessionCreated: remoteControl.upsertRemoteSession,
     },
-    [],
-  )
-  useEffect(() => {
-    let active = true
-    let notified = false
-    const receive = (status: import('@pact/contracts').DiagnosticStatus): void => {
-      if (active && !notified && status.state === 'unavailable') {
-        notified = true
-        showWarning('Logs could not be saved. You can continue using Pact.')
-      }
-    }
-    const remove = window.pact.onDiagnosticStatusChanged?.(receive)
-    void window.pact
-      .getDiagnosticStatus?.()
-      .then(receive)
-      .catch(() => undefined)
-    const onError = (): void => window.pact.reportRendererFault?.('error')
-    const onRejection = (): void => window.pact.reportRendererFault?.('rejection')
-    window.addEventListener('error', onError)
-    window.addEventListener('unhandledrejection', onRejection)
-    return () => {
-      active = false
-      remove?.()
-      window.removeEventListener('error', onError)
-      window.removeEventListener('unhandledrejection', onRejection)
-    }
-  }, [showWarning])
+  })
+
   const conversationVisible =
-    documentVisible &&
+    presence.documentVisible &&
     !settingsPage &&
-    !creatingProjectId &&
-    !nativeAttentionOpen &&
-    !nativeQuitState &&
-    !isRuntimePreparationOpen &&
-    !showFirstUseDefaults
+    !projectDefaults.editingProjectId &&
+    !sessionSettings.creatingProjectId &&
+    !presence.nativeAttentionOpen &&
+    !presence.nativeQuitState &&
+    !runtime.isRuntimePreparationOpen &&
+    !runtime.showFirstUseDefaults
+
+  useAutoDismissSessionReminder({
+    sessionReminder: notifications.sessionReminder,
+    selectedSessionId,
+    conversationVisible,
+    windowFocused: presence.windowFocused,
+    dismissSessionReminder: notifications.dismissSessionReminder,
+  })
+
+  const activeRemoteHostId =
+    remoteControl.activeHost?.kind === 'remote' ? remoteControl.activeHost.hostId : undefined
+  const remoteSelectedSession = remoteControl.isRemoteActive
+    ? remoteControl.remoteCatalog?.sessions.find(
+        (session) => session.id === selectedSessionId && session.status !== 'archived',
+      )
+    : undefined
+  const selectedMainSession =
+    remoteSelectedSession ??
+    sessionWorkspace.catalog?.sessions.find(
+      (session) => session.id === selectedSessionId && session.status !== 'archived',
+    )
+  const mainParentSessionId =
+    selectedMainSession && !selectedMainSession.parentSessionId ? selectedMainSession.id : undefined
+
+  const sideChatsTabVisible = inspectorState
+    ? inspectorState.open && inspectorState.activeTab === 'sidechats'
+    : sideChatsOpen && !previewBackToSideChatId
+  const changesTabVisible = inspectorState
+    ? inspectorState.open && inspectorState.activeTab === 'changes'
+    : Boolean(workspaceChangesPanel)
+  const fileTabVisible = inspectorState
+    ? inspectorState.open && inspectorState.activeTab === 'file'
+    : Boolean(projectFileSessionId)
+  const sideChatPreviewVisible = Boolean(
+    previewBackToSideChatId &&
+    ((changesTabVisible &&
+      activeSideChatId === previewBackToSideChatId &&
+      workspaceChangesPanel?.sessionId === previewBackToSideChatId) ||
+      (fileTabVisible && projectFileSessionId === previewBackToSideChatId)),
+  )
+
   const conversation = useConversation(
     selectedSessionId,
-    showWarning,
+    notifications.showWarning,
     conversationVisible,
-    showError,
-    showToast,
-  )
-  const selectedChangesRevision =
-    workspaceChangesPanel &&
-    conversation.snapshot &&
-    workspaceChangesPanel.sessionId === selectedSessionId &&
-    conversation.snapshot.sessionId === selectedSessionId
-      ? conversation.snapshot.runs.find(
-          (run) => run.workspaceChanges?.id === workspaceChangesPanel?.changeSetId,
-        )?.workspaceChanges?.revision
-      : undefined
-  useEffect(() => {
-    if (selectedChangesRevision === undefined) return
-    setWorkspaceChangesPanel((current) =>
-      current &&
-      current.sessionId === selectedSessionId &&
-      current.changeSetId === workspaceChangesPanel?.changeSetId &&
-      selectedChangesRevision > (current.revision ?? 0)
-        ? { ...current, revision: selectedChangesRevision }
-        : current,
-    )
-  }, [selectedChangesRevision, selectedSessionId, workspaceChangesPanel?.changeSetId])
-  const appearanceQuery = useQuery({
-    queryKey: appearanceQueryKeys.settings,
-    queryFn: async () => {
-      const loaded = unwrapRpcResult(await window.pact.getAppearanceSettings())
-      const published = queryClient.getQueryData<AppearanceSnapshot>(appearanceQueryKeys.settings)
-      return published && published.requested.revision > loaded.requested.revision
-        ? published
-        : loaded
+    notifications.showError,
+    notifications.showToast,
+    {
+      disableAutoInterest: true,
+      ensureSessionInterest,
+      onCatalogSessionPatch: activeRemoteHostId
+        ? (session) => remoteControl.patchRemoteSession(activeRemoteHostId, session)
+        : undefined,
+      onCatalogSessionRead: activeRemoteHostId
+        ? (change) => remoteControl.patchRemoteSession(activeRemoteHostId, change.session)
+        : undefined,
     },
-    retry: 0,
-    staleTime: Number.POSITIVE_INFINITY,
+  )
+
+  const sideChatFlow = useSideChatFlow({
+    selectedSessionIdRef,
+    selectedMainSession,
+    mainParentSessionId,
+    sideChatVisible: Boolean(
+      conversationVisible && sideChatsOpen && sideChatsTabVisible && activeSideChatId,
+    ),
+    previewActive: conversationVisible && sideChatPreviewVisible,
+    sideChatsListVisible: sideChatsOpen && sideChatsTabVisible && !activeSideChatId,
+    mainConversation: conversation,
+    sessionSettingsOpen: sessionSettings.sessionSettingsOpen,
+    ensureSessionInterest,
+    sideChatsOpen,
+    setSideChatsOpen,
+    activeSideChatId,
+    setActiveSideChatId,
+    previewBackToSideChatId,
+    setPreviewBackToSideChatId,
+    sessionWorkspace,
+    userSelectionEpochRef: presence.userSelectionEpochRef,
+    inspectorNavigationEpochRef,
+    showWarning: notifications.showWarning,
+    showError: notifications.showError,
+    showToast: notifications.showToast,
+    onClearPanelsForSideChat: () => clearPanelsForSideChatRef.current(),
+    onInspectorNavigate: bumpInspectorNavigationEpoch,
+    onSelectParentSession: (sessionId, projectId) =>
+      selectParentSessionRef.current(sessionId, projectId),
   })
 
-  useEffect(() => {
-    return window.pact.onAppearanceSettingsChanged((snapshot) => {
-      queryClient.setQueryData<AppearanceSnapshot>(appearanceQueryKeys.settings, (previous) =>
-        !previous ||
-        snapshot.requested.revision > previous.requested.revision ||
-        (snapshot.requested.revision === previous.requested.revision &&
-          snapshot.projectionVersion > previous.projectionVersion)
-          ? snapshot
-          : previous,
-      )
-    })
-  }, [queryClient])
+  const panels = useWorkspacePanels({
+    selectedSessionId,
+    selectedSessionIdRef,
+    activeSideChatId,
+    previewBackToSideChatId,
+    workspaceChangesPanel,
+    setWorkspaceChangesPanel,
+    projectFileSessionId,
+    setProjectFileSessionId,
+    changesTabVisible: conversationVisible && changesTabVisible,
+    waitForInterest,
+    utilityRecovery,
+    inspectorNavigationEpochRef,
+    onInspectorNavigate: bumpInspectorNavigationEpoch,
+    conversation,
+    sideChatConversation: sideChatFlow.conversation,
+    setSessionSettingsOpen: sessionSettings.setSessionSettingsOpen,
+    setSessionSettingsEditorState: sessionSettings.setSessionSettingsEditorState,
+    setSideChatsOpen,
+    setActiveSideChatId,
+    setPreviewBackToSideChatId,
+    maybeDiscardEmptySideChat: sideChatFlow.maybeDiscardEmptySideChat,
+    openSideChatDetail: sideChatFlow.openSideChatDetail,
+    showToast: notifications.showToast,
+  })
 
-  const snapshot = appearanceQuery.data
-  const settings = snapshot?.requested
-    ? {
-        ...snapshot.requested,
-        theme: preview?.theme ?? snapshot.requested.theme,
-        windowMaterial: preview?.windowMaterial ?? snapshot.requested.windowMaterial,
-        materialOpacity: preview?.materialOpacity ?? snapshot.requested.materialOpacity,
-      }
+  const activeSideChatSession = activeSideChatId
+    ? sideChatFlow.resolveSideChatSession(activeSideChatId)
     : undefined
+  const subscribedSideChatId = sideChatFlow.subscribedSideChatId
 
+  const [remoteReconnectRecovery, setRemoteReconnectRecovery] = useState(0)
+
+  const mainInterest = useActiveSessionInterest(
+    [selectedSessionId, subscribedSideChatId],
+    conversationVisible && Boolean(selectedSessionId),
+    utilityRecovery + remoteReconnectRecovery,
+  )
+  useLayoutEffect(() => {
+    ensureSessionInterestRef.current = mainInterest.ensureSessionInterest
+  }, [mainInterest.ensureSessionInterest])
+
+  const refreshAfterUtilityRecovery = useEffectEvent(() => {
+    void runtime.refetchRuntimePreparation()
+    conversation.history.retryRead()
+    if (activeSideChatId) sideChatFlow.conversation.history.retryRead()
+  })
   useEffect(() => {
-    const theme = settings?.theme ?? 'system'
-    if (theme === 'system') delete document.documentElement.dataset.theme
-    else document.documentElement.dataset.theme = theme
-  }, [settings?.theme])
+    if (utilityRecovery > 0) refreshAfterUtilityRecovery()
+  }, [utilityRecovery])
 
-  useEffect(() => {
-    const root = document.documentElement
-    const material = snapshot?.effective.windowMaterial ?? 'solid'
-    root.dataset.material = material
-    const opacity = settings?.materialOpacity ?? 85
-    const coverage =
-      (opacity - MATERIAL_OPACITY_MIN) / (MATERIAL_OPACITY_MAX - MATERIAL_OPACITY_MIN)
-    const alpha = (minimum: number, maximum: number): string =>
-      `${Math.round((minimum + coverage * (maximum - minimum)) * 1000) / 1000}`
-    root.style.setProperty('--pact-material-navigation-alpha', alpha(0.55, 0.9))
-    root.style.setProperty('--pact-material-chat-alpha', alpha(0.72, 0.97))
-    root.style.setProperty('--pact-material-code-alpha', alpha(0.94, 0.99))
-    root.style.setProperty('--pact-material-message-alpha', alpha(0.86, 0.96))
-  }, [settings?.materialOpacity, snapshot?.effective.windowMaterial])
-
-  const acceptSnapshot = (next: AppearanceSnapshot): void => {
-    queryClient.setQueryData<AppearanceSnapshot>(appearanceQueryKeys.settings, (previous) =>
-      !previous ||
-      next.requested.revision > previous.requested.revision ||
-      (next.requested.revision === previous.requested.revision &&
-        next.projectionVersion > previous.projectionVersion)
-        ? next
-        : previous,
-    )
-  }
-
-  const save = async (
-    kind: 'update' | 'reset',
-    update?: Omit<AppearanceSettingsUpdate, 'expectedRevision'>,
-  ): Promise<void> => {
-    const committedSnapshot =
-      queryClient.getQueryData<AppearanceSnapshot>(appearanceQueryKeys.settings) ?? snapshot
-    if (!committedSnapshot || savingRef.current) return
-    savingRef.current = true
-    setSaving(true)
-    setSaveError(undefined)
-    setPreview(
-      kind === 'reset'
-        ? { theme: 'system', windowMaterial: 'system', materialOpacity: 85 }
-        : (update ?? null),
-    )
-
-    try {
-      const result =
-        kind === 'reset'
-          ? await window.pact.resetAppearanceSettings({
-              expectedRevision: committedSnapshot.requested.revision,
-            })
-          : await window.pact.updateAppearanceSettings({
-              expectedRevision: committedSnapshot.requested.revision,
-              ...update,
-            })
-
-      if (result.ok) {
-        acceptSnapshot(result.value)
-      } else {
-        if (result.error.code === 'UNCERTAIN') {
-          setSaveError('Couldn’t confirm the change. Checking the saved setting.')
-        } else if (result.error.code === 'CONFLICT') {
-          setSaveError('Appearance changed in another window. Showing the latest setting.')
-        } else {
-          setSaveError('Couldn’t save. Your previous setting has been restored.')
-        }
-        await appearanceQuery.refetch()
-      }
-    } catch {
-      setSaveError('Couldn’t connect. Your previous setting is still in use.')
-      await appearanceQuery.refetch()
-    } finally {
-      setPreview(null)
-      setSaving(false)
-      savingRef.current = false
-      const pendingOpacity = pendingOpacityRef.current
-      pendingOpacityRef.current = undefined
-      if (pendingOpacity !== undefined) void save('update', { materialOpacity: pendingOpacity })
+  const prevHostKeyRef = useRef<string>(remoteControl.activeHostKey)
+  const prevRemoteConnStateRef = useRef<string | undefined>(
+    remoteControl.activeHost?.connectionState,
+  )
+  const retryAfterRemoteReconnect = useEffectEvent(() => {
+    conversation.history.retryRead()
+    if (activeSideChatId) sideChatFlow.conversation.history.retryRead()
+    if (activeRemoteHostId) {
+      void remoteControl.refreshRemoteHostCatalog(activeRemoteHostId)
     }
-  }
+  })
+  const clearRemoteSelectionOnExit = useEffectEvent(() => {
+    panels.clearContextPanels({ clearMessageNavigation: true })
+    sessionSettings.clearCreationState()
+    sessionSettings.clearSessionSettingsState()
+    setSideChatsOpen(false)
+    setActiveSideChatId(undefined)
+    setPreviewBackToSideChatId(undefined)
+    selectedSessionIdRef.current = undefined
+    setSelectedSessionId(undefined)
+    setSelectedProjectId(undefined)
+  })
+  useEffect(() => {
+    const prevKey = prevHostKeyRef.current
+    const nextKey = remoteControl.activeHostKey
+    if (prevKey !== nextKey) {
+      prevHostKeyRef.current = nextKey
+      if (prevKey.startsWith('remote:')) {
+        const localSessions = sessionWorkspace.catalog?.sessions
+        const isCurrentLocal =
+          Boolean(selectedSessionIdRef.current) &&
+          Boolean(localSessions?.some((s) => s.id === selectedSessionIdRef.current))
+        if (!isCurrentLocal) {
+          clearRemoteSelectionOnExit()
+        }
+      }
+    }
+  }, [remoteControl.activeHostKey, sessionWorkspace.catalog?.sessions])
+  useEffect(() => {
+    const nextState = remoteControl.isRemoteActive
+      ? remoteControl.activeHost?.connectionState
+      : undefined
+    const prevState = prevRemoteConnStateRef.current
+    prevRemoteConnStateRef.current = nextState
+    if (
+      remoteControl.isRemoteActive &&
+      nextState === 'connected' &&
+      prevState !== undefined &&
+      prevState !== 'connected'
+    ) {
+      setRemoteReconnectRecovery((n) => n + 1)
+    }
+  }, [remoteControl.isRemoteActive, remoteControl.activeHost?.connectionState])
+  useEffect(() => {
+    if (remoteReconnectRecovery > 0) retryAfterRemoteReconnect()
+  }, [remoteReconnectRecovery])
 
-  const saveMaterialOpacity = (materialOpacity: number): void => {
-    if (savingRef.current) {
-      pendingOpacityRef.current = materialOpacity
+  const exitNoticeCheckedRef = useRef(false)
+  useEffect(() => {
+    if (exitNoticeCheckedRef.current || !runtime.preparation || runtime.preparation.firstUse) {
       return
     }
-    void save('update', { materialOpacity })
-  }
+    exitNoticeCheckedRef.current = true
+    void window.pact
+      .consumeTerminalLastExitNotice?.()
+      .then((result) => {
+        if (!result?.ok || !result.value) return undefined
+        const { unconfirmedCount } = result.value
+        notifications.showWarning(t('app.notice.terminal_last_exit', { count: unconfirmedCount }))
+        return undefined
+      })
+      .catch(() => undefined)
+  }, [runtime.preparation, notifications, t])
 
   const updates = useAppUpdates(
     () => {
-      setNativeAttentionOpen(false)
+      presence.setNativeAttentionOpen(false)
       setSettingsPage('updates')
     },
-    showToast,
-    !toast && !nativeQuitState && runtimePreparationQuery.data?.firstUse === false,
+    notifications.showToast,
+    !notifications.toast &&
+      !notifications.sessionReminder &&
+      !presence.nativeQuitState &&
+      runtime.preparation?.firstUse === false,
   )
-  const aboutUpdatesView = (
-    <AboutUpdatesView
-      appInfo={appInfoQuery.data}
-      state={updates.state}
-      busy={updates.busy}
-      error={updates.error}
-      onCheck={() => void updates.check()}
-      onRetry={() => void updates.retry()}
-      onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
-    />
-  )
-  const appInfo = appInfoQuery.data
+
   const showWorkspace = (): void => {
-    beginUserSelection()
-    setNativeAttentionOpen(false)
+    const returningFromSettings = settingsPage !== null
+    presence.beginUserSelection()
+    presence.setNativeAttentionOpen(false)
+    projectDefaults.clear()
     setSettingsPage(null)
+    if (returningFromSettings && sessionSettings.creatingProjectId) {
+      void sessionSettings.startSessionCreation(
+        sessionSettings.creatingProjectId,
+        sessionSettings.creatingGroupId,
+        { forceForm: true },
+      )
+    }
   }
+
+  const openProjectDefaults = (projectId: string, options?: { returnToCreate?: boolean }): void => {
+    presence.beginUserSelection()
+    bumpInspectorNavigationEpoch()
+    presence.setNativeAttentionOpen(false)
+    panels.clearContextPanels()
+    sessionSettings.setSessionSettingsOpen(false)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    setSettingsPage(null)
+    if (!options?.returnToCreate) {
+      sessionSettings.clearCreationState()
+    }
+    setSelectedProjectId(projectId)
+    projectDefaults.open(projectId, options)
+  }
+
+  const closeProjectDefaults = (): void => {
+    const { returnToCreateProjectId } = projectDefaults.close()
+    if (returnToCreateProjectId) {
+      void sessionSettings.startSessionCreation(
+        returnToCreateProjectId,
+        sessionSettings.creatingGroupId,
+        { forceForm: true },
+      )
+    }
+  }
+
   const backToWorkspace = (): void => {
+    const returningFromAttention = presence.nativeAttentionOpen
     showWorkspace()
     window.requestAnimationFrame(() => {
       const restoredContext = document.querySelector<HTMLDialogElement>(
         '.workspace-context-dialog[open]',
       )
       if (restoredContext) restoredContext.focus({ preventScroll: true })
-      else settingsButtonRef.current?.focus({ preventScroll: true })
+      else if (
+        !returningFromAttention ||
+        !document.activeElement ||
+        document.activeElement === document.body
+      )
+        settingsButtonRef.current?.focus({ preventScroll: true })
     })
-  }
-
-  const chooseRuntimeExecutable = async (agentId: RuntimeAgentId): Promise<void> => {
-    if (choosingAgent) return
-    setChoosingAgent(agentId)
-    try {
-      const result = await window.pact.chooseRuntimeExecutable(agentId)
-      if (result.ok) {
-        queryClient.setQueryData<RuntimePreparation>(
-          foundationQueryKeys.runtimePreparation,
-          result.value,
-        )
-      } else {
-        await runtimePreparationQuery.refetch()
-      }
-    } finally {
-      setChoosingAgent(undefined)
-    }
-  }
-
-  const preparation = runtimePreparationQuery.data
-  const allAgentsReady = preparation?.agents.every((agent) => agent.state === 'ready') ?? false
-  const preparationError =
-    runtimePreparationQuery.error instanceof Error
-      ? runtimePreparationQuery.error.message
-      : undefined
-  const saveDefaultSessionSettings = async (
-    nextSettings: DefaultSessionSettings,
-  ): Promise<void> => {
-    if (!(await defaultSessionSettings.save(nextSettings))) return
-    if (preparation?.firstUse) {
-      await runtimePreparationQuery.refetch()
-      setShowFirstUseDefaults(false)
-    }
-  }
-
-  const startSessionCreation = async (projectId: string): Promise<void> => {
-    const selectionEpoch = beginUserSelection()
-    setNativeAttentionOpen(false)
-    invalidateContextRead()
-    setWorkspaceChangesPanel(undefined)
-    setSettingsPage(null)
-    setSelectedSessionId(undefined)
-    setSelectedProjectId(projectId)
-    setCreatingProjectId(projectId)
-    setCreationEditorState(undefined)
-    setSessionSettingsOpen(false)
-    setProjectFilePanel(undefined)
-    setProjectFilePanelExpanded(false)
-    setCreationLoading(true)
-    try {
-      const prepared = await sessionWorkspace.prepareCreation(projectId)
-      if (selectionEpoch === userSelectionEpoch.current) setCreationEditorState(prepared)
-    } finally {
-      if (selectionEpoch === userSelectionEpoch.current) setCreationLoading(false)
-    }
-  }
-
-  const createSession = async (
-    projectId: string,
-    nextSettings: DefaultSessionSettings,
-  ): Promise<void> => {
-    const selectionEpoch = beginUserSelection()
-    const openingId = crypto.randomUUID()
-    const created = await sessionWorkspace.create(projectId, nextSettings)
-    if (!created || selectionEpoch !== userSelectionEpoch.current) return
-    setCreatingProjectId(undefined)
-    setCreationEditorState(undefined)
-    setSelectedProjectId(projectId)
-    setSelectedSessionId(created.id)
-    recordSessionOpened(created.id, openingId)
   }
 
   const selectSession = (
     sessionId: string,
-    options?: { projectId?: string; openingId?: string; native?: boolean },
+    options?: {
+      projectId?: string
+      openingId?: string
+      native?: boolean
+      sidebarHidden?: boolean | undefined
+      skipOpenedRecord?: boolean
+    },
   ): void => {
-    if (!options?.native) beginUserSelection()
-    setNativeAttentionOpen(false)
-    setWorkspaceChangesPanel(undefined)
-    invalidateContextRead()
+    if (!options?.native) presence.beginUserSelection()
+    bumpInspectorNavigationEpoch()
+    presence.setNativeAttentionOpen(false)
+    panels.clearContextPanels({ clearMessageNavigation: true })
     setSettingsPage(null)
-    setCreatingProjectId(undefined)
-    setCreationEditorState(undefined)
-    setCreationLoading(false)
-    setSessionSettingsEditorState(undefined)
-    setSessionSettingsOpen(false)
-    setProjectFilePanel(undefined)
-    setProjectFilePanelExpanded(false)
-    const session = sessionWorkspace.catalog?.sessions.find((item) => item.id === sessionId)
-    setSelectedProjectId(options?.projectId ?? session?.projectId)
+    projectDefaults.clear()
+    sessionSettings.clearCreationState()
+    sessionSettings.clearSessionSettingsState()
+    if (activeSideChatId && !previewBackToSideChatId) {
+      sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
+    }
+    setSideChatsOpen(false)
+    setActiveSideChatId(undefined)
+    setPreviewBackToSideChatId(undefined)
+    sideChatFlow.setSideChatHandoffKey(undefined)
+    const remoteSessions = remoteControl.remoteCatalog?.sessions
+    const remoteProjects = remoteControl.remoteCatalog?.projects
+    const isRemoteTarget =
+      remoteControl.isRemoteActive &&
+      (Boolean(options?.skipOpenedRecord) ||
+        Boolean(remoteSessions?.some((item) => item.id === sessionId)) ||
+        Boolean(
+          options?.projectId && remoteProjects?.some((project) => project.id === options.projectId),
+        ))
+    if (!options?.native && remoteControl.isRemoteActive && !isRemoteTarget) {
+      void remoteControl.activateHost(null)
+    }
+    const session = (isRemoteTarget ? remoteSessions : sessionWorkspace.catalog?.sessions)?.find(
+      (item) => item.id === sessionId,
+    )
+    const projectId = options?.projectId ?? session?.projectId
+    setSelectedProjectId(projectId)
+    if (!isRemoteTarget) sessionWorkspace.retainSelected(sessionId)
+    selectedSessionIdRef.current = sessionId
     setSelectedSessionId(sessionId)
-    setMessageNavigation(undefined)
-    recordSessionOpened(sessionId, options?.openingId ?? crypto.randomUUID())
+    if (
+      options?.projectId &&
+      !options.sidebarHidden &&
+      !options?.skipOpenedRecord &&
+      !isRemoteTarget
+    )
+      presence.requestSessionLocation(options.projectId, sessionId)
+    if (!options?.skipOpenedRecord && !isRemoteTarget) {
+      presence.recordSessionOpened(sessionId, options?.openingId ?? crypto.randomUUID())
+    }
+  }
+
+  const selectRemoteSession = (hostId: string, projectId: string, sessionId: string): void => {
+    const selectionEpoch = presence.beginUserSelection()
+    void (async () => {
+      const activated = await remoteControl.activateHost(hostId)
+      if (!activated || selectionEpoch !== presence.userSelectionEpochRef.current) return
+      selectSession(sessionId, { projectId, skipOpenedRecord: true })
+    })()
+  }
+
+  const startRemoteSession = (hostId: string, projectId: string): void => {
+    const selectionEpoch = presence.beginUserSelection()
+    void (async () => {
+      const activated = await remoteControl.activateHost(hostId)
+      if (!activated || selectionEpoch !== presence.userSelectionEpochRef.current) return
+      await sessionSettings.startSessionCreation(projectId, undefined, { forceForm: true })
+    })()
+  }
+
+  const switchToLocalHost = (): void => {
+    void remoteControl.activateHost(null)
+    setSelectedSessionId(undefined)
+    setSelectedProjectId(undefined)
   }
 
   const enterResolvedSession = (change: SessionCatalogChange, openingId: string): void => {
@@ -639,836 +585,471 @@ function App(): React.JSX.Element {
       accepted.status === 'archived' ||
       (projects && !projects.projects.some((project) => project.id === accepted.projectId))
     ) {
-      showWarning('This Session is no longer available. Open its Project to review its status.')
+      notifications.showWarning(t('app.notice.session_unavailable'))
       return
     }
+    if (runtime.preparation && !runtime.preparation.firstUse)
+      runtime.setIsRuntimePreparationOpen(false)
     selectSession(accepted.id, {
       projectId: accepted.projectId,
       openingId,
       native: true,
+      sidebarHidden: accepted.sidebarHidden,
+      skipOpenedRecord: Boolean(change.resolvedSideChat),
     })
-  }
-  const acceptNativeSession = useEffectEvent(enterResolvedSession)
-  const showNativeAttention = useEffectEvent((): void => setNativeAttentionOpen(true))
-  useEffect(() => {
-    let active = true
-    let changed = false
-    let resolving = false
-    let pending:
-      | {
-          intent: Extract<NativeNavigationIntent, { kind: 'session' }>
-          requestId: number
-          selectionEpoch: number
-        }
-      | undefined
-    const drain = (): void => {
-      if (!active || resolving || !pending) return
-      const { intent, requestId, selectionEpoch } = pending
-      pending = undefined
-      const current = (): boolean =>
-        active &&
-        nativeNavigationRequest.current === requestId &&
-        userSelectionEpoch.current === selectionEpoch &&
-        nativeNavigationIntent.current?.navigationId === intent.navigationId
-      if (!current()) return
-      resolving = true
-      void window.pact
-        .resolveNativeSession({ sessionId: intent.sessionId })
-        .then((result) => {
-          if (!current()) return undefined
-          if (result.ok) acceptNativeSession(result.value, intent.navigationId)
-          else showWarning(result.error.message)
-          acknowledgeNativeNavigation(intent.navigationId)
-          return undefined
-        })
-        .catch(() => {
-          if (!current()) return
-          showWarning('Could not open this Session. Try its shortcut again to check its status.')
-          acknowledgeNativeNavigation(intent.navigationId)
-        })
-        .finally(() => {
-          resolving = false
-          drain()
-        })
-    }
-    const receive = (intent: NativeNavigationIntent): void => {
-      changed = true
-      if (
-        !active ||
-        intent.navigationId === nativeNavigationIntent.current?.navigationId ||
-        intent.navigationId === acknowledgedNativeNavigation.current
-      )
-        return
-      nativeNavigationIntent.current = intent
-      const requestId = ++nativeNavigationRequest.current
-      const selectionEpoch = ++userSelectionEpoch.current
-      if (intent.kind === 'attention') {
-        pending = undefined
-        showNativeAttention()
-        acknowledgeNativeNavigation(intent.navigationId)
-        return
-      }
-      pending = { intent, requestId, selectionEpoch }
-      drain()
-    }
-    const remove = window.pact.onNativeNavigationChanged(receive)
-    const readSelectionEpoch = userSelectionEpoch.current
-    void window.pact
-      .getNativeNavigation()
-      .then((result) => {
-        if (active && !changed && result.ok && result.value) {
-          if (readSelectionEpoch === userSelectionEpoch.current) receive(result.value)
-          else {
-            nativeNavigationIntent.current = result.value
-            acknowledgeNativeNavigation(result.value.navigationId)
-          }
-        }
-        return undefined
-      })
-      .catch(() => undefined)
-    return () => {
-      active = false
-      pending = undefined
-      remove()
-      // oxlint-disable-next-line react-hooks/exhaustive-deps -- This is a request generation, not a rendered node; invalidate the current asynchronous resolve on disposal.
-      nativeNavigationRequest.current++
-      nativeNavigationIntent.current = undefined
-    }
-  }, [acknowledgeNativeNavigation, showWarning])
-
-  useEffect(() => {
-    let active = true
-    let changed = false
-    const receive = (state: NativeQuitState | null): void => {
-      changed = true
-      if (!active) return
-      if (state && state.operationId !== nativeQuitOperation.current) {
-        nativeQuitOperation.current = state.operationId
-        beginUserSelection()
-      }
-      if (state && !nativeQuitFocus.current && document.activeElement instanceof HTMLElement)
-        nativeQuitFocus.current = document.activeElement
-      if (!state) {
-        nativeQuitOperation.current = undefined
-        const focus = nativeQuitFocus.current
-        nativeQuitFocus.current = undefined
-        window.requestAnimationFrame(() => {
-          const modal = document.querySelector('dialog:modal')
-          if (
-            active &&
-            focus?.isConnected &&
-            !focus.closest('[inert]') &&
-            (!modal || (focus && modal.contains(focus)))
-          )
-            focus.focus({ preventScroll: true })
-        })
-      }
-      setNativeQuitState(state)
-    }
-    const remove = window.pact.onNativeQuitStateChanged(receive)
-    void window.pact
-      .getNativeQuitState()
-      .then((result) => {
-        if (active && !changed && result.ok) receive(result.value)
-        return undefined
-      })
-      .catch(() => undefined)
-    return () => {
-      active = false
-      remove()
-    }
-  }, [beginUserSelection])
-
-  const openAttentionSession = async (sessionId: string): Promise<void> => {
-    const selectionEpoch = beginUserSelection()
-    const requestId = ++nativeNavigationRequest.current
-    const openingId = crypto.randomUUID()
-    try {
-      const result = await window.pact.resolveNativeSession({ sessionId })
-      if (
-        selectionEpoch !== userSelectionEpoch.current ||
-        requestId !== nativeNavigationRequest.current
-      )
-        return
-      if (!result.ok) {
-        showWarning(result.error.message)
-        return
-      }
-      enterResolvedSession(result.value, openingId)
-    } catch {
-      if (
-        selectionEpoch === userSelectionEpoch.current &&
-        requestId === nativeNavigationRequest.current
-      )
-        showWarning('Could not open this Session. Try again to check its status.')
+    if (change.resolvedSideChat && change.resolvedSideChat.status !== 'archived') {
+      sideChatFlow.applyResolvedSideChat(change.resolvedSideChat)
     }
   }
 
-  const openSessionSettings = async (sessionId: string): Promise<void> => {
-    const selectionEpoch = beginUserSelection()
-    invalidateContextRead()
-    setWorkspaceChangesPanel(undefined)
-    setProjectFilePanel(undefined)
-    setSessionSettingsEditorState(undefined)
-    setSessionSettingsLoading(true)
-    setSessionSettingsOpen(true)
-    setProjectFilePanelExpanded(false)
-    try {
-      const editor = await sessionWorkspace.loadSettings(sessionId)
-      if (selectionEpoch === userSelectionEpoch.current) setSessionSettingsEditorState(editor)
-    } finally {
-      if (selectionEpoch === userSelectionEpoch.current) setSessionSettingsLoading(false)
+  useLayoutEffect(() => {
+    prepareCreationRef.current = () => {
+      bumpInspectorNavigationEpoch()
+      projectDefaults.clear()
+      panels.clearContextPanels()
+      if (activeSideChatId) {
+        sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
+      }
+      setActiveSideChatId(undefined)
+      setSideChatsOpen(false)
+      setPreviewBackToSideChatId(undefined)
+      sideChatFlow.setSideChatHandoffKey(undefined)
     }
-  }
-
-  const readProjectFile = async (sessionId: string, target: ProjectFileTarget): Promise<void> => {
-    setWorkspaceChangesPanel(undefined)
-    const requestId = invalidateContextRead()
-    const commentNavigation = Boolean(target.commentId)
-    if (commentNavigation) {
-      setSessionSettingsOpen(false)
-      setProjectFilePanel(undefined)
-    } else {
-      setSessionSettingsOpen(true)
-      setProjectFilePanel({ target, loading: true })
+    prepareSessionSettingsRef.current = () => {
+      bumpInspectorNavigationEpoch()
+      panels.clearContextPanels()
+      if (activeSideChatId) {
+        sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
+      }
+      setSideChatsOpen(false)
+      setPreviewBackToSideChatId(undefined)
     }
-    try {
-      const {
-        commentId: _commentId,
-        endColumn: _endColumn,
-        expectedContentHash,
-        quote: _quote,
-        startColumn: _startColumn,
-        ...input
-      } = target
-      const result = await window.pact.readProjectFile({ sessionId, ...input })
-      if (requestId !== projectFileRequestRef.current) return
-      if (!result.ok) {
-        if (commentNavigation) {
-          showToast('Comment source is unavailable.', 'error')
-          return
-        }
-        setProjectFilePanel({ target, loading: false, error: result.error.message })
-        return
-      }
-      if (expectedContentHash && result.value.contentHash !== expectedContentHash) {
-        if (commentNavigation) {
-          showToast('Comment source has changed.', 'warning')
-          return
-        }
-        setProjectFilePanel({
-          target,
-          loading: false,
-          error: 'This file no longer matches the requested version.',
-        })
-        return
-      }
-      setSessionSettingsOpen(true)
-      setProjectFilePanel({ target, file: result.value, loading: false })
-    } catch {
-      if (requestId !== projectFileRequestRef.current) return
-      if (commentNavigation) {
-        showToast('Comment source is unavailable.', 'error')
-        return
-      }
-      setProjectFilePanel({
-        target,
-        loading: false,
-        error: 'Pact could not connect to the file reader.',
+    clearPanelsForSideChatRef.current = () => {
+      panels.clearContextPanels()
+      sessionSettings.clearSessionSettingsState()
+    }
+    selectParentSessionRef.current = (sessionId, projectId) => {
+      selectSession(sessionId, {
+        projectId,
+        ...(remoteControl.isRemoteActive ? { skipOpenedRecord: true } : {}),
       })
     }
-  }
+  })
 
-  const readSkillDocument = async (
-    sessionId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
-  ): Promise<void> => {
-    const epoch = invalidateContextRead(),
-      requestId = crypto.randomUUID()
-    skillDocumentRequest.current = requestId
-    setProjectFilePanel(undefined)
-    setWorkspaceChangesPanel(undefined)
-    setSessionSettingsOpen(true)
-    setSkillDocumentPanel({ sessionId, skill, loading: true })
-    try {
-      const result = await window.pact.readSkillDocument({
-        sessionId,
-        agentId: skill.agentId,
-        skillId: skill.id,
-        requestId,
+  const { openAttentionSession } = useNativeNavigation({
+    presence,
+    showWarning: notifications.showWarning,
+    onEnterResolvedSession: enterResolvedSession,
+    onBackToWorkspace: backToWorkspace,
+  })
+
+  const openCrossSession = (sessionId: string): void => {
+    const activeSessions = remoteControl.isRemoteActive
+      ? remoteControl.remoteCatalog?.sessions
+      : sessionWorkspace.catalog?.sessions
+    const existing = activeSessions?.find(
+      (session) => session.id === sessionId && session.status !== 'archived',
+    )
+    if (existing) {
+      selectSession(existing.id, {
+        projectId: existing.projectId,
+        ...(remoteControl.isRemoteActive ? { skipOpenedRecord: true } : {}),
       })
-      if (epoch !== projectFileRequestRef.current) return
-      setSkillDocumentPanel(
-        result.ok
-          ? { sessionId, skill, loading: false, document: result.value }
-          : { sessionId, skill, loading: false, error: result.error.message },
-      )
-    } catch {
-      if (epoch === projectFileRequestRef.current)
-        setSkillDocumentPanel({
-          sessionId,
-          skill,
-          loading: false,
-          error: 'Pact could not read this Skill document.',
-        })
-    } finally {
-      if (skillDocumentRequest.current === requestId) skillDocumentRequest.current = undefined
-    }
-  }
-
-  const openProjectFile = (target: ProjectFileTarget): void => {
-    if (!selectedSessionId) return
-    void readProjectFile(selectedSessionId, target)
-  }
-
-  const openWorkspaceChanges = (
-    changeSetId: string,
-    path: string,
-    expectedGeneration?: number,
-    revision?: number,
-  ): void => {
-    if (!selectedSessionId) return
-    if (expectedGeneration !== undefined && expectedGeneration !== projectFileRequestRef.current)
       return
-    invalidateContextRead()
-    setProjectFilePanel(undefined)
-    setSessionSettingsEditorState(undefined)
-    const observedRevision =
-      conversation.snapshot?.sessionId === selectedSessionId
-        ? conversation.snapshot.runs.find((run) => run.workspaceChanges?.id === changeSetId)
-            ?.workspaceChanges?.revision
-        : undefined
-    setWorkspaceChangesPanel((current) => ({
-      sessionId: selectedSessionId,
-      changeSetId,
-      path,
-      revision:
-        Math.max(
-          revision ?? 0,
-          observedRevision ?? 0,
-          current?.sessionId === selectedSessionId && current.changeSetId === changeSetId
-            ? (current.revision ?? 0)
-            : 0,
-        ) || undefined,
-    }))
-    setSessionSettingsOpen(true)
-  }
-
-  const openSentComment = (comment: AnchoredComment): void => {
-    if (!selectedSessionId) return
-    setWorkspaceChangesPanel(undefined)
-    setProjectFilePanel(undefined)
-    setSessionSettingsOpen(false)
-    const requestedSessionId = selectedSessionId
-    const requestId = invalidateContextRead()
-    void (async () => {
-      const resolved = await window.pact.resolveCommentSource(requestedSessionId, comment.id)
-      if (requestId !== projectFileRequestRef.current) return
-      if (!resolved.ok) {
-        showToast('Comment source is unavailable.', 'error')
-        return
-      }
-      if (resolved.value.status !== 'resolved') {
-        showToast(
-          resolved.value.status === 'outdated'
-            ? 'Comment source has changed.'
-            : 'Comment location is unavailable.',
-          'warning',
-        )
-        return
-      }
-      const anchor = resolved.value.anchor
-      if (anchor.type === 'todo') {
-        setTodoNavigation({
-          sessionId: requestedSessionId,
-          taskId: anchor.taskId,
-          todoId: anchor.todoId,
-          todoRevision: anchor.todoRevision,
-          navigationId: crypto.randomUUID(),
-          ...(anchor.selection ? { selection: anchor.selection } : {}),
-        })
-        return
-      }
-      if (anchor.type === 'file') {
-        void readProjectFile(requestedSessionId, {
-          path: anchor.path,
-          lineStart: anchor.startLine,
-          lineEnd: anchor.endLine,
-          startColumn: anchor.startColumn,
-          endColumn: anchor.endColumn,
-          expectedContentHash: anchor.contentHash,
-          commentId: comment.id,
-          quote: anchor.quote,
-        })
-        return
-      }
-      setMessageNavigation({
-        sessionId: requestedSessionId,
-        navigationId: crypto.randomUUID(),
-        messageId: anchor.messageId,
-        startOffset: anchor.startOffset,
-        endOffset: anchor.endOffset,
-        textBasis: anchor.textBasis,
-        ...(anchor.plan ? { plan: anchor.plan } : {}),
-        ...(anchor.report ? { report: anchor.report } : {}),
-      })
-    })()
-  }
-
-  const createFileComment = async (
-    anchor: import('@pact/contracts').FileCommentAnchor,
-    body: string,
-  ): Promise<boolean> => {
-    if (!selectedSessionId) return false
-    return commentDraftSaveSucceeded(
-      await conversation.saveCommentDraft({
-        mode: 'create',
-        sessionId: selectedSessionId,
-        commentId: crypto.randomUUID(),
-        body,
-        anchor,
-      }),
-    )
-  }
-
-  const retryProjectFile = (): void => {
-    if (!selectedSessionId || !projectFilePanel) return
-    void readProjectFile(selectedSessionId, projectFilePanel.target)
-  }
-
-  const saveSessionSettings = async (
-    sessionId: string,
-    nextSettings: DefaultSessionSettings,
-  ): Promise<void> => {
-    const selectionEpoch = userSelectionEpoch.current
-    const editor = await sessionWorkspace.saveSettings(sessionId, nextSettings)
-    if (editor && selectionEpoch === userSelectionEpoch.current)
-      setSessionSettingsEditorState(editor)
-  }
-
-  const archiveSession = async (
-    sessionId: string,
-    operationId?: string,
-    prepared?: WorkspaceArchivePreview,
-  ): Promise<boolean> => {
-    const selectionEpoch = userSelectionEpoch.current
-    const session =
-      sessionWorkspace.catalog?.sessions.find((item) => item.id === sessionId) ??
-      (prepared?.scope.kind === 'session' && prepared.scope.sessionId === sessionId
-        ? { id: sessionId, title: prepared.title, projectId: prepared.projectId }
-        : undefined)
-    if (!session || !(await sessionWorkspace.archive(sessionId, operationId))) return false
-    if (selectionEpoch !== userSelectionEpoch.current) return true
-
-    if (selectedSessionId === sessionId) {
-      setWorkspaceChangesPanel(undefined)
-      setSelectedSessionId(undefined)
-      setSessionSettingsEditorState(undefined)
-      setSessionSettingsOpen(false)
-      setProjectFilePanel(undefined)
-      setProjectFilePanelExpanded(false)
     }
-    setSelectedProjectId(session.projectId)
-    return true
-  }
-
-  const archiveProject = async (
-    projectId: string,
-    operationId?: string,
-    prepared?: WorkspaceArchivePreview,
-  ): Promise<boolean> => {
-    const selectionEpoch = userSelectionEpoch.current
-    const project =
-      projectCatalog.catalog?.projects.find((item) => item.id === projectId) ??
-      (prepared?.scope.kind === 'project' && prepared.scope.projectId === projectId
-        ? { id: projectId, name: prepared.title }
-        : undefined)
-    if (!project || !(await projectCatalog.archive(projectId, operationId))) return false
-    if (selectionEpoch !== userSelectionEpoch.current) return true
-
-    const selectedSession = sessionWorkspace.catalog?.sessions.find(
-      (session) => session.id === selectedSessionId,
-    )
-    if (selectedSession?.projectId === projectId) {
-      setWorkspaceChangesPanel(undefined)
-      setSelectedSessionId(undefined)
-      setSessionSettingsEditorState(undefined)
-      setSessionSettingsOpen(false)
-      setProjectFilePanel(undefined)
-      setProjectFilePanelExpanded(false)
+    if (remoteControl.isRemoteActive) {
+      notifications.showWarning(t('app.notice.session_unavailable'))
+      return
     }
-    if (creatingProjectId === projectId) {
-      setCreatingProjectId(undefined)
-      setCreationEditorState(undefined)
+    void openAttentionSession(sessionId)
+  }
+
+  const clearSelectedSessionState = (): void => {
+    bumpInspectorNavigationEpoch()
+    panels.clearContextPanels()
+    selectedSessionIdRef.current = undefined
+    setSelectedSessionId(undefined)
+    sessionSettings.clearSessionSettingsState()
+    setSideChatsOpen(false)
+    setActiveSideChatId(undefined)
+    setPreviewBackToSideChatId(undefined)
+    sideChatFlow.setSideChatHandoffKey(undefined)
+  }
+
+  const handleSessionRemovedFromWorkspace = (sessionId: string, projectId: string): void => {
+    if (selectedSessionIdRef.current === sessionId) {
+      clearSelectedSessionState()
+    } else if (activeSideChatId === sessionId || previewBackToSideChatId === sessionId) {
+      if (activeSideChatId === sessionId) setActiveSideChatId(undefined)
+      if (previewBackToSideChatId === sessionId) setPreviewBackToSideChatId(undefined)
+      sideChatFlow.setSideChatHandoffKey(undefined)
     }
-    if (selectedProjectId === projectId) setSelectedProjectId(undefined)
-    return true
+    setSelectedProjectId(projectId)
   }
 
-  const completeArchive = (item: WorkspaceArchivePreview): Promise<boolean> =>
-    item.scope.kind === 'session'
-      ? archiveSession(item.scope.sessionId, item.operationId, item)
-      : archiveProject(item.scope.projectId, item.operationId, item)
-
-  // This ref is the synchronous admission view of the same App-owned result projection.
-  const updateArchiveResults = (update: (current: ArchiveResult[]) => ArchiveResult[]): void => {
-    const next = update(archiveResultsRef.current)
-    archiveResultsRef.current = next
-    setArchiveResults(next)
-  }
-
-  const recordArchiveResult = (result: ArchiveResult): void => {
-    updateArchiveResults((current) => {
-      const previous = current.find((item) => item.id === result.id)
-      return previous
-        ? current.map((item) => (item.id === result.id ? result : item))
-        : [result, ...current]
-    })
-  }
-
-  const setArchiveActionError = (id: string, message?: string): void => {
-    updateArchiveResults((current) =>
-      current.map((result) => {
-        if (result.id !== id) return result
-        const { actionError: _previous, ...rest } = result
-        return message ? { ...rest, actionError: message } : rest
-      }),
-    )
-  }
-
-  const acceptArchiveReceipt = async (
-    id: string,
-    item: WorkspaceArchivePreview,
-    receipt: WorkspaceArchiveReceipt,
-    inDialog: boolean,
-  ): Promise<void> => {
-    const receiptTarget =
-      receipt.preview.scope.kind === 'session'
-        ? receipt.preview.scope.sessionId
-        : receipt.preview.scope.projectId
-    const target = item.scope.kind === 'session' ? item.scope.sessionId : item.scope.projectId
-    if (
-      receipt.preview.operationId !== item.operationId ||
-      receipt.preview.scope.kind !== item.scope.kind ||
-      receiptTarget !== target
-    )
-      throw new Error('The archive receipt did not match this operation.')
-    const state =
-      receipt.state === 'archived'
-        ? 'archived'
-        : receipt.state === 'unresolved' || receipt.state === 'stopping'
-          ? 'unresolved'
-          : 'failed'
-    const message =
-      receipt.message ??
-      (state === 'unresolved'
-        ? 'The archive result is not confirmed. Check this operation before trying again.'
-        : state === 'failed'
-          ? 'This item has not been archived. Its tasks changed or the confirmation expired. Review again before archiving.'
-          : undefined)
-    recordArchiveResult({
-      id,
-      item: archiveItem(item),
-      state,
-      preview: item,
-      receipt,
-      ...(message ? { message } : {}),
-    })
-    if (state === 'archived') {
-      // Only durable success permits this idempotent catalog read; it never repeats Stop.
-      if (!(await completeArchive(item))) {
-        setArchiveActionError(
-          id,
-          'Archived, but the workspace could not refresh. Reload the workspace to show its saved state.',
-        )
-        sessionWorkspace.retry()
-        projectCatalog.retry()
-      }
-      if (inDialog) {
-        setArchivePreview(undefined)
-        archiveBusyRef.current = false
-      }
-    } else if (inDialog) {
-      setArchiveReceipt(receipt)
-      setArchiveError(message)
+  useLayoutEffect(() => {
+    handleSessionDeletedPushRef.current = (sessionId, projectId) => {
+      sideChatFlow.purgeSideChatCaches({ sessionId })
+      handleSessionRemovedFromWorkspace(sessionId, projectId)
     }
-  }
+  })
 
-  const runArchive = async (id: string, item: WorkspaceArchivePreview): Promise<void> => {
-    if (archiveStoppingRef.current) return
-    archiveStoppingRef.current = true
-    setArchiveStopping(true)
-    setArchiveAction({ id, kind: 'archiving' })
-    setArchiveError(undefined)
-    try {
-      if (await completeArchive(item)) {
-        recordArchiveResult({ id, item: archiveItem(item), state: 'archived', preview: item })
-        setArchivePreview(undefined)
-        archiveBusyRef.current = false
-      } else {
-        const receipt = unwrapRpcResult(
-          await window.pact.readWorkspaceArchive({ operationId: item.operationId }),
-        )
-        await acceptArchiveReceipt(id, item, receipt, true)
-      }
-    } catch {
-      const message =
-        'The archive result could not be confirmed. Check its status before trying again.'
-      recordArchiveResult({
-        id,
-        item: archiveItem(item),
-        state: 'unresolved',
-        preview: item,
-        message,
-      })
-      setArchiveError(message)
-      // An unknown outcome stays read-only even when no durable receipt was returned.
-      setArchiveReceipt(undefined)
-    } finally {
-      archiveStoppingRef.current = false
-      setArchiveStopping(false)
-      setArchiveAction(undefined)
-    }
-  }
-
-  const closeArchive = (): void => {
-    if (archiveStoppingRef.current) return
-    const result = archiveResultsRef.current.find((item) => item.id === archiveResultId)
-    if (
-      archivePreview &&
-      result?.state !== 'unresolved' &&
-      (!archiveReceipt || archiveReceipt.state === 'prepared')
-    )
-      void window.pact
-        .cancelWorkspaceArchive({ operationId: archivePreview.operationId })
+  const archive = useArchiveFlow({
+    queryClient,
+    projectCatalog,
+    sessionWorkspace,
+    userSelectionEpochRef: presence.userSelectionEpochRef,
+    beginUserSelection: presence.beginUserSelection,
+    requestSessionLocation: presence.requestSessionLocation,
+    settingsButtonRef,
+    showToast: notifications.showToast,
+    showWarning: notifications.showWarning,
+    showError: notifications.showError,
+    purgeSideChatCaches: sideChatFlow.purgeSideChatCaches,
+    onSessionArchived: handleSessionRemovedFromWorkspace,
+    onProjectArchived: (projectId) => {
+      void import('./components/terminal/terminal-view-cache')
+        .then((module) => module.disposeProjectTerminalViews(projectId))
         .catch(() => undefined)
-    setArchivePreview(undefined)
-    setArchiveReceipt(undefined)
-    setArchiveError(undefined)
-    setArchiveResultId(undefined)
-    archiveBusyRef.current = false
-  }
-
-  const checkArchiveResult = async (result: ArchiveResult, inDialog = false): Promise<void> => {
-    if ((!inDialog && archiveBusyRef.current) || archiveStoppingRef.current || !result.preview)
-      return
-    archiveStoppingRef.current = true
-    archiveBusyRef.current = true
-    setArchiveAction({ id: result.id, kind: 'checking' })
-    setArchiveActionError(result.id)
-    if (inDialog) setArchiveStopping(true)
-    try {
-      const receipt = unwrapRpcResult(
-        await window.pact.readWorkspaceArchive({ operationId: result.preview.operationId }),
+      const selectedSession = sessionWorkspace.catalog?.sessions.find(
+        (session) => session.id === selectedSessionIdRef.current,
       )
-      await acceptArchiveReceipt(result.id, result.preview, receipt, inDialog)
-    } catch {
-      const message =
-        'Could not check this archive. Try Check status again; its result is still unconfirmed.'
-      setArchiveActionError(result.id, message)
-      if (inDialog) setArchiveError(message)
-    } finally {
-      archiveStoppingRef.current = false
-      setArchiveAction(undefined)
-      if (inDialog) setArchiveStopping(false)
-      else archiveBusyRef.current = false
-    }
-  }
-
-  const requestArchive = async (scope: WorkspaceArchiveScope, resultId?: string): Promise<void> => {
-    if (archiveBusyRef.current) return
-    const targetId = scope.kind === 'session' ? scope.sessionId : scope.projectId
-    const existing = archiveResultsRef.current.find(
-      (result) => result.item.kind === scope.kind && result.item.id === targetId,
-    )
-    if (existing?.state === 'unresolved') {
-      await checkArchiveResult(existing)
-      return
-    }
-    if (existing?.state === 'archived') {
-      showWarning('This item is already archived. Use Undo to restore it first.')
-      return
-    }
-    if (!existing && archiveResultsRef.current.length >= ARCHIVE_RESULT_LIMIT) {
-      showWarning('Review or dismiss some archive results before archiving more items.')
-      return
-    }
-    const id = existing?.id ?? resultId ?? crypto.randomUUID()
-    const fallback: ArchivedItem | undefined =
-      scope.kind === 'session'
-        ? (() => {
-            const session = sessionWorkspace.catalog?.sessions.find(
-              (item) => item.id === scope.sessionId,
-            )
-            return session
-              ? {
-                  kind: 'session' as const,
-                  id: session.id,
-                  title: session.title,
-                  projectId: session.projectId,
-                }
-              : undefined
-          })()
-        : (() => {
-            const project = projectCatalog.catalog?.projects.find(
-              (item) => item.id === scope.projectId,
-            )
-            return project
-              ? { kind: 'project' as const, id: project.id, title: project.name }
-              : undefined
-          })()
-    if (fallback && fallback.title.length > 4096) {
-      showError('This item name exceeds the archive display limit. Rename it before archiving.')
-      return
-    }
-    archiveBusyRef.current = true
-    setArchiveResultId(id)
-    setArchiveAction({ id, kind: 'preparing' })
-    setArchiveReceipt(undefined)
-    setArchiveError(undefined)
-    try {
-      const prepared = unwrapRpcResult(
-        await window.pact.prepareWorkspaceArchive({ operationId: crypto.randomUUID(), scope }),
-      )
-      setArchivePreview(prepared)
-      if (prepared.blockedReason)
-        recordArchiveResult({
-          id,
-          item: archiveItem(prepared),
-          state: 'failed',
-          preview: prepared,
-          message: prepared.blockedReason,
-        })
-      else if (!prepared.tasks.length) await runArchive(id, prepared)
-    } catch (error) {
-      const message =
-        error instanceof Error && error.message.length <= 2048
-          ? error.message
-          : 'Could not prepare this archive. Review the item and try again.'
-      if (fallback || existing)
-        recordArchiveResult({ id, item: fallback ?? existing!.item, state: 'failed', message })
-      else showError(message)
-      setArchivePreview(undefined)
-      archiveBusyRef.current = false
-    } finally {
-      setArchiveAction(undefined)
-    }
-  }
-
-  const confirmArchive = async (): Promise<void> => {
-    if (!archivePreview || archiveStoppingRef.current || !archiveResultId) return
-    await runArchive(archiveResultId, archivePreview)
-  }
-
-  const checkArchive = async (): Promise<void> => {
-    const result = archiveResultsRef.current.find((item) => item.id === archiveResultId)
-    if (result) await checkArchiveResult(result, true)
-  }
-
-  const reviewArchive = (): void => {
-    if (!archivePreview || archiveStoppingRef.current) return
-    const scope = archivePreview.scope
-    const id = archiveResultId
-    closeArchive()
-    void requestArchive(scope, id)
-  }
-
-  const dismissArchiveResults = (id?: string): void => {
-    if (archiveBusyRef.current) return
-    updateArchiveResults((current) =>
-      current.filter(
-        (result) => result.state === 'unresolved' || (id !== undefined && result.id !== id),
-      ),
-    )
-    if (!archiveResultsRef.current.length) settingsButtonRef.current?.focus()
-  }
-
-  const restoreArchived = async (result: ArchiveResult): Promise<void> => {
-    if (
-      archiveBusyRef.current ||
-      result.state !== 'archived' ||
-      !archiveResultsRef.current.some((item) => item.id === result.id)
-    )
-      return
-    const item = result.item
-    if (
-      item.kind === 'session' &&
-      !projectCatalog.catalog?.projects.some((project) => project.id === item.projectId)
-    ) {
-      setArchiveActionError(
-        result.id,
-        'Restore or re-add its Project first, then undo this Session archive.',
-      )
-      return
-    }
-    const selectionEpoch = beginUserSelection()
-    const openingId = crypto.randomUUID()
-    archiveBusyRef.current = true
-    setArchiveAction({ id: result.id, kind: 'restoring' })
-    setArchiveActionError(result.id)
-    try {
-      const restored =
-        item.kind === 'session'
-          ? await sessionWorkspace.restore(item.id)
-          : await projectCatalog.restore(item.id)
-      if (!restored) {
-        setArchiveActionError(
-          result.id,
-          'Could not confirm the restore. Try Undo again to check its saved state.',
-        )
-        return
+      if (selectedSession?.projectId === projectId) {
+        clearSelectedSessionState()
       }
-      updateArchiveResults((current) => current.filter((entry) => entry.id !== result.id))
-      if (selectionEpoch !== userSelectionEpoch.current) return
-      invalidateContextRead()
-      setWorkspaceChangesPanel(undefined)
-      setProjectFilePanel(undefined)
-      setSessionSettingsOpen(false)
+      if (sessionSettings.creatingProjectId === projectId) {
+        sessionSettings.cancelSessionCreation()
+      }
+      if (projectDefaults.editingProjectId === projectId) {
+        projectDefaults.clear()
+      }
+      if (selectedProjectId === projectId) setSelectedProjectId(undefined)
+    },
+    onProjectRestored: (projectId) => {
+      panels.clearContextPanels()
+      projectDefaults.clear()
+      sessionSettings.clearCreationState()
+      sessionSettings.setSessionSettingsOpen(false)
       setSettingsPage(null)
-      if (item.kind === 'session') {
-        selectSession(item.id, { projectId: item.projectId, openingId, native: true })
-      } else {
-        setSelectedProjectId(item.id)
-        setSelectedSessionId(undefined)
-      }
-      if (!archiveResultsRef.current.length) settingsButtonRef.current?.focus()
+      setSelectedProjectId(projectId)
+      setSelectedSessionId(undefined)
+    },
+    remoteContext: {
+      activeHostKey: remoteControl.activeHostKey,
+      isRemoteActive: remoteControl.isRemoteActive,
+      remoteProjects: remoteControl.remoteCatalog?.projects ?? [],
+      onRemoteSessionDeleted: remoteControl.removeRemoteSession,
+    },
+  })
+
+  const undoMainWorkspaceChanges = async (changeSetId: string, path?: string): Promise<boolean> => {
+    try {
+      return await conversation.undoWorkspaceChanges(changeSetId, path)
     } catch {
-      setArchiveActionError(
-        result.id,
-        'Could not confirm the restore. Try Undo again to check its saved state.',
-      )
-    } finally {
-      archiveBusyRef.current = false
-      setArchiveAction(undefined)
+      notifications.showError(t('app.notice.undo_changes_failed'))
+      return false
     }
   }
 
-  const toastNotice = toast ? (
-    <AppToast key={toast.id} message={toast.message} tone={toast.tone} onDismiss={dismissToast} />
+  const undoSideChatWorkspaceChanges = async (
+    changeSetId: string,
+    path?: string,
+  ): Promise<boolean> => {
+    try {
+      return await sideChatFlow.conversation.undoWorkspaceChanges(changeSetId, path)
+    } catch {
+      notifications.showError(t('app.notice.undo_changes_failed'))
+      return false
+    }
+  }
+
+  const undoWorkspaceFile = async (changeSetId: string, path: string): Promise<boolean> => {
+    if (
+      activeSideChatId &&
+      panels.visibleWorkspaceChangesPanel?.sessionId === activeSideChatId &&
+      panels.visibleWorkspaceChangesPanel.changeSetId === changeSetId
+    ) {
+      return undoSideChatWorkspaceChanges(changeSetId, path)
+    }
+    return undoMainWorkspaceChanges(changeSetId, path)
+  }
+
+  const { syncWorktreeForParentSession } = sideChatFlow
+  const liveSnapshotSession = conversation.snapshot?.session
+  useEffect(() => {
+    if (!liveSnapshotSession) return
+    const liveWorktree = liveSnapshotSession.worktree
+    syncWorktreeForParentSession(liveSnapshotSession.id, liveWorktree)
+    if (remoteControl.isRemoteActive) return
+    queryClient.setQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog, (cache) => {
+      if (!cache) return cache
+      const idx = cache.sessions.findIndex((item) => item.id === liveSnapshotSession.id)
+      if (idx < 0) return cache
+      const existing = cache.sessions[idx]!
+      const worktreeUnchanged =
+        existing.worktree?.id === liveWorktree?.id &&
+        existing.worktree?.status === liveWorktree?.status &&
+        existing.worktree?.canonicalPath === liveWorktree?.canonicalPath &&
+        existing.worktree?.branchName === liveWorktree?.branchName &&
+        existing.worktree?.mergedCommitOid === liveWorktree?.mergedCommitOid &&
+        existing.worktree?.mergedAt === liveWorktree?.mergedAt
+      const roUnchanged =
+        liveSnapshotSession.autoApproveReadOnlyDelegations === undefined ||
+        Boolean(existing.autoApproveReadOnlyDelegations) ===
+          liveSnapshotSession.autoApproveReadOnlyDelegations
+      const limitUnchanged =
+        liveSnapshotSession.delegationLimitDisabled === undefined ||
+        Boolean(existing.delegationLimitDisabled) === liveSnapshotSession.delegationLimitDisabled
+      const existingGrants = existing.autoApproveWriteGrants ?? []
+      const liveGrants = liveSnapshotSession.autoApproveWriteGrants
+      const grantsUnchanged =
+        liveGrants === undefined ||
+        (existingGrants.length === liveGrants.length &&
+          existingGrants.every(
+            (grant, i) =>
+              grant.roleId === liveGrants[i]?.roleId &&
+              grant.definitionRevision === liveGrants[i]?.definitionRevision &&
+              grant.agentId === liveGrants[i]?.agentId,
+          ))
+      if (worktreeUnchanged && roUnchanged && limitUnchanged && grantsUnchanged) {
+        return cache
+      }
+      const nextSession = { ...existing, worktree: liveWorktree }
+      if (liveSnapshotSession.autoApproveReadOnlyDelegations !== undefined) {
+        if (liveSnapshotSession.autoApproveReadOnlyDelegations) {
+          nextSession.autoApproveReadOnlyDelegations = true
+        } else {
+          delete nextSession.autoApproveReadOnlyDelegations
+        }
+      }
+      if (liveSnapshotSession.delegationLimitDisabled !== undefined) {
+        if (liveSnapshotSession.delegationLimitDisabled) {
+          nextSession.delegationLimitDisabled = true
+        } else {
+          delete nextSession.delegationLimitDisabled
+        }
+      }
+      if (liveGrants !== undefined) {
+        if (liveGrants.length > 0) {
+          nextSession.autoApproveWriteGrants = liveGrants
+        } else {
+          delete nextSession.autoApproveWriteGrants
+        }
+      }
+      const nextSessions = [...cache.sessions]
+      nextSessions[idx] = nextSession
+      return { ...cache, sessions: nextSessions }
+    })
+  }, [liveSnapshotSession, queryClient, remoteControl.isRemoteActive, syncWorktreeForParentSession])
+
+  const handleSelectSearchHit = useWorkspaceSearchNavigation({
+    queryClient,
+    selectedSessionId,
+    selectedSessionIdRef,
+    catalogSessions: remoteControl.isRemoteActive
+      ? (remoteControl.remoteCatalog?.sessions ?? [])
+      : (sessionWorkspace.catalog?.sessions ?? []),
+    isRemoteActive: remoteControl.isRemoteActive,
+    residentMessages: conversation.snapshot?.messages,
+    userSelectionEpochRef: presence.userSelectionEpochRef,
+    inspectorNavigationEpochRef,
+    beginUserSelection: presence.beginUserSelection,
+    bumpInspectorNavigationEpoch,
+    selectSession,
+    panels,
+    clearSessionSettingsState: sessionSettings.clearSessionSettingsState,
+    setPreviewBackToSideChatId,
+    applyResolvedSideChat: sideChatFlow.applyResolvedSideChat,
+    showWarning: notifications.showWarning,
+    showToast: notifications.showToast,
+  })
+
+  const toastNotice = notifications.toast ? (
+    <AppToast
+      key={notifications.toast.id}
+      message={notifications.toast.message}
+      tone={notifications.toast.tone}
+      onDismiss={notifications.dismissToast}
+    />
   ) : undefined
-  const quitConfirmation = nativeQuitState ? (
-    <NativeQuitConfirmation key={nativeQuitState.operationId} state={nativeQuitState} />
+  const currentReminder = notifications.sessionReminder?.current
+  const sessionReminderNotice =
+    currentReminder &&
+    presence.documentVisible &&
+    presence.windowFocused &&
+    !notifications.toast &&
+    !presence.nativeQuitState &&
+    !(selectedSessionId === currentReminder.sessionId && conversationVisible) ? (
+      <SessionReminder
+        key={currentReminder.id}
+        reminder={currentReminder}
+        pendingCount={notifications.sessionReminder?.pending ?? 1}
+        aboveComposer={
+          Boolean(selectedSessionId) && conversationVisible && !presence.nativeAttentionOpen
+        }
+        onView={() => notifications.viewSessionReminder(currentReminder)}
+        onDismiss={() => notifications.dismissSessionReminder(currentReminder)}
+      />
+    ) : undefined
+  const quitConfirmation = presence.nativeQuitState ? (
+    <NativeQuitConfirmation
+      key={presence.nativeQuitState.operationId}
+      state={presence.nativeQuitState}
+    />
   ) : null
+
+  const { preparation, readyAgentSet } = runtime
+  useEffect(() => {
+    const scopeKey = `${remoteControl.activeHostKey}:${selectedSessionId ?? ''}:${activeSideChatId ?? ''}`
+    const mainLoaded = !selectedSessionId || conversation.snapshot?.session.id === selectedSessionId
+    const sideLoaded =
+      !activeSideChatId || sideChatFlow.conversation.snapshot?.session.id === activeSideChatId
+    if (!mainLoaded || !sideLoaded) return
+    const runs = [
+      ...(conversation.snapshot?.runs ?? []),
+      ...(sideChatFlow.conversation.snapshot?.runs ?? []),
+    ]
+    const currentStatuses = new Map<string, string>()
+    for (const run of runs) {
+      currentStatuses.set(run.id, run.status)
+    }
+    const prev = cannotVerifyRunBaselineRef.current
+    if (prev.scopeKey !== scopeKey) {
+      // Initial hydration or session/host switch establishes baseline only — never replay historical runs.
+      cannotVerifyRunBaselineRef.current = { scopeKey, statuses: currentStatuses }
+      return
+    }
+    const progressedRuns = runs.filter((run) => {
+      const priorStatus = prev.statuses.get(run.id)
+      if (run.status === 'running') return priorStatus !== 'running'
+      if (run.status === 'completed') {
+        return priorStatus !== undefined && priorStatus !== 'completed'
+      }
+      return false
+    })
+    // Keep baseline synced strictly to currently resident run IDs (bounded by resident windows).
+    cannotVerifyRunBaselineRef.current = { scopeKey, statuses: currentStatuses }
+    if (remoteControl.isRemoteActive || !preparation || progressedRuns.length === 0) return
+    const cannotVerifyByAgent = new Map(
+      preparation.agents
+        .filter((agent) => agent.state === 'cannot_verify')
+        .map((agent) => [agent.agentId, agent.checkedAt] as const),
+    )
+    if (cannotVerifyByAgent.size === 0) return
+    let shouldInvalidate = false
+    for (const run of progressedRuns) {
+      const checkedAt = cannotVerifyByAgent.get(run.agentId)
+      if (!checkedAt) continue
+      const agentScopeKey = `${remoteControl.activeHostKey}:${run.agentId}`
+      if (cannotVerifyLastCheckedAtRef.current.get(agentScopeKey) === checkedAt) continue
+      cannotVerifyLastCheckedAtRef.current.set(agentScopeKey, checkedAt)
+      shouldInvalidate = true
+    }
+    if (shouldInvalidate) {
+      void queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
+    }
+  }, [
+    activeSideChatId,
+    conversation.snapshot?.runs,
+    conversation.snapshot?.session.id,
+    sideChatFlow.conversation.snapshot?.runs,
+    sideChatFlow.conversation.snapshot?.session.id,
+    preparation,
+    queryClient,
+    remoteControl.activeHostKey,
+    remoteControl.isRemoteActive,
+    selectedSessionId,
+  ])
+
+  useEffect(() => {
+    if (remoteControl.isRemoteActive && runtime.isRuntimePreparationOpen) {
+      runtime.setIsRuntimePreparationOpen(false)
+    }
+  }, [remoteControl.isRemoteActive, runtime])
+
+  const focusRelevantAgents = useMemo<readonly RuntimeAgentId[] | undefined>(() => {
+    const mainReq = selectedMainSession
+      ? requiredAgentsForSession(selectedMainSession, conversation.snapshot?.sessionIssues)
+      : preparation?.defaultConfiguredAgents
+    const sideReq =
+      sideChatsOpen && activeSideChatSession
+        ? requiredAgentsForSession(
+            activeSideChatSession,
+            sideChatFlow.conversation.snapshot?.sessionIssues,
+          )
+        : undefined
+    if (!mainReq && !sideReq) return undefined
+    return [...new Set([...(mainReq ?? []), ...(sideReq ?? [])])]
+  }, [
+    activeSideChatSession,
+    conversation.snapshot?.sessionIssues,
+    preparation?.defaultConfiguredAgents,
+    selectedMainSession,
+    sideChatFlow.conversation.snapshot?.sessionIssues,
+    sideChatsOpen,
+  ])
+  useLayoutEffect(() => {
+    focusRelevantAgentsRef.current = focusRelevantAgents
+  }, [focusRelevantAgents])
+
+  const showOnboardingGate =
+    !remoteControl.isRemoteActive &&
+    !runtime.workspaceBootstrapped &&
+    (!preparation || (preparation.firstUse && !runtime.showFirstUseDefaults))
 
   if (
     settingsPage !== 'updates' &&
-    (!preparation || (preparation.firstUse && !showFirstUseDefaults) || isRuntimePreparationOpen)
+    (showOnboardingGate || (!remoteControl.isRemoteActive && runtime.isRuntimePreparationOpen))
   ) {
+    const hostStatusFailed = !remoteControl.hostResolved && Boolean(remoteControl.loadError)
     return (
       <>
         <RuntimePreparationView
           preparation={preparation}
-          loading={runtimePreparationQuery.isFetching}
-          choosingAgent={choosingAgent}
-          error={preparationError}
-          canReturnToWorkspace={Boolean(preparation && !preparation.firstUse)}
-          onBack={() => setIsRuntimePreparationOpen(false)}
-          onRetry={() => void runtimePreparationQuery.refetch()}
-          onContinue={() => {
-            if (preparation?.firstUse) setShowFirstUseDefaults(true)
-            else setIsRuntimePreparationOpen(false)
+          loading={hostStatusFailed ? remoteControl.loading : runtime.loading}
+          choosingAgent={runtime.choosingAgent}
+          error={hostStatusFailed ? remoteControl.loadError : runtime.preparationError}
+          canReturnToWorkspace={Boolean(
+            runtime.workspaceBootstrapped || (preparation && !preparation.firstUse),
+          )}
+          onBack={() => runtime.setIsRuntimePreparationOpen(false)}
+          onRetry={() => {
+            if (hostStatusFailed) remoteControl.retry()
+            else void runtime.refetchRuntimePreparation()
           }}
-          onChooseExecutable={(agentId) => void chooseRuntimeExecutable(agentId)}
+          onContinue={() => {
+            if (preparation?.firstUse) runtime.setShowFirstUseDefaults(true)
+            else runtime.setIsRuntimePreparationOpen(false)
+          }}
+          onChooseExecutable={(agentId) => void runtime.chooseRuntimeExecutable(agentId)}
+        />
+        {!preparation?.firstUse ? sessionReminderNotice : null}
+        {toastNotice}
+        {quitConfirmation}
+      </>
+    )
+  }
+
+  if (
+    settingsPage !== 'updates' &&
+    !remoteControl.isRemoteActive &&
+    !runtime.workspaceBootstrapped &&
+    preparation?.firstUse &&
+    runtime.showFirstUseDefaults
+  ) {
+    return (
+      <>
+        <DefaultSessionOnboardingView
+          editorState={runtime.defaultSessionSettings.editorState}
+          runtimePreparation={preparation}
+          loading={runtime.defaultSessionSettings.loading}
+          saving={runtime.defaultSessionSettings.saving}
+          saveError={runtime.defaultSessionSettings.saveError}
+          loadError={runtime.defaultSessionSettings.loadError}
+          onRetry={() => runtime.defaultSessionSettings.retry()}
+          onSave={(nextSettings, options) =>
+            void runtime.saveDefaultSessionSettings(nextSettings, options)
+          }
         />
         {toastNotice}
         {quitConfirmation}
@@ -1476,56 +1057,183 @@ function App(): React.JSX.Element {
     )
   }
 
-  if (settingsPage !== 'updates' && preparation?.firstUse && showFirstUseDefaults) {
-    return (
-      <>
-        <DefaultSessionOnboardingView
-          editorState={defaultSessionSettings.editorState}
-          loading={defaultSessionSettings.loading}
-          saving={defaultSessionSettings.saving}
-          saveError={defaultSessionSettings.saveError}
-          loadError={defaultSessionSettings.loadError}
-          onRetry={() => defaultSessionSettings.retry()}
-          onSave={(nextSettings) => void saveDefaultSessionSettings(nextSettings)}
-        />
-        {toastNotice}
-        {quitConfirmation}
-      </>
-    )
+  const mainRequiredAgents = selectedMainSession
+    ? requiredAgentsForSession(selectedMainSession, conversation.snapshot?.sessionIssues)
+    : preparation?.defaultConfiguredAgents
+  const activeWorkspaceDiff =
+    changesTabVisible && panels.visibleWorkspaceChangesPanel
+      ? {
+          sessionId: panels.visibleWorkspaceChangesPanel.sessionId,
+          changeSetId: panels.visibleWorkspaceChangesPanel.changeSetId,
+          path: panels.visibleWorkspaceChangesPanel.path,
+        }
+      : undefined
+  const closeRightContext = (): void => {
+    bumpInspectorNavigationEpoch()
+    panels.clearContextPanels()
+    setPreviewBackToSideChatId(undefined)
+    sessionSettings.setSessionSettingsOpen(false)
+    if (activeSideChatId && sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)) {
+      setActiveSideChatId(undefined)
+    }
+    setSideChatsOpen(false)
   }
+  const relevantWorkspaceAgents = mainRequiredAgents
+  const matchingRemoteCatalogReadyAgents =
+    remoteControl.isRemoteActive &&
+    activeRemoteHostId &&
+    remoteControl.remoteCatalog?.hostId === activeRemoteHostId
+      ? remoteControl.remoteCatalog.readyAgents
+      : undefined
+  // Derive active-host action permissions uniformly from the active host's readiness snapshot
+  // via `!isConfirmedHardRuntimeFailure`, falling back to matching sidebar catalog summary only
+  // while the active remote host's snapshot is still loading.
+  const activeSnapshotAllowedAgents = preparation
+    ? new Set<RuntimeAgentId>(
+        preparation.agents
+          .filter((agent) => !isConfirmedHardRuntimeFailure(agent))
+          .map((agent) => agent.agentId),
+      )
+    : undefined
+  const remoteAgentReadinessKnown = remoteControl.isRemoteActive
+    ? Boolean(activeSnapshotAllowedAgents || matchingRemoteCatalogReadyAgents)
+    : true
+  const effectiveReadyAgentSet = remoteControl.isRemoteActive
+    ? (activeSnapshotAllowedAgents ??
+      (matchingRemoteCatalogReadyAgents
+        ? new Set<RuntimeAgentId>(matchingRemoteCatalogReadyAgents)
+        : readyAgentSet))
+    : (activeSnapshotAllowedAgents ?? readyAgentSet)
+  const mainActionsEnabled = remoteControl.isRemoteActive
+    ? !remoteAgentReadinessKnown ||
+      (mainRequiredAgents
+        ? mainRequiredAgents.every((agentId) => effectiveReadyAgentSet.has(agentId))
+        : effectiveReadyAgentSet.size >= 1)
+    : Boolean(
+        activeSnapshotAllowedAgents &&
+        (mainRequiredAgents
+          ? mainRequiredAgents.every((agentId) => activeSnapshotAllowedAgents.has(agentId))
+          : activeSnapshotAllowedAgents.size >= 1),
+      )
+  const handleRecreateSessionWorktree = async (sessionId: string): Promise<void> => {
+    const recreated = await sessionWorkspace.recreateWorktree(sessionId, notifications.showWarning)
+    if (!recreated?.change.session.worktree) return
+    sideChatFlow.syncWorktreeForParentSession(
+      recreated.change.session.id,
+      recreated.change.session.worktree,
+    )
+    const notice = formatWorktreeEnvSkipNotice(recreated.skippedEnvSymlinks, t)
+    if (notice) notifications.showToast(notice)
+  }
+
+  const hardFailedRelevantAgents =
+    !remoteControl.isRemoteActive && preparation
+      ? preparation.agents.filter(
+          (agent) =>
+            isConfirmedHardRuntimeFailure(agent) &&
+            (!relevantWorkspaceAgents || relevantWorkspaceAgents.includes(agent.agentId)),
+        )
+      : []
+  const failingLeadHasRunningForegroundTurn = Boolean(
+    selectedMainSession &&
+    hardFailedRelevantAgents.some(
+      (agent) => agent.agentId === selectedMainSession.settings.lead.agentId,
+    ) &&
+    conversation.snapshot?.runs.some(
+      (run) =>
+        run.status === 'running' &&
+        run.agentId === selectedMainSession.settings.lead.agentId &&
+        (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID,
+    ),
+  )
+  const runtimeNoticeVerdictKey =
+    hardFailedRelevantAgents.length > 0
+      ? `${selectedMainSession?.id ?? '__empty__'}|${hardFailedRelevantAgents
+          .map((agent) => `${agent.agentId}:${agent.state}`)
+          .toSorted()
+          .join(',')}`
+      : undefined
+  const runtimeNoticeDismissed = Boolean(
+    runtimeNoticeVerdictKey && dismissedRuntimeNoticeKey === runtimeNoticeVerdictKey,
+  )
+  if (dismissedRuntimeNoticeKey !== undefined && !runtimeNoticeVerdictKey) {
+    setDismissedRuntimeNoticeKey(undefined)
+  }
+  const showRuntimeNotice = Boolean(
+    !remoteControl.isRemoteActive &&
+    preparation &&
+    hardFailedRelevantAgents.length > 0 &&
+    !failingLeadHasRunningForegroundTurn &&
+    !runtimeNoticeDismissed,
+  )
+  const showInlineRuntimeRecovery = Boolean(
+    !remoteControl.isRemoteActive &&
+    preparation &&
+    !mainActionsEnabled &&
+    hardFailedRelevantAgents.length > 0 &&
+    runtimeNoticeDismissed &&
+    !failingLeadHasRunningForegroundTurn,
+  )
+  const openRuntimeSetup = (): void => {
+    panels.invalidateContextRead()
+    panels.clearWorkspaceChangesPanel()
+    sessionSettings.setSessionSettingsOpen(false)
+    runtime.setIsRuntimePreparationOpen(true)
+  }
+
+  const editingProjectDefaults = projectDefaults.editingProjectId
+    ? projectCatalog.catalog?.projects.find(
+        (project) => project.id === projectDefaults.editingProjectId,
+      )
+    : undefined
 
   return (
     <div className="relative h-full min-h-0">
       <div
         className="h-full min-h-0"
-        inert={nativeAttentionOpen || Boolean(nativeQuitState)}
-        aria-hidden={nativeAttentionOpen || undefined}
-        style={{ visibility: nativeAttentionOpen ? 'hidden' : 'visible' }}
+        inert={presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)}
+        aria-hidden={presence.nativeAttentionOpen || undefined}
+        style={{ visibility: presence.nativeAttentionOpen ? 'hidden' : 'visible' }}
       >
         <WorkspaceView
+          runtimePreparation={preparation}
           onForkSessionStarted={() => ({
-            selectionEpoch: beginUserSelection(),
+            selectionEpoch: presence.beginUserSelection(),
             openingId: crypto.randomUUID(),
           })}
-          nativePresentationSuspended={nativeAttentionOpen || Boolean(nativeQuitState)}
-          platform={appInfo?.platform}
+          nativePresentationSuspended={
+            presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+          }
+          platform={runtime.appInfo?.platform}
           onForkSessionCreated={(change, enter, opening) => {
-            acceptSessionCatalogChange(queryClient, change)
-            if (enter && opening?.selectionEpoch === userSelectionEpoch.current)
+            if (remoteControl.isRemoteActive) {
+              remoteControl.upsertRemoteSession(change.session)
+            } else {
+              acceptSessionCatalogChange(queryClient, change)
+            }
+            if (enter && opening?.selectionEpoch === presence.userSelectionEpochRef.current) {
               selectSession(change.session.id, {
                 projectId: change.session.projectId,
                 openingId: opening.openingId,
+                skipOpenedRecord: remoteControl.isRemoteActive,
               })
+            } else if (!remoteControl.isRemoteActive) {
+              void sessionWorkspace
+                .loadPage({
+                  projectId: change.session.projectId,
+                  scope: sessionScope(change.session),
+                })
+                .catch(() => undefined)
+            }
           }}
           onSaveSessionPermission={(input) => sessionWorkspace.savePermission(input)}
           onSaveSessionSpeed={(input) => sessionWorkspace.saveSpeed(input)}
           projects={projectCatalog.catalog?.projects ?? []}
           sessions={sessionWorkspace.catalog?.sessions ?? []}
-          sessionProjectPages={sessionWorkspace.catalog?.projectPages ?? {}}
+          sessionWorkspace={sessionWorkspace}
+          navigationIntent={presence.navigationIntent}
           loading={projectCatalog.loading}
           sessionsLoading={sessionWorkspace.loading}
-          loadingMoreProjectId={sessionWorkspace.loadingMoreProjectId}
-          loadMoreErrors={sessionWorkspace.loadMoreErrors}
           adding={projectCatalog.adding}
           creatingSession={sessionWorkspace.creating}
           savingSessionSettings={sessionWorkspace.savingSettings}
@@ -1536,39 +1244,149 @@ function App(): React.JSX.Element {
           error={projectCatalog.error}
           sessionError={sessionWorkspace.error}
           updateAvailable={updates.state?.updateAvailable ?? false}
+          remoteControlActive={Boolean(
+            remoteControl.status?.relayConfigured && remoteControl.status?.hostEnabled,
+          )}
+          remoteControl={remoteControl}
+          onSelectRemoteSession={selectRemoteSession}
+          onStartRemoteSession={startRemoteSession}
+          onSwitchToLocalHost={switchToLocalHost}
           settingsPage={settingsPage}
           onOpenSettings={(page) => {
-            beginUserSelection()
-            setNativeAttentionOpen(false)
-            invalidateContextRead()
-            setWorkspaceChangesPanel(undefined)
-            setProjectFilePanel(undefined)
-            setSessionSettingsOpen(false)
+            presence.beginUserSelection()
+            bumpInspectorNavigationEpoch()
+            presence.setNativeAttentionOpen(false)
+            panels.clearContextPanels()
+            projectDefaults.clear()
+            sessionSettings.setSessionSettingsOpen(false)
+            setSideChatsOpen(false)
+            setPreviewBackToSideChatId(undefined)
             setSettingsPage(page)
           }}
+          onOpenProjectDefaults={openProjectDefaults}
           onBackToApp={backToWorkspace}
           onAddProject={() => void projectCatalog.chooseAndAdd()}
-          onArchiveProject={(projectId) => void requestArchive({ kind: 'project', projectId })}
+          onArchiveProject={(projectId) =>
+            void archive.requestArchive({ kind: 'project', projectId })
+          }
           onRenameProject={(projectId, name) => projectCatalog.rename(projectId, name)}
           onRetry={() => projectCatalog.retry()}
           onRetrySessions={() => sessionWorkspace.retry()}
-          onLoadMoreSessions={(projectId) => sessionWorkspace.loadMore(projectId)}
           selectedSessionId={selectedSessionId}
           selectedProjectId={selectedProjectId}
-          creatingProjectId={creatingProjectId}
-          creationEditorState={creationEditorState}
-          creationLoading={creationLoading}
-          sessionSettingsEditorState={sessionSettingsEditorState}
-          sessionSettingsLoading={sessionSettingsLoading}
-          sessionSettingsOpen={sessionSettingsOpen}
-          projectFilePanel={projectFilePanel}
-          workspaceChangesPanel={
-            workspaceChangesPanel?.sessionId === selectedSessionId
-              ? workspaceChangesPanel
+          creatingProjectId={sessionSettings.creatingProjectId}
+          quickCreatingProjectId={sessionSettings.quickCreatingProjectId}
+          creatingGroupId={sessionSettings.creatingGroupId}
+          creationEditorState={sessionSettings.creationEditorState}
+          creationLoading={sessionSettings.creationLoading}
+          sessionSettingsEditorState={sessionSettings.sessionSettingsEditorState}
+          sessionSettingsLoading={sessionSettings.sessionSettingsLoading}
+          sessionSettingsOpen={sessionSettings.sessionSettingsOpen}
+          sessionSettingsNavigationToken={sessionSettings.sessionSettingsNavigationToken}
+          collaborationTask={sideChatFlow.collaborationTask}
+          sideChatsOpen={sideChatsOpen}
+          sideChatNavigationToken={sideChatFlow.sideChatNavigationToken}
+          changesNavigationToken={panels.changesNavigationToken}
+          fileNavigationToken={panels.fileNavigationToken}
+          inspectorNavigationEpoch={inspectorNavigationEpoch}
+          overlayCloseToken={panels.overlayCloseToken}
+          inspectionResetToken={panels.inspectionResetToken}
+          sideChatActiveCount={sideChatFlow.sideChats.activeCount}
+          sideChatAttentionCount={sideChatFlow.sideChats.attentionCount}
+          sideChatUnreadCount={sideChatFlow.sideChats.unreadCount}
+          onInspectorStateChange={handleInspectorStateChange}
+          onInspectorNavigate={bumpInspectorNavigationEpoch}
+          onRegisterChangesNavigationGuard={panels.registerChangesNavigationGuard}
+          onConfirmExternalWorkspaceChanges={panels.confirmExternalWorkspaceChanges}
+          onFocusChangesTab={panels.focusChangesTab}
+          onOpenSideChats={mainParentSessionId ? () => sideChatFlow.openSideChatsList() : undefined}
+          onBackToSideChat={sideChatFlow.backToSideChat}
+          onOpenBtwSideChat={mainParentSessionId ? sideChatFlow.openBtwSideChat : undefined}
+          onAskInSideChat={mainParentSessionId ? sideChatFlow.askInSideChat : undefined}
+          onOpenSideChat={mainParentSessionId ? sideChatFlow.openOriginSideChat : undefined}
+          resolveSideChatTitle={mainParentSessionId ? sideChatFlow.resolveSideChatTitle : undefined}
+          sideChatsPanel={
+            mainParentSessionId ? (
+              <SideChatsPanel
+                parentSessionId={mainParentSessionId}
+                activeSideChatId={activeSideChatId}
+                activeSideChatTitle={activeSideChatSession?.title}
+                activeSideChatTitlePlaceholderKind={activeSideChatSession?.titlePlaceholderKind}
+                sideChats={sideChatFlow.sideChats}
+                panelOpen={sideChatsOpen && sideChatsTabVisible}
+                creatingSideChat={sideChatFlow.creatingSideChat}
+                onNewSideChat={sideChatFlow.createBlankSideChat}
+                onSelectSideChat={(sideChatId) => sideChatFlow.openSideChatDetail(sideChatId)}
+                onBackToList={() => {
+                  if (activeSideChatId) sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
+                  panels.invalidateContextRead()
+                  setActiveSideChatId(undefined)
+                }}
+                onClose={closeRightContext}
+                renderDetail={(sideChatId) => (
+                  <SideChatDetailView
+                    sideChatId={sideChatId}
+                    mainParentSessionId={mainParentSessionId}
+                    activeSideChatId={activeSideChatId}
+                    sideSession={sideChatFlow.resolveSideChatSession(sideChatId)}
+                    lockedSettingsLoaded={sideChatFlow.hasLockedSideChatSettings(sideChatId)}
+                    sideChatSettingsState={sideChatFlow.sideChatSettingsState}
+                    onRetrySideChatSettings={sideChatFlow.retrySideChatSettings}
+                    sideChatConversation={sideChatFlow.conversation}
+                    sideChatVisible={sideChatFlow.sideChatVisible}
+                    sideChatHandoffKey={sideChatFlow.sideChatHandoffKey}
+                    mainTargetAgentId={sideChatFlow.mainTargetAgentId}
+                    mainActionsEnabled={mainActionsEnabled}
+                    preparation={preparation}
+                    readyAgentSet={effectiveReadyAgentSet}
+                    isRemoteActive={remoteControl.isRemoteActive}
+                    remoteAgentReadinessKnown={remoteAgentReadinessKnown}
+                    nativePresentationSuspended={
+                      presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+                    }
+                    platform={runtime.appInfo?.platform}
+                    messageNavigation={panels.messageNavigation}
+                    onViewMainMessage={panels.viewSyncedMainMessage}
+                    onOpenComment={panels.openSentComment}
+                    onNotice={notifications.showWarning}
+                    onOpenSkillDocument={panels.openSideChatSkillDocument}
+                    onOpenWorkspaceChanges={panels.openSideChatWorkspaceChanges}
+                    onPrepareWorkspaceChanges={panels.invalidateContextRead}
+                    onOpenProjectFile={panels.openSideChatProjectFile}
+                    onOpenRichPreview={panels.openSideChatRichPreview}
+                    onUndoWorkspaceChanges={undoSideChatWorkspaceChanges}
+                    onUndoWorkspaceFile={(changeSetId, path) =>
+                      undoSideChatWorkspaceChanges(changeSetId, path)
+                    }
+                    onRecreateWorktree={handleRecreateSessionWorktree}
+                    activeWorkspaceDiff={activeWorkspaceDiff}
+                    activeWorkspaceFilePath={
+                      changesTabVisible &&
+                      activeSideChatId &&
+                      panels.visibleWorkspaceChangesPanel?.sessionId === activeSideChatId
+                        ? panels.visibleWorkspaceChangesPanel.path
+                        : undefined
+                    }
+                  />
+                )}
+              />
+            ) : undefined
+          }
+          projectFilePanel={panels.projectFilePanel}
+          projectFileSessionId={panels.projectFileSessionId}
+          richPreviewPanel={panels.richPreviewPanel}
+          workspaceChangesPanel={panels.visibleWorkspaceChangesPanel}
+          activeWorkspaceDiff={activeWorkspaceDiff}
+          activeWorkspaceFilePath={
+            changesTabVisible &&
+            selectedSessionId &&
+            panels.visibleWorkspaceChangesPanel?.sessionId === selectedSessionId
+              ? panels.visibleWorkspaceChangesPanel.path
               : undefined
           }
-          projectFilePanelExpanded={projectFilePanelExpanded}
+          projectFilePanelExpanded={panels.projectFilePanelExpanded}
           conversation={conversation.snapshot}
+          sideChatConversation={sideChatFlow.conversation.snapshot}
           conversationVisible={conversationVisible}
           conversationHistory={conversation.history}
           conversationComposer={conversation.composer}
@@ -1577,6 +1395,10 @@ function App(): React.JSX.Element {
           onAddConversationImages={conversation.addComposerImages}
           onChooseConversationImages={conversation.chooseComposerImages}
           onRemoveConversationImage={conversation.removeComposerImage}
+          conversationComposerTerminals={conversation.composerTerminals}
+          onAddConversationTerminalAttachment={conversation.addComposerTerminalAttachment}
+          onUpdateConversationTerminalAttachment={conversation.updateComposerTerminalAttachment}
+          onRemoveConversationTerminalAttachment={conversation.removeComposerTerminalAttachment}
           conversationComposerSkills={conversation.composerSkills}
           onConversationComposerSkillsChange={(values) => conversation.setComposerSkills(values)}
           conversationComposerMention={conversation.composerMention}
@@ -1584,96 +1406,142 @@ function App(): React.JSX.Element {
           conversationComposerReturnedInputOperationId={
             conversation.composerReturnedInputOperationId
           }
+          conversationComposerUserInformation={conversation.composerUserInformation}
+          conversationComposerRevision={conversation.composerRevision}
+          onClearSubmittedConversationDraft={(expectedRevision) => {
+            if (selectedSessionId) {
+              conversation.clearSubmittedComposerDraft(selectedSessionId, expectedRevision)
+            }
+          }}
           conversationLoading={conversation.loading}
           sendingMessage={conversation.sending}
           stoppingMessage={conversation.stopping}
           conversationError={conversation.error}
           messageNavigation={
-            messageNavigation?.sessionId === selectedSessionId ? messageNavigation : undefined
-          }
-          todoNavigation={
-            todoNavigation?.sessionId === selectedSessionId ? todoNavigation : undefined
+            panels.messageNavigation?.sessionId === selectedSessionId
+              ? panels.messageNavigation
+              : undefined
           }
           onSessionSettingsOpenChange={(open) => {
-            setSessionSettingsOpen(open)
             if (!open) {
-              invalidateContextRead()
-              setWorkspaceChangesPanel(undefined)
-              setProjectFilePanel(undefined)
-              setProjectFilePanelExpanded(false)
+              closeRightContext()
+            } else {
+              sessionSettings.setSessionSettingsOpen(true)
             }
           }}
-          onStartSession={(projectId) => void startSessionCreation(projectId)}
-          onCancelSessionCreation={() => {
-            beginUserSelection()
-            setCreatingProjectId(undefined)
-            setCreationEditorState(undefined)
+          onStartSession={(projectId, groupId, options) => {
+            const isLocalProject = Boolean(
+              projectCatalog.catalog?.projects.some((project) => project.id === projectId),
+            )
+            if (remoteControl.isRemoteActive && isLocalProject) {
+              const selectionEpoch = presence.beginUserSelection()
+              void (async () => {
+                const activated = await remoteControl.activateHost(null)
+                if (!activated || selectionEpoch !== presence.userSelectionEpochRef.current) return
+                await sessionSettings.startSessionCreation(projectId, groupId, options)
+              })()
+              return
+            }
+            void sessionSettings.startSessionCreation(projectId, groupId, options)
           }}
-          onCreateSession={(projectId, nextSettings) => void createSession(projectId, nextSettings)}
+          onCancelSessionCreation={sessionSettings.cancelSessionCreation}
+          onCreateSession={(projectId, nextSettings, worktree, options) =>
+            void sessionSettings.createSession(projectId, nextSettings, worktree, options)
+          }
+          onBindSessionWorktree={async (sessionId, target) => {
+            const bound = await sessionWorkspace.bindWorktree(
+              { sessionId, target },
+              notifications.showWarning,
+            )
+            if (!bound) return
+            const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks, t)
+            if (notice) notifications.showToast(notice)
+          }}
+          onRecreateSessionWorktree={handleRecreateSessionWorktree}
           onSelectSession={selectSession}
-          onOpenSessionSettings={(sessionId) => void openSessionSettings(sessionId)}
-          onRetrySessionSettings={(sessionId) => void openSessionSettings(sessionId)}
+          onOpenSession={openCrossSession}
+          onOpenSessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
+          onRetrySessionSettings={(sessionId) =>
+            void sessionSettings.openSessionSettings(sessionId)
+          }
           onSaveSessionSettings={(sessionId, nextSettings) =>
-            void saveSessionSettings(sessionId, nextSettings)
+            void sessionSettings.saveSessionSettings(sessionId, nextSettings)
           }
-          onArchiveSession={(sessionId) => void requestArchive({ kind: 'session', sessionId })}
+          onArchiveSession={(sessionId, options) =>
+            void archive.requestArchive(
+              { kind: 'session', sessionId },
+              undefined,
+              options?.defaultWorktreeDisposition,
+            )
+          }
+          onDeleteSession={(sessionId) => void archive.requestDeleteSession(sessionId)}
+          onCopyNotice={notifications.showToast}
           onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
-          onSendMessage={(content, commentIds, route, skills) =>
-            conversation.send(content, commentIds, route, skills)
-          }
+          onSendMessage={(...args) => conversation.send(...args)}
           onSaveCommentDraft={(input) => conversation.saveCommentDraft(input)}
           onRemoveCommentDraft={(commentId) => conversation.removeCommentDraft(commentId)}
-          onOpenComment={openSentComment}
-          onNotice={showWarning}
+          onOpenComment={panels.openSentComment}
+          onNotice={notifications.showWarning}
           onConversationComposerChange={(value) => conversation.setComposer(value)}
           onConversationComposerDocumentChange={(value) => conversation.setComposerDocument(value)}
           onOpenSkillDocument={(skill) => {
-            if (selectedSessionId) void readSkillDocument(selectedSessionId, skill)
+            if (selectedSessionId) void panels.readSkillDocument(selectedSessionId, skill)
           }}
-          skillDocumentPanel={skillDocumentPanel}
+          skillDocumentPanel={panels.skillDocumentPanel}
           onRetrySkillDocument={() => {
-            if (skillDocumentPanel)
-              void readSkillDocument(skillDocumentPanel.sessionId, skillDocumentPanel.skill)
+            if (panels.skillDocumentPanel)
+              void panels.readSkillDocument(
+                panels.skillDocumentPanel.sessionId,
+                panels.skillDocumentPanel.skill,
+              )
           }}
           onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
-          onCreateFileComment={createFileComment}
-          onStopRun={() => conversation.stop()}
+          onCreateFileComment={panels.createFileComment}
+          onStopRun={(background) => conversation.stop(background)}
+          onStopSpecialistRun={(runId) =>
+            conversation.stopSpecialistRun?.(runId) ?? Promise.resolve(false)
+          }
           onRebuildNativeContext={(agentId, options) =>
             conversation.rebuildNativeContext(agentId, options)
           }
-          onCheckNativeContext={(agentId) => conversation.checkNativeContext(agentId)}
-          onAcceptPeerProposal={(proposalId) => conversation.acceptPeerProposal(proposalId)}
-          onDismissPeerProposal={(proposalId) => conversation.dismissPeerProposal(proposalId)}
+          onCheckNativeContext={(agentId, runId) => conversation.checkNativeContext(agentId, runId)}
           onRespondNativePermission={(operationId, permissionId, decision) =>
             conversation.respondNativePermission(operationId, permissionId, decision)
           }
           onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
+          onRespondRoleDelegation={(delegationId, decision, expectedApprovalKind, answer) =>
+            conversation.respondRoleDelegation?.(
+              delegationId,
+              decision,
+              expectedApprovalKind,
+              answer,
+            ) ?? Promise.resolve(false)
+          }
+          onRevokeDelegationPolicy={(input) =>
+            conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)
+          }
           nativeInputDrafts={conversation.nativeInputDrafts}
           onNativeInputDraftChange={conversation.setNativeInputDraft}
-          onUndoWorkspaceChanges={async (changeSetId) => {
-            try {
-              return await conversation.undoWorkspaceChanges(changeSetId)
-            } catch {
-              showError('Pact could not undo these changes.')
-              return false
-            }
-          }}
-          onOpenWorkspaceChanges={openWorkspaceChanges}
-          onPrepareWorkspaceChanges={invalidateContextRead}
-          onOpenProjectFile={openProjectFile}
-          onProjectFilePanelExpandedChange={setProjectFilePanelExpanded}
-          onRetryProjectFile={retryProjectFile}
+          onUndoWorkspaceChanges={undoMainWorkspaceChanges}
+          onUndoWorkspaceFile={undoWorkspaceFile}
+          onOpenWorkspaceChanges={panels.openWorkspaceChanges}
+          onPrepareWorkspaceChanges={panels.invalidateContextRead}
+          onOpenProjectFile={panels.openProjectFile}
+          onOpenRichPreview={panels.openRichPreview}
+          onProjectFilePanelExpandedChange={panels.setProjectFilePanelExpanded}
+          onRetryProjectFile={panels.retryProjectFile}
+          onSelectSearchHit={handleSelectSearchHit}
           archiveNotice={
             <>
-              {archiveResults.length ? (
+              {archive.archiveResults.length ? (
                 <ArchiveNotice
-                  results={archiveResults}
-                  action={archiveAction}
-                  blocked={Boolean(archivePreview || archiveAction)}
-                  onUndo={(result) => void restoreArchived(result)}
-                  onCheck={(result) => void checkArchiveResult(result)}
+                  results={archive.archiveResults}
+                  action={archive.archiveAction}
+                  blocked={Boolean(archive.archivePreview || archive.archiveAction)}
+                  onUndo={(result) => void archive.restoreArchived(result)}
+                  onCheck={(result) => void archive.checkArchiveResult(result)}
                   onReview={(result) =>
-                    void requestArchive(
+                    void archive.requestArchive(
                       result.preview?.scope ??
                         (result.item.kind === 'session'
                           ? { kind: 'session', sessionId: result.item.id }
@@ -1681,85 +1549,179 @@ function App(): React.JSX.Element {
                       result.id,
                     )
                   }
-                  onDismiss={dismissArchiveResults}
+                  onDismiss={archive.dismissArchiveResults}
                 />
               ) : null}
-              {archivePreview && !nativeQuitState && !nativeAttentionOpen ? (
+              {archive.archivePreview &&
+              !presence.nativeQuitState &&
+              !presence.nativeAttentionOpen ? (
                 <ArchiveConfirmation
-                  preview={archivePreview}
-                  busy={archiveStopping}
-                  {...(archiveReceipt ? { receipt: archiveReceipt } : {})}
-                  {...(archiveError ? { error: archiveError } : {})}
-                  uncertain={archiveResults.some(
-                    (result) => result.id === archiveResultId && result.state === 'unresolved',
+                  preview={archive.archivePreview}
+                  busy={archive.archiveStopping}
+                  {...(archive.archiveDefaultWorktreeDisposition
+                    ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
+                    : {})}
+                  {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
+                  {...(archive.archiveError ? { error: archive.archiveError } : {})}
+                  uncertain={archive.archiveResults.some(
+                    (result) =>
+                      result.id === archive.archiveResultId && result.state === 'unresolved',
                   )}
-                  onCancel={closeArchive}
-                  onConfirm={() => void confirmArchive()}
-                  onCheck={() => void checkArchive()}
-                  onReview={reviewArchive}
+                  onCancel={archive.closeArchive}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmArchive(worktreeDisposition)
+                  }
+                  onCheck={() => void archive.checkArchive()}
+                  onReview={archive.reviewArchive}
+                  {...(archive.archivePreview.scope.kind === 'session'
+                    ? { onRemove: () => void archive.removeFromSidebar() }
+                    : {})}
+                  removing={archive.archiveAction?.kind === 'removing'}
+                />
+              ) : null}
+              {archive.deletePreview &&
+              !presence.nativeQuitState &&
+              !presence.nativeAttentionOpen ? (
+                <DeleteSessionConfirmation
+                  preview={archive.deletePreview}
+                  busy={archive.deleteBusy}
+                  error={archive.deleteError}
+                  onCancel={archive.closeDeleteSession}
+                  onConfirm={(worktreeDisposition) =>
+                    void archive.confirmDeleteSession(worktreeDisposition)
+                  }
                 />
               ) : null}
             </>
           }
           toastNotice={toastNotice}
+          sessionReminderNotice={sessionReminderNotice}
           settingsButtonRef={settingsButtonRef}
-          agentActionsEnabled={allAgentsReady}
+          agentActionsEnabled={mainActionsEnabled}
           runtimeNotice={
-            allAgentsReady || !preparation ? undefined : (
+            !showRuntimeNotice || !preparation ? undefined : (
               <RuntimeDegradedNotice
                 preparation={preparation}
-                onReview={() => {
-                  invalidateContextRead()
-                  setWorkspaceChangesPanel(undefined)
-                  setSessionSettingsOpen(false)
-                  setIsRuntimePreparationOpen(true)
+                relevantAgentIds={relevantWorkspaceAgents}
+                onReview={openRuntimeSetup}
+                onRetry={() => {
+                  setDismissedRuntimeNoticeKey(undefined)
+                  void runtime.refetchRuntimePreparation()
                 }}
-                onRetry={() => void runtimePreparationQuery.refetch()}
+                onDismiss={
+                  selectedMainSession && runtimeNoticeVerdictKey
+                    ? () => setDismissedRuntimeNoticeKey(runtimeNoticeVerdictKey)
+                    : undefined
+                }
               />
             )
           }
+          runtimeRecoveryBar={
+            !showInlineRuntimeRecovery || !preparation ? undefined : (
+              <RuntimeInlineRecoveryBar
+                preparation={preparation}
+                relevantAgentIds={relevantWorkspaceAgents}
+                onReview={openRuntimeSetup}
+                onRetry={() => {
+                  setDismissedRuntimeNoticeKey(undefined)
+                  void runtime.refetchRuntimePreparation()
+                }}
+              />
+            )
+          }
+          projectDefaultsView={
+            editingProjectDefaults ? (
+              <ProjectDefaultsView
+                key={`${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
+                project={editingProjectDefaults}
+                editorState={projectDefaults.editorState}
+                runtimePreparation={preparation}
+                loading={projectDefaults.loading}
+                saving={projectDefaults.saving}
+                resetting={projectDefaults.resetting}
+                loadError={projectDefaults.loadError}
+                saveError={projectDefaults.saveError}
+                onBack={closeProjectDefaults}
+                onRetry={projectDefaults.retry}
+                onOpenAppDefaults={() => {
+                  projectDefaults.clear()
+                  setSettingsPage('session-defaults')
+                }}
+                onSave={(nextSettings, options) =>
+                  void projectDefaults.save(
+                    editingProjectDefaults.id,
+                    editingProjectDefaults.name,
+                    nextSettings,
+                    options,
+                  )
+                }
+                onReset={() =>
+                  void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
+                }
+              />
+            ) : undefined
+          }
           settingsView={
             settingsPage === 'updates' ? (
-              aboutUpdatesView
+              <AboutUpdatesView
+                appInfo={runtime.appInfo}
+                state={updates.state}
+                busy={updates.busy}
+                error={updates.error}
+                onCheck={() => void updates.check()}
+                onRetry={() => void updates.retry()}
+                onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
+              />
             ) : settingsPage === 'appearance' ? (
               <AppearanceSettingsView
-                settings={settings}
-                effective={snapshot?.effective}
-                loading={appearanceQuery.isPending}
-                saving={saving}
-                loadError={appearanceQuery.error?.message}
-                saveError={saveError}
-                onThemeChange={(theme: AppearanceTheme) => void save('update', { theme })}
-                onMaterialChange={(windowMaterial: WindowMaterial) =>
-                  void save('update', { windowMaterial })
+                settings={appearance.settings}
+                effective={appearance.snapshot?.effective}
+                loading={appearance.loading}
+                saving={appearance.saving}
+                loadError={appearance.loadError}
+                saveError={appearance.saveError}
+                onThemeChange={(theme: AppearanceTheme) =>
+                  void appearance.save('update', { theme })
                 }
-                onMaterialOpacityPreview={(materialOpacity) => setPreview({ materialOpacity })}
-                onMaterialOpacityCommit={saveMaterialOpacity}
-                onReset={() => void save('reset')}
-                onRetry={() => void appearanceQuery.refetch()}
-                platform={appInfo?.platform}
+                onMaterialChange={(windowMaterial: WindowMaterial) =>
+                  void appearance.save('update', { windowMaterial })
+                }
+                onMaterialOpacityPreview={(materialOpacity) =>
+                  appearance.setPreview({ materialOpacity })
+                }
+                onMaterialOpacityCommit={appearance.saveMaterialOpacity}
+                onReset={() => void appearance.save('reset')}
+                onRetry={appearance.retry}
+                platform={runtime.appInfo?.platform}
               />
+            ) : settingsPage === 'remote-control' ? (
+              <RemoteControlSettingsView flow={remoteControl} />
             ) : settingsPage === 'session-defaults' ? (
               <DefaultSessionSettingsView
                 key={
-                  defaultSessionSettings.editorState?.current?.updatedAt ?? 'default-session-new'
+                  runtime.defaultSessionSettings.editorState?.current?.updatedAt ??
+                  'default-session-new'
                 }
-                editorState={defaultSessionSettings.editorState}
-                loading={defaultSessionSettings.loading}
-                saving={defaultSessionSettings.saving}
-                saveError={defaultSessionSettings.saveError}
-                loadError={defaultSessionSettings.loadError}
+                editorState={runtime.defaultSessionSettings.editorState}
+                runtimePreparation={runtime.localPreparation}
+                loading={runtime.defaultSessionSettings.loading}
+                saving={runtime.defaultSessionSettings.saving}
+                saveError={runtime.defaultSessionSettings.saveError}
+                loadError={runtime.defaultSessionSettings.loadError}
                 firstUse={false}
-                onRetry={() => defaultSessionSettings.retry()}
-                onSave={(nextSettings) => void saveDefaultSessionSettings(nextSettings)}
+                onRetry={() => runtime.defaultSessionSettings.retry()}
+                onSave={(nextSettings, options) =>
+                  void runtime.saveDefaultSessionSettings(nextSettings, options)
+                }
               />
             ) : undefined
           }
         />
       </div>
-      {nativeAttentionOpen ? (
+      {presence.nativeAttentionOpen ? (
         <>
           <NativeAttentionView onBack={backToWorkspace} onOpenSession={openAttentionSession} />
+          {sessionReminderNotice}
           {toastNotice}
         </>
       ) : null}

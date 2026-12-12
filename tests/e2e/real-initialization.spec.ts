@@ -28,15 +28,15 @@ test(
     })
     try {
       await ctx.fixture.controlTransportFault('release')
-      await sendRealMessage(
-        ctx,
-        `Briefly acknowledge ${authMarker('SOURCE')}. Do not use tools.`,
-        'all',
-      )
+      const seedMarker = authMarker('SOURCE')
+      const seedPrompt = `Briefly acknowledge ${seedMarker}. Do not use tools.`
+      await sendRealMessage(ctx, seedPrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, seedPrompt, 'claude')
       const source = await waitForRealCompletion(ctx, 2)
       const sourceHashes = await Promise.all(
         source.nativeContexts.map((binding) =>
-          findNativeRecord(ctx, binding.agentId, binding.nativeSessionId),
+          findNativeRecord(ctx, binding.agentId, binding.nativeSessionId!),
         ),
       )
       const reply = source.messages.findLast((row) => row.role === 'assistant')
@@ -70,9 +70,7 @@ test(
         (side) => side.agentId === 'codex',
       )?.nativeSessionId
       if (!candidate) throw new Error('Actual unconfirmed Fork candidate unavailable')
-      expect(child.forkOperation?.sides.find((side) => side.agentId === 'claude')?.state).toBe(
-        'ready',
-      )
+      expect(child.forkOperation?.sides).toHaveLength(1)
       await selectRealSession(ctx, childId)
       await expect(ctx.page.getByRole('region', { name: 'Native fork confirmation' })).toBeVisible()
       await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeDisabled()
@@ -109,7 +107,7 @@ test(
         checkedState.forkOperation?.sides.find((side) => side.agentId === 'codex')?.nativeSessionId,
       ).toBe(candidate)
       if (!checkedState.forkOperation?.ready) {
-        await ctx.page.getByRole('button', { name: 'Continue initialization', exact: true }).click()
+        await ctx.page.getByRole('button', { name: 'Complete setup', exact: true }).click()
       }
       await expect(ctx.page.getByRole('region', { name: 'Native fork confirmation' })).toHaveCount(
         0,
@@ -127,7 +125,7 @@ test(
       await selectRealSession(ctx, ctx.sessionId)
       const afterHashes = await Promise.all(
         source.nativeContexts.map((binding) =>
-          findNativeRecord(ctx, binding.agentId, binding.nativeSessionId),
+          findNativeRecord(ctx, binding.agentId, binding.nativeSessionId!),
         ),
       )
       expect(afterHashes.map((row) => row.sha256)).toEqual(sourceHashes.map((row) => row.sha256))
@@ -161,7 +159,7 @@ test(
       )
       const source = await waitForRealCompletion(ctx, 1)
       const old = source.nativeContexts.find((row) => row.agentId === 'codex')!
-      const evidence = await findNativeRecord(ctx, 'codex', old.nativeSessionId)
+      const evidence = await findNativeRecord(ctx, 'codex', old.nativeSessionId!)
       await quitPact(ctx.app)
       const backup = join(ctx.fixture.directory, 'native-backup')
       await mkdir(backup, { mode: 0o700 })
@@ -230,9 +228,9 @@ test(
       const before = await methods(ctx, 'thread/start')
       await ctx.page.getByRole('button', { name: 'Rebuild…', exact: true }).click()
       await expect(
-        ctx.page.getByText('The previous attempt may already have created a session.', {
-          exact: true,
-        }),
+        ctx.page
+          .getByRole('region', { name: 'Session recovery' })
+          .getByText('A previous attempt may have created a session.'),
       ).toBeVisible()
       expect(await methods(ctx, 'thread/start')).toBe(before)
       await ctx.page.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()

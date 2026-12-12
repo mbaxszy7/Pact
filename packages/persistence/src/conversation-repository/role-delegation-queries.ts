@@ -1,0 +1,1811 @@
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
+
+import {
+  buildBoundedDelegationSummary,
+  decodeDelegationResumeFailure,
+  defaultDelegationContextMode,
+  DELEGATION_READ_ONLY_AUTO_LIMIT,
+  DELEGATION_READ_ONLY_MAX_LIMIT,
+  DELEGATION_WRITE_MAX_LIMIT,
+  isCollaborationOpenMode,
+  LEAD_ROLE_ID,
+  MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS,
+  MAX_PARALLEL_READ_ONLY_FANOUT,
+  delegateRoleInputSchema,
+  delegationClarificationSchema,
+  deriveRolePersistence,
+  normalizeDelegationOutcomeKind,
+  resolveLeadDelegationPolicy,
+  writeApprovalGrantSchema,
+  type CollaborationTask,
+  type ContextMode,
+  type ConversationPatch,
+  type DelegateRoleResult,
+  type DelegationClarification,
+  type DelegationOutcomeKind,
+  type DelegationQuotaSnapshot,
+  type DelegationResumeFailureCode,
+  type LeadDelegationPolicy,
+  type RoleDelegationApprovalKind,
+  type RoleDelegationSummary,
+  type WriteApprovalGrant,
+} from '@pact/contracts'
+
+import type { ConversationRepositoryHost } from './context.js'
+import type { EnqueueRoleDelegationInput } from './types.js'
+
+import {
+  agentRuns,
+  collaborationInputs,
+  conversationInputBatches,
+  conversationMessages,
+  conversationRunSourceRefs,
+  nativeAgentContexts,
+  roleDelegations,
+  sessionRoles,
+  sessions,
+  workflowTurns,
+} from '../schema/index.js'
+import { collaboration } from './collaboration-document-queries.js'
+import { saveCollaboration } from './collaboration-stage-queries.js'
+import { quotedSource } from './handoff-source-queries.js'
+import { parseStoredRepoModifiedEvidence } from './role-delegation-audit-queries.js'
+
+export {
+  mergeDelegationRepoModifiedPathsTx,
+  mergeStoredRepoModifiedEvidence,
+  parseStoredRepoModifiedEvidence,
+  readPersistedRunAuditEvidence,
+  recordDelegationRepoModifiedPaths,
+  recordDirectReadOnlyWorkspaceModified,
+  recordReadOnlyGitAuditRequired,
+  recordReadOnlyGitAuditResult,
+  recordReadOnlyGitAuditUnavailable,
+  recoverInterruptedReadOnlyGitAudits,
+  type PersistedReadOnlyGitAuditResult,
+  type PersistedRunAuditEvidence,
+  type StoredRepoModifiedEvidence,
+} from './role-delegation-audit-queries.js'
+
+const MAX_NATIVE_CALL_ID_CHARS = 256
+export const MAX_RESULT_SUMMARY_CHARS = 240
+
+export function clearAwaitingDelegationOnPlanTx(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  cancelledIds: readonly string[],
+  pauseReason: 'user' | 'stopped' | 'failure',
+  notice?: string,
+): void {
+  if (cancelledIds.length === 0) return
+  const task = collaboration(host, sessionId)
+  if (
+    !task ||
+    task.ending ||
+    task.status === 'complete' ||
+    !task.awaitingDelegationId ||
+    !cancelledIds.includes(task.awaitingDelegationId)
+  ) {
+    return
+  }
+  saveCollaboration(host, {
+    ...task,
+    status: pauseReason === 'user' ? 'waiting' : 'failed',
+    ...(pauseReason === 'user' && !task.openMode ? { nextStage: 'plan' as const } : {}),
+    automation: 'paused',
+    pauseReason,
+    awaitingDelegationId: undefined,
+    ...(notice ? { notice: notice.slice(0, 512) } : {}),
+    revision: task.revision + 1,
+  })
+}
+
+export function repointOrClearAwaitingDelegationOnPlanTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  sessionId: string,
+  affectedRows: ReadonlyArray<{ readonly id: string; readonly fanoutBatchId: string | null }>,
+  pauseReason: 'user' | 'stopped' | 'failure',
+  notice?: string,
+): void {
+  if (affectedRows.length === 0) return
+  const task = collaboration(host, sessionId)
+  const affectedAnchor = task?.awaitingDelegationId
+    ? affectedRows.find((r) => r.id === task.awaitingDelegationId)
+    : undefined
+  if (affectedAnchor?.fanoutBatchId && task && !task.ending && task.status !== 'complete') {
+    const remainingSibling = transaction
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.sessionId, sessionId),
+          eq(roleDelegations.fanoutBatchId, affectedAnchor.fanoutBatchId),
+          ne(roleDelegations.status, 'cancelled'),
+        ),
+      )
+      .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+      .limit(1)
+      .get()
+    if (remainingSibling) {
+      saveCollaboration(host, {
+        ...task,
+        revision: task.revision + 1,
+        awaitingDelegationId: remainingSibling.id,
+      })
+      return
+    }
+  }
+  clearAwaitingDelegationOnPlanTx(
+    host,
+    sessionId,
+    affectedRows.map((r) => r.id),
+    pauseReason,
+    notice,
+  )
+}
+
+export interface StoredRoleDelegationRecord extends RoleDelegationSummary {
+  readonly nativeCallId: string
+  readonly rolePersistence: 'persistent' | 'ephemeral_cold'
+  readonly contextMode: ContextMode
+  readonly brief: string | null
+  readonly contextRefs: string[]
+  readonly suggestedPaths: string[]
+  readonly outcomeKind: DelegationOutcomeKind | null
+  readonly repoModifiedPaths: string[]
+  readonly repoModifiedCount: number
+  readonly resultSummary: string | null
+  readonly resumeLeadRunId: string | null
+  readonly resumeClaimedAt: string | null
+  readonly resumeFailureCode?: DelegationResumeFailureCode | null | undefined
+  readonly resumeFailureReason: string | null
+  readonly resumeFailedAt: string | null
+}
+
+export function findRestartPausedWorkflowTaskForDelegation(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  row: {
+    readonly id: string
+    readonly sessionId: string
+    readonly parentRunId: string
+    readonly fanoutBatchId: string | null
+  },
+): CollaborationTask | undefined {
+  const task = collaboration(host, row.sessionId)
+  if (
+    !task ||
+    task.ending ||
+    task.status === 'complete' ||
+    task.automation !== 'paused' ||
+    task.pauseReason !== 'restart'
+  ) {
+    return undefined
+  }
+  if (task.runId === row.parentRunId || task.awaitingDelegationId === row.id) {
+    return task
+  }
+  if (task.awaitingDelegationId && row.fanoutBatchId) {
+    const matchingAnchor = transaction
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.id, task.awaitingDelegationId),
+          eq(roleDelegations.sessionId, row.sessionId),
+          eq(roleDelegations.fanoutBatchId, row.fanoutBatchId),
+        ),
+      )
+      .limit(1)
+      .get()
+    if (matchingAnchor) return task
+  }
+  return undefined
+}
+
+export function hasNewerIndependentUserTurnTx(
+  transaction: DbHandle,
+  sessionId: string,
+  rootUserMessageId: string,
+  visibleOnly = false,
+): boolean {
+  const rootMsg = transaction
+    .select({ sequence: conversationMessages.sequence })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.id, rootUserMessageId),
+        eq(conversationMessages.sessionId, sessionId),
+      ),
+    )
+    .get()
+  if (!rootMsg) return false
+  const newer = transaction
+    .select({ id: conversationMessages.id })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.sessionId, sessionId),
+        eq(conversationMessages.role, 'user'),
+        ...(visibleOnly ? [eq(conversationMessages.isVisible, true)] : []),
+        sql`${conversationMessages.sequence} > ${rootMsg.sequence}`,
+        sql`(${conversationMessages.runId} IS NULL OR NOT EXISTS (
+          SELECT 1 FROM agent_runs r_steer
+          WHERE r_steer.id = ${conversationMessages.runId}
+            AND r_steer.session_id = ${sessionId}
+            AND r_steer.user_message_id = ${rootUserMessageId}
+        ))`,
+      ),
+    )
+    .limit(1)
+    .get()
+  return Boolean(newer)
+}
+
+function parseJsonStringArray(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+export function parseWriteApprovalGrants(raw: string): WriteApprovalGrant[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const grants: WriteApprovalGrant[] = []
+    for (const item of parsed) {
+      const checked = writeApprovalGrantSchema.safeParse(item)
+      if (checked.success) grants.push(checked.data)
+    }
+    return grants
+  } catch {
+    return []
+  }
+}
+
+export function parseStoredClarification(
+  raw: string | null | undefined,
+): DelegationClarification | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const checked = delegationClarificationSchema.safeParse(parsed)
+    return checked.success ? checked.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Shared bounded column projection for every delegation summary query (headers, history pages,
+ * parent-run lookups, session listings, and fan-out batch summaries). Never selects the up-to-16 KiB
+ * `brief` blob and relies only on `brief IS NOT NULL` because `brief` is always normalized to NULL
+ * when empty/whitespace on write.
+ */
+export const delegationSummaryColumns = {
+  id: roleDelegations.id,
+  sessionId: roleDelegations.sessionId,
+  rootUserMessageId: roleDelegations.rootUserMessageId,
+  parentRunId: roleDelegations.parentRunId,
+  turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
+  nativeCallId: roleDelegations.nativeCallId,
+  specialistRunId: roleDelegations.specialistRunId,
+  resumeLeadRunId: roleDelegations.resumeLeadRunId,
+  targetRoleId: roleDelegations.targetRoleId,
+  targetRoleSlug: roleDelegations.targetRoleSlug,
+  targetRoleDisplayName: roleDelegations.targetRoleDisplayName,
+  targetRoleRevision: roleDelegations.targetRoleRevision,
+  targetAgentId: roleDelegations.targetAgentId,
+  capability: roleDelegations.capability,
+  turnWriteAccess: roleDelegations.turnWriteAccess,
+  rolePersistence: roleDelegations.rolePersistence,
+  contextMode: roleDelegations.contextMode,
+  fanoutBatchId: roleDelegations.fanoutBatchId,
+  status: roleDelegations.status,
+  approvalKind: roleDelegations.approvalKind,
+  goal: roleDelegations.goal,
+  doneCriteria: roleDelegations.doneCriteria,
+  contextRefsJson: roleDelegations.contextRefsJson,
+  suggestedPathsJson: roleDelegations.suggestedPathsJson,
+  outcomeKind: roleDelegations.outcomeKind,
+  repoModifiedPathsJson: roleDelegations.repoModifiedPathsJson,
+  resumeClaimedAt: roleDelegations.resumeClaimedAt,
+  resumeFailureReason: roleDelegations.resumeFailureReason,
+  resumeFailedAt: roleDelegations.resumeFailedAt,
+  resultSummary: roleDelegations.resultSummary,
+  declineReason: roleDelegations.declineReason,
+  clarificationJson: roleDelegations.clarificationJson,
+  createdAt: roleDelegations.createdAt,
+  updatedAt: roleDelegations.updatedAt,
+  hasBriefFlag: sql<number>`CASE WHEN ${roleDelegations.brief} IS NOT NULL THEN 1 ELSE 0 END`,
+} as const
+
+export type RoleDelegationSummaryRow = Omit<typeof roleDelegations.$inferSelect, 'brief'> & {
+  readonly brief?: string | null | undefined
+  readonly hasBriefFlag?: number | boolean | null | undefined
+}
+
+export function toDelegationSummary(row: RoleDelegationSummaryRow): RoleDelegationSummary {
+  const rawClarification = parseStoredClarification(row.clarificationJson)
+  // Never project actionable pending clarification docks on already-cancelled/terminal rows;
+  // preserve answered Q&A history while stripping stale pending_user/pending_lead states.
+  const clarification =
+    rawClarification &&
+    (row.status === 'cancelled' || row.status === 'declined' || row.status === 'failed') &&
+    (rawClarification.status === 'pending_user' || rawClarification.status === 'pending_lead')
+      ? undefined
+      : rawClarification
+  const evidence = parseStoredRepoModifiedEvidence(row.repoModifiedPathsJson)
+  const displayModifiedPaths = evidence.paths
+    .slice(0, 32)
+    .map((entry) => entry.slice(0, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS))
+  const hasBrief =
+    row.hasBriefFlag !== undefined
+      ? Boolean(row.hasBriefFlag)
+      : Boolean(row.brief && row.brief.trim().length > 0)
+  const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind)
+  return buildBoundedDelegationSummary({
+    ...row,
+    outcomeKind: normalizedOutcomeKind ?? null,
+    ...(hasBrief ? { hasBrief: true } : {}),
+    ...(evidence.count > 0
+      ? { repoModifiedPaths: displayModifiedPaths, repoModifiedCount: evidence.count }
+      : {}),
+    ...(clarification ? { clarification } : {}),
+  })
+}
+
+export function toDelegationRecord(
+  row: typeof roleDelegations.$inferSelect,
+): StoredRoleDelegationRecord {
+  const rawClarification = parseStoredClarification(row.clarificationJson)
+  const clarification =
+    rawClarification &&
+    (row.status === 'cancelled' || row.status === 'declined' || row.status === 'failed') &&
+    (rawClarification.status === 'pending_user' || rawClarification.status === 'pending_lead')
+      ? undefined
+      : rawClarification
+  const evidence = parseStoredRepoModifiedEvidence(row.repoModifiedPathsJson)
+  const displayModifiedPaths = evidence.paths
+    .slice(0, 32)
+    .map((entry) => entry.slice(0, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS))
+  const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind) ?? null
+  return {
+    ...toDelegationSummary(row),
+    goal: row.goal,
+    doneCriteria: row.doneCriteria,
+    brief: row.brief ?? null,
+    outcomeKind: normalizedOutcomeKind,
+    repoModifiedPaths: displayModifiedPaths,
+    repoModifiedCount: evidence.count,
+    ...(row.declineReason !== null ? { declineReason: row.declineReason } : {}),
+    ...(clarification ? { clarification } : {}),
+    nativeCallId: row.nativeCallId,
+    rolePersistence: row.rolePersistence,
+    contextMode: row.contextMode ?? defaultDelegationContextMode(row.capability),
+    contextRefs: parseJsonStringArray(row.contextRefsJson),
+    suggestedPaths: parseJsonStringArray(row.suggestedPathsJson),
+    resultSummary: row.resultSummary,
+    resumeLeadRunId: row.resumeLeadRunId ?? null,
+    resumeClaimedAt: row.resumeClaimedAt,
+    resumeFailureCode: decodeDelegationResumeFailure(row.resumeFailureReason).code ?? null,
+    resumeFailureReason: row.resumeFailureReason ?? null,
+    resumeFailedAt: row.resumeFailedAt ?? null,
+  }
+}
+
+type DbHandle = ConversationRepositoryHost['database']
+
+function parseStoredDocumentList(raw: string | null | undefined): unknown[] {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function mergeStoredDocumentEntries(
+  existing: readonly unknown[],
+  incoming: readonly unknown[],
+): string {
+  const seenIds = new Set<string>()
+  const merged: unknown[] = []
+  for (const entry of [...existing, ...incoming]) {
+    if (!entry || typeof entry !== 'object') continue
+    const source: unknown = Reflect.get(entry, 'source')
+    const id = source && typeof source === 'object' ? Reflect.get(source, 'id') : undefined
+    if (typeof id === 'string') {
+      if (seenIds.has(id)) continue
+      seenIds.add(id)
+    }
+    merged.push(entry)
+  }
+  return JSON.stringify(merged)
+}
+
+/**
+ * Ensures delegated specialist and resumed Lead runs hold a complete frozen batch grant
+ * (including `user_information` and sealed message documents) for their shared `rootUserMessageId`
+ * whenever that user message created an input batch, even if the persistent role synced past it.
+ */
+export function ensureRootUserBatchGrantTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  runId: string,
+  sessionId: string,
+  rootUserMessageId: string,
+): void {
+  const rootBatch = host.inputBatchForMessage(sessionId, rootUserMessageId)
+  if (!rootBatch) return
+  const existing = transaction
+    .select({
+      batchId: conversationRunSourceRefs.batchId,
+      documentsJson: conversationRunSourceRefs.documentsJson,
+      sourceRevision: conversationRunSourceRefs.sourceRevision,
+    })
+    .from(conversationRunSourceRefs)
+    .where(
+      and(
+        eq(conversationRunSourceRefs.runId, runId),
+        eq(conversationRunSourceRefs.sourceMessageId, rootUserMessageId),
+      ),
+    )
+    .get()
+  const rootMessage = transaction
+    .select({
+      contentRevision: conversationMessages.contentRevision,
+      runId: conversationMessages.runId,
+    })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.id, rootUserMessageId),
+        eq(conversationMessages.sessionId, sessionId),
+      ),
+    )
+    .get()
+  if (!rootMessage) return
+
+  let quotedDocs: unknown[] = []
+  let sourceRevision = existing?.sourceRevision ?? rootMessage.contentRevision
+  let batchId = rootBatch.id
+  if (rootMessage.runId) {
+    const quoted = quotedSource(host, sessionId, rootUserMessageId)
+    quotedDocs = parseStoredDocumentList(quoted.documentsJson)
+    sourceRevision = quoted.sourceRevision
+    batchId = quoted.batchId ?? rootBatch.id
+  } else {
+    const batchRow = transaction
+      .select({
+        bodyDocumentJson: conversationInputBatches.bodyDocumentJson,
+        userInformationDocumentJson: conversationInputBatches.userInformationDocumentJson,
+      })
+      .from(conversationInputBatches)
+      .where(eq(conversationInputBatches.id, rootBatch.id))
+      .get()
+    if (batchRow?.bodyDocumentJson) {
+      quotedDocs.push({ key: 'message', source: JSON.parse(batchRow.bodyDocumentJson) })
+    }
+    if (batchRow?.userInformationDocumentJson) {
+      quotedDocs.push({
+        key: 'user_information',
+        source: JSON.parse(batchRow.userInformationDocumentJson),
+      })
+    }
+  }
+
+  const mergedDocumentsJson = mergeStoredDocumentEntries(
+    parseStoredDocumentList(existing?.documentsJson),
+    quotedDocs,
+  )
+  if (existing?.batchId === batchId && existing.documentsJson === mergedDocumentsJson) return
+  transaction
+    .insert(conversationRunSourceRefs)
+    .values({
+      runId,
+      sourceMessageId: rootUserMessageId,
+      sourceRevision,
+      batchId,
+      documentsJson: mergedDocumentsJson,
+    })
+    .onConflictDoUpdate({
+      target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
+      set: { batchId, documentsJson: mergedDocumentsJson },
+    })
+    .run()
+}
+
+function countRootDelegationUsageTx(
+  db: DbHandle,
+  sessionId: string,
+  rootUserMessageId: string,
+): DelegationQuotaSnapshot {
+  const sessionRow = db
+    .select({ delegationLimitDisabled: sessions.delegationLimitDisabled })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  const rows = db
+    .select({
+      capability: roleDelegations.capability,
+      count: sql<number>`COUNT(*)`,
+    })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        or(
+          inArray(roleDelegations.status, ['running', 'completed']),
+          and(
+            inArray(roleDelegations.status, ['failed', 'cancelled']),
+            isNotNull(roleDelegations.specialistRunId),
+          ),
+          sql`EXISTS (SELECT 1 FROM agent_runs r WHERE r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
+        ),
+      ),
+    )
+    .groupBy(roleDelegations.capability)
+    .all()
+  let readOnlyUsed = 0
+  let writeUsed = 0
+  for (const row of rows) {
+    if (row.capability === 'read_only') readOnlyUsed = row.count
+    else if (row.capability === 'write') writeUsed = row.count
+  }
+  return {
+    readOnlyUsed,
+    readOnlyLimit: DELEGATION_READ_ONLY_MAX_LIMIT,
+    writeUsed,
+    writeLimit: DELEGATION_WRITE_MAX_LIMIT,
+    limitDisabled: Boolean(sessionRow?.delegationLimitDisabled),
+  }
+}
+
+export function evaluateRequiredApprovalKindTx(
+  transaction: DbHandle,
+  session: {
+    readonly autoApproveReadOnlyDelegations: boolean
+    readonly autoApproveWriteGrantsJson: string
+    readonly delegationLimitDisabled: boolean
+  },
+  activeRole: {
+    readonly id: string
+    readonly definitionRevision: number
+    readonly agentId: string
+  },
+  delegation: {
+    readonly sessionId: string
+    readonly rootUserMessageId: string
+    readonly capability: 'read_only' | 'write'
+  },
+  isGitRepo: boolean,
+): RoleDelegationApprovalKind | undefined {
+  const quota = countRootDelegationUsageTx(
+    transaction,
+    delegation.sessionId,
+    delegation.rootUserMessageId,
+  )
+  if (delegation.capability === 'read_only') {
+    if (quota.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT && !session.delegationLimitDisabled) {
+      return 'limit_read_only'
+    }
+    if (
+      quota.readOnlyUsed >= DELEGATION_READ_ONLY_AUTO_LIMIT &&
+      !session.autoApproveReadOnlyDelegations
+    ) {
+      return 'read_only_ask'
+    }
+    return undefined
+  }
+  if (!isGitRepo) {
+    return 'write_non_git'
+  }
+  if (quota.writeUsed >= DELEGATION_WRITE_MAX_LIMIT && !session.delegationLimitDisabled) {
+    return 'limit_write'
+  }
+  const grants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
+  const hasValidWriteGrant = grants.some(
+    (grant) =>
+      grant.roleId === activeRole.id &&
+      grant.definitionRevision === activeRole.definitionRevision &&
+      grant.agentId === activeRole.agentId,
+  )
+  return hasValidWriteGrant ? undefined : 'write_git'
+}
+
+function remainingQuotaFromSnapshot(snapshot: DelegationQuotaSnapshot): {
+  readOnly: number
+  write: number
+} {
+  return {
+    readOnly: Math.max(0, snapshot.readOnlyLimit - snapshot.readOnlyUsed),
+    write: Math.max(0, snapshot.writeLimit - snapshot.writeUsed),
+  }
+}
+
+export function countRootDelegationUsage(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  rootUserMessageId: string,
+): DelegationQuotaSnapshot {
+  return countRootDelegationUsageTx(host.database, sessionId, rootUserMessageId)
+}
+
+export function getRoleDelegation(
+  host: ConversationRepositoryHost,
+  delegationId: string,
+): StoredRoleDelegationRecord | undefined {
+  const row = host.database
+    .select()
+    .from(roleDelegations)
+    .where(eq(roleDelegations.id, delegationId))
+    .get()
+  return row ? toDelegationRecord(row) : undefined
+}
+
+export function readDelegationBrief(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  delegationId: string,
+): {
+  readonly scope: 'delegation-brief'
+  readonly sessionId: string
+  readonly delegationId: string
+  readonly brief: string | null
+} {
+  const row = host.database
+    .select({ brief: roleDelegations.brief })
+    .from(roleDelegations)
+    .where(and(eq(roleDelegations.id, delegationId), eq(roleDelegations.sessionId, sessionId)))
+    .get()
+  return {
+    scope: 'delegation-brief',
+    sessionId,
+    delegationId,
+    brief: row?.brief ?? null,
+  }
+}
+
+function awaitingNativeUnknownRecoveryFor(alias: string) {
+  return sql.raw(`(
+    NOT EXISTS (
+      SELECT 1 FROM agent_runs lr
+      WHERE lr.session_id = ${alias}.session_id
+        AND lr.delegation_id = ${alias}.id
+        AND lr.role_id = '${LEAD_ROLE_ID}'
+        AND lr.status IN ('starting', 'running', 'recovering')
+        AND lr.control_disposition <> 'abandoned'
+    )
+    AND (
+      (
+        ${alias}.specialist_run_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM agent_runs sr
+          WHERE sr.id = ${alias}.specialist_run_id
+            AND sr.status IN ('completed', 'failed', 'interrupted')
+            AND sr.native_effects_state = 'unknown'
+            AND sr.control_disposition <> 'abandoned'
+        )
+      )
+      OR (
+        json_extract(${alias}.clarification_json, '$.status') = 'pending_lead'
+        AND EXISTS (
+          SELECT 1 FROM agent_runs lr
+          WHERE lr.session_id = ${alias}.session_id
+            AND lr.delegation_id = ${alias}.id
+            AND lr.role_id = '${LEAD_ROLE_ID}'
+            AND lr.role_persistence = 'ephemeral_cold'
+            AND lr.status IN ('completed', 'failed', 'interrupted')
+            AND lr.native_effects_state = 'unknown'
+            AND lr.control_disposition <> 'abandoned'
+        )
+      )
+    )
+  )`)
+}
+
+export function hasPendingDelegationForSession(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  options?: { readonly forNativeRecoveryRunId?: string | undefined },
+): boolean {
+  // When checking busy state specifically to recover/abandon a terminated `unknown` fan-out run,
+  // sibling `running/pending_lead` delegations in the SAME fan-out batch whose own specialist has
+  // already terminated (non-pending) and which hold no active clarification Lead run are waiting
+  // solely behind that `unknown` run and MUST NOT deadlock recovery of that run.
+  let recoveryUnknownBatchId: string | null = null
+  if (options?.forNativeRecoveryRunId) {
+    const recoveryRun = host.database
+      .select({
+        id: agentRuns.id,
+        delegationId: agentRuns.delegationId,
+        fanoutBatchId: agentRuns.fanoutBatchId,
+        status: agentRuns.status,
+        nativeEffectsState: agentRuns.nativeEffectsState,
+        controlDisposition: agentRuns.controlDisposition,
+      })
+      .from(agentRuns)
+      .where(
+        and(eq(agentRuns.id, options.forNativeRecoveryRunId), eq(agentRuns.sessionId, sessionId)),
+      )
+      .get()
+    if (
+      recoveryRun &&
+      (recoveryRun.status === 'completed' ||
+        recoveryRun.status === 'failed' ||
+        recoveryRun.status === 'interrupted') &&
+      recoveryRun.nativeEffectsState === 'unknown' &&
+      recoveryRun.controlDisposition !== 'abandoned'
+    ) {
+      if (recoveryRun.fanoutBatchId) {
+        recoveryUnknownBatchId = recoveryRun.fanoutBatchId
+      } else if (recoveryRun.delegationId) {
+        recoveryUnknownBatchId =
+          host.database
+            .select({ fanoutBatchId: roleDelegations.fanoutBatchId })
+            .from(roleDelegations)
+            .where(eq(roleDelegations.id, recoveryRun.delegationId))
+            .get()?.fanoutBatchId ?? null
+      }
+    }
+  }
+  const waitingOnRecoveryUnknownPeer = recoveryUnknownBatchId
+    ? sql`(
+        ${roleDelegations.fanoutBatchId} = ${recoveryUnknownBatchId}
+        AND json_extract(${roleDelegations.clarificationJson}, '$.status') = 'pending_lead'
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_runs lr
+          WHERE lr.session_id = ${roleDelegations.sessionId}
+            AND lr.delegation_id = ${roleDelegations.id}
+            AND lr.role_id = ${LEAD_ROLE_ID}
+            AND lr.status IN ('starting', 'running', 'recovering')
+            AND lr.control_disposition <> 'abandoned'
+        )
+        AND (
+          ${roleDelegations.specialistRunId} IS NULL
+          OR EXISTS (
+            SELECT 1 FROM agent_runs sr
+            WHERE sr.id = ${roleDelegations.specialistRunId}
+              AND sr.status IN ('completed', 'failed', 'interrupted')
+              AND coalesce(sr.native_effects_state, 'settled') <> 'pending'
+          )
+        )
+      )`
+    : sql`0`
+  // A `running` delegation whose specialist OR `pending_lead` Lead clarification micro-turn ended
+  // with unresolved `unknown` native effects (and has no active Lead micro-turn) must yield the
+  // session recovery gate so native recovery actions can resolve that uncertainty without
+  // deadlocking. Completed siblings waiting solely behind such a fan-out barrier also yield.
+  const row = host.database
+    .select({ id: roleDelegations.id })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        or(
+          inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+          and(
+            eq(roleDelegations.status, 'running'),
+            sql`NOT ${awaitingNativeUnknownRecoveryFor('role_delegations')}`,
+            sql`NOT ${waitingOnRecoveryUnknownPeer}`,
+          ),
+          and(
+            inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+            isNull(roleDelegations.resumeClaimedAt),
+            sql`NOT (
+              ${roleDelegations.fanoutBatchId} IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM role_delegations u
+                WHERE u.session_id = ${roleDelegations.sessionId}
+                  AND u.fanout_batch_id = ${roleDelegations.fanoutBatchId}
+                  AND u.status = 'running'
+                  AND ${awaitingNativeUnknownRecoveryFor('u')}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM role_delegations busy
+                WHERE busy.session_id = ${roleDelegations.sessionId}
+                  AND busy.fanout_batch_id = ${roleDelegations.fanoutBatchId}
+                  AND (
+                    busy.status IN ('queued_on_turn', 'awaiting_approval', 'approved')
+                    OR (
+                      busy.status = 'running'
+                      AND NOT ${awaitingNativeUnknownRecoveryFor('busy')}
+                      ${
+                        recoveryUnknownBatchId
+                          ? sql`AND NOT (
+                              busy.fanout_batch_id = ${recoveryUnknownBatchId}
+                              AND json_extract(busy.clarification_json, '$.status') = 'pending_lead'
+                              AND NOT EXISTS (
+                                SELECT 1 FROM agent_runs lr
+                                WHERE lr.session_id = busy.session_id
+                                  AND lr.delegation_id = busy.id
+                                  AND lr.role_id = ${LEAD_ROLE_ID}
+                                  AND lr.status IN ('starting', 'running', 'recovering')
+                                  AND lr.control_disposition <> 'abandoned'
+                              )
+                              AND (
+                                busy.specialist_run_id IS NULL
+                                OR EXISTS (
+                                  SELECT 1 FROM agent_runs sr
+                                  WHERE sr.id = busy.specialist_run_id
+                                    AND sr.status IN ('completed', 'failed', 'interrupted')
+                                    AND coalesce(sr.native_effects_state, 'settled') <> 'pending'
+                                )
+                              )
+                            )`
+                          : sql``
+                      }
+                    )
+                  )
+              )
+            )`,
+          ),
+        ),
+      ),
+    )
+    .limit(1)
+    .get()
+  return Boolean(row)
+}
+
+export function findPendingDelegationForSession(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+): StoredRoleDelegationRecord | undefined {
+  const row = host.database
+    .select()
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+      ),
+    )
+    .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
+    .limit(1)
+    .get()
+  return row ? toDelegationRecord(row) : undefined
+}
+
+export type ValidateRoleDelegationResult =
+  | {
+      readonly ok: true
+      readonly targetRoleSlug: string
+      readonly capability: 'read_only' | 'write'
+    }
+  | Extract<DelegateRoleResult, { readonly ok: false }>
+
+export function resolveParentRunDelegationPolicyTx(
+  host: ConversationRepositoryHost,
+  parentRun: {
+    readonly id: string
+    readonly sessionId: string
+    readonly roleId: string | null
+    readonly delegationId: string | null
+    readonly collaborationStage: string | null
+  },
+  isSideChat: boolean,
+): LeadDelegationPolicy {
+  const auth = host.collaborationTurnAuthorization(parentRun.id)
+  const task = auth ? collaboration(host, parentRun.sessionId) : undefined
+  const sameTask = task && auth && task.id === auth.taskId ? task : undefined
+  const stage = auth?.stage ?? parentRun.collaborationStage ?? undefined
+  return resolveLeadDelegationPolicy({
+    roleId: parentRun.roleId ?? LEAD_ROLE_ID,
+    subagentDepth: parentRun.delegationId ? 1 : 0,
+    isSideChat,
+    stage,
+    openMode: sameTask ? isCollaborationOpenMode(sameTask) : undefined,
+    replyIntentKind: auth?.replyIntentBasis?.kind,
+    isReviewCommand: stage === 'plan_review' || stage === 'code_review',
+  })
+}
+
+export function isLeadRunSupersededTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  parentRun: {
+    readonly id: string
+    readonly sessionId: string
+    readonly userMessageId: string
+    readonly agentId?: 'claude' | 'codex' | 'agy' | undefined
+    readonly bindingGeneration?: number | null | undefined
+    readonly controlDisposition?: string | null | undefined
+    readonly nativeEffectsState?: string | null | undefined
+  },
+  options?: { readonly checkPendingQueue?: boolean | undefined },
+): boolean {
+  if (host.hasCommittedUserStop(parentRun.id)) return true
+  const parentMeta = transaction
+    .select({
+      rowid: sql<number>`rowid`,
+      agentId: agentRuns.agentId,
+      bindingGeneration: agentRuns.bindingGeneration,
+      controlDisposition: agentRuns.controlDisposition,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, parentRun.id))
+    .get()
+  const controlDisposition = parentRun.controlDisposition ?? parentMeta?.controlDisposition
+  const nativeEffectsState = parentRun.nativeEffectsState ?? parentMeta?.nativeEffectsState
+  if (controlDisposition === 'abandoned' || nativeEffectsState === 'unknown') return true
+
+  const parentAgentId = parentRun.agentId ?? parentMeta?.agentId
+  if (parentAgentId) {
+    // Query Lead's primary key `(sessionId, LEAD_ROLE_ID)` WITHOUT filtering by old `agentId`
+    // so an in-place Lead CLI switch (`resetRoleNativeContextForCliSwitch`) is always detected.
+    const leadContext = transaction
+      .select({
+        agentId: nativeAgentContexts.agentId,
+        bindingGeneration: nativeAgentContexts.bindingGeneration,
+        continuationState: nativeAgentContexts.continuationState,
+      })
+      .from(nativeAgentContexts)
+      .where(
+        and(
+          eq(nativeAgentContexts.sessionId, parentRun.sessionId),
+          eq(nativeAgentContexts.roleId, LEAD_ROLE_ID),
+        ),
+      )
+      .get()
+    if (
+      leadContext &&
+      (leadContext.agentId !== parentAgentId ||
+        leadContext.continuationState === 'rebuilding' ||
+        leadContext.bindingGeneration >
+          (parentRun.bindingGeneration ?? parentMeta?.bindingGeneration ?? 1))
+    ) {
+      return true
+    }
+  }
+
+  const parentRowid = parentMeta?.rowid
+  const newerOrActiveRun = transaction
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, parentRun.sessionId),
+        ne(agentRuns.id, parentRun.id),
+        sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = ${agentRuns.id} OR d.id = ${agentRuns.delegationId}))`,
+        parentRowid !== undefined
+          ? or(
+              sql`rowid > ${parentRowid}`,
+              inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+            )
+          : inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+      ),
+    )
+    .limit(1)
+    .get()
+  if (newerOrActiveRun) return true
+
+  if (
+    hasNewerIndependentUserTurnTx(transaction, parentRun.sessionId, parentRun.userMessageId, true)
+  ) {
+    return true
+  }
+
+  if (options?.checkPendingQueue) {
+    const queuedFollowUp = transaction
+      .select({ id: collaborationInputs.id })
+      .from(collaborationInputs)
+      .where(
+        and(
+          eq(collaborationInputs.sessionId, parentRun.sessionId),
+          inArray(collaborationInputs.state, ['accepted', 'blocked']),
+          inArray(collaborationInputs.queueState, ['queued', 'dispatching', 'paused', 'unknown']),
+        ),
+      )
+      .limit(1)
+      .get()
+    if (queuedFollowUp) return true
+  }
+  return false
+}
+
+function validateRoleDelegationCandidateTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>,
+  rootUserMessageId: string,
+  parsedData: {
+    readonly roleSlug: string
+    readonly goal: string
+    readonly doneCriteria: string
+  },
+  forbidWriteRoles: boolean,
+  remainingQuota: { readonly readOnly: number; readonly write: number },
+  parentRun: {
+    readonly id: string
+    readonly sessionId: string
+    readonly userMessageId: string
+    readonly status: string
+    readonly turnWriteAccess: string | null
+  },
+):
+  | {
+      readonly ok: true
+      readonly activeRole: typeof sessionRoles.$inferSelect
+    }
+  | Extract<DelegateRoleResult, { readonly ok: false }> {
+  const allowCompletedWake = input.allowCompletedWake === true
+  const parentRunStatus = parentRun.status
+  const parentIsReadOnly = parentRun.turnWriteAccess === 'read_only'
+  if (allowCompletedWake) {
+    if (parentRunStatus !== 'completed') {
+      return {
+        ok: false,
+        code: parentRunStatus === 'running' ? 'turn_already_settled' : 'turn_superseded',
+        message: 'Background wake delegation requires a completed Lead turn.',
+        remainingQuota,
+        nextStep: 'Wait for the next user message.',
+      }
+    }
+    if (isLeadRunSupersededTx(host, transaction, parentRun, { checkPendingQueue: true })) {
+      return {
+        ok: false,
+        code: 'turn_superseded',
+        message: 'A newer turn, user message, or stop has superseded this background wake.',
+        remainingQuota,
+        nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
+      }
+    }
+  } else if (
+    parentRunStatus !== 'starting' &&
+    parentRunStatus !== 'running' &&
+    parentRunStatus !== 'recovering'
+  ) {
+    return {
+      ok: false,
+      code: 'turn_already_settled',
+      message: 'This Lead turn has already settled and cannot enqueue a new delegation.',
+      remainingQuota,
+      nextStep: 'Wait for the next user message.',
+    }
+  }
+
+  // Same-turn Plan-wins conflict (Invariant I6): once a Plan or workflow decision has been
+  // submitted on this workflow turn, delegate_role is rejected cleanly.
+  const wfTurn = transaction
+    .select({
+      planBodyId: workflowTurns.planBodyId,
+      planNativeId: workflowTurns.planNativeId,
+      verdict: workflowTurns.verdict,
+      reportBodyId: workflowTurns.reportBodyId,
+    })
+    .from(workflowTurns)
+    .where(eq(workflowTurns.runId, input.parentRunId))
+    .get()
+  if (
+    (wfTurn &&
+      (wfTurn.planBodyId !== null ||
+        wfTurn.planNativeId !== null ||
+        wfTurn.verdict !== null ||
+        wfTurn.reportBodyId !== null)) ||
+    host.workflowInputResult(input.parentRunId) !== undefined ||
+    host.workflowPlanHasUnansweredInput(input.parentRunId) ||
+    host.workflowOpenPlanPublishIntents(input.parentRunId).length > 0
+  ) {
+    return {
+      ok: false,
+      code: 'turn_already_settled',
+      message: 'A plan or decision was already submitted on this turn; cannot also delegate.',
+      remainingQuota,
+      nextStep: 'Finish this turn normally without calling delegate_role.',
+    }
+  }
+
+  const existingOnParent = transaction
+    .select({
+      id: roleDelegations.id,
+      status: roleDelegations.status,
+      capability: roleDelegations.capability,
+      fanoutBatchId: roleDelegations.fanoutBatchId,
+    })
+    .from(roleDelegations)
+    .where(eq(roleDelegations.parentRunId, input.parentRunId))
+    .all()
+  if (allowCompletedWake && existingOnParent.some((row) => row.status !== 'queued_on_turn')) {
+    return {
+      ok: false,
+      code: 'turn_superseded',
+      message: 'This Lead turn already advanced prior delegations and cannot accept wake staging.',
+      remainingQuota,
+      nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
+    }
+  }
+  if (existingOnParent.some((row) => row.capability === 'write')) {
+    return {
+      ok: false,
+      code: 'delegation_already_queued',
+      message: 'Only one file-editing delegation may be queued per Lead turn.',
+      remainingQuota,
+      nextStep: 'Finish this short turn so Pact can execute the queued delegation.',
+    }
+  }
+
+  const activeRole = transaction
+    .select()
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, input.sessionId),
+        eq(sessionRoles.slug, parsedData.roleSlug),
+        isNull(sessionRoles.retiredAt),
+      ),
+    )
+    .get()
+
+  if (!activeRole) {
+    const retiredRole = transaction
+      .select({ id: sessionRoles.id })
+      .from(sessionRoles)
+      .where(
+        and(
+          eq(sessionRoles.sessionId, input.sessionId),
+          eq(sessionRoles.slug, parsedData.roleSlug),
+          isNotNull(sessionRoles.retiredAt),
+        ),
+      )
+      .limit(1)
+      .get()
+    return retiredRole
+      ? {
+          ok: false,
+          code: 'role_retired',
+          message: `Role @${parsedData.roleSlug} has been retired in this session.`,
+          remainingQuota,
+          nextStep: 'Choose an active role from the session roster or handle the task directly.',
+        }
+      : {
+          ok: false,
+          code: 'role_not_found',
+          message: `No active role named @${parsedData.roleSlug} exists in this session.`,
+          remainingQuota,
+          nextStep: 'Pick an active @role from the roster or complete the work directly.',
+        }
+  }
+
+  if (existingOnParent.length > 0) {
+    if (activeRole.capability !== 'read_only') {
+      return {
+        ok: false,
+        code: 'delegation_already_queued',
+        message: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
+        remainingQuota,
+        nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
+      }
+    }
+    if (existingOnParent.length >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+      return {
+        ok: false,
+        code: 'delegation_already_queued',
+        message: `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only delegations may be queued in parallel per Lead turn.`,
+        remainingQuota,
+        nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
+      }
+    }
+  }
+
+  if (activeRole.capability === 'write' && forbidWriteRoles) {
+    return {
+      ok: false,
+      code: 'write_role_forbidden_in_plan',
+      message: `Role @${activeRole.slug} has file-editing capability and cannot be delegated during read-only or planning stages.`,
+      remainingQuota,
+      nextStep: 'Delegate to a read-only role (such as @advisor) or finish the plan first.',
+    }
+  }
+
+  const priorUnavailable = transaction
+    .select({ id: roleDelegations.id })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, input.sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        eq(roleDelegations.targetRoleId, activeRole.id),
+        eq(roleDelegations.targetRoleRevision, activeRole.definitionRevision),
+        eq(roleDelegations.status, 'failed'),
+        isNull(roleDelegations.specialistRunId),
+      ),
+    )
+    .limit(1)
+    .get()
+  if (priorUnavailable) {
+    return {
+      ok: false,
+      code: 'role_cli_unavailable',
+      message: `Role @${activeRole.slug} failed to start earlier on this message because its CLI was unavailable.`,
+      remainingQuota,
+      nextStep: parentIsReadOnly
+        ? 'Delegate to a different available role, or explain the blocker and guide the user to Session settings.'
+        : 'Finish this turn directly or delegate to a different available role.',
+    }
+  }
+
+  const priorDeclinedRows = transaction
+    .select({ id: roleDelegations.id, goal: roleDelegations.goal })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, input.sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        eq(roleDelegations.targetRoleId, activeRole.id),
+        eq(roleDelegations.targetRoleRevision, activeRole.definitionRevision),
+        eq(roleDelegations.status, 'declined'),
+      ),
+    )
+    .all()
+  const priorDeclined = priorDeclinedRows.find(
+    (row) =>
+      activeRole.capability === 'write' ||
+      parentIsReadOnly ||
+      row.goal.trim() === parsedData.goal.trim(),
+  )
+  if (priorDeclined) {
+    return {
+      ok: false,
+      code: 'role_declined_on_message',
+      message: `The user already declined delegating to @${activeRole.slug} on this message.`,
+      remainingQuota,
+      nextStep: parentIsReadOnly
+        ? 'Do not re-request this role on this message. Summarize the current state or guide the user to update roles or Lead access in Session settings.'
+        : 'Do not re-request this role on this message. Complete the task directly or ask the user how to proceed.',
+    }
+  }
+
+  return { ok: true, activeRole }
+}
+
+function parseRoleDelegationInput(input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>) {
+  return delegateRoleInputSchema.safeParse({
+    roleSlug: input.roleSlug,
+    goal: input.goal,
+    doneCriteria: input.doneCriteria,
+    ...(input.brief !== undefined ? { brief: input.brief } : {}),
+    ...(input.contextRefs !== undefined ? { contextRefs: [...input.contextRefs] } : {}),
+    ...(input.suggestedPaths !== undefined ? { suggestedPaths: [...input.suggestedPaths] } : {}),
+    ...(input.contextMode !== undefined ? { contextMode: input.contextMode } : {}),
+  })
+}
+
+function resolveRoleDelegationCallerContextTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>,
+) {
+  const parentRun = transaction
+    .select({
+      id: agentRuns.id,
+      sessionId: agentRuns.sessionId,
+      userMessageId: agentRuns.userMessageId,
+      agentId: agentRuns.agentId,
+      bindingGeneration: agentRuns.bindingGeneration,
+      controlDisposition: agentRuns.controlDisposition,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+      status: agentRuns.status,
+      roleId: agentRuns.roleId,
+      delegationId: agentRuns.delegationId,
+      turnWriteAccess: agentRuns.turnWriteAccess,
+      collaborationStage: agentRuns.collaborationStage,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, input.parentRunId))
+    .get()
+
+  if (!parentRun || parentRun.sessionId !== input.sessionId) {
+    return {
+      ok: false as const,
+      code: 'unauthorized_caller' as const,
+      message: 'Delegation caller does not match an active Lead Run in this session.',
+      nextStep: 'End this turn without delegating.',
+    }
+  }
+  if ((parentRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || parentRun.delegationId !== null) {
+    return {
+      ok: false as const,
+      code: 'unauthorized_caller' as const,
+      message: 'Only the Lead root turn can invoke delegate_role.',
+      nextStep: 'Complete your assigned scope directly without delegating.',
+    }
+  }
+  const sessionRow = transaction
+    .select({ parentSessionId: sessions.parentSessionId })
+    .from(sessions)
+    .where(eq(sessions.id, input.sessionId))
+    .get()
+  if (!sessionRow || sessionRow.parentSessionId !== null) {
+    return {
+      ok: false as const,
+      code: 'unauthorized_caller' as const,
+      message: 'Side chats cannot invoke delegate_role.',
+      nextStep: 'Answer directly in this side chat without delegating.',
+    }
+  }
+  const rootUserMessageId = input.rootUserMessageId || parentRun.userMessageId
+  const quota = countRootDelegationUsageTx(transaction, input.sessionId, rootUserMessageId)
+  const remainingQuota = remainingQuotaFromSnapshot(quota)
+  const delegationPolicy = resolveParentRunDelegationPolicyTx(host, parentRun, false)
+  if (delegationPolicy === 'none') {
+    return {
+      ok: false as const,
+      code: 'unauthorized_caller' as const,
+      message: 'Delegation is not allowed during this workflow stage.',
+      remainingQuota,
+      nextStep: 'Complete this turn without invoking delegate_role.',
+    }
+  }
+  return {
+    ok: true as const,
+    parentRun,
+    rootUserMessageId,
+    remainingQuota,
+    forbidWriteRoles: input.forbidWriteRoles === true || delegationPolicy === 'read_only_only',
+  }
+}
+
+/**
+ * Read-only pre-validation of a `delegate_role` call (used before ACP tool completion staging so
+ * models receive immediate structured feedback without mutating SQLite before confirmation).
+ */
+export function validateRoleDelegation(
+  host: ConversationRepositoryHost,
+  input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>,
+): ValidateRoleDelegationResult {
+  const parsed = parseRoleDelegationInput(input)
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
+      nextStep: 'Correct the arguments (valid @role slug, goal, doneCriteria) or proceed directly.',
+    }
+  }
+  const caller = resolveRoleDelegationCallerContextTx(host, host.database, input)
+  if (!caller.ok) return caller
+
+  const validated = validateRoleDelegationCandidateTx(
+    host,
+    host.database,
+    input,
+    caller.rootUserMessageId,
+    parsed.data,
+    caller.forbidWriteRoles,
+    caller.remainingQuota,
+    caller.parentRun,
+  )
+  if (!validated.ok) return validated
+  return {
+    ok: true,
+    targetRoleSlug: validated.activeRole.slug,
+    capability: validated.activeRole.capability,
+  }
+}
+
+/**
+ * Atomically and idempotently enqueues a single `delegate_role` request on an active Lead Run
+ * keyed by `(parent_run_id, native_call_id)` (Invariants I5, I6, I11).
+ */
+export function enqueueRoleDelegation(
+  host: ConversationRepositoryHost,
+  input: EnqueueRoleDelegationInput,
+): DelegateRoleResult {
+  const nativeCallId = input.nativeCallId.trim()
+  if (!nativeCallId || nativeCallId.length > MAX_NATIVE_CALL_ID_CHARS) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'Delegation call requires a bounded native call identifier.',
+      nextStep: 'Retry with valid delegation arguments or handle the task directly.',
+    }
+  }
+
+  const parsed = parseRoleDelegationInput(input)
+  if (!parsed.success) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
+      nextStep: 'Correct the arguments (valid @role slug, goal, doneCriteria) or proceed directly.',
+    }
+  }
+
+  const normalizedContextRefs = parsed.data.contextRefs ?? []
+  const normalizedSuggestedPaths = parsed.data.suggestedPaths ?? []
+
+  return host.database.transaction((transaction) => {
+    const caller = resolveRoleDelegationCallerContextTx(host, transaction, input)
+    if (!caller.ok) return caller
+    const { parentRun, rootUserMessageId, remainingQuota, forbidWriteRoles } = caller
+
+    const contextRefsJson = JSON.stringify(normalizedContextRefs)
+    const suggestedPathsJson = JSON.stringify(normalizedSuggestedPaths)
+
+    const existingSameCall = transaction
+      .select()
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.parentRunId, input.parentRunId),
+          eq(roleDelegations.nativeCallId, nativeCallId),
+        ),
+      )
+      .get()
+
+    const isWorkflowParent = Boolean(host.collaborationTurnAuthorization(input.parentRunId))
+    const resolveEffectiveContextMode = (capability: 'read_only' | 'write'): ContextMode =>
+      isWorkflowParent
+        ? 'incremental_handoff'
+        : (parsed.data.contextMode ?? input.contextMode ?? defaultDelegationContextMode(capability))
+
+    if (existingSameCall) {
+      const requestedMode = resolveEffectiveContextMode(existingSameCall.capability)
+      const existingMode =
+        existingSameCall.contextMode ??
+        (isWorkflowParent
+          ? 'incremental_handoff'
+          : defaultDelegationContextMode(existingSameCall.capability))
+      const samePayload =
+        existingSameCall.targetRoleSlug === parsed.data.roleSlug &&
+        existingSameCall.goal === parsed.data.goal &&
+        existingSameCall.doneCriteria === parsed.data.doneCriteria &&
+        (existingSameCall.brief ?? null) === (parsed.data.brief ?? null) &&
+        existingSameCall.contextRefsJson === contextRefsJson &&
+        existingSameCall.suggestedPathsJson === suggestedPathsJson &&
+        existingMode === requestedMode &&
+        !(forbidWriteRoles && existingSameCall.capability === 'write')
+      if (samePayload && existingSameCall.status === 'queued_on_turn') {
+        return {
+          ok: true,
+          delegationId: existingSameCall.id,
+          targetRoleSlug: existingSameCall.targetRoleSlug,
+          status: 'queued_on_turn',
+          idempotentReplay: true,
+        }
+      }
+      return {
+        ok: false,
+        code: 'delegation_already_queued',
+        message: 'This delegation call ID was already recorded on the current turn.',
+        remainingQuota,
+        nextStep: 'End this short turn so Pact can process the queued delegation.',
+      }
+    }
+
+    const validated = validateRoleDelegationCandidateTx(
+      host,
+      transaction,
+      input,
+      rootUserMessageId,
+      parsed.data,
+      forbidWriteRoles,
+      remainingQuota,
+      parentRun,
+    )
+    if (!validated.ok) return validated
+    const { activeRole } = validated
+
+    const latestOrdinalRow = transaction
+      .select({
+        maxOrdinal: sql<number>`COALESCE(MAX(${roleDelegations.turnSequenceOrdinal}), 0)`,
+      })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.sessionId, input.sessionId),
+          eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        ),
+      )
+      .get()
+    const nextOrdinal = (latestOrdinalRow?.maxOrdinal ?? 0) + 1
+
+    const delegationId = randomUUID()
+    const timestamp = new Date().toISOString()
+    const turnWriteAccess = activeRole.capability === 'write' ? 'write' : 'read_only'
+    const effectiveContextMode: ContextMode = resolveEffectiveContextMode(activeRole.capability)
+    const rolePersistence =
+      effectiveContextMode === 'clean_brief'
+        ? 'ephemeral_cold'
+        : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
+            delegated: true,
+          })
+
+    const existingReadOnlySiblings =
+      activeRole.capability === 'read_only'
+        ? transaction
+            .select({
+              id: roleDelegations.id,
+              fanoutBatchId: roleDelegations.fanoutBatchId,
+            })
+            .from(roleDelegations)
+            .where(
+              and(
+                eq(roleDelegations.parentRunId, input.parentRunId),
+                eq(roleDelegations.capability, 'read_only'),
+              ),
+            )
+            .all()
+        : []
+    let fanoutBatchId: string | null = null
+    if (existingReadOnlySiblings.length > 0) {
+      fanoutBatchId = existingReadOnlySiblings[0]!.fanoutBatchId ?? randomUUID()
+      transaction
+        .update(roleDelegations)
+        .set({ fanoutBatchId, updatedAt: timestamp })
+        .where(
+          and(
+            eq(roleDelegations.parentRunId, input.parentRunId),
+            isNull(roleDelegations.fanoutBatchId),
+          ),
+        )
+        .run()
+    }
+
+    transaction
+      .insert(roleDelegations)
+      .values({
+        id: delegationId,
+        sessionId: input.sessionId,
+        rootUserMessageId,
+        parentRunId: input.parentRunId,
+        fanoutBatchId,
+        nativeCallId,
+        turnSequenceOrdinal: nextOrdinal,
+        targetRoleId: activeRole.id,
+        targetRoleSlug: activeRole.slug,
+        targetRoleDisplayName: activeRole.displayName,
+        targetRoleRevision: activeRole.definitionRevision,
+        targetAgentId: activeRole.agentId,
+        capability: activeRole.capability,
+        turnWriteAccess,
+        rolePersistence,
+        contextMode: effectiveContextMode,
+        goal: parsed.data.goal,
+        doneCriteria: parsed.data.doneCriteria,
+        brief: parsed.data.brief ?? null,
+        contextRefsJson,
+        suggestedPathsJson,
+        status: 'queued_on_turn',
+        approvalKind: null,
+        specialistRunId: null,
+        resumeLeadRunId: null,
+        resumeClaimedAt: null,
+        resultSummary: null,
+        declineReason: null,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      })
+      .run()
+
+    return {
+      ok: true,
+      delegationId,
+      targetRoleSlug: activeRole.slug,
+      status: 'queued_on_turn',
+      idempotentReplay: false,
+    }
+  })
+}
+
+/**
+ * Stages a `delegate_role` call emitted during a valid post-terminal Claude background wake turn
+ * onto the completed Lead Run, atomically rejecting with `turn_superseded` if any newer run,
+ * user message, queued follow-up, stop, or prior delegation advancement has superseded it.
+ */
+export function enqueueWakeRoleDelegation(
+  host: ConversationRepositoryHost,
+  input: Omit<EnqueueRoleDelegationInput, 'allowCompletedWake'>,
+): DelegateRoleResult {
+  return enqueueRoleDelegation(host, { ...input, allowCompletedWake: true })
+}
+
+export function cancelStaleRoleDelegationTx(
+  host: ConversationRepositoryHost,
+  transaction: DbHandle,
+  row: typeof roleDelegations.$inferSelect,
+  expectedStatus: typeof roleDelegations.$inferSelect.status,
+  now: string,
+): typeof roleDelegations.$inferSelect {
+  const cancelled = transaction
+    .update(roleDelegations)
+    .set({
+      status: 'cancelled',
+      declineReason: 'role_definition_changed',
+      clarificationJson: null,
+      resumeClaimedAt: now,
+      updatedAt: now,
+    })
+    .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, expectedStatus)))
+    .returning()
+    .get()
+  repointOrClearAwaitingDelegationOnPlanTx(
+    host,
+    transaction,
+    row.sessionId,
+    [{ id: row.id, fanoutBatchId: row.fanoutBatchId }],
+    'user',
+    `Role @${row.targetRoleSlug} changed before delegation started. Continue planning when ready.`,
+  )
+  return cancelled ?? row
+}
+
+/**
+ * Cancels any unstarted (`queued_on_turn`, `awaiting_approval`, `approved`) delegations belonging
+ * to `parentRunId` when that run's Plan or workflow decision wins (live or late recovery), and
+ * clears a matching `awaitingDelegationId` on `task` without altering stage/decision/notice.
+ */
+export function supersedeUnstartedDelegationsForParentRun(
+  host: ConversationRepositoryHost,
+  parentRunId: string,
+  task?: CollaborationTask,
+  declineReason = 'superseded_by_plan_submission',
+): boolean {
+  const now = new Date().toISOString()
+  const cancelled = host.database
+    .update(roleDelegations)
+    .set({
+      status: 'cancelled',
+      declineReason,
+      resumeClaimedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(roleDelegations.parentRunId, parentRunId),
+        inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+      ),
+    )
+    .returning({ id: roleDelegations.id })
+    .all()
+  if (!task?.awaitingDelegationId) return false
+  const matched =
+    cancelled.some((row) => row.id === task.awaitingDelegationId) ||
+    Boolean(
+      host.database
+        .select({ id: roleDelegations.id })
+        .from(roleDelegations)
+        .where(
+          and(
+            eq(roleDelegations.id, task.awaitingDelegationId),
+            eq(roleDelegations.parentRunId, parentRunId),
+            eq(roleDelegations.status, 'cancelled'),
+          ),
+        )
+        .get(),
+    )
+  if (!matched) return false
+  task.awaitingDelegationId = undefined
+  return true
+}
+
+export function cancelUnstartedDelegationsForParentRun(
+  host: ConversationRepositoryHost,
+  parentRunId: string,
+  declineReason: string,
+): ConversationPatch | undefined {
+  const sessionId = host.database.transaction((transaction) => {
+    const unstarted = transaction
+      .select({ id: roleDelegations.id, sessionId: roleDelegations.sessionId })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.parentRunId, parentRunId),
+          inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+        ),
+      )
+      .all()
+    if (unstarted.length === 0) return undefined
+    const targetSessionId = unstarted[0]!.sessionId
+    const currentTask = collaboration(host, targetSessionId)
+    const cleared = supersedeUnstartedDelegationsForParentRun(
+      host,
+      parentRunId,
+      currentTask,
+      declineReason,
+    )
+    if (cleared && currentTask) {
+      currentTask.revision += 1
+      saveCollaboration(host, currentTask)
+    }
+    return targetSessionId
+  })
+  return sessionId ? host.metadataPatch(sessionId) : undefined
+}
+
+/**
+ * Reconciles any `queued_on_turn` delegation on a settled Lead Run (Invariant I6):
+ * if a Plan was submitted in the same turn, Plan wins and unstarted delegations are
+ * cancelled (`superseded_by_plan_submission`) with zero quota burned.
+ */
+export function reconcileLeadTurnDelegations(
+  host: ConversationRepositoryHost,
+  parentRunId: string,
+  options: { readonly planSubmitted: boolean },
+): {
+  readonly queuedDelegation?: StoredRoleDelegationRecord | undefined
+  readonly queuedDelegations?: StoredRoleDelegationRecord[] | undefined
+  readonly supersededDelegationId?: string | undefined
+} {
+  return host.database.transaction((transaction) => {
+    const queuedRows = transaction
+      .select()
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.parentRunId, parentRunId),
+          inArray(
+            roleDelegations.status,
+            options.planSubmitted
+              ? ['queued_on_turn', 'awaiting_approval', 'approved']
+              : ['queued_on_turn'],
+          ),
+        ),
+      )
+      .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
+      .all()
+    const queued = queuedRows[0]
+    if (!queued) return {}
+    if (options.planSubmitted) {
+      const currentTask = collaboration(host, queued.sessionId)
+      const cleared = supersedeUnstartedDelegationsForParentRun(
+        host,
+        parentRunId,
+        currentTask,
+        'superseded_by_plan_submission',
+      )
+      if (cleared && currentTask) {
+        currentTask.revision += 1
+        saveCollaboration(host, currentTask)
+      }
+      return { supersededDelegationId: queued.id }
+    }
+    const parentRun = transaction
+      .select({
+        id: agentRuns.id,
+        sessionId: agentRuns.sessionId,
+        userMessageId: agentRuns.userMessageId,
+        agentId: agentRuns.agentId,
+        bindingGeneration: agentRuns.bindingGeneration,
+        controlDisposition: agentRuns.controlDisposition,
+        nativeEffectsState: agentRuns.nativeEffectsState,
+      })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, parentRunId))
+      .get()
+    const hasWakeDelegation = queuedRows.some((row) => row.nativeCallId.startsWith('claude:wake:'))
+    if (
+      parentRun &&
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        checkPendingQueue: hasWakeDelegation,
+      })
+    ) {
+      const currentTask = collaboration(host, queued.sessionId)
+      const cleared = supersedeUnstartedDelegationsForParentRun(
+        host,
+        parentRunId,
+        currentTask,
+        'turn_superseded',
+      )
+      if (cleared && currentTask) {
+        currentTask.revision += 1
+        saveCollaboration(host, currentTask)
+      }
+      return { supersededDelegationId: queued.id }
+    }
+    const records = queuedRows.map(toDelegationRecord)
+    return { queuedDelegation: records[0], queuedDelegations: records }
+  })
+}

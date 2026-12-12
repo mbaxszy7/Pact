@@ -1,0 +1,175 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+
+import { useI18n } from '../../../i18n/LocaleProvider'
+import {
+  buildSandboxedHtmlSrcdoc,
+  HTML_SANDBOX_DEFAULT_HEIGHT,
+  HTML_SANDBOX_FRAME_URL,
+  parseEmbedHeightMessage,
+} from './html-sandbox'
+import {
+  acquireHtmlIframeSlot,
+  releaseHtmlIframeSlot,
+  setHtmlIframeSlotVisibility,
+} from './iframe-viewport-pool'
+import { readCurrentDocumentTheme } from './rich-media-types'
+
+interface HtmlSandboxEmbedProps {
+  html: string
+  title?: string | undefined
+  fullHeight?: boolean | undefined
+}
+
+export function HtmlSandboxEmbed({
+  html,
+  title,
+  fullHeight = false,
+}: HtmlSandboxEmbedProps): React.JSX.Element {
+  const { t } = useI18n()
+  const slotId = useId()
+  const [nonceToken] = useState<string>(() =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replaceAll('-', '')
+      : `tok${Math.random().toString(36).slice(2)}00000000`,
+  )
+  const containerRef = useRef<HTMLDivElement>(null)
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const deliveredIframeRef = useRef<HTMLIFrameElement | null>(null)
+  const [height, setHeight] = useState(HTML_SANDBOX_DEFAULT_HEIGHT)
+  const [poolMounted, setPoolMounted] = useState(false)
+  const [initialTheme] = useState<'light' | 'dark'>(() => readCurrentDocumentTheme())
+  const mounted = fullHeight || poolMounted
+
+  const srcdoc = useMemo(
+    () => buildSandboxedHtmlSrcdoc(html, { theme: initialTheme, token: nonceToken, fullHeight }),
+    [html, initialTheme, nonceToken, fullHeight],
+  )
+
+  // Enforce max 4 active inline HTML iframes per viewport using IntersectionObserver + LRU pool.
+  useEffect(() => {
+    if (fullHeight) return undefined
+    const element = containerRef.current
+    if (!element) return undefined
+
+    const onEvict = (): void => setPoolMounted(false)
+    const onGrant = (): void => setPoolMounted(true)
+
+    const handleVisibility = (visible: boolean): void => {
+      if (visible) {
+        const granted = acquireHtmlIframeSlot(slotId, true, onEvict, onGrant)
+        if (granted) setPoolMounted(true)
+      } else {
+        setHtmlIframeSlotVisibility(slotId, false)
+      }
+    }
+
+    if (typeof IntersectionObserver !== 'function') {
+      const granted = acquireHtmlIframeSlot(slotId, true, onEvict, onGrant)
+      const timer = window.setTimeout(() => {
+        if (granted) setPoolMounted(true)
+      }, 0)
+      return () => {
+        window.clearTimeout(timer)
+        releaseHtmlIframeSlot(slotId)
+      }
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries.at(-1)
+        if (!entry) return
+        handleVisibility(entry.isIntersecting)
+      },
+      { rootMargin: '120px 0px' },
+    )
+    observer.observe(element)
+    return () => {
+      observer.disconnect()
+      releaseHtmlIframeSlot(slotId)
+    }
+  }, [fullHeight, slotId])
+
+  // Synchronize light/dark theme changes unidirectionally to the sandboxed iframe.
+  useEffect(() => {
+    if (!mounted) return undefined
+    const sendTheme = (): void => {
+      const target = iframeRef.current?.contentWindow
+      if (!target) return
+      target.postMessage({ type: 'pact-theme', theme: readCurrentDocumentTheme() }, '*')
+    }
+    const observer = new MutationObserver(sendTheme)
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+    return () => observer.disconnect()
+  }, [mounted])
+
+  // Deliver the full HTML payload at most once per mounted iframe DOM instance.
+  const deliverHtmlOnce = useCallback((): void => {
+    const frame = iframeRef.current
+    const target = frame?.contentWindow
+    if (!frame || !target || deliveredIframeRef.current === frame) return
+    deliveredIframeRef.current = frame
+    target.postMessage({ type: 'pact-render', html: srcdoc }, '*')
+    target.postMessage({ type: 'pact-theme', theme: readCurrentDocumentTheme() }, '*')
+  }, [srcdoc])
+
+  // Lightweight ready probe on iframe load in case the initial bootstrap ready raced listener attach.
+  const probeSandboxReady = useCallback((): void => {
+    const frame = iframeRef.current
+    if (!frame || deliveredIframeRef.current === frame) return
+    frame.contentWindow?.postMessage({ type: 'pact-sandbox-ping' }, '*')
+  }, [])
+
+  // Deliver payload on sandbox-ready handshake and validate height updates strictly by source + nonce.
+  useEffect(() => {
+    if (!mounted) {
+      deliveredIframeRef.current = null
+      return undefined
+    }
+    const onMessage = (event: MessageEvent): void => {
+      const expectedWindow = iframeRef.current?.contentWindow ?? null
+      if (!expectedWindow || event.source !== expectedWindow) return
+      const data: unknown = event.data
+      if (data && typeof data === 'object' && Reflect.get(data, 'type') === 'pact-sandbox-ready') {
+        deliverHtmlOnce()
+        return
+      }
+      if (fullHeight) return
+      const nextHeight = parseEmbedHeightMessage(event, expectedWindow, nonceToken)
+      if (nextHeight !== undefined) setHeight(nextHeight)
+    }
+    window.addEventListener('message', onMessage)
+    probeSandboxReady()
+    return () => {
+      window.removeEventListener('message', onMessage)
+    }
+  }, [mounted, fullHeight, nonceToken, deliverHtmlOnce, probeSandboxReady])
+
+  return (
+    <div
+      ref={containerRef}
+      className={fullHeight ? 'h-full w-full min-h-0' : 'w-full'}
+      style={fullHeight ? undefined : { height: `${height}px` }}
+      data-pact-html-sandbox
+    >
+      {mounted ? (
+        <iframe
+          key={srcdoc}
+          ref={iframeRef}
+          title={title ?? t('message.preview.kind_html')}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          src={HTML_SANDBOX_FRAME_URL}
+          className="block h-full w-full border-0 bg-surface"
+          onLoad={probeSandboxReady}
+        />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center bg-surface-muted/40 text-caption text-tertiary">
+          {t('message.preview.paused_offscreen')}
+        </div>
+      )}
+    </div>
+  )
+}

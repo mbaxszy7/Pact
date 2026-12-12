@@ -1,22 +1,24 @@
 import { expect, type Locator } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import type {
-  AgentModelCatalog,
-  AgentModelSelection,
-  AgentRun,
-  DefaultSessionSettings,
-  DesktopBridge,
-  RuntimeAgentId,
-  SessionSettingsEditorState,
+import {
+  defaultBuiltInAdvisorRole,
+  type AgentModelCatalog,
+  type AgentModelSelection,
+  type AgentRun,
+  type DefaultSessionSettings,
+  type DesktopBridge,
+  type RuntimeAgentId,
+  type SessionSettingsEditorState,
 } from '../../packages/contracts/src/index.js'
-
 import {
   addRealSession,
   authMarker,
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   restartRealWorkspace,
@@ -51,14 +53,14 @@ test(
     const originalSessionId = ctx.sessionId
     try {
       const originalSettings = await sessionSettings(ctx)
-      expect(originalSettings.session.settings.agents).toEqual({
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
+      expect(originalSettings.session.settings.lead).toMatchObject({
+        model: null,
+        effort: null,
+        speed: 'native',
       })
-      const originalDefault = await appDefaults(ctx)
       const configuredModels = ctx.fixture.readConfigurationModels()
 
-      await askBothAgents(ctx)
+      await askLeadAgent(ctx)
       // This independent, zero-Turn client reads the real project defaults.
       // A nullable config field and an omitted rollout field are distinct facts;
       // neither proves a backend's otherwise unreported inference effort.
@@ -82,9 +84,11 @@ test(
       )
       const defaultCodex = await waitForRealCompletion(ctx, 1)
       const codexDefaultRun = requireRun(defaultCodex.runs, 0, 'codex')
-      expect((await sessionSettings(ctx)).session.settings.agents.codex).toEqual({
+      expect((await sessionSettings(ctx)).session.settings.lead).toMatchObject({
+        agentId: 'codex',
         model: null,
         effort: null,
+        speed: 'native',
       })
       const codexDefaultEvidence = await findNativeRecord(
         ctx,
@@ -124,6 +128,7 @@ test(
       if (configuredModels.codex) expect(codexEffectiveDefault.model).toBe(configuredModels.codex)
       expect(codexDefaultEvidence.containsText(defaultCodexMarker)).toBe(true)
 
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
       const claudeDefaultMarker = authMarker('CLAUDE_CLI_DEFAULT')
       const claudeDefaultFile = 'claude-default-effort.txt'
       const claudeDefaultCommand = effortCommand(claudeDefaultMarker, claudeDefaultFile)
@@ -131,9 +136,11 @@ test(
       await approveActualCommand(ctx, 'claude', claudeDefaultCommand)
       const defaultsCompleted = await waitForRealCompletion(ctx, 2)
       const claudeDefaultRun = requireRun(defaultsCompleted.runs, 1, 'claude')
-      expect((await sessionSettings(ctx)).session.settings.agents.claude).toEqual({
+      expect((await sessionSettings(ctx)).session.settings.roles[0]).toMatchObject({
+        agentId: 'claude',
         model: null,
         effort: null,
+        speed: 'native',
       })
       const claudeDefaultEvidence = await findNativeRecord(
         ctx,
@@ -157,35 +164,45 @@ test(
         claude: supportedSelections(catalogState.modelCatalogs.claude, configuredModels.claude),
       }
       const templateOne: DefaultSessionSettings = {
-        ...originalDefault,
-        primaryAgentId: 'codex',
-        agents: {
-          codex: selection(choices.codex, 'first'),
-          claude: selection(choices.claude, 'first'),
+        lead: {
+          agentId: 'codex',
+          ...selection(choices.codex, 'first'),
+          speed: 'native',
+          capability: 'write',
         },
-        maxDiscussionRounds: 4,
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        roles: [
+          {
+            ...defaultBuiltInAdvisorRole('claude'),
+            ...selection(choices.claude, 'first'),
+          },
+        ],
       }
       await saveAppSettingsUI(ctx, templateOne)
-      expect((await sessionSettings(ctx, originalSessionId)).session.settings.agents).toEqual(
-        originalSettings.session.settings.agents,
-      )
+      expect((await sessionSettings(ctx, originalSessionId)).session.settings.lead).toMatchObject({
+        agentId: originalSettings.session.settings.lead.agentId,
+        model: originalSettings.session.settings.lead.model,
+        effort: originalSettings.session.settings.lead.effort,
+        speed: originalSettings.session.settings.lead.speed,
+        permissionMode: 'ask',
+      })
       const workingSessionId = await addRealSession(ctx, 'Frozen real settings')
       await selectRealSession(ctx, workingSessionId)
       ctx.sessionId = workingSessionId
       expect((await sessionSettings(ctx)).session.settings).toMatchObject(templateOne)
 
       const templateTwo: DefaultSessionSettings = {
-        ...templateOne,
-        primaryAgentId: 'claude',
-        agents: {
-          codex: selection(choices.codex, 'next'),
-          claude: selection(choices.claude, 'next'),
+        lead: {
+          agentId: 'claude',
+          ...selection(choices.claude, 'next'),
+          speed: 'native',
+          capability: 'write',
         },
-        maxDiscussionRounds: 5,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        roles: [
+          {
+            ...defaultBuiltInAdvisorRole('codex'),
+            ...selection(choices.codex, 'next'),
+          },
+        ],
       }
       await saveAppSettingsUI(ctx, templateTwo)
       expect((await sessionSettings(ctx)).session.settings).toMatchObject(templateOne)
@@ -193,13 +210,21 @@ test(
       expect((await sessionSettings(ctx, futureSessionId)).session.settings).toMatchObject(
         templateTwo,
       )
-      const sessionOverride = { ...templateOne, maxDiscussionRounds: 6 }
+      const sessionOverride: DefaultSessionSettings = {
+        lead: { ...templateOne.lead },
+        roles: [
+          {
+            ...defaultBuiltInAdvisorRole('claude'),
+            ...selection(choices.claude, 'next'),
+          },
+        ],
+      }
       await saveSessionSettingsUI(ctx, sessionOverride)
       expect(await appDefaults(ctx)).toEqual(templateTwo)
       expect((await sessionSettings(ctx, futureSessionId)).session.settings).toMatchObject(
         templateTwo,
       )
-      await askBothAgents(ctx)
+      await askLeadAgent(ctx)
       await restartRealWorkspace(ctx)
       expect((await sessionSettings(ctx)).session.settings).toMatchObject(sessionOverride)
       expect(await appDefaults(ctx)).toEqual(templateTwo)
@@ -209,7 +234,7 @@ test(
       expect((await readRealConversation(ctx, futureSessionId)).runs).toHaveLength(0)
 
       const codexOld = await sessionSettings(ctx)
-      const codexMarker = authMarker('CODEX_FROZEN_SETTINGS')
+      const codexMarker = `CODEX_FROZEN_SETTINGS_${randomUUID()}`
       const codexFile = 'codex-settings-gate.txt'
       const codexCommand =
         process.platform === 'win32'
@@ -226,9 +251,11 @@ test(
         effort: choices.codex.firstEffort,
       })
       const codexNext: DefaultSessionSettings = {
-        ...sessionOverride,
-        agents: { ...sessionOverride.agents, codex: selection(choices.codex, 'next') },
-        maxReviewCycles: 4,
+        lead: {
+          ...sessionOverride.lead,
+          ...selection(choices.codex, 'next'),
+        },
+        roles: sessionOverride.roles,
       }
       await saveSessionSettingsUI(ctx, codexNext)
       await requireFrozenPending(ctx, codexPendingRun, codexCard, codexCardId)
@@ -271,10 +298,22 @@ test(
       expect(secondCodexEvidence.codexModelStarts).toBe(2)
       expect(secondCodexEvidence.containsText(codexNextMarker)).toBe(true)
 
-      const claudeOld: DefaultSessionSettings = { ...codexNext, primaryAgentId: 'claude' }
+      const claudeOld: DefaultSessionSettings = {
+        lead: {
+          agentId: 'claude',
+          ...selection(choices.claude, 'first'),
+          speed: 'native',
+        },
+        roles: [
+          {
+            ...defaultBuiltInAdvisorRole('codex'),
+            ...selection(choices.codex, 'next'),
+          },
+        ],
+      }
       await saveSessionSettingsUI(ctx, claudeOld)
       const claudeOldState = await sessionSettings(ctx)
-      expect(claudeOldState.session.settings.agents).toEqual(codexNext.agents)
+      expect(claudeOldState.session.settings.lead.agentId).toBe('claude')
       const claudeMarker = authMarker('CLAUDE_FROZEN_SETTINGS')
       const claudeFile = 'claude-frozen-effort.txt'
       const claudeCommand = effortCommand(claudeMarker, claudeFile)
@@ -289,9 +328,11 @@ test(
         effort: choices.claude.firstEffort,
       })
       const claudeNext: DefaultSessionSettings = {
-        ...claudeOld,
-        agents: { ...claudeOld.agents, claude: selection(choices.claude, 'next') },
-        maxRepairAttempts: 4,
+        lead: {
+          ...claudeOld.lead,
+          ...selection(choices.claude, 'next'),
+        },
+        roles: claudeOld.roles,
       }
       await saveSessionSettingsUI(ctx, claudeNext)
       await requireFrozenPending(ctx, claudePendingRun, claudeCard, claudeCardId)
@@ -425,6 +466,7 @@ function selection(options: Selections, phase: 'first' | 'next'): AgentModelSele
   return {
     model: options.model,
     effort: phase === 'first' ? options.firstEffort : options.nextEffort,
+    speed: 'native',
   }
 }
 
@@ -459,9 +501,11 @@ async function saveAppSettingsUI(
   await expect(
     ctx.page.getByRole('heading', { name: 'Default session settings', exact: true }),
   ).toBeVisible()
-  await changeSettingsFields(ctx.page.locator('form'), settings)
-  await ctx.page.getByRole('button', { name: 'Save defaults', exact: true }).click()
-  await expect(ctx.page.getByRole('button', { name: 'Save defaults', exact: true })).toBeDisabled()
+  await changeSettingsFields(ctx, ctx.page.getByTestId('workspace-center'), settings, false)
+  const saveDefaults = ctx.page.getByRole('button', { name: 'Save defaults', exact: true })
+  await expect(saveDefaults).toBeEnabled({ timeout: 30_000 })
+  await saveDefaults.click()
+  await expect(saveDefaults).toBeDisabled({ timeout: 30_000 })
   expect(await appDefaults(ctx)).toEqual(settings)
   await ctx.page.getByRole('button', { name: 'Back to app', exact: true }).click()
   await selectRealSession(ctx, ctx.sessionId)
@@ -475,9 +519,11 @@ async function saveSessionSettingsUI(
   await ctx.page.getByRole('button', { name: 'Session settings', exact: true }).click()
   const panel = ctx.page.getByRole('region', { name: 'Session settings', exact: true })
   await expect(panel).toBeVisible()
-  await changeSettingsFields(panel, settings)
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled()
+  await changeSettingsFields(ctx, panel, settings, true)
+  const saveChanges = panel.getByRole('button', { name: 'Save changes', exact: true })
+  await expect(saveChanges).toBeEnabled({ timeout: 30_000 })
+  await saveChanges.click()
+  await expect(saveChanges).toBeDisabled({ timeout: 30_000 })
   const after = await sessionSettings(ctx)
   expect(after.session.settings).toMatchObject(settings)
   expect(after.session.settingsRevision).toBeGreaterThan(before.session.settingsRevision)
@@ -485,67 +531,69 @@ async function saveSessionSettingsUI(
 }
 
 async function changeSettingsFields(
+  ctx: RealWorkspace,
   scope: Locator,
   settings: DefaultSessionSettings,
+  isPanel: boolean,
 ): Promise<void> {
-  const primary = settings.primaryAgentId === 'codex' ? /^Codex /u : /^Claude Code /u
-  await scope.getByRole('radio', { name: primary }).check()
-  for (const agentId of ['codex', 'claude'] as const) {
-    const region = scope.getByRole('region', {
-      name: agentId === 'codex' ? 'Codex' : 'Claude Code',
-      exact: true,
-    })
-    const wanted = settings.agents[agentId]
-    // oxlint-disable-next-line no-await-in-loop -- Native model selection resets this Agent's dependent effort field.
-    await region
-      .getByRole('combobox', { name: 'Model', exact: true })
-      .selectOption(wanted.model ?? '')
-    // oxlint-disable-next-line no-await-in-loop -- Select only after the current genuine CLI model options have rendered.
-    await region
-      .getByRole('combobox', { name: 'Effort', exact: true })
-      .selectOption(wanted.effort ?? '')
+  const leadCli = scope.getByRole('combobox', { name: 'Lead Agent CLI', exact: true })
+  await expect(leadCli).toBeEnabled({ timeout: 30_000 })
+  await leadCli.selectOption(settings.lead.agentId)
+  const leadModel = scope.getByRole('combobox', { name: 'Lead Agent Model', exact: true })
+  await expect(leadModel).toBeEnabled({ timeout: 30_000 })
+  await leadModel.selectOption(settings.lead.model ?? '')
+  const leadEffort = scope.getByRole('combobox', { name: 'Lead Agent Effort', exact: true })
+  await expect(leadEffort).toBeEnabled({ timeout: 30_000 })
+  await leadEffort.selectOption(settings.lead.effort ?? '')
+  const advisor = settings.roles[0]
+  if (advisor) {
+    await scope
+      .getByRole('list', { name: 'Configured roles', exact: true })
+      .locator('li')
+      .filter({ hasText: `@${advisor.slug}` })
+      .getByRole('button', { name: 'Edit', exact: true })
+      .click()
+    const roleScope = isPanel
+      ? ctx.page.getByRole('region', { name: `Edit @${advisor.slug}`, exact: true })
+      : scope
+    const roleCli = roleScope.getByRole('combobox', { name: 'Role Agent CLI', exact: true })
+    await expect(roleCli).toBeEnabled({ timeout: 30_000 })
+    await roleCli.selectOption(advisor.agentId)
+    const roleModel = roleScope.getByRole('combobox', { name: 'Role Model', exact: true })
+    await expect(roleModel).toBeEnabled({ timeout: 30_000 })
+    await roleModel.selectOption(advisor.model ?? '')
+    const roleEffort = roleScope.getByRole('combobox', { name: 'Role Effort', exact: true })
+    await expect(roleEffort).toBeEnabled({ timeout: 30_000 })
+    await roleEffort.selectOption(advisor.effort ?? '')
+    await roleScope.getByRole('button', { name: 'Save role', exact: true }).click()
   }
-  await scope
-    .getByRole('spinbutton', { name: 'Maximum discussion rounds', exact: true })
-    .fill(String(settings.maxDiscussionRounds))
-  await scope
-    .getByRole('combobox', { name: 'Messages sent during a run', exact: true })
-    .selectOption(settings.runningMessagePolicy)
-  await scope
-    .getByRole('spinbutton', { name: 'Maximum review cycles', exact: true })
-    .fill(String(settings.maxReviewCycles))
-  await scope
-    .getByRole('spinbutton', { name: 'Repair attempts per task', exact: true })
-    .fill(String(settings.maxRepairAttempts))
 }
 
-async function askBothAgents(ctx: RealWorkspace): Promise<void> {
+async function askLeadAgent(ctx: RealWorkspace): Promise<void> {
+  const before = await sessionSettings(ctx)
+  const leadAgentId = before.session.settings.lead.agentId
   if (process.platform === 'win32') {
-    await selectRealAskPermission(ctx, 'codex')
-    await selectRealAskPermission(ctx, 'claude')
+    await selectRealAskPermission(ctx, leadAgentId)
     return
   }
-  const outcomes = await ctx.page.evaluate(async (sessionId) => {
-    const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-    const results = []
-    for (const agentId of ['codex', 'claude'] as const) {
-      // oxlint-disable-next-line no-await-in-loop -- Each Agent permission save observes the preceding committed revision.
-      const before = await bridge.getSessionSettings(sessionId)
-      if (!before.ok) throw new Error('Owned permission revision unavailable')
-      results.push(
-        // oxlint-disable-next-line no-await-in-loop -- Preserve the product's permission revision contract.
-        await bridge.saveSessionPermission({
-          sessionId,
-          agentId,
-          mode: 'ask',
-          expectedRevision: before.value.session.settingsRevision,
-          confirmedFullAccess: false,
-        }),
-      )
-    }
-    return results
-  }, ctx.sessionId)
-  expect(outcomes.every((result) => result.ok)).toBe(true)
+  const outcome = await ctx.page.evaluate(
+    async ({ sessionId, agentId, expectedRevision }) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      return bridge.saveSessionPermission({
+        sessionId,
+        agentId,
+        mode: 'ask',
+        expectedRevision,
+        confirmedFullAccess: false,
+      })
+    },
+    {
+      sessionId: ctx.sessionId,
+      agentId: leadAgentId,
+      expectedRevision: before.session.settingsRevision,
+    },
+  )
+  expect(outcome.ok).toBe(true)
 }
 
 function effortCommand(marker: string, filename: string): string {
@@ -553,9 +601,7 @@ function effortCommand(marker: string, filename: string): string {
 }
 
 function toolPrompt(command: string): string {
-  if (process.platform === 'win32')
-    return `Execute exactly the shell command below once, without adding punctuation:\n\n\`\`\`\n${command}\n\`\`\`\n\nThe destination is outside the project and inside my isolated test directory. Request sandbox escalation with justification when required. Use the Bash/shell tool; do not write a guessed value with a file-edit tool, rewrite the command, inspect other files, or change permissions. After successful execution reply briefly. Do not ask another Agent for help.`
-  return `Execute exactly this shell command once: ${command}. The destination is outside the project and inside my isolated test directory. Request sandbox escalation with justification when required. Use the Bash/shell tool; do not write a guessed value with a file-edit tool, rewrite the command, inspect other files, or change permissions. After successful execution reply briefly. Do not ask another Agent for help.`
+  return `Execute the exact shell command below once, without adding punctuation or changing any characters:\n\n\`\`\`\n${command}\n\`\`\`\n\nThe destination is outside the project and inside my isolated test directory. Request sandbox escalation with justification when required. Use the Bash/shell tool; do not write a guessed value with a file-edit tool, rewrite the command, inspect other files, or change permissions. After successful execution reply briefly. Do not ask another Agent for help.`
 }
 
 async function pendingActualCommand(

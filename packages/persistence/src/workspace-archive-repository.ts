@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import {
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
+  type TitlePlaceholderKind,
   type WorkspaceArchivePreview,
   type WorkspaceArchiveReceipt,
   type WorkspaceArchiveScope,
@@ -10,14 +11,31 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { isSessionLive } from './live-predicates.js'
 import {
   projects,
   sessions,
+  sessionWorktrees,
   collaborationInputs,
   workspaceArchiveOperations as operations,
 } from './schema/index.js'
+import { projectSessionTitle } from './session-projection.js'
 
 export class WorkspaceArchiveConflictError extends Error {}
+
+function sessionArchiveScopeFilter(database: PactDrizzleDatabase, sessionId: string) {
+  const target = database
+    .select({ parentSessionId: sessions.parentSessionId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  return or(
+    isNull(operations.sessionId),
+    eq(operations.sessionId, sessionId),
+    ...(target?.parentSessionId ? [eq(operations.sessionId, target.parentSessionId)] : []),
+    sql`${operations.sessionId} IN (SELECT id FROM sessions WHERE parent_session_id = ${sessionId})`,
+  )
+}
 
 export function workspaceArchiveBlocked(
   database: PactDrizzleDatabase,
@@ -35,9 +53,7 @@ export function workspaceArchiveBlocked(
           // Match the partial index predicate literally; bound state parameters do not imply it.
           sql`${operations.state} IN ('stopping', 'unresolved')`,
           allowUnresolved ? eq(operations.state, 'stopping') : undefined,
-          sessionId
-            ? or(isNull(operations.sessionId), eq(operations.sessionId, sessionId))
-            : undefined,
+          sessionId ? sessionArchiveScopeFilter(database, sessionId) : undefined,
         ),
       )
       .limit(1)
@@ -77,23 +93,35 @@ export function assertSessionAvailable(
   const session = database
     .select({
       projectId: sessions.projectId,
+      parentSessionId: sessions.parentSessionId,
       archivedAt: sessions.archivedAt,
       status: sessions.status,
     })
     .from(sessions)
     .where(eq(sessions.id, sessionId))
     .get()
-  if (!session || session.archivedAt || session.status === 'archived')
+  if (!isSessionLive(session))
     throw new WorkspaceArchiveConflictError('This Session is archived. Nothing new was started.')
+  if (session!.parentSessionId) {
+    const parent = database
+      .select({ archivedAt: sessions.archivedAt, status: sessions.status })
+      .from(sessions)
+      .where(eq(sessions.id, session!.parentSessionId))
+      .get()
+    if (!isSessionLive(parent))
+      throw new WorkspaceArchiveConflictError(
+        'The parent Session is archived. Nothing new was started.',
+      )
+  }
   const project = database
     .select({ archivedAt: projects.archivedAt })
     .from(projects)
-    .where(eq(projects.id, session.projectId))
+    .where(eq(projects.id, session!.projectId))
     .get()
   if (
     !project ||
     project.archivedAt ||
-    workspaceArchiveBlocked(database, session.projectId, sessionId, allowUnresolved)
+    workspaceArchiveBlocked(database, session!.projectId, sessionId, allowUnresolved)
   )
     throw new WorkspaceArchiveConflictError(
       'This Session or its Project is being archived. Nothing new was started.',
@@ -154,7 +182,7 @@ export function archiveScopeHasNativeWork(
       .where(
         and(
           scope.kind === 'session'
-            ? eq(sessions.id, scope.sessionId)
+            ? or(eq(sessions.id, scope.sessionId), eq(sessions.parentSessionId, scope.sessionId))
             : eq(sessions.projectId, scope.projectId),
           sql`(
       EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id=${sessions.id} AND r.fork_source_run_id IS NULL ${ignored}
@@ -186,7 +214,7 @@ export class WorkspaceArchiveRepository {
           sql`${operations.state} IN ('stopping', 'unresolved')`,
           eq(operations.state, 'unresolved'),
           scope.kind === 'session'
-            ? or(isNull(operations.sessionId), eq(operations.sessionId, scope.sessionId))
+            ? sessionArchiveScopeFilter(this.database, scope.sessionId)
             : undefined,
         ),
       )
@@ -199,12 +227,36 @@ export class WorkspaceArchiveRepository {
     return rows.map((row) => row.id)
   }
 
-  sessionMetadata(sessionId: string) {
-    return this.database
-      .select({ title: sessions.title, projectId: sessions.projectId })
+  sessionMetadata(sessionId: string):
+    | {
+        title: string
+        titlePlaceholderKind?: TitlePlaceholderKind
+        projectId: string
+      }
+    | undefined {
+    const row = this.database
+      .select({
+        title: sessions.title,
+        titleSource: sessions.titleSource,
+        parentSessionId: sessions.parentSessionId,
+        projectId: sessions.projectId,
+      })
       .from(sessions)
       .where(eq(sessions.id, sessionId))
       .get()
+    if (!row) return undefined
+    const projected = projectSessionTitle(
+      row.title,
+      row.titleSource,
+      row.parentSessionId ? 'side_chat' : 'session',
+    )
+    return {
+      title: projected.title,
+      ...(projected.titlePlaceholderKind
+        ? { titlePlaceholderKind: projected.titlePlaceholderKind }
+        : {}),
+      projectId: row.projectId,
+    }
   }
 
   pendingInputs(scope: WorkspaceArchiveScope) {
@@ -215,7 +267,7 @@ export class WorkspaceArchiveRepository {
       .where(
         and(
           scope.kind === 'session'
-            ? eq(sessions.id, scope.sessionId)
+            ? or(eq(sessions.id, scope.sessionId), eq(sessions.parentSessionId, scope.sessionId))
             : eq(sessions.projectId, scope.projectId),
           inArray(collaborationInputs.state, ['accepted', 'blocked']),
         ),
@@ -238,7 +290,11 @@ export class WorkspaceArchiveRepository {
     return archiveScopeHasNativeWork(this.database, scope, ignoredRunIds)
   }
 
-  context(scope: WorkspaceArchiveScope): { title: string; projectId: string } {
+  context(scope: WorkspaceArchiveScope): {
+    title: string
+    titlePlaceholderKind?: TitlePlaceholderKind
+    projectId: string
+  } {
     if (scope.kind === 'project') {
       const project = this.database
         .select()
@@ -252,6 +308,8 @@ export class WorkspaceArchiveRepository {
     const session = this.database
       .select({
         title: sessions.title,
+        titleSource: sessions.titleSource,
+        parentSessionId: sessions.parentSessionId,
         projectId: sessions.projectId,
         archivedAt: sessions.archivedAt,
       })
@@ -267,7 +325,18 @@ export class WorkspaceArchiveRepository {
       .get()
     if (!project || project.archivedAt)
       throw new WorkspaceArchiveConflictError('This Project is no longer available.')
-    return { title: session.title, projectId: session.projectId }
+    const projected = projectSessionTitle(
+      session.title,
+      session.titleSource,
+      session.parentSessionId ? 'side_chat' : 'session',
+    )
+    return {
+      title: projected.title,
+      ...(projected.titlePlaceholderKind
+        ? { titlePlaceholderKind: projected.titlePlaceholderKind }
+        : {}),
+      projectId: session.projectId,
+    }
   }
 
   prepare(preview: WorkspaceArchivePreview, ownerId: string): WorkspaceArchivePreview {
@@ -314,11 +383,22 @@ export class WorkspaceArchiveRepository {
     if (!row) return undefined
     if (Buffer.byteLength(row.previewJson) + Buffer.byteLength(row.resultsJson) > 32 * 1024)
       throw new Error('The archive receipt exceeds its read budget.')
+    let worktreeRemoved = false
+    if (row.state === 'archived' && row.sessionId) {
+      const bound = this.database
+        .select({ status: sessionWorktrees.status })
+        .from(sessions)
+        .innerJoin(sessionWorktrees, eq(sessions.worktreeId, sessionWorktrees.id))
+        .where(eq(sessions.id, row.sessionId))
+        .get()
+      worktreeRemoved = bound?.status === 'removed'
+    }
     return workspaceArchiveReceiptSchema.parse({
       preview: JSON.parse(row.previewJson),
       state: row.state,
       tasks: JSON.parse(row.resultsJson),
       ...(row.message ? { message: row.message } : {}),
+      ...(worktreeRemoved ? { worktreeRemoved: true } : {}),
     })
   }
 

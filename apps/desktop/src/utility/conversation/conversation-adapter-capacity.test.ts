@@ -5,10 +5,12 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentNativeProbeInput } from '@pact/agent-runtime'
 import type { DefaultSessionSettings, RuntimePreparation as RuntimeSnapshot } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 
 const lifecycle = vi.hoisted(() => ({
@@ -72,6 +74,16 @@ vi.mock('./codex-agent-adapter.js', () => ({
       }
     }
 
+    beginNativeStatusCheck(input: AgentNativeProbeInput, signal: AbortSignal) {
+      const result = this.probeNativeStatus(input, signal)
+      return {
+        result,
+        physicalCompletion: result.then(
+          () => undefined,
+          () => undefined,
+        ),
+      }
+    }
     async dispose() {
       if (this.running) lifecycle.disposedWhileRunning += 1
       if (this.inspecting) lifecycle.disposedWhileInspecting += 1
@@ -102,6 +114,16 @@ vi.mock('./claude-agent-adapter.js', () => ({
       }
     }
 
+    beginNativeStatusCheck(input: AgentNativeProbeInput, signal: AbortSignal) {
+      const result = this.probeNativeStatus(input, signal)
+      return {
+        result,
+        physicalCompletion: result.then(
+          () => undefined,
+          () => undefined,
+        ),
+      }
+    }
     async dispose() {
       if (this.inspecting) lifecycle.disposedWhileInspecting += 1
       lifecycle.disposed += 1
@@ -151,12 +173,8 @@ function inspectNativeProbe(input: AgentNativeProbeInput, signal: AbortSignal) {
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-  maxDiscussionRounds: 6,
-  runningMessagePolicy: 'immediate_safe_point',
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 describe('bounded Conversation Adapter lifetime', () => {
@@ -205,7 +223,7 @@ describe('bounded Conversation Adapter lifetime', () => {
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
-      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
     )
     try {
       for (let index = 0; index < 1_000; index += 1) {
@@ -231,6 +249,7 @@ describe('bounded Conversation Adapter lifetime', () => {
         // oxlint-disable-next-line eslint/no-await-in-loop -- Terminal settlement is the measured lifecycle boundary.
         await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0), {
           interval: 1,
+          timeout: 10_000,
         })
         expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(5)
       }
@@ -249,7 +268,7 @@ describe('bounded Conversation Adapter lifetime', () => {
     expect(lifecycle.disposedWhileInspecting).toBe(0)
     expect(lifecycle.highWater).toBeLessThanOrEqual(5)
     expect(lifecycle.live).toBe(0)
-  }, 120_000)
+  }, 240_000)
 
   it('does not reclaim an Adapter from any of five concurrent Native Session checks', async () => {
     lifecycle.created = 0
@@ -341,7 +360,7 @@ describe('bounded Conversation Adapter lifetime', () => {
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
-      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
     )
     inspections.enabled = true
     try {

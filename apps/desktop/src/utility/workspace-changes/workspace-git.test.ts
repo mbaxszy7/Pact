@@ -1,9 +1,57 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { expect, it, vi } from 'vitest'
 
-import { workspaceGit } from './workspace-git'
+const spawnOverride = vi.hoisted(() => ({
+  fn: undefined as ((...args: unknown[]) => unknown) | undefined,
+}))
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: (...args: Parameters<typeof actual.spawn>) =>
+      spawnOverride.fn ? spawnOverride.fn(...args) : actual.spawn(...args),
+  }
+})
+
+import {
+  acquireIsolatedGitNullFileLease,
+  buildHardenedGitConfigArgs,
+  CancellableSemaphore,
+  disposeIsolatedGitNullFile,
+  formatGitConfigNativePath,
+  isPathInsideRoot,
+  readRepoDriverDisableArgs,
+  resolveTrustedGitExecutable,
+  workspaceGit,
+  workspaceGitBuffer,
+} from './workspace-git'
+
+it('releases CancellableSemaphore slot cleanly when a waiter aborts right as it is granted', async () => {
+  const sem = new CancellableSemaphore(
+    1,
+    4,
+    () => new Error('busy'),
+    () => new Error('cancelled'),
+  )
+  const releaseFirst = await sem.acquire(new AbortController().signal)
+
+  const ac = new AbortController()
+  const secondPromise = sem.run(ac.signal, async () => 'should-not-run')
+  // Synchronously grant the slot to the waiter, then abort BEFORE the waiter's microtask resumes.
+  releaseFirst()
+  ac.abort(new Error('aborted-after-grant'))
+  await expect(secondPromise).rejects.toThrow('aborted-after-grant')
+  expect(sem.isIdle()).toBe(true)
+
+  // Subsequent caller MUST acquire cleanly without deadlock.
+  expect(await sem.run(new AbortController().signal, async () => 'ok')).toBe('ok')
+  expect(sem.isIdle()).toBe(true)
+})
 
 it('uses an empty global configuration through real Git without inheriting caller overrides', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pact-workspace-git-'))
@@ -28,5 +76,376 @@ it('uses an empty global configuration through real Git without inheriting calle
   } finally {
     vi.unstubAllEnvs()
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('fails closed when a repository defines an unneutralizable Git filter or diff driver name', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pact-workspace-git-driver-'))
+  try {
+    expect(
+      await workspaceGit(['init', '--quiet'], directory, new AbortController().signal),
+    ).toEqual({
+      code: 0,
+      output: '',
+    })
+    await writeFile(
+      join(directory, '.git', 'config'),
+      '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[filter "evil=cmd"]\n\tclean = echo pwned\n',
+    )
+    await expect(
+      readRepoDriverDisableArgs(directory, new AbortController().signal),
+    ).rejects.toThrow(/cannot be neutralized safely/i)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('builds Windows-safe hardened Git config args with longpaths and native isolated null file path', () => {
+  expect(
+    formatGitConfigNativePath(
+      'C:\\Users\\alice\\AppData\\Local\\Temp\\pact-git-null\\empty',
+      'win32',
+    ),
+  ).toBe('C:/Users/alice/AppData/Local/Temp/pact-git-null/empty')
+  expect(
+    formatGitConfigNativePath(
+      '\\\\?\\C:\\Users\\alice\\AppData\\Local\\Temp\\pact-git-null\\empty',
+      'win32',
+    ),
+  ).toBe('C:/Users/alice/AppData/Local/Temp/pact-git-null/empty')
+
+  const winNullFile = 'C:/Users/alice/AppData/Local/Temp/pact-git-null-abc/empty'
+  const winArgs = buildHardenedGitConfigArgs('win32', winNullFile)
+  expect(winArgs).toContain('core.longpaths=true')
+  expect(winArgs).toContain(`core.hooksPath=${winNullFile}`)
+  expect(winArgs).toContain(`core.attributesFile=${winNullFile}`)
+  expect(winArgs).not.toContain('core.hooksPath=/dev/null')
+  expect(winArgs).not.toContain('core.attributesFile=/dev/null')
+
+  expect(() => buildHardenedGitConfigArgs('win32')).toThrow(/verified absolute native path/i)
+  expect(() => buildHardenedGitConfigArgs('win32', '/dev/null')).toThrow(
+    /verified absolute native path/i,
+  )
+  expect(() => buildHardenedGitConfigArgs('win32', '%(prefix)//dev/null')).toThrow(
+    /verified absolute native path/i,
+  )
+  expect(() => buildHardenedGitConfigArgs('win32', 'NUL')).toThrow(/verified absolute native path/i)
+
+  const macArgs = buildHardenedGitConfigArgs('darwin', winNullFile)
+  expect(macArgs).not.toContain('core.longpaths=true')
+  expect(macArgs).toContain('core.hooksPath=/dev/null')
+  expect(macArgs).toContain('core.attributesFile=/dev/null')
+})
+
+it('creates, verifies, leases, and safely cleans a zero-byte isolated null file without touching foreign files or excluded repos', async () => {
+  const repoDir = await realpath(await mkdtemp(join(tmpdir(), 'pact-workspace-git-nullfile-')))
+  let foreignCleanupDir: string | undefined
+  let swappedCleanupDir: string | undefined
+  try {
+    await disposeIsolatedGitNullFile()
+
+    // Cold-start rejection: when tmpdir() is inside an excluded root, fail BEFORE creating anything.
+    const canonicalTmp = await realpath(tmpdir())
+    const entriesBeforeColdReject = new Set(await readdir(canonicalTmp))
+    await expect(
+      acquireIsolatedGitNullFileLease(new Set([canonicalTmp]), new AbortController().signal),
+    ).rejects.toThrow(/inside a repository working tree/i)
+    const createdDuringColdReject = (await readdir(canonicalTmp)).filter(
+      (name) => name.startsWith('pact-git-null-') && !entriesBeforeColdReject.has(name),
+    )
+    expect(createdDuringColdReject).toEqual([])
+
+    expect(await workspaceGit(['init', '--quiet'], repoDir, new AbortController().signal)).toEqual({
+      code: 0,
+      output: '',
+    })
+
+    const lease1 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    const nullFile = lease1.path
+    const nullDir = dirname(nullFile)
+    const info = await lstat(nullFile)
+    expect(info.isFile()).toBe(true)
+    expect(info.isSymbolicLink()).toBe(false)
+    expect(info.size).toBe(0)
+    expect(isPathInsideRoot(nullFile, repoDir)).toBe(false)
+
+    // Real Git resolves hook lookups beneath the 0-byte file (never inside repo) and honors repo .gitattributes.
+    const hookPathRes = await workspaceGitBuffer(
+      [
+        '-c',
+        `core.hooksPath=${nullFile}`,
+        '-c',
+        `core.attributesFile=${nullFile}`,
+        'rev-parse',
+        '--git-path',
+        'hooks/reference-transaction',
+      ],
+      repoDir,
+      new AbortController().signal,
+    )
+    expect(hookPathRes.stderr).toBe('')
+    const resolvedHookPath = hookPathRes.stdout.toString('utf8').trim()
+    expect(dirname(resolvedHookPath)).toBe(nullFile)
+    expect(isPathInsideRoot(resolvedHookPath, repoDir)).toBe(false)
+
+    await writeFile(join(repoDir, '.gitattributes'), '*.bin binary\n', 'utf8')
+    const attrRes = await workspaceGitBuffer(
+      [
+        '-c',
+        `core.hooksPath=${nullFile}`,
+        '-c',
+        `core.attributesFile=${nullFile}`,
+        'check-attr',
+        'binary',
+        '--',
+        'sample.bin',
+      ],
+      repoDir,
+      new AbortController().signal,
+    )
+    expect(attrRes.stderr).toBe('')
+    expect(attrRes.stdout.toString('utf8')).toContain('binary: set')
+
+    // Foreign file inside Pact's temp dir must NEVER be deleted on rotation/dispose;
+    // active lease1 must also defer unlinking nullFile until lease1 releases.
+    const foreignMarker = join(nullDir, 'keep-foreign.txt')
+    await writeFile(foreignMarker, 'do-not-delete\n', 'utf8')
+    foreignCleanupDir = nullDir
+    await chmod(nullFile, 0o600)
+    await writeFile(nullFile, '*.bin -binary\n', 'utf8')
+
+    const lease2 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    expect(lease2.path).not.toBe(nullFile)
+    expect((await lstat(lease2.path)).size).toBe(0)
+    // While lease1 is still held, the retired file is not unlinked yet.
+    expect((await lstat(nullFile)).isFile()).toBe(true)
+    lease1.release()
+    // Wait a tick for async retired cleanup, then confirm Pact's file is gone while foreign marker remains.
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    await expect(lstat(nullFile)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await lstat(foreignMarker)).isFile()).toBe(true)
+
+    // Swapping Pact's directory with a different directory of the same path must NEVER delete the foreign dir.
+    const swappedDir = dirname(lease2.path)
+    swappedCleanupDir = swappedDir
+    lease2.release()
+    await rm(swappedDir, { recursive: true, force: true })
+    await mkdir(swappedDir, { recursive: true })
+    const swappedMarker = join(swappedDir, 'swapped-owner.txt')
+    await writeFile(swappedMarker, 'foreign-dir\n', 'utf8')
+
+    const lease3 = await acquireIsolatedGitNullFileLease(
+      new Set([repoDir]),
+      new AbortController().signal,
+    )
+    expect(dirname(lease3.path)).not.toBe(swappedDir)
+    expect((await lstat(swappedMarker)).isFile()).toBe(true)
+    lease3.release()
+
+    // Warm-cache rejection: excluded root enclosing tmpdir still fails closed.
+    await expect(
+      acquireIsolatedGitNullFileLease(new Set([canonicalTmp]), new AbortController().signal),
+    ).rejects.toThrow(/inside a repository working tree/i)
+  } finally {
+    await disposeIsolatedGitNullFile()
+    if (foreignCleanupDir) await rm(foreignCleanupDir, { recursive: true, force: true })
+    if (swappedCleanupDir) await rm(swappedCleanupDir, { recursive: true, force: true })
+    await rm(repoDir, { recursive: true, force: true })
+  }
+})
+
+it('treats double-dot-prefixed subdirectories as inside root while rejecting parent escapes', () => {
+  expect(isPathInsideRoot('/repo/..cache/git', '/repo')).toBe(true)
+  expect(isPathInsideRoot('/repo', '/repo')).toBe(true)
+  expect(isPathInsideRoot('/repo/../outside/git', '/repo')).toBe(false)
+  expect(isPathInsideRoot('/other/git', '/repo')).toBe(false)
+})
+
+it('excludes repo-internal Git candidates outside a Monorepo subdirectory before spawning Git', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-trust-')))
+  try {
+    const repoRoot = join(base, 'monorepo')
+    const appDir = join(repoRoot, 'apps', 'web')
+    const repoToolsDir = join(repoRoot, 'tools', 'bin')
+    const externalBinDir = join(base, 'trusted-bin')
+    await mkdir(join(repoRoot, '.git'), { recursive: true })
+    await writeFile(join(repoRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+    await mkdir(appDir, { recursive: true })
+    await mkdir(repoToolsDir, { recursive: true })
+    await mkdir(externalBinDir, { recursive: true })
+
+    const fakeRepoGit = join(repoToolsDir, process.platform === 'win32' ? 'git.exe' : 'git')
+    const trustedGit = join(externalBinDir, process.platform === 'win32' ? 'git.exe' : 'git')
+    await writeFile(fakeRepoGit, '#!/bin/sh\necho pwned\n', 'utf8')
+    await writeFile(trustedGit, '#!/bin/sh\necho trusted\n', 'utf8')
+    if (process.platform !== 'win32') {
+      await chmod(fakeRepoGit, 0o755)
+      await chmod(trustedGit, 0o755)
+    }
+
+    // Even when the repo-internal sibling candidate precedes the trusted binary, subdir discovery
+    // must climb to the enclosing `.git` marker and reject the repo-internal candidate.
+    const selected = await resolveTrustedGitExecutable(appDir, new AbortController().signal, [
+      fakeRepoGit,
+      trustedGit,
+    ])
+    expect(selected).toBe(await realpath(trustedGit))
+
+    // A decoy empty `.git` file inside the subdir must NOT prevent climbing to the outer repo root.
+    await writeFile(join(appDir, '.git'), 'not-a-gitdir-pointer\n', 'utf8')
+    const selectedWithDecoy = await resolveTrustedGitExecutable(
+      appDir,
+      new AbortController().signal,
+      [fakeRepoGit, trustedGit],
+    )
+    expect(selectedWithDecoy).toBe(await realpath(trustedGit))
+
+    // A linked worktree outside the main repo must STILL exclude executables inside its linked main repo.
+    const linkedWtDir = join(base, 'linked-wt')
+    const wtAdminDir = join(repoRoot, '.git', 'worktrees', 'wt1')
+    await mkdir(linkedWtDir, { recursive: true })
+    await mkdir(wtAdminDir, { recursive: true })
+    await writeFile(join(wtAdminDir, 'commondir'), '../..\n', 'utf8')
+    await writeFile(join(linkedWtDir, '.git'), `gitdir: ${wtAdminDir}\n`, 'utf8')
+    const selectedFromLinkedWt = await resolveTrustedGitExecutable(
+      linkedWtDir,
+      new AbortController().signal,
+      [fakeRepoGit, trustedGit],
+    )
+    expect(selectedFromLinkedWt).toBe(await realpath(trustedGit))
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+it('invokes onPhysicalExit exactly once on normal Git exit and on pre-spawn failure', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-exit-cb-')))
+  try {
+    let normalExits = 0
+    const versionRes = await workspaceGitBuffer(['--version'], dir, new AbortController().signal, {
+      onPhysicalExit: () => {
+        normalExits += 1
+      },
+    })
+    expect(versionRes.code).toBe(0)
+    expect(normalExits).toBe(1)
+
+    let failedSpawnExits = 0
+    const missingDir = join(dir, 'does-not-exist')
+    await expect(
+      workspaceGitBuffer(['--version'], missingDir, new AbortController().signal, {
+        onPhysicalExit: () => {
+          failedSpawnExits += 1
+        },
+      }),
+    ).rejects.toThrow(/.+/)
+    expect(failedSpawnExits).toBe(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('handles UV_EMFILE null-stdio pre-spawn failure without unhandled error or slot leak, and quarantines exit_unconfirmed until late exit', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-emfile-')))
+  try {
+    // 1. Simulate 6 consecutive Node/Electron UV_EMFILE pre-spawn failures (> 5-slot semaphore cap):
+    //    spawn returns ChildProcess with stdout/stderr=null and schedules `error` on process.nextTick.
+    let emfileExits = 0
+    spawnOverride.fn = () => {
+      const fakeChild = Object.assign(new EventEmitter(), {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        stdout: null,
+        stderr: null,
+        stdin: null,
+        kill: vi.fn<() => boolean>(() => false),
+      })
+      process.nextTick(() => {
+        const err = Object.assign(new Error('spawn git EMFILE'), { code: 'EMFILE' })
+        fakeChild.emit('error', err)
+      })
+      return fakeChild
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential exhaustion check past 5-slot cap.
+      await expect(
+        workspaceGitBuffer(['--version'], dir, new AbortController().signal, {
+          onPhysicalExit: () => {
+            emfileExits += 1
+          },
+        }),
+      ).rejects.toThrow(/EMFILE/)
+    }
+    expect(emfileExits).toBe(6)
+
+    // Subsequent real Git call succeeds cleanly (proves zero semaphore slots or leases leaked).
+    spawnOverride.fn = undefined
+    const healthy = await workspaceGitBuffer(['--version'], dir, new AbortController().signal)
+    expect(healthy.code).toBe(0)
+    expect(healthy.resolvedExecutable).toBeTruthy()
+
+    // 2. Post-spawn child that ignores SIGTERM/SIGKILL rejects with exit_unconfirmed while keeping
+    //    onPhysicalExit quarantined until physical `exit` finally arrives.
+    vi.useFakeTimers()
+    try {
+      let lateExits = 0
+      let markSpawned!: () => void
+      const spawnedPromise = new Promise<void>((resolve) => {
+        markSpawned = resolve
+      })
+      const stuckChild = Object.assign(new EventEmitter(), {
+        pid: 999_999,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null,
+        kill: vi.fn<() => boolean>(() => true),
+      })
+      spawnOverride.fn = () => {
+        queueMicrotask(() => {
+          stuckChild.emit('spawn')
+          markSpawned()
+        })
+        return stuckChild
+      }
+
+      const ac = new AbortController()
+      const stuckPromise = workspaceGitBuffer(['--version'], dir, ac.signal, {
+        onPhysicalExit: () => {
+          lateExits += 1
+        },
+      })
+      const capturedRejection = stuckPromise.then(
+        () => undefined,
+        (err: unknown) => err,
+      )
+      await spawnedPromise
+      ac.abort()
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      const err = await capturedRejection
+      expect(err).toMatchObject({ name: 'AbortError' })
+      expect(stuckChild.kill).toHaveBeenCalledWith('SIGKILL')
+      expect(lateExits).toBe(0)
+
+      // Late physical exit finally releases the quarantined slot and notifies onPhysicalExit once.
+      stuckChild.exitCode = 137
+      stuckChild.emit('exit', 137, null)
+      expect(lateExits).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  } finally {
+    spawnOverride.fn = undefined
+    await rm(dir, { recursive: true, force: true })
   }
 })

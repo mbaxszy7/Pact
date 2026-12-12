@@ -14,6 +14,8 @@ import type {
   SessionForkResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { createRendererQueryClient, sessionWorkspaceQueryKeys } from '../../query-client'
 import {
   acceptSessionCatalogChange,
@@ -27,6 +29,19 @@ import { NativeForkRecovery, SessionForkDialog } from './SessionFork'
 const showDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
 const closeDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
 beforeEach(() => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener: vi.fn<() => void>(),
+    removeEventListener: vi.fn<() => void>(),
+  }))
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
     window.setTimeout(() => callback(0), 0),
   )
@@ -69,16 +84,10 @@ function fixture() {
     sequence: 4,
     preview: 'Selected completed reply',
     settings: {
-      primaryAgentId: 'claude',
-      agents: {
-        claude: { model: 'claude-opus', effort: 'high' },
-        codex: { model: 'gpt-6.1-sol', effort: 'medium' },
-      },
-      permissionModes: { claude: 'full', codex: 'ask' },
-      maxDiscussionRounds: 3,
-      runningMessagePolicy: 'next_round',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'claude', model: 'claude-opus', effort: 'high', permissionMode: 'full' },
+      roles: [
+        defaultBuiltInSessionAdvisorRole('codex', { model: 'gpt-6.1-sol', effort: 'medium' }),
+      ],
     },
   }
   const timestamp = new Date().toISOString()
@@ -215,8 +224,7 @@ it('shows inherited choices and confirms Full access through the creation comman
   const f = fixture()
   render(<SessionForkDialog {...f.props} />)
   await screen.findByText('resolved-custom-model — claude-opus · high · Full access')
-  expect(screen.getByText('gpt-6.1-sol · medium · Ask')).toBeDefined()
-  expect(screen.getByText('Claude Code · Primary')).toBeDefined()
+  expect(screen.getByText('Claude Code · Lead')).toBeDefined()
   expect(screen.queryByText(/Creating this fork confirms Full access/u)).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Create fork with Full access' }))
   expect(f.forkSession).toHaveBeenLastCalledWith(
@@ -342,7 +350,7 @@ it('publishes a failed committed branch then closes its creation modal without e
   await f.receipt(failed)
   expect(screen.getByText('Ready')).toBeDefined()
   expect(screen.getByText('Candidate needs confirmation')).toBeDefined()
-  expect(screen.queryByRole('button', { name: 'Check original candidate' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull()
   expect(f.props.onCreated).toHaveBeenCalledWith(f.change, false)
   expect(f.props.onClose).toHaveBeenCalledOnce()
   expect(f.props.onCreated.mock.calls.filter(([, enter]) => enter)).toEqual([])
@@ -352,7 +360,7 @@ it('retries a lost creation acknowledgement with the same operation identity', a
   const f = fixture()
   await f.start()
   await act(async () => f.createReceipt.reject(new Error('Lost ACK')))
-  expect((await screen.findByRole('alert')).textContent).toContain('same operation')
+  expect((await screen.findByRole('alert')).textContent).toContain('same fork')
   const first = f.forkSession.mock.calls.find(([input]) => input.action === 'create')![0]
   f.forkSession.mockResolvedValueOnce({
     ok: true,
@@ -418,7 +426,7 @@ it('keeps the creation receipt recovery visible when reconciliation belongs to a
     },
   })
   await act(async () => f.createReceipt.reject(new Error('Lost committed ACK')))
-  expect((await screen.findByRole('alert')).textContent).toContain('sidebar receipt')
+  expect((await screen.findByRole('alert')).textContent).toContain('sidebar didn’t update')
   expect(f.props.onClose).not.toHaveBeenCalled()
   expect(f.props.onCreated).not.toHaveBeenCalled()
 })
@@ -450,10 +458,8 @@ it('makes recovery explicit for the failed Agent and keeps readiness controlled 
   }
   cleanup()
   const mounted = render(<NativeForkRecovery operation={value} />)
-  expect(
-    screen.getByText(/Sending becomes available when both Native sessions are ready/u),
-  ).toBeDefined()
-  fireEvent.click(screen.getByRole('button', { name: 'Continue initialization' }))
+  expect(screen.getByText(/Sending unlocks once both agents finish setup/u)).toBeDefined()
+  fireEvent.click(screen.getByRole('button', { name: 'Complete setup' }))
   await waitFor(() =>
     expect(f.forkSession).toHaveBeenLastCalledWith({
       action: 'initialize',
@@ -533,8 +539,6 @@ it('keeps the actual recovered conversation Composer read-only until both native
     onStop: complete,
     onRebuildNativeContext: complete,
     onCheckNativeContext: complete,
-    onAcceptPeerProposal: complete,
-    onDismissPeerProposal: complete,
     onUndoWorkspaceChanges: complete,
     onRespondNativeInput: complete,
     nativeInputDrafts: {},

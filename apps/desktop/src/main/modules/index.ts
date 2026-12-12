@@ -1,13 +1,35 @@
+import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
+
+import type { MacSigningKind } from '../application-identity'
 import type { RendererTrust } from '../renderer-trust'
 import type { UtilityProcessClient } from '../utility-process/client'
 import type { AppearanceController } from './appearance/controller'
+import type { LocaleController } from './locale/controller'
+import type { NativePresence } from './native-presence'
 
 import { registerAppearanceIpcHandlers } from './appearance/ipc'
 import { registerConversationIpcHandlers } from './conversation/ipc'
 import { registerFoundationIpcHandlers } from './foundation/ipc'
+import { registerLocaleIpcHandlers } from './locale/ipc'
+import {
+  createNativeLastExitNoticeStore,
+  type NativeLastExitNoticeStore,
+} from './native-last-exit-notice'
+import { registerProviderUsageIpcHandlers } from './provider-usage/ipc'
+import { ActiveHostRouter } from './remote-client/active-host-router'
+import { registerRemoteControlIpcHandlers } from './remote-host/ipc'
+import { RemoteHostService } from './remote-host/remote-host-service'
 import { createRuntimePreparationController } from './runtime-preparation/controller'
 import { registerRuntimePreparationIpcHandlers } from './runtime-preparation/ipc'
+import { registerSearchIpcHandlers } from './search/ipc'
+import { SessionNotificationController } from './session-notifications/controller'
+import { registerSessionNotificationIpcHandlers } from './session-notifications/ipc'
 import { registerSettingsIpcHandlers } from './settings/ipc'
+import { registerTerminalIpcHandlers } from './terminal/ipc'
+import {
+  createExternalEditorLauncher,
+  NativeLaunchSlot,
+} from './workspace/external-editor-launcher'
 import { registerWorkspaceIpcHandlers } from './workspace/ipc'
 import { createProjectCatalogController } from './workspace/project-catalog-controller'
 
@@ -15,19 +37,99 @@ export function registerDesktopModules(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
   appearance: AppearanceController,
+  nativePresence?: NativePresence,
+  recordDiagnostic?: (event: DiagnosticEvent) => void,
+  lastExitNotice: NativeLastExitNoticeStore = createNativeLastExitNoticeStore(':memory:'),
+  locale?: LocaleController,
+  userDataDir?: string,
+  macSigning?: MacSigningKind,
 ): () => void {
-  const runtimePreparation = createRuntimePreparationController(utilityClient)
-  const projectCatalog = createProjectCatalogController(utilityClient)
+  const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
+  const nativeLaunchSlot = new NativeLaunchSlot()
+  const projectCatalog = createProjectCatalogController(
+    utilityClient,
+    undefined,
+    getLocale,
+    nativeLaunchSlot,
+  )
+  const externalEditors = createExternalEditorLauncher(utilityClient, {
+    launchSlot: nativeLaunchSlot,
+  })
+  let activeHostRouter: ActiveHostRouter | undefined
+  let conversationRef: ReturnType<typeof registerConversationIpcHandlers> | undefined
+  const remoteHostService = userDataDir
+    ? new RemoteHostService({
+        userDataDir,
+        macSigning,
+        utilityClient,
+        onRemoteInterestsChanged: (sessionIds) =>
+          conversationRef?.setRemoteInterests(sessionIds) ??
+          Promise.resolve({ ok: true, value: { ready: true } }),
+        onActiveHostChangeRequested: (hostId) =>
+          activeHostRouter ? activeHostRouter.activateHost(hostId) : Promise.resolve(false),
+        onHostDisconnectRequested: (hostId) => {
+          activeHostRouter?.disconnectHost(hostId)
+        },
+      })
+    : undefined
+  activeHostRouter = remoteHostService
+    ? new ActiveHostRouter(utilityClient, remoteHostService, {
+        onInterestsResyncNeeded: () => {
+          void conversationRef?.resyncInterests()
+        },
+      })
+    : undefined
+  const workspaceClient = activeHostRouter
+    ? activeHostRouter.createRoutedWorkspaceClient()
+    : utilityClient
+  const runtimePreparation = createRuntimePreparationController(
+    workspaceClient,
+    undefined,
+    undefined,
+    getLocale,
+    utilityClient,
+  )
+  const conversation = registerConversationIpcHandlers(trust, workspaceClient, getLocale, {
+    localUtilityClient: utilityClient,
+    isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+  })
+  conversationRef = conversation
+  const sessionNotifications = nativePresence
+    ? new SessionNotificationController(
+        trust,
+        utilityClient,
+        nativePresence,
+        conversation.isSessionVisible,
+        {
+          subscribeVisibilityChanges: conversation.subscribeVisibilityChanges,
+          ...(recordDiagnostic ? { recordDiagnostic } : {}),
+          getLocale,
+        },
+      )
+    : undefined
   const disposers = [
     registerFoundationIpcHandlers(trust, utilityClient),
     registerAppearanceIpcHandlers(trust, appearance),
-    registerConversationIpcHandlers(trust, utilityClient),
+    ...(locale ? [registerLocaleIpcHandlers(trust, locale)] : []),
+    conversation,
+    ...(remoteHostService
+      ? [registerRemoteControlIpcHandlers(trust, remoteHostService, activeHostRouter)]
+      : []),
+    ...(sessionNotifications
+      ? [registerSessionNotificationIpcHandlers(trust, sessionNotifications)]
+      : []),
     registerRuntimePreparationIpcHandlers(trust, runtimePreparation),
+    registerProviderUsageIpcHandlers(trust, workspaceClient, utilityClient),
     registerSettingsIpcHandlers(trust, utilityClient),
-    registerWorkspaceIpcHandlers(trust, utilityClient, projectCatalog),
+    registerSearchIpcHandlers(trust, workspaceClient),
+    registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
+    registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors),
   ]
 
   return () => {
     for (const dispose of disposers.toReversed()) dispose()
+    activeHostRouter?.dispose()
+    remoteHostService?.dispose()
+    sessionNotifications?.dispose()
   }
 }

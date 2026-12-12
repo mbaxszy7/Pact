@@ -9,6 +9,10 @@ import {
 } from 'electron'
 import { join } from 'node:path'
 
+import type { SupportedUiLocale } from '@pact/contracts'
+
+import { createNativeTranslator } from '@pact/i18n/native'
+
 import type { WindowAppearance } from './modules/appearance/material'
 import type { RendererTrust } from './renderer-trust'
 
@@ -33,6 +37,7 @@ export interface CreateMainWindowOptions {
   show?: boolean
   appearance?: WindowAppearance
   trust: RendererTrust
+  getLocale?(): SupportedUiLocale
   onBeforeLoad?(window: BrowserWindow, presentation: WindowPresentation): void
 }
 
@@ -318,17 +323,22 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   let externalLinkDeadline: ReturnType<typeof setTimeout> | undefined
   const reportExternalLinkFailure = (): void => {
     if (!window.isDestroyed()) {
-      dialog.showErrorBox('Could not open link', 'Try opening the link in your browser.')
+      const { t } = createNativeTranslator(options.getLocale?.() ?? 'en')
+      dialog.showErrorBox(
+        t('native.dialog.open_link_failed.title'),
+        t('native.dialog.open_link_failed.body'),
+      )
     }
   }
   window.once('closed', () => {
     clearTimeout(externalLinkDeadline)
   })
-  window.webContents.setWindowOpenHandler(({ url }) => {
+  window.webContents.setWindowOpenHandler(({ url, referrer }) => {
     if (
       openingExternalLink ||
       !options.trust.allowsNavigation(window.webContents.mainFrame.url) ||
-      !options.trust.allowsNavigation(window.webContents.getURL())
+      !options.trust.allowsNavigation(window.webContents.getURL()) ||
+      (referrer?.url && !options.trust.allowsNavigation(referrer.url))
     )
       return { action: 'deny' }
     if (url.length > MAX_EXTERNAL_LINK_LENGTH) {
@@ -369,6 +379,17 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
   window.webContents.on('will-navigate', (event, url) => {
     if (!options.trust.allowsNavigation(url)) event.preventDefault()
+  })
+  window.webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) {
+      if (!options.trust.allowsNavigation(details.url)) details.preventDefault()
+      return
+    }
+    // Sandboxed rich-preview iframes may only load the static pact-sandbox host URL.
+    if (details.url !== 'pact-sandbox://preview/frame') details.preventDefault()
+  })
+  window.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault()
   })
   // The HTML brand title must not replace the native build identity shown in the taskbar.
   window.on('page-title-updated', (event) => event.preventDefault())

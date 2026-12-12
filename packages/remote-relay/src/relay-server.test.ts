@@ -1,0 +1,821 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createConnection } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import {
+  computeSessionTranscriptHash,
+  computeX25519SharedSecret,
+  createEphemeralX25519KeyPair,
+  deriveSessionKeys,
+  generateDeviceIdentity,
+  generatePairingCode,
+  randomNonce32,
+  RemoteAeadChannel,
+  signRelayHostAuth,
+} from './crypto.ts'
+import { createRemoteRelayServer, parseByteLimit, type RemoteRelayHandle } from './relay-server.ts'
+import { truncateUtf8Bytes } from './ws-server.ts'
+
+function toRecord(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Expected JSON object')
+  }
+  return Object.fromEntries(Object.entries(raw))
+}
+
+function createNodeWebSocket(url: string, headers?: Record<string, string>): WebSocket {
+  const args: unknown[] = headers ? [url, { headers }] : [url]
+  const instance: unknown = Reflect.construct(globalThis.WebSocket, args)
+  if (!(instance instanceof globalThis.WebSocket)) {
+    throw new Error('Failed to construct WebSocket')
+  }
+  return instance
+}
+
+function encodeMaskedClientFrame(opcode: number, payload: Buffer): Buffer {
+  const maskKey = Buffer.from([0x12, 0x34, 0x56, 0x78])
+  const len = payload.length
+  let header: Buffer
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | len
+  } else {
+    header = Buffer.allocUnsafe(4)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | 126
+    header.writeUInt16BE(len, 2)
+  }
+  const masked = Buffer.allocUnsafe(len)
+  for (let i = 0; i < len; i += 1) {
+    masked[i] = payload[i]! ^ maskKey[i & 3]!
+  }
+  return Buffer.concat([header, maskKey, masked])
+}
+
+class TestWsClient {
+  readonly ws: WebSocket
+  private readonly queue: Record<string, unknown>[] = []
+  private readonly waiters: Array<(msg: Record<string, unknown>) => void> = []
+  closeInfo: { readonly code: number; readonly reason: string } | undefined
+  private readonly closePromise: Promise<{ readonly code: number; readonly reason: string }>
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws
+    this.closePromise = new Promise((resolvePromise) => {
+      ws.addEventListener('close', (ev) => {
+        this.closeInfo = { code: ev.code, reason: ev.reason }
+        resolvePromise(this.closeInfo)
+      })
+    })
+    ws.addEventListener('message', (ev) => {
+      const parsed = toRecord(JSON.parse(String(ev.data)))
+      const waiter = this.waiters.shift()
+      if (waiter) waiter(parsed)
+      else this.queue.push(parsed)
+    })
+  }
+
+  static connect(url: string, headers?: Record<string, string>): Promise<TestWsClient> {
+    return new Promise((resolvePromise, reject) => {
+      const ws = createNodeWebSocket(url, headers)
+      const client = new TestWsClient(ws)
+      ws.addEventListener('open', () => resolvePromise(client), { once: true })
+      ws.addEventListener('error', () => reject(new Error('WebSocket connection failed')), {
+        once: true,
+      })
+    })
+  }
+
+  send(payload: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify(payload))
+  }
+
+  nextMessage(timeoutMs = 5_000): Promise<Record<string, unknown>> {
+    const queued = this.queue.shift()
+    if (queued) return Promise.resolve(queued)
+    return new Promise((resolvePromise, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(onMsg)
+        if (idx >= 0) this.waiters.splice(idx, 1)
+        reject(new Error('Timed out waiting for relay message'))
+      }, timeoutMs)
+      const onMsg = (msg: Record<string, unknown>): void => {
+        clearTimeout(timer)
+        resolvePromise(msg)
+      }
+      this.waiters.push(onMsg)
+    })
+  }
+
+  waitClose(timeoutMs = 5_000): Promise<{ readonly code: number; readonly reason: string }> {
+    if (this.closeInfo) return Promise.resolve(this.closeInfo)
+    return Promise.race([
+      this.closePromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for close')), timeoutMs),
+      ),
+    ])
+  }
+
+  close(): void {
+    if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+      this.ws.close()
+    }
+  }
+}
+
+async function registerHost(
+  url: string,
+  identity: ReturnType<typeof generateDeviceIdentity>,
+  options?: { readonly headers?: Record<string, string>; readonly nowMs?: number },
+): Promise<{ readonly client: TestWsClient; readonly relayOrigin: string }> {
+  const client = await TestWsClient.connect(url, options?.headers)
+  const challengeMsg = await client.nextMessage()
+  expect(challengeMsg.type).toBe('relay.challenge')
+  const challenge = String(challengeMsg.challenge)
+  const relayOrigin = String(challengeMsg.relayOrigin)
+  const timestampMs = options?.nowMs ?? Date.now()
+  const signature = signRelayHostAuth(identity.ed25519PrivateKeyDer, {
+    relayOrigin,
+    timestampMs,
+    challenge,
+  })
+  client.send({
+    type: 'relay.host_register',
+    version: 1,
+    hostId: identity.deviceId,
+    ed25519PublicKey: identity.ed25519PublicKey,
+    timestampMs,
+    signature,
+  })
+  const registered = await client.nextMessage()
+  expect(registered).toEqual({ type: 'relay.host_registered', hostId: identity.deviceId })
+  return { client, relayOrigin }
+}
+
+describe('parseByteLimit & Caddyfile template', () => {
+  it('parses IEC and SI byte suffixes and rejects invalid strings', () => {
+    expect(parseByteLimit(undefined)).toBeUndefined()
+    expect(parseByteLimit('20GiB')).toBe(20 * 1024 ** 3)
+    expect(parseByteLimit('500MiB')).toBe(500 * 1024 ** 2)
+    expect(parseByteLimit('1024')).toBe(1024)
+    expect(() => parseByteLimit('0GiB')).toThrow(/positive safe integer/iu)
+    expect(() => parseByteLimit('abc')).toThrow(/Invalid byte limit format/iu)
+  })
+
+  it('truncates multi-byte UTF-8 close reasons strictly on code-point boundaries <= 123B', () => {
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    for (const sample of [
+      `${'a'.repeat(118)}中中`,
+      `${'a'.repeat(119)}中中`,
+      `${'a'.repeat(120)}😀😀`,
+      '中'.repeat(60),
+    ]) {
+      const cut = truncateUtf8Bytes(sample, 123)
+      expect(cut.length).toBeLessThanOrEqual(123)
+      expect(decoder.decode(cut)).toBe(sample.slice(0, decoder.decode(cut).length))
+    }
+  })
+
+  it('places all reverse_proxy directives inside matched handle blocks in Caddyfile', () => {
+    const caddyfile = readFileSync(resolve(import.meta.dirname, '../Caddyfile'), 'utf8')
+    expect(caddyfile).toMatch(/handle\s+\/v1\s*\{[\s\S]*?reverse_proxy\s+relay:8787/u)
+    expect(caddyfile).toMatch(/handle\s+\/healthz\s*\{[\s\S]*?reverse_proxy\s+relay:8787/u)
+    expect(caddyfile).not.toMatch(/^\s*reverse_proxy\s+\/v1/mu)
+  })
+})
+
+describe('createRemoteRelayServer', () => {
+  const activeHandles: RemoteRelayHandle[] = []
+  const activeClients: TestWsClient[] = []
+
+  afterEach(async () => {
+    while (activeClients.length > 0) {
+      activeClients.pop()?.close()
+    }
+    const handlesToClose = activeHandles.splice(0, activeHandles.length)
+    await Promise.all(handlesToClose.map((handle) => handle.close()))
+  })
+
+  it('serves /healthz, enforces PACT_RELAY_TOKEN and PACT_ALLOWED_HOST_IDS', async () => {
+    const allowedHost = generateDeviceIdentity()
+    const rejectedHost = generateDeviceIdentity()
+    const relay = await createRemoteRelayServer({
+      relayToken: 'super-secret-relay-token-32bytes',
+      allowedHostIds: new Set([allowedHost.deviceId]),
+    })
+    activeHandles.push(relay)
+
+    const healthRes = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`)
+    expect(healthRes.status).toBe(200)
+    const health = toRecord(await healthRes.json())
+    expect(health.ok).toBe(true)
+    expect(health.rooms).toBe(0)
+
+    await expect(TestWsClient.connect(relay.url)).rejects.toThrow(/WebSocket connection failed/u)
+    await expect(
+      TestWsClient.connect(relay.url, { Authorization: 'Bearer wrong-token' }),
+    ).rejects.toThrow(/WebSocket connection failed/u)
+
+    const badHostClient = await TestWsClient.connect(relay.url, {
+      Authorization: 'Bearer super-secret-relay-token-32bytes',
+    })
+    activeClients.push(badHostClient)
+    const ch = await badHostClient.nextMessage()
+    const badHostTs = Date.now()
+    const sig = signRelayHostAuth(rejectedHost.ed25519PrivateKeyDer, {
+      relayOrigin: String(ch.relayOrigin),
+      timestampMs: badHostTs,
+      challenge: String(ch.challenge),
+    })
+    badHostClient.send({
+      type: 'relay.host_register',
+      version: 1,
+      hostId: rejectedHost.deviceId,
+      ed25519PublicKey: rejectedHost.ed25519PublicKey,
+      timestampMs: badHostTs,
+      signature: sig,
+    })
+    const err = await badHostClient.nextMessage()
+    expect(err.type).toBe('relay.error')
+    expect(err.code).toBe('HOST_NOT_ALLOWED')
+    expect((await badHostClient.waitClose()).code).toBe(4003)
+
+    const { client: okHost } = await registerHost(relay.url, allowedHost, {
+      headers: { Authorization: 'Bearer super-secret-relay-token-32bytes' },
+    })
+    activeClients.push(okHost)
+    expect(relay.getMetrics().rooms).toBe(1)
+  })
+
+  it('supports single-use pairing slots, notifies Host on disconnect/expiry, and resolves multi-hop X-Forwarded-Proto', async () => {
+    let nowMs = 1_760_000_000_000
+    const relay = await createRemoteRelayServer({ now: () => nowMs, trustProxy: true })
+    activeHandles.push(relay)
+
+    const host = generateDeviceIdentity()
+    const { client: hostWs, relayOrigin } = await registerHost(relay.url, host, {
+      nowMs,
+      headers: { 'X-Forwarded-Proto': 'HTTPS, http' },
+    })
+    activeClients.push(hostWs)
+    expect(relayOrigin).toBe(`wss://127.0.0.1:${String(relay.port)}/v1`)
+
+    const pair = generatePairingCode()
+    hostWs.send({ type: 'relay.pair_open', pairingSlotId: pair.pairingSlotId, ttlMs: 30_000 })
+    const opened = await hostWs.nextMessage()
+    expect(opened).toEqual({
+      type: 'relay.pair_opened',
+      pairingSlotId: pair.pairingSlotId,
+      expiresAtMs: nowMs + 30_000,
+    })
+
+    const client1 = await TestWsClient.connect(relay.url)
+    activeClients.push(client1)
+    await client1.nextMessage()
+    client1.send({
+      type: 'relay.pair_join',
+      pairingSlotId: pair.pairingSlotId,
+      payload: JSON.stringify({ kind: 'pair.client_hello' }),
+    })
+    const hostGotJoin = await hostWs.nextMessage()
+    expect(hostGotJoin.type).toBe('relay.pair_relay')
+    expect(hostGotJoin.pairingSlotId).toBe(pair.pairingSlotId)
+
+    const client2 = await TestWsClient.connect(relay.url)
+    activeClients.push(client2)
+    await client2.nextMessage()
+    client2.send({
+      type: 'relay.pair_join',
+      pairingSlotId: pair.pairingSlotId,
+      payload: JSON.stringify({ kind: 'pair.client_hello' }),
+    })
+    const busy = await client2.nextMessage()
+    expect(busy.code).toBe('PAIR_SLOT_BUSY')
+
+    // Disconnecting pairing client MUST notify Host immediately so UI does not hang
+    client1.close()
+    const hostDisconnectNotice = await hostWs.nextMessage()
+    expect(hostDisconnectNotice.type).toBe('relay.peer_disconnected')
+    expect(hostDisconnectNotice.reason).toBe('pairing_client_disconnected')
+
+    // Reopen slot and verify expiry notifies Host too
+    const pair2 = generatePairingCode()
+    hostWs.send({ type: 'relay.pair_open', pairingSlotId: pair2.pairingSlotId, ttlMs: 10_000 })
+    await hostWs.nextMessage()
+    nowMs += 11_000
+    client2.send({
+      type: 'relay.pair_join',
+      pairingSlotId: pair2.pairingSlotId,
+      payload: JSON.stringify({ kind: 'pair.client_hello' }),
+    })
+    const expired = await client2.nextMessage()
+    expect(expired.code).toBe('PAIR_SLOT_NOT_FOUND')
+    const hostExpiryNotice = await hostWs.nextMessage()
+    expect(hostExpiryNotice.type).toBe('relay.peer_disconnected')
+    expect(hostExpiryNotice.reason).toBe('pairing_slot_expired')
+  })
+
+  it('forwards E2EE AES-256-GCM frames end-to-end between Host and Client', async () => {
+    const relay = await createRemoteRelayServer()
+    activeHandles.push(relay)
+
+    const host = generateDeviceIdentity()
+    const client = generateDeviceIdentity()
+    const { client: hostWs, relayOrigin } = await registerHost(relay.url, host)
+    activeClients.push(hostWs)
+
+    const clientWs = await TestWsClient.connect(relay.url)
+    activeClients.push(clientWs)
+    await clientWs.nextMessage()
+
+    const hostEph = createEphemeralX25519KeyPair()
+    const clientEph = createEphemeralX25519KeyPair()
+    const transcript = computeSessionTranscriptHash({
+      relayOrigin,
+      hostId: host.deviceId,
+      clientId: client.deviceId,
+      hostEphemeralPublicKey: hostEph.publicKey,
+      clientEphemeralPublicKey: clientEph.publicKey,
+      hostNonce: randomNonce32(),
+      clientNonce: randomNonce32(),
+      clientTimestampMs: 1_760_000_000_000,
+      hostTimestampMs: 1_760_000_000_010,
+    })
+    const hostChannel = new RemoteAeadChannel(
+      'host',
+      deriveSessionKeys(
+        computeX25519SharedSecret(hostEph.privateKeyDer, clientEph.publicKey),
+        transcript,
+      ),
+    )
+    const clientChannel = new RemoteAeadChannel(
+      'client',
+      deriveSessionKeys(
+        computeX25519SharedSecret(clientEph.privateKeyDer, hostEph.publicKey),
+        transcript,
+      ),
+    )
+
+    clientWs.send({
+      type: 'relay.client_connect',
+      hostId: host.deviceId,
+      clientId: client.deviceId,
+      payload: JSON.stringify({ kind: 'session.client_hello' }),
+    })
+    const hostConnectedMsg = await hostWs.nextMessage()
+    expect(hostConnectedMsg.type).toBe('relay.client_connected')
+    const peerId = String(hostConnectedMsg.peerId)
+
+    const reqCipher = clientChannel
+      .encryptFrame(
+        Buffer.from(JSON.stringify({ kind: 'rpc.request', method: 'project-catalog.get.request' })),
+      )
+      .toString('base64')
+    clientWs.send({ type: 'relay.frame', peerId: host.deviceId, payload: reqCipher })
+
+    const hostFrame = await hostWs.nextMessage()
+    expect(hostFrame.type).toBe('relay.frame')
+    expect(hostFrame.peerId).toBe(peerId)
+    const decryptedReq = hostChannel
+      .decryptFrame(Buffer.from(String(hostFrame.payload), 'base64'))
+      .plaintext.toString('utf8')
+    expect(JSON.parse(decryptedReq)).toEqual({
+      kind: 'rpc.request',
+      method: 'project-catalog.get.request',
+    })
+
+    const resCipher = hostChannel
+      .encryptFrame(Buffer.from(JSON.stringify({ kind: 'rpc.response', ok: true })))
+      .toString('base64')
+    hostWs.send({ type: 'relay.frame', peerId, payload: resCipher })
+
+    const clientFrame = await clientWs.nextMessage()
+    expect(clientFrame.type).toBe('relay.frame')
+    expect(clientFrame.peerId).toBe(host.deviceId)
+    const decryptedRes = clientChannel
+      .decryptFrame(Buffer.from(String(clientFrame.payload), 'base64'))
+      .plaintext.toString('utf8')
+    expect(JSON.parse(decryptedRes)).toEqual({ kind: 'rpc.response', ok: true })
+  })
+
+  it('bills ALL outbound traffic (including BAD_FRAME errors), trips 4029/503 without re-entrant duplicates, and resets on UTC rollover', async () => {
+    let nowMs = Date.UTC(2026, 4, 31, 23, 59, 0)
+    const warnings: string[] = []
+    const relay = await createRemoteRelayServer({
+      maxMonthlyBytes: 1_400,
+      now: () => nowMs,
+      onWarning: (msg) => warnings.push(msg),
+    })
+    activeHandles.push(relay)
+
+    // Register a Host + connected Client so tripping exercises multi-connection cleanup without re-entrancy
+    const host = generateDeviceIdentity()
+    const { client: hostWs } = await registerHost(relay.url, host, { nowMs })
+    activeClients.push(hostWs)
+    const peerWs = await TestWsClient.connect(relay.url)
+    activeClients.push(peerWs)
+    await peerWs.nextMessage()
+    peerWs.send({
+      type: 'relay.client_connect',
+      hostId: host.deviceId,
+      clientId: generateDeviceIdentity().deviceId,
+      payload: '{}',
+    })
+    await hostWs.nextMessage()
+
+    // Repeated BAD_FRAME error responses MUST count toward monthly egress and trip breaker
+    for (let i = 0; i < 16; i += 1) {
+      if (peerWs.ws.readyState === WebSocket.OPEN) {
+        peerWs.ws.send('not-json')
+      }
+    }
+    expect((await peerWs.waitClose()).code).toBe(4029)
+    const hostNotice = await hostWs.nextMessage()
+    expect(hostNotice.code).toBe('MONTHLY_LIMIT_EXCEEDED')
+    expect((await hostWs.waitClose()).code).toBe(4029)
+    // Host must NOT receive duplicate MONTHLY_LIMIT_EXCEEDED frames from re-entrant close loops
+    await expect(hostWs.nextMessage(60)).rejects.toThrow(/Timed out/u)
+    expect(warnings).toHaveLength(1)
+    expect(relay.getMetrics().monthlyTripped).toBe(true)
+
+    const healthTripped = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`)
+    expect(healthTripped.status).toBe(503)
+    await expect(TestWsClient.connect(relay.url)).rejects.toThrow(/WebSocket connection failed/u)
+
+    nowMs = Date.UTC(2026, 5, 1, 0, 0, 0)
+    const healthReset = await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`)
+    expect(healthReset.status).toBe(200)
+    expect(relay.getMetrics().monthlyTripped).toBe(false)
+    expect(relay.getMetrics().monthlyBytesUsed).toBe(0)
+  })
+
+  it('enforces IP-prefix connection/room quotas, unauthenticated timeout, and max 4 clients/room', async () => {
+    let nowMs = 1_760_000_000_000
+    const relay = await createRemoteRelayServer({
+      maxConnectionsPerIpPrefix: 12,
+      unauthenticatedTimeoutMs: 5_000,
+      heartbeatIntervalMs: 50,
+      now: () => nowMs,
+    })
+    activeHandles.push(relay)
+
+    const hosts = Array.from({ length: 5 }, () => generateDeviceIdentity())
+    const registeredHosts = await Promise.all(
+      hosts.slice(0, 4).map((identity) => registerHost(relay.url, identity, { nowMs })),
+    )
+    for (const item of registeredHosts) activeClients.push(item.client)
+
+    const { client: replacementHost0 } = await registerHost(relay.url, hosts[0]!, { nowMs })
+    activeClients.push(replacementHost0)
+    expect((await registeredHosts[0]!.client.waitClose()).code).toBe(4000)
+    expect(relay.getMetrics().rooms).toBe(4)
+
+    const fifthHost = await TestWsClient.connect(relay.url)
+    activeClients.push(fifthHost)
+    const ch5 = await fifthHost.nextMessage()
+    fifthHost.send({
+      type: 'relay.host_register',
+      version: 1,
+      hostId: hosts[4]!.deviceId,
+      ed25519PublicKey: hosts[4]!.ed25519PublicKey,
+      timestampMs: nowMs,
+      signature: signRelayHostAuth(hosts[4]!.ed25519PrivateKeyDer, {
+        relayOrigin: String(ch5.relayOrigin),
+        timestampMs: nowMs,
+        challenge: String(ch5.challenge),
+      }),
+    })
+    const quotaErr = await fifthHost.nextMessage()
+    expect(quotaErr.code).toBe('QUOTA_EXCEEDED')
+    expect((await fifthHost.waitClose()).code).toBe(4013)
+
+    // Unauthenticated idle connection closes with 4008 after deadline
+    const idleUnauth = await TestWsClient.connect(relay.url)
+    activeClients.push(idleUnauth)
+    await idleUnauth.nextMessage()
+    nowMs += 6_000
+    expect((await idleUnauth.waitClose()).code).toBe(4008)
+
+    // Max 4 concurrent clients per room
+    const fourClients = await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        const c = await TestWsClient.connect(relay.url)
+        activeClients.push(c)
+        await c.nextMessage()
+        c.send({
+          type: 'relay.client_connect',
+          hostId: hosts[0]!.deviceId,
+          clientId: generateDeviceIdentity().deviceId,
+          payload: '{}',
+        })
+        return c
+      }),
+    )
+    expect(fourClients).toHaveLength(4)
+    const connectedMsgs = await Promise.all(
+      Array.from({ length: 4 }, () => replacementHost0.nextMessage()),
+    )
+    for (const msg of connectedMsgs) {
+      expect(msg.type).toBe('relay.client_connected')
+    }
+
+    const fifthClient = await TestWsClient.connect(relay.url)
+    activeClients.push(fifthClient)
+    await fifthClient.nextMessage()
+    fifthClient.send({
+      type: 'relay.client_connect',
+      hostId: hosts[0]!.deviceId,
+      clientId: generateDeviceIdentity().deviceId,
+      payload: '{}',
+    })
+    const clientQuotaErr = await fifthClient.nextMessage()
+    expect(clientQuotaErr.code).toBe('QUOTA_EXCEEDED')
+  })
+
+  it('rejects oversized >512 KiB frames (1009), invalid UTF-8 text (1007), and invalid 1-byte close (1002)', async () => {
+    const relay = await createRemoteRelayServer()
+    activeHandles.push(relay)
+
+    const ws = await TestWsClient.connect(relay.url)
+    activeClients.push(ws)
+    await ws.nextMessage()
+    ws.send({ type: 'relay.frame', peerId: 'p', payload: 'X'.repeat(550 * 1024) })
+    expect((await ws.waitClose()).code).toBe(1009)
+
+    // Raw TCP WebSocket test for invalid UTF-8 text -> 1007 and 1-byte close -> 1002
+    const sendRawFrameAndReadClose = (
+      opcode: number,
+      payload: Buffer,
+    ): Promise<{ readonly code: number; readonly payloadLen: number }> =>
+      new Promise((resolveClose, reject) => {
+        const sock = createConnection({ host: '127.0.0.1', port: relay.port })
+        let upgraded = false
+        let rx = Buffer.alloc(0)
+        sock.once('connect', () => {
+          sock.write(
+            [
+              'GET /v1 HTTP/1.1',
+              `Host: 127.0.0.1:${String(relay.port)}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              'Sec-WebSocket-Version: 13',
+              `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+              '\r\n',
+            ].join('\r\n'),
+          )
+        })
+        sock.on('data', (chunk: Buffer) => {
+          rx = Buffer.concat([rx, chunk])
+          if (!upgraded) {
+            const headerEnd = rx.indexOf('\r\n\r\n')
+            if (headerEnd < 0) return
+            upgraded = true
+            rx = rx.subarray(headerEnd + 4)
+            sock.write(encodeMaskedClientFrame(opcode, payload))
+          }
+          // Scan server frames for OP_CLOSE (0x88)
+          let offset = 0
+          while (offset + 2 <= rx.length) {
+            const op = rx[offset]! & 0x0f
+            let len = rx[offset + 1]! & 0x7f
+            let hdrLen = 2
+            if (len === 126) {
+              if (offset + 4 > rx.length) break
+              len = rx.readUInt16BE(offset + 2)
+              hdrLen = 4
+            }
+            if (offset + hdrLen + len > rx.length) break
+            if (op === 0x8) {
+              const code = rx.readUInt16BE(offset + hdrLen)
+              sock.destroy()
+              resolveClose({ code, payloadLen: len })
+              return
+            }
+            offset += hdrLen + len
+          }
+        })
+        sock.on('error', reject)
+      })
+
+    // Invalid UTF-8 bytes in OP_TEXT -> 1007
+    const invalidUtf8Res = await sendRawFrameAndReadClose(0x1, Buffer.from([0xff, 0xfe, 0x80]))
+    expect(invalidUtf8Res.code).toBe(1007)
+    expect(invalidUtf8Res.payloadLen).toBeLessThanOrEqual(125)
+    // 1-byte OP_CLOSE -> 1002
+    const shortCloseRes = await sendRawFrameAndReadClose(0x8, Buffer.from([0x03]))
+    expect(shortCloseRes.code).toBe(1002)
+    expect(shortCloseRes.payloadLen).toBeLessThanOrEqual(125)
+    // 125-byte OP_CLOSE with 123 invalid UTF-8 bytes -> 1007 with server close frame <= 125B
+    const badClose = Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.alloc(123, 0x80)])
+    const badCloseRes = await sendRawFrameAndReadClose(0x8, badClose)
+    expect(badCloseRes.code).toBe(1007)
+    expect(badCloseRes.payloadLen).toBeLessThanOrEqual(125)
+  })
+
+  it('hardens malformed HTTP targets, >64 empty fragments, non-minimal lengths, IPv6 /48 buckets, cross-host slot hijack, and persisted monthly usage', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'pact-relay-state-'))
+    const usageStateFile = join(stateDir, 'monthly-usage.json')
+    try {
+      let nowMs = Date.UTC(2026, 6, 15, 12, 0, 0)
+      const relay = await createRemoteRelayServer({
+        trustProxy: true,
+        maxConnectionsPerIpPrefix: 2,
+        maxMonthlyBytes: 50_000,
+        usageStateFile,
+        now: () => nowMs,
+      })
+      activeHandles.push(relay)
+
+      // 1. Malformed authority-like request target returns HTTP 400 without crashing relay
+      const rawHttpResp = await new Promise<string>((resolveResp, reject) => {
+        const sock = createConnection({ host: '127.0.0.1', port: relay.port })
+        let data = ''
+        sock.once('connect', () => {
+          sock.write('GET //[::1]:bad/v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+        })
+        sock.on('data', (chunk) => {
+          data += chunk.toString('utf8')
+        })
+        sock.on('end', () => resolveResp(data))
+        sock.on('error', reject)
+      })
+      expect(rawHttpResp).toMatch(/^HTTP\/1\.1 400 /u)
+      expect((await fetch(`http://127.0.0.1:${String(relay.port)}/healthz`)).status).toBe(200)
+
+      // 2. IPv6 zero-compressed /48 normalization maps different host addresses in same /48 to ONE bucket
+      const v6A = await TestWsClient.connect(relay.url, { 'X-Forwarded-For': '2001:db8:1::1' })
+      activeClients.push(v6A)
+      await v6A.nextMessage()
+      const v6B = await TestWsClient.connect(relay.url, {
+        'X-Forwarded-For': '2001:0db8:0001:abcd::2',
+      })
+      activeClients.push(v6B)
+      await v6B.nextMessage()
+      await expect(
+        TestWsClient.connect(relay.url, { 'X-Forwarded-For': '2001:db8:1:9999::3' }),
+      ).rejects.toThrow(/WebSocket connection failed/u)
+      v6A.close()
+      v6B.close()
+      await Promise.all([v6A.waitClose(), v6B.waitClose()])
+
+      // 3. Cross-host pair_open collision returns PAIR_SLOT_BUSY without hijacking hostA's slot
+      const relay2 = await createRemoteRelayServer({ now: () => nowMs })
+      activeHandles.push(relay2)
+      const hostA = generateDeviceIdentity()
+      const hostB = generateDeviceIdentity()
+      const { client: wsA } = await registerHost(relay2.url, hostA, { nowMs })
+      const { client: wsB } = await registerHost(relay2.url, hostB, { nowMs })
+      activeClients.push(wsA, wsB)
+      const slot = generatePairingCode()
+      wsA.send({ type: 'relay.pair_open', pairingSlotId: slot.pairingSlotId, ttlMs: 30_000 })
+      expect((await wsA.nextMessage()).type).toBe('relay.pair_opened')
+      wsB.send({ type: 'relay.pair_open', pairingSlotId: slot.pairingSlotId, ttlMs: 30_000 })
+      const hijackErr = await wsB.nextMessage()
+      expect(hijackErr.code).toBe('PAIR_SLOT_BUSY')
+
+      // 4. >64 empty continuation fragments -> 1009; non-minimal 16-bit length -> 1002
+      const sendRawSequence = (frames: Buffer[]): Promise<number> =>
+        new Promise((resolveCode, reject) => {
+          const sock = createConnection({ host: '127.0.0.1', port: relay2.port })
+          let upgraded = false
+          let rx = Buffer.alloc(0)
+          sock.once('connect', () => {
+            sock.write(
+              [
+                'GET /v1 HTTP/1.1',
+                `Host: 127.0.0.1:${String(relay2.port)}`,
+                'Upgrade: websocket',
+                'Connection: Upgrade',
+                'Sec-WebSocket-Version: 13',
+                `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+                '\r\n',
+              ].join('\r\n'),
+            )
+          })
+          sock.on('data', (chunk) => {
+            rx = Buffer.concat([rx, chunk])
+            if (!upgraded) {
+              const idx = rx.indexOf('\r\n\r\n')
+              if (idx < 0) return
+              upgraded = true
+              rx = rx.subarray(idx + 4)
+              for (const frame of frames) sock.write(frame)
+            }
+            let offset = 0
+            while (offset + 2 <= rx.length) {
+              const op = rx[offset]! & 0x0f
+              let len = rx[offset + 1]! & 0x7f
+              let hdrLen = 2
+              if (len === 126) {
+                if (offset + 4 > rx.length) break
+                len = rx.readUInt16BE(offset + 2)
+                hdrLen = 4
+              }
+              if (offset + hdrLen + len > rx.length) break
+              if (op === 0x8) {
+                const code = rx.readUInt16BE(offset + hdrLen)
+                sock.destroy()
+                resolveCode(code)
+                return
+              }
+              offset += hdrLen + len
+            }
+          })
+          sock.on('error', reject)
+        })
+
+      // 65 empty continuation frames without FIN -> 1009
+      const fragFrames: Buffer[] = [Buffer.from([0x01, 0x80, 0x12, 0x34, 0x56, 0x78])]
+      for (let i = 0; i < 65; i += 1) {
+        fragFrames.push(Buffer.from([0x00, 0x80, 0x12, 0x34, 0x56, 0x78]))
+      }
+      expect(await sendRawSequence(fragFrames)).toBe(1009)
+
+      // Non-minimal 16-bit length encoding for 2-byte payload -> 1002
+      const nonMinimal = Buffer.from([0x81, 0xfe, 0x00, 0x02, 0, 0, 0, 0, 0x7b, 0x7d])
+      expect(await sendRawSequence([nonMinimal])).toBe(1002)
+
+      // 5. relay.disconnect_peer distinguishes retryable timeout (4008) vs explicit disconnect (4003)
+      const hostIdObj = generateDeviceIdentity()
+      const { client: hWs } = await registerHost(relay.url, hostIdObj, { nowMs })
+      activeClients.push(hWs)
+      const cWs = await TestWsClient.connect(relay.url)
+      activeClients.push(cWs)
+      await cWs.nextMessage()
+      cWs.send({
+        type: 'relay.client_connect',
+        hostId: hostIdObj.deviceId,
+        clientId: generateDeviceIdentity().deviceId,
+        payload: '{}',
+      })
+      const connectedNotice = await hWs.nextMessage()
+      hWs.send({
+        type: 'relay.disconnect_peer',
+        peerId: String(connectedNotice.peerId),
+        reason: 'timeout',
+      })
+      expect((await cWs.waitClose()).code).toBe(4008)
+
+      // 6. Persisted monthly byte counter & tripped state survive Relay restart in same UTC month
+      const usedBeforeRestart = relay.getMetrics().monthlyBytesUsed
+      expect(usedBeforeRestart).toBeGreaterThan(0)
+      await relay.close()
+      activeHandles.splice(activeHandles.indexOf(relay), 1)
+
+      const restarted = await createRemoteRelayServer({
+        maxMonthlyBytes: 50_000,
+        usageStateFile,
+        now: () => nowMs,
+      })
+      activeHandles.push(restarted)
+      expect(restarted.getMetrics().monthlyBytesUsed).toBeGreaterThanOrEqual(usedBeforeRestart)
+
+      // Rollover to next UTC month resets persisted usage cleanly
+      nowMs = Date.UTC(2026, 7, 1, 0, 0, 0)
+      expect(restarted.getMetrics().monthlyBytesUsed).toBe(0)
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('caps un-upgraded raw HTTP sockets against maxGlobalConnections and destroys them during close()', async () => {
+    const relay = await createRemoteRelayServer({ maxGlobalConnections: 2 })
+    activeHandles.push(relay)
+
+    const s1 = createConnection({ host: relay.host, port: relay.port })
+    const s2 = createConnection({ host: relay.host, port: relay.port })
+    await Promise.all([
+      new Promise<void>((res) => s1.once('connect', () => res())),
+      new Promise<void>((res) => s2.once('connect', () => res())),
+    ])
+    // Hold sockets open as unfinished HTTP requests (never upgraded to WS)
+    s1.write('GET /healthz HTTP/1.1\r\nHost: localhost\r\n')
+    s2.write('GET /healthz HTTP/1.1\r\nHost: localhost\r\n')
+    await new Promise((r) => setTimeout(r, 40))
+
+    // 3rd raw socket exceeds maxGlobalConnections and is immediately closed by Relay
+    const s3 = createConnection({ host: relay.host, port: relay.port })
+    const s3Closed = await new Promise<boolean>((resolveClose) => {
+      const timer = setTimeout(() => resolveClose(false), 1_500)
+      s3.once('close', () => {
+        clearTimeout(timer)
+        resolveClose(true)
+      })
+      s3.on('error', () => undefined)
+    })
+    expect(s3Closed).toBe(true)
+
+    // close() MUST destroy open un-upgraded HTTP sockets cleanly instead of hanging
+    const closeStart = Date.now()
+    await relay.close()
+    activeHandles.splice(activeHandles.indexOf(relay), 1)
+    expect(Date.now() - closeStart).toBeLessThan(1_500)
+    s1.destroy()
+    s2.destroy()
+    s3.destroy()
+  })
+})

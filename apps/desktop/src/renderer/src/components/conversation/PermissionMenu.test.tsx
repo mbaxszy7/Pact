@@ -6,6 +6,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type { AgentRun, CollaborationSession, DesktopBridge, Project } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import { useSessionWorkspace } from '../workspace/useSessionWorkspace'
 import { composerBridgeFixture } from './composer.test-helper'
 import { ConversationView } from './ConversationView'
@@ -14,6 +16,19 @@ import { PermissionMenu } from './PermissionMenu'
 type MenuProps = ComponentProps<typeof PermissionMenu>
 const popoverDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'hidePopover')
 beforeEach(() => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener: vi.fn<() => void>(),
+    removeEventListener: vi.fn<() => void>(),
+  }))
   vi.stubGlobal('pact', composerBridgeFixture())
   Object.defineProperty(HTMLElement.prototype, 'hidePopover', {
     configurable: true,
@@ -45,15 +60,8 @@ function session(): CollaborationSession {
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'codex',
-      agents: {
-        codex: { model: null, effort: null },
-        claude: { model: 'deepseek-flash', effort: null },
-      },
-      maxDiscussionRounds: 3,
-      runningMessagePolicy: 'next_round',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude', { model: 'deepseek-flash' })],
     },
     settingsRevision: 1,
     createdAt: timestamp,
@@ -69,13 +77,14 @@ function menuProps(): MenuProps {
   }
 }
 
-function openMenu(agent: 'codex' | 'claude' = 'codex'): HTMLElement {
-  const name = agent === 'codex' ? 'Codex' : 'Claude Code'
-  fireEvent.click(screen.getByRole('button', { name: new RegExp(`^${name} permissions:`, 'u') }))
+function openMenu(index = 0): HTMLElement {
+  const buttons = screen.getAllByRole('button', {
+    name: /^Lead permissions for the next task:/u,
+  })
+  fireEvent.click(buttons[index]!)
   // jsdom has the UA hidden-popover style but not native activation behavior.
-  const panel = screen.getByLabelText<HTMLDivElement>(
-    `${agent === 'codex' ? 'Codex' : 'Claude Code'} permissions`,
-  )
+  const panels = screen.getAllByLabelText<HTMLDivElement>('Lead permissions')
+  const panel = panels[index]!
   fireEvent(panel, Object.assign(new Event('beforetoggle'), { newState: 'open' }))
   panel.style.display = 'block'
   return panel
@@ -89,7 +98,7 @@ it('saves independent Agent choices, including native inheritance and native Aut
       <PermissionMenu {...props} agent="claude" />
     </>,
   )
-  const codex = within(openMenu())
+  const codex = within(openMenu(0))
   fireEvent.click(codex.getByRole('button', { name: /^Ask for approval/u }))
   await waitFor(() =>
     expect(props.onSave).toHaveBeenCalledWith({
@@ -100,7 +109,7 @@ it('saves independent Agent choices, including native inheritance and native Aut
       confirmedFullAccess: false,
     }),
   )
-  const claude = within(openMenu('claude'))
+  const claude = within(openMenu(1))
   fireEvent.click(claude.getByRole('button', { name: /^Auto/u }))
   await waitFor(() =>
     expect(props.onSave).toHaveBeenLastCalledWith({
@@ -111,16 +120,16 @@ it('saves independent Agent choices, including native inheritance and native Aut
       confirmedFullAccess: false,
     }),
   )
-  openMenu('claude')
+  openMenu(1)
   fireEvent.click(claude.getByRole('button', { name: /^Native settings/u }))
   await waitFor(() =>
     expect(props.onSave).toHaveBeenLastCalledWith(
       expect.objectContaining({ agentId: 'claude', mode: 'native' }),
     ),
   )
-  openMenu('claude')
+  openMenu(1)
   fireEvent.click(claude.getByRole('button', { name: /^Full access/u }))
-  expect(claude.getByText('Enable Full access for Claude Code?')).toBeDefined()
+  expect(claude.getByText('Enable Full access for Lead?')).toBeDefined()
   fireEvent.click(claude.getByRole('button', { name: 'Enable Full access' }))
   await waitFor(() =>
     expect(props.onSave).toHaveBeenLastCalledWith({
@@ -158,7 +167,7 @@ it('Full access requires confirmation, cancellation grants nothing, and duplicat
 
 it('revoking Full access and enabling it again needs a fresh confirmation at the current revision', async () => {
   const props = menuProps()
-  props.session.settings.permissionModes = { codex: 'full', claude: 'ask' }
+  props.session.settings.lead.permissionMode = 'full'
   function Controlled() {
     const [current, setCurrent] = useState(props.session)
     return (
@@ -172,9 +181,9 @@ it('revoking Full access and enabling it again needs a fresh confirmation at the
             settingsRevision: current.settingsRevision + 1,
             settings: {
               ...current.settings,
-              permissionModes: {
-                ...current.settings.permissionModes!,
-                [input.agentId]: input.mode,
+              lead: {
+                ...current.settings.lead,
+                permissionMode: input.mode,
               },
             },
           })
@@ -188,7 +197,7 @@ it('revoking Full access and enabling it again needs a fresh confirmation at the
   fireEvent.click(screen.getByRole('button', { name: /^Ask for approval/u }))
   await waitFor(() =>
     expect(
-      screen.getByRole('button', { name: 'Codex permissions: Ask for approval' }),
+      screen.getByRole('button', { name: 'Lead permissions for the next task: Ask for approval' }),
     ).toBeDefined(),
   )
   expect(props.onSave).toHaveBeenCalledWith(
@@ -207,7 +216,7 @@ it('revoking Full access and enabling it again needs a fresh confirmation at the
 
 it('shows next-task pending without answering the current native approval', async () => {
   const props = menuProps()
-  props.session.settings.permissionModes = { codex: 'full', claude: 'ask' }
+  props.session.settings.lead.permissionMode = 'full'
   const run: AgentRun = {
     id: crypto.randomUUID(),
     sessionId: props.session.id,
@@ -282,8 +291,6 @@ it('mounts the permission control after the Composer, outside its input surface'
       onStop={complete}
       onRebuildNativeContext={complete}
       onCheckNativeContext={complete}
-      onAcceptPeerProposal={complete}
-      onDismissPeerProposal={complete}
       onUndoWorkspaceChanges={complete}
       onRespondNativeInput={complete}
       nativeInputDrafts={{}}
@@ -296,7 +303,9 @@ it('mounts the permission control after the Composer, outside its input surface'
     />,
   )
   const composer = screen.getByRole('combobox', { name: 'Message' })
-  const permission = screen.getByRole('button', { name: 'Codex permissions: Native settings' })
+  const permission = screen.getByRole('button', {
+    name: 'Lead permissions for the next task: Native settings',
+  })
   expect(composer.compareDocumentPosition(permission) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
     Node.DOCUMENT_POSITION_FOLLOWING,
   )
@@ -315,20 +324,26 @@ it.each([true, false])(
       createdAt: initial.createdAt,
     }
     let stored = initial
-    const getSessionCatalog = vi.fn<DesktopBridge['getSessionCatalog']>(async () => ({
+    const getSessionPage = vi.fn<DesktopBridge['getSessionPage']>(async () => ({
       ok: true,
       value: {
         kind: 'page',
         projectId: project.id,
+        scope: { kind: 'ungrouped' },
+        groupRevision: 0,
         revision: stored.settingsRevision,
         sessions: [stored],
+        hasGroups: false,
       },
     }))
     const saveSessionPermission = vi.fn<DesktopBridge['saveSessionPermission']>(async () => {
       stored = {
         ...initial,
         settingsRevision: 2,
-        settings: { ...initial.settings, permissionModes: { codex: 'full', claude: 'ask' } },
+        settings: {
+          ...initial.settings,
+          lead: { ...initial.settings.lead, permissionMode: 'full' },
+        },
       }
       throw new Error('Committed reply was lost')
     })
@@ -357,11 +372,12 @@ it.each([true, false])(
         : { ok: false, error: { code: 'TIMEOUT', message: 'Readback unavailable' } },
     )
     const notice = vi.fn<MenuProps['onNotice']>()
-    vi.stubGlobal('pact', { getSessionCatalog, saveSessionPermission, getSessionSettings })
+    const onUtilityRecovered = vi.fn<() => void>()
+    vi.stubGlobal('pact', { getSessionPage, saveSessionPermission, getSessionSettings })
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const projects = [project]
     function Connected() {
-      const owner = useSessionWorkspace(true, projects)
+      const owner = useSessionWorkspace(true, projects, onUtilityRecovered)
       const current = owner.catalog?.sessions[0]
       return current ? (
         <>
@@ -381,7 +397,9 @@ it.each([true, false])(
         <Connected />
       </QueryClientProvider>,
     )
-    await screen.findByRole('button', { name: 'Codex permissions: Native settings' })
+    await screen.findByRole('button', {
+      name: 'Lead permissions for the next task: Native settings',
+    })
     openMenu()
     fireEvent.click(screen.getByRole('button', { name: /^Full access/u }))
     fireEvent.click(screen.getByRole('button', { name: 'Enable Full access' }))
@@ -393,11 +411,14 @@ it.each([true, false])(
     expect(
       screen.getByRole('button', {
         name: readbackSucceeds
-          ? 'Codex permissions: Full access'
-          : 'Codex permissions: Native settings',
+          ? 'Lead permissions for the next task: Full access'
+          : 'Lead permissions for the next task: Native settings',
       }),
     ).toBeDefined()
-    expect(getSessionCatalog).toHaveBeenCalledTimes(1)
+    expect(getSessionPage).toHaveBeenCalledExactlyOnceWith({
+      projectId: project.id,
+      scope: { kind: 'ungrouped' },
+    })
     expect(getSessionSettings).toHaveBeenCalledExactlyOnceWith(initial.id)
     expect(screen.getByLabelText('Session activity').textContent).toBe('idle:idle')
     expect(saveSessionPermission).toHaveBeenCalledTimes(1)
@@ -407,3 +428,45 @@ it.each([true, false])(
     client.clear()
   },
 )
+
+it('renders a quiet Read-only trigger opening Session settings when Lead is read_only, and reads turnWriteAccess for active runs', () => {
+  const props = menuProps()
+  props.session.settings.lead.capability = 'read_only'
+  const onOpenSessionSettings = vi.fn<() => void>()
+  const { rerender } = render(
+    <PermissionMenu {...props} onOpenSessionSettings={onOpenSessionSettings} />,
+  )
+
+  const trigger = screen.getByRole('button', { name: /Read-only/u })
+  expect(trigger.hasAttribute('data-pact-lead-readonly-trigger')).toBe(true)
+  expect(screen.queryByRole('button', { name: /^Lead permissions for the next task:/u })).toBeNull()
+  fireEvent.click(trigger)
+  expect(onOpenSessionSettings).toHaveBeenCalledTimes(1)
+
+  // When Lead is switched back to write while an in-flight read-only run is active, the menu
+  // reflects the current run's turnWriteAccess === 'read_only'.
+  const writeSession = session()
+  writeSession.settings.lead.capability = 'write'
+  const runningReadOnly: AgentRun = {
+    id: crypto.randomUUID(),
+    sessionId: writeSession.id,
+    userMessageId: crypto.randomUUID(),
+    agentId: 'codex',
+    roleId: 'lead',
+    roleSlug: 'lead',
+    roleDisplayName: 'Lead',
+    roleCapability: 'read_only',
+    rolePersistence: 'persistent',
+    turnWriteAccess: 'read_only',
+    status: 'running',
+    attemptCount: 1,
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    createdAt: writeSession.createdAt,
+    updatedAt: writeSession.updatedAt,
+  }
+  rerender(<PermissionMenu {...props} session={writeSession} run={runningReadOnly} />)
+  const panel = openMenu()
+  expect(panel.textContent).toMatch(/Project changes are blocked/iu)
+})

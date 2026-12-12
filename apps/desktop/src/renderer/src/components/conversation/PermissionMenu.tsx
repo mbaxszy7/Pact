@@ -1,59 +1,49 @@
 import {
   Check,
   ChevronDown,
+  Eye,
   Hand,
   LoaderCircle,
   Settings2,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import type {
-  AgentRun,
-  CollaborationSession,
-  RuntimeAgentId,
-  SessionPermissionMode,
-  SessionPermissionSaveInput,
+import {
+  hasActiveWritableRole,
+  type AgentRun,
+  type CollaborationSession,
+  type RuntimeAgentId,
+  type SessionPermissionMode,
+  type SessionPermissionSaveInput,
 } from '@pact/contracts'
 
-const modes = {
-  native: {
-    label: 'Native settings',
-    description: 'Use your native permission configuration.',
-    Icon: Settings2,
-  },
-  ask: {
-    label: 'Ask for approval',
-    description: 'Ask when an action needs your permission.',
-    Icon: Hand,
-  },
-  auto: {
-    label: 'Auto',
-    description: 'Let the native reviewer assess approval requests.',
-    Icon: ShieldCheck,
-  },
-  full: {
-    label: 'Full access',
-    description: 'Broad access without routine approval prompts.',
-    Icon: ShieldAlert,
-  },
-}
+import { useI18n } from '../../i18n/LocaleProvider'
+import { hidePopoverSafely } from './conversation-view-helpers'
+
+const modeIcons = {
+  native: Settings2,
+  ask: Hand,
+  auto: ShieldCheck,
+  full: ShieldAlert,
+} as const
 
 function focusConfirmationCancel(button: HTMLButtonElement | null): void {
   button?.focus()
 }
 
-/** One next-task choice; the native runtime still owns every live approval. */
+/** One next-task choice, with the active Run's frozen scope described in existing help. */
 export function PermissionMenu({
   session,
-  agent = session.settings.primaryAgentId,
+  agent = session.settings.lead.agentId,
   run,
   busy,
   disabled,
   visible = true,
   onSave,
   onNotice,
+  onOpenSessionSettings,
 }: {
   session: CollaborationSession
   agent?: RuntimeAgentId | undefined
@@ -63,7 +53,31 @@ export function PermissionMenu({
   visible?: boolean | undefined
   onSave: (input: SessionPermissionSaveInput) => Promise<boolean>
   onNotice: (message: string) => void
+  onOpenSessionSettings?: (() => void) | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const modes = {
+    native: {
+      label: t('conversation.permission.native.label'),
+      description: t('conversation.permission.native.desc'),
+      Icon: modeIcons.native,
+    },
+    ask: {
+      label: t('conversation.permission.ask.label'),
+      description: t('conversation.permission.ask.desc'),
+      Icon: modeIcons.ask,
+    },
+    auto: {
+      label: t('conversation.permission.auto.label'),
+      description: t('conversation.permission.auto.desc'),
+      Icon: modeIcons.auto,
+    },
+    full: {
+      label: t('conversation.permission.full.label'),
+      description: t('conversation.permission.full.desc'),
+      Icon: modeIcons.full,
+    },
+  }
   const [confirming, setConfirming] = useState(false)
   const [saving, setSaving] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -79,32 +93,84 @@ export function PermissionMenu({
       mounted.current = false
     }
   }, [])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible) {
       resumeFocus.current =
         open.current &&
         (panel.current?.contains(document.activeElement) ||
           document.activeElement === trigger.current)
-      panel.current?.hidePopover()
+      hidePopoverSafely(panel.current)
     } else if (resumeFocus.current) {
       resumeFocus.current = false
       trigger.current?.focus({ preventScroll: true })
     }
   }, [visible])
-  const selected =
-    session.settings.permissionModes?.[agent] ?? (agent === 'claude' ? 'ask' : 'native')
+  const allRolesReadOnly =
+    agent === session.settings.lead.agentId &&
+    session.settings.lead.capability === 'read_only' &&
+    !hasActiveWritableRole(session.settings.roles)
+  if (allRolesReadOnly) {
+    return (
+      <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
+        <button
+          type="button"
+          data-pact-lead-readonly-trigger
+          disabled={disabled}
+          title={t('conversation.permission.readonly_title')}
+          aria-label={t('conversation.permission.readonly_aria')}
+          onClick={onOpenSessionSettings}
+          className="pact-agent-trigger max-w-full bg-status-info-muted/80 text-status-info-foreground hover:bg-status-info-muted"
+        >
+          <Eye aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="truncate">{t('conversation.expert.read_only')}</span>
+        </button>
+      </div>
+    )
+  }
+  const hasWritableSpecialist = hasActiveWritableRole(session.settings.roles)
+  const roleLabel =
+    agent === session.settings.lead.agentId &&
+    (session.settings.lead.capability === 'read_only' || hasWritableSpecialist)
+      ? t('conversation.permission.writable_roles')
+      : t('conversation.role.lead')
+  const fallbackMode: SessionPermissionMode = agent === 'codex' ? 'native' : 'ask'
+  const selected: SessionPermissionMode =
+    agent === session.settings.lead.agentId
+      ? (session.settings.lead.permissionMode ?? fallbackMode)
+      : fallbackMode
   const { label, Icon } = modes[selected]
+  const current =
+    run?.agentId === agent && (busy || ['starting', 'running', 'recovering'].includes(run.status))
+      ? run
+      : undefined
+  const currentMode = current ? modes[current.permissionMode ?? fallbackMode].label : undefined
+  const readOnly =
+    current?.turnWriteAccess === 'read_only' ||
+    Boolean(
+      current?.collaboration &&
+      !['implement', 'repair', 'collaborate'].includes(current.collaboration.stage),
+    )
+  const currentScope = currentMode
+    ? t(
+        readOnly
+          ? 'conversation.permission.current_task_ro'
+          : 'conversation.permission.current_task',
+        {
+          mode: currentMode,
+        },
+      )
+    : ''
   const pending =
     run?.agentId === agent &&
     (busy || ['starting', 'running', 'recovering'].includes(run.status)) &&
-    (run.permissionMode ?? (agent === 'claude' ? 'ask' : 'native')) !== selected
+    (run.permissionMode ?? fallbackMode) !== selected
   const choose = async (
     mode: SessionPermissionMode,
     confirmedFullAccess = false,
   ): Promise<void> => {
     if (inFlight.current) return
     if (mode === selected) {
-      panel.current?.hidePopover()
+      hidePopoverSafely(panel.current)
       return
     }
     if (mode === 'full' && !confirmedFullAccess) {
@@ -124,11 +190,8 @@ export function PermissionMenu({
       })
       if (!mounted.current) return
       if (saved) {
-        panel.current?.hidePopover()
-      } else
-        onNotice(
-          'Permission change was not confirmed. Check the refreshed selection before trying again.',
-        )
+        hidePopoverSafely(panel.current)
+      } else onNotice(t('conversation.permission.save_failed'))
     } finally {
       inFlight.current = false
       if (mounted.current) setSaving(false)
@@ -137,14 +200,21 @@ export function PermissionMenu({
   const id = `permissions-${session.id}-${agent}`
   const anchor = `--${id}`
   return (
-    <div className="flex min-h-8 min-w-0 max-w-full flex-wrap items-center gap-2 text-caption">
+    <div className="flex min-h-8 min-w-0 max-w-full items-center text-caption">
       <button
         ref={trigger}
         type="button"
         popoverTarget={id}
         disabled={disabled || saving}
-        title="Permissions for the next task"
-        aria-label={`${agent === 'claude' ? 'Claude Code' : 'Codex'} permissions: ${label}`}
+        title={
+          currentScope
+            ? t('conversation.permission.trigger_title_with_scope', {
+                mode: label,
+                scope: currentScope,
+              })
+            : t('conversation.permission.trigger_title', { mode: label })
+        }
+        aria-label={t('conversation.permission.trigger_aria', { role: roleLabel, mode: label })}
         aria-haspopup="menu"
         aria-expanded={expanded}
         style={{ anchorName: anchor }}
@@ -156,11 +226,18 @@ export function PermissionMenu({
           strokeWidth={1.75}
         />
         <span className={`truncate ${selected === 'full' ? 'text-status-warning-foreground' : ''}`}>
-          {agent === 'claude' ? 'Claude' : 'Codex'} · {label}
+          {label}
         </span>
         <ChevronDown aria-hidden="true" className="pact-agent-chevron size-3 shrink-0" />
       </button>
-      {pending ? <output className="text-tertiary">Pending · next task</output> : null}
+      {pending ? (
+        <output
+          className="truncate text-tertiary"
+          title={t('conversation.permission.pending_next')}
+        >
+          &nbsp; {t('conversation.permission.pending_next')}
+        </output>
+      ) : null}
       <div
         id={id}
         ref={panel}
@@ -180,10 +257,10 @@ export function PermissionMenu({
           maxHeight: 'calc(100dvh - 64px)',
         }}
         className="pact-agent-popover pact-composer-popover"
-        aria-label={`${agent === 'claude' ? 'Claude Code' : 'Codex'} permissions`}
+        aria-label={t('conversation.permission.menu_aria', { role: roleLabel })}
       >
         <p className="pact-composer-menu-heading">
-          {agent === 'claude' ? 'Claude Code' : 'Codex'} permissions
+          {t('conversation.permission.menu_aria', { role: roleLabel })}
         </p>
         {!confirming &&
           (['native', 'ask', 'auto', 'full'] as const).map((mode) => {
@@ -213,14 +290,13 @@ export function PermissionMenu({
         {confirming ? (
           <section id={`${id}-confirmation`} className="mt-1 px-3 pt-1 pb-1">
             <p className="font-medium text-status-warning-foreground">
-              Enable Full access for {agent === 'claude' ? 'Claude Code' : 'Codex'}?
+              {t('conversation.permission.confirm_full_title', { role: roleLabel })}
             </p>
             <p className="mt-1.5 leading-relaxed text-secondary">
-              Allow files and network access beyond this project without routine approval. Native
-              policy still applies.
+              {t('conversation.permission.confirm_full_desc')}
             </p>
             <p className="mt-1.5 leading-relaxed text-secondary">
-              Only this Agent in this session, including restarts and rebuilds.
+              {t('conversation.permission.confirm_full_scope', { role: roleLabel })}
             </p>
             <div className="mt-2.5 flex justify-end gap-1.5">
               <button
@@ -230,16 +306,18 @@ export function PermissionMenu({
                 onClick={() => setConfirming(false)}
                 className="h-7 cursor-pointer rounded-control px-2.5 text-caption text-secondary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="button"
                 disabled={saving}
-                aria-label={saving ? 'Saving…' : 'Enable Full access'}
+                aria-label={
+                  saving ? t('common.saving') : t('conversation.permission.enable_full_aria')
+                }
                 onClick={() => void choose('full', true)}
                 className="h-7 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
               >
-                {saving ? 'Saving…' : 'Enable'}
+                {saving ? t('common.saving') : t('conversation.permission.enable')}
               </button>
             </div>
           </section>
@@ -248,10 +326,12 @@ export function PermissionMenu({
             {saving ? (
               <>
                 <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
-                Saving…
+                {t('common.saving')}
               </>
             ) : (
-              'Applies to the next task. Current work is unchanged.'
+              t('conversation.permission.applies_next', {
+                scope: currentScope || t('conversation.permission.current_unchanged'),
+              })
             )}
           </p>
         )}

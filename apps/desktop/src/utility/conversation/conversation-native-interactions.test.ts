@@ -6,29 +6,32 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
-  DefaultSessionSettings,
   NativeUserInputRequest,
   NativeUserInputResult,
   NormalizedAgentEvent,
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { NATIVE_PERMISSION_TIMEOUT_MS } from '@pact/contracts'
+import { NATIVE_PERMISSION_TIMEOUT_MS, defaultBuiltInAdvisorRole } from '@pact/contracts'
+import { PactDatabase } from '@pact/persistence'
 import {
   agentEventJournal,
   agentRuns,
   conversationMessages,
   nativeAgentContexts,
-  PactDatabase,
-} from '@pact/persistence'
+} from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 
 const native = vi.hoisted(() => ({
   kind: 'form' as 'form' | 'questions' | 'url',
   omitExecutor: false,
+  emitLateInteractionRequested: false,
+  concurrentPermission: false,
+  holdAfterAnswer: undefined as PromiseWithResolvers<void> | undefined,
   starts: [] as Array<{ runId: string; executorId: string }>,
   replies: [] as NativeUserInputResult[],
   dispatched: 0,
@@ -41,7 +44,7 @@ async function* startupRun(
   signal: AbortSignal,
 ): AsyncIterable<NormalizedAgentEvent> {
   native.starts.push({ runId: input.runId, executorId })
-  if (!native.omitExecutor) input.recordExecutor?.(executorId)
+  if (!native.omitExecutor) input.host?.lifecycle?.recordExecutor?.(executorId)
   const request: NativeUserInputRequest = {
     kind: native.kind,
     title: 'Startup request',
@@ -64,16 +67,43 @@ async function* startupRun(
         }
       : {}),
   }
-  if (!input.requestUserInput) throw new Error('Missing public startup callback')
-  const answer = await input.requestUserInput(request, signal)
+  if (!input.host?.interactions?.requestUserInput)
+    throw new Error('Missing public startup callback')
+  const userInputWork = input.host.interactions.requestUserInput(request, signal)
+  const permissionWork =
+    native.concurrentPermission && input.host.interactions.requestPermission
+      ? input.host.interactions.requestPermission(
+          {
+            kind: 'approval',
+            title: 'Secondary approval',
+            detail: 'Approve companion action',
+            actions: [{ id: 'allow', label: 'Allow', kind: 'allow' }],
+          },
+          signal,
+        )
+      : undefined
+  const answer = await userInputWork
+  if (permissionWork) await permissionWork
   native.replies.push(answer)
   signal.throwIfAborted()
   const nativeSessionId = `native:${input.runId}`
-  input.recordDispatch?.('possibly_sent', nativeSessionId, executorId)
+  input.host?.lifecycle?.recordDispatch?.('possibly_sent', nativeSessionId, executorId)
   native.dispatched += 1
   yield { agentId, type: 'session.started', nativeSessionId }
-  input.recordDispatch?.('accepted', nativeSessionId, executorId)
+  input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
   yield { agentId, type: 'turn.started', turnId: `turn:${input.runId}` }
+  if (native.emitLateInteractionRequested) {
+    yield {
+      agentId,
+      type: 'interaction.requested',
+      turnId: `turn:${input.runId}`,
+      requestId: 'late-async-interaction-event',
+      category: 'question',
+    }
+  }
+  if (native.holdAfterAnswer) {
+    await native.holdAfterAnswer.promise
+  }
   yield {
     agentId,
     type: 'text.completed',
@@ -118,20 +148,15 @@ afterEach(() => {
   vi.useRealTimers()
   native.kind = 'form'
   native.omitExecutor = false
+  native.emitLateInteractionRequested = false
+  native.concurrentPermission = false
+  native.holdAfterAnswer = undefined
   native.starts = []
   native.replies = []
   native.dispatched = 0
 })
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
-const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  agents: { codex: { model: null, effort: null }, claude: { model: null, effort: null } },
-  maxDiscussionRounds: 3,
-  runningMessagePolicy: 'next_round',
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
-}
 
 async function fixture(agentId: RuntimeAgentId, kind: typeof native.kind) {
   native.kind = kind
@@ -150,7 +175,10 @@ async function fixture(agentId: RuntimeAgentId, kind: typeof native.kind) {
   })
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Fixture', createdAt: timestamp },
-    { ...settings, primaryAgentId: agentId },
+    {
+      lead: { agentId, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole(agentId === 'claude' ? 'codex' : 'claude')],
+    },
   )
   const createFlow = () => {
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -179,7 +207,7 @@ async function fixture(agentId: RuntimeAgentId, kind: typeof native.kind) {
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
-      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
     )
   }
   let flow = createFlow()
@@ -267,6 +295,10 @@ it.each([
         dispatchPhase: 'not_sent',
         settingsRevision: 1,
       })
+      expect((await f.load()).header.session).toMatchObject({
+        status: 'waiting_for_user',
+        activity: { state: 'waiting_for_user', agentId },
+      })
       expect((await f.load()).header.nativeContexts ?? []).toEqual([])
       expect(native.dispatched).toBe(0)
       expect(f.flow.readNativeInput(identity)).toMatchObject({
@@ -324,6 +356,10 @@ it.each([
       ])
       expect(native.dispatched).toBe(1)
       expect((await f.load()).header.pendingNativeInteractions).toEqual([])
+      expect((await f.load()).header.session).toMatchObject({
+        status: 'idle',
+        activity: { state: 'idle' },
+      })
       expect(f.flow.readNativeInput(identity)).toMatchObject({
         ok: false,
         error: { code: 'CONFLICT' },
@@ -397,11 +433,104 @@ it('Stop, expiration and file-backed restart invalidate startup inputs without a
       expect(native.replies).toEqual([])
       expect(native.dispatched).toBe(0)
       // oxlint-disable-next-line eslint/no-await-in-loop -- Each restart variant owns a separate database and must settle before disposal.
-      expect((await f.load()).messages.some((item) => item.message.role === 'user')).toBe(true)
+      const settledPage = await f.load()
+      expect(settledPage.messages.some((item) => item.message.role === 'user')).toBe(true)
+      expect(settledPage.header.session.status).not.toBe('waiting_for_user')
+      expect(settledPage.header.session.activity.state).not.toBe('waiting_for_user')
     } finally {
       vi.useRealTimers()
       // oxlint-disable-next-line eslint/no-await-in-loop
       await f.dispose()
     }
+  }
+})
+
+it('restores working status immediately after the last native answer, ignores late interaction.requested, and settles to idle', async () => {
+  native.concurrentPermission = true
+  native.emitLateInteractionRequested = true
+  native.holdAfterAnswer = Promise.withResolvers<void>()
+  const f = await fixture('codex', 'form')
+  try {
+    expect((await f.send()).ok).toBe(true)
+    await vi.waitFor(async () =>
+      expect((await f.load()).header.pendingNativeInteractions).toHaveLength(2),
+    )
+    const initialPage = await f.load()
+    expect(initialPage.header.session).toMatchObject({
+      status: 'waiting_for_user',
+      activity: { state: 'waiting_for_user', agentId: 'codex' },
+    })
+    expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+      status: 'waiting_for_user',
+      activity: { state: 'waiting_for_user', agentId: 'codex' },
+    })
+    const formInteraction = initialPage.header.pendingNativeInteractions!.find(
+      (item) => item.request.kind === 'form',
+    )!
+    const approvalInteraction = initialPage.header.pendingNativeInteractions!.find(
+      (item) => item.request.kind === 'approval',
+    )!
+
+    // Answering the first of two concurrent interactions keeps the session waiting for the second.
+    const firstReply = f.flow.respondNativeInput({
+      operationId: formInteraction.request.operationId!,
+      requestId: formInteraction.request.id,
+      action: 'accept',
+      values: { answer: 'selected-option' },
+    })
+    expect(firstReply.ok).toBe(true)
+    if (!firstReply.ok) throw new Error('Expected first reply to succeed')
+    expect(firstReply.value.session).toMatchObject({
+      status: 'waiting_for_user',
+      activity: { state: 'waiting_for_user', agentId: 'codex' },
+    })
+
+    // Answering the last interaction immediately flips the live patch, load header, and sidebar catalog back to working.
+    const finalReply = f.flow.respondNativePermission({
+      operationId: approvalInteraction.request.operationId!,
+      permissionId: approvalInteraction.request.id,
+      decision: 'allow',
+    })
+    expect(finalReply.ok).toBe(true)
+    if (!finalReply.ok) throw new Error('Expected final reply to succeed')
+    expect(finalReply.value.pendingNativeInteractions).toEqual([])
+    expect(finalReply.value.session).toMatchObject({
+      status: 'discussing',
+      activity: { state: 'agent_working', agentId: 'codex' },
+    })
+
+    // Wait for the held run to consume turn.started AND the late racing interaction.requested event.
+    await vi.waitFor(() =>
+      expect(
+        f.db.drizzle
+          .select()
+          .from(agentEventJournal)
+          .all()
+          .some((row) => row.eventType === 'interaction.requested'),
+      ).toBe(true),
+    )
+    expect((await f.load()).header.session).toMatchObject({
+      status: 'discussing',
+      activity: { state: 'agent_working', agentId: 'codex' },
+    })
+    expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+      status: 'discussing',
+      activity: { state: 'agent_working', agentId: 'codex' },
+    })
+
+    // Completing the turn transitions cleanly to idle.
+    native.holdAfterAnswer.resolve()
+    await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    expect((await f.load()).header.session).toMatchObject({
+      status: 'idle',
+      activity: { state: 'idle' },
+    })
+    expect(f.db.sessionRepository.find(f.sessionId)).toMatchObject({
+      status: 'idle',
+      activity: { state: 'idle' },
+    })
+  } finally {
+    native.holdAfterAnswer?.resolve()
+    await f.dispose()
   }
 })

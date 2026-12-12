@@ -1,8 +1,9 @@
 import { ChevronLeft, ChevronRight, Image as ImageIcon, RotateCcw, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { ConversationImage } from '@pact/contracts/images'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { loadImageThumbnail, type DraftImage, type ImageResource } from './image-client'
 
 export function useImageThumbnail(
@@ -13,6 +14,11 @@ export function useImageThumbnail(
   error?: string | undefined
   retry(): void
 } {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const [value, setValue] = useState<{ key: string; url?: string; error?: string }>()
   const [attempt, setAttempt] = useState(0)
   const key = image ? `${sessionId}:${image.id}:${image.sha256}` : ''
@@ -33,7 +39,10 @@ export function useImageThumbnail(
         if (!controller.signal.aborted)
           setValue({
             key,
-            error: error instanceof Error ? error.message : 'Preview could not load.',
+            error:
+              error instanceof Error
+                ? error.message
+                : tRef.current('conversation.images.preview_failed'),
           })
       },
     )
@@ -71,6 +80,7 @@ export function ImageThumbnail({
   disabled?: boolean
   selected?: boolean
 }): React.JSX.Element {
+  const { t } = useI18n()
   const thumbnail = useImageThumbnail(sessionId, image)
   const problem = error ?? thumbnail.error
   return (
@@ -80,17 +90,17 @@ export function ImageThumbnail({
         className={`pact-image-thumbnail relative grid h-full w-full overflow-hidden rounded-control bg-surface-muted ${selected ? 'ring-2 ring-focus ring-offset-2 ring-offset-surface' : ''}`}
         aria-label={
           preparing
-            ? `Preparing ${name}`
+            ? t('conversation.images.preparing_aria', { name })
             : problem && !image
               ? `${name}: ${problem}`
-              : `Preview ${name}`
+              : t('conversation.images.preview_aria', { name })
         }
         aria-busy={preparing || Boolean(image && !thumbnail.url && !thumbnail.error)}
-        disabled={preparing || (!image && !problem)}
+        disabled={preparing || !image}
         title={problem ?? name}
         onClick={() => {
           if (image && onOpen) onOpen()
-          else if (thumbnail.error) thumbnail.retry()
+          else if (image && thumbnail.error) thumbnail.retry()
         }}
       >
         {thumbnail.url ? (
@@ -104,7 +114,7 @@ export function ImageThumbnail({
           <span
             className={`grid h-full w-full place-items-center text-tertiary ${preparing || !problem ? 'pact-image-loading' : ''}`}
           >
-            {problem ? (
+            {image && thumbnail.error ? (
               <RotateCcw aria-hidden="true" className="size-4" strokeWidth={1.75} />
             ) : (
               <ImageIcon aria-hidden="true" className="size-5" strokeWidth={1.75} />
@@ -113,12 +123,12 @@ export function ImageThumbnail({
         )}
         {preparing ? (
           <span className="absolute inset-x-0 bottom-0 bg-surface-raised/95 px-1 py-1 text-[10px] font-medium text-secondary">
-            Preparing…
+            {t('conversation.images.preparing')}
           </span>
         ) : null}
         {error ? (
           <span className="absolute inset-x-0 bottom-0 bg-surface-raised/95 px-1 py-1 text-[10px] font-medium text-danger">
-            Couldn’t add
+            {t('conversation.images.could_not_add')}
           </span>
         ) : null}
       </button>
@@ -127,14 +137,46 @@ export function ImageThumbnail({
           type="button"
           className="pact-image-remove absolute right-1 top-1 grid size-6 place-items-center rounded-full bg-surface-raised text-secondary hover:text-primary disabled:opacity-40"
           disabled={disabled}
-          aria-label={`Remove ${name}`}
-          title={`Remove ${name}`}
+          aria-label={t('conversation.images.remove_aria', { name })}
+          title={t('conversation.images.remove_aria', { name })}
           onClick={onRemove}
         >
           <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
         </button>
       ) : null}
     </div>
+  )
+}
+
+interface ScrollNavState {
+  overflows: boolean
+  canScrollLeft: boolean
+  canScrollRight: boolean
+}
+
+const EMPTY_SCROLL_NAV: ScrollNavState = {
+  overflows: false,
+  canScrollLeft: false,
+  canScrollRight: false,
+}
+
+const SCROLL_OVERFLOW_EPSILON = 1
+
+function readScrollNav(node: HTMLDivElement): ScrollNavState {
+  const maxScrollLeft = Math.max(0, node.scrollWidth - node.clientWidth)
+  if (maxScrollLeft <= SCROLL_OVERFLOW_EPSILON) return EMPTY_SCROLL_NAV
+  return {
+    overflows: true,
+    canScrollLeft: node.scrollLeft > SCROLL_OVERFLOW_EPSILON,
+    canScrollRight: maxScrollLeft - node.scrollLeft > SCROLL_OVERFLOW_EPSILON,
+  }
+}
+
+function sameScrollNav(left: ScrollNavState, right: ScrollNavState): boolean {
+  return (
+    left.overflows === right.overflows &&
+    left.canScrollLeft === right.canScrollLeft &&
+    left.canScrollRight === right.canScrollRight
   )
 }
 
@@ -154,12 +196,36 @@ export function ConversationImages({
   disabled?: boolean
   draft?: boolean
 }): React.JSX.Element | null {
+  const { t } = useI18n()
   const scroll = useRef<HTMLDivElement>(null)
   const [start, setStart] = useState(0)
-  if (!images.length) return null
+  const [scrollNav, setScrollNav] = useState<ScrollNavState>(EMPTY_SCROLL_NAV)
   const step = draft ? 92 : 116
+
+  useLayoutEffect(() => {
+    const node = scroll.current
+    if (!node || !images.length) {
+      setScrollNav((prev) => (sameScrollNav(prev, EMPTY_SCROLL_NAV) ? prev : EMPTY_SCROLL_NAV))
+      return undefined
+    }
+    const sync = () => {
+      const nextNav = readScrollNav(node)
+      setScrollNav((prev) => (sameScrollNav(prev, nextNav) ? prev : nextNav))
+      const nextStart = Math.max(0, Math.floor(node.scrollLeft / step) - 1)
+      setStart((prev) => (prev === nextStart ? prev : nextStart))
+    }
+    sync()
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(sync)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [images.length, step])
+
+  if (!images.length) return null
   const beginning = Math.max(0, Math.min(start, Math.max(0, images.length - 1)))
   const visible = images.slice(beginning, beginning + 16)
+  const showArrows = images.length > 1 && scrollNav.overflows
+  const showFooter = images.length > 3 || showArrows
   const move = (direction: number) =>
     scroll.current?.scrollBy({ left: direction * step * 3, behavior: 'smooth' })
   return (
@@ -168,14 +234,20 @@ export function ConversationImages({
         <div
           ref={scroll}
           className="overflow-x-auto pb-1 pt-1"
-          aria-label={draft ? 'Attached images' : 'Message images'}
-          onScroll={(event) =>
-            setStart(Math.max(0, Math.floor(event.currentTarget.scrollLeft / step) - 1))
+          aria-label={
+            draft ? t('conversation.images.attached_aria') : t('conversation.images.message_aria')
           }
+          onScroll={(event) => {
+            const node = event.currentTarget
+            const nextStart = Math.max(0, Math.floor(node.scrollLeft / step) - 1)
+            setStart((prev) => (prev === nextStart ? prev : nextStart))
+            const nextNav = readScrollNav(node)
+            setScrollNav((prev) => (sameScrollNav(prev, nextNav) ? prev : nextNav))
+          }}
         >
           <div
             className="relative"
-            style={{ width: images.length * step, height: draft ? 99 : 123 }}
+            style={{ width: Math.max(0, images.length * step - 8), height: draft ? 99 : 123 }}
           >
             {visible.map((entry, index) => (
               <div
@@ -206,27 +278,31 @@ export function ConversationImages({
           </div>
         </div>
       </div>
-      {images.length > 3 ? (
+      {showFooter ? (
         <div className="mt-0.5 flex items-center justify-between text-caption text-secondary">
-          <span>{images.length} images</span>
-          <div className="flex gap-1">
-            <button
-              type="button"
-              className="grid size-7 place-items-center rounded-control hover:bg-surface-muted"
-              aria-label="Previous images"
-              onClick={() => move(-1)}
-            >
-              <ChevronLeft className="size-4" strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className="grid size-7 place-items-center rounded-control hover:bg-surface-muted"
-              aria-label="Next images"
-              onClick={() => move(1)}
-            >
-              <ChevronRight className="size-4" strokeWidth={1.75} />
-            </button>
-          </div>
+          <span>{t('conversation.images.count', { count: images.length })}</span>
+          {showArrows ? (
+            <div className="flex gap-1">
+              <button
+                type="button"
+                className="grid size-7 cursor-pointer place-items-center rounded-control enabled:hover:bg-surface-muted enabled:hover:text-primary disabled:cursor-default disabled:opacity-35"
+                aria-label={t('conversation.images.prev_aria')}
+                disabled={!scrollNav.canScrollLeft}
+                onClick={() => move(-1)}
+              >
+                <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                className="grid size-7 cursor-pointer place-items-center rounded-control enabled:hover:bg-surface-muted enabled:hover:text-primary disabled:cursor-default disabled:opacity-35"
+                aria-label={t('conversation.images.next_aria')}
+                disabled={!scrollNav.canScrollRight}
+                onClick={() => move(1)}
+              >
+                <ChevronRight aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

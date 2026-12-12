@@ -68,7 +68,7 @@ export const e2eBusinessExpansionTargets: ReadonlyArray<E2EMigrationTarget & { a
     area: 'workspace-changes',
     project: 'real',
     path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title: 'real Codex applied patch remains reviewable while unavailable history disables Undo',
+    title: 'real Codex edits record Git checkpoints with Before/After previews and reversible Undo',
   },
   ...(['codex', 'claude'] as const).flatMap((agent) => [
     {
@@ -102,19 +102,6 @@ export const e2eBusinessExpansionTargets: ReadonlyArray<E2EMigrationTarget & { a
     path: 'tests/e2e/real-settings.spec.ts',
     title:
       'real defaults and Session overrides preserve frozen native settings, next-task routing and cold copies',
-  },
-  ...(['claude', 'codex'] as const).map((requester) => ({
-    area: 'peer',
-    project: 'real' as const,
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title: `real ${requester} structured peer request stays inert until Ask and executes the other Agent once`,
-  })),
-  {
-    area: 'peer',
-    project: 'real',
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real Not now dismisses the proposal without a peer task and plain mention text cannot create one',
   },
 ]
 
@@ -466,23 +453,128 @@ function journey(
   return {
     originalPath,
     originalTitle: title,
+    ...(file === 'appearance.spec.ts' &&
+    title === 'previews and persists global Appearance settings across a real restart'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 110,
+              reason:
+                'Integrated floating terminal cards (commit fb68430) move --pact-material-chat onto .pact-workspace-chat-sheet inside #workspace-center[data-center-sheets="true"] while keeping #workspace-center itself transparent; verify the exact rendered chat/settings sheet translucent alpha (0.72) via workspace-center.',
+              replacementAssertions: [
+                "expect.poll(() => window.getByTestId('workspace-center').evaluate((element) => { const surface = element.getAttribute('data-center-sheets') === 'true' ? (element.querySelector('.pact-workspace-chat-sheet') ?? element) : element; return getComputedStyle(surface).backgroundColor; })).toMatch(/, 0\\.72\\)$/)",
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'runtime-preparation.spec.ts' &&
+    title === 'shows independent first-use readiness for both CLIs'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 12,
+              reason:
+                'Module 1 single-CLI onboarding lowers the minimum ready threshold from 2 to 1 while continuing to evaluate all 3 coding agents (Claude Code, Codex, Antigravity); retain the exact 2-of-3 ready count assertion.',
+              replacementAssertions: [
+                "expect(window.getByText('2 of 3 ready · Minimum 1 required', { exact: true })).toBeVisible()",
+              ],
+            },
+            {
+              originalLine: 16,
+              reason:
+                'The accepted CLI compatibility page labels the detected version explicitly; retain the exact Claude Code version and its visible identity.',
+              replacementAssertions: [
+                "expect(window.getByText('Detected: 2.1.272 (Claude Code)', { exact: true })).toBeVisible()",
+              ],
+            },
+            {
+              originalLine: 17,
+              reason:
+                'The accepted minimum Codex version is 0.159.2. The UI fixture now represents that supported release; preserve the exact visible detected-version assertion and both independent Ready/Continue obligations.',
+              replacementAssertions: [
+                "expect(window.getByText('Detected: codex-cli 0.159.2', { exact: true })).toBeVisible()",
+              ],
+            },
+          ],
+        }
+      : {}),
     ...(projectNameContracts.length
       ? {
-          contractUpdates: projectNameContracts.map(([originalLine, name, state]) => ({
-            originalLine,
-            reason:
-              'ProjectNavigation exposes the exact Project name through the Rename Project action. Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
-            replacementAssertions:
-              state === 'visible'
-                ? [
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toBeVisible()`,
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveText('${name}')`,
-                  ]
-                : [
-                    `expect(window.getByRole('button', { name: 'Rename Project ${name}', exact: true })).toHaveCount(0)`,
-                    `expect(navigation.getByText('${name}', { exact: true })).toHaveCount(0)`,
-                  ],
-          })),
+          contractUpdates: [
+            ...projectNameContracts.map(([originalLine, name, state]) => ({
+              originalLine,
+              reason:
+                'ProjectNavigation exposes the exact Project name through the unified Collapse/Expand Project row button (Rename and Archive live in the Project actions menu). Preserve visibility or archive removal and additionally verify its complete displayed name; pagination, DOM, focus, restart and Undo obligations remain unchanged.',
+              replacementAssertions:
+                state === 'visible'
+                  ? [
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toBeVisible()`,
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toHaveText('${name}')`,
+                    ]
+                  : [
+                      `expect(window.getByRole('button', { name: 'Collapse Project ${name}', exact: true })).toHaveCount(0)`,
+                      `expect(navigation.getByText('${name}', { exact: true })).toHaveCount(0)`,
+                    ],
+            })),
+            ...(file === 'session-catalog-performance.spec.ts' &&
+            title ===
+              'bounds Project DOM and preserves keyboard focus after scrolling a large Catalog'
+              ? [
+                  {
+                    originalLine: 242,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve keyboard focus, viewport visibility, and Enter-driven archive + Undo verification via the Project actions trigger.',
+                    replacementAssertions: ['expect(projectActions).toBeInViewport()'],
+                  },
+                ]
+              : []),
+            ...(file === 'session-catalog-performance.spec.ts' &&
+            title ===
+              'loads five Sessions at a time and preserves activity and unread state after restart'
+              ? [
+                  {
+                    originalLine: 176,
+                    reason:
+                      'maxDiscussionRounds was retired under the Lead + Custom Roles model (migration 0116). Preserve the exact persisted Session settings mutation and cold-restart verification using settings.lead.speed.',
+                    replacementAssertions: [
+                      "expect(restored.sessions[0]?.settings.lead.speed).toBe('fast')",
+                    ],
+                  },
+                ]
+              : []),
+          ],
+        }
+      : {}),
+    ...(file === 'default-session-settings.spec.ts' &&
+    title === 'saves first-use defaults and reopens the singleton from Settings'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 14,
+              reason:
+                'Module 1 Default Session Settings onboarding step heading updated from Set your collaboration defaults to Set your default session.',
+              replacementAssertions: [
+                "expect(window.getByRole('heading', { name: 'Set your default session' })).toBeVisible()",
+              ],
+            },
+            {
+              originalLine: 31,
+              reason:
+                'Module 1 replaces the Lead Agent radio buttons with a Lead Agent CLI combobox supporting all 3 CLIs while preserving Codex Lead selection across cold restart.',
+              replacementAssertions: [
+                "expect(window.getByRole('combobox', { name: 'Lead Agent CLI' })).toHaveValue('codex')",
+              ],
+            },
+            {
+              originalLine: 32,
+              reason:
+                'Module 1 retires fixed numeric Plan reviews / Repair attempts spinbuttons in favor of Lead + Chief Advisor role defaults. Preserve verifying the persisted Chief Advisor role alongside unchanged-default save disabling and cursor obligations.',
+              replacementAssertions: [
+                "expect(window.getByRole('list', { name: 'Configured roles' })).toContainText('Chief Advisor')",
+              ],
+            },
+          ],
         }
       : {}),
     ...(file === 'workspace-shell.spec.ts' && title.startsWith('resizes and collapses')
@@ -491,10 +583,10 @@ function journey(
             {
               originalLine: 39,
               reason:
-                'The existing ProjectNavigation exposes Rename Project plus the Project name as its accessible action label. Retain the original visible Project obligation and additionally require its exact displayed name; no layout or focus assertion is waived.',
+                'ProjectNavigation exposes Collapse Project plus the Project name as its unified row button. Retain the original visible Project obligation and additionally require its exact displayed name; no layout or focus assertion is waived.',
               replacementAssertions: [
-                "expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toBeVisible()",
-                "expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toHaveText('layout-project')",
+                "expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toBeVisible()",
+                "expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toHaveText('layout-project')",
               ],
             },
           ],
@@ -539,11 +631,29 @@ function journey(
                   {
                     originalLine: 19,
                     reason:
-                      'The existing addProject helper retains its exact owner and checks the named Rename Project action plus the complete displayed Project name. Both selected-Project Session ownership assertions remain unchanged.',
+                      'The existing addProject helper retains its exact owner and checks the unified Collapse Project row button plus the complete displayed Project name. Both selected-Project Session ownership assertions remain unchanged.',
                     replacementAssertions: [
-                      "expect(window.getByRole('button', { name: `Rename Project ${name}`, exact: true })).toBeVisible()",
-                      "expect(window.getByRole('button', { name: `Rename Project ${name}`, exact: true })).toHaveText(name)",
+                      "expect(window.getByRole('button', { name: `Collapse Project ${name}`, exact: true })).toBeVisible()",
+                      "expect(window.getByRole('button', { name: `Collapse Project ${name}`, exact: true })).toHaveText(name)",
                     ],
+                  },
+                ]
+              : []),
+            ...(file === 'project-catalog.spec.ts'
+              ? [
+                  {
+                    originalLine: 43,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve icon size verification on the Project actions trigger.',
+                    replacementAssertions: [
+                      "expect(projectMenuTrigger.locator('svg')).toHaveCSS('width', '16px')",
+                    ],
+                  },
+                  {
+                    originalLine: 45,
+                    reason:
+                      'Archive Project moved into the Project actions menu under the accepted two-icon sidebar hover tray. Preserve keyboard focus verification on the Project actions trigger before opening the menu and archiving.',
+                    replacementAssertions: ['expect(projectMenuTrigger).toBeFocused()'],
                   },
                 ]
               : []),
@@ -565,10 +675,26 @@ function journey(
             {
               originalLine: 39,
               reason:
-                'The accepted Project name control now exposes its rename action in its accessible name. The same Project must remain visible with the exact original display text.',
+                'The accepted Project row unifies expand/collapse and display text into one button. The same Project must remain visible with the exact original display text.',
               replacementAssertions: [
-                `expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toBeVisible()`,
-                `expect(window.getByRole('button', { name: 'Rename Project layout-project', exact: true })).toHaveText('layout-project')`,
+                `expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toBeVisible()`,
+                `expect(window.getByRole('button', { name: 'Collapse Project layout-project', exact: true })).toHaveText('layout-project')`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'workspace-shell.spec.ts' &&
+    title === 'keeps Project navigation left of the workspace at the minimum supported width'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 134,
+              reason:
+                'The accepted floating porcelain sheet layout applies --pact-sheet-gap (8px) left inset to the workspace when navigation collapses. Preserve exact sheet-gap value and collapsed workspace-left alignment; navigation x=0, zero separator width, zero root scroll, and reopen overflow obligations remain unchanged.',
+              replacementAssertions: [
+                'expect(collapsed.sheetGap).toBe(8)',
+                'expect(collapsed.workspace[0]).toBeCloseTo(collapsed.sheetGap, 0)',
               ],
             },
           ],
@@ -593,6 +719,191 @@ function journey(
                 }
               })
             ).toEqual({ codex: true, claude: true, unique: true })`,
+              ],
+            },
+            {
+              originalLine: 125,
+              reason:
+                'Module 1 retires @all dual-agent broadcast and raw @agent mentions. sendAll now asserts @all is rejected with draft preserved, then explicitly routes to Lead and @advisor while retaining literal mention token verification before Send.',
+              replacementAssertions: [
+                `expect(window.getByText(/@all has been retired\\./u)).toBeVisible()`,
+                `expect.poll(() => composer.textContent()).toBe('@advisor ')`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'agent-handoff.spec.ts' &&
+    title ===
+      'a failed candidate check offers one confirmed creation and never dispatches the old task'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 583,
+              reason:
+                'The background recovery card combines its warnings in one paragraph and says A previous attempt instead of The previous attempt. Preserve the visible warning that a candidate may already exist; all confirmation, native creation count, old-task non-replay and cold-recovery assertions remain unchanged.',
+              replacementAssertions: [
+                `expect(card.getByText('A previous attempt may have created a session.')).toBeVisible()`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'agent-handoff.spec.ts' &&
+    title === 'supplies every intervening peer question and answer to the next Agent'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 209,
+              reason:
+                'Module 1 Role-first ContextReceipt uses neutral vendor-free phrasing ("Included N earlier messages"). Preserve verifying that all 4 intervening messages were included.',
+              replacementAssertions: [
+                `expect(window.getByText('Included 4 earlier messages')).toBeVisible()`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'session-fork.spec.ts' &&
+    title ===
+      'a committed fork survives startup with sidebar error, readable history and a locked Composer'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 346,
+              reason:
+                'Module 1 Lead-only Fork forks only the Lead agent (read-only @advisor is ephemeral_cold with no persistent thread to fork). Preserve verifying Finish fork setup recovery action on the Lead side and full locked-Composer/error-state invariants.',
+              replacementAssertions: [
+                `expect(page.getByRole('button', { name: 'Finish fork setup', exact: true })).toHaveCount(1)`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'session-fork.spec.ts' &&
+    title ===
+      'full Fork UI initializes both providers without a model turn and resolves custom-fixture-one[1m]'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 398,
+              reason:
+                'Module 1 Lead-only Fork forks only the Lead agent (Claude in seedNativeSource) without forking ephemeral_cold @advisor (Codex), so Codex performs 0 thread/fork calls while Claude Lead forks with 0 model turns.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork')).toHaveLength(0)`,
+              ],
+            },
+            {
+              originalLine: 428,
+              reason:
+                'Continuing the forked branch sends directly to the forked Lead agent (Claude), so the Lead fixture reply appears only in the forked session.',
+              replacementAssertions: [
+                `expect(page.getByText('Claude fixture response.', { exact: true })).toBeVisible()`,
+              ],
+            },
+            {
+              originalLine: 429,
+              reason: 'Continuing the forked branch runs 1 turn on the forked Lead agent (Claude).',
+              replacementAssertions: [`expect((await fixture.readClaudeFacts()).count).toBe(1)`],
+            },
+            {
+              originalLine: 431,
+              reason:
+                'Switching back to the source session confirms the forked branch Lead reply does not leak into the source session.',
+              replacementAssertions: [
+                `expect(page.getByText('Claude fixture response.', { exact: true })).toHaveCount(0)`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'session-fork.spec.ts' &&
+    title ===
+      'failed initialization closes the create dialog and restart recovers the same candidate once'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 464,
+              reason:
+                'Module 1 Lead-only Fork forks only the Lead agent (Claude), so the recovery card displays Needs confirmation for Claude rather than a second Ready side.',
+              replacementAssertions: [`expect(recovery).toContainText('Needs confirmation')`],
+            },
+            {
+              originalLine: 470,
+              reason:
+                'SessionFork action buttons renamed from Check original candidate / Continue initialization to Check status / Complete setup while preserving candidate reuse and settings read count.',
+              replacementAssertions: [
+                `expect(recovery.getByRole('button', { name: 'Complete setup', exact: true })).toBeEnabled()`,
+              ],
+            },
+            {
+              originalLine: 494,
+              reason:
+                'Module 1 Lead-only Fork does not fork ephemeral_cold @advisor (Codex), so Codex performs 0 thread/fork calls.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork')).toHaveLength(0)`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'native-input-return.spec.ts' && title.endsWith('new draft empty')
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 124,
+              reason:
+                'Module 1 retires raw @agent mentions (@codex) and uses persistent writable custom roles (@worker backed by Codex) for explicit non-Lead persistent targeting. Preserve exact restored Composer content, route ({ type: "agent", agentId: "codex" }), Comments, and zero-dispatch obligations.',
+              replacementAssertions: [
+                `expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')`,
+              ],
+            },
+            {
+              originalLine: 163,
+              reason:
+                'Module 1 retires raw @codex mentions in favor of persistent writable custom role @worker (backed by Codex). Preserve exact cold-restart restoration of the frozen input in the Composer.',
+              replacementAssertions: [
+                `expect.poll(() => composer.textContent()).toBe('@worker Previous rejected request')`,
+              ],
+            },
+            {
+              originalLine: 188,
+              reason:
+                'Module 1 retires raw @codex mentions in favor of persistent writable custom role @worker (backed by Codex). Preserve exact hidden original user message content in SQLite.',
+              replacementAssertions: [
+                `expect(original?.content).toBe('@worker Previous rejected request')`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'conversation-visibility.spec.ts' &&
+    title ===
+      'Settings and minimization pause progress without losing reading position or Selection'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 92,
+              reason:
+                'Calm Work Log replaces the legacy "Working · 1 step" pill with the single-entry bottom LiveActivityBar toggle ([data-pact-live-activity-toggle]), which renders only once live activity arrives; preserve the exact live-activity-arrived visibility obligation.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible()`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'conversation-interest-performance.spec.ts' &&
+    title ===
+      'suppresses inactive Session progress upstream while retaining completion, unread and latest content'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 162,
+              reason:
+                'Calm Work Log replaces the legacy "Working · N steps" button inside the active reply with the single-entry bottom LiveActivityBar toggle ([data-pact-live-activity-toggle]); preserve active-reply live activity visibility upon returning to the streaming Session.',
+              replacementAssertions: [
+                `expect(activeReply.locator('[data-pact-live-activity-toggle]')).toBeVisible()`,
               ],
             },
           ],

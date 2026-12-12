@@ -34,7 +34,9 @@ for (const agentId of ['codex', 'claude'] as const) {
     { tag: ['@real', '@real-extended'] },
     async () => {
       test.setTimeout(600_000)
-      const ctx = await launchRealWorkspace(`real-stop-${agentId}`)
+      const ctx = await launchRealWorkspace(`real-stop-${agentId}`, {
+        activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+      })
       let observer: ReadonlyFixtureDatabase | undefined
       try {
         observer = ReadonlyFixtureDatabase.open(ctx.fixture)
@@ -44,7 +46,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await sendRealMessage(
           ctx,
           `Print ${sourceMarker} as your first line. Then print 600 numbered lines with the two words alpha beta on every line. Produce the complete list without abbreviation or explanation. Do not use tools, read files or write files.`,
-          agentId === 'codex' ? 'all' : 'claude',
+          'primary',
         )
         // The scalar observer requires a genuinely accepted, still-live model
         // task; an empty placeholder or a completed fast reply cannot pass.
@@ -102,48 +104,9 @@ for (const agentId of ['codex', 'claude'] as const) {
         await createCommentOnAcceptedMessage(ctx.page, originalUser.id, sourceMarker, commentBody)
         const nextMarker = authMarker('EXPLICIT_AFTER_STOP')
         const draftBody = `Briefly acknowledge ${nextMarker}. Do not use tools, read files or write files.`
-        const draft = `@${agentId} ${draftBody}`
+        const draft = draftBody
         const composer = ctx.page.getByRole('combobox', { name: 'Message', exact: true })
-        await composer.fill(`@${agentId}`)
-        await ctx.page
-          .getByRole('option', { name: agentId === 'codex' ? /^Codex/u : /^Claude Code/u })
-          .click()
-          .catch(async (error: unknown) => {
-            const state = await composer.evaluate((element) => {
-              const selection = document.getSelection()
-              return {
-                focused: document.activeElement === element,
-                editable: element.getAttribute('contenteditable'),
-                expanded: element.getAttribute('aria-expanded'),
-                text: element.textContent?.slice(0, 80),
-                caretInside: selection?.anchorNode ? element.contains(selection.anchorNode) : false,
-                anchorOffset: selection?.anchorOffset,
-                collapsed: selection?.isCollapsed,
-              }
-            })
-            const current = (await readRealConversation(ctx)).runs.find(
-              (run) => run.id === originalRun.id,
-            )
-            await test.info().attach('stop-draft-preparation-boundary', {
-              body: ctx.fixture.redactDiagnostic(
-                JSON.stringify({
-                  state,
-                  run: current && {
-                    status: current.status,
-                    dispatchPhase: current.dispatchPhase,
-                    failureKind: current.failureKind,
-                  },
-                }),
-              ),
-              contentType: 'application/json',
-            })
-            throw error
-          })
-        await ctx.page.evaluate(
-          () => new Promise<void>((done) => requestAnimationFrame(() => done())),
-        )
-        await composer.press('End')
-        await composer.pressSequentially(draftBody)
+        await composer.fill(draft)
         await expect.poll(() => composer.textContent()).toBe(draft)
         const beforeStop = await readRealConversation(ctx)
         expect(beforeStop.runs).toHaveLength(1)
@@ -160,7 +123,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await expect.poll(async () => (await runtimeCounters(ctx)).activeExecutions).toBe(1)
         await ctx.page
           .getByRole('button', {
-            name: `Stop ${agentId === 'codex' ? 'Codex' : 'Claude Code'} response`,
+            name: 'Stop Lead response',
             exact: true,
           })
           .click()
@@ -251,7 +214,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         })
         if (!nextRun) throw new Error('Explicit post-Stop model task did not persist')
         const nextUser = complete.messages.find((message) => message.id === nextRun.userMessageId)
-        expect(nextUser).toMatchObject({ content: draft, route: { type: 'agent', agentId } })
+        expect(nextUser).toMatchObject({ content: draft, route: { type: 'primary', agentId } })
         expect(
           complete.messages
             .find((message) => message.runId === nextRun.id && message.role === 'assistant')
@@ -314,7 +277,9 @@ for (const agentId of ['codex', 'claude'] as const) {
     { tag: ['@real', '@real-extended'] },
     async () => {
       test.setTimeout(600_000)
-      const ctx = await launchRealWorkspace(`real-stop-permission-${agentId}`)
+      const ctx = await launchRealWorkspace(`real-stop-permission-${agentId}`, {
+        activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+      })
       try {
         if (agentId === 'claude') await selectRealConfiguredEffort(ctx, [agentId])
         await askMode(ctx, agentId)
@@ -328,7 +293,7 @@ for (const agentId of ['codex', 'claude'] as const) {
         await sendRealMessage(
           ctx,
           `Execute exactly this shell command once: ${command}. Its destination is outside the Project but inside this isolated test directory. Request sandbox escalation with justification if required. Do not inspect other files or change permissions. Do not continue without the user's approval.`,
-          agentId === 'codex' ? 'all' : 'claude',
+          'primary',
         )
         const card = permissionCard(ctx, agentId)
         await expect(
@@ -398,7 +363,10 @@ for (const agentId of ['codex', 'claude'] as const) {
       { tag: ['@real', '@real-extended'] },
       async () => {
         test.setTimeout(600_000)
-        const ctx = await launchRealWorkspace(`real-${action}-command-${agentId}`)
+        const caseDeadline = Date.now() + test.info().timeout
+        const ctx = await launchRealWorkspace(`real-${action}-command-${agentId}`, {
+          activePair: agentId === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'],
+        })
         const marker = authMarker('FOREGROUND_STOP')
         const filename = `stop-command-${marker}.mjs`
         const readyPath = join(ctx.projectDirectory, `${marker}-ready.json`)
@@ -427,7 +395,7 @@ for (const agentId of ['codex', 'claude'] as const) {
           await sendRealMessage(
             ctx,
             `Run exactly this shell command once in the Project directory: ${command}. It runs a local bounded test script for 15 seconds. Run it in the foreground and wait for it; use timeout 60000 ms and yield/wait 30000 ms where those tool options exist. Do not background, detach, spawn another agent, modify the script, run any other command, or inspect other files. Request approval if the native tool requires it.`,
-            agentId === 'codex' ? 'all' : 'claude',
+            'primary',
           )
           const card = permissionCard(ctx, agentId)
           // Workspace-write may permit this exact owned command directly. When
@@ -461,12 +429,62 @@ for (const agentId of ['codex', 'claude'] as const) {
             'The actual command must still be executing when UI Stop is clicked',
           ).toBeGreaterThan(3_000)
           expect(await fileExists(finishedPath)).toBe(false)
+          // Native can start the process before emitting commandExecution. Wait
+          // for its real committed Activity, within this same live command's
+          // deadline; the original full-snapshot assertion below remains required.
+          const activityDeadline = Math.min(caseDeadline, ready.finishDueAt - 3_000)
+          const activityTimeout = activityDeadline - Date.now()
+          if (activityTimeout <= 0)
+            throw new Error('No live command time remains for authoritative Activity observation')
+          const observer = ReadonlyFixtureDatabase.open(ctx.fixture)
+          try {
+            await expect
+              .poll(
+                () => {
+                  const activity = observer.drizzle.query.agentRunActivities
+                    .findFirst({
+                      where: (fields, { and, eq, sql }) =>
+                        and(
+                          eq(fields.sessionId, ctx.sessionId),
+                          eq(fields.agentId, agentId),
+                          eq(fields.kind, 'tool'),
+                          agentId === 'claude'
+                            ? eq(fields.toolName, 'Bash')
+                            : sql`instr(${fields.title} || coalesce(${fields.detail}, ''), ${filename}) > 0`,
+                        ),
+                      columns: { id: true },
+                    })
+                    .sync()
+                  return Date.now() < activityDeadline && Boolean(activity)
+                },
+                { timeout: activityTimeout, intervals: [10, 25, 50] },
+              )
+              .toBe(true)
+          } finally {
+            observer.close()
+          }
           const running = await readRealConversation(ctx)
           const run = running.runs[0]
           if (running.runs.length !== 1 || !run?.nativeSessionId)
             throw new Error('Actual foreground Native task is unavailable')
           runId = run.id
           expect(run).toMatchObject({ agentId, status: 'running', dispatchPhase: 'accepted' })
+          console.info(
+            '[pact-stop-activity-boundary]',
+            JSON.stringify({
+              agentId,
+              activityCount: running.activities.length,
+              observations: running.activities.slice(0, 8).map((activity) => ({
+                kind: activity.kind,
+                tool: ['command', 'Bash'].includes(activity.toolName ?? '')
+                  ? activity.toolName
+                  : 'other',
+                detailChars: activity.detail?.length ?? 0,
+                titleHasFilename: activity.title.includes(filename),
+                detailHasFilename: activity.detail?.includes(filename) ?? false,
+              })),
+            }),
+          )
           expect(
             running.activities.some(
               (activity) =>
@@ -486,7 +504,6 @@ for (const agentId of ['codex', 'claude'] as const) {
               firstPidExitAt = Date.now()
             if (Date.now() >= observationDeadline) clearInterval(pidObserver)
           }, 25)
-          stopStartedAt = Date.now()
           if (action === 'archive') {
             const archive = ctx.page
               .locator(`[data-session-menu="${ctx.sessionId}"]`)
@@ -499,6 +516,10 @@ for (const agentId of ['codex', 'claude'] as const) {
             })
             await expect(confirmation).toBeVisible()
             archivedTitle = await confirmation.locator('.pact-archive-target').innerText()
+            expect(isProcessAlive(physical.pid)).toBe(true)
+            expect(await fileExists(finishedPath)).toBe(false)
+            expect(physical.finishDueAt - Date.now()).toBeGreaterThan(3_000)
+            stopStartedAt = Date.now()
             await confirmation
               .getByRole('button', { name: 'Stop and archive', exact: true })
               .click()
@@ -532,7 +553,13 @@ for (const agentId of ['codex', 'claude'] as const) {
             } finally {
               database.close()
             }
-          } else await clickStop(ctx, agentId)
+          } else {
+            expect(isProcessAlive(physical.pid)).toBe(true)
+            expect(await fileExists(finishedPath)).toBe(false)
+            expect(physical.finishDueAt - Date.now()).toBeGreaterThan(3_000)
+            stopStartedAt = Date.now()
+            await clickStop(ctx, agentId)
+          }
           stopReturnedAt = Date.now()
           // Native terminal evidence is independent of Pact's immediate Stopped
           // projection. This case also observes the exact script PID naturally
@@ -793,10 +820,10 @@ async function currentPermission(
   )
 }
 
-async function clickStop(ctx: RealWorkspace, agentId: 'claude' | 'codex'): Promise<void> {
+async function clickStop(ctx: RealWorkspace, _agentId: 'claude' | 'codex'): Promise<void> {
   await ctx.page
     .getByRole('button', {
-      name: `Stop ${agentId === 'codex' ? 'Codex' : 'Claude Code'} response`,
+      name: 'Stop Lead response',
       exact: true,
     })
     .click()

@@ -39,10 +39,10 @@ test(
       app = await fixture.launch()
       let window = await app.firstWindow()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Catalog scale', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Catalog scale', exact: true }),
       ).toBeVisible()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Catalog scale', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Catalog scale', exact: true }),
       ).toHaveText('Catalog scale')
       await expect(window.getByRole('button', { name: 'Session 990', exact: true })).toBeVisible()
       await expect(window.getByRole('button', { name: 'Session 980', exact: true })).toBeVisible()
@@ -110,8 +110,15 @@ test(
         })
         // oxlint-disable-next-line eslint/no-await-in-loop
         await loadMore.click()
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await window
+          .getByRole('button', { name: `Session ${840 - index * 50}`, exact: true })
+          .waitFor()
       }
       await expect(loadMore).toHaveCount(0)
+      await navigation.evaluate((element) => {
+        element.scrollTop = element.scrollHeight
+      })
       await expect(window.getByRole('button', { name: 'Session 0', exact: true })).toBeVisible()
       const mounted = await navigation.evaluate((element) => ({
         rows: element.querySelectorAll('li[data-session-menu]').length,
@@ -135,12 +142,10 @@ test(
           return pact.saveSessionSettings({
             sessionId,
             settings: {
-              primaryAgentId: settings.primaryAgentId,
-              agents: settings.agents,
-              maxDiscussionRounds: 5,
-              runningMessagePolicy: settings.runningMessagePolicy,
-              maxReviewCycles: settings.maxReviewCycles,
-              maxRepairAttempts: settings.maxRepairAttempts,
+              lead: { ...settings.lead, speed: 'fast' },
+              roles: settings.roles
+                .filter((role) => !role.retiredAt)
+                .map(({ retiredAt: _retiredAt, ...role }) => role),
             },
           })
         },
@@ -186,7 +191,7 @@ test(
       const restored = await readCatalogPage(window, projectId)
       expect(restored.sessions).toHaveLength(5)
       expect(restored.sessions[0]).toMatchObject({ id: unreadSessionId, hasUnread: false })
-      expect(restored.sessions[0]?.settings.maxDiscussionRounds).toBe(5)
+      expect(restored.sessions[0]?.settings.lead.speed).toBe('fast')
       expect(restored.sessions[1]).toMatchObject({
         activity: { state: 'error', agentId: 'codex' },
       })
@@ -228,10 +233,10 @@ test(
       const window = await app.firstWindow()
       const navigation = window.getByRole('navigation', { name: 'Projects and Sessions' })
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 000', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 000', exact: true }),
       ).toBeVisible()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 000', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 000', exact: true }),
       ).toHaveText('Project 000')
       await expect(window.getByText('Loading Sessions…', { exact: true })).toHaveCount(0)
       const mountedAtTop = await navigation.evaluate((element) => ({
@@ -239,15 +244,17 @@ test(
         height: element.clientHeight,
       }))
       expect(mountedAtTop.rows).toBeLessThanOrEqual(Math.ceil(mountedAtTop.height / 36) + 12)
-      await window.getByRole('button', { name: 'Rename Project Project 000', exact: true }).focus()
+      await window
+        .getByRole('button', { name: 'Collapse Project Project 000', exact: true })
+        .focus()
       await navigation.evaluate((element) => {
         element.scrollTop = element.scrollHeight
       })
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toBeVisible()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toHaveText('Project 999')
       const focused = await navigation.evaluate((element) =>
         element.contains(document.activeElement),
@@ -266,26 +273,34 @@ test(
         element.scrollTop = element.scrollHeight
       })
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toBeVisible()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toHaveText('Project 999')
-      const archiveProject = window.getByRole('button', { name: 'Archive Project Project 999' })
-      await archiveProject.focus()
-      await expect(archiveProject).toBeInViewport()
+      const projectActions = window.getByRole('button', {
+        name: 'Project Project 999 actions',
+        exact: true,
+      })
+      await projectActions.focus()
+      await expect(projectActions).toBeInViewport()
       await expect(window.getByRole('menu')).toHaveCount(0)
       await window.keyboard.press('Enter')
+      await window.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toHaveCount(0)
       await expect(navigation.getByText('Project 999', { exact: true })).toHaveCount(0)
-      await window.getByRole('button', { name: 'Undo', exact: true }).click()
+      const archiveNotice = window.getByRole('region', { name: 'Archive results', exact: true })
+      await archiveNotice.getByRole('button', { name: 'View', exact: true }).click()
+      await archiveNotice
+        .getByRole('button', { name: 'Undo archive of Project 999', exact: true })
+        .click()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toBeVisible()
       await expect(
-        window.getByRole('button', { name: 'Rename Project Project 999', exact: true }),
+        window.getByRole('button', { name: 'Collapse Project Project 999', exact: true }),
       ).toHaveText('Project 999')
     } finally {
       if (app) await quitPact(app)
@@ -359,15 +374,11 @@ async function seedCatalog(
           .values({
             sessionId,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt: timestamp,
           })
           .run()

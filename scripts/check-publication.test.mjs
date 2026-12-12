@@ -27,11 +27,17 @@ await test('private inputs and historical documents fail even if forcibly staged
     'docs/testing.md',
     'tests/e2e/env/codex/auth.json',
     '.gitleaksignore',
+    '.env',
+    'packages/remote-relay/.env',
+    'packages/remote-relay/.env.local',
   ]) {
     const files = publicFiles()
     files.set(path, Buffer.from('not a real secret'))
     assert.ok(publicationProblems(files).some((problem) => problem.startsWith(path)))
   }
+  const withTemplate = publicFiles()
+  withTemplate.set('packages/remote-relay/.env.example', Buffer.from('RELAY_DOMAIN=example.com\n'))
+  assert.deepEqual(publicationProblems(withTemplate), [])
 })
 
 await test('a missing specification, untranslated text or link to deleted plans blocks publication', () => {

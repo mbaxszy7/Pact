@@ -1,6 +1,11 @@
 import { z } from 'zod'
 
-import { pactSkillSchema, type PactSkill } from './collaboration.js'
+import { PACT_SKILLS, pactSkillSchema, type PactSkill } from './collaboration.js'
+import { isReservedRoleSlug, MAX_PARALLEL_READ_ONLY_FANOUT, ROLE_SLUG_PATTERN } from './roles.js'
+
+export const PACT_COMPOSER_SKILLS = [...PACT_SKILLS, 'btw'] as const
+export type PactComposerSkill = (typeof PACT_COMPOSER_SKILLS)[number]
+export const pactComposerSkillSchema = z.enum(PACT_COMPOSER_SKILLS)
 
 export const SKILL_CATALOG_ITEMS = 4_096
 export const SKILL_CATALOG_BYTES = 1_024 * 1_024
@@ -9,7 +14,7 @@ export const SKILL_PAGE_BYTES = 64 * 1_024
 export const SKILL_INVOCATION_BYTES = 64 * 1_024
 export const SKILL_ITEM_BYTES = 8 * 1_024
 
-const agentSchema = z.enum(['claude', 'codex'])
+const agentSchema = z.enum(['claude', 'codex', 'agy'])
 const nameSchema = z
   .string()
   .min(1)
@@ -181,23 +186,33 @@ export interface FrozenSkillInvocation {
   bindings: SkillBinding[]
 }
 
-type AgentRoute = { type: 'agent'; agentId: 'claude' | 'codex' } | { type: 'all' }
+type AgentRoute = { type: 'agent'; agentId: 'claude' | 'codex' | 'agy' } | { type: 'all' }
 export interface ComposerCommandPrefix {
   pact?: PactSkill
+  btw?: { start: number; end: number }
   route?: AgentRoute
+  roleSlug?: string
+  /** Up to 3 distinct leading `@<role_slug>` targets for direct read-only parallel fan-out. */
+  roleSlugs?: string[]
   skills: Array<{ name: string; start: number; end: number }>
   argumentsStart: number
   error?: string
 }
 
 /** Only the leading command area is syntax. History and quoted context never enter this parser. */
+export const RETIRED_ALL_MENTION_ERROR =
+  '@all has been retired. Send directly to the Lead Agent or mention a configured @role.'
+
+export const RETIRED_AGENT_MENTION_ERROR =
+  '@claude, @codex, and @agy have been retired. Mention a configured @role (for example @advisor) or send directly to the Lead Agent.'
+
 export function parseComposerCommandPrefix(
   content: string,
   selections: readonly Pick<SkillSelection, 'name' | 'start' | 'end'>[] = [],
 ): ComposerCommandPrefix {
   const result: ComposerCommandPrefix = { skills: [], argumentsStart: 0 }
   if (selections.length > SKILL_CATALOG_ITEMS || !fits(selections, SKILL_INVOCATION_BYTES))
-    return { ...result, error: 'The Skill command area exceeds its capacity.' }
+    return { ...result, error: 'Too many skills selected at once (over capacity).' }
   const atoms = new Map<number, Pick<SkillSelection, 'name' | 'start' | 'end'>>()
   let previousEnd = 0
   for (const entry of selections.toSorted((a, b) => a.start - b.start)) {
@@ -210,7 +225,7 @@ export function parseComposerCommandPrefix(
       !nameSchema.safeParse(entry.name).success ||
       content.slice(entry.start, entry.end) !== `/${entry.name}`
     )
-      return { ...result, error: 'The selected Skill token changed. Select it again.' }
+      return { ...result, error: 'The selected skill command changed. Select it again.' }
     atoms.set(entry.start, entry)
     previousEnd = entry.end
   }
@@ -221,7 +236,7 @@ export function parseComposerCommandPrefix(
     const atom = atoms.get(offset)
     if (atom) {
       if (result.skills.length >= SKILL_CATALOG_ITEMS) {
-        result.error = 'The Skill command area exceeds its capacity.'
+        result.error = 'Too many skills selected at once (over capacity).'
         break
       }
       result.skills.push({ name: atom.name, start: atom.start, end: atom.end })
@@ -231,21 +246,82 @@ export function parseComposerCommandPrefix(
       if (offset < content.length && !/\s/u.test(content[offset]!) && !atoms.has(offset)) break
       continue
     }
-    const token = /^(?:@(claude|codex|all)|\/([\p{L}\p{N}_.:-]+))(?=\s|$)/iu.exec(
+    const unsupportedGemini = /^@gemini(?=\s|$)/iu.exec(content.slice(offset))
+    if (unsupportedGemini) {
+      result.error = RETIRED_AGENT_MENTION_ERROR
+      break
+    }
+    const token = /^(?:@([a-z0-9][a-z0-9-]{0,31})|\/([\p{L}\p{N}_.:-]+))(?=\s|$)/iu.exec(
       content.slice(offset),
     )
     if (!token) break
     const pact = pactSkillSchema.safeParse(token[2])
     if (token[1]) {
-      if (result.route) {
-        result.error = 'Choose one target Agent for this message.'
+      const target = token[1].toLowerCase()
+      if (target === 'all') {
+        result.error = RETIRED_ALL_MENTION_ERROR
         break
       }
-      const target = token[1].toLowerCase()
-      result.route =
-        target === 'all'
-          ? { type: 'all' }
-          : { type: 'agent', agentId: target === 'claude' ? 'claude' : 'codex' }
+      if (target === 'claude' || target === 'codex' || target === 'agy') {
+        result.error = RETIRED_AGENT_MENTION_ERROR
+        break
+      }
+      if (isReservedRoleSlug(target) || !ROLE_SLUG_PATTERN.test(target)) {
+        break
+      }
+      if (result.route) {
+        result.error = 'Choose one target role for this message.'
+        break
+      }
+      if (result.roleSlug) {
+        if (result.pact || result.btw) {
+          result.error = 'Choose one target role for this message.'
+          break
+        }
+        const existing = result.roleSlugs ?? [result.roleSlug]
+        if (existing.includes(target)) {
+          result.error = 'Mention each target role only once.'
+          break
+        }
+        if (existing.length >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+          result.error = `Mention at most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only roles in parallel.`
+          break
+        }
+        result.roleSlugs = [...existing, target]
+      } else {
+        result.roleSlug = target
+        result.roleSlugs = [target]
+      }
+    } else if (token[2]?.toLowerCase() === 'build') {
+      result.error =
+        '/build has been retired. Send your request directly to the Lead Agent, or use /plan or /review.'
+      break
+    } else if (token[2] === 'btw') {
+      if (result.pact || result.btw) {
+        result.error = 'Choose one Pact Skill for this task.'
+        break
+      }
+      result.btw = { start: offset, end: offset + token[0].length }
+      offset += token[0].length
+      const afterBtw = content.slice(offset)
+      if (/^\s*@all(?=\s|$)/iu.test(afterBtw)) {
+        result.error = RETIRED_ALL_MENTION_ERROR
+      } else if (/^\s*@(?:claude|codex|agy|gemini)(?=\s|$)/iu.test(afterBtw)) {
+        result.error = RETIRED_AGENT_MENTION_ERROR
+      } else {
+        const btwRole = /^\s*@([a-z0-9][a-z0-9-]{0,31})(?=\s|$)/iu.exec(afterBtw)
+        if (btwRole?.[1]) {
+          const slug = btwRole[1].toLowerCase()
+          if (!isReservedRoleSlug(slug) && ROLE_SLUG_PATTERN.test(slug)) {
+            if (result.roleSlug) {
+              result.error = 'Choose one target role for this message.'
+            } else {
+              result.roleSlug = slug
+            }
+          }
+        }
+      }
+      break
     } else if (pact.success) {
       if (result.pact) {
         result.error = 'Choose one Pact Skill for this task.'
@@ -261,6 +337,12 @@ export function parseComposerCommandPrefix(
     }
     offset += token[0].length
   }
+  if (
+    (result.pact || result.btw || result.skills.length > 0 || selections.length > 0) &&
+    result.roleSlugs &&
+    result.roleSlugs.length > 1
+  )
+    result.error = 'Choose one target role for this message.'
   if (result.pact && (result.skills.length || selections.length))
     result.error = 'Use a Pact Skill or native Skills in one request, not both.'
   if (result.pact && result.route?.type === 'all')
@@ -277,9 +359,38 @@ export function skillArguments(content: string, selections: SkillSelection[]): s
     offset = prefix.argumentsStart
   for (const entry of ranges.toSorted((a, b) => a.start - b.start)) {
     if (entry.start < offset || content.slice(entry.start, entry.end) !== `/${entry.name}`)
-      throw new Error('The selected Skill token changed. Select it again.')
+      throw new Error('The selected skill command changed. Select it again.')
     result += content.slice(offset, entry.start)
     offset = entry.end
   }
   return (result + content.slice(offset)).trim()
+}
+
+/** Rejects residual Pact/agent directives left after stripping a leading `@Main` target. */
+export function validateSideChatMainSyncContent(
+  content: string,
+  selections: readonly Pick<SkillSelection, 'name' | 'start' | 'end'>[] = [],
+): { ok: true } | { ok: false; message: string } {
+  const prefix = parseComposerCommandPrefix(content, selections)
+  if (prefix.error) return { ok: false, message: prefix.error }
+  if (prefix.btw) {
+    return {
+      ok: false,
+      message: '/btw opens a side chat instead of sending a regular message.',
+    }
+  }
+  if (prefix.pact) {
+    return {
+      ok: false,
+      message: 'Pact commands (/plan, /review) can only be used directly in the main chat.',
+    }
+  }
+  if (prefix.route || prefix.roleSlug) {
+    return {
+      ok: false,
+      message:
+        'Remove @role or retired agent mentions after @Main before sending to the main chat.',
+    }
+  }
+  return { ok: true }
 }

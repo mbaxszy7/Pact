@@ -1,12 +1,13 @@
 import { expect } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { IPC_TRAFFIC_UNIT } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -73,12 +74,8 @@ test(
         database.sessionRepository.create(
           { id: sessionId, projectId, title: 'IPC worker fixture', createdAt },
           {
-            primaryAgentId: 'codex',
-            agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-            maxDiscussionRounds: 3,
-            runningMessagePolicy: 'next_round',
-            maxReviewCycles: 2,
-            maxRepairAttempts: 2,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         const started = database.conversationRepository.beginRun({
@@ -146,7 +143,7 @@ test(
         })
         expect(during.ok).toBe(true)
         if (!during.ok) throw new Error('Missing measured health.')
-        expect(during.value.ipcTraffic?.owners).toHaveLength(9)
+        expect(during.value.ipcTraffic?.owners).toHaveLength(11)
         const monaco = during.value.ipcTraffic?.owners.find(
           (owner) => owner.owner === 'renderer-monaco',
         )
@@ -185,14 +182,13 @@ test(
         expect(afterMonaco?.counters.every((row) => row.business.messages > 0)).toBe(true)
         const root = await stat(directory, { bigint: true })
         const input = {
-          operation: 'capture' as const,
+          operation: 'preview' as const,
           rootPath: directory,
           rootDevice: root.dev.toString(),
           rootInode: root.ino.toString(),
           directories: [],
           name: 'fixture.json',
-          auxiliaryPath: join(fixture.directory, 'captured.json'),
-          maximumBytes: 1024,
+          deadlineAt: Date.now() + 5_000,
         }
         const actual = await app.evaluate(
           async (_electron, args) => {
@@ -255,8 +251,8 @@ test(
           existed: true,
           hash: expectedHash,
           bytes: Buffer.byteLength(text),
+          preview: { content: text },
         })
-        expect(await readFile(input.auxiliaryPath, 'utf8')).toBe(text)
         expect(actual.traffic).toMatchObject({
           complete: true,
           activeTransports: 0,

@@ -4,7 +4,8 @@ import { isAbsolute } from 'node:path'
 import {
   directoryFileOperationInputSchema,
   directoryFileOperationResultSchema,
-  WORKSPACE_OPERATION_TIMEOUT_MS,
+  MAX_DIRECTORY_REQUEST_BYTES,
+  PROJECT_FILE_PREVIEW_TIMEOUT_MS,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts'
@@ -12,11 +13,12 @@ import {
 import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
 const MAX_DIRECTORY_WORKERS = 5
-const MAX_DIRECTORY_REQUEST_BYTES = 64 * 1024
+const MAX_IMAGE_PREVIEW_WORKERS = 4
 const KILL_GRACE_MS = 2_000
 const FORCE_EXIT_CONFIRM_MS = 1_000
 interface DirectoryWorker {
   child: UtilityProcess
+  operation: DirectoryFileOperationInput['operation']
   rootIdentity: string
   result?: DirectoryFileOperationResult | undefined
   resolve: (result: DirectoryFileOperationResult) => void
@@ -28,6 +30,8 @@ interface DirectoryWorker {
   abort?: (() => void) | undefined
   stopping: boolean
   settled: boolean
+  physical: Promise<void>
+  resolvePhysical: () => void
 }
 
 /** Main owns only process control; the anchored child owns filesystem effects. */
@@ -64,6 +68,16 @@ export class DirectoryFileOperations {
         code: 'TOO_LARGE',
         message: 'The directory operation exceeds its request size.',
       })
+    const deadlineMs = Math.max(
+      0,
+      Math.min(PROJECT_FILE_PREVIEW_TIMEOUT_MS, parsed.data.deadlineAt - Date.now()),
+    )
+    if (deadlineMs === 0)
+      return Promise.resolve({
+        ok: false,
+        code: 'CANCELLED',
+        message: 'File preview timed out.',
+      })
     const rootIdentity = `${parsed.data.rootDevice}:${parsed.data.rootInode}`
     if (
       [...this.workers.values()].some(
@@ -74,6 +88,16 @@ export class DirectoryFileOperations {
         ok: false,
         code: 'IO',
         message: 'A previous file worker has not confirmed exit. This Project remains blocked.',
+      })
+    if (
+      parsed.data.operation === 'imagePreview' &&
+      [...this.workers.values()].filter((worker) => worker.operation === 'imagePreview').length >=
+        MAX_IMAGE_PREVIEW_WORKERS
+    )
+      return Promise.resolve({
+        ok: false,
+        code: 'IO',
+        message: 'All four protected image preview workers are busy.',
       })
     if (this.workers.size >= MAX_DIRECTORY_WORKERS)
       return Promise.resolve({
@@ -102,8 +126,10 @@ export class DirectoryFileOperations {
       })
     }
     const pending = Promise.withResolvers<DirectoryFileOperationResult>()
+    const physical = Promise.withResolvers<void>()
     const worker: DirectoryWorker = {
       child,
+      operation: parsed.data.operation,
       rootIdentity,
       resolve: pending.resolve,
       promise: pending.promise,
@@ -114,8 +140,10 @@ export class DirectoryFileOperations {
             code: 'CANCELLED',
             message: 'The protected directory operation exceeded its deadline.',
           }),
-        WORKSPACE_OPERATION_TIMEOUT_MS,
+        deadlineMs,
       ),
+      physical: physical.promise,
+      resolvePhysical: physical.resolve,
       signal,
       stopping: false,
       settled: false,
@@ -173,6 +201,7 @@ export class DirectoryFileOperations {
     child.once('exit', (code: number) => {
       settleTraffic?.()
       this.workers.delete(child)
+      worker.resolvePhysical()
       clearTimeout(worker.deadline)
       if (worker.forceTimer) clearTimeout(worker.forceTimer)
       if (worker.confirmTimer) clearTimeout(worker.confirmTimer)
@@ -195,6 +224,10 @@ export class DirectoryFileOperations {
     return pending.promise
   }
 
+  reopen(): void {
+    this.disposed = false
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
     const current = [...this.workers.values()]
@@ -205,7 +238,12 @@ export class DirectoryFileOperations {
         message: 'The protected directory owner is closing.',
       })
     await Promise.all(current.map((worker) => worker.promise))
-    if (this.workers.size) throw new Error('A protected directory worker did not confirm exit.')
+    if (current.some((worker) => this.workers.has(worker.child)))
+      throw new Error('A protected directory worker did not confirm exit.')
+  }
+
+  async settlement(): Promise<void> {
+    await Promise.all([...this.workers.values()].map((worker) => worker.physical))
   }
 
   private stop(worker: DirectoryWorker, result: DirectoryFileOperationResult): void {
@@ -218,6 +256,7 @@ export class DirectoryFileOperations {
     } catch {
       /* Keep ownership and escalate only through the bounded force-exit path. */
     }
+    if (!this.workers.has(worker.child)) return
     worker.forceTimer = setTimeout(() => {
       const pid = worker.child.pid
       if (pid !== undefined) {

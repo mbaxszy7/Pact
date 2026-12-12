@@ -1,35 +1,514 @@
-import type {
-  AgentModelCatalog,
-  AgentModelSelection,
-  DefaultSessionSettings,
-  RuntimeAgentId,
+import { Plus, X } from 'lucide-react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
+
+import type { I18nRuntime } from '@pact/i18n'
+
+import {
+  AGENTS,
+  agentDisplayName,
+  defaultBuiltInAdvisorRole,
+  hasActiveWritableRole,
+  MAX_ROLES_PER_SCOPE,
+  type AgentModelCatalog,
+  type DefaultRole,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
+  type RpcResult,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+  type SessionSettingsEditorState,
 } from '@pact/contracts'
 
-import { AgentModelSelector } from './AgentModelSelector'
-import { InfoTip } from './InfoTip'
+import { useI18n } from '../../../i18n/LocaleProvider'
+import { runtimeReadinessUnavailableReason } from '../../runtime-preparation/RuntimePreparationView'
+import { RoleEditorForm } from './RoleEditorForm'
+import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
 
-interface SessionSettingsFieldsProps {
+export type AgentPairAvailability = Partial<
+  Record<RuntimeAgentId, { available: boolean; reason?: string | undefined }>
+>
+
+export interface SessionPairNotice {
+  tone: 'info' | 'warning'
+  text: string
+}
+
+interface ActivePairCatalogPayload {
+  modelCatalogs: {
+    claude: AgentModelCatalog
+    codex: AgentModelCatalog
+    agy?: AgentModelCatalog | undefined
+  }
+}
+
+interface UseActivePairCatalogsOptions {
+  editorState: unknown
+  baseCatalogs?: ActivePairCatalogPayload['modelCatalogs'] | undefined
+  requestedAgents?: readonly RuntimeAgentId[] | undefined
+  agentAvailability?: AgentPairAvailability | undefined
+  enabled: boolean
+  loadForAgents?:
+    | ((agents: RequestedAgentsInput) => Promise<RpcResult<ActivePairCatalogPayload>>)
+    | undefined
+  onFallbackRefresh?: (() => void) | undefined
+}
+
+export interface ActivePairCatalogsState {
+  fetchedCatalogs: Partial<Record<RuntimeAgentId, AgentModelCatalog>>
+  sameSource: boolean
+  pairCatalogLoading: boolean
+  refreshCatalogs: () => void
+}
+
+const UNLOADED_ACTIVE_PAIR_CATALOG_SUFFIX = ' in the active pair to load its models.'
+const UNLOADED_CONFIGURED_CATALOG_SUFFIX = ' for the Lead or a custom role to load its models.'
+const UNREADY_ACTIVE_PAIR_CATALOG_SUFFIX = ' must be ready before models can be loaded.'
+
+function normalizeAgentSetKey(agents: readonly RuntimeAgentId[]): string {
+  const unique = new Set<RuntimeAgentId>(agents)
+  return AGENTS.filter((agentId) => unique.has(agentId)).join(':')
+}
+
+export function isUnloadedPairCatalog(catalog: AgentModelCatalog | undefined): boolean {
+  return (
+    !catalog ||
+    (catalog.status === 'unavailable' &&
+      Boolean(
+        catalog.detail?.endsWith(UNLOADED_ACTIVE_PAIR_CATALOG_SUFFIX) ||
+        catalog.detail?.endsWith(UNLOADED_CONFIGURED_CATALOG_SUFFIX) ||
+        catalog.detail?.endsWith(UNREADY_ACTIVE_PAIR_CATALOG_SUFFIX) ||
+        (catalog.detail?.startsWith('Select ') && catalog.detail.endsWith(' to load its models.')),
+      ))
+  )
+}
+
+function mergeFetchedPairCatalogs(
+  previous: Partial<Record<RuntimeAgentId, AgentModelCatalog>>,
+  incoming: ActivePairCatalogPayload['modelCatalogs'],
+  agents: readonly RuntimeAgentId[],
+): Partial<Record<RuntimeAgentId, AgentModelCatalog>> {
+  const next: Partial<Record<RuntimeAgentId, AgentModelCatalog>> = { ...previous }
+  for (const agentId of agents) {
+    const candidate = incoming[agentId]
+    if (candidate) {
+      next[agentId] = candidate
+    }
+  }
+  return next
+}
+
+function resolveCatalogEntry(
+  base: AgentModelCatalog,
+  fetched: AgentModelCatalog | undefined,
+  sameSource: boolean,
+): AgentModelCatalog {
+  if (sameSource && fetched) return fetched
+  if (isUnloadedPairCatalog(base) && fetched && !isUnloadedPairCatalog(fetched)) {
+    return fetched
+  }
+  return base
+}
+
+function resolveOptionalCatalogEntry(
+  base: AgentModelCatalog | undefined,
+  fetched: AgentModelCatalog | undefined,
+  sameSource: boolean,
+): AgentModelCatalog | undefined {
+  if (base) return resolveCatalogEntry(base, fetched, sameSource)
+  if (sameSource && fetched) return fetched
+  if (fetched && !isUnloadedPairCatalog(fetched)) return fetched
+  return undefined
+}
+
+export function resolveMergedDefaultModelCatalogs(
+  base: DefaultSessionSettingsEditorState['modelCatalogs'],
+  fetched: Partial<Record<RuntimeAgentId, AgentModelCatalog>>,
+  sameSource: boolean,
+): DefaultSessionSettingsEditorState['modelCatalogs'] {
+  return {
+    claude: resolveCatalogEntry(base.claude, fetched.claude, sameSource),
+    codex: resolveCatalogEntry(base.codex, fetched.codex, sameSource),
+    agy: resolveCatalogEntry(base.agy, fetched.agy, sameSource),
+  }
+}
+
+export function resolveMergedSessionModelCatalogs(
+  base: SessionSettingsEditorState['modelCatalogs'],
+  fetched: Partial<Record<RuntimeAgentId, AgentModelCatalog>>,
+  sameSource: boolean,
+): SessionSettingsEditorState['modelCatalogs'] {
+  const agy = resolveOptionalCatalogEntry(base.agy, fetched.agy, sameSource)
+  return {
+    claude: resolveCatalogEntry(base.claude, fetched.claude, sameSource),
+    codex: resolveCatalogEntry(base.codex, fetched.codex, sameSource),
+    ...(agy ? { agy } : {}),
+  }
+}
+
+export function useActivePairCatalogs({
+  editorState,
+  baseCatalogs,
+  requestedAgents,
+  agentAvailability,
+  enabled,
+  loadForAgents,
+  onFallbackRefresh,
+}: UseActivePairCatalogsOptions): ActivePairCatalogsState {
+  const [catalogFetchState, setCatalogFetchState] = useState<{
+    source: unknown
+    catalogs: Partial<Record<RuntimeAgentId, AgentModelCatalog>>
+    probedAgents: ReadonlyArray<RuntimeAgentId>
+    failedSelectionKey?: string | undefined
+    refreshing: boolean
+  }>(() => ({
+    source: editorState,
+    catalogs: {},
+    probedAgents: [],
+    failedSelectionKey: undefined,
+    refreshing: false,
+  }))
+  const [initialReadyState, setInitialReadyState] = useState<{
+    source: unknown
+    readyAgents: ReadonlySet<RuntimeAgentId>
+  }>(() => ({
+    source: editorState,
+    readyAgents: new Set(
+      AGENTS.filter((agentId) => agentAvailability?.[agentId]?.available ?? true),
+    ),
+  }))
+  if (initialReadyState.source !== editorState) {
+    setInitialReadyState({
+      source: editorState,
+      readyAgents: new Set(
+        AGENTS.filter((agentId) => agentAvailability?.[agentId]?.available ?? true),
+      ),
+    })
+  }
+  const initialReadyAgents =
+    initialReadyState.source === editorState
+      ? initialReadyState.readyAgents
+      : new Set(AGENTS.filter((agentId) => agentAvailability?.[agentId]?.available ?? true))
+  const trackerRef = useRef<{
+    mounted: boolean
+    refreshRequestId: number
+    requestToken: number
+    inFlight: { agentsKey: string; token: number } | undefined
+  }>({
+    mounted: true,
+    refreshRequestId: 0,
+    requestToken: 0,
+    inFlight: undefined,
+  })
+
+  useEffect(() => {
+    const tracker = trackerRef.current
+    tracker.mounted = true
+    return () => {
+      tracker.mounted = false
+      tracker.refreshRequestId += 1
+      tracker.requestToken += 1
+      tracker.inFlight = undefined
+    }
+  }, [])
+
+  const sameSource = catalogFetchState.source === editorState
+  const probedAgents = sameSource ? catalogFetchState.probedAgents : []
+  const normalizedAgents =
+    requestedAgents && requestedAgents.length > 0
+      ? AGENTS.filter((agentId) => requestedAgents.includes(agentId))
+      : []
+  const agentsKey = normalizedAgents.length > 0 ? normalizeAgentSetKey(normalizedAgents) : undefined
+  const readyStatesKey = normalizedAgents
+    .map((agentId) => String(agentAvailability?.[agentId]?.available ?? true))
+    .join(':')
+  const selectionKey = agentsKey ? `${agentsKey}:${readyStatesKey}` : undefined
+  if (
+    sameSource &&
+    catalogFetchState.failedSelectionKey &&
+    catalogFetchState.failedSelectionKey !== selectionKey
+  ) {
+    setCatalogFetchState((previous) =>
+      previous.source === editorState && previous.failedSelectionKey !== undefined
+        ? { ...previous, failedSelectionKey: undefined }
+        : previous,
+    )
+  }
+  const hasBridgeLoader = Boolean(loadForAgents)
+  const needsPairFetch = Boolean(
+    enabled &&
+    normalizedAgents.length > 0 &&
+    baseCatalogs &&
+    !(sameSource && catalogFetchState.failedSelectionKey === selectionKey) &&
+    normalizedAgents.some((agentId) => {
+      const ready = agentAvailability?.[agentId]?.available ?? true
+      if (!ready || probedAgents.includes(agentId)) return false
+      const effective = resolveOptionalCatalogEntry(
+        baseCatalogs[agentId],
+        sameSource ? catalogFetchState.catalogs[agentId] : undefined,
+        sameSource,
+      )
+      if (effective?.status === 'available') return false
+      return isUnloadedPairCatalog(effective) || !initialReadyAgents.has(agentId)
+    }),
+  )
+  const autoLoading = Boolean(needsPairFetch && hasBridgeLoader && agentsKey)
+  const pairCatalogLoading = (sameSource && catalogFetchState.refreshing) || autoLoading
+
+  const invokeLoader = useEffectEvent(
+    async (
+      agentsInput: RequestedAgentsInput,
+    ): Promise<RpcResult<ActivePairCatalogPayload> | undefined> =>
+      loadForAgents ? loadForAgents(agentsInput) : undefined,
+  )
+
+  useEffect(() => {
+    if (!enabled || !hasBridgeLoader || !agentsKey) return undefined
+    const tracker = trackerRef.current
+    const targetAgents: RuntimeAgentId[] = AGENTS.filter((agentId) =>
+      agentsKey.split(':').includes(agentId),
+    )
+    if (targetAgents.length === 0) return undefined
+    if (!autoLoading) {
+      if (tracker.inFlight && tracker.inFlight.agentsKey !== agentsKey) {
+        const cancelToken = ++tracker.requestToken
+        tracker.inFlight = { agentsKey, token: cancelToken }
+        void invokeLoader(targetAgents)
+          .catch(() => undefined)
+          .finally(() => {
+            if (tracker.inFlight?.token === cancelToken) {
+              tracker.inFlight = undefined
+            }
+          })
+      }
+      return undefined
+    }
+    let cancelled = false
+    const readyMembers = targetAgents.filter(
+      (agentId) => agentAvailability?.[agentId]?.available ?? true,
+    )
+    const token = ++tracker.requestToken
+    tracker.inFlight = { agentsKey, token }
+    void (async () => {
+      try {
+        const result = await invokeLoader(targetAgents)
+        if (cancelled || !tracker.mounted) return
+        setCatalogFetchState((previous) => {
+          const baseCatalogMap = previous.source === editorState ? previous.catalogs : {}
+          const baseProbed = previous.source === editorState ? previous.probedAgents : []
+          if (!result?.ok) {
+            return {
+              source: editorState,
+              catalogs: baseCatalogMap,
+              probedAgents: baseProbed,
+              failedSelectionKey: selectionKey,
+              refreshing: previous.source === editorState ? previous.refreshing : false,
+            }
+          }
+          const nextProbed = [...new Set([...baseProbed, ...readyMembers])]
+          return {
+            source: editorState,
+            catalogs: mergeFetchedPairCatalogs(
+              baseCatalogMap,
+              result.value.modelCatalogs,
+              targetAgents,
+            ),
+            probedAgents: nextProbed,
+            failedSelectionKey: undefined,
+            refreshing: previous.source === editorState ? previous.refreshing : false,
+          }
+        })
+      } catch {
+        if (cancelled || !tracker.mounted) return
+        setCatalogFetchState((previous) => {
+          const baseCatalogMap = previous.source === editorState ? previous.catalogs : {}
+          const baseProbed = previous.source === editorState ? previous.probedAgents : []
+          return {
+            source: editorState,
+            catalogs: baseCatalogMap,
+            probedAgents: baseProbed,
+            failedSelectionKey: selectionKey,
+            refreshing: previous.source === editorState ? previous.refreshing : false,
+          }
+        })
+      } finally {
+        if (tracker.inFlight?.token === token) {
+          tracker.inFlight = undefined
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    agentAvailability,
+    agentsKey,
+    autoLoading,
+    editorState,
+    enabled,
+    hasBridgeLoader,
+    selectionKey,
+  ])
+
+  const refreshCatalogs = (): void => {
+    if (!loadForAgents || normalizedAgents.length === 0 || !agentsKey) {
+      onFallbackRefresh?.()
+      return
+    }
+    const tracker = trackerRef.current
+    const targetAgents: RuntimeAgentId[] = [...normalizedAgents]
+    const readyMembers = targetAgents.filter(
+      (agentId) => agentAvailability?.[agentId]?.available ?? true,
+    )
+    const requestId = ++tracker.refreshRequestId
+    const token = ++tracker.requestToken
+    tracker.inFlight = { agentsKey, token }
+    setCatalogFetchState((previous) => ({
+      source: editorState,
+      catalogs: previous.source === editorState ? previous.catalogs : {},
+      probedAgents: previous.source === editorState ? previous.probedAgents : [],
+      failedSelectionKey: undefined,
+      refreshing: true,
+    }))
+    void (async () => {
+      try {
+        const result = await loadForAgents(targetAgents)
+        if (!tracker.mounted) return
+        setCatalogFetchState((previous) => {
+          const baseCatalogMap = previous.source === editorState ? previous.catalogs : {}
+          const baseProbed = previous.source === editorState ? previous.probedAgents : []
+          return {
+            source: editorState,
+            catalogs: result.ok
+              ? mergeFetchedPairCatalogs(baseCatalogMap, result.value.modelCatalogs, targetAgents)
+              : baseCatalogMap,
+            probedAgents: result.ok ? [...new Set([...baseProbed, ...readyMembers])] : baseProbed,
+            failedSelectionKey: result.ok ? undefined : selectionKey,
+            refreshing: tracker.refreshRequestId === requestId ? false : previous.refreshing,
+          }
+        })
+      } catch {
+        if (!tracker.mounted) return
+        setCatalogFetchState((previous) => ({
+          source: editorState,
+          catalogs: previous.source === editorState ? previous.catalogs : {},
+          probedAgents: previous.source === editorState ? previous.probedAgents : [],
+          failedSelectionKey: selectionKey,
+          refreshing: tracker.refreshRequestId === requestId ? false : previous.refreshing,
+        }))
+      } finally {
+        if (tracker.inFlight?.token === token) {
+          tracker.inFlight = undefined
+        }
+      }
+    })()
+  }
+
+  return {
+    fetchedCatalogs: sameSource ? catalogFetchState.catalogs : {},
+    sameSource,
+    pairCatalogLoading,
+    refreshCatalogs,
+  }
+}
+
+export type EditingRoleTarget = { kind: 'add' } | { kind: 'edit'; roleId: string } | null
+
+interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultSessionSettings> {
   idPrefix: string
-  settings: DefaultSessionSettings
-  modelCatalogs: { claude: AgentModelCatalog; codex: AgentModelCatalog }
+  scope?: 'app' | 'session' | undefined
+  settings: T
+  modelCatalogs: SessionSettingsEditorState['modelCatalogs']
+  agentAvailability?: AgentPairAvailability | undefined
+  pairNotice?: SessionPairNotice | undefined
   disabled: boolean
   refreshing?: boolean
   showRefresh?: boolean
   compact?: boolean
-  onChange: (settings: DefaultSessionSettings) => void
+  editingRole?: EditingRoleTarget | undefined
+  roleEditorFormId?: string | undefined
+  onEditingRoleChange?: (target: EditingRoleTarget) => void
+  onProbeAgent?: (agentId: RuntimeAgentId | undefined) => void
+  onChange: (settings: T) => void
   onRefresh?: () => void
 }
 
+const unavailableModelCatalog = (agentId: RuntimeAgentId): AgentModelCatalog => ({
+  agentId,
+  status: 'unavailable',
+  models: [],
+  checkedAt: new Date(0).toISOString(),
+})
+
 export const initialSessionSettings: DefaultSessionSettings = {
-  primaryAgentId: 'claude',
-  agents: {
-    claude: { model: null, effort: null, speed: 'native' },
-    codex: { model: null, effort: null, speed: 'native' },
-  },
-  maxDiscussionRounds: 6,
-  runningMessagePolicy: 'immediate_safe_point',
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'claude', model: null, effort: null, speed: 'native' },
+  roles: [defaultBuiltInAdvisorRole('codex')],
+}
+
+export function deriveAgentAvailability(
+  preparation?: RuntimePreparation,
+  t?: I18nRuntime['t'],
+): AgentPairAvailability | undefined {
+  if (!preparation) return undefined
+  const byId = new Map(preparation.agents.map((entry) => [entry.agentId, entry]))
+  const result: AgentPairAvailability = {}
+  for (const agentId of AGENTS) {
+    const entry = byId.get(agentId)
+    result[agentId] = {
+      available: entry?.state === 'ready',
+      reason: runtimeReadinessUnavailableReason(entry, t),
+    }
+  }
+  return result
+}
+
+export function preferredReadyLeadAndAdvisor(
+  preparation?: RuntimePreparation,
+  fallbackLead: RuntimeAgentId = 'claude',
+  fallbackAdvisor: RuntimeAgentId = 'codex',
+): [RuntimeAgentId, RuntimeAgentId] {
+  if (!preparation) return [fallbackLead, fallbackAdvisor]
+  const readyIds = AGENTS.filter(
+    (agentId) => preparation.agents.find((entry) => entry.agentId === agentId)?.state === 'ready',
+  )
+  if (readyIds.length === 0) return [fallbackLead, fallbackAdvisor]
+  const lead = readyIds.includes(fallbackLead) ? fallbackLead : readyIds[0]!
+  const advisor =
+    readyIds.includes(fallbackAdvisor) && fallbackAdvisor !== lead
+      ? fallbackAdvisor
+      : (readyIds.find((agentId) => agentId !== lead) ?? lead)
+  return [lead, advisor]
+}
+
+function activeRolesOf<R extends DefaultRole>(roles: readonly R[]): R[] {
+  return roles.filter((role) => !('retiredAt' in role && role.retiredAt))
+}
+
+function rolesEqual(left: readonly DefaultRole[], right: readonly DefaultRole[]): boolean {
+  const leftActive = activeRolesOf(left)
+  const rightActive = activeRolesOf(right)
+  if (leftActive.length !== rightActive.length) return false
+  for (let index = 0; index < leftActive.length; index += 1) {
+    const a = leftActive[index]!
+    const b = rightActive[index]!
+    if (
+      a.id !== b.id ||
+      a.slug !== b.slug ||
+      a.isBuiltin !== b.isBuiltin ||
+      a.displayName !== b.displayName ||
+      a.specialty !== b.specialty ||
+      a.capability !== b.capability ||
+      a.agentId !== b.agentId ||
+      a.model !== b.model ||
+      a.effort !== b.effort ||
+      a.instructions !== b.instructions ||
+      a.position !== b.position ||
+      JSON.stringify(a.writeScope ?? null) !== JSON.stringify(b.writeScope ?? null)
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 export function sessionSettingsEqual(
@@ -37,240 +516,593 @@ export function sessionSettingsEqual(
   right: DefaultSessionSettings,
 ): boolean {
   return (
-    left.primaryAgentId === right.primaryAgentId &&
-    left.agents.claude.model === right.agents.claude.model &&
-    left.agents.claude.effort === right.agents.claude.effort &&
-    left.agents.codex.model === right.agents.codex.model &&
-    left.agents.codex.effort === right.agents.codex.effort &&
-    left.maxDiscussionRounds === right.maxDiscussionRounds &&
-    left.runningMessagePolicy === right.runningMessagePolicy &&
-    left.maxReviewCycles === right.maxReviewCycles &&
-    left.maxRepairAttempts === right.maxRepairAttempts
+    left.lead.agentId === right.lead.agentId &&
+    left.lead.model === right.lead.model &&
+    left.lead.effort === right.lead.effort &&
+    (left.lead.capability ?? 'write') === (right.lead.capability ?? 'write') &&
+    (left.permissionMode ?? null) === (right.permissionMode ?? null) &&
+    rolesEqual(left.roles, right.roles)
   )
 }
 
-export function SessionSettingsFields({
+function formatEffortLabel(effort: string | null): string {
+  if (!effort) return 'Default'
+  if (effort === 'xhigh') return 'Extra High'
+  return effort.slice(0, 1).toUpperCase() + effort.slice(1)
+}
+
+export function SessionSettingsFields<T extends DefaultSessionSettings = DefaultSessionSettings>({
   idPrefix,
+  scope,
   settings,
   modelCatalogs,
+  agentAvailability,
+  pairNotice,
   disabled,
   refreshing = false,
   showRefresh = false,
   compact = false,
+  editingRole: controlledEditingRole,
+  roleEditorFormId,
+  onEditingRoleChange,
+  onProbeAgent,
   onChange,
   onRefresh,
-}: SessionSettingsFieldsProps): React.JSX.Element {
-  const primaryName = settings.primaryAgentId === 'claude' ? 'Claude Code' : 'Codex'
-  const secondaryName = settings.primaryAgentId === 'claude' ? 'Codex' : 'Claude Code'
-  const updateAgent = (agentId: RuntimeAgentId, selection: AgentModelSelection): void => {
-    onChange({ ...settings, agents: { ...settings.agents, [agentId]: selection } })
+}: SessionSettingsFieldsProps<T>): React.JSX.Element {
+  const { t } = useI18n()
+  const formatModel = (modelId: string | null, catalog: AgentModelCatalog | undefined): string =>
+    modelId === null
+      ? t('session_settings.cli_default')
+      : (catalog?.models.find((option) => option.id === modelId)?.displayName ?? modelId)
+  const formatEffort = (effort: string | null): string =>
+    effort ? formatEffortLabel(effort) : t('common.default')
+  const effectiveScope = scope ?? (compact ? 'session' : 'app')
+  const [internalEditingRole, setInternalEditingRole] = useState<EditingRoleTarget>(null)
+  const editingTarget =
+    controlledEditingRole !== undefined ? controlledEditingRole : internalEditingRole
+
+  const setEditingTarget = (next: EditingRoleTarget): void => {
+    if (onEditingRoleChange) {
+      onEditingRoleChange(next)
+    } else {
+      setInternalEditingRole(next)
+    }
+    if (next === null) {
+      onProbeAgent?.(undefined)
+    }
   }
 
+  const activeRoles = activeRolesOf(settings.roles)
+  const editingExistingRole =
+    editingTarget?.kind === 'edit'
+      ? (activeRoles.find((role) => role.id === editingTarget.roleId) ?? null)
+      : null
+
+  const leadCatalog =
+    modelCatalogs[settings.lead.agentId] ?? unavailableModelCatalog(settings.lead.agentId)
+  const leadLoading = refreshing && isUnloadedPairCatalog(modelCatalogs[settings.lead.agentId])
+  const selectedLeadModel = leadCatalog.models.find((item) => item.id === settings.lead.model)
+  const leadModelUnavailable = !leadLoading && settings.lead.model !== null && !selectedLeadModel
+  const leadEfforts = selectedLeadModel?.supportedEfforts ?? []
+  const leadEffortUnavailable =
+    !leadLoading && settings.lead.effort !== null && !leadEfforts.includes(settings.lead.effort)
+  const leadEffortFixed =
+    !leadLoading &&
+    settings.lead.model !== null &&
+    !leadModelUnavailable &&
+    leadEfforts.length === 0 &&
+    !leadEffortUnavailable
+  const visibleLeadModels = visibleModelOptions(leadCatalog.models, settings.lead.model)
+
+  const duplicateLeadNames = new Map<string, number>()
+  for (const option of visibleLeadModels) {
+    duplicateLeadNames.set(
+      option.displayName,
+      (duplicateLeadNames.get(option.displayName) ?? 0) + 1,
+    )
+  }
+
+  const selectLeadAgent = (nextLead: RuntimeAgentId): void => {
+    if (nextLead === settings.lead.agentId) return
+    onChange({
+      ...settings,
+      lead: {
+        ...settings.lead,
+        agentId: nextLead,
+        model: null,
+        effort: null,
+        speed: 'native',
+      },
+    })
+  }
+
+  const reindexRoles = (roles: readonly T['roles'][number][]): T['roles'][number][] => {
+    const next: T['roles'][number][] = []
+    for (let idx = 0; idx < roles.length; idx += 1) {
+      next.push(Object.assign({}, roles[idx]!, { position: idx }))
+    }
+    return next
+  }
+
+  const handleSaveRole = (savedRole: DefaultRole): void => {
+    const existingIndex = activeRoles.findIndex((role) => role.id === savedRole.id)
+    const nextActiveRoles: T['roles'][number][] =
+      existingIndex >= 0
+        ? activeRoles.map((role, idx) =>
+            idx === existingIndex ? Object.assign({}, role, savedRole, { position: idx }) : role,
+          )
+        : [...activeRoles, Object.assign({}, savedRole, { position: activeRoles.length })]
+    onChange({
+      ...settings,
+      roles: reindexRoles(nextActiveRoles),
+    })
+    setEditingTarget(null)
+  }
+
+  const handleDeleteRole = (roleId: string): void => {
+    const target = activeRoles.find((role) => role.id === roleId)
+    if (!target || target.isBuiltin) return
+    onChange({
+      ...settings,
+      roles: reindexRoles(activeRoles.filter((role) => role.id !== roleId)),
+    })
+  }
+
+  // In compact Session Settings Inspector mode, opening the inline role editor swaps the body cleanly
+  // while the outer SessionSettingsPanel updates its header ("Edit @slug") and sticky footer ("Save role").
+  if (compact && editingTarget !== null) {
+    return (
+      <div className="py-panel">
+        <RoleEditorForm
+          key={editingTarget.kind === 'edit' ? editingTarget.roleId : 'add'}
+          idPrefix={idPrefix}
+          scope="session"
+          formId={roleEditorFormId}
+          role={editingExistingRole}
+          allActiveRoles={activeRoles}
+          defaultAgentId={settings.lead.agentId}
+          modelCatalogs={modelCatalogs}
+          agentAvailability={agentAvailability}
+          disabled={disabled}
+          refreshing={refreshing}
+          renderFooter={!roleEditorFormId}
+          onActiveAgentChange={(agentId) => onProbeAgent?.(agentId)}
+          onCancel={() => setEditingTarget(null)}
+          onSave={handleSaveRole}
+        />
+      </div>
+    )
+  }
+
+  const leadCapability = settings.lead.capability ?? 'write'
+  const leadSummary = `${agentDisplayName(settings.lead.agentId)} · ${formatModel(settings.lead.model, leadCatalog)}${leadEffortFixed ? '' : ` · ${formatEffort(settings.lead.effort)}`}${leadCapability === 'read_only' ? ` · ${t('session_settings.read_only')}` : ''}`
+
+  const leadSectionClasses = compact
+    ? 'py-panel border-b border-border flex flex-col gap-3'
+    : 'rounded-card border border-border bg-surface-raised p-5 flex flex-col gap-3.5'
+
+  const rolesSectionClasses = compact
+    ? 'py-panel flex flex-col gap-2.5'
+    : 'rounded-card border border-border bg-surface-raised p-5 flex flex-col gap-3.5'
+
   return (
-    <div className="divide-y divide-border">
-      <section
-        className={compact ? 'py-panel' : 'py-section'}
-        aria-labelledby={`${idPrefix}-lead-title`}
-      >
-        <h2
-          id={`${idPrefix}-lead-title`}
-          className="text-subtitle font-medium tracking-[-0.015em] text-primary"
-        >
-          Choose the primary LLM
-        </h2>
-        <p className="mt-1 text-caption text-secondary">
-          The Primary leads the collaboration. You can still direct either Agent for a specific
-          task.
-        </p>
-        <div
-          className={`mt-group grid overflow-hidden rounded-card border border-border ${compact ? 'grid-cols-1' : 'sm:grid-cols-2'}`}
-          role="radiogroup"
-          aria-labelledby={`${idPrefix}-lead-title`}
-        >
-          {(['claude', 'codex'] as const).map((agentId) => {
-            const selected = settings.primaryAgentId === agentId
-            const inputId = `${idPrefix}-primary-${agentId}`
-            return (
-              <div
-                key={agentId}
-                className={`flex cursor-pointer items-center gap-group bg-surface-raised px-panel py-group text-body text-primary has-[:checked]:bg-surface-muted [&+&]:border-border ${compact ? '[&+&]:border-t' : 'sm:[&+&]:border-l sm:[&+&]:border-t-0 [&+&]:border-t'}`}
+    <div className={compact ? 'flex flex-col' : 'flex flex-col gap-5 py-section'}>
+      {/* Section 1: Lead Agent */}
+      <section className={leadSectionClasses} aria-labelledby={`${idPrefix}-lead-title`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2
+              id={`${idPrefix}-lead-title`}
+              className={
+                compact
+                  ? 'text-body font-medium text-primary'
+                  : 'text-body font-medium tracking-[-0.01em] text-primary'
+              }
+            >
+              {t('session_settings.lead_title')}
+            </h2>
+            <span className="inline-flex items-center rounded-pill bg-status-ready-muted px-2 py-0.5 text-[11px] font-medium text-status-ready-foreground">
+              {t('session_settings.primary_badge')}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {!compact ? (
+              <span className="text-caption text-tertiary" title={leadSummary}>
+                {leadSummary}
+              </span>
+            ) : null}
+            {showRefresh && onRefresh ? (
+              <button
+                className="h-7 shrink-0 rounded-control px-2.5 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
+                type="button"
+                disabled={refreshing}
+                onClick={onRefresh}
               >
-                <input
-                  id={inputId}
-                  className="size-4 accent-focus"
-                  type="radio"
-                  name={`${idPrefix}-primary-agent`}
-                  value={agentId}
-                  checked={selected}
-                  disabled={disabled}
-                  onChange={() => onChange({ ...settings, primaryAgentId: agentId })}
-                />
-                <label className="min-w-0 flex-1 cursor-pointer" htmlFor={inputId}>
-                  <span className="block font-medium">
-                    {agentId === 'claude' ? 'Claude Code' : 'Codex'}
-                  </span>
-                  <span className="mt-0.5 block text-caption text-secondary">
-                    {selected ? 'Primary LLM' : 'Set as Primary LLM'}
-                  </span>
-                </label>
-              </div>
-            )
-          })}
+                {refreshing
+                  ? t('session_settings.refreshing')
+                  : t('session_settings.refresh_options')}
+              </button>
+            ) : null}
+          </div>
         </div>
-        {!compact ? (
-          <dl className="mt-group divide-y divide-border rounded-card bg-surface-muted px-panel text-caption leading-relaxed">
-            <div className="grid gap-1 py-group sm:grid-cols-[10rem_minmax(0,1fr)] sm:gap-section">
-              <dt>
-                <span className="block text-tertiary">Primary LLM</span>
-                <strong className="mt-0.5 block font-medium text-primary">{primaryName}</strong>
-              </dt>
-              <dd className="text-secondary">
-                Clarifies requirements, maintains the Plan and Summary, coordinates the Secondary,
-                and performs the final read-only review.
-              </dd>
-            </div>
-            <div className="grid gap-1 py-group sm:grid-cols-[10rem_minmax(0,1fr)] sm:gap-section">
-              <dt>
-                <span className="block text-tertiary">Secondary LLM</span>
-                <strong className="mt-0.5 block font-medium text-primary">{secondaryName}</strong>
-              </dt>
-              <dd className="text-secondary">
-                Challenges the plan, inspects the codebase, implements approved work, runs checks,
-                and repairs review findings.
-              </dd>
-            </div>
-          </dl>
+
+        <div className={compact ? 'flex flex-col gap-2.5' : 'grid gap-3 sm:grid-cols-3'}>
+          <label className="block min-w-0 text-caption font-medium text-secondary">
+            {t('session_settings.agent_cli')}
+            <SettingsSelect
+              id={`${idPrefix}-lead-cli`}
+              aria-label={t('session_settings.lead_cli_aria')}
+              value={settings.lead.agentId}
+              disabled={disabled}
+              onChange={(event) => {
+                const chosen = AGENTS.find((agentId) => agentId === event.target.value)
+                if (chosen) selectLeadAgent(chosen)
+              }}
+            >
+              {AGENTS.map((agentId) => {
+                const availability = agentAvailability?.[agentId]
+                const unavailable = availability ? !availability.available : false
+                const optionDisabled = unavailable && agentId !== settings.lead.agentId
+                const suffix = unavailable
+                  ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
+                  : ''
+                return (
+                  <option key={agentId} value={agentId} disabled={optionDisabled}>
+                    {agentDisplayName(agentId)}
+                    {suffix}
+                  </option>
+                )
+              })}
+            </SettingsSelect>
+          </label>
+
+          <div className={compact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
+            <label className="block min-w-0 text-caption font-medium text-secondary">
+              {t('session_settings.model')}
+              <SettingsSelect
+                id={`${idPrefix}-lead-model`}
+                aria-label={t('session_settings.lead_model_aria')}
+                value={settings.lead.model ?? ''}
+                disabled={disabled || leadLoading}
+                onChange={(event) =>
+                  onChange({
+                    ...settings,
+                    lead: {
+                      ...settings.lead,
+                      model: event.target.value || null,
+                      effort: null,
+                    },
+                  })
+                }
+              >
+                <option value="">
+                  {leadLoading
+                    ? t('session_settings.loading_models')
+                    : t('session_settings.use_cli_default')}
+                </option>
+                {leadModelUnavailable && settings.lead.model ? (
+                  <option value={settings.lead.model}>
+                    {t('session_settings.unavailable_suffix', { value: settings.lead.model })}
+                  </option>
+                ) : null}
+                {visibleLeadModels.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.displayName}
+                    {(duplicateLeadNames.get(option.displayName) ?? 0) > 1 &&
+                    option.id !== option.displayName
+                      ? ` (${option.id})`
+                      : ''}
+                  </option>
+                ))}
+              </SettingsSelect>
+            </label>
+
+            <label
+              className="block min-w-0 text-caption font-medium text-secondary"
+              title={
+                settings.lead.model === null && !leadModelUnavailable
+                  ? t('session_settings.effort_title_select_model')
+                  : leadEffortFixed
+                    ? t('session_settings.effort_title_fixed')
+                    : undefined
+              }
+            >
+              {t('session_settings.effort')}
+              <SettingsSelect
+                id={`${idPrefix}-lead-effort`}
+                aria-label={t('session_settings.lead_effort_aria')}
+                value={settings.lead.effort ?? ''}
+                disabled={
+                  disabled ||
+                  leadLoading ||
+                  settings.lead.model === null ||
+                  leadModelUnavailable ||
+                  leadEffortFixed
+                }
+                onChange={(event) =>
+                  onChange({
+                    ...settings,
+                    lead: {
+                      ...settings.lead,
+                      effort: event.target.value || null,
+                    },
+                  })
+                }
+              >
+                <option value="">
+                  {settings.lead.model === null
+                    ? t('session_settings.select_model_first')
+                    : leadEffortFixed
+                      ? t('session_settings.fixed_by_model')
+                      : t('session_settings.use_model_default')}
+                </option>
+                {leadEffortUnavailable && settings.lead.effort ? (
+                  <option value={settings.lead.effort}>
+                    {t('session_settings.unavailable_suffix', { value: settings.lead.effort })}
+                  </option>
+                ) : null}
+                {leadEfforts.map((effort) => (
+                  <option key={effort} value={effort}>
+                    {effort === selectedLeadModel?.defaultEffort
+                      ? t('session_settings.recommended_suffix', { value: effort })
+                      : effort}
+                  </option>
+                ))}
+              </SettingsSelect>
+            </label>
+          </div>
+        </div>
+
+        <fieldset className="flex flex-col gap-1.5 border-0 p-0">
+          <legend className="text-caption font-medium text-secondary">
+            {t('session_settings.access_level')}
+          </legend>
+          <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
+            <button
+              type="button"
+              className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+                leadCapability === 'write'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              } disabled:cursor-not-allowed disabled:opacity-50`}
+              aria-pressed={leadCapability === 'write'}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...settings,
+                  lead: {
+                    ...settings.lead,
+                    capability: 'write',
+                  },
+                })
+              }
+            >
+              {t('session_settings.can_edit_files')}
+            </button>
+            <button
+              type="button"
+              className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
+                leadCapability === 'read_only'
+                  ? 'bg-surface-raised text-primary shadow-xs'
+                  : 'text-secondary hover:text-primary'
+              } disabled:cursor-not-allowed disabled:opacity-50`}
+              aria-pressed={leadCapability === 'read_only'}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...settings,
+                  lead: {
+                    ...settings.lead,
+                    capability: 'read_only',
+                  },
+                })
+              }
+            >
+              {t('session_settings.read_only')}
+            </button>
+          </div>
+          <p className="text-caption text-tertiary">
+            {leadCapability === 'write'
+              ? t('session_settings.can_edit_hint')
+              : t('session_settings.read_only_hint')}
+          </p>
+          {leadCapability === 'read_only' && !hasActiveWritableRole(activeRoles) ? (
+            <p
+              data-pact-lead-readonly-hint
+              className="mt-1 rounded-control bg-status-warning-muted px-3 py-2 text-caption leading-relaxed text-status-warning-foreground"
+            >
+              {t('session_settings.lead_readonly_hint')}
+            </p>
+          ) : null}
+        </fieldset>
+
+        {!leadLoading && leadCatalog.status === 'unavailable' && leadCatalog.detail ? (
+          <p className="text-caption leading-relaxed text-status-warning-foreground">
+            {leadCatalog.detail}
+          </p>
+        ) : null}
+
+        {pairNotice ? (
+          <p
+            className={`rounded-control px-3 py-2 text-caption leading-relaxed ${
+              pairNotice.tone === 'warning'
+                ? 'bg-status-warning-muted text-status-warning-foreground'
+                : 'bg-surface-muted text-secondary'
+            }`}
+          >
+            {pairNotice.text}
+          </p>
         ) : null}
       </section>
 
-      <section
-        className={compact ? 'py-panel' : 'py-section'}
-        aria-labelledby={`${idPrefix}-agents-title`}
-      >
-        <div className="flex items-start justify-between gap-group">
-          <div>
-            <h2
-              id={`${idPrefix}-agents-title`}
-              className="text-subtitle font-medium tracking-[-0.015em]"
-            >
-              Agent defaults
-            </h2>
-            <p className="mt-1 text-caption text-secondary">
-              Options come from the CLI versions currently available.
-            </p>
+      {/* Section 2: Custom Roles (Chief Advisor @advisor lives inside, editable & non-deletable) */}
+      <section className={rolesSectionClasses} aria-labelledby={`${idPrefix}-roles-title`}>
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2
+                id={`${idPrefix}-roles-title`}
+                className="text-body font-medium tracking-[-0.01em] text-primary"
+              >
+                {t('session_settings.custom_roles')}
+              </h2>
+              <span className="text-caption text-tertiary tabular-nums">{activeRoles.length}</span>
+            </div>
+            {!compact ? (
+              <p className="mt-1 text-caption leading-relaxed text-secondary">
+                {t('session_settings.custom_roles_desc_prefix')}
+                <code className="rounded bg-code-surface px-1 py-0.5 font-mono text-[11.5px] text-primary">
+                  @slug
+                </code>
+                {t('session_settings.custom_roles_desc_suffix')}
+              </p>
+            ) : null}
           </div>
-          {showRefresh && onRefresh ? (
+
+          {editingTarget === null ? (
             <button
-              className="h-8 shrink-0 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
               type="button"
-              disabled={refreshing}
-              onClick={onRefresh}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-control border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-primary hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45"
+              disabled={disabled || activeRoles.length >= MAX_ROLES_PER_SCOPE}
+              onClick={() => setEditingTarget({ kind: 'add' })}
             >
-              {refreshing ? 'Refreshing…' : 'Refresh options'}
+              <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              {t('session_settings.add_role')}
             </button>
           ) : null}
         </div>
-        <div className="mt-group divide-y divide-border">
-          <AgentModelSelector
-            agentId="claude"
-            catalog={modelCatalogs.claude}
-            selection={settings.agents.claude}
+
+        {!compact && editingTarget !== null ? (
+          <RoleEditorForm
+            key={editingTarget.kind === 'edit' ? editingTarget.roleId : 'add'}
+            idPrefix={idPrefix}
+            scope={effectiveScope}
+            role={editingExistingRole}
+            allActiveRoles={activeRoles}
+            defaultAgentId={settings.lead.agentId}
+            modelCatalogs={modelCatalogs}
+            agentAvailability={agentAvailability}
             disabled={disabled}
-            compact={compact}
-            onChange={(selection) => updateAgent('claude', selection)}
+            refreshing={refreshing}
+            renderFooter
+            onActiveAgentChange={(agentId) => onProbeAgent?.(agentId)}
+            onCancel={() => setEditingTarget(null)}
+            onSave={handleSaveRole}
           />
-          <AgentModelSelector
-            agentId="codex"
-            catalog={modelCatalogs.codex}
-            selection={settings.agents.codex}
-            disabled={disabled}
-            compact={compact}
-            onChange={(selection) => updateAgent('codex', selection)}
-          />
-        </div>
+        ) : (
+          <ul
+            className="divide-y divide-border"
+            aria-label={t('session_settings.configured_roles_aria')}
+          >
+            {activeRoles.map((role) => {
+              const roleCatalog = modelCatalogs[role.agentId]
+              const roleModelOption =
+                role.model && roleCatalog?.status === 'available'
+                  ? roleCatalog.models.find((item) => item.id === role.model)
+                  : undefined
+              const roleEffortFixed =
+                roleModelOption !== undefined &&
+                roleModelOption.supportedEfforts.length === 0 &&
+                !role.effort
+              const roleMeta = roleEffortFixed
+                ? `${agentDisplayName(role.agentId)} · ${formatModel(role.model, roleCatalog)}`
+                : `${agentDisplayName(role.agentId)} · ${formatModel(role.model, roleCatalog)} · ${formatEffort(role.effort)}`
+              const isWrite = role.capability === 'write'
+              const builtinDefault = role.isBuiltin
+                ? defaultBuiltInAdvisorRole(role.agentId)
+                : undefined
+              const displayName =
+                builtinDefault && role.displayName === builtinDefault.displayName
+                  ? t('session_settings.builtin_advisor_name')
+                  : role.displayName
+              const displaySpecialty =
+                builtinDefault && role.specialty === builtinDefault.specialty
+                  ? t('session_settings.builtin_advisor_specialty')
+                  : role.specialty
+              return (
+                <li
+                  key={role.id}
+                  className={
+                    compact
+                      ? 'flex items-start justify-between gap-2.5 py-2.5 first:pt-1 last:pb-0.5'
+                      : 'flex items-start justify-between gap-4 py-3 first:pt-1 last:pb-0.5'
+                  }
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-body font-medium text-primary">{displayName}</span>
+                      <span className="font-mono text-[11.5px] text-secondary">@{role.slug}</span>
+                      <span
+                        className={`inline-flex items-center rounded-pill px-2 py-0.5 text-[11px] font-medium ${
+                          isWrite
+                            ? 'bg-status-ready-muted text-status-ready-foreground'
+                            : 'bg-status-info-muted text-status-info-foreground'
+                        }`}
+                      >
+                        {isWrite
+                          ? compact
+                            ? t('session_settings.can_edit_short')
+                            : t('session_settings.can_edit_files')
+                          : t('session_settings.read_only')}
+                      </span>
+                      {role.isBuiltin ? (
+                        <span className="inline-flex items-center rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-secondary">
+                          {t('common.default')}
+                        </span>
+                      ) : null}
+                    </div>
+                    {!compact ? (
+                      <p className="mt-1 text-caption leading-relaxed text-secondary">
+                        {displaySpecialty}
+                      </p>
+                    ) : null}
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-tertiary">
+                      <span>{roleMeta}</span>
+                      {!compact && role.writeScope && role.writeScope.length > 0 ? (
+                        <span className="font-mono">{role.writeScope.join(', ')}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      className="h-7 rounded-control px-2.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                      disabled={disabled}
+                      onClick={() => setEditingTarget({ kind: 'edit', roleId: role.id })}
+                    >
+                      {t('common.edit')}
+                    </button>
+                    {!role.isBuiltin ? (
+                      compact ? (
+                        <button
+                          type="button"
+                          className="grid size-7 place-items-center rounded-control text-danger hover:bg-danger-muted/60 disabled:cursor-not-allowed disabled:opacity-45"
+                          title={t('session_settings.remove_role_title', { slug: role.slug })}
+                          aria-label={t('session_settings.remove_role_aria', { slug: role.slug })}
+                          disabled={disabled}
+                          onClick={() => handleDeleteRole(role.id)}
+                        >
+                          <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="h-7 rounded-control px-2.5 text-caption font-medium text-danger hover:bg-danger-muted/60 disabled:cursor-not-allowed disabled:opacity-45"
+                          disabled={disabled}
+                          onClick={() => handleDeleteRole(role.id)}
+                        >
+                          {t('common.delete')}
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </section>
-
-      <section
-        className={compact ? 'py-panel' : 'py-section'}
-        aria-labelledby={`${idPrefix}-limits-title`}
-      >
-        <h2
-          id={`${idPrefix}-limits-title`}
-          className="text-subtitle font-medium tracking-[-0.015em] text-primary"
-        >
-          Collaboration limits
-        </h2>
-        <p className="mt-1 text-caption text-secondary">
-          These bounds prevent open-ended discussion and repeated repair loops.
-        </p>
-        <div className={`mt-group grid gap-group ${compact ? 'grid-cols-1' : 'sm:grid-cols-2'}`}>
-          <NumberSetting
-            label="Maximum discussion rounds"
-            value={settings.maxDiscussionRounds}
-            max={20}
-            disabled={disabled}
-            description="One round is peer review plus the original drafter responding or confirming, whichever Agent drafted first. Review starts the round; a new version needs a new review round."
-            onChange={(maxDiscussionRounds) => onChange({ ...settings, maxDiscussionRounds })}
-          />
-          <NumberSetting
-            label="Maximum review cycles"
-            value={settings.maxReviewCycles}
-            max={10}
-            disabled={disabled}
-            description="One cycle is review, response or repair, and re-review. Suggestions and declined suggestions also count. Remaining feedback starts a new cycle at the next response."
-            onChange={(maxReviewCycles) => onChange({ ...settings, maxReviewCycles })}
-          />
-          <NumberSetting
-            label="Repair attempts per task"
-            value={settings.maxRepairAttempts}
-            max={10}
-            disabled={disabled}
-            description="Each explicitly authorized repair Turn counts, whether successful or failed. Initial implementation and read-only response or review do not count."
-            onChange={(maxRepairAttempts) => onChange({ ...settings, maxRepairAttempts })}
-          />
-        </div>
-      </section>
-    </div>
-  )
-}
-
-function SettingLabel({ label, children }: { label: string; children: string }): React.JSX.Element {
-  return (
-    <div className="flex items-center gap-1.5 text-caption font-medium text-secondary">
-      <span>{label}</span>
-      <InfoTip label={label.toLowerCase()}>{children}</InfoTip>
-    </div>
-  )
-}
-
-function NumberSetting({
-  label,
-  value,
-  max,
-  disabled,
-  description,
-  onChange,
-}: {
-  label: string
-  value: number
-  max: number
-  disabled: boolean
-  description: string
-  onChange: (value: number) => void
-}): React.JSX.Element {
-  return (
-    <div>
-      <SettingLabel label={label}>{description}</SettingLabel>
-      <input
-        aria-label={label}
-        className="mt-2 h-10 w-full rounded-control border border-border bg-surface-raised px-3 text-body text-primary"
-        type="number"
-        min="1"
-        max={max}
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
     </div>
   )
 }

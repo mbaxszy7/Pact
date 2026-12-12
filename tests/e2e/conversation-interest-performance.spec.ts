@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { test } from './runtime-fixture.js'
@@ -32,12 +33,8 @@ test(
         createdAt,
       })
       const settings = {
-        primaryAgentId: 'codex' as const,
-        agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-        maxDiscussionRounds: 6,
-        runningMessagePolicy: 'immediate_safe_point' as const,
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex' as const, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude' as const)],
       }
       for (const [id, title] of [
         [a, 'Streaming A'],
@@ -148,6 +145,7 @@ test(
       await composer.fill('Return while still responding')
       await composer.press('Enter')
       const activeReply = window.locator('[data-pact-speaker="codex"]').last()
+      await activeReply.locator('[data-pact-live-activity-toggle]').click()
       await expect(
         activeReply.getByText('Reviewing current request.', { exact: true }),
       ).toBeVisible()
@@ -164,11 +162,12 @@ test(
         .poll(async () => (await health()).suppressedProgress)
         .toBeGreaterThan(beforeReturn.suppressedProgress)
       await window.getByRole('button', { name: 'Streaming A', exact: true }).click()
+      await activeReply.locator('[data-pact-live-activity-toggle]').click()
       await expect(
         activeReply.getByText('Reviewing current request.', { exact: true }),
       ).toBeVisible()
       await expect(activeReply.getByText(/Part 1 saved/)).toBeVisible()
-      await expect(activeReply.getByRole('button', { name: /Working ·/ })).toBeVisible()
+      await expect(activeReply.locator('[data-pact-live-activity-toggle]')).toBeVisible()
       await expect(window.getByText(/getting oriented/)).toHaveCount(0)
       const resumedRunId = await window.evaluate(async (sessionId) => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')

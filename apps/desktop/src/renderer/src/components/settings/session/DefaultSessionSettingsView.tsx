@@ -1,27 +1,79 @@
 import { useState } from 'react'
 
-import type { DefaultSessionSettings, DefaultSessionSettingsEditorState } from '@pact/contracts'
-
 import {
+  defaultBuiltInAdvisorRole,
+  resolveConfiguredAgents,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+} from '@pact/contracts'
+
+import { useI18n } from '../../../i18n/LocaleProvider'
+import { DefaultPermissionCard, settingsHaveWritableRole } from './DefaultPermissionCard'
+import {
+  deriveAgentAvailability,
   initialSessionSettings,
+  preferredReadyLeadAndAdvisor,
+  resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
   sessionSettingsEqual,
+  useActivePairCatalogs,
+  type EditingRoleTarget,
 } from './SessionSettingsFields'
 
 interface DefaultSessionSettingsViewProps {
   editorState?: DefaultSessionSettingsEditorState | undefined
+  runtimePreparation?: RuntimePreparation | undefined
   loading: boolean
   saving: boolean
   saveError?: string | undefined
   loadError?: string | undefined
   firstUse: boolean
   onRetry: () => void
-  onSave: (settings: DefaultSessionSettings) => void
+  onSave: (
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ) => void
 }
 
-function SettingsSkeleton(): React.JSX.Element {
+function resolveInitialDefaults(
+  editorState?: DefaultSessionSettingsEditorState,
+  runtimePreparation?: RuntimePreparation,
+): DefaultSessionSettings {
+  if (editorState?.current?.settings) return editorState.current.settings
+  if (editorState?.recommendedLeadAgentId) {
+    const [, advisorAgentId] = preferredReadyLeadAndAdvisor(
+      runtimePreparation,
+      editorState.recommendedLeadAgentId,
+      editorState.recommendedLeadAgentId,
+    )
+    return {
+      lead: {
+        agentId: editorState.recommendedLeadAgentId,
+        model: null,
+        effort: null,
+        speed: 'native',
+        capability: 'write',
+      },
+      roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
+    }
+  }
+  const [leadAgentId, advisorAgentId] = preferredReadyLeadAndAdvisor(
+    runtimePreparation,
+    initialSessionSettings.lead.agentId,
+    initialSessionSettings.roles[0]?.agentId ?? initialSessionSettings.lead.agentId,
+  )
+  return {
+    lead: { agentId: leadAgentId, model: null, effort: null, speed: 'native', capability: 'write' },
+    roles: [defaultBuiltInAdvisorRole(advisorAgentId)],
+  }
+}
+
+function SettingsSkeleton({ label }: { label: string }): React.JSX.Element {
   return (
-    <div className="space-y-section" aria-busy="true" aria-label="Loading default settings">
+    <div className="space-y-section" aria-busy="true" aria-label={label}>
       {[0, 1, 2].map((item) => (
         <div key={item} className="h-28 animate-pulse rounded-card bg-surface-muted" />
       ))}
@@ -31,6 +83,7 @@ function SettingsSkeleton(): React.JSX.Element {
 
 export function DefaultSessionSettingsView({
   editorState,
+  runtimePreparation,
   loading,
   saving,
   saveError,
@@ -39,27 +92,62 @@ export function DefaultSessionSettingsView({
   onRetry,
   onSave,
 }: DefaultSessionSettingsViewProps): React.JSX.Element {
-  const [settings, setSettings] = useState<DefaultSessionSettings>(
-    () => editorState?.current?.settings ?? initialSessionSettings,
+  const { t } = useI18n()
+  const [draft, setDraft] = useState<DefaultSessionSettings | undefined>(() =>
+    editorState ? resolveInitialDefaults(editorState, runtimePreparation) : undefined,
   )
+  const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
+  const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
+  const savedPermissionMode = editorState?.current?.settings.permissionMode
+  const [fullAccessConfirmed, setFullAccessConfirmed] = useState<boolean | undefined>(undefined)
+  const isFullAccessConfirmed = fullAccessConfirmed ?? savedPermissionMode === 'full'
+  const settings = draft ?? resolveInitialDefaults(editorState, runtimePreparation)
+  const hasWritableRole = settingsHaveWritableRole(settings)
+  const showFullAccessConfirm = hasWritableRole && settings.permissionMode === 'full'
+  const needsFullAccessConfirmation = showFullAccessConfirm && !isFullAccessConfirmed
+  const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
+  const configuredAgents = resolveConfiguredAgents(settings)
+  const requestedAgents =
+    probeAgent && !configuredAgents.includes(probeAgent)
+      ? [...configuredAgents, probeAgent]
+      : configuredAgents
+  const bridgeLoader =
+    typeof window !== 'undefined' &&
+    typeof window.pact?.getDefaultSessionSettingsEditorState === 'function'
+      ? (agents: RequestedAgentsInput) => window.pact.getDefaultSessionSettingsEditorState(agents)
+      : undefined
+  const { fetchedCatalogs, sameSource, pairCatalogLoading, refreshCatalogs } =
+    useActivePairCatalogs({
+      editorState,
+      baseCatalogs: editorState?.modelCatalogs,
+      requestedAgents,
+      agentAvailability,
+      enabled: Boolean(editorState),
+      loadForAgents: bridgeLoader,
+      onFallbackRefresh: onRetry,
+    })
+  const mergedCatalogs = editorState
+    ? resolveMergedDefaultModelCatalogs(editorState.modelCatalogs, fetchedCatalogs, sameSource)
+    : undefined
+  const leadReady =
+    !firstUse || !agentAvailability || (agentAvailability[settings.lead.agentId]?.available ?? true)
   const hasChanges =
     !editorState?.current || !sessionSettingsEqual(settings, editorState.current.settings)
 
   return (
-    <div className="mx-auto min-h-full w-full max-w-[64rem] px-section py-spacious sm:px-spacious">
+    <div className="mx-auto min-h-full w-full max-w-[48rem] px-section py-spacious sm:px-spacious">
       <header className="border-b border-border pb-section">
         <h1 className="text-title font-medium tracking-[-0.025em]">
-          {firstUse ? 'Set your collaboration defaults' : 'Default session settings'}
+          {firstUse ? t('session_settings.first_use_title') : t('session_settings.title')}
         </h1>
         <p className="mt-group max-w-[68ch] text-body leading-relaxed text-secondary">
-          Choose how new Sessions begin. Each Session receives its own copy and can change it
-          without changing this App default.
+          {t('session_settings.subtitle')}
         </p>
       </header>
 
       {loading && !editorState ? (
         <div className="mt-section">
-          <SettingsSkeleton />
+          <SettingsSkeleton label={t('session_settings.loading_aria')} />
         </div>
       ) : null}
 
@@ -74,7 +162,7 @@ export function DefaultSessionSettingsView({
             type="button"
             onClick={onRetry}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
@@ -84,57 +172,99 @@ export function DefaultSessionSettingsView({
           className="mt-section flex flex-wrap items-center justify-between gap-group rounded-control bg-status-warning-muted px-group py-2 text-caption text-status-warning-foreground"
           role="alert"
         >
-          <span>{loadError} Existing selections are still shown.</span>
+          <span>{t('session_settings.existing_shown', { error: loadError })}</span>
           <button
             className="h-7 rounded-control px-2 font-medium hover:bg-surface-raised/40"
             type="button"
             onClick={onRetry}
           >
-            Retry
+            {t('common.retry')}
           </button>
         </div>
       ) : null}
 
-      {editorState ? (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            onSave(settings)
-          }}
-        >
+      {editorState && mergedCatalogs ? (
+        <div>
           <SessionSettingsFields
             idPrefix="default-session"
+            scope="app"
             settings={settings}
-            modelCatalogs={editorState.modelCatalogs}
+            modelCatalogs={mergedCatalogs}
+            agentAvailability={agentAvailability}
             disabled={saving}
-            refreshing={loading}
+            refreshing={loading || pairCatalogLoading}
             showRefresh={!firstUse}
-            onChange={setSettings}
-            onRefresh={onRetry}
+            editingRole={editingRole}
+            onEditingRoleChange={setEditingRole}
+            onProbeAgent={setProbeAgent}
+            onChange={setDraft}
+            onRefresh={refreshCatalogs}
+          />
+
+          <DefaultPermissionCard
+            idPrefix="default-session"
+            settings={settings}
+            disabled={saving}
+            fullAccessConfirmed={isFullAccessConfirmed}
+            onFullAccessConfirmedChange={setFullAccessConfirmed}
+            onPermissionModeChange={(mode) => {
+              setFullAccessConfirmed(false)
+              setDraft({ ...settings, permissionMode: mode })
+            }}
           />
 
           <footer className="flex flex-wrap items-center justify-between gap-group border-t border-border py-section">
-            <div className="text-caption text-secondary">
+            <div className="text-caption text-tertiary">
               {saveError ? (
                 <p className="text-danger" role="alert">
                   {saveError}
                 </p>
               ) : (
-                <p>Only Sessions created after this save use the updated defaults.</p>
+                <p>{t('session_settings.footer_hint')}</p>
               )}
             </div>
             <button
               className="primary-action-button"
-              type="submit"
-              disabled={saving || loading || !hasChanges}
+              type="button"
+              disabled={
+                saving ||
+                loading ||
+                pairCatalogLoading ||
+                editingRole !== null ||
+                !hasChanges ||
+                !leadReady ||
+                needsFullAccessConfirmation
+              }
               data-busy={saving}
               aria-busy={saving}
+              onClick={() => {
+                if (needsFullAccessConfirmation) return
+                const preserveExistingPermission =
+                  !hasWritableRole ||
+                  (settings.permissionMode === savedPermissionMode &&
+                    savedPermissionMode !== undefined)
+                const permissionChangedToFull =
+                  !preserveExistingPermission && settings.permissionMode === 'full'
+                if (permissionChangedToFull && !isFullAccessConfirmed) return
+                const payload: DefaultSessionSettings = preserveExistingPermission
+                  ? { lead: settings.lead, roles: settings.roles }
+                  : settings
+                if (permissionChangedToFull) {
+                  onSave(payload, { confirmedFullAccess: true })
+                } else {
+                  onSave(payload)
+                }
+              }}
             >
               {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {saving ? 'Saving defaults' : firstUse ? 'Save and enter Pact' : 'Save defaults'}
+              {saving
+                ? t('session_settings.saving_defaults')
+                : firstUse
+                  ? t('session_settings.save_enter')
+                  : t('session_settings.save_defaults')}
             </button>
           </footer>
-        </form>
+        </div>
       ) : null}
     </div>
   )
@@ -143,12 +273,13 @@ export function DefaultSessionSettingsView({
 export function DefaultSessionOnboardingView(
   props: Omit<DefaultSessionSettingsViewProps, 'firstUse'>,
 ): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <section className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary">
       <header className="pact-titlebar h-12 shrink-0 border-b border-border bg-canvas">
         <div className="pact-titlebar-content flex h-full items-center justify-between px-section">
           <span className="text-body font-medium tracking-[-0.015em]">Pact</span>
-          <span className="text-caption text-tertiary">Final setup</span>
+          <span className="text-caption text-tertiary">{t('session_settings.final_setup')}</span>
         </div>
       </header>
       <div className="min-h-0 flex-1 overflow-auto bg-surface">

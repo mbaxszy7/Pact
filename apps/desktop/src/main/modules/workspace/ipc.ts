@@ -2,6 +2,8 @@ import { BrowserWindow, ipcMain, shell } from 'electron'
 
 import {
   IPC_CHANNELS,
+  externalEditorListInputSchema,
+  externalEditorOpenInputSchema,
   workspaceArchivePrepareInputSchema,
   workspaceArchiveOperationInputSchema,
   nativePermissionRespondInputSchema,
@@ -11,8 +13,34 @@ import {
   projectContextInputSchema,
   projectNameChangeSchema,
   projectFileReadInputSchema,
+  projectImageReadInputSchema,
+  projectSessionDefaultsGetInputSchema,
+  projectSessionDefaultsResetInputSchema,
+  projectSessionDefaultsSaveInputSchema,
+  projectWorktreeListInputSchema,
+  sessionWorktreeBindInputSchema,
+  sessionWorktreeRecreateInputSchema,
+  worktreeCommitInputSchema,
+  worktreeDeliveryInspectInputSchema,
+  worktreeSquashMergeInputSchema,
+  worktreeUndoMergeInputSchema,
   sessionArchiveInputSchema,
+  sessionDeleteConfirmInputSchema,
+  sessionDeletePrepareInputSchema,
+  sessionPinInputSchema,
+  sessionSidebarHiddenInputSchema,
   sessionCatalogPageInputSchema,
+  sessionPageInputSchema,
+  sessionGroupPageInputSchema,
+  sessionGroupDetailInputSchema,
+  sessionMembershipInputSchema,
+  locateSessionNavigationInputSchema,
+  sessionCreationStateInputSchema,
+  createSessionGroupInputSchema,
+  updateSessionGroupInputSchema,
+  moveSessionGroupInputSchema,
+  dissolveSessionGroupInputSchema,
+  setSessionGroupInputSchema,
   sessionCreateInputSchema,
   sessionCreationPrepareInputSchema,
   sessionMarkReadInputSchema,
@@ -21,6 +49,14 @@ import {
   sessionSettingsSaveInputSchema,
   sessionPermissionSaveInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionCheckpointRestoreAndForkInputSchema,
+  sessionCheckpointRestoreInputSchema,
+  sessionCheckpointRestorePreviewInputSchema,
+  sessionCheckpointsListInputSchema,
+  sessionDiffFileReadInputSchema,
+  sessionDiffReadInputSchema,
+  workingTreeDiffFileReadInputSchema,
+  workingTreeDiffReadInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -28,12 +64,14 @@ import {
 
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
+import type { ExternalEditorLauncher } from './external-editor-launcher'
 import type { ProjectCatalogController } from './project-catalog-controller'
 
 export function registerWorkspaceIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
   projectCatalog: ProjectCatalogController,
+  externalEditors?: ExternalEditorLauncher,
 ): () => void {
   ipcMain.handle(IPC_CHANNELS.workspaceArchivePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -198,16 +236,148 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.sessionCreationPrepare, (event, projectIdInput: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.sessionPageGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = sessionCreationPrepareInputSchema.safeParse({ projectId: projectIdInput })
+    const input = sessionPageInputSchema.safeParse(rawInput)
     return input.success
-      ? utilityClient.prepareSessionCreation(input.data)
+      ? utilityClient.getSessionPage(input.data)
       : Promise.resolve({
           ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session page request.' },
         })
   })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupsGet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionGroupPageInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getSessionGroups(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session group page request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupGet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionGroupDetailInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session group request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionMembershipGet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionMembershipInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getSessionMembership(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session membership request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionNavigationLocate, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = locateSessionNavigationInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.locateSessionNavigation(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session location request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionOrganizationRecover, (event) => {
+    trust.assertTrustedMainFrame(event)
+    return utilityClient.recoverSessionOrganization()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCreationState, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCreationStateInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getSessionCreationState(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Invalid Session creation request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupCreate, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = createSessionGroupInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.createSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session group.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupUpdate, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = updateSessionGroupInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.updateSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session group.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupMove, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = moveSessionGroupInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.moveSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session group move.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupDissolve, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = dissolveSessionGroupInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.dissolveSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session group.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionGroupSet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = setSessionGroupInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.setSessionGroup(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session group.' },
+        })
+  })
+
+  ipcMain.handle(
+    IPC_CHANNELS.sessionCreationPrepare,
+    (event, projectIdInput: unknown, requestedAgentsInput?: unknown) => {
+      trust.assertTrustedMainFrame(event)
+      const input = sessionCreationPrepareInputSchema.safeParse({
+        projectId: projectIdInput,
+        ...(requestedAgentsInput !== undefined ? { requestedAgents: requestedAgentsInput } : {}),
+      })
+      return input.success
+        ? utilityClient.prepareSessionCreation(input.data)
+        : Promise.resolve({
+            ok: false as const,
+            error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+          })
+    },
+  )
 
   ipcMain.handle(IPC_CHANNELS.sessionCreate, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -244,9 +414,13 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionArchive,
-    (event, sessionIdInput: unknown, operationId: unknown) => {
+    (event, sessionIdInput: unknown, operationId: unknown, worktreeDisposition: unknown) => {
       trust.assertTrustedMainFrame(event)
-      const input = sessionArchiveInputSchema.safeParse({ sessionId: sessionIdInput, operationId })
+      const input = sessionArchiveInputSchema.safeParse({
+        sessionId: sessionIdInput,
+        operationId,
+        ...(worktreeDisposition !== undefined ? { worktreeDisposition } : {}),
+      })
       return input.success
         ? utilityClient.archiveSession(input.data)
         : Promise.resolve({
@@ -267,16 +441,99 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.sessionSettingsGet, (event, sessionIdInput: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.sessionDeletePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = sessionSettingsInputSchema.safeParse({ sessionId: sessionIdInput })
+    const input = sessionDeletePrepareInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.prepareDeleteSession
+      ? utilityClient.prepareDeleteSession(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session to delete.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDeleteConfirm, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDeleteConfirmInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.confirmDeleteSession
+      ? utilityClient.confirmDeleteSession(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session to delete.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionSidebarHiddenSet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionSidebarHiddenInputSchema.safeParse(rawInput)
     return input.success
-      ? utilityClient.getSessionSettings(input.data)
+      ? utilityClient.setSessionSidebarHidden(input.data)
+      : { ok: false, error: { code: 'VALIDATION', message: 'Choose a valid Session.' } }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionPinSet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionPinInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.setSessionPinned(input.data)
       : Promise.resolve({
           ok: false as const,
           error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
         })
   })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsGet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsGetInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.getProjectSessionDefaultsEditorState(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsSave, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsSaveInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.saveProjectSessionDefaults(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Project default Session settings are invalid.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectSessionDefaultsReset, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectSessionDefaultsResetInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.resetProjectSessionDefaults(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
+  ipcMain.handle(
+    IPC_CHANNELS.sessionSettingsGet,
+    (event, sessionIdInput: unknown, requestedAgentsInput?: unknown) => {
+      trust.assertTrustedMainFrame(event)
+      const input = sessionSettingsInputSchema.safeParse({
+        sessionId: sessionIdInput,
+        ...(requestedAgentsInput !== undefined ? { requestedAgents: requestedAgentsInput } : {}),
+      })
+      return input.success
+        ? utilityClient.getSessionSettings(input.data)
+        : Promise.resolve({
+            ok: false as const,
+            error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+          })
+    },
+  )
 
   ipcMain.handle(IPC_CHANNELS.sessionSettingsSave, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -325,6 +582,17 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.projectImageRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectImageReadInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.readProjectImage(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'This image link is invalid.' },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.workspaceChangesRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceChangesReadInputSchema.safeParse(rawInput)
@@ -358,6 +626,255 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointsListInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.listSessionCheckpoints
+      ? utilityClient.listSessionCheckpoints(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestorePreview, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestorePreviewInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.previewSessionCheckpointRestore
+      ? utilityClient.previewSessionCheckpointRestore(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session Checkpoint.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestore, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestoreInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.restoreSessionCheckpoint
+      ? utilityClient.restoreSessionCheckpoint(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session Checkpoint.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionCheckpointRestoreAndFork, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionCheckpointRestoreAndForkInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.restoreAndForkSessionCheckpoint
+      ? utilityClient.restoreAndForkSessionCheckpoint(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Session Checkpoint and fork confirmation.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDiffReadInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.readSessionDiff
+      ? utilityClient.readSessionDiff(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session diff request.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionDiffFileRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionDiffFileReadInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.readSessionDiffFile
+      ? utilityClient.readSessionDiffFile(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session diff file.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workingTreeDiffRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workingTreeDiffReadInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Choose a valid working tree diff request.',
+        },
+      })
+    }
+    if (!utilityClient.readWorkingTreeDiff) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Working tree diff is unavailable.',
+        },
+      })
+    }
+    return utilityClient.readWorkingTreeDiff(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workingTreeDiffFileRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workingTreeDiffFileReadInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Choose a valid working tree diff file.' },
+      })
+    }
+    if (!utilityClient.readWorkingTreeDiffFile) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Working tree diff file preview is unavailable.',
+        },
+      })
+    }
+    return utilityClient.readWorkingTreeDiffFile(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = externalEditorListInputSchema.safeParse(rawInput === undefined ? {} : rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid external editor list request.' },
+      })
+    }
+    if (!externalEditors) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'External editor inspection is unavailable.',
+        },
+      })
+    }
+    return externalEditors.list(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.externalEditorOpen, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = externalEditorOpenInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Choose a valid external editor target.',
+        },
+      })
+    }
+    if (!externalEditors) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'External editor launch is unavailable.',
+        },
+      })
+    }
+    return externalEditors.open(input.data, () => trust.assertTrustedMainFrame(event))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.projectWorktreesList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectWorktreeListInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.listProjectWorktrees
+      ? utilityClient.listProjectWorktrees(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionWorktreeBind, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionWorktreeBindInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.bindSessionWorktree
+      ? utilityClient.bindSessionWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Session workspace option.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionWorktreeRecreate, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionWorktreeRecreateInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.recreateSessionWorktree
+      ? utilityClient.recreateSessionWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryInspect, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeDeliveryInspectInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.inspectWorktreeDelivery
+      ? utilityClient.inspectWorktreeDelivery(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryCommit, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeCommitInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.commitWorktree
+      ? utilityClient.commitWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: input.success
+              ? 'Worktree commit is unavailable.'
+              : 'Enter a valid commit message.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliverySquashMerge, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeSquashMergeInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.squashMergeWorktree
+      ? utilityClient.squashMergeWorktree(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: input.success
+              ? 'Worktree squash merge is unavailable.'
+              : 'Enter a valid squash commit message.',
+          },
+        })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.worktreeDeliveryUndoMerge, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = worktreeUndoMergeInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.undoWorktreeMerge
+      ? utilityClient.undoWorktreeMerge(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+        })
+  })
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchivePrepare)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceArchiveRead)
@@ -365,6 +882,13 @@ export function registerWorkspaceIpcHandlers(
     projectCatalog.dispose()
     ipcMain.removeHandler(IPC_CHANNELS.projectContextRead)
     ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryOpen)
+    ipcMain.removeHandler(IPC_CHANNELS.projectWorktreesList)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeBind)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeRecreate)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryInspect)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryCommit)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliverySquashMerge)
+    ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryUndoMerge)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRead)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputRespond)
     ipcMain.removeHandler(IPC_CHANNELS.nativeInputOpen)
@@ -381,13 +905,32 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionMarkRead)
     ipcMain.removeHandler(IPC_CHANNELS.sessionArchive)
     ipcMain.removeHandler(IPC_CHANNELS.sessionRestore)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDeletePrepare)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDeleteConfirm)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionSidebarHiddenSet)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionPinSet)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsGet)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsSave)
+    ipcMain.removeHandler(IPC_CHANNELS.projectSessionDefaultsReset)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsGet)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionPermissionSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSpeedSave)
     ipcMain.removeHandler(IPC_CHANNELS.projectFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.projectImageRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangeFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesUndo)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointsList)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestorePreview)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestore)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestoreAndFork)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffRead)
+    ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.externalEditorsList)
+    ipcMain.removeHandler(IPC_CHANNELS.externalEditorOpen)
+    externalEditors?.dispose()
   }
 }

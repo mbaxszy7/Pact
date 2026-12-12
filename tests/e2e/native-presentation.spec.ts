@@ -2,6 +2,7 @@ import { expect, type ElectronApplication } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { agentRuns, conversationMessages } from '../../packages/persistence/src/schema/index.js'
 import { quitPact } from './native-quit.js'
@@ -39,12 +40,8 @@ test(
         db.sessionRepository.create(
           { id, projectId, title: index ? `Attention ${index}` : 'Preserved workspace', createdAt },
           {
-            primaryAgentId: 'codex',
-            agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-            maxDiscussionRounds: 3,
-            runningMessagePolicy: 'next_round',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         if (index) {
@@ -159,14 +156,17 @@ test(
         await expect(quit).toHaveCount(0)
       }
       await page
-        .getByRole('button', { name: 'Claude Code permissions: Ask for approval', exact: true })
+        .getByRole('button', {
+          name: 'Lead permissions for the next task: Native settings',
+          exact: true,
+        })
         .click()
       await attention()
-      await expect(page.getByLabel('Claude Code permissions', { exact: true })).toBeHidden()
+      await expect(page.getByLabel('Lead permissions', { exact: true })).toBeHidden()
       await back()
       await expect(
         page.getByRole('button', {
-          name: 'Claude Code permissions: Ask for approval',
+          name: 'Lead permissions for the next task: Native settings',
           exact: true,
         }),
       ).toBeFocused()

@@ -3,9 +3,11 @@ import { useEffect, useId, useRef, useState } from 'react'
 
 import type { NativeQuitState } from '@pact/contracts'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { NativeSessionState } from './NativeSessionState'
 
 export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): React.JSX.Element {
+  const { t } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const pendingRef = useRef(false)
@@ -16,6 +18,11 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
   const descriptionId = useId()
   const confirming = state.phase === 'confirming'
   const canRespond = confirming && !pending
+  const shownCount = state.sessions.length
+  const onlyUnconfirmedWork =
+    state.sessions.length > 0 &&
+    state.activeCount === state.sessions.length &&
+    state.sessions.every((session) => session.state === 'unsettled')
   useEffect(() => {
     activeRef.current = true
     const trigger = document.activeElement
@@ -45,8 +52,7 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
       accepted = result.ok
       if (activeRef.current && !result.ok) setError(result.error.message)
     } catch {
-      if (activeRef.current)
-        setError('Could not confirm your choice. Try again to check this exit request.')
+      if (activeRef.current) setError(t('native_ui.quit.error_confirm'))
     } finally {
       if (!accepted) {
         pendingRef.current = false
@@ -72,17 +78,17 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
         <LogOut aria-hidden="true" className="size-5 text-secondary" strokeWidth={1.75} />
         <h2 id={headingId} className="text-subtitle font-medium">
           {confirming
-            ? 'Exit Pact?'
+            ? t('native_ui.quit.title_confirm')
             : state.phase === 'cancelling'
-              ? 'Keeping Pact open'
+              ? t('native_ui.quit.title_cancelling')
               : state.phase === 'unconfirmed'
-                ? 'Exit not yet confirmed'
-                : 'Exiting Pact'}
+                ? t('native_ui.quit.title_unconfirmed')
+                : t('native_ui.quit.title_closing')}
         </h2>
         {confirming ? (
           <button
             type="button"
-            aria-label="Cancel exit"
+            aria-label={t('native_ui.quit.cancel_aria')}
             disabled={!canRespond}
             onClick={() => void respond('cancel')}
             className="pact-native-close text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
@@ -95,16 +101,21 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
         <p id={descriptionId} className="text-body text-secondary">
           {confirming
             ? state.unknown
-              ? 'Pact could not confirm the current task status. Exiting may interrupt work that is still active.'
-              : 'Active or unsettled work may be interrupted.'
+              ? t('native_ui.quit.desc_unknown')
+              : onlyUnconfirmedWork
+                ? t('native_ui.quit.desc_unconfirmed_tasks')
+                : t('native_ui.quit.desc_active')
             : state.phase === 'cancelling'
-              ? 'Waiting for the exit request to be cancelled. Your tasks will stay in Pact.'
+              ? t('native_ui.quit.desc_cancelling')
               : state.phase === 'unconfirmed'
-                ? 'Pact is still waiting for its runtime to exit. Tasks may still be active; this window will close when exit is confirmed.'
-                : 'Waiting for tasks to end and saved work to finish closing.'}
+                ? t('native_ui.quit.desc_unconfirmed')
+                : t('native_ui.quit.desc_closing')}
         </p>
         {state.sessions.length ? (
-          <ul className="pact-native-quit-sessions" aria-label="Affected Sessions">
+          <ul
+            className="pact-native-quit-sessions"
+            aria-label={t('archive.confirm.affected_sessions_aria')}
+          >
             {state.sessions.map((session) => (
               <li key={session.sessionId}>
                 <MessageSquare
@@ -113,7 +124,9 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
                   strokeWidth={1.75}
                 />
                 <span className="pact-native-session-name">
-                  <span className="text-body">{session.title}</span>
+                  <span className="text-body">
+                    {resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)}
+                  </span>
                   <span className="text-caption text-secondary">{session.projectName}</span>
                 </span>
                 <NativeSessionState state={session.state} />
@@ -121,25 +134,21 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
             ))}
           </ul>
         ) : null}
-        {state.activeCount > state.sessions.length ? (
+        {state.activeCount > shownCount ? (
           <p className="text-caption text-secondary">
-            {state.activeCount - state.sessions.length} additional{' '}
-            {state.activeCount - state.sessions.length === 1 ? 'operation' : 'operations'} may also
-            be interrupted.
+            {t('native_ui.quit.more_operations', { count: state.activeCount - shownCount })}
           </p>
         ) : null}
-        {state.message ? <p className="text-body text-secondary">{state.message}</p> : null}
+        {state.message && !confirming && state.phase !== 'unconfirmed' ? (
+          <p className="text-body text-secondary">{state.message}</p>
+        ) : null}
         {error ? (
           <p className="text-body text-danger" role="alert">
             {error}
           </p>
         ) : null}
         {confirming ? (
-          <p className="text-caption text-secondary">
-            Saved conversations and files remain available after you exit. To keep Pact running in
-            the background, choose Cancel, then close the main window. Reopen Pact from the system
-            tray.
-          </p>
+          <p className="text-caption text-secondary">{t('native_ui.quit.tray_hint')}</p>
         ) : null}
       </div>
       <div className="pact-native-quit-actions">
@@ -152,7 +161,7 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
               onClick={() => void respond('cancel')}
               className="h-9 rounded-control px-panel text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -160,7 +169,7 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
               onClick={() => void respond('exit')}
               className="pact-native-quit-exit h-9 rounded-control bg-danger px-panel text-body font-medium disabled:cursor-wait disabled:opacity-60"
             >
-              Exit Pact
+              {t('native_ui.quit.cta_exit')}
             </button>
           </>
         ) : (
@@ -171,10 +180,10 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
               strokeWidth={1.75}
             />
             {state.phase === 'cancelling'
-              ? 'Cancelling exit…'
+              ? t('native_ui.quit.progress_cancelling')
               : state.phase === 'unconfirmed'
-                ? 'Waiting for runtime exit…'
-                : 'Exiting…'}
+                ? t('native_ui.quit.progress_waiting')
+                : t('native_ui.quit.progress_exiting')}
           </output>
         )}
       </div>

@@ -1,0 +1,647 @@
+import { and, desc, eq, inArray, isNotNull, isNull, lte, max, ne, sql } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
+
+import {
+  collaborationDocumentSchema,
+  collaborationReceivedMetadataSchema,
+  CONVERSATION_PAGE_BYTES,
+  frozenSkillInvocationSchema,
+  NATIVE_PERMISSION_REQUESTS,
+  nativePermissionRequestSchema,
+  originCrossSessionSchema,
+  originSideChatSchema,
+  runProgressStepsSchema,
+  type OriginCrossSession,
+  skillSelectionsSchema,
+  storedCommentAnchor,
+  terminalAttachmentSnapshotsSchema,
+  workspaceRestoreMessageMetaSchema,
+  type AgentActivity,
+  type AnchoredComment,
+  type CollaborationDocument,
+  type CollaborationTask,
+  type ConversationMessage,
+  type ConversationPage,
+  type NativeAgentContext,
+  type RunProgressStep,
+} from '@pact/contracts'
+
+import type { PactDrizzleDatabase } from '../drizzle-database.js'
+
+import {
+  agentRuns,
+  collaborationInputs,
+  conversationBodyInputs,
+  conversationBodyParts,
+  conversationMessages,
+  nativeAgentContexts,
+  nativeRebuildOperations,
+  sessionCheckpoints,
+  sessions,
+  type agentRunActivities,
+  type anchoredComments,
+} from '../schema/index.js'
+import { projectSessionTitle, type ProjectedSessionTitle } from '../session-projection.js'
+import {
+  publicRunColumns,
+  RunOperationConflictError,
+  type BackgroundReportIdentity,
+} from './types.js'
+
+export function storedReceivedMetadata(json: string) {
+  const value: unknown = JSON.parse(json)
+  // Retain the stored receipt while discarding a retired, nonexecuting UI action.
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const metadata = { ...value }
+    Reflect.deleteProperty(metadata, 'planningAction')
+    return collaborationReceivedMetadataSchema.parse(metadata)
+  }
+  return collaborationReceivedMetadataSchema.parse(value)
+}
+
+export function backgroundReportId(report: BackgroundReportIdentity): string {
+  const hex = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'pact-background-report-v1',
+        report.runId,
+        report.bindingGeneration,
+        report.nativeSessionId,
+        report.executorId,
+        report.frameId,
+      ]),
+    )
+    .digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+export const canonicalFingerprint = (facts: unknown): string =>
+  createHash('sha256').update(JSON.stringify(facts)).digest('hex')
+
+export function validBodyText(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(++index)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false
+    } else if (code >= 0xdc00 && code <= 0xdfff) return false
+  }
+  return true
+}
+
+export function samePlanContent(
+  left: CollaborationTask['planReference'],
+  right: CollaborationTask['planReference'],
+): boolean {
+  return (
+    left?.version === right?.version &&
+    left?.document.sha256 === right?.document.sha256 &&
+    left?.document.bytes === right?.document.bytes &&
+    left?.document.chars === right?.document.chars
+  )
+}
+
+export function storedDocuments(
+  text: string,
+): Array<{ key: string; source: CollaborationDocument }> {
+  const value: unknown = JSON.parse(text)
+  if (!Array.isArray(value))
+    throw new RunOperationConflictError('The frozen source manifest is invalid.')
+  return value.map((item: unknown) => {
+    if (!item || typeof item !== 'object' || typeof Reflect.get(item, 'key') !== 'string')
+      throw new RunOperationConflictError('The frozen source entry is invalid.')
+    return {
+      key: String(Reflect.get(item, 'key')),
+      source: collaborationDocumentSchema.parse(Reflect.get(item, 'source')),
+    }
+  })
+}
+
+/** A fixed template belongs to one connection; rows and parameters are never cached. */
+function lazyStatement<T>(build: () => { toSQL(): { sql: string }; prepare(): T }): () => T {
+  let statement: T | undefined
+  return () => {
+    if (statement === undefined) {
+      const query = build()
+      if (Buffer.byteLength(query.toSQL().sql) > 8192)
+        throw new Error('A fixed source query exceeds its SQL byte bound.')
+      statement = query.prepare()
+    }
+    return statement
+  }
+}
+
+// At most fourteen immutable templates. Each prepares on first use and SQLite
+// finalizes it when this Repository's connection closes. All facts are reread.
+export function createSourceQueries(database: PactDrizzleDatabase) {
+  return {
+    session: lazyStatement(() =>
+      database
+        .select()
+        .from(sessions)
+        .where(eq(sessions.id, sql.placeholder('sessionId'))),
+    ),
+    latestEligibleRun: lazyStatement(() =>
+      database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+            ne(agentRuns.controlDisposition, 'abandoned'),
+            isNull(agentRuns.forkSourceRunId),
+            sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND ${agentRuns.rolePersistence}='persistent' AND n.binding_generation<>${agentRuns.bindingGeneration})`,
+          ),
+        )
+        .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
+        .limit(1),
+    ),
+    latestCompleteVisibleSequence: lazyStatement(() =>
+      database
+        .select({ value: max(conversationMessages.sequence) })
+        .from(conversationMessages)
+        .where(
+          and(
+            eq(conversationMessages.sessionId, sql.placeholder('sessionId')),
+            eq(conversationMessages.role, 'assistant'),
+            eq(conversationMessages.state, 'complete'),
+            eq(conversationMessages.isVisible, true),
+          ),
+        ),
+    ),
+    activeReceivedInput: lazyStatement(() =>
+      database
+        .select()
+        .from(collaborationInputs)
+        .where(
+          and(
+            eq(collaborationInputs.sessionId, sql.placeholder('sessionId')),
+            inArray(collaborationInputs.state, ['accepted', 'blocked']),
+          ),
+        )
+        .orderBy(desc(collaborationInputs.createdAt))
+        .limit(1),
+    ),
+    run: lazyStatement(() =>
+      database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(eq(agentRuns.id, sql.placeholder('runId'))),
+    ),
+    latestRun: lazyStatement(() =>
+      database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(
+          eq(
+            agentRuns.id,
+            database
+              .select({ id: agentRuns.id })
+              .from(agentRuns)
+              .where(
+                and(
+                  eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+                  eq(agentRuns.roleId, sql.placeholder('roleId')),
+                  eq(agentRuns.agentId, sql.placeholder('agentId')),
+                  eq(agentRuns.rolePersistence, 'persistent'),
+                  isNull(agentRuns.forkSourceRunId),
+                ),
+              )
+              .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+              .limit(1),
+          ),
+        ),
+    ),
+    latestGenerationRun: lazyStatement(() =>
+      database
+        .select(publicRunColumns)
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.sessionId, sql.placeholder('sessionId')),
+            eq(agentRuns.roleId, sql.placeholder('roleId')),
+            eq(agentRuns.agentId, sql.placeholder('agentId')),
+            eq(agentRuns.rolePersistence, 'persistent'),
+            isNull(agentRuns.forkSourceRunId),
+            eq(agentRuns.bindingGeneration, sql.placeholder('generation')),
+            ne(agentRuns.controlDisposition, 'abandoned'),
+          ),
+        )
+        .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+        .limit(1),
+    ),
+    nativeContext: lazyStatement(() =>
+      database
+        .select()
+        .from(nativeAgentContexts)
+        .where(
+          and(
+            eq(nativeAgentContexts.sessionId, sql.placeholder('sessionId')),
+            eq(nativeAgentContexts.roleId, sql.placeholder('roleId')),
+          ),
+        ),
+    ),
+    lastRebuild: lazyStatement(() =>
+      database
+        .select({ id: nativeRebuildOperations.id })
+        .from(nativeRebuildOperations)
+        .where(
+          and(
+            eq(nativeRebuildOperations.sessionId, sql.placeholder('sessionId')),
+            eq(nativeRebuildOperations.roleId, sql.placeholder('roleId')),
+          ),
+        )
+        .orderBy(desc(nativeRebuildOperations.createdAt), desc(nativeRebuildOperations.id))
+        .limit(1),
+    ),
+    rebuild: lazyStatement(() =>
+      database
+        .select({
+          id: nativeRebuildOperations.id,
+          oldGeneration: nativeRebuildOperations.oldGeneration,
+          stage: nativeRebuildOperations.stage,
+          provisionalNativeSessionId: nativeRebuildOperations.provisionalNativeSessionId,
+          sourceHash: nativeRebuildOperations.sourceHash,
+          failureReason: nativeRebuildOperations.failureReason,
+          checkAction: nativeRebuildOperations.checkAction,
+        })
+        .from(nativeRebuildOperations)
+        .where(eq(nativeRebuildOperations.id, sql.placeholder('operationId'))),
+    ),
+    document: lazyStatement(() =>
+      database
+        .select()
+        .from(conversationBodyInputs)
+        .where(
+          and(
+            eq(conversationBodyInputs.id, sql.placeholder('documentId')),
+            eq(conversationBodyInputs.sessionId, sql.placeholder('sessionId')),
+            inArray(conversationBodyInputs.purpose, ['collaboration', 'answer']),
+          ),
+        ),
+    ),
+    earlierInputDocument: lazyStatement(() =>
+      database
+        .select({ found: sql<number>`1`.as('found') })
+        .from(sql`conversation_input_batches b
+          LEFT JOIN conversation_input_batch_members m ON m.batch_id=b.id`)
+        .where(sql`b.task_id=${sql.placeholder('taskId')} AND b.sequence<=${sql.placeholder('inputSequence')}
+          AND (json_extract(b.body_document_json,'$.id')=${sql.placeholder('documentId')}
+          OR json_extract(m.body_document_json,'$.id')=${sql.placeholder('documentId')}
+          OR json_extract(m.anchor_document_json,'$.id')=${sql.placeholder('documentId')})`)
+        .limit(1),
+    ),
+    quotedDocument: lazyStatement(() =>
+      database
+        .select({ found: sql<number>`1`.as('found') })
+        .from(sql`conversation_run_source_refs s
+          LEFT JOIN conversation_input_batches b ON b.id=s.batch_id
+          LEFT JOIN conversation_input_batch_members m ON m.batch_id=s.batch_id`)
+        .where(sql`s.run_id=${sql.placeholder('runId')} AND
+          (EXISTS (SELECT 1 FROM json_each(s.documents_json) j WHERE json_extract(j.value,'$.source.id')=${sql.placeholder('documentId')})
+          OR json_extract(b.body_document_json,'$.id')=${sql.placeholder('documentId')}
+          OR json_extract(m.body_document_json,'$.id')=${sql.placeholder('documentId')}
+          OR json_extract(m.anchor_document_json,'$.id')=${sql.placeholder('documentId')})`)
+        .limit(1),
+    ),
+    documentPart: lazyStatement(() =>
+      database
+        .select()
+        .from(conversationBodyParts)
+        .where(
+          and(
+            eq(conversationBodyParts.inputId, sql.placeholder('documentId')),
+            lte(conversationBodyParts.offset, sql.placeholder('offset')),
+          ),
+        )
+        .orderBy(desc(conversationBodyParts.offset))
+        .limit(1),
+    ),
+  }
+}
+
+export type SourceQueries = ReturnType<typeof createSourceQueries>
+
+export function fitsPage(page: ConversationPage): boolean {
+  return (
+    Buffer.byteLength(
+      JSON.stringify({
+        type: 'conversation.page.response',
+        requestId: '00000000-0000-0000-0000-000000000000',
+        result: { ok: true, value: page },
+      }),
+      'utf8',
+    ) <= CONVERSATION_PAGE_BYTES
+  )
+}
+
+export function toOriginSideChat(
+  row: {
+    originSideChatJson?: string | null
+  },
+  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
+): Pick<ConversationMessage, 'originSideChat'> {
+  if (!row.originSideChatJson) return {}
+  const parsed = originSideChatSchema.parse(JSON.parse(row.originSideChatJson))
+  const liveTitle = liveSideChatTitles?.get(parsed.sideChatId)
+  if (!liveTitle) {
+    return { originSideChat: parsed }
+  }
+  const next = {
+    sideChatId: parsed.sideChatId,
+    cutoffId: parsed.cutoffId,
+    sideChatTitle: liveTitle.title,
+    ...(liveTitle.titlePlaceholderKind
+      ? { sideChatTitlePlaceholderKind: liveTitle.titlePlaceholderKind }
+      : {}),
+  }
+  return { originSideChat: next }
+}
+
+export function toOriginCrossSession(
+  row: {
+    originCrossSessionJson?: string | null
+  },
+  liveCrossSessionSources?: ReadonlyMap<string, { readonly title: string }>,
+): Pick<ConversationMessage, 'originCrossSession'> {
+  if (!row.originCrossSessionJson) return {}
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(row.originCrossSessionJson)
+  } catch {
+    return {}
+  }
+  const parsed = originCrossSessionSchema.safeParse(parsedJson)
+  if (!parsed.success) return {}
+  if (!liveCrossSessionSources) {
+    return { originCrossSession: parsed.data }
+  }
+  const live = liveCrossSessionSources.get(parsed.data.sourceSessionId)
+  if (!live) {
+    return {
+      originCrossSession: {
+        ...parsed.data,
+        sourceDeleted: true,
+      },
+    }
+  }
+  const next: OriginCrossSession = {
+    ...parsed.data,
+    sourceSessionTitle: live.title,
+  }
+  delete next.sourceDeleted
+  return { originCrossSession: next }
+}
+
+export function toWorkspaceRestore(
+  row: { workspaceRestoreJson?: string | null },
+  protectiveCheckpointIds?: ReadonlySet<string>,
+): Pick<ConversationMessage, 'workspaceRestore'> {
+  if (!row.workspaceRestoreJson) return {}
+  const parsed = workspaceRestoreMessageMetaSchema.safeParse(JSON.parse(row.workspaceRestoreJson))
+  if (!parsed.success) return {}
+  const available =
+    parsed.data.protectiveCheckpointId !== null && protectiveCheckpointIds !== undefined
+      ? protectiveCheckpointIds.has(parsed.data.protectiveCheckpointId)
+      : parsed.data.protectiveCheckpointAvailable
+  return {
+    workspaceRestore: {
+      ...parsed.data,
+      ...(available !== undefined ? { protectiveCheckpointAvailable: available } : {}),
+    },
+  }
+}
+
+export function toMessageSkills(row: {
+  skillsJson?: string | null
+  skillInvocationJson?: string | null
+}): Pick<ConversationMessage, 'skills'> {
+  if (row.skillsJson !== null && row.skillsJson !== undefined)
+    return { skills: skillSelectionsSchema.parse(JSON.parse(row.skillsJson)) }
+  return row.skillInvocationJson
+    ? {
+        skills: frozenSkillInvocationSchema.parse(JSON.parse(row.skillInvocationJson)).selections,
+      }
+    : {}
+}
+
+export function toTerminalAttachments(row: {
+  terminalAttachmentsJson?: string | null
+}): Pick<ConversationMessage, 'terminalAttachments'> {
+  if (!row.terminalAttachmentsJson) return {}
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(row.terminalAttachmentsJson)
+  } catch {
+    return {}
+  }
+  const parsed = terminalAttachmentSnapshotsSchema.safeParse(parsedJson)
+  if (!parsed.success || parsed.data.length === 0) return {}
+  return { terminalAttachments: parsed.data }
+}
+
+export function toComment(row: typeof anchoredComments.$inferSelect): AnchoredComment {
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    body: row.body,
+    anchor: storedCommentAnchor(JSON.parse(row.anchorJson)),
+    status: row.sentWithMessageId ? 'sent' : 'draft',
+    position: row.position,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...(row.sentWithMessageId ? { sentWithMessageId: row.sentWithMessageId } : {}),
+  }
+}
+
+export function toActivity(row: typeof agentRunActivities.$inferSelect): AgentActivity {
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    runId: row.runId,
+    agentId: row.agentId,
+    nativeId: row.nativeId,
+    kind: row.kind,
+    title: row.title,
+    detailRevision: row.detailRevision,
+    status: row.status,
+    segmentOrdinal: row.segmentOrdinal,
+    sequence: row.sequence,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...(row.toolName ? { toolName: row.toolName } : {}),
+    ...(row.detail ? { detail: row.detail } : {}),
+  }
+}
+
+export function toMessageRoute(
+  row: Pick<typeof conversationMessages.$inferSelect, 'routeKind' | 'routeAgentsJson'>,
+): Pick<ConversationMessage, 'route'> | undefined {
+  if (!row.routeKind || !row.routeAgentsJson) return undefined
+  const agents: unknown = JSON.parse(row.routeAgentsJson)
+  if (
+    !Array.isArray(agents) ||
+    agents.some((agent) => agent !== 'claude' && agent !== 'codex' && agent !== 'agy')
+  )
+    throw new Error('Conversation Message has an invalid persisted route.')
+  if (row.routeKind === 'all') {
+    const [firstAgentId, secondAgentId] = agents
+    if (!firstAgentId || !secondAgentId || firstAgentId === secondAgentId)
+      throw new Error('Conversation Message has an invalid all-Agent route.')
+    return { route: { type: 'all', firstAgentId, secondAgentId } }
+  }
+  const [agentId] = agents
+  if (!agentId) throw new Error('Conversation Message has no routed Agent.')
+  return { route: { type: row.routeKind, agentId } }
+}
+
+export function truncateUtf16Safe(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  if (maxChars <= 0) return ''
+  let end = maxChars
+  const last = value.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return value.slice(0, end)
+}
+
+export function toNativeContext(row: typeof nativeAgentContexts.$inferSelect): NativeAgentContext {
+  return {
+    ...(row.permissionRequestsJson
+      ? {
+          permissionRequests: nativePermissionRequestSchema
+            .array()
+            .max(NATIVE_PERMISSION_REQUESTS)
+            .parse(JSON.parse(row.permissionRequestsJson)),
+        }
+      : {}),
+    sessionId: row.sessionId,
+    roleId: row.roleId,
+    agentId: row.agentId,
+    ...(row.nativeSessionId ? { nativeSessionId: row.nativeSessionId } : {}),
+    bindingGeneration: row.bindingGeneration,
+    continuationState: row.continuationState,
+    ...(row.executorId ? { executorId: row.executorId } : {}),
+    ...(row.recoveryReason ? { recoveryReason: truncateUtf16Safe(row.recoveryReason, 240) } : {}),
+    ...(row.recoveryAction ? { recoveryAction: row.recoveryAction } : {}),
+    state: row.state,
+    updatedAt: row.updatedAt,
+    ...(row.lastRunId ? { lastRunId: row.lastRunId } : {}),
+    ...(row.recoveryFailureKind ? { recoveryFailureKind: row.recoveryFailureKind } : {}),
+    ...(row.recoveryFailureMessage
+      ? { recoveryFailureMessage: truncateUtf16Safe(row.recoveryFailureMessage, 2048) }
+      : {}),
+    ...(row.rebuildMessageCount !== null ? { rebuildMessageCount: row.rebuildMessageCount } : {}),
+    ...(row.rebuiltThroughSequence !== null
+      ? { rebuiltThroughSequence: row.rebuiltThroughSequence }
+      : {}),
+  }
+}
+
+export function liveOriginSideChatTitles(
+  repo: { readonly database: PactDrizzleDatabase },
+  rows: ReadonlyArray<{ originSideChatJson?: string | null }>,
+): Map<string, ProjectedSessionTitle> {
+  const ids = new Set<string>()
+  for (const row of rows) {
+    if (!row.originSideChatJson) continue
+    const parsed = originSideChatSchema.safeParse(JSON.parse(row.originSideChatJson))
+    if (parsed.success) ids.add(parsed.data.sideChatId)
+  }
+  const titles = new Map<string, ProjectedSessionTitle>()
+  if (ids.size === 0) return titles
+  const uniqueIds = [...ids]
+  for (let start = 0; start < uniqueIds.length; start += 200) {
+    const chunk = uniqueIds.slice(start, start + 200)
+    const fetched = repo.database
+      .select({
+        id: sessions.id,
+        title: sessions.title,
+        titleSource: sessions.titleSource,
+      })
+      .from(sessions)
+      .where(inArray(sessions.id, chunk))
+      .all()
+    for (const entry of fetched) {
+      titles.set(entry.id, projectSessionTitle(entry.title, entry.titleSource, 'side_chat'))
+    }
+  }
+  return titles
+}
+
+export function liveProtectiveCheckpointIds(
+  repo: { readonly database: PactDrizzleDatabase },
+  rows: ReadonlyArray<{ sessionId: string; workspaceRestoreJson?: string | null }>,
+): Set<string> {
+  const idsBySession = new Map<string, Set<string>>()
+  for (const row of rows) {
+    if (!row.workspaceRestoreJson) continue
+    try {
+      const parsed = workspaceRestoreMessageMetaSchema.safeParse(
+        JSON.parse(row.workspaceRestoreJson),
+      )
+      if (parsed.success && parsed.data.protectiveCheckpointId) {
+        let set = idsBySession.get(row.sessionId)
+        if (!set) {
+          set = new Set()
+          idsBySession.set(row.sessionId, set)
+        }
+        set.add(parsed.data.protectiveCheckpointId)
+      }
+    } catch {
+      /* Ignore malformed metadata rows. */
+    }
+  }
+  const existing = new Set<string>()
+  for (const [sessionId, ids] of idsBySession) {
+    const uniqueIds = [...ids]
+    for (let start = 0; start < uniqueIds.length; start += 200) {
+      const chunk = uniqueIds.slice(start, start + 200)
+      const fetched = repo.database
+        .select({ id: sessionCheckpoints.id })
+        .from(sessionCheckpoints)
+        .where(
+          and(eq(sessionCheckpoints.sessionId, sessionId), inArray(sessionCheckpoints.id, chunk)),
+        )
+        .all()
+      for (const entry of fetched) existing.add(entry.id)
+    }
+  }
+  return existing
+}
+
+export function toProgressSteps(json: string | null | undefined): RunProgressStep[] | undefined {
+  if (!json) return undefined
+  try {
+    const parsed = runProgressStepsSchema.safeParse(JSON.parse(json))
+    return parsed.success && parsed.data.length > 0 ? parsed.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function readProgressStepRunsForUsers(
+  repo: { readonly database: PactDrizzleDatabase },
+  sessionId: string,
+  userMessageIds: readonly string[],
+) {
+  if (userMessageIds.length === 0) return []
+  const session = repo.database
+    .select({ parentSessionId: sessions.parentSessionId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  if (session?.parentSessionId) return []
+  return repo.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, sessionId),
+        inArray(agentRuns.userMessageId, [...userMessageIds]),
+        eq(agentRuns.roleId, 'lead'),
+        isNull(agentRuns.delegationId),
+        isNotNull(agentRuns.progressStepsJson),
+      ),
+    )
+    .all()
+}

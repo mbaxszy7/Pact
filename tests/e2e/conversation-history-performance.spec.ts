@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
 import { markdownVisibleProjection } from '../../apps/desktop/src/shared/message-anchor-text.js'
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import {
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_PAGE_BYTES,
@@ -62,7 +63,7 @@ test(
       expect(firstPage.bytes).toBeLessThanOrEqual(CONVERSATION_PAGE_BYTES)
       expect(firstPage.hasOlder).toBe(true)
 
-      await window.getByRole('button', { name: 'Show work log' }).click()
+      await window.locator('[data-pact-work-log-segment="0"] > button').click()
       await expect(window.getByText('Showing the latest 50 steps.')).toBeVisible()
       await expect(window.getByText('Step 10', { exact: true })).toBeVisible()
       await expect(window.getByText('Step 9', { exact: true })).toHaveCount(0)
@@ -500,15 +501,8 @@ async function seedLongConversation(fixture: RuntimeFixture): Promise<{
   database.sessionRepository.create(
     { id: sessionId, projectId, title: sessionTitle, createdAt },
     {
-      primaryAgentId: 'codex',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: 'gpt-5.6-sol', effort: 'high' },
-      },
-      maxDiscussionRounds: 6,
-      runningMessagePolicy: 'immediate_safe_point',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
 

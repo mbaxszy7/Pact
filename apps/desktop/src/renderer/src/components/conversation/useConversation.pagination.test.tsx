@@ -15,10 +15,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type {
   AgentActivity,
   AgentRun,
+  BackgroundStopTarget,
+  CollaborationSession,
   ConversationPage,
   ConversationPatch,
   DesktopBridge,
 } from '@pact/contracts'
+
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
 import { createQueueFixture } from '../../../../../../../packages/persistence/src/conversation-queue.test-helper.js'
 import { createRendererQueryClient } from '../../query-client'
@@ -77,7 +81,6 @@ function historyFixture(header: Partial<MessagePage['header']> = {}) {
           createdAt: timestamp,
           updatedAt: timestamp,
         },
-        hasActivities: false,
         hasComments: false,
       },
     ],
@@ -142,7 +145,7 @@ function historyFixture(header: Partial<MessagePage['header']> = {}) {
   }
   const change = (revision: number, mode: 'invalidate' | 'metadata') => {
     const { content: _content, ...message } = page(firstId, 100, 1, revision).messages[0]!.message
-    return { message, mode, hasActivities: false, hasComments: false }
+    return { message, mode, hasComments: false }
   }
   const defer = () => {
     let resolve!: (page: MessagePage) => void
@@ -157,7 +160,191 @@ function historyFixture(header: Partial<MessagePage['header']> = {}) {
   return { ...hook, page, firstId, getConversation, deliver, change, defer, client, onNotice }
 }
 
-function snapshotRun(
+async function blockedUploadFixture(holdAt: 'begin' | 'append') {
+  const f = historyFixture()
+  await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+  await waitFor(() => expect(f.result.current.history.draftsLoading).toBe(false))
+  const sessionId = f.page().sessionId,
+    inputId = crypto.randomUUID(),
+    text = '大'.repeat(25_000)
+  const uploadGate = Promise.withResolvers<void>(),
+    stopReply = Promise.withResolvers<Awaited<ReturnType<DesktopBridge['stopConversation']>>>()
+  let blocked = false,
+    uploaded = '',
+    sequence = 1
+  const patch = (): ConversationPatch => ({
+    version: 'conversation-patch-v1',
+    sessionId,
+    observation: { ...f.page().observation, sequence: ++sequence },
+    session: f.page().header.session,
+    messages: [],
+    activities: [],
+    runs: [],
+    activityStates: [],
+  })
+  const write = vi.fn<DesktopBridge['writeConversationInput']>(async (request) => {
+    if (request.type === 'release')
+      return { ok: true, value: { inputId, offset: 0, bytes: 0, chars: 0, sealed: false } }
+    if (request.type === 'append') {
+      if (request.inputId !== inputId || request.offset !== uploaded.length)
+        throw Error('The input upload escaped its exact acknowledged source')
+      uploaded += request.text
+    }
+    const state = {
+      inputId,
+      offset: uploaded.length,
+      bytes: new TextEncoder().encode(uploaded).byteLength,
+      chars: uploaded.length,
+      sealed: request.type === 'seal',
+    }
+    if (request.type === holdAt && !blocked) {
+      blocked = true
+      await uploadGate.promise
+    }
+    return { ok: true, value: state }
+  })
+  const stop = vi.fn<DesktopBridge['stopConversation']>(() => stopReply.promise)
+  const send = vi.fn<DesktopBridge['sendConversationMessage']>(async () => ({
+    ok: true,
+    value: patch(),
+  }))
+  window.pact.writeConversationInput = write
+  window.pact.stopConversation = stop
+  window.pact.sendConversationMessage = send
+  act(() => f.result.current.setComposer(text))
+  let submitted!: Promise<boolean>
+  act(() => {
+    submitted = f.result.current.send(text, [])
+  })
+  await waitFor(() => expect(blocked).toBe(true))
+  expect(send).not.toHaveBeenCalled()
+  const target: BackgroundStopTarget = {
+    runId: crypto.randomUUID(),
+    nativeSessionId: 'owned-background-session',
+    bindingGeneration: 2,
+    executorId: 'owned-background-executor',
+  }
+  return {
+    ...f,
+    sessionId,
+    inputId,
+    text,
+    target,
+    write,
+    stop,
+    send,
+    submitted,
+    uploaded: () => uploaded,
+    releaseUpload: () => uploadGate.resolve(),
+    acknowledgeStop: (ok: boolean) =>
+      stopReply.resolve(
+        ok
+          ? { ok: true, value: patch() }
+          : { ok: false, error: { code: 'CONFLICT', message: 'The background owner changed.' } },
+      ),
+    finish: async () => {
+      uploadGate.resolve()
+      stopReply.resolve({
+        ok: false,
+        error: { code: 'CONFLICT', message: 'The fixture is closing.' },
+      })
+      await act(async () => {
+        await submitted
+      })
+    },
+  }
+}
+
+it.each([
+  { holdAt: 'begin', acknowledged: true },
+  { holdAt: 'append', acknowledged: true },
+  { holdAt: 'begin', acknowledged: false },
+  { holdAt: 'append', acknowledged: false },
+] as const)(
+  'keeps the $holdAt upload owned while targeted background Stop settles; acknowledged=$acknowledged',
+  async ({ holdAt, acknowledged }) => {
+    const f = await blockedUploadFixture(holdAt)
+    try {
+      let stopped!: Promise<boolean>
+      act(() => {
+        stopped = f.result.current.stop(f.target)
+      })
+      await waitFor(() =>
+        expect(f.stop).toHaveBeenCalledExactlyOnceWith({
+          sessionId: f.sessionId,
+          background: f.target,
+        }),
+      )
+      expect(f.result.current.stopping).toBe(true)
+      expect(f.result.current.sending).toBe(true)
+      await act(async () => expect(await f.result.current.stop(f.target)).toBe(false))
+      expect(f.stop).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        f.acknowledgeStop(acknowledged)
+        expect(await stopped).toBe(acknowledged)
+      })
+      expect(f.result.current.stopping).toBe(false)
+      expect(f.result.current.sending).toBe(true)
+      expect(f.result.current.composer).toBe(f.text)
+      expect(f.result.current.error).toBe(
+        acknowledged ? undefined : 'The background owner changed.',
+      )
+      expect(f.write.mock.calls.some(([request]) => request.type === 'release')).toBe(false)
+      expect(f.send).not.toHaveBeenCalled()
+      await act(async () => {
+        f.releaseUpload()
+        expect(await f.submitted).toBe(true)
+      })
+      const begin = f.write.mock.calls.find(([request]) => request.type === 'begin')?.[0]
+      if (begin?.type !== 'begin') throw Error('The original upload nonce is unavailable')
+      expect(f.send).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          sessionId: f.sessionId,
+          clientMessageId: begin.clientMessageId,
+          inputId: f.inputId,
+          content: '',
+        }),
+      )
+      expect(f.uploaded()).toBe(f.text)
+      expect(f.result.current.sending).toBe(false)
+      expect(f.result.current.composer).toBe('')
+    } finally {
+      await f.finish()
+    }
+  },
+)
+
+it.each(['begin', 'append'] as const)(
+  'retains foreground Stop cancellation and late upload release during %s',
+  async (holdAt) => {
+    const f = await blockedUploadFixture(holdAt)
+    try {
+      await act(async () => {
+        expect(await f.result.current.stop()).toBe(true)
+        expect(await f.submitted).toBe(false)
+      })
+      expect(f.stop).not.toHaveBeenCalled()
+      expect(f.send).not.toHaveBeenCalled()
+      expect(f.result.current.composer).toBe(f.text)
+      expect(f.result.current.sending).toBe(false)
+      expect(f.result.current.stopping).toBe(false)
+      expect(f.result.current.error).toContain('Sending was cancelled')
+      await act(async () => f.releaseUpload())
+      await waitFor(() =>
+        expect(f.write).toHaveBeenCalledWith({
+          type: 'release',
+          sessionId: f.sessionId,
+          inputId: f.inputId,
+        }),
+      )
+      expect(f.send).not.toHaveBeenCalled()
+    } finally {
+      await f.finish()
+    }
+  },
+)
+
+function steeredRun(
   f: ReturnType<typeof historyFixture>,
   status: AgentRun['status'] = 'running',
 ): AgentRun {
@@ -172,18 +359,19 @@ function snapshotRun(
     settingsRevision: 1,
     model: null,
     effort: null,
-    outputSnapshots: {
-      count: 1,
+    steerSummary: {
+      settled: status === 'completed',
       lastInputMessageId: crypto.randomUUID(),
       lastInputSequence: 102,
-      settled: status === 'completed',
+      activeSegmentOrdinal: 1,
+      hasActiveSegmentBody: true,
     },
     createdAt: source.header.session.updatedAt,
     updatedAt: source.header.session.updatedAt,
   }
 }
 
-it('preserves a resident historical reading anchor outside latest25 when another Steer Run folds', async () => {
+it('keeps a resident historical reading anchor outside latest25 intact while a newer Steer Run completes', async () => {
   const fixture = await createQueueFixture()
   const client = createRendererQueryClient()
   let unmount: (() => void) | undefined
@@ -204,7 +392,7 @@ it('preserves a resident historical reading anchor outside latest25 when another
       agentId: 'codex',
       turnId: b.nativeTurnId,
       outputId: 'answer',
-      text: 'Current response.',
+      text: '\n\nCurrent response.',
     })
     let listener: ((patch: ConversationPatch) => void) | undefined
     const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => ({
@@ -237,14 +425,13 @@ it('preserves a resident historical reading anchor outside latest25 when another
     await act(async () => hook.result.current.history.ensureMessage(sourceId))
     act(() => {
       hook.result.current.history.protectReading(sourceId)
-      hook.result.current.history.setSnapshotFoldGuard?.(() => true)
       listener?.(
         fixture.repo.applyEvent(fixture.sessionId, b.id, {
           type: 'text.completed',
           agentId: 'codex',
           turnId: b.nativeTurnId,
           outputId: 'answer',
-          text: 'Full final response.',
+          text: 'Initial response.\n\nCurrent response.',
         }),
       )
       listener?.(
@@ -266,34 +453,21 @@ it('preserves a resident historical reading anchor outside latest25 when another
       listener?.(fixture.repo.settleKnownNativeEnding(b.id))
       listener?.(fixture.repo.recordNativeEffects(b.id, 'settled'))
     })
-    expect(hook.result.current.history.window?.preserveRunId).toBe(b.id)
     expect(
-      hook.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.outputSnapshots
+      hook.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.steerSummary
         ?.settled,
     ).toBe(true)
     expect(hook.result.current.history.gapRecoveryPending).toBe(false)
     expect(
-      Object.values(hook.result.current.history.window!.messageMeta).some(
-        (meta) => meta.bodyResync,
-      ),
-    ).toBe(false)
-    const readsBeforeFold = getConversation.mock.calls.length
-    await act(async () => hook.result.current.history.collapseEarlierResponses?.(b.id))
-    expect(getConversation.mock.calls).toHaveLength(readsBeforeFold)
-    expect(
       hook.result.current.history.window?.view.messages.some((message) => message.id === sourceId),
     ).toBe(true)
     expect(hook.result.current.history.window?.sourceMessageId).toBe(sourceId)
-    expect(hook.result.current.history.window?.preserveRunId).toBe(b.id)
     await act(async () => hook.result.current.history.loadLatest())
     expect(hook.result.current.history.window?.sourceMessageId).toBeUndefined()
-    await act(async () => hook.result.current.history.collapseEarlierResponses?.(b.id))
-    expect(hook.result.current.history.window?.preserveRunId).toBeUndefined()
-    expect(
-      hook.result.current.history.window?.view.messages.some(
-        (message) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(false)
+    const bSegments = hook.result.current.history.window?.view.messages.filter(
+      (message) => message.runId === b.id && message.role === 'assistant',
+    )
+    expect(bSegments?.map((m) => m.content)).toEqual(['Initial response.', 'Current response.'])
   } finally {
     unmount?.()
     client.clear()
@@ -301,11 +475,11 @@ it('preserves a resident historical reading anchor outside latest25 when another
   }
 })
 
-it('keeps historical A selected while B gets its first cut, then folds only B after its guard passes', async () => {
+it('preserves a historical around-message jump while a live Steer Run completes concurrently', async () => {
   const f = historyFixture()
   await waitFor(() => expect(f.result.current.history.window).toBeDefined())
-  const a = snapshotRun(f, 'completed'),
-    b = snapshotRun(f)
+  const a = steeredRun(f, 'completed'),
+    b = steeredRun(f)
   const sourceId = crypto.randomUUID()
   const release = f.defer()
   let reading!: Promise<void>
@@ -313,11 +487,8 @@ it('keeps historical A selected while B gets its first cut, then folds only B af
     reading = f.result.current.history.ensureMessage(sourceId)
   })
   act(() => f.deliver(2, [], { runs: [a, b], latestRunId: b.id }))
-  expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
   const source = f.page(sourceId, 80, 2)
   source.sourceMessageId = sourceId
-  source.snapshotView = { runId: a.id, mode: 'expanded' }
-  source.preserveRunId = b.id
   source.runs = [a, b]
   f.getConversation.mockResolvedValueOnce({ ok: true, value: source })
   await act(async () => {
@@ -329,42 +500,29 @@ it('keeps historical A selected while B gets its first cut, then folds only B af
     expect.objectContaining({
       aroundMessageId: sourceId,
       includeHistoricalSource: true,
-      preserveRunId: b.id,
     }),
   )
-  expect(f.result.current.history.window?.snapshotView).toEqual(source.snapshotView)
   const done = {
     ...b,
     status: 'completed' as const,
-    outputSnapshots: { ...b.outputSnapshots!, settled: true },
+    steerSummary: { ...b.steerSummary!, settled: true },
   }
   act(() => f.deliver(3, [], { runs: [done] }))
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => false))
-  const before = f.getConversation.mock.calls.length
-  await act(async () => f.result.current.history.collapseEarlierResponses?.(b.id))
-  expect(f.getConversation.mock.calls).toHaveLength(before)
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => true))
-  const folded = f.page(sourceId, 80, 3)
-  folded.snapshotView = source.snapshotView
-  folded.runs = [a, done]
-  f.getConversation.mockResolvedValueOnce({ ok: true, value: folded })
-  await act(async () => f.result.current.history.collapseEarlierResponses?.(b.id))
-  expect(f.getConversation).toHaveBeenLastCalledWith(
-    expect.objectContaining({ snapshotView: source.snapshotView }),
-  )
-  expect(f.getConversation.mock.calls.at(-1)?.[0]).not.toHaveProperty('preserveRunId')
-  expect(f.result.current.history.window?.preserveRunId).toBeUndefined()
-  expect(f.result.current.history.window?.snapshotView).toEqual(source.snapshotView)
+  expect(f.result.current.history.window?.sourceMessageId).toBe(sourceId)
+  expect(
+    f.result.current.history.window?.view.runs.find((run) => run.id === b.id)?.steerSummary
+      ?.settled,
+  ).toBe(true)
   f.client.clear()
 })
 
 it.each(['resident', 'latest', 'recover-latest'] as const)(
-  'supersedes an in-flight historical target with %s during a new Run cut',
+  'supersedes an in-flight historical target with %s during a new Steer Run',
   async (intent) => {
     const f = historyFixture()
     await waitFor(() => expect(f.result.current.history.window).toBeDefined())
     const oldTarget = crypto.randomUUID(),
-      b = snapshotRun(f)
+      b = steeredRun(f)
     const release = f.defer()
     let reading!: Promise<void>
     act(() => {
@@ -380,7 +538,6 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
       await act(async () => f.result.current.history.recoverLatest!())
     const latest = f.page(f.firstId, 100, 2)
     latest.runs = [b]
-    latest.preserveRunId = b.id
     f.getConversation.mockResolvedValueOnce({ ok: true, value: latest })
     await act(async () => {
       release(f.page(oldTarget, 50, 1))
@@ -388,7 +545,6 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
     })
     await waitFor(() => expect(f.result.current.history.loadingPage).toBe(false))
     expect(f.result.current.history.window?.view.messages[0]?.id).toBe(f.firstId)
-    expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
     const around = f.getConversation.mock.calls.filter(
       ([input]) => input.scope === 'messages' && input.aroundMessageId === oldTarget,
     )
@@ -396,23 +552,16 @@ it.each(['resident', 'latest', 'recover-latest'] as const)(
     expect(f.result.current.history.window?.sourceMessageId).toBe(
       intent === 'resident' ? f.firstId : undefined,
     )
-    const latestReads = f.getConversation.mock.calls.filter(
-      ([input]) => input.scope === 'messages' && !input.aroundMessageId,
-    )
-    expect(latestReads).toHaveLength(intent === 'resident' ? 1 : 2)
-    expect(latestReads.at(-1)?.[0]).toMatchObject(
-      intent === 'resident' ? { scope: 'messages' } : { scope: 'messages', preserveRunId: b.id },
-    )
     expect(f.result.current.history.gapRecoveryPending).toBe(false)
     f.client.clear()
   },
 )
 
-it('reissues a no-anchor gap recovery if the first live Steer cut invalidates its page', async () => {
+it('completes no-anchor gap recovery cleanly during a live Steer Run', async () => {
   const f = historyFixture()
   await waitFor(() => expect(f.result.current.history.window).toBeDefined())
   const release = f.defer(),
-    b = snapshotRun(f)
+    b = steeredRun(f)
   let recovery!: Promise<void>
   act(() => {
     recovery = f.result.current.history.recoverLatest!()
@@ -420,46 +569,13 @@ it('reissues a no-anchor gap recovery if the first live Steer cut invalidates it
   act(() => f.deliver(3, [], { runs: [b], latestRunId: b.id }))
   const latest = f.page(f.firstId, 100, 3)
   latest.runs = [b]
-  f.getConversation.mockResolvedValueOnce({ ok: true, value: latest })
   await act(async () => {
-    release(f.page())
+    release(latest)
     await recovery
   })
   await waitFor(() => expect(f.result.current.history.loadingPage).toBe(false))
-  expect(f.getConversation.mock.calls.at(-1)?.[0]).toMatchObject({ preserveRunId: b.id })
   expect(f.result.current.history.gapRecoveryPending).toBe(false)
   expect(f.result.current.history.window?.view.observation.sequence).toBe(3)
-  f.client.clear()
-})
-
-it('cannot let a stale A completion fold release the live preservation of B', async () => {
-  const f = historyFixture()
-  await waitFor(() => expect(f.result.current.history.window).toBeDefined())
-  const a = snapshotRun(f),
-    b = snapshotRun(f)
-  act(() => f.deliver(2, [], { runs: [a], latestRunId: a.id }))
-  const done = {
-    ...a,
-    status: 'completed' as const,
-    outputSnapshots: { ...a.outputSnapshots!, settled: true },
-  }
-  act(() => f.deliver(3, [], { runs: [done] }))
-  act(() => f.result.current.history.setSnapshotFoldGuard?.(() => true))
-  const release = f.defer()
-  let folding!: Promise<void>
-  act(() => {
-    folding = f.result.current.history.collapseEarlierResponses!(a.id)
-  })
-  act(() => f.deliver(4, [], { runs: [b], latestRunId: b.id }))
-  const stale = f.page(f.firstId, 100, 3)
-  stale.runs = [done]
-  await act(async () => {
-    release(stale)
-    await folding
-  })
-  expect(f.result.current.history.window?.preserveRunId).toBe(b.id)
-  expect(f.result.current.history.window?.view.runs.find((run) => run.id === b.id)).toEqual(b)
-  expect(f.result.current.history.window?.view.observation.sequence).toBe(4)
   f.client.clear()
 })
 
@@ -657,7 +773,14 @@ it.each(['new-selection', 'collapse'] as const)(
           {
             message: { ...initial.messages[0]!.message, runId: a.id },
             mode: 'metadata',
-            hasActivities: true,
+            workLogSummary: {
+              segmentOrdinal: 0,
+              toolSteps: 1,
+              failedSteps: 0,
+              interruptedSteps: 0,
+              hasThinking: false,
+              startedAt: now,
+            },
             hasComments: false,
           },
         ],
@@ -711,12 +834,13 @@ it.each(['new-selection', 'collapse'] as const)(
     await waitFor(() => expect(requests).toHaveLength(2))
     expect(requests[1]!.runId).toBe(b.id)
     await act(async () => requests[1]!.resolve(activityPage(b, live)))
-    await waitFor(() => expect(f.result.current.snapshot?.activities).toEqual([live]))
-    expect(f.result.current.history.window?.activityView?.runId).toBe(b.id)
-    expect(f.result.current.history.window?.activityView?.manual).toBe(
-      mode === 'new-selection' ? true : undefined,
+    await waitFor(() =>
+      expect(f.result.current.snapshot?.activities.some((item) => item.id === live.id)).toBe(true),
     )
-    expect(f.result.current.history.loadingActivityRunId).toBeUndefined()
+    const liveSegment = f.result.current.history.window?.activitySegments[`${b.id}:0`]
+    expect(liveSegment?.runId).toBe(b.id)
+    expect(liveSegment?.manual).toBe(mode === 'new-selection' ? true : undefined)
+    expect(f.result.current.history.loadingActivityKey).toBeUndefined()
   },
 )
 
@@ -745,7 +869,14 @@ it('shows an activity read error and permits Retry when the current selection re
         {
           message: { ...initial.messages[0]!.message, runId: run.id },
           mode: 'metadata',
-          hasActivities: true,
+          workLogSummary: {
+            segmentOrdinal: 0,
+            toolSteps: 1,
+            failedSteps: 0,
+            interruptedSteps: 0,
+            hasThinking: false,
+            startedAt: now,
+          },
           hasComments: false,
         },
       ],
@@ -768,7 +899,7 @@ it('shows an activity read error and permits Retry when the current selection re
     runId: run.id,
     message: 'The Work log changed. Open it again.',
   })
-  expect(f.result.current.history.loadingActivityRunId).toBeUndefined()
+  expect(f.result.current.history.loadingActivityKey).toBeUndefined()
 })
 
 it('checks the initialized current binding without routing to an old-generation Run', async () => {
@@ -1124,7 +1255,6 @@ it('does not erase a new interrupted partial reply when an older around-page set
         message: partial,
         mode: 'replace',
         text: 'Partial answer',
-        hasActivities: false,
         hasComments: false,
       },
     ]),
@@ -1134,7 +1264,6 @@ it('does not erase a new interrupted partial reply when an older around-page set
       {
         message: { ...partial, state: 'incomplete' },
         mode: 'metadata',
-        hasActivities: false,
         hasComments: false,
       },
     ]),
@@ -1149,4 +1278,439 @@ it('does not erase a new interrupted partial reply when an older around-page set
     state: 'incomplete',
   })
   fixture.client.clear()
+})
+
+it('keeps stale decision answers and the ordinary draft across session navigation until explicitly merged', async () => {
+  const f = historyFixture()
+  try {
+    await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+    const decision = {
+      reference: {
+        taskId: crypto.randomUUID(),
+        runId: crypto.randomUUID(),
+        decisionInputSequence: 1,
+        expectedInputSequence: 1,
+      },
+      questions: [
+        {
+          id: 'q1',
+          prompt: 'Delivery?',
+          selection: 'single' as const,
+          options: [
+            { id: 'o1', label: 'Queue' },
+            { id: 'o2', label: 'Steer' },
+          ],
+        },
+      ],
+      answers: { q1: { optionIds: ['o1'], text: 'After review' } },
+    }
+    act(() => f.result.current.setComposer('Ordinary draft'))
+    act(() => expect(f.result.current.history.setDecisionDraft?.(decision)).toBe(true))
+    const changed = {
+      ...decision,
+      reference: { ...decision.reference, runId: crypto.randomUUID() },
+    }
+    act(() => expect(f.result.current.history.setDecisionDraft?.(changed)).toBe(false))
+    f.rerender({ selected: undefined })
+    f.rerender({ selected: f.page().sessionId })
+    await waitFor(() => expect(f.result.current.history.decisionDraft).toEqual(decision))
+    expect(f.result.current.composer).toBe('Ordinary draft')
+    act(() => expect(f.result.current.history.clearDecisionDraft?.(true)).toBe(true))
+    expect(f.result.current.history.decisionDraft).toBeUndefined()
+    expect(f.result.current.composer).toContain('Ordinary draft\n\n**1. Delivery?**')
+    expect(f.result.current.composer).toContain('**Your answer:**\n\n- Queue')
+    expect(f.result.current.composer).toContain('After review')
+  } finally {
+    f.unmount()
+    f.client.clear()
+  }
+})
+
+it.each([true, false])(
+  'sends only decision answers and preserves the ordinary draft (acknowledged: %s)',
+  async (acknowledged) => {
+    const f = historyFixture()
+    try {
+      await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+      const decision = {
+        reference: {
+          taskId: crypto.randomUUID(),
+          runId: crypto.randomUUID(),
+          decisionInputSequence: 1,
+          expectedInputSequence: 1,
+        },
+        questions: [
+          { id: 'q1', prompt: 'Delivery?', selection: 'single' as const },
+          {
+            id: 'q2',
+            prompt: 'Keep boundaries/*?',
+            selection: 'single' as const,
+            options: [{ id: 'keep', label: 'Keep _rules_', description: 'Use `ESLint`' }],
+          },
+        ],
+        answers: {
+          q1: { optionIds: [], text: 'After review' },
+          q2: { optionIds: ['keep'], text: '' },
+        },
+      }
+      const send = vi.fn<DesktopBridge['sendConversationMessage']>().mockResolvedValue(
+        acknowledged
+          ? {
+              ok: true,
+              value: {
+                version: 'conversation-patch-v1',
+                sessionId: f.page().sessionId,
+                observation: { ...f.page().observation, sequence: 2 },
+                session: f.page().header.session,
+                messages: [],
+                activities: [],
+                runs: [],
+                activityStates: [],
+              },
+            }
+          : { ok: false, error: { code: 'CONFLICT', message: 'Request changed.' } },
+      )
+      window.pact.sendConversationMessage = send
+      act(() => f.result.current.setComposer('Unsent ordinary draft'))
+      act(() => expect(f.result.current.history.setDecisionDraft?.(decision)).toBe(true))
+      await act(async () =>
+        expect(
+          await f.result.current.send(
+            'Unsent ordinary draft',
+            [crypto.randomUUID()],
+            { type: 'agent', agentId: 'claude' },
+            [],
+            decision,
+          ),
+        ).toBe(acknowledged),
+      )
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          replyToDecision: decision.reference,
+          content:
+            '**Replies to your questions**\n\n**1. Delivery?**\n\n**Your answer:**\n\n\nAfter review\n\n**2. Keep boundaries/\\*?**\n\n**Your answer:**\n\n- Keep \\_rules\\_ — Use \\`ESLint\\`',
+          freezeDrafts: false,
+          commentIds: [],
+        }),
+      )
+      expect(send.mock.calls[0]?.[0]).not.toHaveProperty('route')
+      expect(send.mock.calls[0]?.[0]).not.toHaveProperty('imageIds')
+      expect(f.result.current.composer).toBe('Unsent ordinary draft')
+      expect(f.result.current.history.decisionDraft).toEqual(acknowledged ? undefined : decision)
+    } finally {
+      f.unmount()
+      f.client.clear()
+    }
+  },
+)
+
+it('freezes the user information with Send and preserves a declaration-only edit across its ACK', async () => {
+  const f = historyFixture()
+  await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+  await waitFor(() =>
+    expect(f.getConversation).toHaveBeenCalledWith(expect.objectContaining({ scope: 'drafts' })),
+  )
+  let acknowledge!: (value: Awaited<ReturnType<DesktopBridge['sendConversationMessage']>>) => void
+  const send = vi.fn<DesktopBridge['sendConversationMessage']>(
+    () =>
+      new Promise((resolve) => {
+        acknowledge = resolve
+      }),
+  )
+  window.pact.sendConversationMessage = send
+  const declaration = {
+    version: 'user-information-v1' as const,
+    id: crypto.randomUUID(),
+    kind: 'user_supplied_value' as const,
+    question: 'What launch date should be used?',
+    input: 'text' as const,
+    options: [],
+    state: { status: 'unanswered' as const },
+  }
+  act(() => {
+    f.result.current.setComposer('Keep the original request.')
+    f.result.current.setComposerUserInformation(declaration)
+  })
+  let submitted!: Promise<boolean>
+  act(() => {
+    submitted = f.result.current.send('Keep the original request.', [])
+  })
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+  expect(send.mock.calls[0]![0].userInformation).toEqual(declaration)
+  act(() => {
+    f.result.current.setComposerUserInformation({
+      ...declaration,
+      question: 'Which launch region should be used?',
+    })
+  })
+  await act(async () => {
+    acknowledge({
+      ok: true,
+      value: {
+        version: 'conversation-patch-v1',
+        sessionId: f.page().sessionId,
+        observation: { incarnation: f.page().observation.incarnation, sequence: 2 },
+        session: f.page().header.session,
+        messages: [],
+        activities: [],
+        runs: [],
+        activityStates: [],
+      },
+    })
+    expect(await submitted).toBe(true)
+  })
+  expect(f.result.current.composer).toBe('Keep the original request.')
+  expect(f.result.current.composerUserInformation?.question).toBe(
+    'Which launch region should be used?',
+  )
+})
+
+it.each(['valid question', ''])(
+  'sends collaboration answers while preserving an ordinary declaration (%s)',
+  async (question) => {
+    const f = historyFixture()
+    await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+    const declaration = {
+      version: 'user-information-v1' as const,
+      id: crypto.randomUUID(),
+      kind: 'user_supplied_value' as const,
+      question,
+      input: 'text' as const,
+      options: [],
+      state: { status: 'unanswered' as const },
+    }
+    const decision = {
+      reference: {
+        taskId: crypto.randomUUID(),
+        runId: crypto.randomUUID(),
+        decisionInputSequence: 1,
+        expectedInputSequence: 1,
+      },
+      questions: [{ id: 'q1', prompt: 'Which delivery?', selection: 'single' as const }],
+      answers: { q1: { optionIds: [], text: 'After review' } },
+    }
+    const send = vi.fn<DesktopBridge['sendConversationMessage']>().mockResolvedValue({
+      ok: true,
+      value: {
+        version: 'conversation-patch-v1',
+        sessionId: f.page().sessionId,
+        observation: { ...f.page().observation, sequence: 2 },
+        session: f.page().header.session,
+        messages: [],
+        activities: [],
+        runs: [],
+        activityStates: [],
+      },
+    })
+    window.pact.sendConversationMessage = send
+    act(() => {
+      f.result.current.setComposer('Untouched ordinary draft')
+      f.result.current.setComposerUserInformation(declaration)
+    })
+    act(() => expect(f.result.current.history.setDecisionDraft?.(decision)).toBe(true))
+    await act(async () =>
+      expect(
+        await f.result.current.send('Untouched ordinary draft', [], undefined, [], decision),
+      ).toBe(true),
+    )
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]![0]).not.toHaveProperty('userInformation')
+    expect(f.result.current.composerUserInformation).toEqual(declaration)
+    expect(f.result.current.composer).toBe('Untouched ordinary draft')
+  },
+)
+
+it('invokes onSessionRead after markSessionRead succeeds in markSelectedRead and skips it on failure', async () => {
+  const sessionId = crypto.randomUUID()
+  const projectId = crypto.randomUUID()
+  const incarnation = crypto.randomUUID()
+  const timestamp = new Date().toISOString()
+  const firstId = crypto.randomUUID()
+
+  const initialPage: FixturePage = {
+    scope: 'messages',
+    sessionId,
+    observation: { incarnation, sequence: 1 },
+    header: {
+      session: {
+        id: sessionId,
+        title: 'Side chat',
+        titleSource: 'local',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: true,
+        updatedAt: timestamp,
+      },
+      commentsRevision: 0,
+    },
+    messages: [
+      {
+        kind: 'complete',
+        message: {
+          id: firstId,
+          sessionId,
+          role: 'user',
+          content: 'Question',
+          contentRevision: 0,
+          state: 'complete',
+          sequence: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+        hasComments: false,
+      },
+    ],
+    runs: [],
+    hasOlder: false,
+    hasNewer: false,
+  }
+
+  let listener: ((patch: ConversationPatch) => void) | undefined
+  const readSession: CollaborationSession = {
+    id: sessionId,
+    projectId,
+    parentSessionId: crypto.randomUUID(),
+    sideChatOrigin: 'btw',
+    title: 'Side chat',
+    titleSource: 'local',
+    status: 'idle',
+    activity: { state: 'idle' },
+    hasUnread: false,
+    settings: {
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
+    },
+    settingsRevision: 1,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  }
+
+  const markSessionRead = vi
+    .fn<DesktopBridge['markSessionRead']>()
+    .mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'UNCERTAIN', message: 'Temporary failure' },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: { kind: 'change', revision: 2, session: readSession },
+    })
+
+  vi.stubGlobal('pact', {
+    getConversation: vi.fn<DesktopBridge['getConversation']>(async (input) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      return { ok: true, value: initialPage }
+    }),
+    setConversationInterest: vi
+      .fn<DesktopBridge['setConversationInterest']>()
+      .mockResolvedValue({ ok: true, value: { ready: true } }),
+    markSessionRead,
+    onConversationChanged: (callback: (patch: ConversationPatch) => void) => {
+      listener = callback
+      return () => {
+        listener = undefined
+      }
+    },
+  })
+
+  const client = createRendererQueryClient()
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children)
+  const onNotice = vi.fn<(message: string) => void>()
+  const onSessionRead = vi.fn<(session: typeof readSession) => void>()
+
+  const hook = renderHook(
+    () => useConversation(sessionId, onNotice, true, onNotice, onNotice, { onSessionRead }),
+    { wrapper },
+  )
+
+  await waitFor(() => expect(hook.result.current.snapshot).toBeDefined())
+
+  const emitCompleteAssistant = (observationSequence: number, messageSequence: number) => {
+    listener?.({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: observationSequence },
+      session: initialPage.header.session,
+      messages: [
+        {
+          mode: 'replace',
+          text: `Answer ${messageSequence}`,
+          message: {
+            id: crypto.randomUUID(),
+            sessionId,
+            role: 'assistant',
+            agentId: 'codex',
+            contentRevision: 1,
+            state: 'complete',
+            sequence: messageSequence,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+          hasComments: false,
+        },
+      ],
+      activities: [],
+      runs: [],
+      activityStates: [],
+    })
+  }
+
+  // First attempt fails -> onSessionRead must not fire, and the failed sequence can be retried.
+  act(() => emitCompleteAssistant(2, 2))
+  await waitFor(() => expect(markSessionRead).toHaveBeenCalledTimes(1))
+  expect(onSessionRead).not.toHaveBeenCalled()
+
+  // Second attempt succeeds -> onSessionRead receives the updated session from markSessionRead.
+  act(() => emitCompleteAssistant(3, 2))
+  await waitFor(() => expect(markSessionRead).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(onSessionRead).toHaveBeenCalledWith(readSession))
+})
+
+it('preserves referential stability for projection-backed history callbacks across re-renders', async () => {
+  const f = historyFixture()
+  await waitFor(() => expect(f.result.current.snapshot).toBeDefined())
+
+  const before = {
+    setActivityReading: f.result.current.history.setActivityReading,
+    loadActivities: f.result.current.history.loadActivities,
+    loadOlder: f.result.current.history.loadOlder,
+    loadLatest: f.result.current.history.loadLatest,
+    recoverLatest: f.result.current.history.recoverLatest,
+    loadMoreDrafts: f.result.current.history.loadMoreDrafts,
+    firstDraftPage: f.result.current.history.firstDraftPage,
+    retryDrafts: f.result.current.history.retryDrafts,
+    retryComments: f.result.current.history.retryComments,
+    cachePatch: f.result.current.history.cachePatch,
+    closeRunArtifacts: f.result.current.history.closeRunArtifacts,
+  }
+
+  act(() => {
+    f.result.current.history.setActivityReading?.(crypto.randomUUID(), true, 0)
+  })
+  f.rerender({ selected: f.page().sessionId })
+
+  expect(f.result.current.history.setActivityReading).toBe(before.setActivityReading)
+  expect(f.result.current.history.loadActivities).toBe(before.loadActivities)
+  expect(f.result.current.history.loadOlder).toBe(before.loadOlder)
+  expect(f.result.current.history.loadLatest).toBe(before.loadLatest)
+  expect(f.result.current.history.recoverLatest).toBe(before.recoverLatest)
+  expect(f.result.current.history.loadMoreDrafts).toBe(before.loadMoreDrafts)
+  expect(f.result.current.history.firstDraftPage).toBe(before.firstDraftPage)
+  expect(f.result.current.history.retryDrafts).toBe(before.retryDrafts)
+  expect(f.result.current.history.retryComments).toBe(before.retryComments)
+  expect(f.result.current.history.cachePatch).toBe(before.cachePatch)
+  expect(f.result.current.history.closeRunArtifacts).toBe(before.closeRunArtifacts)
 })

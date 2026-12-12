@@ -587,12 +587,12 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
       sent = value.result.current.send(value.result.current.composer, [])
     })
     await waitFor(() => expect(patch).toBeDefined())
-    act(() => value.result.current.setComposer('@claude next draft'))
+    act(() => value.result.current.setComposer('@advisor next draft'))
     await act(async () => {
       ack.resolve({ ok: true, value: patch! })
       expect(await sent).toBe(true)
     })
-    expect(value.result.current.composer).toBe('@claude next draft')
+    expect(value.result.current.composer).toBe('@advisor next draft')
     expect(value.fixture.repo.rebuildInputRecovery(value.fixture.sessionId)).toBeNull()
     const run = value.fixture.repo.latestAgentRun(value.fixture.sessionId, value.fixture.agentId)!
     act(() =>
@@ -603,7 +603,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     await waitFor(() => expect(value.result.current.history.draftsLoading).toBe(false))
     await act(async () => {
       expect(
-        await value.result.current.send('@claude next draft', [], {
+        await value.result.current.send('@advisor next draft', [], {
           type: 'agent',
           agentId: 'claude',
         }),

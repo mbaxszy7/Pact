@@ -31,7 +31,9 @@ import {
   type NativeQuitState,
   type NativeSessionRow,
   type RpcResult,
+  type SupportedUiLocale,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { ApplicationIdentity } from '../application-identity'
 import type { RendererTrust } from '../renderer-trust'
@@ -181,6 +183,90 @@ const nativeChannels = [
   IPC_CHANNELS.nativeQuitRespond,
 ]
 
+const WINDOWS_LAUNCH_ENV_DEFAULT_MAX_CACHE = 16
+const WINDOWS_BADGE_BITMAP_SIZE = 32
+
+const WINDOWS_BADGE_FONT: Record<string, readonly number[]> = {
+  '0': [0b0110, 0b1001, 0b1001, 0b1001, 0b0110],
+  '1': [0b0100, 0b1100, 0b0100, 0b0100, 0b1110],
+  '2': [0b0110, 0b1001, 0b0010, 0b0100, 0b1111],
+  '3': [0b1110, 0b0001, 0b0110, 0b0001, 0b1110],
+  '4': [0b1001, 0b1001, 0b1111, 0b0001, 0b0001],
+  '5': [0b1111, 0b1000, 0b1110, 0b0001, 0b1110],
+  '6': [0b0110, 0b1000, 0b1110, 0b1001, 0b0110],
+  '7': [0b1111, 0b0001, 0b0010, 0b0100, 0b0100],
+  '8': [0b0110, 0b1001, 0b0110, 0b1001, 0b0110],
+  '9': [0b0110, 0b1001, 0b0111, 0b0001, 0b0110],
+  '+': [0b000, 0b010, 0b111, 0b010, 0b000],
+}
+
+export function renderWindowsBadgeBitmap(label: string): Electron.NativeImage {
+  const size = WINDOWS_BADGE_BITMAP_SIZE
+  const buffer = Buffer.alloc(size * size * 4)
+  const center = (size - 1) / 2
+  const outerRadius = 14.5
+  const featherStart = 13.7
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const distance = Math.hypot(x - center, y - center)
+      if (distance > outerRadius + 0.8) continue
+      const alpha =
+        distance <= featherStart
+          ? 1
+          : Math.max(
+              0,
+              Math.min(1, (outerRadius + 0.6 - distance) / (outerRadius + 0.6 - featherStart)),
+            )
+      if (alpha <= 0) continue
+      const offset = (y * size + x) * 4
+      // Chromium nativeImage.createFromBitmap expects premultiplied BGRA pixels.
+      buffer[offset] = Math.round(0x29 * alpha)
+      buffer[offset + 1] = Math.round(0x38 * alpha)
+      buffer[offset + 2] = Math.round(0xd9 * alpha)
+      buffer[offset + 3] = Math.round(255 * alpha)
+    }
+  }
+
+  const glyphs = label.split('').map((character) => ({
+    rows: WINDOWS_BADGE_FONT[character] ?? WINDOWS_BADGE_FONT['+']!,
+    cols: character === '+' ? 3 : 4,
+  }))
+  const scale = 2
+  const gap = 1
+  const totalWidth = glyphs.reduce(
+    (sum, glyph, index) => sum + glyph.cols * scale + (index > 0 ? gap : 0),
+    0,
+  )
+  const startX = Math.round((size - totalWidth) / 2)
+  const startY = Math.round((size - 5 * scale) / 2)
+
+  let cursorX = startX
+  for (const glyph of glyphs) {
+    for (let row = 0; row < 5; row += 1) {
+      const bits = glyph.rows[row] ?? 0
+      for (let col = 0; col < glyph.cols; col += 1) {
+        if ((bits & (1 << (glyph.cols - 1 - col))) === 0) continue
+        for (let dy = 0; dy < scale; dy += 1) {
+          for (let dx = 0; dx < scale; dx += 1) {
+            const px = cursorX + col * scale + dx
+            const py = startY + row * scale + dy
+            if (px < 0 || px >= size || py < 0 || py >= size) continue
+            const offset = (py * size + px) * 4
+            buffer[offset] = 0xff
+            buffer[offset + 1] = 0xff
+            buffer[offset + 2] = 0xff
+            buffer[offset + 3] = 0xff
+          }
+        }
+      }
+    }
+    cursorX += glyph.cols * scale + gap
+  }
+
+  return nativeImage.createFromBitmap(buffer, { width: size, height: size, scaleFactor: 2 })
+}
+
 function unavailable(message: string): RpcResult<never> {
   return { ok: false, error: { code: 'CONFLICT', message } }
 }
@@ -216,7 +302,13 @@ export class NativePresence {
   private systemEnding = false
   private jumpListAvailable = true
   private readonly taskbarTarget: WindowsTaskbarTarget | undefined
+  private notificationBadgeCount = 0
+  private notificationBadgeLabel = ''
+  private dockBounceId: number | undefined
+  private windowFlashing = false
+  private readonly windowsBadgeCache = new Map<string, Electron.NativeImage>()
   private readError = false
+  private locale: SupportedUiLocale = 'en'
   private readonly removePresenceSubscription: () => void
 
   constructor(
@@ -262,6 +354,29 @@ export class NativePresence {
     app.on('activate', this.activate)
     app.on('second-instance', this.secondInstance)
     this.registerIpc()
+  }
+
+  setLocale(locale: SupportedUiLocale): void {
+    if (this.locale === locale) return
+    this.locale = locale
+    if (this.disposed) return
+    if (this.started) {
+      this.updateMenu()
+      if (this.notificationBadgeLabel) this.applyWindowsOverlayBadge()
+      if (process.platform === 'win32' && this.snapshot && !this.readError) {
+        void this.refresh()
+      }
+    }
+  }
+
+  private displayRowTitle(row: Pick<NativeSessionRow, 'title' | 'titlePlaceholderKind'>): string {
+    if (row.titlePlaceholderKind === 'session') {
+      return createNativeTranslator(this.locale).t('native.placeholder.session')
+    }
+    if (row.titlePlaceholderKind === 'side_chat') {
+      return createNativeTranslator(this.locale).t('native.placeholder.side_chat')
+    }
+    return row.title
   }
 
   start(): void {
@@ -357,9 +472,13 @@ export class NativePresence {
       this.rendererResponsive = false
       this.refreshQuitFallback()
     }
+    const focused = (): void => {
+      if (this.window === window) this.stopWindowFlash()
+    }
     const detach = (): void => {
       window.removeListener('close', close)
       window.removeListener('closed', closed)
+      window.removeListener('focus', focused)
       window.removeListener('session-end', this.systemShutdown)
       window.removeListener('unresponsive', unresponsive)
       window.removeListener('responsive', responsive)
@@ -371,12 +490,15 @@ export class NativePresence {
         this.window = undefined
         this.presentation = undefined
         this.quitUiReady = false
+        this.windowFlashing = false
       }
       if (this.detachWindow === detach) this.detachWindow = undefined
     }
     this.detachWindow = detach
+    this.applyWindowsOverlayBadge()
     window.on('close', close)
     window.once('closed', closed)
+    window.on('focus', focused)
     window.on('session-end', this.systemShutdown)
     window.on('unresponsive', unresponsive)
     window.on('responsive', responsive)
@@ -402,6 +524,147 @@ export class NativePresence {
     }
     this.presentation?.show()
     this.refreshQuitFallback()
+  }
+
+  isWindowUsable(): boolean {
+    return Boolean(
+      this.window &&
+      !this.window.isDestroyed() &&
+      !this.window.webContents.isDestroyed() &&
+      this.rendererResponsive,
+    )
+  }
+
+  isWindowFocused(): boolean {
+    return Boolean(this.window && !this.window.isDestroyed() && this.window.isFocused())
+  }
+
+  isWindowVisible(): boolean {
+    return Boolean(
+      this.window &&
+      !this.window.isDestroyed() &&
+      this.window.isVisible() &&
+      !this.window.isMinimized(),
+    )
+  }
+
+  setNotificationBadgeCount(count: number): void {
+    if (!this.publishShell) return
+    const normalizedCount =
+      this.disposed || !Number.isFinite(count) || count <= 0 ? 0 : Math.min(100, Math.floor(count))
+    const label =
+      normalizedCount === 0 ? '' : normalizedCount > 99 ? '99+' : String(normalizedCount)
+    const previousCount = this.notificationBadgeCount
+    this.notificationBadgeCount = normalizedCount
+
+    if (process.platform === 'darwin') {
+      if (label !== this.notificationBadgeLabel) {
+        this.notificationBadgeLabel = label
+        app.dock?.setBadge(label)
+      }
+      if (normalizedCount === 0) {
+        this.cancelDockBounce()
+      } else if (normalizedCount > previousCount) {
+        this.cancelDockBounce()
+        const bounceId = app.dock?.bounce('informational')
+        this.dockBounceId = typeof bounceId === 'number' && bounceId >= 0 ? bounceId : undefined
+      }
+      return
+    }
+
+    if (process.platform === 'win32') {
+      if (label !== this.notificationBadgeLabel) {
+        this.notificationBadgeLabel = label
+        this.applyWindowsOverlayBadge()
+      }
+      if (normalizedCount === 0) {
+        this.stopWindowFlash()
+      } else if (
+        normalizedCount > previousCount &&
+        !this.isWindowFocused() &&
+        this.window &&
+        !this.window.isDestroyed()
+      ) {
+        try {
+          this.window.flashFrame(true)
+          this.windowFlashing = true
+        } catch {
+          /* Best-effort taskbar flash on unsupported environments. */
+        }
+      }
+    }
+  }
+
+  private cancelDockBounce(): void {
+    if (this.dockBounceId === undefined) return
+    try {
+      app.dock?.cancelBounce(this.dockBounceId)
+    } catch {
+      /* Ignore bounce cancellation errors after dock reset. */
+    }
+    this.dockBounceId = undefined
+  }
+
+  private applyWindowsOverlayBadge(): void {
+    if (
+      !this.publishShell ||
+      process.platform !== 'win32' ||
+      !this.window ||
+      this.window.isDestroyed()
+    )
+      return
+    try {
+      if (!this.notificationBadgeLabel) {
+        this.window.setOverlayIcon(null, '')
+        return
+      }
+      let icon = this.windowsBadgeCache.get(this.notificationBadgeLabel)
+      if (!icon) {
+        if (this.windowsBadgeCache.size >= WINDOWS_LAUNCH_ENV_DEFAULT_MAX_CACHE) {
+          const oldest = this.windowsBadgeCache.keys().next().value
+          if (oldest !== undefined) this.windowsBadgeCache.delete(oldest)
+        }
+        icon = renderWindowsBadgeBitmap(this.notificationBadgeLabel)
+        this.windowsBadgeCache.set(this.notificationBadgeLabel, icon)
+      }
+      const { t } = createNativeTranslator(this.locale)
+      this.window.setOverlayIcon(
+        icon,
+        this.notificationBadgeCount > 99
+          ? t('native.presence.overlay.unread_overflow')
+          : t('native.presence.overlay.unread', { count: this.notificationBadgeCount }),
+      )
+    } catch {
+      /* Taskbar overlay is best-effort until the Windows shell handle is ready. */
+    }
+  }
+
+  private stopWindowFlash(): void {
+    if (!this.windowFlashing) return
+    this.windowFlashing = false
+    if (!this.window || this.window.isDestroyed()) return
+    try {
+      this.window.flashFrame(false)
+    } catch {
+      /* Ignore window frame flash reset failures. */
+    }
+  }
+
+  openAttention(): void {
+    this.showAttention()
+  }
+
+  openWorkspace(): void {
+    if (this.isClosing()) {
+      this.show()
+      return
+    }
+    this.navigation = nativeNavigationIntentSchema.parse({
+      navigationId: randomUUID(),
+      kind: 'workspace',
+    })
+    this.show()
+    this.send(IPC_CHANNELS.nativeNavigationChanged, this.navigation)
   }
 
   navigate(sessionId: string): void {
@@ -432,14 +695,17 @@ export class NativePresence {
   async recoverStartup(): Promise<boolean> {
     while (!this.disposed && !this.systemEnding) {
       const running = this.utility.isRunning()
+      const { t } = createNativeTranslator(this.locale)
       const choice = await dialog.showMessageBox({
         type: 'error',
-        title: 'Pact could not start',
-        message: 'Pact could not load your window settings.',
+        title: t('native.dialog.startup_failed.title', { productName: this.identity.name }),
+        message: t('native.dialog.startup_retry.message'),
         detail: running
-          ? 'Your saved settings have not been changed. Choose Retry to wait for the local runtime and read them again.'
-          : 'The local runtime has stopped. Exit Pact, then open it again. Your saved settings have not been changed.',
-        buttons: running ? ['Retry', 'Exit Pact'] : ['Exit Pact'],
+          ? t('native.dialog.startup_retry.detail_running')
+          : t('native.dialog.startup_retry.detail_stopped'),
+        buttons: running
+          ? [t('native.dialog.retry'), t('native.dialog.exit_pact')]
+          : [t('native.dialog.exit_pact')],
         defaultId: 0,
         cancelId: running ? 1 : 0,
         noLink: true,
@@ -498,7 +764,7 @@ export class NativePresence {
         ...(!known
           ? {
               message:
-                'Pact could not confirm whether work is still active. Exiting may interrupt tasks.',
+                'Pact couldn’t confirm whether work is still active. Exiting may interrupt active tasks.',
             }
           : {}),
       })
@@ -508,6 +774,10 @@ export class NativePresence {
     return completion.promise
   }
 
+  isSystemEnding(): boolean {
+    return this.systemEnding
+  }
+
   shutdownUnconfirmed(): void {
     const state = this.quitState
     if (!state) return
@@ -515,8 +785,7 @@ export class NativePresence {
       ...state,
       phase: 'unconfirmed',
       unknown: true,
-      message:
-        'Runtime exit has not been confirmed. Pact is keeping its workspace open while cleanup finishes.',
+      message: 'Waiting for background tasks to close. Pact will exit once cleanup finishes.',
     })
     this.updateMenu()
   }
@@ -545,17 +814,17 @@ export class NativePresence {
     ) {
       this.shutdownNoticeShown = true
       this.fallbackTask ??= Promise.resolve()
-        .then(() =>
-          dialog.showMessageBox({
+        .then(() => {
+          const { t } = createNativeTranslator(this.locale)
+          return dialog.showMessageBox({
             type: 'warning',
-            title: 'Pact is still closing',
-            message: 'Pact is waiting for its local runtime to exit.',
-            detail:
-              'Cleanup has not been confirmed. Pact will remain running until the runtime exits.',
-            buttons: ['OK'],
+            title: t('native.dialog.closing.title'),
+            message: t('native.dialog.closing.message'),
+            detail: t('native.dialog.closing.detail'),
+            buttons: [t('native.dialog.ok')],
             noLink: true,
-          }),
-        )
+          })
+        })
         .then(
           () => undefined,
           () => undefined,
@@ -629,14 +898,26 @@ export class NativePresence {
       !this.quitUiAvailable()
     ) {
       const state = this.quitState
+      const { t } = createNativeTranslator(this.locale)
+      const detailLines: string[] = []
+      if (state.message) detailLines.push(state.message)
+      if (state.activeCount > 0) {
+        detailLines.push(
+          t('native.dialog.fallback_quit.active_items', { count: state.activeCount }),
+        )
+      }
+      for (const session of state.sessions.slice(0, 5)) {
+        detailLines.push(`• ${this.displayRowTitle(session)} (${session.state})`)
+      }
+      if (detailLines.length === 0) {
+        detailLines.push(t('native.dialog.fallback_quit.default_detail'))
+      }
       const result = await dialog.showMessageBox({
         type: 'warning',
-        title: 'Exit Pact?',
-        message: 'Exiting Pact may interrupt active tasks.',
-        detail:
-          state.message ??
-          'The Pact interface is unavailable. Saved conversations and files remain on your device.',
-        buttons: ['Cancel', 'Exit Pact'],
+        title: t('native.dialog.fallback_quit.title'),
+        message: t('native.dialog.fallback_quit.message'),
+        detail: detailLines.join('\n'),
+        buttons: [t('native.dialog.cancel'), t('native.dialog.exit_pact')],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
@@ -707,17 +988,35 @@ export class NativePresence {
   }
 
   private label(row: NativeSessionRow): string {
-    const text = `${row.title} — ${row.projectName}`
+    const text = `${this.displayRowTitle(row)} — ${row.projectName}`
     return process.platform === 'win32' ? text.replaceAll('&', '&&') : text
   }
 
-  private groups(snapshot: NativePresenceSnapshot): { name: string; rows: NativeSessionRow[] }[] {
+  private groups(
+    snapshot: NativePresenceSnapshot,
+  ): { id: 'attention' | 'running' | 'recent'; name: string; rows: NativeSessionRow[] }[] {
+    const { t } = createNativeTranslator(this.locale)
     const seen = new Set<string>()
-    return [
-      { name: 'Needs attention', rows: snapshot.attention },
-      { name: 'Running', rows: snapshot.running },
-      { name: 'Recent sessions', rows: snapshot.recent },
-    ].map((group) => ({
+    return (
+      [
+        {
+          id: 'attention' as const,
+          name: t('native.presence.group.attention'),
+          rows: snapshot.attention,
+        },
+        {
+          id: 'running' as const,
+          name: t('native.presence.group.running'),
+          rows: snapshot.running,
+        },
+        {
+          id: 'recent' as const,
+          name: t('native.presence.group.recent'),
+          rows: snapshot.recent,
+        },
+      ] as const
+    ).map((group) => ({
+      id: group.id,
       name: group.name,
       rows: group.rows.filter((row) => {
         if (seen.has(row.sessionId)) return false
@@ -728,56 +1027,65 @@ export class NativePresence {
   }
 
   private updateMenu(): void {
+    const { t } = createNativeTranslator(this.locale)
     const items: Electron.MenuItemConstructorOptions[] = []
     const snapshot = this.snapshot
-    if (this.isClosing()) items.push({ label: 'Pact is exiting…', enabled: false })
-    else if (this.readError) items.push({ label: 'Session status is unavailable', enabled: false })
-    else if (!snapshot) items.push({ label: 'Loading sessions…', enabled: false })
+    if (this.isClosing()) items.push({ label: t('native.presence.exiting'), enabled: false })
+    else if (this.readError) items.push({ label: t('native.presence.unavailable'), enabled: false })
+    else if (!snapshot) items.push({ label: t('native.presence.loading'), enabled: false })
     else {
       for (const group of this.groups(snapshot)) {
         if (!group.rows.length) continue
         if (items.length) items.push({ type: 'separator' })
         items.push({
           label:
-            group.name === 'Needs attention'
-              ? `${group.name} (${snapshot.attentionTotal})`
-              : group.name,
+            group.id === 'attention' ? `${group.name} (${snapshot.attentionTotal})` : group.name,
           enabled: false,
         })
         for (const row of group.rows) {
           const sessionId = row.sessionId
           const prefix =
             row.state === 'preparing'
-              ? 'Starting · '
+              ? t('native.presence.state.starting')
               : row.state === 'approval'
-                ? 'Approval needed · '
+                ? t('native.presence.state.approval')
                 : row.state === 'input'
-                  ? 'Input needed · '
+                  ? t('native.presence.state.input')
                   : row.state === 'recovering'
-                    ? 'Recovery · '
+                    ? t('native.presence.state.recovery')
                     : ''
           items.push({
             label: `${prefix}${this.label(row)}`,
             click: () => this.navigate(sessionId),
           })
         }
-        if (group.name === 'Needs attention' && snapshot.attentionTotal > group.rows.length)
-          items.push({ label: 'View all in Pact…', click: () => this.showAttention() })
+        if (group.id === 'attention' && snapshot.attentionTotal > group.rows.length)
+          items.push({ label: t('native.presence.view_all'), click: () => this.showAttention() })
       }
-      if (!items.length) items.push({ label: 'No recently opened sessions', enabled: false })
+      if (!items.length) items.push({ label: t('native.presence.empty'), enabled: false })
     }
     items.push(
       { type: 'separator' },
-      { label: `Show ${this.identity.name}`, click: () => this.show() },
-      { label: 'Exit', enabled: !this.isClosing(), click: () => app.quit() },
+      {
+        label: t('native.presence.show_app', { appName: this.identity.name }),
+        click: () => this.show(),
+      },
+      { label: t('native.presence.exit'), enabled: !this.isClosing(), click: () => app.quit() },
     )
     this.menu = Menu.buildFromTemplate(items)
     if (this.publishShell && process.platform === 'darwin') app.dock?.setMenu(this.menu)
-    if (this.tray && this.isClosing()) this.tray.setToolTip(`${this.identity.name}\nExiting…`)
-    else if (this.tray && snapshot)
+    if (this.tray && this.isClosing()) {
+      this.tray.setToolTip(t('native.presence.tooltip.exiting', { appName: this.identity.name }))
+    } else if (this.tray && snapshot) {
       this.tray.setToolTip(
-        `${this.identity.name}\n${snapshot.running.length} running · ${snapshot.attentionTotal} need attention`,
+        t('native.presence.tooltip.summary', {
+          count: snapshot.attentionTotal,
+          appName: this.identity.name,
+          running: snapshot.running.length,
+          attention: snapshot.attentionTotal,
+        }),
       )
+    }
   }
 
   private async updateJumpList(snapshot: NativePresenceSnapshot): Promise<void> {
@@ -847,10 +1155,12 @@ export class NativePresence {
 
   private jumpListTask(row: NativeSessionRow): NonNullable<JumpListCategory['items']>[number] {
     const target = this.taskbarTarget!
+    const { t } = createNativeTranslator(this.locale)
+    const displayTitle = this.displayRowTitle(row)
     return {
       type: 'task',
-      title: `${row.title} — ${row.projectName}`,
-      description: `Open ${row.title}`.slice(0, 260),
+      title: `${displayTitle} — ${row.projectName}`,
+      description: t('native.presence.jumplist.open', { title: displayTitle }).slice(0, 260),
       program: target.program,
       args: this.taskArguments(row.sessionId),
       iconPath: target.iconPath,
@@ -896,21 +1206,21 @@ export class NativePresence {
       const parsed = nativeSessionResolveInputSchema.safeParse(raw)
       return parsed.success && !this.isClosing()
         ? this.utility.resolveNativeSession(parsed.data)
-        : unavailable('This session cannot be opened right now.')
+        : unavailable('This session can’t be opened right now.')
     })
     ipcMain.handle(IPC_CHANNELS.nativeSessionOpened, (event, raw: unknown) => {
       this.trust.assertTrustedMainFrame(event)
       const parsed = nativeSessionOpenInputSchema.safeParse(raw)
       return parsed.success && !this.isClosing()
         ? this.utility.recordNativeSessionOpened(parsed.data)
-        : unavailable('The recent session could not be recorded.')
+        : unavailable('Couldn’t update recent sessions.')
     })
     ipcMain.handle(IPC_CHANNELS.nativeAttentionRead, (event, raw: unknown) => {
       this.trust.assertTrustedMainFrame(event)
       const parsed = nativeAttentionReadInputSchema.safeParse(raw)
       return parsed.success && !this.isClosing()
         ? this.utility.readNativeAttention(parsed.data)
-        : unavailable('Session status could not be read.')
+        : unavailable('Couldn’t load sessions needing attention.')
     })
     ipcMain.handle(IPC_CHANNELS.nativeNavigationGet, (event) => {
       this.trust.assertTrustedMainFrame(event)
@@ -920,7 +1230,7 @@ export class NativePresence {
       this.trust.assertTrustedMainFrame(event)
       const parsed = nativeNavigationAckInputSchema.safeParse(raw)
       if (!parsed.success || parsed.data.navigationId !== this.navigation?.navigationId)
-        return unavailable('A newer navigation request is already active.')
+        return unavailable('A newer session switch is already in progress.')
       this.navigation = undefined
       return { ok: true, value: { acknowledged: true } }
     })
@@ -937,7 +1247,7 @@ export class NativePresence {
       const parsed = nativeQuitDecisionInputSchema.safeParse(raw)
       return parsed.success
         ? this.decideQuit(parsed.data.operationId, parsed.data.decision)
-        : unavailable('Choose a valid exit action.')
+        : unavailable('Invalid exit action.')
     })
   }
 
@@ -948,12 +1258,22 @@ export class NativePresence {
     app.removeListener('activate', this.activate)
     app.removeListener('second-instance', this.secondInstance)
     if (this.started) powerMonitor.removeListener('shutdown', this.systemShutdown)
+    this.notificationBadgeCount = 0
+    this.notificationBadgeLabel = ''
+    if (this.publishShell && process.platform === 'win32') {
+      this.applyWindowsOverlayBadge()
+      this.stopWindowFlash()
+      this.windowsBadgeCache.clear()
+    }
     this.detachWindow?.()
     for (const channel of nativeChannels) ipcMain.removeHandler(channel)
     this.tray?.destroy()
     this.tray = undefined
-    if (this.publishShell && process.platform === 'darwin')
+    if (this.publishShell && process.platform === 'darwin') {
+      this.cancelDockBounce()
+      app.dock?.setBadge('')
       app.dock?.setMenu(Menu.buildFromTemplate([]))
+    }
     if (
       this.publishShell &&
       process.platform === 'win32' &&

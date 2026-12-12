@@ -1,224 +1,130 @@
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type {
+  AppError,
   CollaborationSession,
   DefaultSessionSettings,
   DefaultSessionSettingsEditorState,
   Project,
-  SessionCatalogCursor,
-  SessionCatalogPage,
+  RpcResult,
+  SessionCatalogChange,
+  SessionCatalogPushEvent,
+  SessionCreateWorktreeInput,
   SessionSettingsEditorState,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
+  SessionWorktreeArchiveDisposition,
+  SessionWorktreeBindInput,
+  SessionWorktreeMutationResult,
+  SessionGroupPage,
+  SessionGroupPageInput,
+  SessionGroupDetail,
+  SessionGroupDetailInput,
+  SessionMembership,
+  SessionMembershipInput,
+  SessionPage,
+  SessionPageInput,
+  LocateSessionNavigationInput,
+  CreateSessionGroupInput,
+  UpdateSessionGroupInput,
+  MoveSessionGroupInput,
+  DissolveSessionGroupInput,
+  SetSessionGroupInput,
+  SessionGroupMutation,
 } from '@pact/contracts'
 
-import { SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
+import { MAX_PINNED_SESSIONS_PER_PROJECT, SESSION_CATALOG_PAGE_ITEMS } from '@pact/contracts'
 
-import { sessionWorkspaceQueryKeys, unwrapRpcResult } from '../../query-client'
+import { useI18n } from '../../i18n/LocaleProvider'
+import {
+  conversationQueryKeys,
+  projectCatalogQueryKeys,
+  RpcError,
+  sessionWorkspaceQueryKeys,
+  unwrapRpcResult,
+} from '../../query-client'
 import {
   acceptSessionCatalogChange,
-  mergeSessionCatalogPage,
-  mergeSessionCatalogPages,
+  applyGroupReceipt,
+  boundNavigation,
+  emptyNavigationCatalog,
+  installNavigationPages,
   patchCatalogSession,
+  PINNED,
+  removeDeletedSession,
+  scopeKey,
+  UNGROUPED,
   type SessionCatalogCache,
 } from './session-catalog-cache'
+import { formatWorktreeEnvSkipNotice } from './worktree-ui-helpers'
 
-const MAX_CATALOG_CACHE_ITEMS = 20_000
-const MAX_CATALOG_CACHE_BYTES = 20 * 1024 * 1024
 const MAX_CATALOG_PROJECTS = 1_000
 const INITIAL_CATALOG_BATCH_ITEMS = 20
 const INITIAL_CATALOG_BATCH_MS = 100
-const MAX_LOAD_MORE_PAGES = Math.ceil(MAX_CATALOG_CACHE_ITEMS / SESSION_CATALOG_PAGE_ITEMS) + 1
-const MAX_PAGE_RESTARTS = 2
 const INITIAL_CATALOG_DEADLINE_MS = 30_000
 const LOAD_MORE_DEADLINE_MS = 10_000
+const MAX_LOAD_MORE_PAGES = Math.ceil(20_000 / SESSION_CATALOG_PAGE_ITEMS) + 1
+const MAX_PINNED_PAGES = Math.ceil(MAX_PINNED_SESSIONS_PER_PROJECT / SESSION_CATALOG_PAGE_ITEMS) + 1
 
-function checkCatalogPage(page: SessionCatalogPage, projectId: string): void {
-  if (
-    page.projectId !== projectId ||
-    page.sessions.length > SESSION_CATALOG_PAGE_ITEMS ||
-    page.sessions.some(
-      (session) => session.projectId !== projectId || session.status === 'archived',
-    )
-  ) {
-    throw new Error('The Session Catalog sent an invalid page.')
-  }
-  if (page.nextCursor && page.sessions.length === 0) {
-    throw new Error('The Session Catalog did not advance its cursor.')
-  }
-  if (page.nextCursor) {
-    const last = page.sessions.at(-1)
-    if (
-      page.nextCursor.projectId !== projectId ||
-      page.nextCursor.revision !== page.revision ||
-      page.nextCursor.id !== last?.id ||
-      page.nextCursor.createdAt !== last?.createdAt
-    ) {
-      throw new Error('The Session Catalog returned an invalid cursor.')
-    }
-  }
-  for (let index = 1; index < page.sessions.length; index += 1) {
-    const previous = page.sessions[index - 1]
-    const current = page.sessions[index]
-    if (!previous || !current) continue
-    if (
-      previous.createdAt < current.createdAt ||
-      (previous.createdAt === current.createdAt && previous.id <= current.id)
-    ) {
-      throw new Error('The Session Catalog returned duplicate or unordered Sessions.')
-    }
+type ReadPriority = 'startup' | 'visible' | 'explicit'
+type QueuedRead = { run: () => void; cancel: () => void }
+
+function navigationReader() {
+  let active: { key: string; result: Promise<unknown> } | undefined
+  let next: QueuedRead | undefined
+  return {
+    read<T>(key: string, priority: ReadPriority, read: () => Promise<T>): Promise<T | undefined> {
+      // Identical keys are created by the same typed bridge operation.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      if (active?.key === key) return active.result as Promise<T>
+      if (active && (priority === 'visible' || (next && priority === 'startup')))
+        return Promise.resolve(undefined)
+      if (active && next) next.cancel()
+      return new Promise<T | undefined>((resolve, reject) => {
+        const run = (): void => {
+          const result = Promise.resolve().then(read)
+          active = { key, result }
+          void result.then(resolve, reject).finally(() => {
+            active = undefined
+            const queued = next
+            next = undefined
+            queued?.run()
+          })
+        }
+        if (active) next = { run, cancel: () => resolve(undefined) }
+        else run()
+      })
+    },
+    cancel(): void {
+      next?.cancel()
+      next = undefined
+    },
   }
 }
 
-function checkCatalogCache(cache: SessionCatalogCache): void {
-  if (cache.sessions.length > MAX_CATALOG_CACHE_ITEMS) {
-    throw new Error('The Session Catalog exceeds Pact’s local display limit.')
-  }
-  const bytes = new TextEncoder().encode(JSON.stringify(cache.sessions)).byteLength
-  if (bytes > MAX_CATALOG_CACHE_BYTES) {
-    throw new Error('The Session Catalog exceeds Pact’s local display limit.')
-  }
-}
+const membership = async ({
+  projectId,
+  sessionId,
+}: SessionMembershipInput): Promise<SessionMembership> =>
+  unwrapRpcResult(await window.pact.getSessionMembership({ projectId, sessionId }))
+const groupDetail = async (input: SessionGroupDetailInput): Promise<SessionGroupDetail> =>
+  unwrapRpcResult(await window.pact.getSessionGroup(input))
 
-type CollectedSessions =
-  | { kind: 'revision-changed' }
+type SessionPinOutcome =
+  | { ok: true; session: CollaborationSession }
   | {
-      kind: 'collected'
-      sessions: CollaborationSession[]
-      cursor: SessionCatalogCursor | undefined
-      revision: number
-    }
-
-async function collectFiveUnseenSessions(
-  projectId: string,
-  initialCursor: SessionCatalogCursor | undefined,
-  seen: Set<string>,
-  deadline: number,
-  signal: AbortSignal,
-): Promise<CollectedSessions> {
-  const sessions: CollaborationSession[] = []
-  let cursor = initialCursor
-  let revision: number | undefined
-  for (let pageIndex = 0; pageIndex < MAX_LOAD_MORE_PAGES; pageIndex += 1) {
-    if (signal.aborted) throw new Error('Session Catalog loading was cancelled.')
-    if (performance.now() >= deadline) throw new Error('Loading more Sessions timed out.')
-    // Rebase may have to pass already visible rows, but each keyset read is sequential.
-    // oxlint-disable-next-line eslint/no-await-in-loop
-    const result = await window.pact.getSessionCatalog(projectId, cursor)
-    if (signal.aborted) throw new Error('Session Catalog loading was cancelled.')
-    if (performance.now() >= deadline) throw new Error('Loading more Sessions timed out.')
-    if (!result.ok) {
-      if (result.error.code === 'CONFLICT') return { kind: 'revision-changed' }
-      throw new Error(result.error.message)
-    }
-    const page = result.value
-    checkCatalogPage(page, projectId)
-    if (
-      cursor &&
-      page.nextCursor?.createdAt === cursor.createdAt &&
-      page.nextCursor.id === cursor.id
-    ) {
-      throw new Error('The Session Catalog did not advance its cursor.')
-    }
-    if (revision !== undefined && revision !== page.revision) {
-      return { kind: 'revision-changed' }
-    }
-    revision = page.revision
-    let stoppedAt: CollaborationSession | undefined
-    for (const session of page.sessions) {
-      if (seen.has(session.id)) continue
-      seen.add(session.id)
-      sessions.push(session)
-      if (sessions.length === SESSION_CATALOG_PAGE_ITEMS) {
-        stoppedAt = session
-        break
+      ok: false
+      error: {
+        message: string
+        messageKey?: AppError['messageKey']
+        messageParams?: AppError['messageParams']
       }
     }
-    if (stoppedAt) {
-      const lastInPage = page.sessions.at(-1)?.id === stoppedAt.id
-      cursor =
-        lastInPage && !page.nextCursor
-          ? undefined
-          : {
-              projectId,
-              revision: page.revision,
-              createdAt: stoppedAt.createdAt,
-              id: stoppedAt.id,
-            }
-      break
-    }
-    cursor = page.nextCursor
-    if (!cursor) break
-    if (pageIndex === MAX_LOAD_MORE_PAGES - 1) {
-      throw new Error('Too many Session pages were needed to load more.')
-    }
-  }
-  if (revision === undefined) throw new Error('Session Catalog did not return a page.')
-  return { kind: 'collected', sessions, cursor, revision }
-}
 
-async function readInitialCatalog(
-  queryClient: QueryClient,
-  projects: Project[],
-  signal: AbortSignal,
-): Promise<SessionCatalogCache> {
-  if (projects.length > MAX_CATALOG_PROJECTS) {
-    throw new Error('There are too many Projects to load safely.')
-  }
-  const deadline = performance.now() + INITIAL_CATALOG_DEADLINE_MS
-  const projectIds = new Set(projects.map((project) => project.id))
-  const previous = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
-  let cache: SessionCatalogCache = {
-    sessions: (previous?.sessions ?? []).filter((session) => projectIds.has(session.projectId)),
-    projectPages: Object.fromEntries(
-      Object.entries(previous?.projectPages ?? {}).filter(([id]) => projectIds.has(id)),
-    ),
-  }
-  let pendingPages: SessionCatalogPage[] = []
-  let lastPublish = performance.now()
-  const publish = (): void => {
-    if (pendingPages.length === 0) return
-    const latest = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
-    const base = latest
-      ? {
-          sessions: latest.sessions.filter((session) => projectIds.has(session.projectId)),
-          projectPages: Object.fromEntries(
-            Object.entries(latest.projectPages).filter(([id]) => projectIds.has(id)),
-          ),
-        }
-      : cache
-    cache = mergeSessionCatalogPages(base, pendingPages)
-    checkCatalogCache(cache)
-    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, cache)
-    pendingPages = []
-    lastPublish = performance.now()
-  }
-  for (const project of projects) {
-    if (signal.aborted) throw new Error('Session Catalog loading was cancelled.')
-    if (performance.now() >= deadline) {
-      throw new Error('Session Catalog loading timed out. Retry to continue.')
-    }
-    if (cache.projectPages[project.id]) continue
-    // Each Project owns its first five; do not fetch unseen history at startup.
-    // oxlint-disable-next-line eslint/no-await-in-loop
-    const result = await window.pact.getSessionCatalog(project.id)
-    if (signal.aborted) throw new Error('Session Catalog loading was cancelled.')
-    if (performance.now() >= deadline) {
-      throw new Error('Session Catalog loading timed out. Retry to continue.')
-    }
-    if (!result.ok) throw new Error(result.error.message)
-    checkCatalogPage(result.value, project.id)
-    pendingPages.push(result.value)
-    if (
-      pendingPages.length >= INITIAL_CATALOG_BATCH_ITEMS ||
-      performance.now() - lastPublish >= INITIAL_CATALOG_BATCH_MS
-    ) {
-      publish()
-    }
-  }
-  publish()
-  return cache
+export interface SessionCreateOptions {
+  saveAsProjectDefaults?: boolean | undefined
+  confirmedFullAccess?: boolean | undefined
 }
 
 export interface SessionWorkspaceFlow {
@@ -226,51 +132,223 @@ export interface SessionWorkspaceFlow {
   saveSpeed(input: SessionSpeedSaveInput): Promise<boolean>
   catalog: SessionCatalogCache | undefined
   loading: boolean
-  loadingMoreProjectId: string | undefined
-  loadMoreErrors: Record<string, string>
   creating: boolean
+  writingOrganization: boolean
+  checkingWrite: boolean
   savingSettings: boolean
   renamingSessionId: string | undefined
   archivingSessionId: string | undefined
   restoringSessionId: string | undefined
+  pinningSessionId: string | undefined
   error: string | undefined
   retry(): void
-  loadMore(projectId: string): Promise<number>
+  setVisibleWindows(keys: ReadonlySet<string>): void
+  retainSelected(sessionId: string | undefined): void
+  loadPage(input: SessionPageInput, automatic?: boolean): Promise<boolean>
+  loadGroups(input: SessionGroupPageInput, automatic?: boolean): Promise<boolean>
+  browseGroups(input: SessionGroupPageInput): Promise<SessionGroupPage>
+  locate(input: LocateSessionNavigationInput, current?: () => boolean): Promise<boolean>
+  createGroup(
+    input: Omit<CreateSessionGroupInput, 'expectedRevision'>,
+  ): Promise<SessionGroupMutation | undefined>
+  updateGroup(
+    input: Omit<UpdateSessionGroupInput, 'expectedRevision'>,
+  ): Promise<SessionGroupMutation | undefined>
+  moveGroup(
+    input: Omit<MoveSessionGroupInput, 'expectedRevision'>,
+  ): Promise<SessionGroupMutation | undefined>
+  dissolveGroup(
+    input: Omit<DissolveSessionGroupInput, 'expectedRevision'>,
+  ): Promise<SessionGroupMutation | undefined>
+  setGroup(
+    input: Omit<SetSessionGroupInput, 'expectedRevision'>,
+  ): Promise<SessionGroupMutation | undefined>
   prepareCreation(projectId: string): Promise<DefaultSessionSettingsEditorState | undefined>
   create(
     projectId: string,
     settings: DefaultSessionSettings,
+    groupId?: string,
+    worktree?: SessionCreateWorktreeInput,
+    onWorktreeNotice?: (message: string) => void,
+    options?: SessionCreateOptions,
   ): Promise<CollaborationSession | undefined>
+  setPinned(sessionId: string, pinned: boolean): Promise<SessionPinOutcome | undefined>
   rename(sessionId: string, title: string): Promise<boolean>
-  archive(sessionId: string, operationId?: string): Promise<boolean>
-  restore(sessionId: string): Promise<boolean>
+  archive(
+    sessionId: string,
+    operationId?: string,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<boolean>
+  restore(sessionId: string): Promise<CollaborationSession | undefined>
+  bindWorktree(
+    input: SessionWorktreeBindInput,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined>
+  recreateWorktree(
+    sessionId: string,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined>
+  setSidebarHidden(sessionId: string, hidden: boolean): Promise<CollaborationSession>
   loadSettings(sessionId: string): Promise<SessionSettingsEditorState | undefined>
   saveSettings(
     sessionId: string,
     settings: DefaultSessionSettings,
+    expectedRevision?: number,
   ): Promise<SessionSettingsEditorState | undefined>
+}
+
+export interface SessionWorkspaceRemoteRouting {
+  readonly isRemoteActive: boolean
+  readonly activeHostKey: string
+  readonly onRemoteSessionChange: (session: CollaborationSession) => void
+  readonly onRemoteSessionDeleted: (sessionId: string) => void
 }
 
 export function useSessionWorkspace(
   enabled: boolean,
   projects: Project[] | undefined,
+  onUtilityRecovered: () => void,
+  onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
+  remoteRouting?: SessionWorkspaceRemoteRouting,
 ): SessionWorkspaceFlow {
+  const { t } = useI18n()
   const queryClient = useQueryClient()
+  const onSessionDeletedRef = useRef(onSessionDeleted)
+  useLayoutEffect(() => {
+    onSessionDeletedRef.current = onSessionDeleted
+  }, [onSessionDeleted])
+  const remoteRoutingRef = useRef(remoteRouting)
+  useLayoutEffect(() => {
+    remoteRoutingRef.current = remoteRouting
+  }, [remoteRouting])
+  const currentHostKey = (): string => remoteRoutingRef.current?.activeHostKey ?? 'local'
+  const applyCatalogChange = (change: SessionCatalogChange, originHostKey?: string): void => {
+    const targetHostKey = originHostKey ?? currentHostKey()
+    if (targetHostKey.startsWith('remote:')) {
+      if (remoteRoutingRef.current?.activeHostKey === targetHostKey) {
+        remoteRoutingRef.current.onRemoteSessionChange(change.session)
+      }
+      return
+    }
+    acceptSessionCatalogChange(queryClient, change)
+  }
   const [creating, setCreating] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const settingsMutationPending = useRef(false)
   const [renamingSessionId, setRenamingSessionId] = useState<string | undefined>()
   const [archivingSessionId, setArchivingSessionId] = useState<string | undefined>()
   const [restoringSessionId, setRestoringSessionId] = useState<string | undefined>()
+  const [pinningSessionId, setPinningSessionId] = useState<string | undefined>()
   const [actionError, setActionError] = useState<string | undefined>()
-  const [loadingMoreProjectId, setLoadingMoreProjectId] = useState<string | undefined>()
-  const [loadMoreErrors, setLoadMoreErrors] = useState<Record<string, string>>({})
-  const loadMoreControllerRef = useRef<AbortController | undefined>(undefined)
+  const [writingOrganization, setWritingOrganization] = useState(false)
+  const [checkingWrite, setCheckingWrite] = useState(false)
+  const [reader] = useState(navigationReader)
+  const visible = useRef<ReadonlySet<string>>(new Set())
+  const writePending = useRef(false)
+  const checkWrite = useRef<(() => void) | undefined>(undefined)
   const projectSignatureRef = useRef<string | undefined>(undefined)
   const projectSignature = projects?.map((project) => project.id).join(':')
+  const activeProjects = useRef(new Set<string>())
+  useLayoutEffect(() => {
+    activeProjects.current = new Set(projects?.map((project) => project.id))
+  }, [projects])
+  const getCache = () =>
+    queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+  const publish = (
+    cache: SessionCatalogCache & { navigation: NonNullable<SessionCatalogCache['navigation']> },
+    projectId?: string,
+  ): SessionCatalogCache => {
+    const next = boundNavigation(cache, visible.current, projectId)
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, next)
+    return next
+  }
   const catalogQuery = useQuery({
     queryKey: sessionWorkspaceQueryKeys.catalog,
-    queryFn: ({ signal }) => readInitialCatalog(queryClient, projects ?? [], signal),
+    queryFn: async ({ signal }) => {
+      if ((projects?.length ?? 0) > MAX_CATALOG_PROJECTS)
+        throw new Error('Too many Projects to load.')
+      const start = performance.now()
+      const cached = getCache()
+      const cache = cached?.navigation ? cached : emptyNavigationCatalog()
+      const projectIds = new Set(projects?.map((project) => project.id))
+      const known = Object.fromEntries(
+        Object.entries(cache.navigation!.projects).filter(([id]) => projectIds.has(id)),
+      )
+      let snapshot = publish({
+        ...cache,
+        navigation: { ...cache.navigation!, projects: known },
+      })
+      const pending: { page: SessionPage; direction?: 'newer' | 'older' | undefined }[] = []
+      let publishedAt = start
+      const flush = (): void => {
+        if (!pending.length) return
+        snapshot = publish(installNavigationPages(getCache(), pending.splice(0)))
+        publishedAt = performance.now()
+      }
+      const startupReadPage = async (
+        input: SessionPageInput,
+      ): Promise<RpcResult<SessionPage> | undefined> => {
+        let result: RpcResult<SessionPage> | undefined
+        while (!signal.aborted && !result) {
+          if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS) {
+            throw new Error('Session navigation loading timed out. Retry to continue.')
+          }
+          // The physical slot is shared with explicit requests during startup.
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          result = await reader.read(JSON.stringify(input), 'startup', () =>
+            window.pact.getSessionPage(input),
+          )
+          if (!result && !signal.aborted) {
+            // One queued explicit read may briefly own admission.
+            // oxlint-disable-next-line eslint/no-await-in-loop
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 16))
+          }
+        }
+        if (signal.aborted || !result) return undefined
+        if (performance.now() - start >= INITIAL_CATALOG_DEADLINE_MS)
+          throw new Error('Session navigation loading timed out. Retry to continue.')
+        return result
+      }
+      try {
+        for (const project of projects ?? []) {
+          if (signal.aborted) break
+          if (known[project.id]?.windows.ungrouped) continue
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          const result = await startupReadPage({ projectId: project.id, scope: UNGROUPED })
+          if (!result) break
+          const ungroupedPage = unwrapRpcResult(result)
+          pending.push({ page: ungroupedPage })
+          if (ungroupedPage.hasPinned && !known[project.id]?.windows.pinned) {
+            let cursor: SessionPageInput['cursor']
+            let pinnedRevision: number | undefined
+            for (let pageIdx = 0; pageIdx < MAX_PINNED_PAGES; pageIdx++) {
+              if (signal.aborted) break
+              // oxlint-disable-next-line eslint/no-await-in-loop
+              const pinnedResult = await startupReadPage({
+                projectId: project.id,
+                scope: PINNED,
+                ...(cursor ? { cursor } : {}),
+              })
+              if (!pinnedResult) break
+              const pinnedPage = unwrapRpcResult(pinnedResult)
+              if (pinnedRevision !== undefined && pinnedPage.revision !== pinnedRevision) break
+              pinnedRevision = pinnedPage.revision
+              pending.push({ page: pinnedPage, direction: pageIdx > 0 ? 'older' : undefined })
+              if (!pinnedPage.nextCursor) break
+              cursor = pinnedPage.nextCursor
+            }
+          }
+          if (
+            pending.length >= INITIAL_CATALOG_BATCH_ITEMS ||
+            performance.now() - publishedAt >= INITIAL_CATALOG_BATCH_MS
+          )
+            flush()
+        }
+      } finally {
+        if (!signal.aborted) flush()
+      }
+      return getCache() ?? snapshot
+    },
     enabled: enabled && projects !== undefined,
     retry: 0,
     staleTime: Number.POSITIVE_INFINITY,
@@ -283,70 +361,317 @@ export function useSessionWorkspace(
     if (previous !== undefined && previous !== projectSignature) void catalogQuery.refetch()
   }, [catalogQuery, enabled, projectSignature, projects])
 
-  useEffect(() => () => loadMoreControllerRef.current?.abort(), [])
+  useEffect(() => () => reader.cancel(), [reader])
 
-  const loadMore = async (projectId: string): Promise<number> => {
-    if (loadMoreControllerRef.current) return 0
-    const cache = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
-    const state = cache?.projectPages[projectId]
-    if (!state?.nextCursor) return 0
-    const abortController = new AbortController()
-    loadMoreControllerRef.current = abortController
-    const deadline = performance.now() + LOAD_MORE_DEADLINE_MS
-    setLoadingMoreProjectId(projectId)
-    setLoadMoreErrors((current) => ({ ...current, [projectId]: '' }))
-    try {
-      for (let attempt = 0; attempt <= MAX_PAGE_RESTARTS; attempt += 1) {
-        const loaded = queryClient.getQueryData<SessionCatalogCache>(
-          sessionWorkspaceQueryKeys.catalog,
-        )
-        const seen = new Set(
-          loaded?.sessions
-            .filter((session) => session.projectId === projectId)
-            .map((session) => session.id),
-        )
-        // A revision change restarts this bounded attempt from the first page.
-        // oxlint-disable-next-line eslint/no-await-in-loop
-        const collected = await collectFiveUnseenSessions(
-          projectId,
-          attempt === 0 ? state.nextCursor : undefined,
-          seen,
-          deadline,
-          abortController.signal,
-        )
-        if (collected.kind === 'revision-changed') continue // Rebase from the first page.
-        const current = queryClient.getQueryData<SessionCatalogCache>(
-          sessionWorkspaceQueryKeys.catalog,
-        )
-        const latestRevision = current?.projectPages[projectId]?.revision
-        // A local mutation receipt arrived during the fetch; collect against its new revision.
-        if (latestRevision !== undefined && latestRevision > collected.revision) continue
-        const next = mergeSessionCatalogPage(current, {
-          kind: 'page',
-          projectId,
-          revision: collected.revision,
-          sessions: collected.sessions,
-          ...(collected.cursor ? { nextCursor: collected.cursor } : {}),
-        })
-        checkCatalogCache(next)
-        queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, next)
-        return collected.sessions.length
-      }
-      throw new Error('Sessions changed while loading. Try again.')
-    } catch (error) {
-      if (abortController.signal.aborted) return 0
-      setLoadMoreErrors((current) => ({
-        ...current,
-        [projectId]: error instanceof Error ? error.message : 'Could not load more Sessions.',
-      }))
-      return 0
-    } finally {
-      if (loadMoreControllerRef.current === abortController) {
-        loadMoreControllerRef.current = undefined
-      }
-      if (!abortController.signal.aborted) setLoadingMoreProjectId(undefined)
-    }
+  const readPage = async <T>(
+    input: { projectId: string },
+    priority: ReadPriority,
+    key: string,
+    read: () => Promise<RpcResult<T>>,
+  ): Promise<T | undefined> => {
+    if (!activeProjects.current.has(input.projectId)) return undefined
+    const value = await reader.read(key, priority, read)
+    if (!value || !activeProjects.current.has(input.projectId)) return undefined
+    return unwrapRpcResult(value)
   }
+
+  const loadPage = async (input: SessionPageInput, automatic = false): Promise<boolean> => {
+    let request = input
+    const deadline = performance.now() + LOAD_MORE_DEADLINE_MS
+    const priorIds =
+      !automatic && input.cursor?.direction === 'older'
+        ? new Set(
+            getCache()?.navigation?.projects[input.projectId]?.windows[scopeKey(input.scope)]
+              ?.ids ?? [],
+          )
+        : undefined
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      try {
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        const page = await readPage(
+          request,
+          automatic ? 'visible' : 'explicit',
+          JSON.stringify(request),
+          () => window.pact.getSessionPage(request),
+        )
+        if (!page) return false
+        if (performance.now() >= deadline) throw new Error('Loading Sessions timed out.')
+        const pages: { page: SessionPage; direction?: 'newer' | 'older' | undefined }[] = [
+          { page, direction: request.cursor?.direction },
+        ]
+        if (priorIds && priorIds.size > 0 && !request.cursor) {
+          const seen = new Set(priorIds)
+          let unseen = 0
+          for (const session of page.sessions) {
+            if (!seen.has(session.id)) {
+              seen.add(session.id)
+              unseen++
+            }
+          }
+          let cursor = page.nextCursor
+          for (
+            let pageIndex = 0;
+            unseen < SESSION_CATALOG_PAGE_ITEMS && cursor && pageIndex < MAX_LOAD_MORE_PAGES;
+            pageIndex++
+          ) {
+            if (performance.now() >= deadline) throw new Error('Loading Sessions timed out.')
+            const nextRequest: SessionPageInput = {
+              projectId: input.projectId,
+              scope: input.scope,
+              cursor,
+            }
+            // oxlint-disable-next-line eslint/no-await-in-loop
+            const older = await readPage(nextRequest, 'explicit', JSON.stringify(nextRequest), () =>
+              window.pact.getSessionPage(nextRequest),
+            )
+            if (!older) return false
+            if (performance.now() >= deadline) throw new Error('Loading Sessions timed out.')
+            if (older.revision !== page.revision || older.groupRevision !== page.groupRevision)
+              throw new RpcError({
+                code: 'CONFLICT',
+                message: 'Session catalog changed while loading.',
+              })
+            pages.push({ page: older, direction: 'older' })
+            for (const session of older.sessions) {
+              if (!seen.has(session.id)) {
+                seen.add(session.id)
+                unseen++
+              }
+            }
+            cursor = older.nextCursor
+            if (
+              unseen < SESSION_CATALOG_PAGE_ITEMS &&
+              cursor &&
+              pageIndex === MAX_LOAD_MORE_PAGES - 1
+            )
+              throw new Error('Too many Session pages were needed to load more.')
+          }
+        }
+        const current = getCache()
+        const existing = current?.navigation?.projects[input.projectId]
+        if (existing && existing.revision > page.groupRevision)
+          throw new RpcError({ code: 'CONFLICT', message: 'Session groups changed while loading.' })
+        publish(installNavigationPages(current, pages), input.projectId)
+        return true
+      } catch (error) {
+        if (!(error instanceof RpcError) || error.code !== 'CONFLICT' || attempt === 2) throw error
+        request = { projectId: input.projectId, scope: input.scope }
+      }
+    }
+    return false
+  }
+
+  const loadGroups = async (input: SessionGroupPageInput, automatic = false): Promise<boolean> => {
+    let request = input
+    const deadline = performance.now() + LOAD_MORE_DEADLINE_MS
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      try {
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        const groups = await readPage(
+          request,
+          automatic ? 'visible' : 'explicit',
+          JSON.stringify({ groups: request }),
+          () => window.pact.getSessionGroups(request),
+        )
+        if (!groups) return false
+        if (performance.now() >= deadline) throw new Error('Loading groups timed out.')
+        const current = getCache()
+        const project = current?.navigation?.projects[input.projectId]
+        if (project && project.revision > groups.revision)
+          throw new RpcError({ code: 'CONFLICT', message: 'Session groups changed while loading.' })
+        publish(installNavigationPages(current, [], groups), input.projectId)
+        return true
+      } catch (error) {
+        if (!(error instanceof RpcError) || error.code !== 'CONFLICT' || attempt === 2) throw error
+        request = { projectId: input.projectId }
+      }
+    }
+    return false
+  }
+
+  const loadAllPinned = async (projectId: string, deadline?: number): Promise<boolean> => {
+    const pages: { page: SessionPage; direction?: 'newer' | 'older' | undefined }[] = []
+    let cursor: SessionPageInput['cursor']
+    let revision: number | undefined
+    for (let pageIdx = 0; pageIdx < MAX_PINNED_PAGES; pageIdx++) {
+      if (deadline !== undefined && performance.now() >= deadline) return false
+      const request: SessionPageInput = {
+        projectId,
+        scope: PINNED,
+        ...(cursor ? { cursor } : {}),
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const page = await readPage(request, 'explicit', JSON.stringify(request), () =>
+        window.pact.getSessionPage(request),
+      )
+      if (!page) return false
+      if (revision !== undefined && page.revision !== revision) return false
+      revision = page.revision
+      pages.push({ page, direction: pageIdx > 0 ? 'older' : undefined })
+      if (!page.nextCursor) break
+      cursor = page.nextCursor
+    }
+    if (pages.length === 0) return false
+    publish(installNavigationPages(getCache(), pages), projectId)
+    return true
+  }
+
+  const locate = async (
+    input: LocateSessionNavigationInput,
+    current = () => true,
+  ): Promise<boolean> => {
+    const deadline = performance.now() + LOAD_MORE_DEADLINE_MS
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const located = await readPage(input, 'explicit', JSON.stringify({ locate: input }), () =>
+        window.pact.locateSessionNavigation(input),
+      )
+      if (!current()) return false
+      if (
+        !located ||
+        !located.membership.exists ||
+        located.membership.archived ||
+        !located.sessions.some((session) => session.id === input.sessionId)
+      )
+        throw new Error('The Session could not be located.')
+      if (performance.now() >= deadline) throw new Error('Locating the Session timed out.')
+      const cache = getCache()
+      const project = cache?.navigation?.projects[input.projectId]
+      const { groupId, revision, pinnedAt } = located.membership
+      const isPinned = Boolean(pinnedAt)
+      const scope = isPinned ? PINNED : groupId ? ({ kind: 'group', groupId } as const) : UNGROUPED
+      if (
+        (project && project.revision > revision) ||
+        (project?.windows[scopeKey(scope)]?.revision ?? -1) > located.catalogRevision
+      )
+        continue
+      if (isPinned && (located.previousCursor || located.nextCursor)) {
+        // Pinned sessions are capped at MAX_PINNED_SESSIONS_PER_PROJECT (12); load the full pinned
+        // list instead of replacing it with a truncated 3-row window that hides newer pinned rows.
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        const loadedAll = await loadAllPinned(input.projectId, deadline)
+        if (!current()) return false
+        if (
+          loadedAll &&
+          getCache()?.navigation?.projects[input.projectId]?.windows.pinned?.ids.includes(
+            input.sessionId,
+          )
+        ) {
+          return true
+        }
+      }
+      publish(
+        installNavigationPages(
+          cache,
+          [
+            {
+              page: {
+                kind: 'page',
+                projectId: input.projectId,
+                scope,
+                groupRevision: revision,
+                revision: located.catalogRevision,
+                sessions: located.sessions,
+                hasGroups: located.hasGroups,
+                ...(located.hasPinned !== undefined ? { hasPinned: located.hasPinned } : {}),
+                nextCursor: located.nextCursor,
+                previousCursor: located.previousCursor,
+              },
+            },
+          ],
+          !isPinned && groupId
+            ? {
+                kind: 'groups',
+                projectId: input.projectId,
+                revision,
+                groups: located.groups,
+                nextCursor: located.nextGroupCursor,
+                previousCursor: located.previousGroupCursor,
+              }
+            : undefined,
+        ),
+        input.projectId,
+      )
+      return true
+    }
+    throw new Error('The Session changed while locating it. Try again.')
+  }
+
+  const retainSelected = (sessionId: string | undefined): void => {
+    const cache = getCache()
+    if (!cache || cache.navigation?.selectedId === sessionId) return
+    const navigation = cache.navigation ?? emptyNavigationCatalog().navigation
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, {
+      ...cache,
+      navigation: { ...navigation, selectedId: sessionId },
+    })
+  }
+
+  const waitForReadback = <T>(
+    readback: () => Promise<T | undefined>,
+    originHostKey?: string,
+  ): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const startedHostKey = originHostKey ?? currentHostKey()
+      const startedRemote = startedHostKey.startsWith('remote:')
+      let checking = false
+      let recoverRuntime = false
+      const check = (): void => {
+        if (checking) return
+        // A write's readback MUST NEVER query a different host or trigger local recovery for a remote write.
+        const activeKey = currentHostKey()
+        if ((startedRemote || originHostKey !== undefined) && activeKey !== startedHostKey) {
+          checkWrite.current = undefined
+          setCheckingWrite(false)
+          setActionError(undefined)
+          reject(new Error(t('remote_control.error.switched_host')))
+          return
+        }
+        checking = true
+        const inspect = async (): Promise<T | undefined> => {
+          if (recoverRuntime && !startedRemote) {
+            unwrapRpcResult(await window.pact.recoverSessionOrganization())
+            onUtilityRecovered()
+          }
+          recoverRuntime = false
+          return readback()
+        }
+        void inspect()
+          .then(
+            (value) => {
+              if (value === undefined) {
+                setCheckingWrite(true)
+                setActionError(
+                  'The save result is pending. Check the saved state before another change.',
+                )
+              } else {
+                checkWrite.current = undefined
+                setCheckingWrite(false)
+                setActionError(undefined)
+                resolve(value)
+              }
+              return undefined
+            },
+            (failure: unknown) => {
+              setCheckingWrite(true)
+              recoverRuntime =
+                !startedRemote &&
+                failure instanceof RpcError &&
+                failure.code === 'RUNTIME_UNAVAILABLE'
+              setActionError(
+                recoverRuntime
+                  ? 'Pact’s local runtime stopped. Check saved state to recover it and inspect the write.'
+                  : 'The save could not be confirmed. Check the saved state before another change.',
+              )
+            },
+          )
+          .finally(() => {
+            checking = false
+          })
+      }
+      checkWrite.current = check
+      check()
+    })
 
   const prepareCreation = async (
     projectId: string,
@@ -367,20 +692,269 @@ export function useSessionWorkspace(
   const create = async (
     projectId: string,
     settings: DefaultSessionSettings,
+    groupId?: string,
+    worktree?: SessionCreateWorktreeInput,
+    onWorktreeNotice?: (message: string) => void,
+    options?: SessionCreateOptions,
   ): Promise<CollaborationSession | undefined> => {
-    if (creating) return undefined
+    if (writePending.current) return undefined
+    writePending.current = true
     setCreating(true)
     setActionError(undefined)
+    const originHostKey = currentHostKey()
+    const sessionId = crypto.randomUUID()
     try {
-      const change = unwrapRpcResult(await window.pact.createSession({ projectId, settings }))
-      acceptSessionCatalogChange(queryClient, change)
+      const expectedGroupRevision = groupId
+        ? getCache()?.navigation?.projects[projectId]?.revision
+        : undefined
+      if (groupId && expectedGroupRevision === undefined)
+        throw new Error('Load the group before creating a Session.')
+      const result = await window.pact.createSession({
+        projectId,
+        sessionId,
+        settings,
+        groupId,
+        expectedGroupRevision,
+        ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
+        ...(options?.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
+        ...(worktree ? { worktree } : {}),
+      })
+      let change: SessionCatalogChange
+      if (result.ok) change = result.value
+      else {
+        if (result.error.code !== 'UNCERTAIN' && result.error.code !== 'CONFLICT')
+          throw new RpcError(result.error)
+        const state = await waitForReadback(async () => {
+          const value = unwrapRpcResult(
+            await window.pact.getSessionCreationState({ projectId, sessionId }),
+          )
+          return value.state === 'pending' ? undefined : value
+        }, originHostKey)
+        if (state.state !== 'present') {
+          if (groupId && result.error.code === 'CONFLICT')
+            await loadGroups({ projectId, aroundGroupId: groupId }).catch(() => false)
+          throw new RpcError(result.error)
+        }
+        if (state.session.id !== sessionId || state.session.projectId !== projectId)
+          throw new Error('The saved Session does not match the requested identity.')
+        change = {
+          kind: 'change',
+          revision: state.catalogRevision,
+          groupRevision: state.revision,
+          session: state.session,
+        }
+      }
+      applyCatalogChange(change, originHostKey)
+      if (options?.saveAsProjectDefaults) {
+        if (!originHostKey.startsWith('remote:')) {
+          void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+        }
+        void queryClient.invalidateQueries({
+          queryKey: sessionWorkspaceQueryKeys.creation(projectId),
+        })
+      }
+      if (change.session.worktree && worktree?.mode === 'new' && onWorktreeNotice) {
+        const notice = formatWorktreeEnvSkipNotice(change.skippedEnvSymlinks)
+        if (notice) onWorktreeNotice(notice)
+      }
       return change.session
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be created.')
       return undefined
     } finally {
+      writePending.current = false
       setCreating(false)
     }
+  }
+
+  const writeGroup = async (
+    projectId: string,
+    send: (revision: number) => Promise<RpcResult<SessionGroupMutation>>,
+    reconcile: (revision: number) => Promise<SessionGroupMutation | null | undefined>,
+    reloadGroups = false,
+  ): Promise<SessionGroupMutation | undefined> => {
+    if (writePending.current) return undefined
+    writePending.current = true
+    setWritingOrganization(true)
+    setActionError(undefined)
+    try {
+      let revision = getCache()?.navigation?.projects[projectId]?.revision
+      if (revision === undefined) {
+        await loadPage({ projectId, scope: UNGROUPED })
+        revision = getCache()?.navigation?.projects[projectId]?.revision
+      }
+      if (revision === undefined) throw new Error('The Project’s organization is still loading.')
+      const result = await send(revision)
+      let change: SessionGroupMutation
+      if (result.ok) change = result.value
+      else if (result.error.code === 'UNCERTAIN') {
+        const settled = await waitForReadback(() => reconcile(revision))
+        if (!settled) {
+          await loadGroups({ projectId })
+          throw new RpcError(result.error)
+        }
+        change = settled
+      } else {
+        if (result.error.code === 'CONFLICT') await loadGroups({ projectId })
+        throw new RpcError(result.error)
+      }
+      const cache = getCache()
+      if (cache?.navigation && activeProjects.current.has(projectId)) {
+        const next = applyGroupReceipt(
+          { ...cache, navigation: cache.navigation },
+          projectId,
+          change,
+          reloadGroups,
+        )
+        publish(next, projectId)
+      }
+      return change
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : 'The organization change could not be saved.',
+      )
+      return undefined
+    } finally {
+      writePending.current = false
+      setWritingOrganization(false)
+    }
+  }
+
+  const createGroup = (input: Omit<CreateSessionGroupInput, 'expectedRevision'>) =>
+    writeGroup(
+      input.projectId,
+      (expectedRevision) => window.pact.createSessionGroup({ ...input, expectedRevision }),
+      async () => {
+        const detail = await groupDetail({ projectId: input.projectId, groupId: input.groupId })
+        if (!detail.exists) return null
+        const existing = input.sessionId
+          ? getCache()?.sessions.find((session) => session.id === input.sessionId)
+          : undefined
+        const state = input.sessionId
+          ? await membership({ projectId: input.projectId, sessionId: input.sessionId })
+          : undefined
+        if (state && (!state.exists || state.groupId !== input.groupId)) return null
+        return {
+          kind: 'group-change',
+          revision: detail.revision,
+          group: detail.group,
+          ...(existing
+            ? {
+                session: { ...existing, groupId: input.groupId },
+                sourceScope: UNGROUPED,
+                targetScope: { kind: 'group', groupId: input.groupId } as const,
+              }
+            : {}),
+        }
+      },
+      true,
+    )
+
+  const updateGroup = (input: Omit<UpdateSessionGroupInput, 'expectedRevision'>) =>
+    writeGroup(
+      input.projectId,
+      (expectedRevision) => window.pact.updateSessionGroup({ ...input, expectedRevision }),
+      async () => {
+        const detail = await groupDetail({ projectId: input.projectId, groupId: input.groupId })
+        if (
+          !detail.exists ||
+          (input.name !== undefined && detail.group.name !== input.name) ||
+          (input.color !== undefined && detail.group.color !== input.color) ||
+          (input.collapsed !== undefined && detail.group.collapsed !== input.collapsed)
+        )
+          return null
+        return { kind: 'group-change', revision: detail.revision, group: detail.group }
+      },
+    )
+
+  const moveGroup = (input: Omit<MoveSessionGroupInput, 'expectedRevision'>) => {
+    let previous: number | undefined
+    return writeGroup(
+      input.projectId,
+      async (expectedRevision) => {
+        const page = getCache()?.navigation?.projects[input.projectId]?.groups
+        previous = page?.groups.find((group) => group.id === input.groupId)?.position
+        if (page?.revision !== expectedRevision || previous === undefined)
+          return {
+            ok: false,
+            error: { code: 'CONFLICT', message: 'The group list changed. Try again.' },
+          }
+        return window.pact.moveSessionGroup({ ...input, expectedRevision })
+      },
+      async (revision) => {
+        const detail = await groupDetail({ projectId: input.projectId, groupId: input.groupId })
+        if (!detail.exists || detail.revision <= revision) return null
+        if (
+          input.targetGroupId &&
+          (input.placement === 'before' ? detail.nextGroupId : detail.previousGroupId) !==
+            input.targetGroupId
+        )
+          return null
+        if (
+          input.direction &&
+          (previous === undefined ||
+            detail.group.position !== previous + (input.direction === 'up' ? -1 : 1))
+        )
+          return null
+        return { kind: 'group-change', revision: detail.revision, group: detail.group }
+      },
+      true,
+    )
+  }
+
+  const dissolveGroup = (input: Omit<DissolveSessionGroupInput, 'expectedRevision'>) =>
+    writeGroup(
+      input.projectId,
+      (expectedRevision) => window.pact.dissolveSessionGroup({ ...input, expectedRevision }),
+      async () => {
+        const detail = await groupDetail({ projectId: input.projectId, groupId: input.groupId })
+        return detail.exists
+          ? null
+          : {
+              kind: 'group-change',
+              revision: detail.revision,
+              dissolvedGroupId: input.groupId,
+              sourceScope: { kind: 'group', groupId: input.groupId },
+              targetScope: UNGROUPED,
+            }
+      },
+      true,
+    )
+
+  const setGroup = (input: Omit<SetSessionGroupInput, 'expectedRevision'>) => {
+    const previous = getCache()?.sessions.find((session) => session.id === input.sessionId)
+    return writeGroup(
+      input.projectId,
+      (expectedRevision) => window.pact.setSessionGroup({ ...input, expectedRevision }),
+      async () => {
+        if (!previous) return null
+        const sourceGroupId = previous.groupId
+        const source =
+          sourceGroupId && sourceGroupId !== input.groupId
+            ? await groupDetail({ projectId: input.projectId, groupId: sourceGroupId })
+            : undefined
+        const state = await membership(input)
+        if (!state.exists || state.groupId !== input.groupId) return null
+        const placement = input.placement
+        if (
+          placement &&
+          (placement.kind === 'first'
+            ? state.groupPosition !== 0
+            : (placement.kind === 'before' ? state.nextSessionId : state.previousSessionId) !==
+              placement.sessionId)
+        )
+          return null
+        if (source && source.revision !== state.revision) return undefined
+        return {
+          kind: 'group-change',
+          revision: state.revision,
+          dissolvedGroupId: source?.exists === false ? (sourceGroupId ?? undefined) : undefined,
+          session: { ...previous, groupId: state.groupId },
+          sourceScope: previous.groupId ? { kind: 'group', groupId: previous.groupId } : UNGROUPED,
+          targetScope: state.groupId ? { kind: 'group', groupId: state.groupId } : UNGROUPED,
+        }
+      },
+    )
   }
 
   const loadSettings = async (
@@ -399,13 +973,70 @@ export function useSessionWorkspace(
     }
   }
 
+  const setPinned = async (
+    sessionId: string,
+    pinned: boolean,
+  ): Promise<SessionPinOutcome | undefined> => {
+    if (writePending.current || pinningSessionId) return undefined
+    if (typeof window.pact?.setSessionPinned !== 'function') return undefined
+    writePending.current = true
+    setPinningSessionId(sessionId)
+    try {
+      const result = await window.pact.setSessionPinned({ sessionId, pinned })
+      if (!result.ok) {
+        return {
+          ok: false,
+          error: {
+            message: result.error.message,
+            messageKey: result.error.messageKey,
+            messageParams: result.error.messageParams,
+          },
+        }
+      }
+      const change = result.value
+      const projectId = change.session.projectId
+      const previousScope = change.session.groupId
+        ? ({ kind: 'group', groupId: change.session.groupId } as const)
+        : UNGROUPED
+      const previousWindow =
+        getCache()?.navigation?.projects[projectId]?.windows[scopeKey(previousScope)]
+      // Pinning is always local-sidebar bound in ActiveHostRouter.
+      acceptSessionCatalogChange(queryClient, change)
+      if (pinned) {
+        await loadAllPinned(projectId).catch(() => undefined)
+        if (previousWindow?.nextCursor || previousWindow?.previousCursor) {
+          await loadPage({ projectId, scope: previousScope }).catch(() => undefined)
+        }
+      } else {
+        await loadPage({ projectId, scope: previousScope }).catch(() => undefined)
+        const navProject = getCache()?.navigation?.projects[projectId]
+        if (navProject?.hasPinned) {
+          await loadAllPinned(projectId).catch(() => undefined)
+        }
+      }
+      return { ok: true, session: change.session }
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          message:
+            error instanceof Error ? error.message : 'Couldn’t update pinned status. Try again.',
+        },
+      }
+    } finally {
+      writePending.current = false
+      setPinningSessionId(undefined)
+    }
+  }
+
   const rename = async (sessionId: string, title: string): Promise<boolean> => {
     if (renamingSessionId) return false
+    const originHostKey = currentHostKey()
     setRenamingSessionId(sessionId)
     setActionError(undefined)
     try {
       const change = unwrapRpcResult(await window.pact.renameSession({ sessionId, title }))
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be renamed.')
@@ -415,20 +1046,29 @@ export function useSessionWorkspace(
     }
   }
 
-  const archive = async (sessionId: string, operationId?: string): Promise<boolean> => {
+  const archive = async (
+    sessionId: string,
+    operationId?: string,
+    worktreeDisposition?: SessionWorktreeArchiveDisposition,
+  ): Promise<boolean> => {
     if (archivingSessionId) return false
+    const originHostKey = currentHostKey()
     setArchivingSessionId(sessionId)
     setActionError(undefined)
     try {
-      let result = await window.pact.archiveSession(sessionId, operationId)
+      let result = await (worktreeDisposition
+        ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
+        : window.pact.archiveSession(sessionId, operationId))
       if (!result.ok && result.error.code === 'UNCERTAIN' && operationId) {
         const receipt = await window.pact.readWorkspaceArchive({ operationId })
         // Only a durable success permits the same-nonce catalog read, never another Stop.
         if (receipt.ok && receipt.value.state === 'archived')
-          result = await window.pact.archiveSession(sessionId, operationId)
+          result = await (worktreeDisposition
+            ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
+            : window.pact.archiveSession(sessionId, operationId))
       }
       const change = unwrapRpcResult(result)
-      acceptSessionCatalogChange(queryClient, change)
+      applyCatalogChange(change, originHostKey)
       queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(sessionId) })
       return true
     } catch (error) {
@@ -439,50 +1079,179 @@ export function useSessionWorkspace(
     }
   }
 
-  const restore = async (sessionId: string): Promise<boolean> => {
-    if (restoringSessionId) return false
+  const bindWorktree = async (
+    input: SessionWorktreeBindInput,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined> => {
+    if (typeof window.pact?.bindSessionWorktree !== 'function') return undefined
+    const originHostKey = currentHostKey()
+    setActionError(undefined)
+    try {
+      const result = unwrapRpcResult(await window.pact.bindSessionWorktree(input))
+      applyCatalogChange(result.change, originHostKey)
+      return result
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Couldn’t update the Session workspace.'
+      setActionError(message)
+      onError?.(message)
+      return undefined
+    }
+  }
+
+  const recreateWorktree = async (
+    sessionId: string,
+    onError?: (message: string) => void,
+  ): Promise<SessionWorktreeMutationResult | undefined> => {
+    if (typeof window.pact?.recreateSessionWorktree !== 'function') return undefined
+    const originHostKey = currentHostKey()
+    setActionError(undefined)
+    try {
+      const result = unwrapRpcResult(await window.pact.recreateSessionWorktree({ sessionId }))
+      applyCatalogChange(result.change, originHostKey)
+      return result
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Couldn’t recreate the missing worktree.'
+      setActionError(message)
+      onError?.(message)
+      return undefined
+    }
+  }
+
+  const restore = async (sessionId: string): Promise<CollaborationSession | undefined> => {
+    if (restoringSessionId) return undefined
+    const originHostKey = currentHostKey()
     setRestoringSessionId(sessionId)
     setActionError(undefined)
     try {
       const change = unwrapRpcResult(await window.pact.restoreSession(sessionId))
-      acceptSessionCatalogChange(queryClient, change)
-      return true
+      applyCatalogChange(change, originHostKey)
+      return change.session
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be restored.')
-      return false
+      return undefined
     } finally {
       setRestoringSessionId(undefined)
+    }
+  }
+
+  const setSidebarHidden = async (
+    sessionId: string,
+    hidden: boolean,
+  ): Promise<CollaborationSession> => {
+    if (writePending.current) throw new Error('Another Session organization change is pending.')
+    const originHostKey = currentHostKey()
+    writePending.current = true
+    setWritingOrganization(true)
+    const read = async (): Promise<SessionCatalogChange> =>
+      unwrapRpcResult(await window.pact.resolveNativeSession({ sessionId }))
+    const matches = (change: SessionCatalogChange): boolean =>
+      change.session.id === sessionId && Boolean(change.session.sidebarHidden) === hidden
+    try {
+      // A fresh read also settles the previous attempt before the user can retry a write.
+      let change = await read()
+      if (change.session.id !== sessionId) throw new Error('The Session could not be verified.')
+      const priorGroupId =
+        change.session.groupId ??
+        getCache()?.sessions.find((item) => item.id === sessionId)?.groupId
+      if (!matches(change)) {
+        const saved = await window.pact.setSessionSidebarHidden({ sessionId, hidden })
+        if (!saved.ok && saved.error.code === 'UNCERTAIN') {
+          change = await read()
+          if (!matches(change)) throw new RpcError(saved.error)
+        } else {
+          change = unwrapRpcResult(saved)
+        }
+      }
+      if (!matches(change)) throw new Error('The saved sidebar visibility could not be verified.')
+      if (hidden && priorGroupId && !change.session.groupId && !change.dissolvedGroupId) {
+        const prior = await groupDetail({
+          projectId: change.session.projectId,
+          groupId: priorGroupId,
+        })
+        if (prior.revision !== change.groupRevision)
+          throw new Error('The saved Session group could not be verified.')
+        if (!prior.exists) change = { ...change, dissolvedGroupId: priorGroupId }
+      }
+      applyCatalogChange(change, originHostKey)
+      return change.session
+    } finally {
+      writePending.current = false
+      setWritingOrganization(false)
     }
   }
 
   const saveSettings = async (
     sessionId: string,
     settings: DefaultSessionSettings,
+    expectedRevision?: number,
   ): Promise<SessionSettingsEditorState | undefined> => {
     if (settingsMutationPending.current) return undefined
+    const originHostKey = currentHostKey()
     settingsMutationPending.current = true
     setSavingSettings(true)
     setActionError(undefined)
     try {
-      // Session projections also carry permissions; only this operation's model/workflow fields cross its contract.
-      const {
-        primaryAgentId,
-        agents,
-        maxDiscussionRounds,
-        runningMessagePolicy,
-        maxReviewCycles,
-        maxRepairAttempts,
-      } = settings
+      const cachedEditor = queryClient.getQueryData<SessionSettingsEditorState>(
+        sessionWorkspaceQueryKeys.settings(sessionId),
+      )
+      const resolvedExpectedRevision =
+        expectedRevision ??
+        (cachedEditor?.session.id === sessionId ? cachedEditor.session.settingsRevision : undefined)
+      // Session projections also carry permissions; only Lead model/effort/speed and active roles cross this contract.
       const saved = unwrapRpcResult(
         await window.pact.saveSessionSettings({
           sessionId,
+          ...(resolvedExpectedRevision !== undefined
+            ? { expectedRevision: resolvedExpectedRevision }
+            : {}),
           settings: {
-            primaryAgentId,
-            agents,
-            maxDiscussionRounds,
-            runningMessagePolicy,
-            maxReviewCycles,
-            maxRepairAttempts,
+            lead: {
+              agentId: settings.lead.agentId,
+              model: settings.lead.model,
+              effort: settings.lead.effort,
+              capability: settings.lead.capability ?? 'write',
+            },
+            roles: settings.roles
+              .filter((role) => !('retiredAt' in role && role.retiredAt))
+              .map((role) => {
+                const base = {
+                  id: role.id,
+                  slug: role.slug,
+                  isBuiltin: role.isBuiltin,
+                  displayName: role.displayName,
+                  specialty: role.specialty,
+                  capability: role.capability,
+                  agentId: role.agentId,
+                  model: role.model,
+                  effort: role.effort,
+                  instructions: role.instructions,
+                  position: role.position,
+                }
+                const next: {
+                  id: string
+                  slug: string
+                  isBuiltin: boolean
+                  displayName: string
+                  specialty: string
+                  capability: typeof role.capability
+                  writeScope?: typeof role.writeScope
+                  agentId: typeof role.agentId
+                  model: string | null
+                  effort: typeof role.effort
+                  speed?: typeof role.speed
+                  instructions: string
+                  position: number
+                  definitionRevision?: number
+                } = base
+                if (role.writeScope !== undefined) next.writeScope = role.writeScope
+                if (role.speed !== undefined) next.speed = role.speed
+                if ('definitionRevision' in role && typeof role.definitionRevision === 'number') {
+                  next.definitionRevision = role.definitionRevision
+                }
+                return next
+              }),
           },
         }),
       )
@@ -491,7 +1260,7 @@ export function useSessionWorkspace(
         modelCatalogs: saved.modelCatalogs,
       }
       queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
-      acceptSessionCatalogChange(queryClient, saved.catalogChange)
+      applyCatalogChange(saved.catalogChange, originHostKey)
       return editor
     } catch (error) {
       setActionError(
@@ -508,6 +1277,7 @@ export function useSessionWorkspace(
     input: SessionPermissionSaveInput | SessionSpeedSaveInput,
   ): Promise<boolean> => {
     if (settingsMutationPending.current) return false
+    const originHostKey = currentHostKey()
     settingsMutationPending.current = true
     setSavingSettings(true)
     setActionError(undefined)
@@ -517,7 +1287,7 @@ export function useSessionWorkspace(
           ? window.pact.saveSessionSpeed(input)
           : window.pact.saveSessionPermission(input)),
       )
-      acceptSessionCatalogChange(queryClient, saved)
+      applyCatalogChange(saved, originHostKey)
       queryClient.setQueryData<SessionSettingsEditorState>(
         sessionWorkspaceQueryKeys.settings(input.sessionId),
         (previous) => (previous ? { ...previous, session: saved.session } : undefined),
@@ -525,21 +1295,28 @@ export function useSessionWorkspace(
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Agent settings could not be saved.')
-      // A lost reply may follow a committed setting. Read this exact Session back;
-      // initial Catalog loading skips loaded Projects and can omit the affected Session.
-      try {
-        const editor = unwrapRpcResult(await window.pact.getSessionSettings(input.sessionId))
-        if (editor.session.id !== input.sessionId)
-          throw new Error('Agent settings readback returned another Session.', { cause: error })
-        patchCatalogSession(queryClient, {
-          id: editor.session.id,
-          settings: editor.session.settings,
-          settingsRevision: editor.session.settingsRevision,
-          updatedAt: editor.session.updatedAt,
-        })
-        queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(input.sessionId), editor)
-      } catch {
-        // Keep the original failure visible; never resend an uncertain mutation.
+      // A lost reply may follow a committed setting. Read this exact Session back ONLY if still on originHostKey.
+      if (currentHostKey() === originHostKey) {
+        try {
+          const editor = unwrapRpcResult(await window.pact.getSessionSettings(input.sessionId))
+          if (editor.session.id !== input.sessionId)
+            throw new Error('Agent settings readback returned another Session.', { cause: error })
+          if (originHostKey.startsWith('remote:')) {
+            if (currentHostKey() === originHostKey) {
+              remoteRoutingRef.current?.onRemoteSessionChange(editor.session)
+            }
+          } else {
+            patchCatalogSession(queryClient, {
+              id: editor.session.id,
+              settings: editor.session.settings,
+              settingsRevision: editor.session.settingsRevision,
+              updatedAt: editor.session.updatedAt,
+            })
+          }
+          queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(input.sessionId), editor)
+        } catch {
+          // Keep the original failure visible; never resend an uncertain mutation.
+        }
       }
       return false
     } finally {
@@ -548,29 +1325,180 @@ export function useSessionWorkspace(
     }
   }
 
+  const catalogPushHandlerRef = useRef<(event: SessionCatalogPushEvent) => void>(() => undefined)
+  useLayoutEffect(() => {
+    catalogPushHandlerRef.current = (event: SessionCatalogPushEvent): void => {
+      // `onSessionCatalogChanged` exclusively carries local Utility push events (remote catalog
+      // pushes are isolated in ActiveHostRouter), so ALWAYS apply them to the local catalog.
+      if (event.kind === 'session-change') {
+        acceptSessionCatalogChange(queryClient, event.change)
+        if (writePending.current) return
+        const projectId = event.change.session.projectId
+        if (!activeProjects.current.has(projectId)) return
+        const navProject = getCache()?.navigation?.projects[projectId]
+        if (!navProject) return
+        if (event.change.session.pinnedAt && !navProject.windows.pinned) {
+          void loadAllPinned(projectId).catch(() => undefined)
+        }
+        if (
+          event.change.groupRevision !== undefined &&
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId, scope }, true).catch(() => undefined)
+        }
+        return
+      }
+      if (event.kind === 'group-mutation') {
+        const cache = getCache()
+        if (!cache?.navigation || !activeProjects.current.has(event.projectId)) return
+        const existingGroup = cache.navigation.projects[event.projectId]?.groups?.groups.find(
+          (group) => group.id === event.mutation.group?.id,
+        )
+        const reloadGroups = Boolean(
+          event.mutation.group &&
+          (!existingGroup || existingGroup.position !== event.mutation.group.position),
+        )
+        const next = applyGroupReceipt(
+          { ...cache, navigation: cache.navigation },
+          event.projectId,
+          event.mutation,
+          reloadGroups,
+        )
+        publish(next, event.projectId)
+        if (writePending.current) return
+        const navProject = next.navigation.projects[event.projectId]
+        if (!navProject) return
+        if (
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
+        }
+        return
+      }
+      if (event.kind === 'session-deleted') {
+        removeDeletedSession(queryClient, event)
+        queryClient.removeQueries({ queryKey: conversationQueryKeys.session(event.sessionId) })
+        queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(event.sessionId) })
+        onSessionDeletedRef.current?.(event)
+        if (writePending.current || !activeProjects.current.has(event.projectId)) return
+        const navProject = getCache()?.navigation?.projects[event.projectId]
+        if (!navProject) return
+        if (
+          event.groupRevision !== undefined &&
+          navProject.hasGroups &&
+          (!navProject.groups || navProject.groups.revision < navProject.revision)
+        ) {
+          void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
+        }
+        for (const [key, win] of Object.entries(navProject.windows)) {
+          if (!win.refresh) continue
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
+        }
+      }
+    }
+  })
+
+  useEffect(() => {
+    if (!enabled || typeof window.pact?.onSessionCatalogChanged !== 'function') return undefined
+    return window.pact.onSessionCatalogChanged((event) => {
+      catalogPushHandlerRef.current(event)
+    })
+  }, [enabled])
+
   return {
     catalog: catalogQuery.data,
     savePermission: saveAgentSetting,
     saveSpeed: saveAgentSetting,
     loading: catalogQuery.isFetching,
-    loadingMoreProjectId,
-    loadMoreErrors,
     creating,
+    writingOrganization,
+    checkingWrite,
     savingSettings,
     renamingSessionId,
     archivingSessionId,
     restoringSessionId,
+    pinningSessionId,
     error: actionError ?? catalogQuery.error?.message,
     retry: () => {
-      setActionError(undefined)
-      void catalogQuery.refetch()
+      if (checkWrite.current) checkWrite.current()
+      else {
+        setActionError(undefined)
+        void catalogQuery.refetch()
+      }
     },
-    loadMore,
+    setVisibleWindows: (keys) => {
+      visible.current = keys
+    },
+    retainSelected,
+    loadPage,
+    loadGroups,
+    browseGroups: async (input) => {
+      try {
+        const groups = await readPage(
+          input,
+          'explicit',
+          JSON.stringify({ browseGroups: input }),
+          () => window.pact.getSessionGroups(input),
+        )
+        if (groups) return groups
+      } catch (error) {
+        if (input.cursor && error instanceof RpcError && error.code === 'CONFLICT') {
+          const fresh = { projectId: input.projectId }
+          const groups = await readPage(
+            fresh,
+            'explicit',
+            JSON.stringify({ browseGroups: fresh }),
+            () => window.pact.getSessionGroups(fresh),
+          )
+          if (groups) return groups
+        }
+        throw error
+      }
+      throw new Error('The navigation reader is busy. Try again.')
+    },
+    locate,
+    createGroup,
+    updateGroup,
+    moveGroup,
+    dissolveGroup,
+    setGroup,
     prepareCreation,
     create,
+    setPinned,
     rename,
     archive,
     restore,
+    bindWorktree,
+    recreateWorktree,
+    setSidebarHidden,
     loadSettings,
     saveSettings,
   }

@@ -1,0 +1,1113 @@
+import { readFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve as resolvePath } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import type { ConversationPatch, RemoteEncryptedAppMessage, RpcResult } from '@pact/contracts'
+
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  conversationPatchSchema,
+  REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
+  REMOTE_MAX_FRAME_BYTES,
+  remoteEncryptedAppMessageSchema,
+  remoteRelayClientMessageSchema,
+  remoteRelayServerMessageSchema,
+  remoteSessionHandshakeMessageSchema,
+  validateRemoteWorkspaceRelativePath,
+  type RoleDelegationSummary,
+} from '@pact/contracts'
+import { createRemoteRelayServer } from '@pact/remote-relay'
+import {
+  computeSessionTranscriptHash,
+  computeX25519SharedSecret,
+  createEphemeralX25519KeyPair,
+  deriveSessionKeys,
+  encodeAndEncryptLogicalMessage,
+  generateDeviceIdentity,
+  randomNonce32,
+  RemoteAeadChannel,
+  RemoteMessageReassembler,
+  signSessionClientHello,
+} from '@pact/remote-relay/crypto'
+
+import type { UtilityProcessClient } from '../../utility-process/client'
+
+import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
+import {
+  RemoteHostService,
+  sanitizeConversationPatchForRemoteWire,
+  sanitizeRemoteRpcValueForRemoteWire,
+} from './remote-host-service'
+import { RemotePatchCoalescer } from './remote-patch-coalescer'
+import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
+
+const UUID_SESSION = '11111111-1111-4111-8111-111111111111'
+const UUID_MSG = '33333333-3333-4333-8333-333333333333'
+const UUID_OWNER = '44444444-4444-4444-8444-444444444444'
+
+const tempDirs: string[] = []
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'pact-remote-host-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  const dirs = tempDirs.splice(0)
+  await Promise.all(
+    dirs.map((dir) => rm(dir, { recursive: true, force: true }).catch(() => undefined)),
+  )
+})
+
+function stubUtilityClient(overrides: Partial<UtilityProcessClient>): UtilityProcessClient {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Test double implements the UtilityProcessClient surface under test.
+  return new Proxy(overrides, {
+    get(target, prop) {
+      if (Reflect.has(target, prop)) return Reflect.get(target, prop)
+      return () =>
+        Promise.resolve({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'stub' } })
+    },
+  }) as unknown as UtilityProcessClient
+}
+
+function makePatch(
+  seq: number,
+  mode: 'replace' | 'append',
+  contentRevision: number,
+  text: string,
+  previousRevision?: number,
+): ConversationPatch {
+  const now = '2026-12-10T00:00:00.000Z'
+  return {
+    version: 'conversation-patch-v1',
+    sessionId: UUID_SESSION,
+    observation: {
+      incarnation: UUID_OWNER,
+      sequence: seq,
+    },
+    session: {
+      id: UUID_SESSION,
+      title: 'Remote Session',
+      titleSource: 'user',
+      status: 'discussing',
+      activity: { state: 'agent_working', agentId: 'codex' },
+      hasUnread: false,
+      updatedAt: now,
+    },
+    messages: [
+      {
+        message: {
+          id: UUID_MSG,
+          sessionId: UUID_SESSION,
+          role: 'assistant',
+          contentRevision,
+          state: 'streaming',
+          sequence: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        mode,
+        text,
+        ...(previousRevision !== undefined ? { previousRevision } : {}),
+        hasComments: false,
+      },
+    ],
+    runs: [],
+    activities: [],
+    activityStates: [],
+  }
+}
+
+describe('B-P2 RemoteHost regression invariants', () => {
+  it('keeps chunked E2EE Base64 frames <= 512 KiB for 400 KiB and 2 MiB payloads', () => {
+    const sharedSecret = Buffer.alloc(32, 0x42)
+    const transcript = Buffer.alloc(32, 0x77)
+    const keys = deriveSessionKeys(sharedSecret, transcript)
+    const hostChan = new RemoteAeadChannel('host', keys)
+    const clientChan = new RemoteAeadChannel('client', keys)
+    const reassembler = new RemoteMessageReassembler()
+
+    for (const size of [400 * 1024, 2 * 1024 * 1024]) {
+      const payload = Buffer.alloc(size, 0x61)
+      const frames = encodeAndEncryptLogicalMessage(hostChan, payload, 1)
+      expect(frames.length).toBeGreaterThan(1)
+      let reassembled: Buffer | undefined
+      for (const frame of frames) {
+        const b64 = frame.toString('base64')
+        expect(b64.length).toBeLessThanOrEqual(REMOTE_MAX_FRAME_BYTES)
+        expect(
+          remoteRelayClientMessageSchema.safeParse({
+            type: 'relay.frame',
+            peerId: 'peer-1',
+            payload: b64,
+          }).success,
+        ).toBe(true)
+        const decrypted = clientChan.decryptFrame(Buffer.from(b64, 'base64'))
+        reassembled = reassembler.admit(decrypted)
+      }
+      expect(reassembled?.equals(payload)).toBe(true)
+    }
+  })
+
+  it('never touches safeStorage on unconfigured cold startup and caches encrypted secrets', async () => {
+    const dir = await makeTempDir()
+    const isEncryptionAvailable = vi.fn<() => boolean>(() => true)
+    const getSelectedStorageBackend = vi.fn<() => string>(() => 'keychain')
+    const encryptString = vi.fn<(text: string) => Buffer>((text) =>
+      Buffer.from(`enc:${text}`, 'utf8'),
+    )
+    const decryptString = vi.fn<(buf: Buffer) => string>((buf) =>
+      buf.toString('utf8').replace(/^enc:/u, ''),
+    )
+    const spyStorage: SecretStorageAdapter = {
+      isEncryptionAvailable,
+      getSelectedStorageBackend,
+      encryptString,
+      decryptString,
+    }
+
+    const store = new RemoteControlStore({ userDataDir: dir, secretStorage: spyStorage })
+    const snap = store.getSnapshot()
+    expect(snap.relayUrl).toBeUndefined()
+    expect(snap.safeStorageWarning).toBeUndefined()
+    expect(isEncryptionAvailable).not.toHaveBeenCalled()
+    expect(getSelectedStorageBackend).not.toHaveBeenCalled()
+    expect(encryptString).not.toHaveBeenCalled()
+    expect(decryptString).not.toHaveBeenCalled()
+
+    store.setRelayConfig('ws://127.0.0.1:8787/v1', 'secret-token')
+    const encCallsAfterRelay = encryptString.mock.calls.length
+    expect(encCallsAfterRelay).toBe(3)
+    store.setSidebarPeerOrder(['local:p1', 'remote:h1'])
+    expect(encryptString.mock.calls.length).toBe(encCallsAfterRelay)
+
+    // Cold restart after clearRelayConfig() MUST make ZERO safeStorage / Keychain calls
+    store.clearRelayConfig()
+    isEncryptionAvailable.mockClear()
+    getSelectedStorageBackend.mockClear()
+    encryptString.mockClear()
+    decryptString.mockClear()
+
+    const originalDeviceId = store.getSnapshot().hostDeviceId
+    const coldAfterClear = new RemoteControlStore({ userDataDir: dir, secretStorage: spyStorage })
+    expect(coldAfterClear.getSnapshot().relayUrl).toBeUndefined()
+    expect(coldAfterClear.getSnapshot().hostDeviceId).toBe(originalDeviceId)
+    expect(isEncryptionAvailable).not.toHaveBeenCalled()
+    expect(getSelectedStorageBackend).not.toHaveBeenCalled()
+    expect(encryptString).not.toHaveBeenCalled()
+    expect(decryptString).not.toHaveBeenCalled()
+
+    // Re-configuring Relay after cold clear MUST unlock the original persisted deviceId (never overwrite with ephemeral key!)
+    expect(coldAfterClear.ensureSecretsUnlocked()).toBe(true)
+    expect(coldAfterClear.getSnapshot().identity.deviceId).toBe(originalDeviceId)
+  })
+
+  it('batches patches losslessly with exact sequences & progress, and preserves activityRunIds & receivedInputIds on degradedResync', () => {
+    const emitted: RemoteEncryptedAppMessage[] = []
+    let bufferedBytes = 0
+    const coalescer = new RemotePatchCoalescer({
+      coalesceMs: 200,
+      getBufferedBytes: () => bufferedBytes,
+      onEmitMessage: (msg) => {
+        emitted.push(msg)
+        return true
+      },
+    })
+
+    const p1 = makePatch(1, 'replace', 1, 'Hello ')
+    const check = conversationPatchSchema.safeParse(p1)
+    expect(check.success ? 'ok' : check.error.issues).toBe('ok')
+    coalescer.enqueue(p1, true)
+    coalescer.enqueue(makePatch(2, 'append', 2, 'world', 1), true)
+    coalescer.enqueue(makePatch(3, 'append', 3, '!', 2), false)
+    coalescer.flushNow()
+
+    expect(emitted).toHaveLength(1)
+    const batchMsg = emitted[0]
+    expect(batchMsg?.kind).toBe('push.conversation_patch_batch')
+    const batchItems = batchMsg?.kind === 'push.conversation_patch_batch' ? batchMsg.items : []
+    expect(batchItems.map((item) => item.patch.observation.sequence)).toEqual([1, 2, 3])
+    expect(batchItems.map((item) => item.progress)).toEqual([true, true, false])
+
+    emitted.length = 0
+    const RUN_ID = '88888888-8888-4888-8888-888888888888'
+    const INPUT_ID = '99999999-9999-4999-8999-999999999999'
+    const p9: ConversationPatch = {
+      ...makePatch(9, 'append', 9, 'stale', 8),
+      receivedInputIds: [INPUT_ID],
+      activityStates: [
+        {
+          runId: RUN_ID,
+          status: 'completed',
+        },
+      ],
+    }
+    coalescer.enqueue(p9, true)
+    bufferedBytes = 3 * 1024 * 1024
+    coalescer.enqueue(makePatch(10, 'append', 10, 'latest', 9), true)
+    bufferedBytes = 0
+    coalescer.flushNow()
+
+    expect(emitted).toHaveLength(1)
+    const resyncMsg = emitted[0]
+    expect(resyncMsg?.kind).toBe('push.conversation_patch')
+    const resyncPatch = resyncMsg?.kind === 'push.conversation_patch' ? resyncMsg.patch : undefined
+    expect(resyncPatch?.observation.sequence).toBe(10)
+    expect(resyncPatch?.resync?.messages).toBe(true)
+    expect(resyncPatch?.resync?.activityRunIds).toEqual([RUN_ID])
+    expect(resyncPatch?.receivedInputIds).toEqual([INPUT_ID])
+    expect(remoteEncryptedAppMessageSchema.safeParse(resyncMsg).success).toBe(true)
+
+    // Degraded resync with >4 activityRunIds and >1 receivedInputIds MUST remain schema-valid!
+    emitted.length = 0
+    bufferedBytes = 3 * 1024 * 1024
+    for (let i = 1; i <= 6; i += 1) {
+      coalescer.enqueue(
+        {
+          ...makePatch(10 + i, 'append', 10 + i, `burst-${String(i)}`, 9 + i),
+          receivedInputIds: [`99999999-9999-4999-8999-00000000000${String(i)}`],
+          activityStates: [
+            { runId: `88888888-8888-4888-8888-00000000000${String(i)}`, status: 'completed' },
+          ],
+        },
+        true,
+      )
+    }
+    bufferedBytes = 0
+    coalescer.flushNow()
+    expect(emitted).toHaveLength(1)
+    const multiMsg = emitted[0]
+    expect(remoteEncryptedAppMessageSchema.safeParse(multiMsg).success).toBe(true)
+    expect(multiMsg?.kind).toBe('push.conversation_patch_batch')
+    const multiItems = multiMsg?.kind === 'push.conversation_patch_batch' ? multiMsg.items : []
+    expect(multiItems).toHaveLength(6)
+    expect(multiItems.at(-1)?.patch.resync?.activityRunIds).toHaveLength(4)
+    coalescer.dispose()
+  })
+
+  it('prevents concurrent image upload TOCTOU bypass and rejects oversized inline conversation.send', async () => {
+    let imageSeq = 0
+    const sendConversationMessage = vi.fn<UtilityProcessClient['sendConversationMessage']>(
+      async () => ({ ok: false, error: { code: 'VALIDATION', message: 'should not run' } }),
+    )
+    const fakeUtility = stubUtilityClient({
+      writeConversationImage: async () => {
+        await new Promise((r) => setTimeout(r, 10))
+        imageSeq += 1
+        return {
+          ok: true,
+          value: {
+            imageId: `55555555-5555-4555-8555-${String(imageSeq).padStart(12, '0')}`,
+            offset: 0,
+            ready: false,
+          },
+        }
+      },
+      sendConversationMessage,
+    })
+
+    const executor = new RemoteRpcExecutor(fakeUtility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        executor.execute(
+          'conversation.image.write.request',
+          {
+            type: 'begin',
+            sessionId: UUID_SESSION,
+            clientImageId: `66666666-6666-4666-8666-${String(i + 1).padStart(12, '0')}`,
+            name: `img-${String(i)}.png`,
+          },
+          quota,
+        ),
+      ),
+    )
+    const okCount = results.filter((r) => r.ok).length
+    const deniedCount = results.filter((r) => !r.ok && r.error.code === 'PERMISSION_DENIED').length
+    expect(okCount).toBe(16)
+    expect(deniedCount).toBe(4)
+
+    const hugeSend = await executor.execute(
+      'conversation.send.request',
+      {
+        sessionId: UUID_SESSION,
+        clientMessageId: '77777777-7777-4777-8777-777777777777',
+        content: 'x'.repeat(70 * 1024),
+      },
+      quota,
+    )
+    expect(hugeSend.ok).toBe(false)
+    expect(sendConversationMessage).not.toHaveBeenCalled()
+  })
+
+  it('rejects replayed session.client_hello and cleans up powerSaveBlocker cleanly', async () => {
+    const dir = await makeTempDir()
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'test-token',
+    })
+    const powerStarts: number[] = []
+    const powerStops: number[] = []
+    let nextBlockerId = 1
+
+    const fakeUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async (): Promise<RpcResult<{ ready: true }>> => ({
+        ok: true,
+        value: { ready: true },
+      }),
+      releaseProviderUsageOwner: async (): Promise<RpcResult<{ ready: true }>> => ({
+        ok: true,
+        value: { ready: true },
+      }),
+    })
+
+    const memStorage: SecretStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (t) => Buffer.from(t, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    }
+
+    const service = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: fakeUtility,
+      secretStorage: memStorage,
+      powerSave: {
+        start: () => {
+          const id = nextBlockerId++
+          powerStarts.push(id)
+          return id
+        },
+        stop: (id) => {
+          powerStops.push(id)
+        },
+      },
+    })
+
+    try {
+      const saved = await service.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'test-token',
+      })
+      expect(saved.ok).toBe(true)
+      service.setHostEnabled(true)
+
+      await vi.waitFor(() => {
+        expect(service.getStatus().relayConnected).toBe(true)
+      })
+
+      const clientId = generateDeviceIdentity()
+      service.store.upsertAuthorizedClient({
+        deviceId: clientId.deviceId,
+        name: 'Client Mac',
+        platform: 'darwin',
+        ed25519PublicKey: clientId.ed25519PublicKey,
+        x25519PublicKey: clientId.x25519PublicKey,
+        pairedAt: new Date().toISOString(),
+      })
+
+      const hostId = service.getStatus().hostDeviceId!
+      const eph = createEphemeralX25519KeyPair()
+      const nonce = randomNonce32()
+      const ts = Date.now()
+      let cachedPayload: string | undefined
+
+      const connectClient = async (
+        sendInitialPing: boolean,
+      ): Promise<{ ws: WebSocket; gotHostHello: boolean }> => {
+        const ws: WebSocket = Reflect.construct(globalThis.WebSocket, [
+          relay.url,
+          { headers: { Authorization: 'Bearer test-token' } },
+        ])
+        let negotiatedOrigin = relay.url
+        let handledHostHello = false
+        const outcome = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 3_000)
+          ws.addEventListener('message', (ev) => {
+            const parsed = remoteRelayServerMessageSchema.safeParse(JSON.parse(String(ev.data)))
+            if (!parsed.success) return
+            const msg = parsed.data
+            if (msg.type === 'relay.challenge') {
+              negotiatedOrigin = msg.relayOrigin
+              if (!cachedPayload) {
+                const sig = signSessionClientHello(clientId.ed25519PrivateKeyDer, {
+                  relayOrigin: msg.relayOrigin,
+                  hostId,
+                  clientId: clientId.deviceId,
+                  clientEphemeralPublicKey: eph.publicKey,
+                  clientNonce: nonce,
+                  timestampMs: ts,
+                })
+                cachedPayload = JSON.stringify({
+                  kind: 'session.client_hello',
+                  version: 1,
+                  hostId,
+                  clientId: clientId.deviceId,
+                  clientEphemeralPublicKey: eph.publicKey,
+                  clientNonce: nonce,
+                  timestampMs: ts,
+                  clientSignature: sig,
+                })
+              }
+              ws.send(
+                JSON.stringify({
+                  type: 'relay.client_connect',
+                  hostId,
+                  clientId: clientId.deviceId,
+                  payload: cachedPayload,
+                }),
+              )
+            } else if (msg.type === 'relay.frame' && !handledHostHello) {
+              handledHostHello = true
+              const inner = remoteSessionHandshakeMessageSchema.safeParse(JSON.parse(msg.payload))
+              if (inner.success && inner.data.kind === 'session.host_hello') {
+                if (sendInitialPing) {
+                  const secret = computeX25519SharedSecret(
+                    eph.privateKeyDer,
+                    inner.data.hostEphemeralPublicKey,
+                  )
+                  const th = computeSessionTranscriptHash({
+                    relayOrigin: negotiatedOrigin,
+                    hostId,
+                    clientId: clientId.deviceId,
+                    hostEphemeralPublicKey: inner.data.hostEphemeralPublicKey,
+                    clientEphemeralPublicKey: eph.publicKey,
+                    hostNonce: inner.data.hostNonce,
+                    clientNonce: nonce,
+                    clientTimestampMs: ts,
+                    hostTimestampMs: inner.data.timestampMs,
+                  })
+                  const chan = new RemoteAeadChannel('client', deriveSessionKeys(secret, th))
+                  const frame = chan.encryptFrame(
+                    Buffer.from(
+                      JSON.stringify({ kind: 'session.ping', sentAtMs: Date.now() }),
+                      'utf8',
+                    ),
+                  )
+                  ws.send(
+                    JSON.stringify({
+                      type: 'relay.frame',
+                      peerId: hostId,
+                      payload: frame.toString('base64'),
+                    }),
+                  )
+                }
+                clearTimeout(timer)
+                resolve(true)
+              }
+            }
+          })
+          ws.addEventListener('close', () => {
+            clearTimeout(timer)
+            resolve(false)
+          })
+        })
+        return { ws, gotHostHello: outcome }
+      }
+
+      // First connect sends valid encrypted AEAD ping -> promotes peer & starts powerSaveBlocker
+      const first = await connectClient(true)
+      expect(first.gotHostHello).toBe(true)
+      await vi.waitFor(() => {
+        expect(powerStarts).toHaveLength(1)
+      })
+
+      const replay = await connectClient(false)
+      expect(replay.gotHostHello).toBe(false)
+      first.ws.close()
+      replay.ws.close()
+
+      await vi.waitFor(() => {
+        expect(powerStops).toHaveLength(1)
+      })
+    } finally {
+      service.dispose()
+      await relay.close()
+    }
+  })
+
+  it('completes RFC 9382 SPAKE2 pairing end-to-end, rejects wrong PIN, burns slot on wrong SAS, and isolates Relay tokens per origin', async () => {
+    const relayA = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'origin-a-secret',
+    })
+    let seenAuthOnB: string | undefined
+    const relayB = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'origin-b-secret',
+    })
+    relayB.server.on('upgrade', (req) => {
+      seenAuthOnB = req.headers.authorization
+    })
+
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const fakeUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+    })
+    const memStorage: SecretStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (t) => Buffer.from(t, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    }
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: fakeUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'Host Studio',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: fakeUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'Client Air',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+
+    try {
+      expect(
+        (
+          await hostService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'origin-a-secret',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'origin-a-secret',
+          })
+        ).ok,
+      ).toBe(true)
+
+      // Switching Relay URL without passing a new token MUST NOT send origin-a-secret to relayB!
+      const badSwitch = await clientService.saveRelaySettings({ relayUrl: relayB.url })
+      expect(badSwitch.ok).toBe(false)
+      expect(seenAuthOnB).toBeUndefined()
+
+      hostService.setHostEnabled(true)
+      await vi.waitFor(() => expect(hostService.getStatus().relayConnected).toBe(true))
+
+      // 1. Wrong PIN MUST fail mutual SPAKE2 key confirmation on Client without entering verify_sas
+      const startWrong = await hostService.startPairing()
+      expect(startWrong.ok).toBe(true)
+      const code1 = hostService.getStatus().activePairing!.code
+      const [pairId1, pin1] = code1.split('-')
+      const wrongPin = pin1 === '000000' ? '000001' : '000000'
+      clientService.pairWithHost(`${pairId1!}-${wrongPin}`)
+      await vi.waitFor(() => {
+        expect(clientService.getStatus().clientPairing?.phase).toBe('failed')
+        expect(clientService.getStatus().clientPairing?.failureCode).toBe('invalid_code')
+      })
+      expect(clientService.getStatus().addedHosts).toHaveLength(0)
+
+      // 2. Wrong SAS selection immediately burns slot
+      const startBurn = await hostService.startPairing()
+      expect(startBurn.ok).toBe(true)
+      const code2 = hostService.getStatus().activePairing!.code
+      clientService.pairWithHost(code2)
+      await vi.waitFor(() => {
+        expect(hostService.getStatus().activePairing?.phase).toBe('verify_sas')
+        expect(clientService.getStatus().clientPairing?.phase).toBe('verify_sas')
+      })
+      const clientSas2 = clientService.getStatus().clientPairing!.sasCode!
+      const wrongChoice = hostService
+        .getStatus()
+        .activePairing!.pendingClient!.sasChoices.find((c) => c !== clientSas2)!
+      hostService.confirmPairingSas(wrongChoice)
+      expect(hostService.getStatus().activePairing?.phase).toBe('failed')
+      expect(hostService.getStatus().activePairing?.failureCode).toBe('mismatch')
+      await vi.waitFor(() => {
+        expect(clientService.getStatus().clientPairing?.phase).toBe('failed')
+      })
+      expect(clientService.getStatus().addedHosts).toHaveLength(0)
+      expect(hostService.getStatus().authorizedClients).toHaveLength(0)
+
+      // 3. Valid SPAKE2 + matching SAS authorizes both sides
+      const startOk = await hostService.startPairing()
+      expect(startOk.ok).toBe(true)
+      const code3 = hostService.getStatus().activePairing!.code
+      clientService.pairWithHost(code3)
+      await vi.waitFor(() => {
+        expect(hostService.getStatus().activePairing?.phase).toBe('verify_sas')
+        expect(clientService.getStatus().clientPairing?.phase).toBe('verify_sas')
+      })
+      const realSas = clientService.getStatus().clientPairing!.sasCode!
+      expect(hostService.getStatus().activePairing?.pendingClient?.sasChoices).toContain(realSas)
+      const approvedRes = hostService.confirmPairingSas(realSas)
+      expect(approvedRes.ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(clientService.getStatus().clientPairing?.phase).toBe('completed')
+      })
+      expect(hostService.getStatus().authorizedClients).toHaveLength(1)
+      expect(hostService.getStatus().activePairing?.phase).toBe('completed')
+      expect(hostService.getStatus().activePairing?.pendingClient?.name).toBe('Client Air')
+      expect(clientService.getStatus().addedHosts).toHaveLength(1)
+    } finally {
+      clientService.dispose()
+      hostService.dispose()
+      await relayA.close()
+      await relayB.close()
+    }
+  })
+
+  it('forwards remoteRestricted flags, charges text input bytes & image release/recreate in quota, and cancels disconnected queued file previews', async () => {
+    const restrictedCalls: string[] = []
+    let cancelSkillsCalled = 0
+    let fileReadStarted = 0
+    let releaseFirstFileRead: (() => void) | undefined
+
+    const fakeUtility = stubUtilityClient({
+      cancelSkillCatalog: async () => {
+        cancelSkillsCalled += 1
+        return { ok: true, value: { ready: true } }
+      },
+      readSkillDocument: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('skill-document')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      readProjectImage: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('project-image')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      undoWorkspaceChanges: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('undo')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      readSessionDiffFile: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('session-diff')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      readWorkingTreeDiffFile: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('working-tree-diff')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      restoreSessionCheckpoint: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('checkpoint-restore')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      resolveCommentSource: async (_sessionId, _commentId, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('comment-source-resolve')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      recreateSessionWorktree: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('worktree-recreate')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      commitWorktree: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('worktree-commit')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      squashMergeWorktree: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('worktree-squash')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      undoWorktreeMerge: async (_input, remoteRestricted) => {
+        if (remoteRestricted) restrictedCalls.push('worktree-undo-merge')
+        return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
+      },
+      writeConversationInput: async () => ({
+        ok: true,
+        value: { inputId: UUID_MSG, offset: 0, sealed: false, bytes: 0, chars: 0 },
+      }),
+      writeConversationImage: async (input) => ({
+        ok: true,
+        value: {
+          imageId: input.type === 'release' ? input.imageId : UUID_MSG,
+          offset: 0,
+          ready: false,
+        },
+      }),
+      readProjectFile: async () => {
+        fileReadStarted += 1
+        if (fileReadStarted === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstFileRead = resolve
+          })
+        }
+        return { ok: false, error: { code: 'VALIDATION', message: 'done' } }
+      },
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+    })
+
+    const executor = new RemoteRpcExecutor(fakeUtility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // 1. skills.cancel.request must NOT cancel Host local session skill discovery
+    const cancelSkillRes = await executor.execute(
+      'skills.cancel.request',
+      { sessionId: UUID_SESSION },
+      quota,
+    )
+    expect(cancelSkillRes.ok).toBe(true)
+    expect(cancelSkillsCalled).toBe(0)
+
+    // 2. All restricted resource owners receive remoteRestricted = true
+    await executor.execute(
+      'skill-document.read.request',
+      {
+        requestId: UUID_MSG,
+        sessionId: UUID_SESSION,
+        agentId: 'claude',
+        skillId: 'a'.repeat(64),
+      },
+      quota,
+    )
+    await executor.execute(
+      'project-image.read.request',
+      { sessionId: UUID_SESSION, path: 'docs/logo.png' },
+      quota,
+    )
+    await executor.execute('workspace-changes.undo.request', { changeSetId: UUID_MSG }, quota)
+    await executor.execute(
+      'session-diff.file-read.request',
+      { sessionId: UUID_SESSION, path: 'src/a.ts', side: 'before' },
+      quota,
+    )
+    await executor.execute(
+      'working-tree-diff.file-read.request',
+      { sessionId: UUID_SESSION, path: 'src/a.ts', side: 'before' },
+      quota,
+    )
+    await executor.execute(
+      'session-checkpoints.restore.request',
+      { sessionId: UUID_SESSION, checkpointId: UUID_MSG },
+      quota,
+    )
+    await executor.execute(
+      'comment-source.resolve.request',
+      { sessionId: UUID_SESSION, commentId: UUID_MSG },
+      quota,
+    )
+    await executor.execute('session-worktree.recreate.request', { sessionId: UUID_SESSION }, quota)
+    await executor.execute(
+      'worktree-delivery.commit.request',
+      { sessionId: UUID_SESSION, message: 'test commit' },
+      quota,
+    )
+    await executor.execute(
+      'worktree-delivery.squash-merge.request',
+      { sessionId: UUID_SESSION, message: 'test merge' },
+      quota,
+    )
+    await executor.execute(
+      'worktree-delivery.undo-merge.request',
+      { sessionId: UUID_SESSION },
+      quota,
+    )
+    expect(restrictedCalls).toEqual([
+      'skill-document',
+      'project-image',
+      'undo',
+      'session-diff',
+      'working-tree-diff',
+      'checkpoint-restore',
+      'comment-source-resolve',
+      'worktree-recreate',
+      'worktree-commit',
+      'worktree-squash',
+      'worktree-undo-merge',
+    ])
+
+    // 3. Text input chunks count toward the same 32 MiB byte ledger
+    quota.uploadedBytes = 32 * 1024 * 1024 - 4
+    const okText = await executor.execute(
+      'conversation.input.request',
+      { type: 'append', sessionId: UUID_SESSION, inputId: UUID_MSG, offset: 0, text: 'abcd' },
+      quota,
+    )
+    expect(okText.ok).toBe(true)
+    const deniedText = await executor.execute(
+      'conversation.input.request',
+      { type: 'append', sessionId: UUID_SESSION, inputId: UUID_MSG, offset: 4, text: 'e' },
+      quota,
+    )
+    expect(deniedText.ok).toBe(false)
+    expect(deniedText.ok ? undefined : deniedText.error.code).toBe('PERMISSION_DENIED')
+
+    // 4. Releasing an image frees its slot so recreating the same clientImageId re-enters the 16-image cap
+    quota.uploadedBytes = 0
+    const cid = '66666666-6666-4666-8666-000000000001'
+    expect(
+      (
+        await executor.execute(
+          'conversation.image.write.request',
+          { type: 'begin', sessionId: UUID_SESSION, clientImageId: cid, name: 'a.png' },
+          quota,
+        )
+      ).ok,
+    ).toBe(true)
+    expect(quota.activeClientImages.size).toBe(1)
+    expect(
+      (
+        await executor.execute(
+          'conversation.image.write.request',
+          { type: 'release', sessionId: UUID_SESSION, imageId: UUID_MSG },
+          quota,
+        )
+      ).ok,
+    ).toBe(true)
+    expect(quota.activeClientImages.size).toBe(0)
+
+    // 5. Queued file preview for a disconnected connection NEVER starts
+    const quota2 = createRemoteConnectionQuotaState('99999999-9999-4999-8999-999999999999')
+    const pFirst = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/one.ts' },
+      quota,
+    )
+    const pQueued = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/two.ts' },
+      quota2,
+    )
+    await executor.cleanupConnection(quota2.connOwnerKey)
+    releaseFirstFileRead?.()
+    await pFirst
+    const queuedRes = await pQueued
+    expect(queuedRes.ok).toBe(false)
+    expect(fileReadStarted).toBe(1)
+
+    // 6. Secret denylist blocks .envrc and .git-credentials
+    expect(validateRemoteWorkspaceRelativePath('.envrc').ok).toBe(false)
+    expect(validateRemoteWorkspaceRelativePath('sub/.git-credentials').ok).toBe(false)
+  })
+
+  it('R3-2-6: merges queued readiness invalidations union-first and drains after >10 backpressure retries', async () => {
+    vi.useFakeTimers()
+    try {
+      const dir = await makeTempDir()
+      const fakeSecrets: SecretStorageAdapter = {
+        isEncryptionAvailable: () => false,
+        encryptString: (s) => Buffer.from(s, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      }
+      let prepListener: ((event: { agentId?: 'claude' | 'codex' | 'agy' }) => void) | undefined
+      const utility = stubUtilityClient({
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+        subscribeRuntimePreparationInvalidated: (cb) => {
+          prepListener = cb
+          return () => undefined
+        },
+      })
+      const service = new RemoteHostService({
+        userDataDir: dir,
+        utilityClient: utility,
+        secretStorage: fakeSecrets,
+        powerSave: { start: () => 1, stop: () => undefined },
+      })
+      const sentEvents: Array<RemoteEncryptedAppMessage> = []
+      let backpressured = true
+      const peerId = 'peer-r3-bp'
+      const fakePeer = {
+        peerId,
+        confirmed: true,
+        pendingReadinessInvalidation: undefined as 'claude' | 'codex' | 'agy' | 'all' | undefined,
+        readinessRetryAttempts: 0,
+        readinessRetryTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+        activeImagePrefetches: new Set<string>(),
+        coalescer: { dispose: () => undefined },
+        reassembler: { clear: () => undefined },
+      }
+      const rawPeers: unknown = Reflect.get(service, 'peers')
+      if (!(rawPeers instanceof Map)) throw new Error('expected peers Map')
+      rawPeers.set(peerId, fakePeer)
+      Reflect.set(service, 'sendEncryptedToPeer', (_id: string, msg: RemoteEncryptedAppMessage) => {
+        if (backpressured) return false
+        sentEvents.push(msg)
+        return true
+      })
+
+      // 1. Backpressure queues `claude`, then `codex` arrives while writable -> merges union-first into `{}` ('all')!
+      prepListener?.({ agentId: 'claude' })
+      expect(fakePeer.pendingReadinessInvalidation).toBe('claude')
+      expect(sentEvents).toHaveLength(0)
+
+      backpressured = false
+      prepListener?.({ agentId: 'codex' })
+      expect(sentEvents).toEqual([{ kind: 'push.runtime_preparation_invalidated', event: {} }])
+      expect(fakePeer.pendingReadinessInvalidation).toBeUndefined()
+
+      // 2. Prolonged backpressure past 10x 500ms retries (>5s) still drains once writable via slow backoff!
+      sentEvents.length = 0
+      backpressured = true
+      prepListener?.({ agentId: 'agy' })
+      await vi.advanceTimersByTimeAsync(5_500)
+      expect(sentEvents).toHaveLength(0)
+      expect(fakePeer.pendingReadinessInvalidation).toBe('agy')
+
+      backpressured = false
+      await vi.advanceTimersByTimeAsync(5_500)
+      expect(sentEvents).toEqual([
+        { kind: 'push.runtime_preparation_invalidated', event: { agentId: 'agy' } },
+      ])
+      expect(fakePeer.pendingReadinessInvalidation).toBeUndefined()
+
+      // 3. R4-2B-5: If peer is torn down before/during readiness flush, handleEncryptedRpcRequest
+      //    MUST NOT admit or execute the RPC on the detached peer owner.
+      const rpcExecutorObj: unknown = Reflect.get(service, 'rpcExecutor')
+      if (typeof rpcExecutorObj !== 'object' || rpcExecutorObj === null) {
+        throw new Error('expected rpcExecutor')
+      }
+      const executeSpy = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({}))
+      Reflect.set(rpcExecutorObj, 'execute', executeSpy)
+      rawPeers.delete(peerId)
+      const handleRpc: unknown = Reflect.get(service, 'handleEncryptedRpcRequest')
+      if (typeof handleRpc !== 'function') throw new Error('expected handleEncryptedRpcRequest')
+      await Promise.resolve(
+        Reflect.apply(handleRpc, service, [
+          fakePeer,
+          'req-after-teardown',
+          'runtime-preparation.get.request',
+          undefined,
+        ]),
+      )
+      expect(executeSpy).not.toHaveBeenCalled()
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('omits neutral outcomeKind=done on outbound wire pages and patches while preserving partial/blocked and local immutability', () => {
+    const now = '2026-12-12T10:00:00.000Z'
+    const makeSummary = (
+      id: string,
+      outcomeKind: 'done' | 'partial' | 'blocked',
+    ): RoleDelegationSummary => ({
+      id,
+      sessionId: UUID_SESSION,
+      rootUserMessageId: UUID_MSG,
+      parentRunId: UUID_OWNER,
+      turnSequenceOrdinal: 1,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Chief Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      goal: 'Check logs',
+      doneCriteria: 'Report findings',
+      status: 'completed',
+      outcomeKind,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const doneSummary = makeSummary('11111111-1111-4111-8111-000000000001', 'done')
+    const partialSummary = makeSummary('11111111-1111-4111-8111-000000000002', 'partial')
+    const blockedSummary = makeSummary('11111111-1111-4111-8111-000000000003', 'blocked')
+
+    // 1. Outbound push patch sanitization
+    const patch: ConversationPatch = {
+      version: 'conversation-patch-v1',
+      observation: { incarnation: UUID_OWNER, sequence: 1 },
+      sessionId: UUID_SESSION,
+      session: {
+        id: UUID_SESSION,
+        title: 'Wire Compat',
+        titleSource: 'user',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: now,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      delegations: [doneSummary, partialSummary],
+      terminalPreStartDelegations: [doneSummary, blockedSummary],
+    }
+    const sanitizedPatch = sanitizeConversationPatchForRemoteWire(patch)
+    expect(sanitizedPatch.delegations?.[0]?.outcomeKind).toBeUndefined()
+    expect('outcomeKind' in (sanitizedPatch.delegations?.[0] ?? {})).toBe(false)
+    expect(sanitizedPatch.delegations?.[1]?.outcomeKind).toBe('partial')
+    expect(sanitizedPatch.terminalPreStartDelegations?.[0]?.outcomeKind).toBeUndefined()
+    expect(sanitizedPatch.terminalPreStartDelegations?.[1]?.outcomeKind).toBe('blocked')
+    // Local source objects are never mutated in place.
+    expect(doneSummary.outcomeKind).toBe('done')
+
+    // 2. Outbound conversation.get.request messages page sanitization (header + page + terminalPreStart)
+    const messagesPage = {
+      scope: 'messages',
+      sessionId: UUID_SESSION,
+      header: { delegations: [doneSummary, blockedSummary] },
+      pageDelegations: [doneSummary, partialSummary],
+      terminalPreStartDelegations: [doneSummary],
+    }
+    const sanitizedPage = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.get.request',
+      messagesPage,
+    )
+    expect(sanitizedPage).toMatchObject({
+      header: { delegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }] },
+      pageDelegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }],
+    })
+    expect(JSON.stringify(sanitizedPage)).not.toContain('"outcomeKind":"done"')
+
+    // 3. Outbound ConversationPatch-returning RPCs (e.g. conversation.send.request, delegation.respond.request)
+    const sanitizedSend = sanitizeRemoteRpcValueForRemoteWire('conversation.send.request', patch)
+    expect(sanitizedSend).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedSend)).not.toContain('"outcomeKind":"done"')
+
+    const sanitizedRespond = sanitizeRemoteRpcValueForRemoteWire(
+      'delegation.respond.request',
+      patch,
+    )
+    expect(sanitizedRespond).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedRespond)).not.toContain('"outcomeKind":"done"')
+
+    // 4. native-input.opened.request is included in REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST
+    const sanitizedOpened = sanitizeRemoteRpcValueForRemoteWire(
+      'native-input.opened.request',
+      patch,
+    )
+    expect(sanitizedOpened).toMatchObject({
+      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
+      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
+    })
+    expect(JSON.stringify(sanitizedOpened)).not.toContain('"outcomeKind":"done"')
+  })
+
+  it('keeps REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST in exact parity with utility rpc-dispatcher conversation.patch.response routes', async () => {
+    const dispatcherPath = resolvePath(import.meta.dirname, '../../../utility/rpc-dispatcher.ts')
+    const source = await readFile(dispatcherPath, 'utf8')
+    const matches = [
+      ...source.matchAll(
+        /case '([^']+)':\s*\n\s*reply(?:Async|Sync|TrackedSync)\(\s*'conversation\.patch\.response'/gu,
+      ),
+    ]
+    const dispatchedPatchMethods = matches.map((m) => m[1]!).toSorted((a, b) => a.localeCompare(b))
+    const contractPatchMethods = [...REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST].toSorted((a, b) =>
+      a.localeCompare(b),
+    )
+    expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(19)
+    expect(contractPatchMethods).toEqual(dispatchedPatchMethods)
+  })
+})

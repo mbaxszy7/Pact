@@ -1,0 +1,1132 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  defaultBuiltInAdvisorRole,
+  defaultBuiltInSessionAdvisorRole,
+  type AgentModelCatalog,
+  type CollaborationSession,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsEditorState,
+  type DesktopBridge,
+  type Project,
+  type RequestedAgentsInput,
+  type RpcResult,
+  type RuntimeAgentId,
+  type RuntimePreparation,
+  type SessionSettings,
+  type SessionSettingsEditorState,
+} from '@pact/contracts'
+
+import { CurrentPlanPanel } from '../../conversation/CurrentPlanPanel'
+import { PermissionMenu } from '../../conversation/PermissionMenu'
+import { SpeedMenu } from '../../conversation/SpeedMenu'
+import {
+  RuntimeDegradedNotice,
+  RuntimeInlineRecoveryBar,
+  RuntimePreparationView,
+} from '../../runtime-preparation/RuntimePreparationView'
+import { SessionCreationView } from '../../workspace/SessionCreationView'
+import { SessionHeader } from '../../workspace/SessionHeader'
+import {
+  DefaultSessionOnboardingView,
+  DefaultSessionSettingsView,
+} from './DefaultSessionSettingsView'
+import {
+  initialSessionSettings,
+  SessionSettingsFields,
+  sessionSettingsEqual,
+} from './SessionSettingsFields'
+import { SessionSettingsPanel } from './SessionSettingsPanel'
+import { visibleModelOptions } from './SettingsSelect'
+
+const checkedAt = '2026-11-19T06:00:00.000Z'
+
+function makeDefaultSettings(
+  leadAgentId: RuntimeAgentId,
+  advisorAgentId: RuntimeAgentId,
+  overrides?: {
+    leadModel?: string | null
+    leadEffort?: string | null
+    advisorModel?: string | null
+    advisorEffort?: string | null
+  },
+): DefaultSessionSettings {
+  return {
+    lead: {
+      agentId: leadAgentId,
+      model: overrides?.leadModel ?? null,
+      effort: overrides?.leadEffort ?? null,
+      speed: 'native',
+    },
+    roles: [
+      {
+        ...defaultBuiltInAdvisorRole(advisorAgentId),
+        model: overrides?.advisorModel ?? null,
+        effort: overrides?.advisorEffort ?? null,
+      },
+    ],
+  }
+}
+
+function switchChiefAdvisorCli(nextCli: 'claude' | 'codex' | 'agy'): void {
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Role Agent CLI' }), {
+    target: { value: nextCli },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+}
+
+function makeSessionSettings(
+  leadAgentId: RuntimeAgentId,
+  advisorAgentId: RuntimeAgentId,
+  permissionMode?: SessionSettings['lead']['permissionMode'],
+): SessionSettings {
+  return {
+    lead: {
+      agentId: leadAgentId,
+      model: null,
+      effort: null,
+      speed: 'native',
+      ...(permissionMode ? { permissionMode } : {}),
+    },
+    roles: [defaultBuiltInSessionAdvisorRole(advisorAgentId)],
+  }
+}
+
+function makeCatalog(agentId: RuntimeAgentId): AgentModelCatalog {
+  return {
+    agentId,
+    status: 'available',
+    cliVersion: `${agentId}-1.0.0`,
+    models: [
+      {
+        id: `${agentId}-pro`,
+        displayName: `${agentId.toUpperCase()} Pro`,
+        supportedEfforts: ['medium', 'high'],
+        defaultEffort: 'medium',
+      },
+    ],
+    checkedAt,
+  }
+}
+
+function makePreparation(
+  states: Record<RuntimeAgentId, 'ready' | 'missing' | 'authentication_required' | 'cannot_verify'>,
+): RuntimePreparation {
+  return {
+    firstUse: true,
+    agents: (['claude', 'codex', 'agy'] as const).map((agentId) =>
+      states[agentId] !== 'missing'
+        ? {
+            agentId,
+            state: states[agentId],
+            executablePath: `/usr/local/bin/${agentId}`,
+            version: '9.9.9',
+            checkedAt,
+          }
+        : {
+            agentId,
+            state: states[agentId],
+            checkedAt,
+          },
+    ),
+  }
+}
+
+beforeEach(() => {
+  Object.defineProperty(HTMLElement.prototype, 'showPopover', {
+    configurable: true,
+    value: vi.fn<() => void>(),
+  })
+  Object.defineProperty(HTMLElement.prototype, 'hidePopover', {
+    configurable: true,
+    value: vi.fn<() => void>(),
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and Antigravity controls', () => {
+  it('renders RuntimePreparationView readiness and scopes RuntimeDegradedNotice to relevant agents', () => {
+    const onContinue = vi.fn<() => void>()
+    const onRetry = vi.fn<() => void>()
+    const twoOfThree = makePreparation({
+      claude: 'ready',
+      codex: 'missing',
+      agy: 'ready',
+    })
+
+    render(
+      <RuntimePreparationView
+        preparation={twoOfThree}
+        loading={false}
+        canReturnToWorkspace={false}
+        onBack={vi.fn<() => void>()}
+        onRetry={onRetry}
+        onContinue={onContinue}
+        onChooseExecutable={vi.fn<() => void>()}
+      />,
+    )
+
+    expect(screen.getByRole('heading', { name: 'Claude Code' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Codex' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Antigravity' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(onContinue).toHaveBeenCalledTimes(1)
+
+    cleanup()
+    const { container } = render(
+      <RuntimeDegradedNotice
+        preparation={twoOfThree}
+        relevantAgentIds={['claude', 'agy']}
+        onReview={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+      />,
+    )
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('auto-preselects ready Lead & Chief Advisor CLIs on first-use onboarding and disables unready Lead options', () => {
+    const twoOfThree = makePreparation({
+      claude: 'ready',
+      codex: 'authentication_required',
+      agy: 'ready',
+    })
+    const editorState: DefaultSessionSettingsEditorState = {
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+      recommendedLeadAgentId: 'claude',
+    }
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+
+    render(
+      <DefaultSessionOnboardingView
+        editorState={editorState}
+        runtimePreparation={twoOfThree}
+        loading={false}
+        saving={false}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    const leadSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' })
+    const codexOption = within(leadSelect).getByRole<HTMLOptionElement>('option', {
+      name: /Codex/u,
+    })
+    expect(codexOption.disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Save and enter Pact' }))
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lead: expect.objectContaining({ agentId: 'claude' }),
+        roles: [expect.objectContaining({ slug: 'advisor', agentId: 'agy' })],
+      }),
+    )
+  })
+
+  it('supports switching Lead & Chief Advisor across all 3 CLIs including same-CLI and creates Sessions with those defaults', () => {
+    const catalogs = {
+      claude: makeCatalog('claude'),
+      codex: makeCatalog('codex'),
+      agy: makeCatalog('agy'),
+    }
+    const recorded: [string, string][] = []
+
+    function PermutationHarness() {
+      const [current, setCurrent] = useState<DefaultSessionSettings>(initialSessionSettings)
+      return (
+        <SessionSettingsFields
+          idPrefix="perm"
+          settings={current}
+          modelCatalogs={catalogs}
+          disabled={false}
+          onChange={(next) => {
+            recorded.push([next.lead.agentId, next.roles[0]?.agentId ?? ''])
+            setCurrent(next)
+          }}
+        />
+      )
+    }
+
+    render(<PermutationHarness />)
+    // Switch Chief Advisor -> agy => (claude, agy)
+    switchChiefAdvisorCli('agy')
+    // Switch Lead -> agy (same-CLI allowed!) => (agy, agy)
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'agy' },
+    })
+    // Switch Chief Advisor -> codex => (agy, codex)
+    switchChiefAdvisorCli('codex')
+    // Switch Lead -> codex => (codex, codex)
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'codex' },
+    })
+    // Switch Chief Advisor -> claude => (codex, claude)
+    switchChiefAdvisorCli('claude')
+
+    expect(recorded).toEqual([
+      ['claude', 'agy'],
+      ['agy', 'agy'],
+      ['agy', 'codex'],
+      ['codex', 'codex'],
+      ['codex', 'claude'],
+    ])
+
+    cleanup()
+    const project: Project = {
+      id: crypto.randomUUID(),
+      name: 'Pact Repo',
+      directoryPath: '/tmp/pact',
+      kind: 'git',
+      createdAt: checkedAt,
+    }
+    const onCreate = vi.fn<(settings: DefaultSessionSettings) => void>()
+    render(
+      <SessionCreationView
+        project={project}
+        editorState={{
+          modelCatalogs: catalogs,
+          current: {
+            settings: makeDefaultSettings('agy', 'claude'),
+            updatedAt: checkedAt,
+          },
+        }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        creating={false}
+        onCancel={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onCreate={onCreate}
+        onOpenAppDefaults={vi.fn<() => void>()}
+      />,
+    )
+    expect(screen.getByText('Antigravity')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Session' }))
+    expect(onCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lead: expect.objectContaining({ agentId: 'agy' }),
+        roles: [expect.objectContaining({ slug: 'advisor', agentId: 'claude' })],
+      }),
+    )
+  })
+
+  it('warns when switching Lead from Full access when idle and blocks Lead switch while current Lead has active work', () => {
+    const sessionId = crypto.randomUUID()
+    const baseSession: CollaborationSession = {
+      id: sessionId,
+      projectId: crypto.randomUUID(),
+      title: 'Session',
+      titleSource: 'local',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settings: makeSessionSettings('claude', 'codex', 'full'),
+      settingsRevision: 1,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    }
+    const editorState: SessionSettingsEditorState = {
+      session: baseSession,
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+    }
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+
+    const { rerender } = render(
+      <SessionSettingsPanel
+        editorState={editorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={{
+          observation: { incarnation: crypto.randomUUID(), sequence: 1 },
+          sessionId,
+          session: {
+            id: sessionId,
+            title: baseSession.title,
+            titleSource: baseSession.titleSource,
+            status: 'idle',
+            activity: { state: 'agent_working', agentId: 'claude' },
+            hasUnread: false,
+            updatedAt: checkedAt,
+          },
+          messages: [],
+          draftComments: [],
+          commentsRevision: 0,
+          activities: [],
+          runs: [
+            {
+              id: crypto.randomUUID(),
+              sessionId,
+              userMessageId: crypto.randomUUID(),
+              agentId: 'claude',
+              status: 'running',
+              attemptCount: 1,
+              settingsRevision: 1,
+              model: null,
+              effort: null,
+              dispatchPhase: 'accepted',
+              nativeEffectsState: 'pending',
+              createdAt: checkedAt,
+              updatedAt: checkedAt,
+            },
+          ],
+          nativeContexts: [],
+        }}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'codex' },
+    })
+    expect(
+      screen.getByText(
+        /Resolve Claude Code’s active work or recovery before switching the Lead agent/u,
+      ),
+    ).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(
+      true,
+    )
+
+    // Once idle, switching Lead away from Full access warns and enables Save changes
+    rerender(
+      <SessionSettingsPanel
+        key="idle"
+        editorState={editorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'agy' },
+    })
+    expect(
+      screen.getByText('Claude Code Full access resets when switching the Lead agent.'),
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lead: expect.objectContaining({ agentId: 'agy' }),
+      }),
+    )
+  })
+
+  it('supports Antigravity in role-first PermissionMenu and keeps SpeedMenu native-only for agy', () => {
+    const session: CollaborationSession = {
+      id: crypto.randomUUID(),
+      projectId: crypto.randomUUID(),
+      title: 'Agy Controls',
+      titleSource: 'local',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settings: makeSessionSettings('agy', 'claude'),
+      settingsRevision: 1,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    }
+
+    render(
+      <div>
+        <PermissionMenu
+          session={session}
+          agent="agy"
+          onSave={vi.fn<() => Promise<boolean>>().mockResolvedValue(true)}
+          onNotice={vi.fn<() => void>()}
+        />
+        <SpeedMenu
+          session={session}
+          agent="agy"
+          visible
+          onSave={vi.fn<() => Promise<boolean>>().mockResolvedValue(true)}
+          onNotice={vi.fn<() => void>()}
+        />
+      </div>,
+    )
+
+    expect(
+      screen.getByRole('button', {
+        name: 'Lead permissions for the next task: Ask for approval',
+      }),
+    ).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Lead speed: Native' })).toBeTruthy()
+    expect(screen.getByText('This CLI uses its native speed.')).toBeTruthy()
+    const fastItem = screen.getByRole<HTMLButtonElement>('menuitemradio', {
+      name: /^Fast/u,
+      hidden: true,
+    })
+    expect(fastItem.disabled).toBe(true)
+  })
+
+  it('loads newly selected CLI model catalogs on demand across DefaultSessionSettingsView, SessionCreationView, and SessionSettingsPanel', async () => {
+    const unselectedAgyCatalog: AgentModelCatalog = {
+      agentId: 'agy',
+      status: 'unavailable',
+      cliVersion: 'agy-1.5.9',
+      models: [],
+      checkedAt,
+      detail: 'Select Antigravity for the Lead or a custom role to load its models.',
+    }
+    const unselectedCodexCatalog: AgentModelCatalog = {
+      agentId: 'codex',
+      status: 'unavailable',
+      cliVersion: 'codex-1.0.0',
+      models: [],
+      checkedAt,
+      detail: 'Select Codex for the Lead or a custom role to load its models.',
+    }
+    const initialDefaultsState: DefaultSessionSettingsEditorState = {
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: unselectedAgyCatalog,
+      },
+      current: {
+        settings: makeDefaultSettings('claude', 'codex', {
+          leadModel: 'claude-pro',
+          leadEffort: 'medium',
+          advisorModel: 'codex-pro',
+          advisorEffort: 'medium',
+        }),
+        updatedAt: checkedAt,
+      },
+    }
+
+    const getDefaultSessionSettingsEditorState = vi.fn<
+      (
+        requestedAgents?: RequestedAgentsInput,
+      ) => Promise<RpcResult<DefaultSessionSettingsEditorState>>
+    >(async (requestedAgents) => ({
+      ok: true,
+      value: {
+        ...initialDefaultsState,
+        modelCatalogs: {
+          claude: makeCatalog('claude'),
+          codex: requestedAgents?.includes('codex') ? makeCatalog('codex') : unselectedCodexCatalog,
+          agy: requestedAgents?.includes('agy') ? makeCatalog('agy') : unselectedAgyCatalog,
+        },
+      },
+    }))
+    const prepareSessionCreation = vi.fn<
+      (
+        projectId: string,
+        requestedAgents?: RequestedAgentsInput,
+      ) => Promise<RpcResult<DefaultSessionSettingsEditorState>>
+    >(async (_projectId, requestedAgents) => getDefaultSessionSettingsEditorState(requestedAgents))
+
+    const session: CollaborationSession = {
+      id: crypto.randomUUID(),
+      projectId: crypto.randomUUID(),
+      title: 'Switchable Session',
+      titleSource: 'local',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settings: makeSessionSettings('claude', 'codex'),
+      settingsRevision: 1,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    }
+    const getSessionSettings = vi.fn<
+      (
+        sessionId: string,
+        requestedAgents?: RequestedAgentsInput,
+      ) => Promise<RpcResult<SessionSettingsEditorState>>
+    >(async (_sessionId, requestedAgents) => ({
+      ok: true,
+      value: {
+        session,
+        modelCatalogs: {
+          claude: makeCatalog('claude'),
+          codex: requestedAgents?.includes('codex') ? makeCatalog('codex') : unselectedCodexCatalog,
+          agy: requestedAgents?.includes('agy') ? makeCatalog('agy') : unselectedAgyCatalog,
+        },
+      },
+    }))
+
+    const previousPact = Reflect.get(window, 'pact')
+    const partialBridge: Pick<
+      DesktopBridge,
+      'getDefaultSessionSettingsEditorState' | 'prepareSessionCreation' | 'getSessionSettings'
+    > = {
+      getDefaultSessionSettingsEditorState,
+      prepareSessionCreation,
+      getSessionSettings,
+    }
+    Reflect.set(window, 'pact', partialBridge)
+
+    try {
+      // 1. DefaultSessionSettingsView: switch Chief Advisor -> Antigravity, load AGY Pro, save
+      const onSaveDefaults = vi.fn<(settings: DefaultSessionSettings) => void>()
+      render(
+        <DefaultSessionSettingsView
+          editorState={initialDefaultsState}
+          runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+          loading={false}
+          saving={false}
+          firstUse={false}
+          onRetry={vi.fn<() => void>()}
+          onSave={onSaveDefaults}
+        />,
+      )
+      expect(getDefaultSessionSettingsEditorState).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      fireEvent.change(screen.getByRole('combobox', { name: 'Role Agent CLI' }), {
+        target: { value: 'agy' },
+      })
+
+      await waitFor(() => {
+        expect(getDefaultSessionSettingsEditorState).toHaveBeenCalledWith([
+          'claude',
+          'codex',
+          'agy',
+        ])
+        expect(screen.getByRole('option', { name: 'AGY Pro' })).toBeTruthy()
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh options' }))
+      await waitFor(() => {
+        expect(getDefaultSessionSettingsEditorState).toHaveBeenCalledTimes(2)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Save defaults' }))
+      expect(onSaveDefaults).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lead: expect.objectContaining({ agentId: 'claude' }),
+          roles: [expect.objectContaining({ slug: 'advisor', agentId: 'agy' })],
+        }),
+      )
+
+      cleanup()
+
+      // 2. SessionCreationView (Customize this Session)
+      const project: Project = {
+        id: crypto.randomUUID(),
+        name: 'Catalog Project',
+        directoryPath: '/tmp/catalog-project',
+        kind: 'git',
+        createdAt: checkedAt,
+      }
+      const onCreate = vi.fn<(settings: DefaultSessionSettings) => void>()
+      render(
+        <SessionCreationView
+          project={project}
+          editorState={initialDefaultsState}
+          runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+          loading={false}
+          creating={false}
+          onCancel={vi.fn<() => void>()}
+          onRetry={vi.fn<() => void>()}
+          onCreate={onCreate}
+          onOpenAppDefaults={vi.fn<() => void>()}
+        />,
+      )
+      fireEvent.click(screen.getByRole('button', { name: /Customize this Session/u }))
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      fireEvent.change(screen.getByRole('combobox', { name: 'Role Agent CLI' }), {
+        target: { value: 'agy' },
+      })
+
+      await waitFor(() => {
+        expect(prepareSessionCreation).toHaveBeenCalledWith(project.id, ['claude', 'codex', 'agy'])
+        expect(screen.getByRole('option', { name: 'AGY Pro' })).toBeTruthy()
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Create Session' }))
+      expect(onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lead: expect.objectContaining({ agentId: 'claude' }),
+          roles: [expect.objectContaining({ slug: 'advisor', agentId: 'agy' })],
+        }),
+      )
+
+      cleanup()
+
+      // 3. SessionSettingsPanel: initial modelCatalogs.agy is undefined; switching Chief Advisor -> Antigravity loads AGY Pro
+      const onSaveSession = vi.fn<(settings: DefaultSessionSettings) => void>()
+      render(
+        <SessionSettingsPanel
+          editorState={{
+            session,
+            modelCatalogs: {
+              claude: makeCatalog('claude'),
+              codex: makeCatalog('codex'),
+            },
+          }}
+          runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+          loading={false}
+          saving={false}
+          onClose={vi.fn<() => void>()}
+          onRetry={vi.fn<() => void>()}
+          onSave={onSaveSession}
+        />,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      fireEvent.change(screen.getByRole('combobox', { name: 'Role Agent CLI' }), {
+        target: { value: 'agy' },
+      })
+
+      await waitFor(() => {
+        expect(getSessionSettings).toHaveBeenCalledWith(session.id, ['claude', 'codex', 'agy'])
+        expect(screen.getByRole('option', { name: 'AGY Pro' })).toBeTruthy()
+      })
+      fireEvent.change(screen.getByRole('combobox', { name: 'Role Model' }), {
+        target: { value: 'agy-pro' },
+      })
+      const agyEffortSelect = screen.getByRole('combobox', { name: 'Role Effort' })
+      expect(
+        within(agyEffortSelect).getByRole('option', { name: 'medium — recommended' }),
+      ).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+      expect(onSaveSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lead: expect.objectContaining({ agentId: 'claude' }),
+          roles: [expect.objectContaining({ slug: 'advisor', agentId: 'agy', model: 'agy-pro' })],
+        }),
+      )
+    } finally {
+      Reflect.set(window, 'pact', previousPact)
+    }
+  })
+
+  it('keeps SessionHeader free of policy pills, manages Active session approvals in SessionSettingsPanel, and keeps CurrentPlanPanel a pure reader', async () => {
+    const frontendRoleId = crypto.randomUUID()
+    const session: CollaborationSession = {
+      id: crypto.randomUUID(),
+      projectId: crypto.randomUUID(),
+      title: 'Policy Polish',
+      titleSource: 'user',
+      status: 'idle',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      autoApproveReadOnlyDelegations: true,
+      delegationLimitDisabled: true,
+      autoApproveWriteGrants: [{ roleId: frontendRoleId, definitionRevision: 2, agentId: 'codex' }],
+      settings: {
+        lead: { agentId: 'agy', model: null, effort: null },
+        roles: [
+          defaultBuiltInSessionAdvisorRole('claude'),
+          {
+            id: frontendRoleId,
+            slug: 'frontend',
+            isBuiltin: false,
+            displayName: 'Frontend Engineer',
+            specialty: 'React components',
+            capability: 'write',
+            writeScope: ['apps/desktop/src/renderer/**'],
+            agentId: 'codex',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            position: 1,
+            definitionRevision: 2,
+          },
+        ],
+      },
+      settingsRevision: 3,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    }
+
+    const onRevoke = vi
+      .fn<(input: { kind: string; roleId?: string | undefined }) => Promise<boolean>>()
+      .mockResolvedValue(true)
+
+    const { container } = render(
+      <>
+        <SessionHeader
+          session={session}
+          projectName="Pact"
+          saving={false}
+          onSave={vi.fn<() => Promise<boolean>>().mockResolvedValue(true)}
+          onOpenSettings={vi.fn<() => void>()}
+        />
+        <SessionSettingsPanel
+          editorState={{
+            session,
+            modelCatalogs: {
+              claude: makeCatalog('claude'),
+              codex: makeCatalog('codex'),
+              agy: makeCatalog('agy'),
+            },
+          }}
+          runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+          loading={false}
+          saving={false}
+          onClose={vi.fn<() => void>()}
+          onRetry={vi.fn<() => void>()}
+          onSave={vi.fn<() => void>()}
+          onRevokeDelegationPolicy={onRevoke}
+        />
+        <CurrentPlanPanel
+          plan={{
+            runId: crypto.randomUUID(),
+            messageId: crypto.randomUUID(),
+            version: 1,
+            author: 'agy',
+            content: '# Pure Plan Reader',
+            status: 'Changes requested',
+          }}
+          loading={false}
+          onClose={vi.fn<() => void>()}
+          onRetry={vi.fn<() => void>()}
+          onOpenProjectFile={vi.fn<() => void>()}
+        />
+      </>,
+    )
+
+    // SessionHeader stays clean — zero policy badges.
+    expect(container.querySelector('[data-session-policy-pill]')).toBeNull()
+
+    // SessionSettingsPanel exposes all 3 active approvals with Reset buttons.
+    const approvalsRegion = screen.getByRole('region', { name: 'Active session approvals' })
+    expect(within(approvalsRegion).getByText('Read-only consultations')).toBeTruthy()
+    expect(within(approvalsRegion).getByText('Per-message delegation limit')).toBeTruthy()
+    expect(within(approvalsRegion).getByText('@frontend file edits')).toBeTruthy()
+
+    fireEvent.click(
+      within(approvalsRegion).getByRole('button', {
+        name: 'Reset read-only consultation auto-approval',
+      }),
+    )
+    await waitFor(() => expect(onRevoke).toHaveBeenCalledWith({ kind: 'read_only_auto_approve' }))
+
+    fireEvent.click(
+      within(approvalsRegion).getByRole('button', {
+        name: 'Reset per-message delegation limits',
+      }),
+    )
+    await waitFor(() =>
+      expect(onRevoke).toHaveBeenCalledWith({ kind: 'delegation_limit_disabled' }),
+    )
+
+    fireEvent.click(
+      within(approvalsRegion).getByRole('button', {
+        name: 'Reset edit auto-approval for @frontend',
+      }),
+    )
+    await waitFor(() =>
+      expect(onRevoke).toHaveBeenCalledWith({
+        kind: 'write_role_grant',
+        roleId: frontendRoleId,
+      }),
+    )
+
+    // CurrentPlanPanel renders pure status without CLI vendor prefix and zero approval footer.
+    const planRegion = screen.getByRole('region', { name: 'Current plan' })
+    expect(within(planRegion).getByText('Changes requested')).toBeTruthy()
+    expect(planRegion.textContent).not.toContain('Antigravity ·')
+    expect(planRegion.querySelector('[aria-label="Plan approval gate"]')).toBeNull()
+  })
+
+  it('deduplicates pre-expanded Antigravity model variants, disables Effort with Fixed by model, and omits Default on fixed-effort cards', () => {
+    const agyCatalog: AgentModelCatalog = {
+      agentId: 'agy',
+      status: 'available',
+      cliVersion: '1.5.25',
+      models: [
+        {
+          id: 'gemini-4-neon',
+          displayName: 'Gemini 4 Neon',
+          supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+          defaultEffort: 'high',
+        },
+        {
+          id: 'gemini-4-carbon',
+          displayName: 'Gemini 4 Carbon',
+          supportedEfforts: ['low', 'medium', 'high'],
+          defaultEffort: 'high',
+        },
+        {
+          id: 'gpt-oss-120b',
+          displayName: 'GPT-OSS 120B',
+          supportedEfforts: [],
+        },
+        {
+          id: 'gemini-4-neon-low',
+          displayName: 'Gemini 4 Neon (Low)',
+          supportedEfforts: [],
+        },
+        {
+          id: 'gemini-4-neon-medium',
+          displayName: 'Gemini 4 Neon (Medium)',
+          supportedEfforts: [],
+        },
+        {
+          id: 'gemini-4-neon-high',
+          displayName: 'Gemini 4 Neon (High)',
+          supportedEfforts: [],
+        },
+        {
+          id: 'gemini-4-neon-xhigh',
+          displayName: 'Gemini 4 Neon (XHigh)',
+          supportedEfforts: [],
+        },
+        {
+          id: 'gemini-4-carbon-high',
+          displayName: 'Gemini 4 Carbon (High)',
+          supportedEfforts: [],
+        },
+      ],
+      checkedAt,
+    }
+
+    // 1. Direct helper contract: hides covered pre-expanded variants while preserving the active legacy value.
+    expect(visibleModelOptions(agyCatalog.models, null).map((m) => m.id)).toEqual([
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gpt-oss-120b',
+    ])
+    expect(visibleModelOptions(agyCatalog.models, 'gemini-4-neon-xhigh').map((m) => m.id)).toEqual([
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gpt-oss-120b',
+      'gemini-4-neon-xhigh',
+    ])
+
+    // 2. Full SessionSettingsFields + RoleEditorForm integration.
+    function Harness(): React.JSX.Element {
+      const [settings, setSettings] = useState<DefaultSessionSettings>(() =>
+        makeDefaultSettings('agy', 'agy', {
+          leadModel: 'gemini-4-neon-xhigh',
+          leadEffort: null,
+          advisorModel: 'gpt-oss-120b',
+          advisorEffort: null,
+        }),
+      )
+      return (
+        <SessionSettingsFields
+          idPrefix="agy-effort"
+          settings={settings}
+          modelCatalogs={{
+            claude: makeCatalog('claude'),
+            codex: makeCatalog('codex'),
+            agy: agyCatalog,
+          }}
+          disabled={false}
+          onChange={setSettings}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    const leadModelSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: 'Lead Agent Model',
+    })
+    const leadEffortSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: 'Lead Agent Effort',
+    })
+
+    // Saved legacy pre-expanded model stays visible, redundant siblings stay hidden, and Effort is disabled as "Fixed by model".
+    expect([...leadModelSelect.options].map((o) => o.value)).toEqual([
+      '',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gpt-oss-120b',
+      'gemini-4-neon-xhigh',
+    ])
+    expect(leadEffortSelect.disabled).toBe(true)
+    expect(leadEffortSelect.options[leadEffortSelect.selectedIndex]?.textContent?.trim()).toBe(
+      'Fixed by model',
+    )
+    expect(leadEffortSelect.closest('label')?.title).toBe('This model uses a fixed effort level.')
+
+    // Custom role card with fixed-effort `gpt-oss-120b` omits trailing `· Default`.
+    expect(screen.getByText('Antigravity · GPT-OSS 120B')).toBeTruthy()
+    expect(screen.queryByText('Antigravity · GPT-OSS 120B · Default')).toBeNull()
+
+    // Switching Lead to family `gemini-4-neon` removes legacy variant and unlocks Effort choices.
+    fireEvent.change(leadModelSelect, { target: { value: 'gemini-4-neon' } })
+    expect([...leadModelSelect.options].map((o) => o.value)).toEqual([
+      '',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gpt-oss-120b',
+    ])
+    expect(leadEffortSelect.disabled).toBe(false)
+    expect([...leadEffortSelect.options].map((o) => o.value)).toEqual([
+      '',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
+
+    // Switching Lead to standalone fixed-effort `gpt-oss-120b` disables Effort again.
+    fireEvent.change(leadModelSelect, { target: { value: 'gpt-oss-120b' } })
+    expect(leadEffortSelect.disabled).toBe(true)
+    expect(leadEffortSelect.options[leadEffortSelect.selectedIndex]?.textContent?.trim()).toBe(
+      'Fixed by model',
+    )
+
+    // RoleEditorForm parity: Add role -> Antigravity -> deduplicated models & Fixed by model on `gpt-oss-120b`.
+    fireEvent.click(screen.getByRole('button', { name: 'Add role' }))
+    const roleAgentSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: 'Role Agent CLI',
+    })
+    fireEvent.change(roleAgentSelect, { target: { value: 'agy' } })
+    const roleModelSelect = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Role Model' })
+    const roleEffortSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: 'Role Effort',
+    })
+    expect([...roleModelSelect.options].map((o) => o.value)).toEqual([
+      '',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gpt-oss-120b',
+    ])
+    fireEvent.change(roleModelSelect, { target: { value: 'gpt-oss-120b' } })
+    expect(roleEffortSelect.disabled).toBe(true)
+    expect(roleEffortSelect.options[roleEffortSelect.selectedIndex]?.textContent?.trim()).toBe(
+      'Fixed by model',
+    )
+    expect(roleEffortSelect.closest('label')?.title).toBe('This model uses a fixed effort level.')
+  })
+
+  it('toggles Lead Access level (Can edit files / Read-only), updates leadSummary & sessionSettingsEqual, and toggles zero-writer hint', () => {
+    const catalogs = {
+      claude: makeCatalog('claude'),
+      codex: makeCatalog('codex'),
+      agy: makeCatalog('agy'),
+    }
+    const base = makeDefaultSettings('codex', 'claude')
+    expect(
+      sessionSettingsEqual(base, { ...base, lead: { ...base.lead, capability: 'write' } }),
+    ).toBe(true)
+    expect(
+      sessionSettingsEqual(base, { ...base, lead: { ...base.lead, capability: 'read_only' } }),
+    ).toBe(false)
+
+    function Harness() {
+      const [settings, setSettings] = useState<DefaultSessionSettings>(base)
+      return (
+        <SessionSettingsFields
+          idPrefix="lead-ro"
+          settings={settings}
+          modelCatalogs={catalogs}
+          disabled={false}
+          onChange={setSettings}
+        />
+      )
+    }
+
+    const { container } = render(<Harness />)
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).toBeNull()
+
+    const readOnlyButton = screen.getByRole('button', { name: 'Read-only' })
+    fireEvent.click(readOnlyButton)
+    expect(readOnlyButton.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText(/Codex · CLI default · Default · Read-only/u)).toBeTruthy()
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).not.toBeNull()
+
+    // Adding a writable role clears the zero-writer hint while keeping Lead Read-only
+    fireEvent.click(screen.getByRole('button', { name: 'Add role' }))
+    fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Coder' } })
+    fireEvent.change(screen.getByLabelText('@slug'), { target: { value: 'coder' } })
+    fireEvent.change(screen.getByLabelText('Specialty'), { target: { value: 'Writes code' } })
+    const editButtons = screen.getAllByRole('button', { name: 'Can edit files' })
+    fireEvent.click(editButtons.at(-1)!)
+    fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+    expect(container.querySelector('[data-pact-lead-readonly-hint]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Read-only' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
+    expect(screen.getByText('Does not edit repository files.')).toBeTruthy()
+  })
+
+  it('shows secondary Check again on RuntimePreparationView, filters RuntimeDegradedNotice to hard failures with dismiss, and renders RuntimeInlineRecoveryBar', () => {
+    const onRetry = vi.fn<() => void>()
+    const onReview = vi.fn<() => void>()
+    const onDismiss = vi.fn<() => void>()
+    const mixed = makePreparation({
+      claude: 'authentication_required',
+      codex: 'ready',
+      agy: 'cannot_verify',
+    })
+
+    const { container } = render(
+      <RuntimePreparationView
+        preparation={mixed}
+        loading={false}
+        canReturnToWorkspace={true}
+        onBack={vi.fn<() => void>()}
+        onRetry={onRetry}
+        onContinue={vi.fn<() => void>()}
+        onChooseExecutable={vi.fn<() => void>()}
+      />,
+    )
+    const recheck = container.querySelector<HTMLButtonElement>('[data-pact-runtime-recheck]')
+    expect(recheck).not.toBeNull()
+    fireEvent.click(recheck!)
+    expect(onRetry).toHaveBeenCalledTimes(1)
+
+    // cannot_verify alone produces NO RuntimeDegradedNotice!
+    cleanup()
+    const cannotVerifyOnly = render(
+      <RuntimeDegradedNotice
+        preparation={mixed}
+        relevantAgentIds={['codex', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+      />,
+    )
+    expect(cannotVerifyOnly.container.firstChild).toBeNull()
+
+    // Confirmed hard failure preserves immutable E2E "Agent actions paused." prefix + specific reason + dismiss ×
+    cleanup()
+    const hardFail = render(
+      <RuntimeDegradedNotice
+        preparation={mixed}
+        relevantAgentIds={['claude', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+        onDismiss={onDismiss}
+      />,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('Agent actions paused.')
+    expect(alert.textContent).toContain('Claude Code needs sign-in.')
+    expect(alert.textContent).not.toContain('Antigravity')
+    fireEvent.click(hardFail.container.querySelector('[data-pact-degraded-dismiss]')!)
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+
+    // Inline recovery bar displays specific hard-failure summary + Retry + Review setup
+    cleanup()
+    render(
+      <RuntimeInlineRecoveryBar
+        preparation={mixed}
+        relevantAgentIds={['claude', 'agy']}
+        onReview={onReview}
+        onRetry={onRetry}
+      />,
+    )
+    expect(screen.getByText('Claude Code needs sign-in.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
+    expect(onReview).toHaveBeenCalledTimes(1)
+  })
+})

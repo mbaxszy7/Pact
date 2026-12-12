@@ -1,0 +1,1054 @@
+import { randomUUID } from 'node:crypto'
+
+import type { RpcResult, RuntimePreparation } from '@pact/contracts'
+
+import {
+  auditRemoteRpcRequest,
+  collaborationActionInputSchema,
+  commentDraftRemoveInputSchema,
+  commentDraftSaveInputSchema,
+  CONVERSATION_INPUT_WRITE_BYTES,
+  conversationGetInputSchema,
+  conversationInputWriteSchema,
+  conversationInterestsSchema,
+  conversationQueueActionInputSchema,
+  conversationQueueEnabledInputSchema,
+  conversationQueueReturnInputSchema,
+  conversationRetryInputSchema,
+  conversationSendInputSchema,
+  conversationStopInputSchema,
+  createSideChatInputSchema,
+  createSessionGroupInputSchema,
+  defaultSessionSettingsGetInputSchema,
+  discardEmptySideChatInputSchema,
+  dissolveSessionGroupInputSchema,
+  imageReadInputSchema,
+  imageWriteInputSchema,
+  listSideChatsInputSchema,
+  locateSessionNavigationInputSchema,
+  loopBreakerActionInputSchema,
+  moveSessionGroupInputSchema,
+  nativeContextRebuildInputSchema,
+  nativeInputReadSchema,
+  nativeInputRespondSchema,
+  nativePermissionRespondInputSchema,
+  projectContextInputSchema,
+  projectFileReadInputSchema,
+  projectImageReadInputSchema,
+  projectNameChangeSchema,
+  projectScriptsListInputSchema,
+  projectSessionDefaultsGetInputSchema,
+  projectWorktreeListInputSchema,
+  providerUsageReadInputSchema,
+  providerUsageUtilityCancelInputSchema,
+  providerUsageUtilityRefreshInputSchema,
+  readSideChatReceiptInputSchema,
+  REMOTE_HOST_MAX_UPLOAD_BYTES,
+  REMOTE_HOST_MAX_UPLOAD_IMAGES,
+  resolveLeadHandoffProposalInputSchema,
+  revokeDelegationPolicyInputSchema,
+  roleDelegationRespondInputSchema,
+  runtimePreparationGetInputSchema,
+  sessionArchiveInputSchema,
+  sessionCatalogPageInputSchema,
+  sessionCheckpointRestoreAndForkInputSchema,
+  sessionCheckpointRestoreInputSchema,
+  sessionCheckpointRestorePreviewInputSchema,
+  sessionCheckpointsListInputSchema,
+  sessionCreateInputSchema,
+  sessionCreationPrepareInputSchema,
+  sessionCreationStateInputSchema,
+  sessionDiffFileReadInputSchema,
+  sessionDiffReadInputSchema,
+  sessionForkInputSchema,
+  sessionGroupDetailInputSchema,
+  sessionGroupPageInputSchema,
+  sessionMarkReadInputSchema,
+  sessionMembershipInputSchema,
+  sessionPageInputSchema,
+  sessionPermissionSaveInputSchema,
+  sessionPinInputSchema,
+  sessionRenameInputSchema,
+  sessionSettingsInputSchema,
+  sessionSettingsSaveInputSchema,
+  sessionSidebarHiddenInputSchema,
+  sessionSpeedSaveInputSchema,
+  sessionUsageGetInputSchema,
+  sessionWorktreeBindInputSchema,
+  sessionWorktreeRecreateInputSchema,
+  setSessionGroupInputSchema,
+  sideChatSyncMainInputSchema,
+  skillCatalogReadSchema,
+  skillDocumentReadSchema,
+  terminalListInputSchema,
+  terminalSnapshotInputSchema,
+  terminalTailReadInputSchema,
+  updateSessionGroupInputSchema,
+  workingTreeDiffFileReadInputSchema,
+  workingTreeDiffReadInputSchema,
+  workspaceChangeFileReadInputSchema,
+  workspaceChangesReadInputSchema,
+  workspaceChangesUndoInputSchema,
+  workspaceFileSearchInputSchema,
+  workspaceSearchInputSchema,
+  worktreeCommitInputSchema,
+  worktreeDeliveryInspectInputSchema,
+  worktreeSquashMergeInputSchema,
+  worktreeUndoMergeInputSchema,
+} from '@pact/contracts'
+
+import type { UtilityProcessClient } from '../../utility-process/client'
+
+export interface RemoteConnectionQuotaState {
+  readonly connOwnerKey: string
+  uploadedBytes: number
+  pendingBytes: number
+  /** Single authoritative ledger for active/in-flight client images (`clientImageId -> serverImageId?`). */
+  readonly activeClientImages: Map<string, { serverImageId?: string | undefined }>
+}
+
+export function createRemoteConnectionQuotaState(connOwnerKey: string): RemoteConnectionQuotaState {
+  return {
+    connOwnerKey,
+    uploadedBytes: 0,
+    pendingBytes: 0,
+    activeClientImages: new Map(),
+  }
+}
+
+function decodedBase64Bytes(base64: string): number {
+  const len = base64.length
+  if (len === 0) return 0
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((len * 3) / 4) - padding)
+}
+
+const REMOTE_UNSAFE_PATH_PATTERN =
+  /(?:[a-zA-Z]:[/\\]|\\\\[^\s\\]+\\|file:\/\/|~\/|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|usr|bin|sbin|Library|Applications|nix)\/)/u
+const REMOTE_SAFE_SEMVER_RE = /\b(\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,32})?)\b/u
+const REMOTE_SAFE_ACP_VERSION_RE = /^\d{1,5}(?:\.\d{1,5}){0,2}$/u
+
+function extractSafeRemoteSemver(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const match = REMOTE_SAFE_SEMVER_RE.exec(raw)
+  return match?.[1]
+}
+
+function sanitizeRemoteDetailParams(
+  params: Record<string, string | number | boolean> | undefined,
+): Record<string, string | number | boolean> | undefined {
+  if (!params) return undefined
+  const out: Record<string, string | number | boolean> = {}
+  for (const [key, value] of Object.entries(params)) {
+    if (typeof value !== 'string') {
+      out[key] = value
+    } else if (!REMOTE_UNSAFE_PATH_PATTERN.test(value)) {
+      out[key] = value
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+export function sanitizeRuntimePreparationForRemote(prep: RuntimePreparation): RuntimePreparation {
+  return {
+    firstUse: prep.firstUse,
+    agents: prep.agents.map((agent) => {
+      const safeVersion = extractSafeRemoteSemver(agent.version)
+      const safeAgentInfoVersion = extractSafeRemoteSemver(agent.agentInfoVersion)
+      const safeAcpVersion =
+        agent.acpVersion && REMOTE_SAFE_ACP_VERSION_RE.test(agent.acpVersion.trim())
+          ? agent.acpVersion.trim()
+          : undefined
+      const safeDetail =
+        agent.detail === undefined
+          ? undefined
+          : REMOTE_UNSAFE_PATH_PATTERN.test(agent.detail)
+            ? 'Runtime verification could not be completed.'
+            : agent.detail
+      const safeDetailParams = sanitizeRemoteDetailParams(agent.detailParams)
+      return {
+        agentId: agent.agentId,
+        state: agent.state,
+        checkedAt: agent.checkedAt,
+        ...(safeVersion ? { version: safeVersion } : {}),
+        ...(safeAgentInfoVersion ? { agentInfoVersion: safeAgentInfoVersion } : {}),
+        ...(safeAcpVersion ? { acpVersion: safeAcpVersion } : {}),
+        ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+        ...(agent.detailCode ? { detailCode: agent.detailCode } : {}),
+        ...(safeDetailParams ? { detailParams: safeDetailParams } : {}),
+      }
+    }),
+    ...(prep.defaultConfiguredAgents
+      ? { defaultConfiguredAgents: [...prep.defaultConfiguredAgents] }
+      : {}),
+  }
+}
+
+function invalid(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'VALIDATION', message } }
+}
+
+function forbidden(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'PERMISSION_DENIED', message } }
+}
+
+function unavailable(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message } }
+}
+
+const MAX_REMOTE_PROJECT_FILE_QUEUE = 3
+const REMOTE_SEND_INLINE_PAYLOAD_LIMIT_BYTES = 128 * 1024
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+
+function parseUuid(value: unknown): string | undefined {
+  return typeof value === 'string' && UUID_RE.test(value) ? value : undefined
+}
+
+function extractInputPayload(payload: Record<string, unknown>): unknown {
+  if (payload.input !== undefined) return payload.input
+  if (!('ownerKey' in payload)) return payload
+  const { ownerKey: _omittedOwnerKey, ...rest } = payload
+  return rest
+}
+
+/**
+ * Enforces all RFC 3.1 Host security invariants and dispatches audited whitelisted RPCs
+ * to the local `UtilityProcessClient`, plus serialized bounded queuing for `ProjectFileReader`.
+ */
+export class RemoteRpcExecutor {
+  private readonly utilityClient: UtilityProcessClient
+  private readonly onRemoteInterestsUpdated?:
+    | ((connOwnerKey: string, sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
+    | undefined
+  private projectFileChain: Promise<void> = Promise.resolve()
+  private readonly queuedProjectFileEntries = new Set<{
+    readonly connOwnerKey: string
+    cancelled: boolean
+  }>()
+  private readonly activeSkillDocReads = new Map<
+    string,
+    { readonly connOwnerKey: string; readonly hostRequestId: string }
+  >()
+
+  constructor(
+    utilityClient: UtilityProcessClient,
+    options?: {
+      readonly onRemoteInterestsUpdated?:
+        | ((connOwnerKey: string, sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
+        | undefined
+    },
+  ) {
+    this.utilityClient = utilityClient
+    this.onRemoteInterestsUpdated = options?.onRemoteInterestsUpdated
+  }
+
+  async cleanupConnection(connOwnerKey: string): Promise<void> {
+    for (const entry of this.queuedProjectFileEntries) {
+      if (entry.connOwnerKey === connOwnerKey) {
+        entry.cancelled = true
+      }
+    }
+    const skillCancels: Promise<unknown>[] = []
+    for (const [key, entry] of Array.from(this.activeSkillDocReads)) {
+      if (entry.connOwnerKey === connOwnerKey) {
+        this.activeSkillDocReads.delete(key)
+        skillCancels.push(this.utilityClient.cancelSkillDocument(entry.hostRequestId))
+      }
+    }
+    await Promise.allSettled([
+      ...skillCancels,
+      this.utilityClient.releaseConversationInputs(connOwnerKey),
+      this.utilityClient.releaseProviderUsageOwner(connOwnerKey),
+      this.onRemoteInterestsUpdated?.(connOwnerKey, []),
+    ])
+  }
+
+  async execute(
+    method: string,
+    rawPayload: Record<string, unknown> | undefined,
+    quota: RemoteConnectionQuotaState,
+  ): Promise<RpcResult<unknown>> {
+    const audited = auditRemoteRpcRequest(method, rawPayload, quota.connOwnerKey)
+    if (!audited.ok) {
+      return audited.code === 'FORBIDDEN' ? forbidden(audited.message) : invalid(audited.message)
+    }
+    const payload = audited.payload
+    const inputRaw = extractInputPayload(payload)
+
+    switch (method) {
+      case 'runtime-preparation.get.request': {
+        const parsed =
+          payload.input === undefined
+            ? { success: true as const, data: undefined }
+            : runtimePreparationGetInputSchema.safeParse(payload.input)
+        if (!parsed.success) return invalid('Invalid runtime preparation input.')
+        const res = await this.utilityClient.getRuntimePreparation(parsed.data)
+        return res.ok ? { ok: true, value: sanitizeRuntimePreparationForRemote(res.value) } : res
+      }
+      case 'default-session-settings.get.request': {
+        const parsed =
+          payload.input === undefined
+            ? { success: true as const, data: undefined }
+            : defaultSessionSettingsGetInputSchema.safeParse(payload.input)
+        if (!parsed.success) return invalid('Invalid default session settings input.')
+        return this.utilityClient.getDefaultSessionSettingsEditorState(parsed.data?.requestedAgents)
+      }
+      case 'project-session-defaults.get.request': {
+        const parsed = projectSessionDefaultsGetInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getProjectSessionDefaultsEditorState(parsed.data)
+          : invalid('Invalid project defaults input.')
+      }
+      case 'project-catalog.get.request':
+        return this.utilityClient.getProjectCatalog()
+      case 'project-context.read.request': {
+        const parsed = projectContextInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readProjectContext(parsed.data)
+          : invalid('Invalid project context input.')
+      }
+      case 'project-catalog.rename.request': {
+        const parsed = projectNameChangeSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.renameProject(parsed.data)
+          : invalid('Invalid project rename input.')
+      }
+      case 'project-worktrees.list.request': {
+        const parsed = projectWorktreeListInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree list input.')
+        return (
+          this.utilityClient.listProjectWorktrees?.(parsed.data) ??
+          unavailable('Project worktrees are unavailable.')
+        )
+      }
+      case 'session-catalog.get.request': {
+        const parsed = sessionCatalogPageInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionCatalog(parsed.data)
+          : invalid('Invalid session catalog input.')
+      }
+      case 'session-page.get.request': {
+        const parsed = sessionPageInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionPage(parsed.data)
+          : invalid('Invalid session page input.')
+      }
+      case 'session-groups.get.request': {
+        const parsed = sessionGroupPageInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionGroups(parsed.data)
+          : invalid('Invalid session groups input.')
+      }
+      case 'session-group.get.request': {
+        const parsed = sessionGroupDetailInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionGroup(parsed.data)
+          : invalid('Invalid session group input.')
+      }
+      case 'session-membership.get.request': {
+        const parsed = sessionMembershipInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionMembership(parsed.data)
+          : invalid('Invalid session membership input.')
+      }
+      case 'session-navigation.locate.request': {
+        const parsed = locateSessionNavigationInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.locateSessionNavigation(parsed.data)
+          : invalid('Invalid locate session input.')
+      }
+      case 'session-creation.state.request': {
+        const parsed = sessionCreationStateInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionCreationState(parsed.data)
+          : invalid('Invalid session creation state input.')
+      }
+      case 'session-creation.prepare.request': {
+        const parsed = sessionCreationPrepareInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.prepareSessionCreation(parsed.data)
+          : invalid('Invalid session creation prepare input.')
+      }
+      case 'session-group.create.request': {
+        const parsed = createSessionGroupInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.createSessionGroup(parsed.data)
+          : invalid('Invalid create session group input.')
+      }
+      case 'session-group.update.request': {
+        const parsed = updateSessionGroupInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.updateSessionGroup(parsed.data)
+          : invalid('Invalid update session group input.')
+      }
+      case 'session-group.move.request': {
+        const parsed = moveSessionGroupInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.moveSessionGroup(parsed.data)
+          : invalid('Invalid move session group input.')
+      }
+      case 'session-group.dissolve.request': {
+        const parsed = dissolveSessionGroupInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.dissolveSessionGroup(parsed.data)
+          : invalid('Invalid dissolve session group input.')
+      }
+      case 'session-group.set.request': {
+        const parsed = setSessionGroupInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.setSessionGroup(parsed.data)
+          : invalid('Invalid set session group input.')
+      }
+      case 'session.create.request': {
+        const parsed = sessionCreateInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.createSession(parsed.data)
+          : invalid('Invalid create session input.')
+      }
+      case 'session.rename.request': {
+        const parsed = sessionRenameInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.renameSession(parsed.data)
+          : invalid('Invalid rename session input.')
+      }
+      case 'session.mark-read.request': {
+        const parsed = sessionMarkReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.markSessionRead(parsed.data)
+          : invalid('Invalid mark read input.')
+      }
+      case 'session.archive.request': {
+        const parsed = sessionArchiveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.archiveSession(parsed.data)
+          : invalid('Invalid archive session input.')
+      }
+      case 'session.restore.request': {
+        const parsed = sessionArchiveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.restoreSession(parsed.data)
+          : invalid('Invalid restore session input.')
+      }
+      case 'session-sidebar-hidden.set.request': {
+        const parsed = sessionSidebarHiddenInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.setSessionSidebarHidden(parsed.data)
+          : invalid('Invalid sidebar hidden input.')
+      }
+      case 'session-pin.set.request': {
+        const parsed = sessionPinInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.setSessionPinned(parsed.data)
+          : invalid('Invalid session pin input.')
+      }
+      case 'session-settings.get.request': {
+        const parsed = sessionSettingsInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getSessionSettings(parsed.data)
+          : invalid('Invalid session settings input.')
+      }
+      case 'session-settings.save.request': {
+        const parsed = sessionSettingsSaveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.saveSessionSettings(parsed.data)
+          : invalid('Invalid save session settings input.')
+      }
+      case 'session-permission.save.request': {
+        const parsed = sessionPermissionSaveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.saveSessionPermission(parsed.data)
+          : invalid('Invalid save session permission input.')
+      }
+      case 'session-speed.save.request': {
+        const parsed = sessionSpeedSaveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.saveSessionSpeed(parsed.data)
+          : invalid('Invalid save session speed input.')
+      }
+      case 'session.fork.request': {
+        const parsed = sessionForkInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.forkSession(parsed.data)
+          : invalid('Invalid fork session input.')
+      }
+      case 'conversation.interests.request': {
+        const parsed = conversationInterestsSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation interests input.')
+        if (this.onRemoteInterestsUpdated) {
+          return this.onRemoteInterestsUpdated(quota.connOwnerKey, parsed.data.sessionIds)
+        }
+        return this.utilityClient.setConversationInterests(parsed.data.sessionIds)
+      }
+      case 'conversation.get.request': {
+        const parsed = conversationGetInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getConversation(parsed.data)
+          : invalid('Invalid conversation get input.')
+      }
+      case 'conversation.send.request': {
+        const parsed = conversationSendInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation send input.')
+        const inlinePayloadBytes = Buffer.byteLength(JSON.stringify(parsed.data), 'utf8')
+        if (
+          parsed.data.content.length > CONVERSATION_INPUT_WRITE_BYTES ||
+          inlinePayloadBytes > REMOTE_SEND_INLINE_PAYLOAD_LIMIT_BYTES
+        ) {
+          return invalid('Inline conversation message exceeds size limit; use chunked input.')
+        }
+        const chargeBytes = parsed.data.inputId ? 0 : Buffer.byteLength(parsed.data.content, 'utf8')
+        if (quota.uploadedBytes + quota.pendingBytes + chargeBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
+          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        }
+        quota.pendingBytes += chargeBytes
+        try {
+          const res = await this.utilityClient.sendConversationMessage(
+            parsed.data,
+            quota.connOwnerKey,
+          )
+          if (res.ok || res.error.code === 'UNCERTAIN') {
+            quota.uploadedBytes += chargeBytes
+          }
+          return res
+        } finally {
+          quota.pendingBytes -= chargeBytes
+        }
+      }
+      case 'conversation.input.request': {
+        const parsed = conversationInputWriteSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation input write.')
+        const data = parsed.data
+        const chunkBytes = data.type === 'append' ? Buffer.byteLength(data.text, 'utf8') : 0
+        if (quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
+          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        }
+        quota.pendingBytes += chunkBytes
+        try {
+          const res = await this.utilityClient.writeConversationInput(data, quota.connOwnerKey)
+          if (res.ok || res.error.code === 'UNCERTAIN') {
+            quota.uploadedBytes += chunkBytes
+          }
+          return res
+        } finally {
+          quota.pendingBytes -= chunkBytes
+        }
+      }
+      case 'conversation.image.write.request': {
+        const parsed = imageWriteInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation image write input.')
+        const data = parsed.data
+        const chunkBytes = data.type === 'append' ? decodedBase64Bytes(data.data) : 0
+        if (quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
+          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        }
+        const isNewImageBegin =
+          data.type === 'begin' && !quota.activeClientImages.has(data.clientImageId)
+        if (isNewImageBegin && quota.activeClientImages.size >= REMOTE_HOST_MAX_UPLOAD_IMAGES) {
+          return forbidden('Remote connection image count quota (16) exceeded.')
+        }
+        // Synchronously reserve byte & count slots before awaiting Utility IPC (prevents concurrent TOCTOU bypass).
+        quota.pendingBytes += chunkBytes
+        if (isNewImageBegin) {
+          quota.activeClientImages.set(data.clientImageId, {})
+        }
+        try {
+          const res = await this.utilityClient.writeConversationImage(data, quota.connOwnerKey)
+          if (res.ok) {
+            quota.uploadedBytes += chunkBytes
+            if (data.type === 'begin') {
+              quota.activeClientImages.set(data.clientImageId, { serverImageId: res.value.imageId })
+            } else if (data.type === 'release') {
+              for (const [clientId, entry] of quota.activeClientImages) {
+                if (entry.serverImageId === data.imageId) {
+                  quota.activeClientImages.delete(clientId)
+                  break
+                }
+              }
+            }
+          } else if (res.error.code === 'UNCERTAIN') {
+            // Uncertain delivery keeps both byte & image reservation conservatively accounted.
+            quota.uploadedBytes += chunkBytes
+          } else if (isNewImageBegin) {
+            quota.activeClientImages.delete(data.clientImageId)
+          }
+          return res
+        } catch (error) {
+          if (isNewImageBegin) quota.activeClientImages.delete(data.clientImageId)
+          throw error
+        } finally {
+          quota.pendingBytes -= chunkBytes
+        }
+      }
+      case 'conversation.image.read.request': {
+        const parsed = imageReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readConversationImage(parsed.data, quota.connOwnerKey)
+          : invalid('Invalid conversation image read input.')
+      }
+      case 'conversation.stop.request': {
+        const parsed = conversationStopInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.stopConversation(parsed.data)
+          : invalid('Invalid conversation stop input.')
+      }
+      case 'conversation.retry.request': {
+        const parsed = conversationRetryInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.retryConversationRun(parsed.data)
+          : invalid('Invalid conversation retry input.')
+      }
+      case 'conversation.usage.get.request': {
+        const parsed = sessionUsageGetInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation usage input.')
+        return (
+          this.utilityClient.getSessionUsage?.(parsed.data) ??
+          unavailable('Session usage is unavailable.')
+        )
+      }
+      case 'conversation.breaker.respond.request': {
+        const parsed = loopBreakerActionInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid loop breaker input.')
+        return (
+          this.utilityClient.respondLoopBreaker?.(parsed.data) ??
+          unavailable('Loop breaker is unavailable.')
+        )
+      }
+      case 'conversation.queue.steer.request': {
+        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.steerQueuedConversationMessage(parsed.data)
+          : invalid('Invalid queue steer input.')
+      }
+      case 'conversation.queue.return.request': {
+        const parsed = conversationQueueReturnInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.returnQueuedConversationMessage(parsed.data)
+          : invalid('Invalid queue return input.')
+      }
+      case 'conversation.queue.remove.request': {
+        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.removeQueuedConversationMessage(parsed.data)
+          : invalid('Invalid queue remove input.')
+      }
+      case 'conversation.queue.resume.request': {
+        const parsed = conversationQueueActionInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.resumeConversationQueue(parsed.data)
+          : invalid('Invalid queue resume input.')
+      }
+      case 'conversation.queue.enabled.request': {
+        const parsed = conversationQueueEnabledInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.setConversationQueueEnabled(parsed.data)
+          : invalid('Invalid queue enabled input.')
+      }
+      case 'conversation.resolve-lead-handoff.request': {
+        const parsed = resolveLeadHandoffProposalInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.resolveLeadHandoffProposal(parsed.data)
+          : invalid('Invalid lead handoff input.')
+      }
+      case 'collaboration.action.request': {
+        const parsed = collaborationActionInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.actOnCollaboration(parsed.data)
+          : invalid('Invalid collaboration action input.')
+      }
+      case 'delegation.respond.request': {
+        const parsed = roleDelegationRespondInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.respondRoleDelegation(parsed.data)
+          : invalid('Invalid delegation respond input.')
+      }
+      case 'delegation.policy.revoke.request': {
+        const parsed = revokeDelegationPolicyInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.revokeDelegationPolicy(parsed.data)
+          : invalid('Invalid delegation revoke input.')
+      }
+      case 'native-permission.respond.request': {
+        const parsed = nativePermissionRespondInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.respondNativePermission(parsed.data)
+          : invalid('Invalid native permission input.')
+      }
+      case 'native-input.read.request': {
+        const parsed = nativeInputReadSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readNativeInput(parsed.data)
+          : invalid('Invalid native input read.')
+      }
+      case 'native-input.respond.request': {
+        const parsed = nativeInputRespondSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.respondNativeInput(parsed.data)
+          : invalid('Invalid native input respond.')
+      }
+      case 'native-input.opened.request': {
+        const parsed = nativeInputReadSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.confirmNativeInputURL(parsed.data)
+          : invalid('Invalid native input opened.')
+      }
+      case 'native-context.rebuild.request': {
+        const parsed = nativeContextRebuildInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.rebuildNativeContext(parsed.data)
+          : invalid('Invalid native context rebuild.')
+      }
+      case 'comment-draft.save.request': {
+        const parsed = commentDraftSaveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.saveCommentDraft(parsed.data)
+          : invalid('Invalid comment draft save.')
+      }
+      case 'comment-draft.remove.request': {
+        const parsed = commentDraftRemoveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.removeCommentDraft(parsed.data)
+          : invalid('Invalid comment draft remove.')
+      }
+      case 'comment-source.resolve.request': {
+        const inputObj =
+          inputRaw && typeof inputRaw === 'object'
+            ? Object.fromEntries(Object.entries(inputRaw))
+            : {}
+        const sessionId = parseUuid(inputObj.sessionId)
+        const commentId = parseUuid(inputObj.commentId)
+        return sessionId && commentId
+          ? this.utilityClient.resolveCommentSource(sessionId, commentId, true)
+          : invalid('Invalid comment source resolve.')
+      }
+      case 'skills.read.request': {
+        const parsed = skillCatalogReadSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readSkillCatalog(parsed.data)
+          : invalid('Invalid skills read input.')
+      }
+      case 'skills.cancel.request': {
+        const inputObj =
+          inputRaw && typeof inputRaw === 'object'
+            ? Object.fromEntries(Object.entries(inputRaw))
+            : {}
+        const sessionId = parseUuid(inputObj.sessionId)
+        // Do not cancel shared Host-local session skill readers on behalf of a single remote peer.
+        return sessionId
+          ? { ok: true, value: { ready: true } }
+          : invalid('Invalid skills cancel input.')
+      }
+      case 'skill-document.read.request': {
+        const parsed = skillDocumentReadSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid skill document read input.')
+        const hostRequestId = randomUUID()
+        const key = `${quota.connOwnerKey}:${parsed.data.requestId}`
+        this.activeSkillDocReads.set(key, { connOwnerKey: quota.connOwnerKey, hostRequestId })
+        try {
+          return await this.utilityClient.readSkillDocument(
+            { ...parsed.data, requestId: hostRequestId },
+            true,
+          )
+        } finally {
+          if (this.activeSkillDocReads.get(key)?.hostRequestId === hostRequestId) {
+            this.activeSkillDocReads.delete(key)
+          }
+        }
+      }
+      case 'skill-document.cancel.request': {
+        const inputObj =
+          inputRaw && typeof inputRaw === 'object'
+            ? Object.fromEntries(Object.entries(inputRaw))
+            : {}
+        const requestId = parseUuid(inputObj.requestId)
+        if (!requestId) return invalid('Invalid skill document cancel input.')
+        const key = `${quota.connOwnerKey}:${requestId}`
+        const active = this.activeSkillDocReads.get(key)
+        if (!active) return { ok: true, value: { ready: true } }
+        this.activeSkillDocReads.delete(key)
+        return this.utilityClient.cancelSkillDocument(active.hostRequestId)
+      }
+      case 'side-chat.create.request': {
+        const parsed = createSideChatInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.createSideChat(parsed.data)
+          : invalid('Invalid side chat create input.')
+      }
+      case 'side-chat.create-receipt.request': {
+        const parsed = readSideChatReceiptInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readCreateSideChatReceipt(parsed.data)
+          : invalid('Invalid side chat receipt input.')
+      }
+      case 'side-chat.list.request': {
+        const parsed = listSideChatsInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.listSideChats(parsed.data)
+          : invalid('Invalid side chat list input.')
+      }
+      case 'side-chat.discard-empty.request': {
+        const parsed = discardEmptySideChatInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.discardEmptySideChat(parsed.data)
+          : invalid('Invalid side chat discard input.')
+      }
+      case 'side-chat.sync-main.request': {
+        const parsed = sideChatSyncMainInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid side chat sync input.')
+        const inlinePayloadBytes = Buffer.byteLength(JSON.stringify(parsed.data), 'utf8')
+        if (inlinePayloadBytes > REMOTE_SEND_INLINE_PAYLOAD_LIMIT_BYTES) {
+          return invalid('Side chat sync payload exceeds inline size limit.')
+        }
+        if (
+          quota.uploadedBytes + quota.pendingBytes + inlinePayloadBytes >
+          REMOTE_HOST_MAX_UPLOAD_BYTES
+        ) {
+          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        }
+        quota.pendingBytes += inlinePayloadBytes
+        try {
+          const res = await this.utilityClient.syncSideChatToMain(parsed.data, quota.connOwnerKey)
+          if (res.ok || res.error.code === 'UNCERTAIN') {
+            quota.uploadedBytes += inlinePayloadBytes
+          }
+          return res
+        } finally {
+          quota.pendingBytes -= inlinePayloadBytes
+        }
+      }
+      case 'side-chat.sync-main-receipt.request': {
+        const parsed = readSideChatReceiptInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readSyncSideChatReceipt(parsed.data)
+          : invalid('Invalid side chat sync receipt input.')
+      }
+      case 'project-file.read.request': {
+        const parsed = projectFileReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project file read input.')
+        return this.enqueueProjectFileRead(quota.connOwnerKey, () =>
+          this.utilityClient.readProjectFile(parsed.data),
+        )
+      }
+      case 'project-image.read.request': {
+        const parsed = projectImageReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readProjectImage(parsed.data, true)
+          : invalid('Invalid project image read input.')
+      }
+      case 'workspace-changes.read.request': {
+        const parsed = workspaceChangesReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readWorkspaceChanges(parsed.data)
+          : invalid('Invalid workspace changes read input.')
+      }
+      case 'workspace-changes.file-read.request': {
+        const parsed = workspaceChangeFileReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readWorkspaceChangeFile(parsed.data, true)
+          : invalid('Invalid workspace change file read input.')
+      }
+      case 'workspace-changes.undo.request': {
+        const parsed = workspaceChangesUndoInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.undoWorkspaceChanges(parsed.data, true)
+          : invalid('Invalid workspace undo input.')
+      }
+      case 'session-checkpoints.list.request': {
+        const parsed = sessionCheckpointsListInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid checkpoints list input.')
+        return (
+          this.utilityClient.listSessionCheckpoints?.(parsed.data) ??
+          unavailable('Session checkpoints are unavailable.')
+        )
+      }
+      case 'session-checkpoints.preview-restore.request': {
+        const parsed = sessionCheckpointRestorePreviewInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid checkpoint preview input.')
+        return (
+          this.utilityClient.previewSessionCheckpointRestore?.(parsed.data) ??
+          unavailable('Session checkpoints are unavailable.')
+        )
+      }
+      case 'session-checkpoints.restore.request': {
+        const parsed = sessionCheckpointRestoreInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid checkpoint restore input.')
+        return (
+          this.utilityClient.restoreSessionCheckpoint?.(parsed.data, true) ??
+          unavailable('Session checkpoints are unavailable.')
+        )
+      }
+      case 'session-checkpoints.restore-and-fork.request': {
+        const parsed = sessionCheckpointRestoreAndForkInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid checkpoint restore-and-fork input.')
+        return (
+          this.utilityClient.restoreAndForkSessionCheckpoint?.(parsed.data, true) ??
+          unavailable('Session checkpoints are unavailable.')
+        )
+      }
+      case 'session-diff.read.request': {
+        const parsed = sessionDiffReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid session diff read input.')
+        return (
+          this.utilityClient.readSessionDiff?.(parsed.data) ??
+          unavailable('Session diff is unavailable.')
+        )
+      }
+      case 'session-diff.file-read.request': {
+        const parsed = sessionDiffFileReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid session diff file read input.')
+        return (
+          this.utilityClient.readSessionDiffFile?.(parsed.data, true) ??
+          unavailable('Session diff is unavailable.')
+        )
+      }
+      case 'working-tree-diff.read.request': {
+        const parsed = workingTreeDiffReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid working tree diff read input.')
+        return (
+          this.utilityClient.readWorkingTreeDiff?.(parsed.data) ??
+          unavailable('Working tree diff is unavailable.')
+        )
+      }
+      case 'working-tree-diff.file-read.request': {
+        const parsed = workingTreeDiffFileReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid working tree diff file read input.')
+        return (
+          this.utilityClient.readWorkingTreeDiffFile?.(parsed.data, true) ??
+          unavailable('Working tree diff is unavailable.')
+        )
+      }
+      case 'session-worktree.bind.request': {
+        const parsed = sessionWorktreeBindInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree bind input.')
+        return (
+          this.utilityClient.bindSessionWorktree?.(parsed.data) ??
+          unavailable('Session worktrees are unavailable.')
+        )
+      }
+      case 'session-worktree.recreate.request': {
+        const parsed = sessionWorktreeRecreateInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree recreate input.')
+        return (
+          this.utilityClient.recreateSessionWorktree?.(parsed.data, true) ??
+          unavailable('Session worktrees are unavailable.')
+        )
+      }
+      case 'worktree-delivery.inspect.request': {
+        const parsed = worktreeDeliveryInspectInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree delivery inspect input.')
+        return (
+          this.utilityClient.inspectWorktreeDelivery?.(parsed.data) ??
+          unavailable('Worktree delivery is unavailable.')
+        )
+      }
+      case 'worktree-delivery.commit.request': {
+        const parsed = worktreeCommitInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree commit input.')
+        return (
+          this.utilityClient.commitWorktree?.(parsed.data, true) ??
+          unavailable('Worktree delivery is unavailable.')
+        )
+      }
+      case 'worktree-delivery.squash-merge.request': {
+        const parsed = worktreeSquashMergeInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree squash-merge input.')
+        return (
+          this.utilityClient.squashMergeWorktree?.(parsed.data, true) ??
+          unavailable('Worktree delivery is unavailable.')
+        )
+      }
+      case 'worktree-delivery.undo-merge.request': {
+        const parsed = worktreeUndoMergeInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree undo-merge input.')
+        return (
+          this.utilityClient.undoWorktreeMerge?.(parsed.data, true) ??
+          unavailable('Worktree delivery is unavailable.')
+        )
+      }
+      case 'workspace-search.query.request': {
+        const parsed = workspaceSearchInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.searchWorkspace(parsed.data)
+          : invalid('Invalid workspace search input.')
+      }
+      case 'workspace-search.files.request': {
+        const parsed = workspaceFileSearchInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid workspace files search input.')
+        return (
+          this.utilityClient.searchWorkspaceFiles?.(parsed.data) ??
+          unavailable('Workspace file search is unavailable.')
+        )
+      }
+      case 'provider-usage.get.request': {
+        const parsed = providerUsageReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.getProviderUsage(parsed.data)
+          : invalid('Invalid provider usage input.')
+      }
+      case 'provider-usage.refresh.request': {
+        const parsed = providerUsageUtilityRefreshInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.refreshProviderUsage(parsed.data)
+          : invalid('Invalid provider usage refresh input.')
+      }
+      case 'provider-usage.cancel.request': {
+        const parsed = providerUsageUtilityCancelInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.cancelProviderUsage(parsed.data)
+          : invalid('Invalid provider usage cancel input.')
+      }
+      case 'terminal.list.request': {
+        const parsed = terminalListInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.listTerminals(parsed.data)
+          : invalid('Invalid terminal list input.')
+      }
+      case 'terminal.snapshot.request': {
+        const parsed = terminalSnapshotInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readTerminalSnapshot(parsed.data)
+          : invalid('Invalid terminal snapshot input.')
+      }
+      case 'terminal.tail.request': {
+        const parsed = terminalTailReadInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal tail input.')
+        return (
+          this.utilityClient.readTerminalTail?.(parsed.data) ??
+          unavailable('Terminal tail is unavailable.')
+        )
+      }
+      case 'project-scripts.list.request': {
+        const parsed = projectScriptsListInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project scripts list input.')
+        return (
+          this.utilityClient.listProjectScripts?.(parsed.data) ??
+          unavailable('Project scripts are unavailable.')
+        )
+      }
+      default:
+        return forbidden(`Remote RPC method "${method}" is not permitted.`)
+    }
+  }
+
+  private enqueueProjectFileRead<T>(
+    connOwnerKey: string,
+    run: () => Promise<RpcResult<T>>,
+  ): Promise<RpcResult<T>> {
+    if (this.queuedProjectFileEntries.size >= MAX_REMOTE_PROJECT_FILE_QUEUE) {
+      return Promise.resolve(unavailable('Too many concurrent remote file previews. Try again.'))
+    }
+    const entry = { connOwnerKey, cancelled: false }
+    this.queuedProjectFileEntries.add(entry)
+    const resultPromise = this.projectFileChain.then(() => {
+      if (entry.cancelled) {
+        return unavailable('Remote connection closed before file preview started.')
+      }
+      return run()
+    })
+    this.projectFileChain = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    )
+    return resultPromise.finally(() => {
+      this.queuedProjectFileEntries.delete(entry)
+    })
+  }
+}

@@ -4,6 +4,8 @@ import type { Project } from '@pact/contracts'
 
 import type { SettingsPage } from './SettingsNavigation'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 interface ProjectEmptyStateProps {
   adding: boolean
   error?: string | undefined
@@ -23,6 +25,7 @@ export function ProjectEmptyState({
   settingsButtonRef,
   updateAvailable,
 }: ProjectEmptyStateProps): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <main className="flex min-h-full items-center justify-center px-section py-spacious">
       <div className="w-full max-w-[32rem] text-center">
@@ -32,10 +35,10 @@ export function ProjectEmptyState({
           strokeWidth={1.5}
         />
         <h2 className="mt-section text-title font-medium tracking-[-0.025em]">
-          Start with a project
+          {t('workspace.empty.title')}
         </h2>
         <p className="mx-auto mt-group max-w-[54ch] text-body leading-relaxed text-secondary">
-          Choose a local Git repository or folder. The project reference stays on this device.
+          {t('workspace.empty.subtitle')}
         </p>
         {error ? <ErrorNotice message={error} onRetry={onRetry} /> : null}
         <div className="mt-section flex flex-wrap items-center justify-center gap-group">
@@ -52,7 +55,7 @@ export function ProjectEmptyState({
             ) : (
               <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
             )}
-            {adding ? 'Adding project' : 'Add project'}
+            {adding ? t('workspace.empty.adding_project') : t('workspace.empty.add_project')}
           </button>
           <button
             ref={settingsButtonRef}
@@ -60,9 +63,11 @@ export function ProjectEmptyState({
             type="button"
             onClick={() => onOpenSettings('session-defaults')}
           >
-            Open settings
+            {t('workspace.empty.open_settings')}
             {updateAvailable ? (
-              <span className="ml-2 text-caption font-medium text-focus">New</span>
+              <span className="ml-2 text-caption font-medium text-focus">
+                {t('settings.nav.update_badge')}
+              </span>
             ) : null}
           </button>
         </div>
@@ -82,6 +87,10 @@ export function ProjectReadyState({
   onCreate: () => void
   onRetry: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const [titlePrefix, titleSuffix = ''] = t('workspace.ready.title', {
+    project: '\uE000',
+  }).split('\uE000')
   return (
     <main className="flex min-h-full items-center justify-center px-section py-spacious">
       <div className="w-full max-w-[30rem] text-center">
@@ -91,18 +100,19 @@ export function ProjectReadyState({
           strokeWidth={1.5}
         />
         <h2 className="mt-section text-title font-medium tracking-[-0.025em]">
-          Start a Session in{' '}
+          {titlePrefix}
           <span className="inline-block rounded-control bg-surface-raised px-2.5 py-1 text-primary">
             {project.name}
           </span>
+          {titleSuffix}
         </h2>
         <p className="mx-auto mt-group max-w-[48ch] text-body leading-relaxed text-secondary">
-          Create a shared workspace for Claude Code, Codex, and you.
+          {t('workspace.ready.subtitle')}
         </p>
         {error ? <ErrorNotice message={error} onRetry={onRetry} /> : null}
         <button className="primary-action-button mt-section" type="button" onClick={onCreate}>
           <Plus aria-hidden="true" className="size-4" strokeWidth={1.8} />
-          New Session
+          {t('workspace.ready.new_session')}
         </button>
       </div>
     </main>
@@ -116,6 +126,7 @@ function ErrorNotice({
   message: string
   onRetry: () => void
 }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <div
       className="mt-section rounded-control bg-danger-muted px-group py-3 text-left text-caption text-danger"
@@ -127,7 +138,7 @@ function ErrorNotice({
         type="button"
         onClick={onRetry}
       >
-        Try again
+        {t('common.retry')}
       </button>
     </div>
   )

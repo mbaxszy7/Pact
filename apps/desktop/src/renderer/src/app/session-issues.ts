@@ -1,0 +1,27 @@
+import type {
+  CollaborationSession,
+  RuntimeAgentId,
+  SessionIssue,
+  SessionIssues,
+} from '@pact/contracts'
+
+function isBlockingSessionIssuePhase(phase: SessionIssue['phase']): boolean {
+  return phase !== 'resolved' && phase !== 'warning'
+}
+
+function isRequiredSessionIssue(issue: SessionIssue): boolean {
+  return isBlockingSessionIssuePhase(issue.phase) || issue.abandon
+}
+
+export function requiredAgentsForSession(
+  session: CollaborationSession,
+  issues?: SessionIssues,
+): RuntimeAgentId[] {
+  const required = new Set<RuntimeAgentId>([session.settings.lead.agentId])
+  for (const agentIssue of issues?.agents ?? []) {
+    if (isRequiredSessionIssue(agentIssue)) {
+      required.add(agentIssue.agentId)
+    }
+  }
+  return [...required]
+}

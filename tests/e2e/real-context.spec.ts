@@ -17,6 +17,7 @@ import {
   addRealSession,
   authMarker,
   closeRealWorkspace,
+  ensureRealWritableRole,
   launchRealWorkspace,
   readRealConversation,
   selectRealSession,
@@ -48,12 +49,12 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
     test.setTimeout(caseDeadlineMs)
     const ctx = await launchRealWorkspace('real-failed-peer')
     try {
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
       const marker = authMarker('REAL_PEER_SOURCE')
-      await sendRealMessage(
-        ctx,
-        `Acknowledge ${marker}, then write 160 numbered short lines about typed boundaries without abbreviating the list. Do not use tools, read files or write files.`,
-        'all',
-      )
+      const numberedPrompt = `Acknowledge ${marker}, then write 160 numbered short lines about typed boundaries without abbreviating the list. Do not use tools, read files or write files.`
+      await sendRealMessage(ctx, numberedPrompt, 'primary')
+      await waitForRealCompletion(ctx, 1)
+      await sendRealMessage(ctx, numberedPrompt, 'claude')
       const started = await waitForNativeText(ctx, 'claude').catch(async (error) => {
         const current = await readRealConversation(ctx)
         throw new Error(
@@ -93,12 +94,42 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
         status: 'interrupted',
         failureKind: 'transient_transport',
       })
-      if (!primary?.nativeSessionId || !peer?.nativeSessionId)
+      if (!primary?.nativeSessionId || !primary.nativeTurnId || !peer?.nativeSessionId)
         throw new Error('Authentic primary/failed-peer identities are unavailable')
-      expect(answerFor(failed, primary.id)).toContain(marker)
-      expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
-        1,
+      const primaryAnswer = answerFor(failed, primary.id)
+      const primaryNative = await findNativeRecord(ctx, 'codex', primary.nativeSessionId)
+      const primaryParity = primaryNative.answerParity({
+        nativeSessionId: primary.nativeSessionId,
+        nativeTurnId: primary.nativeTurnId,
+        text: primaryAnswer,
+        markers: [],
+      })
+      const numberedLines = [...primaryAnswer.matchAll(/^\s*(\d{1,3})[.)]\s+\S/gmu)].map((match) =>
+        Number(match[1]),
       )
+      const proof = {
+        currentNativeIdentity: primaryNative.nativeIds.has(primary.nativeSessionId),
+        nativeIdentities: primaryNative.nativeIds.size,
+        nativeInputs: primaryNative.codexModelStarts,
+        originalMarkerReceived: primaryNative.containsText(marker),
+        completeAuthenticAnswer: primaryParity.completeProjection && primaryParity.exactMatch,
+        numberedLines,
+        nativeHistorySha256: primaryNative.sha256,
+        parity: primaryParity,
+      }
+      await test.info().attach('failed-peer-primary-native-task-proof', {
+        body: Buffer.from(JSON.stringify(proof)),
+        contentType: 'application/json',
+      })
+      expect(proof).toMatchObject({
+        currentNativeIdentity: true,
+        nativeIdentities: 1,
+        nativeInputs: 1,
+        originalMarkerReceived: true,
+        completeAuthenticAnswer: true,
+      })
+      expect(primaryAnswer.trim().length).toBeGreaterThan(0)
+      expect(numberedLines).toEqual(Array.from({ length: 160 }, (_, index) => index + 1))
       await expect(ctx.page.getByRole('button', { name: 'Reexecute…', exact: true })).toHaveCount(0)
       await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeDisabled()
 
@@ -130,7 +161,9 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
         timeout: 30_000,
       })
       await recovery.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await expect(recovery).toContainText('previous task won’t be repeated')
+      await expect(recovery).toContainText(
+        'Chat history and drafts stay saved; the earlier task won’t run again.',
+      )
       await recovery.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
       await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled({
         timeout: 120_000,
@@ -146,7 +179,8 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       const newClaude = rebuilt.nativeContexts.find((binding) => binding.agentId === 'claude')
       expect(newClaude?.continuationState).toBe('ready')
       expect(newClaude?.nativeSessionId).not.toBe(peer.nativeSessionId)
-      if (!newClaude) throw new Error('Confirmed real Claude rebuild identity is missing')
+      if (!newClaude?.nativeSessionId)
+        throw new Error('Confirmed real Claude rebuild identity is missing')
       const beforeNewTask = await findNativeRecord(ctx, 'claude', newClaude.nativeSessionId)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
@@ -170,7 +204,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
         nativeSessionId: newClaude.nativeSessionId,
       })
       expect(answerFor(completed, actualNew?.id)).toContain(newMarker)
-      expect(completed.messages.filter((message) => message.role === 'user')).toHaveLength(2)
+      expect(completed.messages.filter((message) => message.role === 'user')).toHaveLength(3)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
       )
@@ -332,6 +366,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
     test.setTimeout(caseDeadlineMs)
     const ctx = await launchRealWorkspace('real-missing-fork-peer')
     try {
+      await ensureRealWritableRole(ctx, 'claude', 'worker', 'Worker')
       const marker = authMarker('CLAUDE_ONLY_FORK_SOURCE')
       await sendRealMessage(
         ctx,
@@ -351,9 +386,7 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       ).toHaveCount(0)
       const answer = ctx.page.locator(`[data-pact-message-id="${reply.id}"]`)
       await answer.hover()
-      const copy = await answer
-        .getByRole('button', { name: 'Copy Claude Code message' })
-        .boundingBox()
+      const copy = await answer.getByRole('button', { name: 'Copy Worker message' }).boundingBox()
       const fork = await answer
         .getByRole('button', { name: 'Fork conversation from this reply' })
         .boundingBox()
@@ -494,7 +527,12 @@ async function findOwnedAgentProcess(
   }
   if (!executable) throw new Error('Selected actual Agent executable is unavailable')
   if (process.platform === 'win32')
-    return findWindowsOwnedAgentProcess(utilityPid, executable, agentId)
+    return findWindowsOwnedAgentProcess(
+      utilityPid,
+      executable,
+      agentId,
+      ctx.fixture.observeWindowsProcessTree,
+    )
   const owner = { pid: utilityPid, executable }
   const pending = [{ pid: owner.pid, chain: [] as OwnedAgentProcess['chain'] }]
   const matches: OwnedAgentProcess[] = []
@@ -528,7 +566,8 @@ async function findOwnedAgentProcess(
       const chain = [...parent.chain, child]
       if (
         basename(child.executable) === basename(owner.executable) ||
-        basename(child.executable) === agentId
+        basename(child.executable) === agentId ||
+        basename(child.executable) === `${agentId}.exe`
       )
         matches.push({
           pid,

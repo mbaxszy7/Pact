@@ -1,8 +1,9 @@
 import { ArrowLeft, ArrowRight, CircleAlert, LoaderCircle, MessageSquare } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { NativeAttentionCursor, NativeAttentionPage, NativeVersion } from '@pact/contracts'
 
+import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { NativeSessionState } from './NativeSessionState'
 
 interface AttentionRead {
@@ -18,6 +19,7 @@ export function NativeAttentionView({
   onBack: () => void
   onOpenSession: (sessionId: string) => Promise<void>
 }): React.JSX.Element {
+  const { t } = useI18n()
   const [page, setPage] = useState<NativeAttentionPage>()
   const [pageIndex, setPageIndex] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -31,10 +33,17 @@ export function NativeAttentionView({
   const openingRef = useRef(false)
   const activeRef = useRef(true)
 
-  useEffect(() => {
-    activeRef.current = true
+  useLayoutEffect(() => {
     const trigger = document.activeElement
     backRef.current?.focus({ preventScroll: true })
+    return () => {
+      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.closest('[inert]'))
+        trigger.focus({ preventScroll: true })
+    }
+  }, [])
+
+  useEffect(() => {
+    activeRef.current = true
     let active = true
     let inFlight = false
     let generation = 0
@@ -62,8 +71,9 @@ export function NativeAttentionView({
           return undefined
         })
         .catch(() => {
-          if (active && request.generation === generation)
-            setError('Could not read Sessions needing attention. Try again to refresh the list.')
+          if (active && request.generation === generation) {
+            setError(t('native_ui.attention.load_error'))
+          }
         })
         .finally(() => {
           inFlight = false
@@ -86,8 +96,6 @@ export function NativeAttentionView({
       if (current?.incarnation === version.incarnation && current.revision >= version.revision)
         return
       announcedVersion = version
-      // A changed keyset starts at its first page. Only one read and one latest
-      // request are retained, even when several state changes arrive together.
       queueRead()
     })
     queueRead()
@@ -97,10 +105,8 @@ export function NativeAttentionView({
       latest = undefined
       queueReadRef.current = undefined
       remove()
-      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.closest('[inert]'))
-        trigger.focus({ preventScroll: true })
     }
-  }, [])
+  }, [t])
 
   const openSession = async (sessionId: string): Promise<void> => {
     if (openingRef.current) return
@@ -135,21 +141,19 @@ export function NativeAttentionView({
           className="pact-native-attention-back text-body text-secondary hover:bg-surface-muted hover:text-primary"
         >
           <ArrowLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          Back to workspace
+          {t('onboarding.back_to_workspace')}
         </button>
         <header className="pact-native-attention-heading">
           <h1 id="pact-native-attention-title" className="text-title font-medium">
-            Needs attention
+            {t('native_ui.attention.title')}
           </h1>
-          <p className="text-body text-secondary">
-            Open a Session to review its pending decision or new result.
-          </p>
+          <p className="text-body text-secondary">{t('native_ui.attention.subtitle')}</p>
         </header>
         <output className="pact-native-attention-summary text-body text-secondary">
           <span>
             {page
-              ? `${page.total} ${page.total === 1 ? 'Session needs' : 'Sessions need'} attention`
-              : 'Loading Sessions…'}
+              ? t('native_ui.attention.count', { count: page.total })
+              : t('native_ui.attention.loading')}
           </span>
           {loading && page ? (
             <span className="pact-native-quit-progress text-caption">
@@ -158,7 +162,7 @@ export function NativeAttentionView({
                 className="size-4 session-activity-spin"
                 strokeWidth={1.75}
               />
-              Refreshing…
+              {t('native_ui.attention.refreshing')}
             </span>
           ) : null}
         </output>
@@ -172,12 +176,15 @@ export function NativeAttentionView({
               onClick={() => queueReadRef.current?.()}
               className="h-8 rounded-control px-group font-medium text-primary hover:bg-surface-muted disabled:opacity-45"
             >
-              Refresh list
+              {t('native_ui.attention.refresh_list')}
             </button>
           </div>
         ) : null}
         {page?.sessions.length ? (
-          <ul className="pact-native-attention-sessions" aria-label="Sessions needing attention">
+          <ul
+            className="pact-native-attention-sessions"
+            aria-label={t('native_ui.attention.list_aria')}
+          >
             {page.sessions.map((session) => (
               <li key={session.sessionId}>
                 <button
@@ -200,13 +207,17 @@ export function NativeAttentionView({
                     />
                   )}
                   <span className="pact-native-session-name">
-                    <span className="text-body font-medium">{session.title}</span>
+                    <span className="text-body font-medium">
+                      {resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)}
+                    </span>
                     <span className="text-caption text-secondary">{session.projectName}</span>
                   </span>
                   <span className="pact-native-attention-session-status">
                     <NativeSessionState state={session.state} />
                     {session.unread ? (
-                      <span className="text-caption text-secondary">Unread</span>
+                      <span className="text-caption text-secondary">
+                        {t('native_ui.attention.unread')}
+                      </span>
                     ) : null}
                   </span>
                   <ArrowRight
@@ -220,13 +231,16 @@ export function NativeAttentionView({
           </ul>
         ) : !loading && !error ? (
           <p className="pact-native-attention-empty text-body text-secondary">
-            No Sessions need your attention right now.
+            {t('native_ui.attention.empty')}
           </p>
         ) : null}
         {page?.total ? (
-          <nav className="pact-native-attention-pages" aria-label="Attention list pages">
+          <nav
+            className="pact-native-attention-pages"
+            aria-label={t('native_ui.attention.pages_aria')}
+          >
             <p className="text-caption text-secondary" aria-live="polite">
-              {start}–{end} of {page.total}
+              {t('archive.notice.page_range', { start, end, total: page.total })}
             </p>
             <button
               type="button"
@@ -234,7 +248,7 @@ export function NativeAttentionView({
               onClick={() => queueReadRef.current?.()}
               className="h-8 rounded-control px-group text-body text-secondary hover:bg-surface-muted hover:text-primary disabled:opacity-45"
             >
-              First page
+              {t('native_ui.attention.first_page')}
             </button>
             <button
               type="button"
@@ -244,7 +258,7 @@ export function NativeAttentionView({
               }}
               className="h-8 rounded-control bg-surface-inverse px-group text-body font-medium text-inverse disabled:opacity-45"
             >
-              Next page
+              {t('native_ui.attention.next_page')}
             </button>
           </nav>
         ) : null}

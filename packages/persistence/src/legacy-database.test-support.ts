@@ -48,8 +48,141 @@ export function copyLegacyDatabase(
           )
           .all(),
       )
+      const currentTables = new Set(
+        names(
+          current.drizzle.all(
+            sql.raw(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations'",
+            ),
+          ),
+        ).map((row) => row.name),
+      )
       for (const { name } of tables) {
-        const columns = names(legacy.prepare(`PRAGMA table_info(${quote(name)})`).all())
+        if (!currentTables.has(name)) continue
+        const currentColumns = new Set(
+          names(current.drizzle.all(sql.raw(`PRAGMA table_info(${quote(name)})`))).map(
+            (column) => column.name,
+          ),
+        )
+        const legacyColumns = names(legacy.prepare(`PRAGMA table_info(${quote(name)})`).all())
+        if (
+          (name === 'session_settings_revisions' || name === 'default_session_settings') &&
+          !currentColumns.has('primary_agent_id') &&
+          legacyColumns.some((column) => column.name === 'primary_agent_id')
+        ) {
+          const allLegacyCols = legacyColumns.map((column) => column.name)
+          const rawRows = current.drizzle.all<Record<string, unknown>>(
+            sql.raw(`SELECT * FROM ${quote(name)}`),
+          )
+          legacy.prepare(`DELETE FROM ${quote(name)}`).run()
+          const insert = legacy.prepare(
+            `INSERT INTO ${quote(name)} (${allLegacyCols.map(quote).join(', ')}) VALUES (${allLegacyCols.map(() => '?').join(', ')})`,
+          )
+          for (const row of rawRows) {
+            const leadAgent =
+              typeof row['lead_agent_id'] === 'string' ? row['lead_agent_id'] : 'codex'
+            const rowSessionId = typeof row['session_id'] === 'string' ? row['session_id'] : ''
+            const advisorRole =
+              name === 'default_session_settings'
+                ? current.drizzle.all<Record<string, unknown>>(
+                    sql.raw("SELECT * FROM default_roles WHERE id = 'builtin:advisor' LIMIT 1"),
+                  )[0]
+                : current.drizzle.all<Record<string, unknown>>(
+                    sql.raw(
+                      `SELECT * FROM session_roles WHERE session_id = '${rowSessionId.replaceAll("'", "''")}' AND id = 'builtin:advisor' LIMIT 1`,
+                    ),
+                  )[0]
+            let secondaryAgent =
+              typeof advisorRole?.['agent_id'] === 'string'
+                ? advisorRole['agent_id']
+                : leadAgent === 'claude'
+                  ? 'codex'
+                  : 'claude'
+            if (secondaryAgent === leadAgent) {
+              secondaryAgent = leadAgent === 'claude' ? 'codex' : 'claude'
+            }
+            const leadPerm =
+              typeof row['lead_permission_mode'] === 'string'
+                ? row['lead_permission_mode']
+                : leadAgent === 'codex'
+                  ? 'native'
+                  : 'ask'
+            const synthesized: Record<string, unknown> = {
+              ...row,
+              primary_agent_id: leadAgent,
+              secondary_agent_id: secondaryAgent,
+              claude_model:
+                leadAgent === 'claude'
+                  ? (row['lead_model'] ?? null)
+                  : advisorRole?.['agent_id'] === 'claude'
+                    ? (advisorRole['model'] ?? null)
+                    : null,
+              claude_effort:
+                leadAgent === 'claude'
+                  ? (row['lead_effort'] ?? null)
+                  : advisorRole?.['agent_id'] === 'claude'
+                    ? (advisorRole['effort'] ?? null)
+                    : null,
+              claude_speed:
+                leadAgent === 'claude'
+                  ? (row['lead_speed'] ?? 'native')
+                  : advisorRole?.['agent_id'] === 'claude'
+                    ? (advisorRole['speed'] ?? 'native')
+                    : 'native',
+              codex_model:
+                leadAgent === 'codex'
+                  ? (row['lead_model'] ?? null)
+                  : advisorRole?.['agent_id'] === 'codex'
+                    ? (advisorRole['model'] ?? null)
+                    : null,
+              codex_effort:
+                leadAgent === 'codex'
+                  ? (row['lead_effort'] ?? null)
+                  : advisorRole?.['agent_id'] === 'codex'
+                    ? (advisorRole['effort'] ?? null)
+                    : null,
+              codex_speed:
+                leadAgent === 'codex'
+                  ? (row['lead_speed'] ?? 'native')
+                  : advisorRole?.['agent_id'] === 'codex'
+                    ? (advisorRole['speed'] ?? 'native')
+                    : 'native',
+              agy_model:
+                leadAgent === 'agy'
+                  ? (row['lead_model'] ?? null)
+                  : advisorRole?.['agent_id'] === 'agy'
+                    ? (advisorRole['model'] ?? null)
+                    : null,
+              agy_effort:
+                leadAgent === 'agy'
+                  ? (row['lead_effort'] ?? null)
+                  : advisorRole?.['agent_id'] === 'agy'
+                    ? (advisorRole['effort'] ?? null)
+                    : null,
+              agy_speed:
+                leadAgent === 'agy'
+                  ? (row['lead_speed'] ?? 'native')
+                  : advisorRole?.['agent_id'] === 'agy'
+                    ? (advisorRole['speed'] ?? 'native')
+                    : 'native',
+              claude_permission_mode: leadAgent === 'claude' ? leadPerm : 'ask',
+              codex_permission_mode: leadAgent === 'codex' ? leadPerm : 'native',
+              agy_permission_mode: leadAgent === 'agy' ? leadPerm : 'ask',
+              max_discussion_rounds: 6,
+              running_message_policy: 'immediate_safe_point',
+              max_review_cycles: 3,
+              max_repair_attempts: 3,
+            }
+            insert.run(...allLegacyCols.map((col) => synthesized[col] ?? null))
+          }
+          continue
+        }
+        const columns = legacyColumns.filter(
+          (column) =>
+            currentColumns.has(column.name) &&
+            (name !== 'scheduling_settings' || column.name !== 'selection_json'),
+        )
+        if (columns.length === 0) continue
         const projection = columns.map((column) => quote(column.name)).join(', ')
         const rows = current.drizzle.all<Record<string, unknown>>(
           sql.raw(`SELECT ${projection} FROM ${quote(name)}`),
@@ -104,15 +237,23 @@ export function seedHistoricalAnswerAttempt(database: PactDatabase, originalRunI
         sessionId: original.sessionId,
         userMessageId: original.userMessageId,
         agentId: original.agentId,
+        roleId: stored.roleId,
+        roleSlug: stored.roleSlug,
+        roleDisplayName: stored.roleDisplayName,
+        roleCapability: stored.roleCapability,
+        rolePersistence: stored.rolePersistence,
+        turnWriteAccess: stored.turnWriteAccess,
         status: 'starting',
         attemptCount: 1,
         bindingGeneration:
-          repository.nativeContext(original.sessionId, original.agentId)?.bindingGeneration ?? 1,
+          repository.nativeContext(original.sessionId, original.agentId, stored.roleId)
+            ?.bindingGeneration ?? 1,
         nativeEffectsState: 'not_dispatched',
         settingsRevision: original.settingsRevision,
         permissionMode:
-          current.settings.permissionModes?.[original.agentId] ??
-          (original.agentId === 'claude' ? 'ask' : 'native'),
+          (original.agentId === current.settings.lead.agentId
+            ? current.settings.lead.permissionMode
+            : undefined) ?? (original.agentId === 'codex' ? 'native' : 'ask'),
         model: original.model,
         effort: original.effort,
         handoffSourceIds: stored.handoffSourceIds,

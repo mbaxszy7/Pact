@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { agentRuns, conversationMessages } from '../../packages/persistence/src/schema/index.js'
 import { quitPact } from './native-quit.js'
@@ -31,12 +32,8 @@ async function seed(fixture: RuntimeFixture, both: boolean, commit: boolean) {
     db.sessionRepository.create(
       { id: sourceId, projectId, title: 'Fork source', createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-        maxDiscussionRounds: 3,
-        runningMessagePolicy: 'next_round',
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     for (const [index, agentId] of (both
@@ -142,15 +139,8 @@ async function seedNativeSource(fixture: RuntimeFixture, resolvedModel: string) 
     db.sessionRepository.create(
       { id: sourceId, projectId, title: 'Native fork source', createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: {
-          claude: { model: 'opus', effort: 'high' },
-          codex: { model: 'gpt-fixture', effort: 'medium' },
-        },
-        maxDiscussionRounds: 3,
-        runningMessagePolicy: 'next_round',
-        maxReviewCycles: 2,
-        maxRepairAttempts: 2,
+        lead: { agentId: 'claude', model: 'opus', effort: 'high' },
+        roles: [defaultBuiltInAdvisorRole('codex', { model: 'gpt-fixture', effort: 'medium' })],
       },
     )
     for (const [index, agentId] of (['claude', 'codex'] as const).entries()) {
@@ -301,9 +291,7 @@ test(
           .locator('article[data-pact-speaker="user"]')
           .getByRole('button', { name: 'Fork conversation from this reply' }),
       ).toHaveCount(0)
-      const copy = await answer
-          .getByRole('button', { name: 'Copy Claude Code message' })
-          .boundingBox(),
+      const copy = await answer.getByRole('button', { name: 'Copy Lead message' }).boundingBox(),
         fork = await answer
           .getByRole('button', { name: 'Fork conversation from this reply' })
           .boundingBox()
@@ -354,8 +342,8 @@ test(
       await expect(page.getByRole('combobox', { name: 'Message', exact: true })).toBeDisabled()
       await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled()
       await expect(
-        page.getByRole('button', { name: 'Continue native fork', exact: true }),
-      ).toHaveCount(2)
+        page.getByRole('button', { name: 'Finish fork setup', exact: true }),
+      ).toHaveCount(1)
       await quitPact(app)
       app = undefined
       const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
@@ -411,7 +399,7 @@ for (const resolvedModel of ['custom-fixture-one[1m]', 'custom-fixture-two']) {
         await expect(page.getByText('Frozen Codex answer', { exact: true })).toBeVisible()
         expect(
           (await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork'),
-        ).toHaveLength(1)
+        ).toHaveLength(0)
         expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(0)
         expect((await fixture.readClaudeFacts()).count).toBe(0)
         const snapshot = await page.evaluate(async () => {
@@ -437,12 +425,12 @@ for (const resolvedModel of ['custom-fixture-one[1m]', 'custom-fixture-two']) {
         await expect.poll(() => composer.textContent()).toBe('Keep the source draft')
         await expect(page.getByRole('dialog')).toHaveCount(0)
         await page.getByRole('button', { name: 'Native fork source (fork)', exact: true }).click()
-        await composer.fill('@codex Continue only this branch')
+        await composer.fill('Continue only this branch')
         await composer.press('Enter')
-        await expect(page.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
-        expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
+        await expect(page.getByText('Claude fixture response.', { exact: true })).toBeVisible()
+        expect((await fixture.readClaudeFacts()).count).toBe(1)
         await page.getByRole('button', { name: 'Native fork source', exact: true }).click()
-        await expect(page.getByText('Bounded lifecycle response.', { exact: true })).toHaveCount(0)
+        await expect(page.getByText('Claude fixture response.', { exact: true })).toHaveCount(0)
         await expect.poll(() => composer.textContent()).toBe('Keep the source draft')
       } finally {
         if (app) await quitPact(app)
@@ -482,14 +470,14 @@ test(
       const recovery = page.getByRole('region', { name: 'Native fork confirmation' })
       await expect(recovery).toHaveCount(1)
       await expect(recovery).toContainText('Claude did not confirm')
-      await expect(recovery).toContainText('Ready')
+      await expect(recovery).toContainText('Needs confirmation')
       await expect(page.getByRole('combobox', { name: 'Message', exact: true })).toBeDisabled()
       const before = await fixture.readClaudeFacts()
       const candidate = before.resumes?.at(-1)
       expect(candidate).toBeTruthy()
-      await recovery.getByRole('button', { name: 'Check original candidate', exact: true }).click()
+      await recovery.getByRole('button', { name: 'Check status', exact: true }).click()
       await expect(
-        recovery.getByRole('button', { name: 'Continue initialization', exact: true }),
+        recovery.getByRole('button', { name: 'Complete setup', exact: true }),
       ).toBeEnabled()
       expect((await fixture.readClaudeFacts()).settingsReads).toBe(before.settingsReads)
       await quitPact(app)
@@ -499,7 +487,7 @@ test(
       const restored = page.getByRole('region', { name: 'Native fork confirmation' })
       await expect(restored).toHaveCount(1)
       expect((await fixture.readClaudeFacts()).settingsReads).toBe(before.settingsReads)
-      await restored.getByRole('button', { name: 'Continue initialization', exact: true }).click()
+      await restored.getByRole('button', { name: 'Complete setup', exact: true }).click()
       await expect(restored).toHaveCount(0, { timeout: 25_000 })
       await expect(
         page
@@ -514,7 +502,7 @@ test(
       expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(0)
       expect(
         (await fixture.readCodexFacts()).methods.filter((method) => method === 'thread/fork'),
-      ).toHaveLength(1)
+      ).toHaveLength(0)
     } finally {
       if (app) await quitPact(app)
       await fixture.dispose()

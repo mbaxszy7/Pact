@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
@@ -42,12 +43,8 @@ async function seed(fixture: RuntimeFixture) {
     database.sessionRepository.create(
       { id: id!, projectId, title: title!, createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: { codex: { model: null, effort: null }, claude: { model: null, effort: null } },
-        maxDiscussionRounds: 3,
-        runningMessagePolicy: 'next_round',
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
   database.close()
@@ -89,8 +86,9 @@ test(
       }
       const results = page.getByRole('region', { name: 'Archive results', exact: true })
       await expect(results.getByRole('status')).toHaveText('2 archived')
-      await page.getByRole('button', { name: 'Archive Project Other Project', exact: true }).focus()
-      await page.getByRole('button', { name: 'Archive Project Other Project', exact: true }).click()
+      await page.getByRole('button', { name: 'Project Other Project actions', exact: true }).focus()
+      await page.getByRole('button', { name: 'Project Other Project actions', exact: true }).click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await expect(results.getByRole('status')).toHaveText('3 archived')
       await undo(page, 'First archive Session')
       await expect(results.getByRole('status')).toHaveText('2 archived')
@@ -109,7 +107,7 @@ test(
       await undo(page, 'Other Project')
       await expect(results.getByRole('status')).toHaveText('1 archived')
       await expect(
-        page.getByRole('button', { name: 'Rename Project Other Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Other Project', exact: true }),
       ).toBeVisible()
       expect(f.database.sessionRepository.find(f.first)?.status).not.toBe('archived')
       expect(f.database.sessionRepository.find(f.second)?.status).toBe('archived')
@@ -152,7 +150,7 @@ test(
       const page = await app.firstWindow()
       await page.getByRole('button', { name: 'First archive Session', exact: true }).click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@all Preserve the original archive input')
+      await composer.fill('Preserve the original archive input')
       await composer.press('Enter')
       await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
       const before = f.database.conversationRepository.read(f.first)
@@ -171,7 +169,7 @@ test(
         (await fixture.readCodexFacts()).methods.filter((method) => method === 'turn/interrupt'),
       ).toHaveLength(0)
       await expect(
-        page.getByRole('button', { name: 'Stop Codex response', exact: true }),
+        page.getByRole('button', { name: 'Stop Lead response', exact: true }),
       ).toBeVisible()
       await archive.focus()
       await archive.click()
@@ -208,8 +206,12 @@ test(
         .sync()
       expect(receipt?.state).toBe('archived')
       await undo(page, archivedTitle)
-      await expect(page.getByRole('heading', { name: archivedTitle, exact: true })).toBeVisible()
-      await expect(sessionRow.locator('button[data-nav-primary]')).toBeVisible()
+      const restoredSession = sessionRow.locator('button[data-nav-primary]')
+      await expect(restoredSession).toBeVisible()
+      const heading = page.getByRole('heading', { name: archivedTitle, exact: true })
+      await expect(heading).toHaveCount(0)
+      await restoredSession.click()
+      await expect(heading).toBeVisible()
       expect(f.database.conversationRepository.read(f.first).runs.map((item) => item.id)).toEqual([
         run.id,
       ])
@@ -247,18 +249,19 @@ test(
       await expect(results.getByRole('status')).toHaveText('1 archived')
       await page.getByRole('button', { name: 'First archive Session', exact: true }).click()
       const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-      await composer.fill('@all Preserve Project archive output')
+      await composer.fill('Preserve Project archive output')
       await composer.press('Enter')
       await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
       const original = f.database.conversationRepository.read(f.first)
       const run = original.runs[0]!
       const answer = original.messages.find((item) => item.role === 'assistant')!
-      const archive = page.getByRole('button', {
-        name: 'Archive Project Archive Project',
+      const projectActions = page.getByRole('button', {
+        name: 'Project Archive Project actions',
         exact: true,
       })
-      await archive.focus()
-      await archive.click()
+      await projectActions.focus()
+      await projectActions.click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       const confirmation = page.getByRole('dialog', { name: 'Stop and archive?', exact: true })
       await expect(confirmation).toBeVisible()
       await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -266,13 +269,14 @@ test(
       expect(
         (await fixture.readCodexFacts()).methods.filter((method) => method === 'turn/interrupt'),
       ).toHaveLength(0)
-      await archive.focus()
-      await archive.click()
+      await projectActions.focus()
+      await projectActions.click()
+      await page.getByRole('menuitem', { name: 'Archive Project', exact: true }).click()
       await expect(confirmation).toBeVisible()
       await confirmation.getByRole('button', { name: 'Stop and archive', exact: true }).click()
       await expect(results.getByRole('status')).toHaveText('2 archived', { timeout: 25_000 })
       await expect(
-        page.getByRole('button', { name: 'Rename Project Archive Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Archive Project', exact: true }),
       ).toHaveCount(0)
       const stopped = f.database.conversationRepository.read(f.first)
       expect(stopped.runs).toHaveLength(1)
@@ -286,12 +290,12 @@ test(
       ).toBe(true)
       await undo(page, 'Second archive Session')
       await expect(results.getByRole('alert')).toHaveText(
-        'Restore or re-add its Project first, then undo this Session archive.',
+        'Restore or re-add its Project first, then try Undo again.',
       )
       expect(f.database.sessionRepository.find(f.second)?.status).toBe('archived')
       await undo(page, 'Archive Project')
       await expect(
-        page.getByRole('button', { name: 'Rename Project Archive Project', exact: true }),
+        page.getByRole('button', { name: 'Collapse Project Archive Project', exact: true }),
       ).toBeVisible()
       await expect(page.locator(`[data-session-menu="${f.first}"]`)).toBeVisible()
       await expect(page.locator(`[data-session-menu="${f.second}"]`)).toHaveCount(0)

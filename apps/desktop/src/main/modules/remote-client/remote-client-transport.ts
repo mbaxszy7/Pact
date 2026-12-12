@@ -1,0 +1,933 @@
+import { randomUUID } from 'node:crypto'
+
+import type {
+  ConversationPatch,
+  ImageReadInput,
+  ImageReadPart,
+  RemoteAddedHost,
+  RemoteAllowedRpcMethod,
+  RemoteEncryptedAppMessage,
+  RemoteHostConnectionState,
+  RpcResult,
+  RuntimePreparationInvalidatedEvent,
+  SessionCatalogPushEvent,
+} from '@pact/contracts'
+import type {
+  EphemeralX25519KeyPair,
+  RemoteDeviceIdentityMaterial,
+} from '@pact/remote-relay/crypto'
+
+import {
+  appErrorSchema,
+  conversationPageSchema,
+  conversationPatchSchema,
+  imageReadPartSchema,
+  nativeInteractionDetailsSchema,
+  projectCatalogStateSchema,
+  REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
+  REMOTE_HOST_AUTH_MAX_SKEW_MS,
+  REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
+  REMOTE_PROTOCOL_VERSION,
+  REMOTE_RPC_TIMEOUT_MS,
+  remoteEncryptedAppMessageSchema,
+  remoteRelayServerMessageSchema,
+  remoteSessionHandshakeMessageSchema,
+  sessionCatalogPageSchema,
+  validateRemoteRelayUrl,
+} from '@pact/contracts'
+import {
+  computeSessionTranscriptHash,
+  computeX25519SharedSecret,
+  createEphemeralX25519KeyPair,
+  deriveSessionKeys,
+  encodeAndEncryptLogicalMessage,
+  randomNonce32,
+  RemoteAeadChannel,
+  RemoteMessageReassembler,
+  signSessionClientHello,
+  verifyTranscriptSignature,
+} from '@pact/remote-relay/crypto'
+
+import { RemoteImageCache } from './remote-image-cache'
+
+const RECONNECT_BASE_DELAY_MS = 1_000
+const RECONNECT_MAX_DELAY_MS = 30_000
+const PING_INTERVAL_MS = 30_000
+const HANDSHAKE_TIMEOUT_MS = 10_000
+const MAX_PENDING_RPCS = 64
+const MAX_READY_WAITERS = 64
+
+export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'project-file.read.request',
+  'project-image.read.request',
+  'conversation.image.write.request',
+  'conversation.image.read.request',
+  'conversation.input.request',
+  'session-diff.read.request',
+  'session-diff.file-read.request',
+  'working-tree-diff.read.request',
+  'working-tree-diff.file-read.request',
+  'workspace-changes.read.request',
+  'workspace-changes.file-read.request',
+  'skill-document.read.request',
+  'runtime-preparation.get.request',
+])
+
+export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'conversation.send.request',
+  'conversation.retry.request',
+  'session.create.request',
+  'session.fork.request',
+  'session-creation.prepare.request',
+  'session-checkpoints.restore.request',
+  'session-checkpoints.restore-and-fork.request',
+  'worktree-delivery.commit.request',
+  'worktree-delivery.squash-merge.request',
+  'worktree-delivery.undo-merge.request',
+  'workspace-changes.undo.request',
+  'collaboration.action.request',
+  'side-chat.sync-main.request',
+])
+
+/**
+ * Complete set of state-mutating remote RPCs.
+ * Once handed to the wire (`sentOverWire === true`), ANY disconnect, dispose, timeout, or invalid
+ * response MUST settle as `UNCERTAIN` so callers verify durable state rather than assuming non-delivery.
+ */
+export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'project-catalog.rename.request',
+  'session-group.create.request',
+  'session-group.update.request',
+  'session-group.move.request',
+  'session-group.dissolve.request',
+  'session-group.set.request',
+  'session.create.request',
+  'session.rename.request',
+  'session.mark-read.request',
+  'session.archive.request',
+  'session.restore.request',
+  'session-sidebar-hidden.set.request',
+  'session-pin.set.request',
+  'session-settings.save.request',
+  'session-permission.save.request',
+  'session-speed.save.request',
+  'session.fork.request',
+  'conversation.send.request',
+  'conversation.input.request',
+  'conversation.image.write.request',
+  'conversation.stop.request',
+  'conversation.retry.request',
+  'conversation.breaker.respond.request',
+  'conversation.queue.steer.request',
+  'conversation.queue.return.request',
+  'conversation.queue.remove.request',
+  'conversation.queue.resume.request',
+  'conversation.queue.enabled.request',
+  'conversation.resolve-lead-handoff.request',
+  'collaboration.action.request',
+  'delegation.respond.request',
+  'delegation.policy.revoke.request',
+  'native-permission.respond.request',
+  'native-input.respond.request',
+  'native-input.opened.request',
+  'native-context.rebuild.request',
+  'comment-draft.save.request',
+  'comment-draft.remove.request',
+  'side-chat.create.request',
+  'side-chat.discard-empty.request',
+  'side-chat.sync-main.request',
+  'workspace-changes.undo.request',
+  'session-checkpoints.restore.request',
+  'session-checkpoints.restore-and-fork.request',
+  'session-worktree.bind.request',
+  'session-worktree.recreate.request',
+  'worktree-delivery.commit.request',
+  'worktree-delivery.squash-merge.request',
+  'worktree-delivery.undo-merge.request',
+])
+
+type ResponseValidator = {
+  safeParse: (value: unknown) => { success: true; data: unknown } | { success: false }
+}
+
+const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
+  'native-input.read.request': nativeInteractionDetailsSchema,
+  'conversation.image.read.request': imageReadPartSchema,
+  'conversation.get.request': conversationPageSchema,
+  'project-catalog.get.request': projectCatalogStateSchema,
+  'session-catalog.get.request': sessionCatalogPageSchema,
+  ...Object.fromEntries(
+    REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
+  ),
+}
+
+function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
+  if (REMOTE_SEND_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.send
+  if (REMOTE_MEDIA_TIMEOUT_METHODS.has(method)) return REMOTE_RPC_TIMEOUT_MS.media
+  return REMOTE_RPC_TIMEOUT_MS.read
+}
+
+function openRelayWebSocket(url: string, token?: string): WebSocket {
+  const args: unknown[] = token ? [url, { headers: { Authorization: `Bearer ${token}` } }] : [url]
+  const ws: unknown = Reflect.construct(globalThis.WebSocket, args)
+  if (!(ws instanceof globalThis.WebSocket)) {
+    throw new Error('WebSocket transport is unavailable.')
+  }
+  return ws
+}
+
+interface PendingRemoteRpc {
+  readonly requestId: string
+  readonly method: RemoteAllowedRpcMethod
+  readonly sentOverWire: boolean
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly resolve: (result: RpcResult<unknown>) => void
+}
+
+export interface RemoteClientTransportOptions {
+  readonly host: RemoteAddedHost
+  readonly relayUrl: string
+  readonly relayToken?: string | undefined
+  readonly clientIdentity: RemoteDeviceIdentityMaterial
+  readonly onStateChange: (state: RemoteHostConnectionState, latencyMs?: number) => void
+  readonly onConnected?: (() => void) | undefined
+  readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
+  readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  readonly onRuntimePreparationInvalidated?:
+    | ((event: RuntimePreparationInvalidatedEvent) => void)
+    | undefined
+}
+
+/**
+ * Single active remote host E2EE WSS client transport.
+ * Performs mutual Ed25519 + ephemeral X25519 session handshake (with strict `relayOrigin`,
+ * timestamp skew, and 10s handshake deadline), AES-256-GCM AEAD framing with anti-replay /
+ * anti-reflection, bounded queues & single monotonic RPC deadlines, unified `UNCERTAIN`
+ * settlement for in-flight mutations, 128 MiB generation-scoped image prefetch cache, and
+ * exponential backoff reconnect (stopping cleanly on explicit Host disconnect `4003`).
+ */
+export class RemoteClientTransport {
+  readonly host: RemoteAddedHost
+  private readonly relayUrl: string
+  private readonly expectedRelayOrigin: string | undefined
+  private readonly relayToken: string | undefined
+  private readonly clientIdentity: RemoteDeviceIdentityMaterial
+  private readonly onStateChange: (state: RemoteHostConnectionState, latencyMs?: number) => void
+  private readonly onConnected: (() => void) | undefined
+  private readonly onConversationPatch: (patch: ConversationPatch, progress: boolean) => void
+  private readonly onSessionCatalogPush: (event: SessionCatalogPushEvent) => void
+  private readonly onRuntimePreparationInvalidated:
+    | ((event: RuntimePreparationInvalidatedEvent) => void)
+    | undefined
+
+  readonly imageCache = new RemoteImageCache()
+  private ws: WebSocket | undefined
+  private state: RemoteHostConnectionState = 'connecting'
+  private latencyMs: number | undefined
+  private channel: RemoteAeadChannel | undefined
+  private reassembler = new RemoteMessageReassembler()
+  private nextStreamId = 1
+
+  private pendingHandshake:
+    | {
+        readonly relayOrigin: string
+        readonly clientEphemeral: EphemeralX25519KeyPair
+        readonly clientNonce: string
+        readonly clientTimestampMs: number
+      }
+    | undefined
+
+  private readonly pendingRpcs = new Map<string, PendingRemoteRpc>()
+  private readonly readyWaiters = new Set<(ok: boolean) => void>()
+  private handshakeTimer: ReturnType<typeof setTimeout> | undefined
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  private pingTimer: ReturnType<typeof setInterval> | undefined
+  private reconnectAttempt = 0
+  private haltReconnect = false
+  private pendingCloseState: RemoteHostConnectionState | undefined
+  private disposed = false
+
+  constructor(options: RemoteClientTransportOptions) {
+    this.host = options.host
+    this.relayUrl = options.relayUrl
+    const validated = validateRemoteRelayUrl(options.relayUrl)
+    this.expectedRelayOrigin = validated.ok ? validated.value.relayOrigin : undefined
+    this.relayToken = options.relayToken
+    this.clientIdentity = options.clientIdentity
+    this.onStateChange = options.onStateChange
+    this.onConnected = options.onConnected
+    this.onConversationPatch = options.onConversationPatch
+    this.onSessionCatalogPush = options.onSessionCatalogPush
+    this.onRuntimePreparationInvalidated = options.onRuntimePreparationInvalidated
+    this.connect()
+  }
+
+  getState(): RemoteHostConnectionState {
+    return this.state
+  }
+
+  getLatencyMs(): number | undefined {
+    return this.latencyMs
+  }
+
+  async waitUntilConnected(timeoutMs: number = 10_000): Promise<boolean> {
+    if (this.disposed || this.haltReconnect) return false
+    if (this.state === 'connected' && this.channel) return true
+    if (timeoutMs <= 0 || this.readyWaiters.size >= MAX_READY_WAITERS) return false
+    return new Promise<boolean>((resolve) => {
+      const done = (ok: boolean): void => {
+        clearTimeout(timer)
+        this.readyWaiters.delete(done)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => done(false), timeoutMs)
+      timer.unref()
+      this.readyWaiters.add(done)
+    })
+  }
+
+  /**
+   * Reads a conversation image part, transparently serving subsequent 32 KiB slices of
+   * `original` images from Client Main RAM populated by Host's 256 KiB streaming prefetch.
+   */
+  async readConversationImage(input: ImageReadInput): Promise<RpcResult<ImageReadPart>> {
+    if (input.variant === 'original' && input.offset > 0) {
+      if (this.state === 'connected' && this.channel) {
+        const cached = await this.imageCache.readSlice({
+          hostId: this.host.hostId,
+          sessionId: input.sessionId,
+          imageId: input.imageId,
+          variant: input.variant,
+          offset: input.offset,
+        })
+        if (cached) return { ok: true, value: cached }
+      }
+    }
+
+    const cacheGen = this.imageCache.getGeneration()
+    const res = await this.call('conversation.image.read.request', { input })
+    if (!res.ok) return res
+    const parsed = imageReadPartSchema.safeParse(res.value)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Invalid remote image response.' },
+      }
+    }
+    if (input.offset === 0 && input.variant === 'original' && !this.disposed) {
+      this.imageCache.admitFirstPart(
+        this.host.hostId,
+        input.sessionId,
+        'original',
+        parsed.data,
+        cacheGen,
+      )
+    }
+    return { ok: true, value: parsed.data }
+  }
+
+  async call(
+    method: RemoteAllowedRpcMethod,
+    payload?: Record<string, unknown>,
+    explicitTimeoutMs?: number,
+  ): Promise<RpcResult<unknown>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host disconnected before request was sent.',
+        },
+      }
+    }
+
+    if (this.pendingRpcs.size >= MAX_PENDING_RPCS) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Too many concurrent remote requests in flight.',
+        },
+      }
+    }
+
+    const totalTimeoutMs = Math.max(
+      1,
+      explicitTimeoutMs !== undefined
+        ? Math.min(explicitTimeoutMs, timeoutForRemoteMethod(method))
+        : timeoutForRemoteMethod(method),
+    )
+    const deadlineAt = Date.now() + totalTimeoutMs
+
+    if (this.state !== 'connected' || !this.channel) {
+      const waitBudget = Math.min(8_000, Math.max(0, deadlineAt - Date.now()))
+      const ready = await this.waitUntilConnected(waitBudget)
+      if (!ready || this.disposed || !this.channel) {
+        return {
+          ok: false,
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: 'Remote host is currently offline or reconnecting.',
+          },
+        }
+      }
+    }
+
+    const remainingMs = deadlineAt - Date.now()
+    if (remainingMs <= 0) {
+      return {
+        ok: false,
+        error: {
+          code: 'TIMEOUT',
+          message: `Remote request timed out before sending (${method}).`,
+        },
+      }
+    }
+
+    if (this.pendingRpcs.size >= MAX_PENDING_RPCS) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Too many concurrent remote requests in flight.',
+        },
+      }
+    }
+
+    const requestId = randomUUID()
+    const sent = this.sendEncrypted({
+      kind: 'rpc.request',
+      requestId,
+      method,
+      ...(payload ? { payload } : {}),
+    })
+    if (!sent) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host disconnected or outbound buffer saturated before request was sent.',
+        },
+      }
+    }
+
+    return new Promise<RpcResult<unknown>>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(requestId)
+        const isMutation = REMOTE_MUTATION_METHODS.has(method)
+        resolve({
+          ok: false,
+          error: {
+            code: isMutation ? 'UNCERTAIN' : 'TIMEOUT',
+            message: isMutation
+              ? `Remote request timed out after sending (${method}); status uncertain.`
+              : `Remote request timed out (${method}).`,
+          },
+        })
+      }, remainingMs)
+      timer.unref()
+
+      this.pendingRpcs.set(requestId, {
+        requestId,
+        method,
+        sentOverWire: true,
+        timer,
+        resolve,
+      })
+    })
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.clearHandshakeTimer()
+    this.clearReconnectTimer()
+    this.stopPingLoop()
+    const ws = this.ws
+    this.ws = undefined
+    this.channel = undefined
+    this.pendingHandshake = undefined
+    this.reassembler.clear()
+    this.imageCache.clear()
+    this.rejectAllPending()
+    this.notifyReadyWaiters(false)
+    if (ws) {
+      try {
+        ws.close(1000, 'Client disconnected')
+      } catch {
+        // ignore
+      }
+    }
+    this.setState('disconnected')
+  }
+
+  private connect(): void {
+    if (this.disposed || this.haltReconnect) return
+    if (!this.expectedRelayOrigin) {
+      this.haltReconnect = true
+      this.setState('error')
+      this.notifyReadyWaiters(false)
+      return
+    }
+    this.clearReconnectTimer()
+    this.clearHandshakeTimer()
+    this.stopPingLoop()
+    this.channel = undefined
+    this.pendingHandshake = undefined
+    this.pendingCloseState = undefined
+    this.reassembler.clear()
+    this.setState(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
+
+    let ws: WebSocket
+    try {
+      ws = openRelayWebSocket(this.relayUrl, this.relayToken)
+    } catch {
+      this.scheduleReconnect()
+      return
+    }
+    this.ws = ws
+
+    // Enforce bounded per-socket handshake deadline so hung connecting sockets cannot stall reuse forever.
+    this.handshakeTimer = setTimeout(() => {
+      if (this.ws === ws && !this.channel) {
+        try {
+          ws.close(1000, 'Handshake timeout')
+        } catch {
+          // ignore
+        }
+      }
+    }, HANDSHAKE_TIMEOUT_MS)
+    this.handshakeTimer.unref()
+
+    ws.addEventListener('message', (event) => {
+      if (this.ws !== ws) return
+      this.handleRelayMessage(String(event.data))
+    })
+
+    ws.addEventListener('close', (event) => {
+      if (this.ws !== ws) return
+      this.ws = undefined
+      this.channel = undefined
+      this.pendingHandshake = undefined
+      this.clearHandshakeTimer()
+      this.stopPingLoop()
+      this.reassembler.clear()
+      this.imageCache.clear()
+      this.rejectAllPending()
+      const closeState = this.pendingCloseState
+      this.pendingCloseState = undefined
+      if (event.code === 4029 || event.code === 4003) {
+        this.haltReconnect = true
+      }
+      if (!this.disposed) {
+        const nextState: RemoteHostConnectionState =
+          event.code === 4003
+            ? 'disconnected'
+            : event.code === 4029 || this.haltReconnect
+              ? 'error'
+              : (closeState ?? 'reconnecting')
+        this.setState(nextState)
+        if (this.haltReconnect || closeState === 'offline') {
+          this.notifyReadyWaiters(false)
+        }
+        if (!this.haltReconnect) {
+          this.scheduleReconnect()
+        }
+      }
+    })
+
+    ws.addEventListener('error', () => {
+      // close handler performs cleanup & backoff reconnect
+    })
+  }
+
+  private handleRelayMessage(text: string): void {
+    let raw: unknown
+    try {
+      raw = JSON.parse(text)
+    } catch {
+      return
+    }
+    const parsed = remoteRelayServerMessageSchema.safeParse(raw)
+    if (!parsed.success) return
+    const msg = parsed.data
+
+    if (msg.type === 'relay.challenge') {
+      if (!this.expectedRelayOrigin || msg.relayOrigin !== this.expectedRelayOrigin) {
+        this.haltReconnect = true
+        this.pendingCloseState = 'error'
+        this.setState('error')
+        this.notifyReadyWaiters(false)
+        this.ws?.close()
+        return
+      }
+      const clientEphemeral = createEphemeralX25519KeyPair()
+      const clientNonce = randomNonce32()
+      const clientTimestampMs = Date.now()
+      const clientSignature = signSessionClientHello(this.clientIdentity.ed25519PrivateKeyDer, {
+        relayOrigin: msg.relayOrigin,
+        hostId: this.host.hostId,
+        clientId: this.clientIdentity.deviceId,
+        clientEphemeralPublicKey: clientEphemeral.publicKey,
+        clientNonce,
+        timestampMs: clientTimestampMs,
+      })
+      this.pendingHandshake = {
+        relayOrigin: msg.relayOrigin,
+        clientEphemeral,
+        clientNonce,
+        clientTimestampMs,
+      }
+      this.sendRaw({
+        type: 'relay.client_connect',
+        hostId: this.host.hostId,
+        clientId: this.clientIdentity.deviceId,
+        payload: JSON.stringify({
+          kind: 'session.client_hello',
+          version: REMOTE_PROTOCOL_VERSION,
+          hostId: this.host.hostId,
+          clientId: this.clientIdentity.deviceId,
+          clientEphemeralPublicKey: clientEphemeral.publicKey,
+          clientNonce,
+          timestampMs: clientTimestampMs,
+          clientSignature,
+        }),
+      })
+      return
+    }
+
+    if (msg.type === 'relay.error') {
+      if (msg.code === 'HOST_OFFLINE') {
+        this.pendingCloseState = 'offline'
+        this.setState('offline')
+      } else if (
+        msg.code === 'UNAUTHORIZED' ||
+        msg.code === 'HOST_NOT_ALLOWED' ||
+        msg.code === 'MONTHLY_LIMIT_EXCEEDED'
+      ) {
+        this.haltReconnect = true
+        this.pendingCloseState = 'error'
+        this.setState('error')
+      }
+      this.notifyReadyWaiters(false)
+      this.ws?.close()
+      return
+    }
+
+    if (msg.type === 'relay.peer_disconnected') {
+      this.ws?.close()
+      return
+    }
+
+    if (msg.type !== 'relay.frame' || msg.peerId !== this.host.hostId) return
+
+    // Phase 1: Expect plaintext JSON `session.host_hello` before AEAD channel begins
+    if (!this.channel) {
+      this.completeHandshake(msg.payload)
+      return
+    }
+
+    // Phase 2: Encrypted AEAD frames
+    let decrypted: { readonly plaintext: Buffer; readonly flags: number }
+    try {
+      decrypted = this.channel.decryptFrame(Buffer.from(msg.payload, 'base64'))
+    } catch {
+      this.ws?.close()
+      return
+    }
+
+    let logicalBytes: Buffer | undefined
+    try {
+      logicalBytes = this.reassembler.admit(decrypted)
+    } catch {
+      this.ws?.close()
+      return
+    }
+    if (!logicalBytes) return
+
+    let appRaw: unknown
+    try {
+      appRaw = JSON.parse(logicalBytes.toString('utf8'))
+    } catch {
+      return
+    }
+    const appChecked = remoteEncryptedAppMessageSchema.safeParse(appRaw)
+    if (!appChecked.success) return
+    this.handleEncryptedAppMessage(appChecked.data)
+  }
+
+  private completeHandshake(payloadText: string): void {
+    const hs = this.pendingHandshake
+    if (!hs) {
+      this.ws?.close()
+      return
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(payloadText)
+    } catch {
+      this.ws?.close()
+      return
+    }
+    const parsed = remoteSessionHandshakeMessageSchema.safeParse(raw)
+    if (!parsed.success || parsed.data.kind !== 'session.host_hello') {
+      this.ws?.close()
+      return
+    }
+    const hostHello = parsed.data
+    if (
+      hostHello.hostId !== this.host.hostId ||
+      hostHello.clientId !== this.clientIdentity.deviceId ||
+      Math.abs(Date.now() - hostHello.timestampMs) > REMOTE_HOST_AUTH_MAX_SKEW_MS
+    ) {
+      this.ws?.close()
+      return
+    }
+
+    const transcriptHash = computeSessionTranscriptHash({
+      relayOrigin: hs.relayOrigin,
+      hostId: this.host.hostId,
+      clientId: this.clientIdentity.deviceId,
+      hostEphemeralPublicKey: hostHello.hostEphemeralPublicKey,
+      clientEphemeralPublicKey: hs.clientEphemeral.publicKey,
+      hostNonce: hostHello.hostNonce,
+      clientNonce: hs.clientNonce,
+      clientTimestampMs: hs.clientTimestampMs,
+      hostTimestampMs: hostHello.timestampMs,
+    })
+
+    if (
+      !verifyTranscriptSignature(
+        this.host.ed25519PublicKey,
+        'pact-session-host-v1',
+        transcriptHash,
+        hostHello.hostSignature,
+      )
+    ) {
+      this.ws?.close()
+      return
+    }
+
+    let sharedSecret: Buffer
+    try {
+      sharedSecret = computeX25519SharedSecret(
+        hs.clientEphemeral.privateKeyDer,
+        hostHello.hostEphemeralPublicKey,
+      )
+    } catch {
+      this.ws?.close()
+      return
+    }
+
+    const keys = deriveSessionKeys(sharedSecret, transcriptHash)
+    this.clearHandshakeTimer()
+    this.channel = new RemoteAeadChannel('client', keys)
+    this.pendingHandshake = undefined
+    this.reconnectAttempt = 0
+    this.setState('connected')
+    this.notifyReadyWaiters(true)
+    this.startPingLoop()
+    this.onConnected?.()
+  }
+
+  private handleEncryptedAppMessage(msg: RemoteEncryptedAppMessage): void {
+    if (msg.kind === 'rpc.response') {
+      const pending = this.pendingRpcs.get(msg.requestId)
+      if (!pending) return
+      this.pendingRpcs.delete(msg.requestId)
+      clearTimeout(pending.timer)
+      if (msg.ok) {
+        const validator = RESPONSE_VALIDATORS[pending.method]
+        const missingValue = msg.value === undefined
+        const parsed = validator && !missingValue ? validator.safeParse(msg.value) : undefined
+        if (missingValue || (parsed && !parsed.success)) {
+          const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
+          pending.resolve({
+            ok: false,
+            error: {
+              code: isMutation ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE',
+              message: `Remote host returned an invalid response for ${pending.method}.`,
+            },
+          })
+          return
+        }
+        pending.resolve({ ok: true, value: parsed ? parsed.data : msg.value })
+      } else {
+        const parsedCode = appErrorSchema.shape.code.safeParse(msg.error?.code)
+        const rawCode = parsedCode.success ? parsedCode.data : 'RUNTIME_UNAVAILABLE'
+        const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
+        pending.resolve({
+          ok: false,
+          error: {
+            code: isMutation && rawCode === 'RUNTIME_UNAVAILABLE' ? 'UNCERTAIN' : rawCode,
+            message: msg.error?.message ?? 'Remote request failed.',
+          },
+        })
+      }
+      return
+    }
+
+    if (msg.kind === 'push.conversation_patch') {
+      this.onConversationPatch(msg.patch, msg.progress ?? false)
+      return
+    }
+
+    if (msg.kind === 'push.conversation_patch_batch') {
+      for (const item of msg.items) {
+        this.onConversationPatch(item.patch, item.progress)
+      }
+      return
+    }
+
+    if (msg.kind === 'push.session_catalog') {
+      this.onSessionCatalogPush(msg.event)
+      return
+    }
+
+    if (msg.kind === 'push.runtime_preparation_invalidated') {
+      this.onRuntimePreparationInvalidated?.(msg.event)
+      return
+    }
+
+    if (msg.kind === 'push.image_prefetch_chunk') {
+      this.imageCache.admitPrefetchChunk({
+        hostId: this.host.hostId,
+        sessionId: msg.sessionId,
+        imageId: msg.imageId,
+        variant: msg.variant,
+        offset: msg.offset,
+        totalBytes: msg.totalBytes,
+        mimeType: msg.mimeType,
+        chunkBase64: msg.chunkBase64,
+        done: msg.done,
+      })
+      return
+    }
+
+    if (msg.kind === 'session.pong') {
+      const rtt = Math.max(0, Math.min(60_000, Date.now() - msg.sentAtMs))
+      this.latencyMs = rtt
+      this.onStateChange(this.state, this.latencyMs)
+    }
+  }
+
+  private sendRaw(payload: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false
+    try {
+      this.ws.send(JSON.stringify(payload))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private sendEncrypted(msg: RemoteEncryptedAppMessage): boolean {
+    if (!this.channel || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false
+    if ((this.ws.bufferedAmount ?? 0) >= REMOTE_OUTBOUND_BUFFER_MAX_BYTES) {
+      return false
+    }
+    let frames: Buffer[]
+    try {
+      const encoded = Buffer.from(JSON.stringify(msg), 'utf8')
+      const streamId = this.nextStreamId
+      this.nextStreamId = (this.nextStreamId + 1) >>> 0 || 1
+      frames = encodeAndEncryptLogicalMessage(this.channel, encoded, streamId)
+    } catch {
+      this.ws.close()
+      return false
+    }
+    for (const frame of frames) {
+      if (
+        !this.sendRaw({
+          type: 'relay.frame',
+          peerId: this.host.hostId,
+          payload: frame.toString('base64'),
+        })
+      ) {
+        // AEAD sequence counter has already advanced; force channel reset to avoid seq desync.
+        try {
+          this.ws?.close()
+        } catch {
+          // ignore
+        }
+        return false
+      }
+    }
+    return true
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop()
+    this.sendEncrypted({ kind: 'session.ping', sentAtMs: Date.now() })
+    this.pingTimer = setInterval(() => {
+      if (this.state === 'connected') {
+        this.sendEncrypted({ kind: 'session.ping', sentAtMs: Date.now() })
+      }
+    }, PING_INTERVAL_MS)
+    this.pingTimer.unref()
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer)
+      this.pingTimer = undefined
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer)
+      this.handshakeTimer = undefined
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.haltReconnect || this.reconnectTimer) return
+    const delay = Math.min(
+      RECONNECT_MAX_DELAY_MS,
+      RECONNECT_BASE_DELAY_MS * 2 ** Math.min(this.reconnectAttempt, 5),
+    )
+    this.reconnectAttempt += 1
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined
+      this.connect()
+    }, delay)
+    this.reconnectTimer.unref()
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+    }
+  }
+
+  private rejectAllPending(): void {
+    for (const pending of this.pendingRpcs.values()) {
+      clearTimeout(pending.timer)
+      const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
+      const uncertain = pending.sentOverWire && isMutation
+      pending.resolve({
+        ok: false,
+        error: {
+          code: uncertain ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE',
+          message: uncertain
+            ? 'Remote connection interrupted after sending write request; status uncertain.'
+            : 'Remote host disconnected before response completed.',
+        },
+      })
+    }
+    this.pendingRpcs.clear()
+  }
+
+  private notifyReadyWaiters(ok: boolean): void {
+    for (const waiter of Array.from(this.readyWaiters)) {
+      waiter(ok)
+    }
+  }
+
+  private setState(next: RemoteHostConnectionState): void {
+    if (this.state === next) return
+    this.state = next
+    this.onStateChange(next, this.latencyMs)
+  }
+}

@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest'
 
+import { defaultBuiltInSessionAdvisorRole, parseComposerCommandPrefix } from '@pact/contracts'
+
 import {
   composerHasContent,
   composerListCommand,
+  composerPactCommand,
   editComposerDocument,
+  extractBtwSideChatDraft,
+  extractComposerFileMentions,
+  extractMainSyncDraft,
+  formatWorkspaceFileMentionToken,
   indexComposerLists,
+  normalizeWorkspaceFilePath,
   releaseComposerRoute,
   resolveComposerRoute,
+  wholeComposerAtoms,
   type ComposerDocument,
 } from './composer-document'
 
@@ -20,6 +29,43 @@ function command(
   if (!result) throw new Error('Expected an owned list transaction')
   return result
 }
+
+describe('Pact command projection ranges', () => {
+  it.each(['plan', 'review'])('projects completed /%s without native metadata', (name) => {
+    expect(composerPactCommand(document(`  /${name} task`))).toEqual({
+      kind: 'pact',
+      name,
+      start: 2,
+      end: 3 + name.length,
+    })
+    expect(composerPactCommand(document(`/${name}`))).toBeUndefined()
+    expect(composerPactCommand(document(`body /${name} task`))).toBeUndefined()
+    expect(composerPactCommand(document(`@codex /${name} task`))).toBeUndefined()
+  })
+
+  it('keeps explicit native names and conflicting command syntax as their original facts', () => {
+    expect(
+      composerPactCommand({
+        text: '/plan task',
+        skills: [
+          {
+            id: 'a'.repeat(64),
+            agentId: 'codex',
+            name: 'plan',
+            start: 0,
+            end: 5,
+          },
+        ],
+      }),
+    ).toBeUndefined()
+    for (const text of ['/plan /build task', '/native /plan task', '`/plan` task'])
+      expect(composerPactCommand(document(text))).toBeUndefined()
+    expect(wholeComposerAtoms(document('/plan task'), { start: 4, end: 5 })).toEqual({
+      start: 0,
+      end: 5,
+    })
+  })
+})
 
 describe('canonical list editing', () => {
   it('keeps an arbitrary start and renumbers an inserted middle item', () => {
@@ -110,20 +156,26 @@ describe('canonical list editing', () => {
 })
 
 describe('routing current and returned drafts', () => {
-  it('uses current explicit syntax on a new Send of returned input', () => {
+  it('uses current explicit role syntax on a new Send of returned input', () => {
+    const advisor = defaultBuiltInSessionAdvisorRole('claude')
     expect(
       resolveComposerRoute(
         {
-          ...document('/check @claude task'),
+          ...document('/check @advisor task'),
           route: { type: 'primary', agentId: 'codex' },
           returnedInputOperationId: '094bfd68-9cc5-44b2-b26e-b5da8569d6d7',
         },
         'codex',
+        { roles: [advisor] },
       ),
     ).toEqual({
-      route: { type: 'agent', agentId: 'claude' },
+      route: {
+        type: 'role',
+        roleSlug: 'advisor',
+        agentId: 'claude',
+      },
       targets: ['claude'],
-      sendRoute: { type: 'agent', agentId: 'claude' },
+      sendRoute: undefined,
     })
   })
 
@@ -140,5 +192,157 @@ describe('routing current and returned drafts', () => {
         'claude',
       ).targets,
     ).toEqual(['claude'])
+  })
+
+  it('extracts /btw and @Main drafts with shifted skill offsets and allows @Main only in side chats', () => {
+    expect(composerPactCommand(document('/btw quick question'))).toEqual({
+      kind: 'pact',
+      name: 'btw',
+      start: 0,
+      end: 4,
+    })
+    expect(composerPactCommand(document('/btw'))).toBeUndefined()
+
+    const btwDraft = extractBtwSideChatDraft({
+      text: '/btw /audit check auth',
+      skills: [{ id: 'a'.repeat(64), agentId: 'claude', name: 'audit', start: 5, end: 11 }],
+    })
+    expect(btwDraft).toEqual({
+      text: '/audit check auth',
+      skills: [{ id: 'a'.repeat(64), agentId: 'claude', name: 'audit', start: 0, end: 6 }],
+      returnedInputOperationId: undefined,
+      mention: undefined,
+      route: undefined,
+    })
+
+    expect(resolveComposerRoute(document('@Main takeaway'), 'codex').route).toEqual({
+      type: 'primary',
+    })
+    expect(
+      resolveComposerRoute(document('@Main takeaway'), 'codex', { allowMainRoute: true }),
+    ).toEqual({
+      route: { type: 'main' },
+      targets: ['codex'],
+      sendRoute: undefined,
+    })
+
+    const mainSync = extractMainSyncDraft({
+      text: '@Main /lint fix warnings',
+      skills: [{ id: 'b'.repeat(64), agentId: 'claude', name: 'lint', start: 6, end: 11 }],
+      mention: { route: { type: 'main' }, token: '@Main', start: 0, end: 5 },
+    })
+    expect(mainSync).toEqual({
+      text: '/lint fix warnings',
+      skills: [{ id: 'b'.repeat(64), agentId: 'claude', name: 'lint', start: 0, end: 5 }],
+      returnedInputOperationId: undefined,
+      mention: undefined,
+      route: { type: 'main' },
+    })
+  })
+
+  it('resolves @advisor backed by agy and /btw @advisor /skill handoff cleanly', () => {
+    const agyAdvisor = defaultBuiltInSessionAdvisorRole('agy')
+    expect(
+      resolveComposerRoute(document('@advisor inspect trajectory'), 'claude', {
+        roles: [agyAdvisor],
+      }),
+    ).toEqual({
+      route: {
+        type: 'role',
+        roleSlug: 'advisor',
+        agentId: 'agy',
+      },
+      targets: ['agy'],
+      sendRoute: undefined,
+    })
+
+    const roleRoute = {
+      type: 'role' as const,
+      roleSlug: 'advisor',
+      agentId: 'agy' as const,
+    }
+    const btwAgy = extractBtwSideChatDraft({
+      text: '/btw @advisor /trace check latency',
+      mention: { route: roleRoute, token: '@advisor', start: 5, end: 13 },
+      route: roleRoute,
+      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 14, end: 20 }],
+    })
+    expect(btwAgy).toEqual({
+      text: '@advisor /trace check latency',
+      mention: { route: roleRoute, token: '@advisor', start: 0, end: 8 },
+      route: undefined,
+      skills: [{ id: 'c'.repeat(64), agentId: 'agy', name: 'trace', start: 9, end: 15 }],
+      returnedInputOperationId: undefined,
+    })
+  })
+})
+
+describe('workspace file mentions', () => {
+  it('formats root extensionless files with @./ prefix so they never collide with @role routing', () => {
+    expect(normalizeWorkspaceFilePath('.\\src\\auth\\token-store.ts')).toBe(
+      'src/auth/token-store.ts',
+    )
+    expect(formatWorkspaceFileMentionToken('Makefile')).toBe('@./Makefile')
+    expect(formatWorkspaceFileMentionToken('./Dockerfile')).toBe('@./Dockerfile')
+    expect(formatWorkspaceFileMentionToken('src/auth/token-store.ts')).toBe(
+      '@src/auth/token-store.ts',
+    )
+    expect(formatWorkspaceFileMentionToken('.gitignore')).toBe('@.gitignore')
+
+    const text = '@./Makefile check build targets'
+    expect(parseComposerCommandPrefix(text, []).roleSlug).toBeUndefined()
+    expect(resolveComposerRoute(document(text), 'codex').route).toEqual({ type: 'primary' })
+  })
+
+  it('extracts plausible workspace paths across trailing-space and message modes while rejecting non-files', () => {
+    const sample =
+      '@./Makefile @./Makefile. @.gitignore @.github/workflows/ci.yml @src/auth/token-store.ts @. @.. @../etc/passwd foo@bar.com @pact/contracts @advisor'
+
+    expect(
+      extractComposerFileMentions(sample, { requireTrailingSpace: true }).map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+      })),
+    ).toEqual([
+      { path: './Makefile', name: 'Makefile' },
+      { path: '.gitignore', name: '.gitignore' },
+      { path: '.github/workflows/ci.yml', name: 'ci.yml' },
+      { path: 'src/auth/token-store.ts', name: 'token-store.ts' },
+    ])
+
+    expect(
+      extractComposerFileMentions(sample, { requireTrailingSpace: false }).map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+      })),
+    ).toEqual([
+      { path: './Makefile', name: 'Makefile' },
+      { path: './Makefile', name: 'Makefile' },
+      { path: '.gitignore', name: '.gitignore' },
+      { path: '.github/workflows/ci.yml', name: 'ci.yml' },
+      { path: 'src/auth/token-store.ts', name: 'token-store.ts' },
+    ])
+
+    expect(
+      wholeComposerAtoms(document('Inspect @src/auth/token-store.ts now'), { start: 12, end: 15 }),
+    ).toEqual({
+      start: 8,
+      end: 32,
+    })
+  })
+
+  it('preserves numbered lines inside nested triple-backtick fences wrapped by a four-backtick fence', () => {
+    const wrapped = [
+      'Terminal `Test` (exit 1):',
+      '````text',
+      '```',
+      '1. expected',
+      '9. actual',
+      '```',
+      '````',
+    ].join('\n')
+    const edited = editComposerDocument(document(''), { start: 0, end: 0, text: wrapped })
+    expect(edited.document.text).toBe(wrapped)
+    expect(indexComposerLists(wrapped).groups).toEqual([])
   })
 })

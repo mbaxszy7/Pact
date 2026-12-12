@@ -1,0 +1,992 @@
+import {
+  ChevronDown,
+  Folder,
+  GitBranch,
+  LoaderCircle,
+  Maximize2,
+  Minimize2,
+  Plus,
+  SquareTerminal,
+  Wrench,
+  X,
+} from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+
+import type { I18nRuntime } from '@pact/i18n'
+
+import {
+  MAX_TERMINALS_PER_PROJECT,
+  type ProjectScript,
+  type TerminalSummary,
+} from '@pact/contracts'
+
+import { useI18n } from '../../i18n/LocaleProvider'
+import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
+import { ProjectScriptsSplitButton } from './ProjectScriptsControl'
+import {
+  attachTerminalViewToSlot,
+  detachTerminalView,
+  fitAndResizeTerminalView,
+  focusTerminalView,
+} from './terminal-view-cache'
+import {
+  clampTerminalHeight,
+  DEFAULT_TERMINAL_HEIGHT,
+  MIN_TERMINAL_HEIGHT,
+  TERMINAL_SEPARATOR_GAP,
+  type PendingCloseConfirmation,
+  type ProjectTerminalUiState,
+  type TerminalScriptRunInfo,
+} from './useWorkspaceTerminals'
+
+interface TerminalPanelProps {
+  projectId: string
+  active: boolean
+  platform?: string | undefined
+  workspaceContainerRef: React.RefObject<HTMLDivElement | null>
+  terminals: TerminalSummary[]
+  uiState: ProjectTerminalUiState
+  busy: boolean
+  error?: string | undefined
+  inputError?: string | undefined
+  pendingClose?: PendingCloseConfirmation | undefined
+  onSelectTab: (terminalId: string) => void
+  onCreateTab: () => void
+  onCreateMainTab?: (() => void) | undefined
+  activeWorktreeBranch?: string | undefined
+  onRequestCloseTab: (terminalId: string) => void
+  onConfirmCloseTab: () => void
+  onCancelCloseTab: () => void
+  onToggleMaximize: () => void
+  onCollapse: () => void
+  onHeightChange: (height: number) => void
+  onInputError: (terminalId: string, message: string | undefined) => void
+  onManualInput?: ((terminalId: string) => void) | undefined
+  nativePresentationSuspended?: boolean | undefined
+  scripts?: readonly ProjectScript[] | undefined
+  primaryScript?: ProjectScript | undefined
+  runningScriptId?: string | undefined
+  onRunScript?: ((script: ProjectScript) => void) | undefined
+  onOpenManageScripts?: (() => void) | undefined
+  activeScriptRun?: TerminalScriptRunInfo | undefined
+  onFixError?: ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void) | undefined
+  onAttachContext?: ((terminal: TerminalSummary) => void) | undefined
+  fixingError?: boolean | undefined
+}
+
+function prefersReducedMotion(): boolean {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+}
+
+function resolveTerminalTitle(
+  tab: Pick<TerminalSummary, 'title' | 'defaultTitleIndex'>,
+  t: I18nRuntime['t'],
+): string {
+  return tab.defaultTitleIndex
+    ? t('placeholder.terminal', { index: String(tab.defaultTitleIndex) })
+    : tab.title
+}
+
+function statusAriaLabel(terminal: TerminalSummary, t: I18nRuntime['t']): string {
+  if (terminal.state === 'starting') return t('terminal.status.starting')
+  if (terminal.state === 'closing') return t('terminal.status.closing')
+  if (terminal.state === 'unconfirmed') return t('terminal.status.unconfirmed')
+  if (terminal.state === 'error') return t('terminal.status.error')
+  if (terminal.state === 'exited') {
+    return terminal.exitCode !== null && terminal.exitCode !== undefined
+      ? t('terminal.status.exited_code', { code: terminal.exitCode })
+      : t('terminal.status.exited')
+  }
+  return terminal.hasActiveChild
+    ? t('terminal.status.running', {
+        command: terminal.foregroundCommand ?? t('terminal.status.command_fallback'),
+      })
+    : t('terminal.status.ready')
+}
+
+function statusDotClass(terminal: TerminalSummary): string {
+  if (terminal.state === 'error' || terminal.state === 'unconfirmed') return 'bg-status-danger'
+  if (terminal.state === 'closing') return 'bg-status-warning'
+  if (terminal.state === 'exited') {
+    return terminal.exitCode !== null && terminal.exitCode !== undefined && terminal.exitCode !== 0
+      ? 'bg-status-danger'
+      : 'bg-status-ready'
+  }
+  if (terminal.state === 'starting') return 'bg-status-info'
+  return terminal.hasActiveChild ? 'bg-focus' : 'bg-status-ready'
+}
+
+export function TerminalPanel({
+  projectId,
+  active,
+  platform,
+  workspaceContainerRef,
+  terminals,
+  uiState,
+  busy,
+  error,
+  inputError,
+  pendingClose,
+  onSelectTab,
+  onCreateTab,
+  onCreateMainTab,
+  activeWorktreeBranch,
+  onRequestCloseTab,
+  onConfirmCloseTab,
+  onCancelCloseTab,
+  onToggleMaximize,
+  onCollapse,
+  onHeightChange,
+  onInputError,
+  onManualInput,
+  nativePresentationSuspended = false,
+  scripts,
+  primaryScript,
+  runningScriptId,
+  onRunScript,
+  onOpenManageScripts,
+  activeScriptRun,
+  onFixError,
+  onAttachContext,
+  fixingError = false,
+}: TerminalPanelProps): React.JSX.Element {
+  const { t } = useI18n()
+  const panelRef = useRef<HTMLElement>(null)
+  const sheetFrameRef = useRef<HTMLDivElement>(null)
+  const slotRef = useRef<HTMLDivElement>(null)
+  const cancelCloseBtnRef = useRef<HTMLButtonElement>(null)
+  const createMenuRef = useRef<HTMLDivElement>(null)
+  const createMenuId = `terminal-create-menu-${projectId}`
+  const [dragging, setDragging] = useState(false)
+  const [containerHeight, setContainerHeight] = useState(() =>
+    Math.max(400, window.innerHeight - 60),
+  )
+
+  const visible = active && uiState.open
+  const [keepMountedForCollapse, setKeepMountedForCollapse] = useState(false)
+  const [prevVisible, setPrevVisible] = useState(visible)
+  if (visible !== prevVisible) {
+    setPrevVisible(visible)
+    setKeepMountedForCollapse(!visible)
+  }
+  const isShown = visible || keepMountedForCollapse
+
+  const activeTerminal =
+    terminals.find((item) => item.id === uiState.activeTerminalId) ?? terminals[0]
+  const activeTerminalId = activeTerminal?.id
+
+  const visibleRef = useRef(visible)
+  const activeTerminalIdRef = useRef(activeTerminalId)
+  const activeSummaryRef = useRef(activeTerminal)
+  const onInputErrorRef = useRef(onInputError)
+  const onManualInputRef = useRef(onManualInput)
+  const prevSnapshotRef = useRef<{
+    visible: boolean
+    maximized: boolean
+    rect: DOMRect | null
+    sheetRect: DOMRect | null
+  }>({
+    visible: false,
+    maximized: false,
+    rect: null,
+    sheetRect: null,
+  })
+  const resizeRafRef = useRef<number | undefined>(undefined)
+
+  useLayoutEffect(() => {
+    visibleRef.current = visible
+    activeTerminalIdRef.current = activeTerminalId
+    activeSummaryRef.current = activeTerminal
+    onInputErrorRef.current = onInputError
+    onManualInputRef.current = onManualInput
+  }, [visible, activeTerminalId, activeTerminal, onInputError, onManualInput])
+
+  const popoversSuspended = !visible || nativePresentationSuspended
+  useEffect(() => {
+    if (popoversSuspended) hidePopoverSafely(createMenuRef.current)
+  }, [popoversSuspended])
+
+  const clampedHeight = clampTerminalHeight(
+    uiState.height || DEFAULT_TERMINAL_HEIGHT,
+    containerHeight,
+  )
+
+  // Attach cached xterm view DOM cleanly into slot and subscribe ONLY while visible + active.
+  useLayoutEffect(() => {
+    const summary = activeSummaryRef.current
+    if (!visible || !activeTerminalId || !summary) return undefined
+    attachTerminalViewToSlot(summary, slotRef.current, platform, {
+      onInputReady: () => {
+        if (visibleRef.current && activeTerminalIdRef.current === activeTerminalId) {
+          fitAndResizeTerminalView(activeTerminalId)
+          focusTerminalView(activeTerminalId)
+        }
+      },
+      onInputError: (message) => {
+        onInputErrorRef.current(activeTerminalId, message)
+      },
+      onManualInput: () => {
+        onManualInputRef.current?.(activeTerminalId)
+      },
+    })
+    return () => {
+      detachTerminalView(activeTerminalId)
+    }
+  }, [visible, activeTerminalId, platform])
+
+  // Smooth height + opacity Open/Collapse and FLIP maximize transitions with zero post-fade flash.
+  useLayoutEffect(() => {
+    const el = panelRef.current
+    const sheetEl = sheetFrameRef.current
+    const prev = prevSnapshotRef.current
+    const reduced = prefersReducedMotion()
+
+    if (!el) {
+      prevSnapshotRef.current = {
+        visible,
+        maximized: uiState.maximized,
+        rect: null,
+        sheetRect: null,
+      }
+      return undefined
+    }
+
+    const closedNow = prev.visible && !visible
+    if (closedNow) {
+      const startHeight = Math.max(
+        0,
+        Math.round(
+          prev.rect?.height ??
+            (prev.maximized ? containerHeight : clampedHeight + TERMINAL_SEPARATOR_GAP),
+        ),
+      )
+      const innerStartHeight = Math.max(
+        0,
+        Math.round(
+          prev.sheetRect?.height ??
+            (prev.maximized ? startHeight : Math.max(0, startHeight - TERMINAL_SEPARATOR_GAP)),
+        ),
+      )
+      el.getAnimations().forEach((a) => a.cancel())
+      sheetEl?.getAnimations().forEach((a) => a.cancel())
+      el.setAttribute('data-animating', 'true')
+      if (sheetEl && innerStartHeight > 0) {
+        sheetEl.animate(
+          [
+            { height: `${innerStartHeight}px`, flex: '0 0 auto' },
+            { height: `${innerStartHeight}px`, flex: '0 0 auto' },
+          ],
+          { duration: reduced ? 100 : 220, fill: 'forwards' },
+        )
+      }
+      const exitAnim = el.animate(
+        reduced
+          ? [{ opacity: 1 }, { opacity: 0 }]
+          : [
+              { height: `${startHeight}px`, opacity: 1 },
+              { height: '0px', opacity: 0 },
+            ],
+        {
+          duration: reduced ? 100 : 220,
+          easing: reduced ? 'ease-in' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+          fill: 'forwards',
+        },
+      )
+      const finishCollapse = (): void => {
+        if (!visibleRef.current) {
+          setKeepMountedForCollapse(false)
+        }
+      }
+      exitAnim.addEventListener('finish', finishCollapse, { once: true })
+      exitAnim.addEventListener('cancel', finishCollapse, { once: true })
+      prevSnapshotRef.current = {
+        visible: false,
+        maximized: uiState.maximized,
+        rect: null,
+        sheetRect: null,
+      }
+      return () => {
+        exitAnim.removeEventListener('finish', finishCollapse)
+        exitAnim.removeEventListener('cancel', finishCollapse)
+      }
+    }
+
+    if (!visible) {
+      if (!keepMountedForCollapse) {
+        el.getAnimations().forEach((a) => a.cancel())
+        sheetEl?.getAnimations().forEach((a) => a.cancel())
+        el.setAttribute('data-animating', 'false')
+      }
+      prevSnapshotRef.current = {
+        visible: false,
+        maximized: uiState.maximized,
+        rect: null,
+        sheetRect: null,
+      }
+      return undefined
+    }
+
+    const openedNow = !prev.visible && visible
+    const flippedLayout = prev.visible && prev.maximized !== uiState.maximized && prev.rect
+
+    let anim: Animation | undefined
+    if (openedNow) {
+      const fromHeight = el.hidden ? 0 : Math.round(el.getBoundingClientRect().height)
+      const fromOpacity = el.hidden ? 0 : Number.parseFloat(getComputedStyle(el).opacity || '0')
+      const resolvedContainerHeight = workspaceContainerRef.current?.clientHeight || containerHeight
+      const targetHeight = uiState.maximized
+        ? resolvedContainerHeight
+        : clampedHeight + TERMINAL_SEPARATOR_GAP
+      const targetSheetHeight = uiState.maximized ? resolvedContainerHeight : clampedHeight
+
+      el.getAnimations().forEach((a) => a.cancel())
+      sheetEl?.getAnimations().forEach((a) => a.cancel())
+      el.setAttribute('data-animating', 'true')
+      if (sheetEl && targetSheetHeight > 0) {
+        sheetEl.animate(
+          [
+            { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
+            { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
+          ],
+          { duration: reduced ? 100 : 220 },
+        )
+      }
+      // Focus immediately on open (<= 100 ms once ready), without waiting for the 220 ms animation.
+      if (activeTerminalId) {
+        fitAndResizeTerminalView(activeTerminalId)
+        focusTerminalView(activeTerminalId)
+      }
+      anim = el.animate(
+        reduced
+          ? [{ opacity: 0 }, { opacity: 1 }]
+          : [
+              { height: `${fromHeight}px`, opacity: fromHeight > 0 ? fromOpacity : 0 },
+              { height: `${targetHeight}px`, opacity: 1 },
+            ],
+        {
+          duration: reduced ? 100 : 220,
+          easing: reduced ? 'ease-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+        },
+      )
+    } else if (flippedLayout && prev.rect) {
+      const targetEl = sheetEl ?? el
+      const prevFlipRect = prev.sheetRect ?? prev.rect
+      const afterRect = targetEl.getBoundingClientRect()
+      if (afterRect.height > 0 && prevFlipRect.height > 0) {
+        const dy = prevFlipRect.top - afterRect.top
+        const sy = Math.max(0.2, Math.min(4, prevFlipRect.height / afterRect.height))
+        el.getAnimations().forEach((a) => a.cancel())
+        sheetEl?.getAnimations().forEach((a) => a.cancel())
+        anim = targetEl.animate(
+          reduced
+            ? [{ opacity: 0.72 }, { opacity: 1 }]
+            : [
+                {
+                  transformOrigin: 'top center',
+                  transform: `translate3d(0, ${dy}px, 0) scaleY(${sy})`,
+                },
+                { transformOrigin: 'top center', transform: 'translate3d(0, 0, 0) scaleY(1)' },
+              ],
+          {
+            duration: reduced ? 100 : 240,
+            easing: reduced ? 'ease-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+          },
+        )
+      }
+    }
+
+    let settled = false
+    const commitFit = (): void => {
+      if (settled) return
+      settled = true
+      if (panelRef.current) {
+        panelRef.current.setAttribute('data-animating', 'false')
+      }
+      sheetFrameRef.current?.getAnimations().forEach((a) => a.cancel())
+      prevSnapshotRef.current = {
+        visible,
+        maximized: uiState.maximized,
+        rect: panelRef.current?.getBoundingClientRect() ?? null,
+        sheetRect: sheetFrameRef.current?.getBoundingClientRect() ?? null,
+      }
+      if (activeTerminalId && visibleRef.current) {
+        fitAndResizeTerminalView(activeTerminalId)
+      }
+    }
+
+    if (anim) {
+      anim.addEventListener('finish', commitFit, { once: true })
+      anim.addEventListener('cancel', commitFit, { once: true })
+    } else {
+      commitFit()
+    }
+    return () => {
+      if (anim) {
+        anim.removeEventListener('finish', commitFit)
+        anim.removeEventListener('cancel', commitFit)
+      }
+    }
+  }, [
+    visible,
+    keepMountedForCollapse,
+    uiState.maximized,
+    activeTerminalId,
+    clampedHeight,
+    containerHeight,
+    workspaceContainerRef,
+  ])
+
+  // Track slot resize after separator drag or window resizing via rAF coalescing.
+  useEffect(() => {
+    const slot = slotRef.current
+    if (!visible || !slot || !activeTerminalId) return undefined
+    const scheduleFit = (): void => {
+      if (resizeRafRef.current !== undefined) return
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        resizeRafRef.current = undefined
+        if (panelRef.current?.getAttribute('data-animating') === 'true') return
+        fitAndResizeTerminalView(activeTerminalId)
+        if (panelRef.current) {
+          prevSnapshotRef.current.rect = panelRef.current.getBoundingClientRect()
+          prevSnapshotRef.current.sheetRect = sheetFrameRef.current?.getBoundingClientRect() ?? null
+        }
+      })
+    }
+    const observer = new ResizeObserver(scheduleFit)
+    observer.observe(slot)
+    return () => {
+      observer.disconnect()
+      if (resizeRafRef.current !== undefined) {
+        window.cancelAnimationFrame(resizeRafRef.current)
+        resizeRafRef.current = undefined
+      }
+    }
+  }, [visible, activeTerminalId])
+
+  // Track container dimensions cleanly and clamp height smoothly if window shrinks down to 720x520 minimum.
+  useEffect(() => {
+    const container = workspaceContainerRef.current
+    if (!container) return undefined
+    const syncContainer = (): void => {
+      const h = container.clientHeight
+      if (h > 0) {
+        setContainerHeight(h)
+        if (!uiState.maximized) {
+          const next = clampTerminalHeight(uiState.height || DEFAULT_TERMINAL_HEIGHT, h)
+          if (next !== uiState.height && uiState.height > 0) {
+            onHeightChange(next)
+          }
+        }
+      }
+    }
+    syncContainer()
+    const observer = new ResizeObserver(syncContainer)
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [workspaceContainerRef, uiState.height, uiState.maximized, onHeightChange])
+
+  // Focus Cancel first when inline close confirmation opens, and dismiss on Escape cleanly.
+  useEffect(() => {
+    if (!pendingClose) return undefined
+    window.requestAnimationFrame(() => cancelCloseBtnRef.current?.focus())
+    const handleEsc = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onCancelCloseTab()
+      }
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [pendingClose, onCancelCloseTab])
+
+  const startPointerDrag = useCallback(
+    (startEvent: React.PointerEvent<HTMLDivElement>) => {
+      if (uiState.maximized) return
+      startEvent.preventDefault()
+      const container = workspaceContainerRef.current
+      if (!container) return
+      const startY = startEvent.clientY
+      const startHeight = sheetFrameRef.current?.getBoundingClientRect().height ?? clampedHeight
+      let latestHeight = startHeight
+      let rafId: number | undefined
+      setDragging(true)
+
+      const flush = (): void => {
+        rafId = undefined
+        onHeightChange(clampTerminalHeight(latestHeight, container.clientHeight))
+      }
+
+      const onMove = (moveEvent: PointerEvent): void => {
+        latestHeight = startHeight + (startY - moveEvent.clientY)
+        rafId ??= window.requestAnimationFrame(flush)
+      }
+      const onUp = (): void => {
+        if (rafId !== undefined) window.cancelAnimationFrame(rafId)
+        flush()
+        setDragging(false)
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onUp)
+      }
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onUp)
+    },
+    [clampedHeight, onHeightChange, uiState.maximized, workspaceContainerRef],
+  )
+
+  const handleSeparatorKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (uiState.maximized) return
+      const container = workspaceContainerRef.current
+      if (!container) return
+      const step = event.shiftKey ? 48 : 24
+      if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        onHeightChange(clampTerminalHeight(clampedHeight + step, container.clientHeight))
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        onHeightChange(clampTerminalHeight(clampedHeight - step, container.clientHeight))
+      } else if (event.key === 'Home') {
+        event.preventDefault()
+        onHeightChange(clampTerminalHeight(MIN_TERMINAL_HEIGHT, container.clientHeight))
+      } else if (event.key === 'End') {
+        event.preventDefault()
+        onHeightChange(clampTerminalHeight(container.clientHeight, container.clientHeight))
+      }
+    },
+    [clampedHeight, onHeightChange, uiState.maximized, workspaceContainerRef],
+  )
+
+  const canAddMore = terminals.length < MAX_TERMINALS_PER_PROJECT
+  const terminalStateError =
+    activeTerminal?.state === 'error' ? activeTerminal.errorMessage : undefined
+  const activeBannerError = inputError ?? terminalStateError ?? error
+  const activeTerminalFailed = Boolean(
+    activeTerminal &&
+    (activeTerminal.state === 'error' ||
+      (activeTerminal.state === 'exited' &&
+        activeTerminal.exitCode !== null &&
+        activeTerminal.exitCode !== undefined &&
+        activeTerminal.exitCode !== 0)),
+  )
+  const attributableScriptRun = activeScriptRun?.phase === 'settled' ? activeScriptRun : undefined
+  const canShowFixError = Boolean(
+    activeTerminal &&
+    onFixError &&
+    (activeTerminalFailed ||
+      ((activeScriptRun?.phase === 'settled' || activeScriptRun?.phase === 'output_observed') &&
+        activeTerminal.state === 'running' &&
+        !activeTerminal.hasActiveChild)),
+  )
+
+  return (
+    <section
+      ref={panelRef}
+      className="pact-terminal-dock"
+      data-project-id={projectId}
+      data-maximized={uiState.maximized ? 'true' : 'false'}
+      data-open={visible ? 'true' : 'false'}
+      data-animating="false"
+      hidden={!isShown}
+      inert={!visible || undefined}
+      aria-label={t('terminal.panel_aria')}
+      style={
+        uiState.maximized ? undefined : { height: `${clampedHeight + TERMINAL_SEPARATOR_GAP}px` }
+      }
+    >
+      {!uiState.maximized ? (
+        <div
+          /* oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- WAI-ARIA window splitter requires a focusable separator with aria-valuenow/min/max. */
+          role="separator"
+          tabIndex={visible ? 0 : -1}
+          aria-orientation="horizontal"
+          aria-label={t('terminal.resize_aria')}
+          aria-valuemin={MIN_TERMINAL_HEIGHT}
+          aria-valuemax={Math.max(
+            MIN_TERMINAL_HEIGHT,
+            containerHeight - TERMINAL_SEPARATOR_GAP - 180,
+          )}
+          aria-valuenow={clampedHeight}
+          className="pact-terminal-separator m-0 border-0"
+          data-dragging={dragging ? 'true' : 'false'}
+          onPointerDown={startPointerDrag}
+          onKeyDown={handleSeparatorKeyDown}
+        />
+      ) : null}
+
+      <div
+        ref={sheetFrameRef}
+        className="pact-terminal-sheet-frame"
+        style={uiState.maximized ? undefined : { height: `${clampedHeight}px` }}
+      >
+        <div
+          className="workspace-sheet pact-terminal-shell"
+          data-maximized={uiState.maximized ? 'true' : 'false'}
+        >
+          <div className="pact-terminal-header">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <SquareTerminal
+                aria-hidden="true"
+                className="mr-0.5 size-3.5 shrink-0 text-tertiary"
+                strokeWidth={1.75}
+              />
+              <div
+                className="pact-terminal-tablist"
+                role="tablist"
+                aria-label={t('terminal.tabs_aria')}
+              >
+                {terminals.map((tab, idx) => {
+                  const isSelected = activeTerminal?.id === tab.id
+                  const tabTitle = resolveTerminalTitle(tab, t)
+                  return (
+                    <div
+                      key={tab.id}
+                      role="presentation"
+                      className="pact-terminal-tab-group"
+                      data-active={isSelected ? 'true' : 'false'}
+                      data-worktree={tab.worktreeId ? 'true' : 'false'}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        id={`terminal-tab-${tab.id}`}
+                        aria-selected={isSelected}
+                        aria-controls={`terminal-tabpanel-${projectId}`}
+                        tabIndex={isSelected ? 0 : -1}
+                        title={[
+                          tabTitle,
+                          tab.worktreeBranch
+                            ? t('terminal.tab.worktree_prefix', { branch: tab.worktreeBranch })
+                            : undefined,
+                          tab.foregroundCommand,
+                          tab.cwd,
+                        ]
+                          .filter(Boolean)
+                          .join(' — ')}
+                        className="pact-terminal-tab-trigger"
+                        onClick={() => {
+                          onSelectTab(tab.id)
+                          focusTerminalView(tab.id)
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'ArrowRight' && terminals.length > 1) {
+                            event.preventDefault()
+                            const next = terminals[(idx + 1) % terminals.length]!
+                            onSelectTab(next.id)
+                            document.getElementById(`terminal-tab-${next.id}`)?.focus()
+                          } else if (event.key === 'ArrowLeft' && terminals.length > 1) {
+                            event.preventDefault()
+                            const prev = terminals[(idx - 1 + terminals.length) % terminals.length]!
+                            onSelectTab(prev.id)
+                            document.getElementById(`terminal-tab-${prev.id}`)?.focus()
+                          }
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 shrink-0 rounded-pill ${statusDotClass(tab)}`}
+                        />
+                        {tab.worktreeId ? (
+                          <GitBranch
+                            aria-hidden="true"
+                            className="size-3 shrink-0 text-focus"
+                            strokeWidth={1.9}
+                          />
+                        ) : null}
+                        <span className={tab.worktreeBranch ? 'shrink-0' : 'truncate'}>
+                          {tabTitle}
+                        </span>
+                        {tab.worktreeBranch ? (
+                          <span className="max-w-32 truncate font-mono text-[11px] font-normal text-tertiary">
+                            {tab.worktreeBranch}
+                          </span>
+                        ) : null}
+                        {tab.state === 'exited' &&
+                        tab.exitCode !== null &&
+                        tab.exitCode !== undefined ? (
+                          <span
+                            aria-hidden="true"
+                            data-terminal-exit-badge={tab.exitCode === 0 ? 'ok' : 'error'}
+                            className={`rounded-[5px] px-1 py-0.5 font-mono text-[10.5px] leading-none font-medium tabular-nums ${
+                              tab.exitCode === 0
+                                ? 'bg-status-ready-muted text-status-ready-foreground'
+                                : 'bg-status-danger-muted text-status-danger-foreground'
+                            }`}
+                          >
+                            {tab.exitCode === 0 ? `✓ ${tab.exitCode}` : `✕ ${tab.exitCode}`}
+                          </span>
+                        ) : null}
+                        <span className="sr-only">{statusAriaLabel(tab, t)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pact-terminal-tab-close"
+                        aria-label={t('terminal.tab.close', { title: tabTitle })}
+                        title={t('terminal.tab.close', { title: tabTitle })}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          onRequestCloseTab(tab.id)
+                        }}
+                      >
+                        <X aria-hidden="true" className="size-3" strokeWidth={2} />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+              <button
+                type="button"
+                className="pact-terminal-icon-btn"
+                aria-label={
+                  activeWorktreeBranch
+                    ? t('terminal.new_in_worktree_aria', { branch: activeWorktreeBranch })
+                    : t('terminal.new')
+                }
+                title={
+                  !canAddMore
+                    ? t('terminal.max_tabs', { max: MAX_TERMINALS_PER_PROJECT })
+                    : activeWorktreeBranch
+                      ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
+                      : t('terminal.new')
+                }
+                disabled={busy || !canAddMore}
+                onClick={onCreateTab}
+              >
+                <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
+              </button>
+              {activeWorktreeBranch && onCreateMainTab ? (
+                <>
+                  <button
+                    type="button"
+                    popoverTarget={createMenuId}
+                    className="pact-terminal-icon-btn -ml-1"
+                    style={{ anchorName: `--${createMenuId}` }}
+                    aria-label={t('terminal.choose_dir_aria')}
+                    title={t('terminal.choose_dir_title')}
+                    disabled={busy || !canAddMore}
+                  >
+                    <ChevronDown aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  </button>
+                  <div
+                    id={createMenuId}
+                    ref={createMenuRef}
+                    popover="auto"
+                    role="menu"
+                    aria-label={t('terminal.dir_menu_aria')}
+                    className="pact-project-popover pact-composer-popover !w-64"
+                    style={{ positionAnchor: `--${createMenuId}` }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pact-composer-menu-item"
+                      onClick={() => {
+                        hidePopoverSafely(createMenuRef.current)
+                        onCreateTab()
+                      }}
+                    >
+                      <GitBranch
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-focus"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 text-left">
+                        <span className="block font-medium">{t('terminal.dir_menu.worktree')}</span>
+                        <span className="block truncate font-mono text-[11px] text-secondary">
+                          {t('terminal.dir_menu.worktree_default', {
+                            branch: activeWorktreeBranch,
+                          })}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pact-composer-menu-item"
+                      onClick={() => {
+                        hidePopoverSafely(createMenuRef.current)
+                        onCreateMainTab()
+                      }}
+                    >
+                      <Folder
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-secondary"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 text-left">
+                        <span className="block font-medium">{t('terminal.dir_menu.main')}</span>
+                        <span className="block text-[11px] text-tertiary">
+                          {t('terminal.dir_menu.project_root')}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {canShowFixError && activeTerminal && onFixError ? (
+                <button
+                  type="button"
+                  data-terminal-fix-error
+                  aria-label={t('scripts.fix_error_aria')}
+                  disabled={fixingError}
+                  onClick={() => onFixError(activeTerminal, attributableScriptRun)}
+                  className={`pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60 ${
+                    activeTerminalFailed
+                      ? 'border-status-danger/30 bg-status-danger-muted text-status-danger-foreground hover:opacity-90'
+                      : 'border-border bg-surface-raised text-secondary hover:bg-row-hover hover:text-primary'
+                  }`}
+                >
+                  {fixingError ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 animate-spin"
+                      strokeWidth={2}
+                    />
+                  ) : (
+                    <Wrench aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  )}
+                  <span>{t('scripts.fix_error')}</span>
+                </button>
+              ) : activeTerminal && onAttachContext ? (
+                <button
+                  type="button"
+                  data-terminal-attach-context
+                  aria-label={t('conversation.terminal.attach_context_aria')}
+                  disabled={fixingError}
+                  onClick={() => onAttachContext(activeTerminal)}
+                  className="pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-control border border-border bg-surface-raised px-2 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60"
+                >
+                  {fixingError ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 animate-spin"
+                      strokeWidth={2}
+                    />
+                  ) : (
+                    <SquareTerminal aria-hidden="true" className="size-3" strokeWidth={1.9} />
+                  )}
+                  <span>{t('conversation.terminal.attach_context')}</span>
+                </button>
+              ) : null}
+              {onRunScript && onOpenManageScripts ? (
+                <ProjectScriptsSplitButton
+                  projectId={projectId}
+                  scripts={scripts ?? []}
+                  primaryScript={primaryScript}
+                  runningScriptId={runningScriptId}
+                  disabled={busy}
+                  suspended={popoversSuspended}
+                  onRunScript={onRunScript}
+                  onOpenManage={onOpenManageScripts}
+                />
+              ) : null}
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  className="pact-terminal-icon-btn"
+                  aria-label={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
+                  aria-pressed={uiState.maximized}
+                  title={uiState.maximized ? t('terminal.restore') : t('terminal.maximize')}
+                  onClick={onToggleMaximize}
+                >
+                  {uiState.maximized ? (
+                    <Minimize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="pact-terminal-icon-btn"
+                  aria-label={t('terminal.hide')}
+                  title={t('terminal.hide_tooltip')}
+                  onClick={onCollapse}
+                >
+                  <ChevronDown aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {pendingClose ? (
+            <div
+              className="pact-terminal-confirm-strip"
+              role="alertdialog"
+              aria-label={t('terminal.close_confirm.aria')}
+            >
+              <span className="min-w-0 truncate">
+                {pendingClose.foregroundCommand
+                  ? t('terminal.close_confirm.with_command', {
+                      title: pendingClose.defaultTitleIndex
+                        ? t('placeholder.terminal', {
+                            index: String(pendingClose.defaultTitleIndex),
+                          })
+                        : pendingClose.title || t('workspace.shell.terminal'),
+                      command: pendingClose.foregroundCommand,
+                    })
+                  : t('terminal.close_confirm.generic', {
+                      title: pendingClose.defaultTitleIndex
+                        ? t('placeholder.terminal', {
+                            index: String(pendingClose.defaultTitleIndex),
+                          })
+                        : pendingClose.title || t('workspace.shell.terminal'),
+                    })}
+              </span>
+              <span className="flex shrink-0 items-center gap-1.5">
+                <button
+                  ref={cancelCloseBtnRef}
+                  type="button"
+                  onClick={onCancelCloseTab}
+                  className="h-6 cursor-pointer rounded-control border border-border bg-surface-raised px-2 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                >
+                  {t('terminal.close_confirm.keep_open')}
+                </button>
+                <button
+                  type="button"
+                  onClick={onConfirmCloseTab}
+                  className="h-6 cursor-pointer rounded-control bg-danger px-2 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                >
+                  {t('terminal.close_confirm.close')}
+                </button>
+              </span>
+            </div>
+          ) : null}
+
+          {activeBannerError ? (
+            <div className="pact-terminal-alert" role="alert">
+              <span className="min-w-0 truncate text-danger">{activeBannerError}</span>
+              {inputError && activeTerminalId ? (
+                <button
+                  type="button"
+                  onClick={() => onInputError(activeTerminalId, undefined)}
+                  className="h-5 shrink-0 cursor-pointer rounded-control px-1.5 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus"
+                >
+                  {t('terminal.dismiss')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div
+            id={`terminal-tabpanel-${projectId}`}
+            role="tabpanel"
+            aria-labelledby={activeTerminal ? `terminal-tab-${activeTerminal.id}` : undefined}
+            className="pact-terminal-viewport"
+          >
+            {activeTerminal ? (
+              <div ref={slotRef} className="pact-terminal-slot" />
+            ) : (
+              <div className="flex h-full items-center justify-center text-caption text-secondary">
+                {busy ? t('terminal.starting_shell') : t('terminal.empty_hint')}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  )
+}

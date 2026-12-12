@@ -1,89 +1,804 @@
-import { Check, ChevronDown, ChevronUp, LoaderCircle, X } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Brain,
+  Check,
+  ChevronRight,
+  ChevronUp,
+  FileText,
+  LoaderCircle,
+  Pencil,
+  Search,
+  Square,
+  Terminal,
+  Wrench,
+  X,
+} from 'lucide-react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 
-import type { AgentActivity, ConversationPageActivity } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
+
+import {
+  CONVERSATION_WORK_LOG_ITEMS,
+  type AgentActivity,
+  type ConversationPageActivity,
+  type RunProgressStep,
+  type RuntimeAgentId,
+  type WorkLogSegmentSummary,
+} from '@pact/contracts'
 
 import type { ExpandedActivityBody, LoadMoreActivityBody } from './conversation-window'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+import { speakerForegroundClass, speakerLineClass } from './conversation-view-helpers'
 import { LargeActivityPreview } from './LargeBodyPreview'
+import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 
-interface AgentActivityListProps {
+const COLLAPSE_RETAIN_FALLBACK_MS = 260
+
+type ToolGroupBucket = 'read' | 'search' | 'command' | 'edit'
+
+export type WorkLogDisplayEntry =
+  | {
+      readonly kind: 'single'
+      readonly key: string
+      readonly activity: AgentActivity
+    }
+  | {
+      readonly kind: 'group'
+      readonly key: string
+      readonly bucket: ToolGroupBucket
+      readonly items: readonly AgentActivity[]
+    }
+
+const READ_TOOL_PATTERN =
+  /\b(read|read_file|view_file|view_file_outline|view_code_item|cat|open_file|read_collaboration_source)\b/iu
+const SEARCH_TOOL_PATTERN =
+  /\b(grep|glob|search|find|grep_search|find_by_name|list_dir|ripgrep|web_search)\b/iu
+const COMMAND_TOOL_PATTERN =
+  /\b(bash|shell|exec|terminal|run_command|command_status|send_command_input)\b/iu
+const EDIT_TOOL_PATTERN =
+  /\b(edit|write|patch|replace|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)\b/iu
+
+function classifyToolBucket(activity: AgentActivity): ToolGroupBucket | null {
+  if (activity.kind !== 'tool') return null
+  const probe = `${activity.toolName ?? ''} ${activity.title}`
+  if (READ_TOOL_PATTERN.test(probe) || /^read\s/iu.test(activity.title)) return 'read'
+  if (SEARCH_TOOL_PATTERN.test(probe) || /^(search|find|list)\s/iu.test(activity.title))
+    return 'search'
+  if (COMMAND_TOOL_PATTERN.test(probe) || /^(ran|run|running|execute)\s/iu.test(activity.title))
+    return 'command'
+  if (EDIT_TOOL_PATTERN.test(probe) || /^(edit|write|update|create)\s/iu.test(activity.title))
+    return 'edit'
+  return null
+}
+
+/**
+ * Stateless O(N) projection (N <= 50) grouping consecutive completed tool calls of the same
+ * semantic bucket while preserving reasoning entries and surfacing running/failed/interrupted
+ * steps inline without folding them.
+ */
+export function groupWorkLogActivities(
+  activities: readonly AgentActivity[],
+): WorkLogDisplayEntry[] {
+  const entries: WorkLogDisplayEntry[] = []
+  let index = 0
+  while (index < activities.length) {
+    const current = activities[index]!
+    const bucket = current.status === 'completed' ? classifyToolBucket(current) : null
+    if (!bucket) {
+      entries.push({ kind: 'single', key: current.id, activity: current })
+      index += 1
+      continue
+    }
+    const run: AgentActivity[] = [current]
+    let nextIndex = index + 1
+    while (nextIndex < activities.length) {
+      const candidate = activities[nextIndex]!
+      if (candidate.status !== 'completed' || classifyToolBucket(candidate) !== bucket) break
+      run.push(candidate)
+      nextIndex += 1
+    }
+    if (run.length >= 2) {
+      entries.push({
+        kind: 'group',
+        key: `group:${bucket}:${run[0]!.id}:${run.at(-1)!.id}`,
+        bucket,
+        items: run,
+      })
+    } else {
+      entries.push({ kind: 'single', key: current.id, activity: current })
+    }
+    index = nextIndex
+  }
+  return entries
+}
+
+/** Pure deterministic duration formatter (zero ambient Intl / toLocale*). */
+export function formatWorkLogDuration(
+  startedAt: string | undefined,
+  endedAt: string | undefined,
+  t: I18nRuntime['t'],
+  nowMs?: number,
+): string | undefined {
+  if (!startedAt) return undefined
+  const startMs = Date.parse(startedAt)
+  if (!Number.isFinite(startMs)) return undefined
+  const endMs = endedAt ? Date.parse(endedAt) : (nowMs ?? Date.now())
+  if (!Number.isFinite(endMs)) return undefined
+  const totalSeconds = Math.max(1, Math.round((endMs - startMs) / 1000))
+  if (totalSeconds < 60) {
+    return t('conversation.work_log.duration_seconds', { seconds: totalSeconds })
+  }
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (seconds === 0) {
+    return t('conversation.work_log.duration_minutes', { minutes })
+  }
+  return t('conversation.work_log.duration_minutes_seconds', { minutes, seconds })
+}
+
+function useLiveNowMs(active: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return undefined
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active])
+  return nowMs
+}
+
+function ToolKindIcon({
+  activity,
+  className = 'size-3.5 shrink-0',
+}: {
+  activity: AgentActivity
+  className?: string
+}): React.JSX.Element {
+  if (activity.kind === 'reasoning') {
+    return <Brain aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
+  const bucket = classifyToolBucket(activity)
+  if (bucket === 'read') {
+    return <FileText aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
+  if (bucket === 'search') {
+    return <Search aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
+  if (bucket === 'command') {
+    return <Terminal aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
+  if (bucket === 'edit') {
+    return <Pencil aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
+  return <Wrench aria-hidden="true" className={className} strokeWidth={1.75} />
+}
+
+function BucketIcon({
+  bucket,
+  className = 'size-3.5 shrink-0',
+}: {
+  bucket: ToolGroupBucket
+  className?: string
+}): React.JSX.Element {
+  if (bucket === 'read')
+    return <FileText aria-hidden="true" className={className} strokeWidth={1.75} />
+  if (bucket === 'search')
+    return <Search aria-hidden="true" className={className} strokeWidth={1.75} />
+  if (bucket === 'command')
+    return <Terminal aria-hidden="true" className={className} strokeWidth={1.75} />
+  return <Pencil aria-hidden="true" className={className} strokeWidth={1.75} />
+}
+
+function WorkLogEntriesList({
+  activities,
+  autoExpandReasoning = false,
+  oversizedActivities,
+  expandedBody,
+  onLoadMoreBody,
+}: {
+  activities: readonly AgentActivity[]
+  autoExpandReasoning?: boolean
+  oversizedActivities?:
+    | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+    | undefined
+  expandedBody?: ExpandedActivityBody | undefined
+  onLoadMoreBody?: LoadMoreActivityBody | undefined
+}): React.JSX.Element {
+  const entries = useMemo(() => groupWorkLogActivities(activities), [activities])
+  return (
+    <ul className="space-y-1 pb-1 pt-1.5">
+      {entries.map((entry) =>
+        entry.kind === 'group' ? (
+          <GroupedToolRow
+            key={entry.key}
+            bucket={entry.bucket}
+            items={entry.items}
+            oversizedActivities={oversizedActivities}
+            expandedBody={expandedBody}
+            onLoadMoreBody={onLoadMoreBody}
+          />
+        ) : (
+          <SingleActivityRow
+            key={entry.key}
+            activity={entry.activity}
+            autoExpandReasoning={autoExpandReasoning}
+            oversized={oversizedActivities?.[entry.activity.id]}
+            expandedBody={expandedBody}
+            onLoadMoreBody={onLoadMoreBody}
+          />
+        ),
+      )}
+    </ul>
+  )
+}
+
+function GroupedToolRow({
+  bucket,
+  items,
+  oversizedActivities,
+  expandedBody,
+  onLoadMoreBody,
+}: {
+  bucket: ToolGroupBucket
+  items: readonly AgentActivity[]
+  oversizedActivities?:
+    | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+    | undefined
+  expandedBody?: ExpandedActivityBody | undefined
+  onLoadMoreBody?: LoadMoreActivityBody | undefined
+}): React.JSX.Element {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const listId = useId()
+  const groupLabel =
+    bucket === 'read'
+      ? t('conversation.work_log.group.read', { count: items.length })
+      : bucket === 'search'
+        ? t('conversation.work_log.group.search', { count: items.length })
+        : bucket === 'command'
+          ? t('conversation.work_log.group.command', { count: items.length })
+          : t('conversation.work_log.group.edit', { count: items.length })
+
+  return (
+    <li className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((current) => !current)}
+        className="flex min-h-6 w-full cursor-pointer items-center gap-2 rounded-control px-1.5 py-0.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+      >
+        <BucketIcon bucket={bucket} className="size-3.5 shrink-0 text-tertiary" />
+        <span className="min-w-0 truncate font-medium text-primary">{groupLabel}</span>
+        <ChevronRight
+          aria-hidden="true"
+          className={`ml-auto size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${open ? 'rotate-90' : ''}`}
+          strokeWidth={1.8}
+        />
+      </button>
+      {open ? (
+        <ul id={listId} className="ml-4 mt-1 space-y-1 border-l border-border pl-2.5">
+          {items.map((item) => (
+            <SingleActivityRow
+              key={item.id}
+              activity={item}
+              compact
+              oversized={oversizedActivities?.[item.id]}
+              expandedBody={expandedBody}
+              onLoadMoreBody={onLoadMoreBody}
+            />
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  )
+}
+
+function SingleActivityRow({
+  activity,
+  compact = false,
+  autoExpandReasoning = false,
+  oversized,
+  expandedBody,
+  onLoadMoreBody,
+}: {
+  activity: AgentActivity
+  compact?: boolean
+  autoExpandReasoning?: boolean
+  oversized?: Extract<ConversationPageActivity, { kind: 'oversized' }> | undefined
+  expandedBody?: ExpandedActivityBody | undefined
+  onLoadMoreBody?: LoadMoreActivityBody | undefined
+}): React.JSX.Element {
+  const { t } = useI18n()
+  const isFailed = activity.status === 'failed'
+  const isReasoning = activity.kind === 'reasoning'
+  const hasDetail = Boolean(oversized || activity.detail?.trim())
+  const [detailOpen, setDetailOpen] = useState(
+    isFailed || Boolean(oversized) || (autoExpandReasoning && isReasoning),
+  )
+  const detailId = useId()
+  const displayTitle =
+    isReasoning && (!activity.title || activity.title === 'Reasoning')
+      ? t('conversation.work_log.thought_label')
+      : activity.title
+
+  const rowHeader = (
+    <>
+      {isFailed ? (
+        <X
+          aria-label={t('conversation.activity.status.failed')}
+          className="size-3.5 shrink-0 text-status-danger-foreground"
+          strokeWidth={2}
+        />
+      ) : activity.status === 'running' ? (
+        <LoaderCircle
+          aria-label={t('conversation.activity.status.running')}
+          className="session-activity-spin size-3.5 shrink-0 text-focus"
+          strokeWidth={1.8}
+        />
+      ) : activity.status === 'interrupted' ? (
+        <Square
+          aria-label={t('conversation.activity.status.stopped')}
+          className="size-2.5 shrink-0 text-tertiary"
+          strokeWidth={2}
+        />
+      ) : (
+        <ToolKindIcon activity={activity} className="size-3.5 shrink-0 text-tertiary" />
+      )}
+      <span
+        className={`min-w-0 truncate ${
+          isFailed
+            ? 'font-medium text-status-danger-foreground'
+            : compact
+              ? 'text-secondary'
+              : 'font-medium text-primary'
+        }`}
+      >
+        {displayTitle}
+      </span>
+      {hasDetail ? (
+        <ChevronRight
+          aria-hidden="true"
+          className={`ml-auto size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${detailOpen ? 'rotate-90' : ''}`}
+          strokeWidth={1.8}
+        />
+      ) : null}
+    </>
+  )
+
+  return (
+    <li
+      data-pact-activity-id={activity.id}
+      data-pact-activity-status={activity.status}
+      className={
+        isFailed
+          ? 'min-w-0 rounded-lg border border-danger/30 bg-status-danger-muted/45 px-2 py-1'
+          : 'min-w-0'
+      }
+    >
+      {hasDetail ? (
+        <button
+          type="button"
+          aria-expanded={detailOpen}
+          aria-controls={detailId}
+          onClick={() => setDetailOpen((current) => !current)}
+          className={`flex min-h-6 w-full cursor-pointer items-center gap-2 rounded-control px-1 py-0.5 text-left text-caption transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+            isFailed ? 'hover:bg-status-danger-muted/60' : 'hover:bg-surface-muted/75'
+          }`}
+        >
+          {rowHeader}
+        </button>
+      ) : (
+        <div className="flex min-h-6 items-center gap-2 px-1 py-0.5 text-caption">{rowHeader}</div>
+      )}
+      {hasDetail && detailOpen ? (
+        <div
+          id={detailId}
+          data-pact-thought-prose={isReasoning ? 'true' : undefined}
+          className={
+            isReasoning ? 'ml-5 mt-0.5 pb-1 pl-3 border-l border-border/75' : 'ml-5 mt-1 pb-0.5'
+          }
+        >
+          {oversized && onLoadMoreBody ? (
+            <LargeActivityPreview
+              source={{
+                activityId: activity.id,
+                revision: oversized.activity.detailRevision,
+                bodyBytes: oversized.detailBytes,
+                preview: oversized.preview,
+                previewChars: oversized.previewChars,
+              }}
+              expanded={expandedBody}
+              onLoadMore={onLoadMoreBody}
+            />
+          ) : activity.detail ? (
+            isReasoning ? (
+              <p className="max-w-[66ch] text-[12.5px] leading-[1.62] whitespace-pre-wrap break-words text-tertiary">
+                {activity.detail}
+              </p>
+            ) : (
+              <div
+                className={
+                  isFailed
+                    ? 'rounded-control border border-danger/25 bg-surface px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-status-danger-foreground'
+                    : 'rounded-control border border-border/70 bg-surface-muted/60 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-secondary'
+                }
+              >
+                {activity.detail}
+              </div>
+            )
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  )
+}
+
+export interface LiveActivityBarProps {
+  activities: readonly AgentActivity[]
+  agentId?: RuntimeAgentId | undefined
+  startedAt?: string | undefined
+  expanded: boolean
+  onToggleExpanded: (next: boolean) => void
+  loading?: boolean | undefined
+  truncated?: boolean | undefined
+  totalSteps?: number | undefined
+  oversizedActivities?:
+    | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+    | undefined
+  expandedBody?: ExpandedActivityBody | undefined
+  onLoadMoreBody?: LoadMoreActivityBody | undefined
+  fallbackLabel?: string | undefined
+}
+
+/**
+ * Calm single-line bottom live activity bar.
+ * Defaults to collapsed; clicking the status line reveals live frameless thought prose and steps.
+ */
+export function LiveActivityBar({
+  activities,
+  agentId,
+  startedAt,
+  expanded,
+  onToggleExpanded,
+  loading = false,
+  truncated = false,
+  totalSteps,
+  oversizedActivities,
+  expandedBody,
+  onLoadMoreBody,
+  fallbackLabel,
+}: LiveActivityBarProps): React.JSX.Element {
+  const { t } = useI18n()
+  const [contentMounted, setContentMounted] = useState(expanded)
+  const detailsId = useId()
+  const nowMs = useLiveNowMs(true)
+
+  useEffect(() => {
+    if (expanded || !contentMounted) return undefined
+    const timer = window.setTimeout(() => setContentMounted(false), COLLAPSE_RETAIN_FALLBACK_MS)
+    return () => window.clearTimeout(timer)
+  }, [expanded, contentMounted])
+
+  const latestTool =
+    activities.findLast((activity) => activity.kind === 'tool' && activity.status === 'running') ??
+    activities.findLast((activity) => activity.kind === 'tool')
+  const latestReasoning = activities.findLast((activity) => activity.kind === 'reasoning')
+
+  const latestToolDetail = latestTool?.detail
+    ?.split(/\r?\n/u)
+    .find((line) => line.trim().length > 0)
+    ?.trim()
+  const statusText = latestTool
+    ? latestTool.status === 'running' &&
+      classifyToolBucket(latestTool) === 'command' &&
+      latestToolDetail
+      ? t('conversation.work_log.running_command', { command: latestToolDetail })
+      : latestToolDetail && !latestTool.title.includes(latestToolDetail)
+        ? `${latestTool.title} · ${latestToolDetail}`
+        : latestTool.title
+    : latestReasoning
+      ? t('conversation.work_log.thinking')
+      : (fallbackLabel ?? t('conversation.work_log.working'))
+
+  const effectiveStartedAt = startedAt ?? activities[0]?.createdAt
+  const elapsed = formatWorkLogDuration(effectiveStartedAt, undefined, t, nowMs)
+  const accentClass = agentId ? speakerForegroundClass(agentId) : 'text-focus'
+  const guideClass = agentId ? speakerLineClass(agentId) : 'border-border-strong'
+  const canExpand = activities.length > 0
+  const showContent = expanded || contentMounted
+
+  return (
+    <div
+      data-pact-live-activity-bar
+      aria-label={t('conversation.work_log.live_aria')}
+      className="mt-1.5 flex flex-col gap-1.5"
+    >
+      <div className="flex items-center">
+        {canExpand ? (
+          <button
+            type="button"
+            data-pact-live-activity-toggle
+            aria-expanded={expanded}
+            aria-controls={detailsId}
+            onClick={() => {
+              const next = !expanded
+              if (next) setContentMounted(true)
+              onToggleExpanded(next)
+            }}
+            className="inline-flex min-h-7 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pr-2 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            <LoaderCircle
+              aria-hidden="true"
+              className={`session-activity-spin size-3.5 shrink-0 ${accentClass}`}
+              strokeWidth={1.9}
+            />
+            <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
+            {elapsed ? (
+              <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
+                {elapsed}
+              </span>
+            ) : null}
+            <ChevronRight
+              aria-hidden="true"
+              className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+              strokeWidth={1.8}
+            />
+          </button>
+        ) : (
+          <output className="inline-flex min-h-7 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
+            <LoaderCircle
+              aria-hidden="true"
+              className={`session-activity-spin size-3.5 shrink-0 ${accentClass}`}
+              strokeWidth={1.9}
+            />
+            <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
+            {elapsed ? (
+              <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
+                {elapsed}
+              </span>
+            ) : null}
+          </output>
+        )}
+      </div>
+
+      {canExpand ? (
+        <div
+          id={detailsId}
+          className="agent-activity-reveal"
+          data-expanded={expanded}
+          aria-hidden={!expanded}
+          inert={!expanded}
+          onTransitionEnd={(event) => {
+            if (
+              !expanded &&
+              event.target === event.currentTarget &&
+              event.propertyName === 'grid-template-rows'
+            ) {
+              setContentMounted(false)
+            }
+          }}
+        >
+          {showContent ? (
+            <div className={`min-h-0 overflow-hidden border-l-2 pl-3 ${guideClass}`}>
+              {loading && activities.length === 0 ? (
+                <p className="py-1 text-caption text-tertiary">
+                  {t('conversation.work_log.loading')}
+                </p>
+              ) : null}
+              {truncated ? (
+                <p className="pt-1 text-caption text-tertiary">
+                  {totalSteps && totalSteps > CONVERSATION_WORK_LOG_ITEMS
+                    ? t('conversation.work_log.latest_50_of_total', { total: totalSteps })
+                    : t('conversation.work_log.latest_50')}
+                </p>
+              ) : null}
+              <WorkLogEntriesList
+                activities={activities}
+                autoExpandReasoning
+                oversizedActivities={oversizedActivities}
+                expandedBody={expandedBody}
+                onLoadMoreBody={onLoadMoreBody}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+export interface AgentActivityListProps {
   activities: AgentActivity[]
+  summary?: WorkLogSegmentSummary | undefined
+  segmentOrdinal?: number | undefined
+  segmentOutcome?: 'completed' | 'stopped' | 'interrupted' | undefined
   active: boolean
+  agentId?: RuntimeAgentId | undefined
   defaultExpanded?: boolean
   preserveExpanded?: boolean
+  loading?: boolean | undefined
+  error?: string | undefined
+  onRetry?: (() => void) | undefined
   onExpandedChange?: ((expanded: boolean) => void) | undefined
   partial?: boolean
   truncationNotice?: string | undefined
-  oversizedActivities?: Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+  oversizedActivities?:
+    | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+    | undefined
   expandedBody?: ExpandedActivityBody | undefined
-  onLoadMoreBody?: LoadMoreActivityBody
+  onLoadMoreBody?: LoadMoreActivityBody | undefined
+  progressSteps?: readonly RunProgressStep[] | undefined
 }
 
+/**
+ * Calm collapsible Work Log summary bar for completed, frozen, stopped, and interrupted segments
+ * (and specialist inspector panels). Replaces the legacy 01..50 numbered wall completely.
+ */
 export function AgentActivityList({
   activities,
+  summary,
+  segmentOrdinal = 0,
+  segmentOutcome = 'completed',
   active,
+  agentId,
   defaultExpanded = false,
   preserveExpanded = false,
+  loading = false,
+  error,
+  onRetry,
   onExpandedChange,
-  partial = false,
   truncationNotice,
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  progressSteps,
 }: AgentActivityListProps): React.JSX.Element | null {
-  const [expanded, setExpanded] = useState(active || defaultExpanded)
-  const failedCount = activities.filter((activity) => activity.status === 'failed').length
+  const { t } = useI18n()
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [contentMounted, setContentMounted] = useState(defaultExpanded)
   const wasActiveRef = useRef(active)
   const wasDefaultExpandedRef = useRef(defaultExpanded)
   const headerRef = useRef<HTMLButtonElement>(null)
   const detailsId = useId()
+  const liveNowMs = useLiveNowMs(active)
 
   useEffect(() => {
-    if (wasActiveRef.current && !active && failedCount === 0 && !preserveExpanded)
+    if (wasActiveRef.current && !active && !preserveExpanded) {
       setExpanded(false)
-    if (!wasActiveRef.current && active) setExpanded(true)
+    }
     wasActiveRef.current = active
-  }, [active, failedCount, preserveExpanded])
+  }, [active, preserveExpanded])
+
   useEffect(() => {
-    if (!wasDefaultExpandedRef.current && defaultExpanded) setExpanded(true)
+    if (!wasDefaultExpandedRef.current && defaultExpanded) {
+      setContentMounted(true)
+      setExpanded(true)
+    }
     wasDefaultExpandedRef.current = defaultExpanded
   }, [defaultExpanded])
 
-  if (activities.length === 0) return null
+  useEffect(() => {
+    if (expanded || !contentMounted) return undefined
+    const timer = window.setTimeout(() => setContentMounted(false), COLLAPSE_RETAIN_FALLBACK_MS)
+    return () => window.clearTimeout(timer)
+  }, [expanded, contentMounted])
 
-  const label = active
-    ? `Working · ${activities.length} ${partial ? 'shown' : activities.length === 1 ? 'step' : 'steps'}`
-    : `Work log · ${activities.length} ${partial ? 'shown' : activities.length === 1 ? 'step' : 'steps'}`
+  const hasProgressOnly = Boolean(!active && progressSteps && progressSteps.length > 0)
+  if (!summary && activities.length === 0 && !loading && !error && !hasProgressOnly) {
+    return null
+  }
+
+  const effectiveOrdinal = summary?.segmentOrdinal ?? segmentOrdinal
+  const loadedToolCount = activities.filter((activity) => activity.kind === 'tool').length
+  const toolSteps = summary?.toolSteps ?? loadedToolCount
+  const effectiveStartedAt = summary?.startedAt ?? activities[0]?.createdAt
+  const effectiveEndedAt = summary?.endedAt ?? (active ? undefined : activities.at(-1)?.updatedAt)
+  const duration = formatWorkLogDuration(
+    effectiveStartedAt,
+    effectiveEndedAt,
+    t,
+    active ? liveNowMs : undefined,
+  )
+
+  const summaryLabel = (() => {
+    if (!duration) {
+      return t('conversation.work_log.show')
+    }
+    if (segmentOutcome === 'stopped') {
+      return toolSteps > 0
+        ? t('conversation.work_log.stopped_steps', { duration, count: toolSteps })
+        : t('conversation.work_log.stopped_duration', { duration })
+    }
+    if (segmentOutcome === 'interrupted') {
+      return toolSteps > 0
+        ? t('conversation.work_log.interrupted_steps', { duration, count: toolSteps })
+        : t('conversation.work_log.interrupted_duration', { duration })
+    }
+    if (effectiveOrdinal > 0) {
+      return toolSteps > 0
+        ? t('conversation.work_log.continued_steps', { duration, count: toolSteps })
+        : t('conversation.work_log.continued_duration', { duration })
+    }
+    return toolSteps > 0
+      ? t('conversation.work_log.worked_steps', { duration, count: toolSteps })
+      : t('conversation.work_log.worked_duration', { duration })
+  })()
+
+  const guideBorderClass =
+    segmentOutcome === 'stopped'
+      ? 'border-border-strong'
+      : segmentOutcome === 'interrupted'
+        ? 'border-status-warning-foreground/35'
+        : agentId
+          ? speakerLineClass(agentId)
+          : 'border-border-strong'
+
+  const iconAccentClass =
+    segmentOutcome === 'stopped'
+      ? 'text-tertiary'
+      : segmentOutcome === 'interrupted'
+        ? 'text-status-warning-foreground'
+        : agentId
+          ? speakerForegroundClass(agentId)
+          : 'text-secondary'
+
+  const effectiveTruncationNotice =
+    truncationNotice ??
+    (summary && activities.length > 0 && summary.toolSteps > loadedToolCount
+      ? summary.toolSteps > CONVERSATION_WORK_LOG_ITEMS
+        ? t('conversation.work_log.latest_50_of_total', { total: summary.toolSteps })
+        : t('conversation.work_log.latest_50')
+      : undefined)
+
+  const showContent = expanded || contentMounted
 
   return (
-    <section className="agent-activity" aria-label="Agent activity">
+    <section
+      data-pact-work-log-segment={effectiveOrdinal}
+      className={`agent-activity border-l-2 pl-3 ${guideBorderClass}`}
+      aria-label={t('conversation.activity.aria')}
+    >
       <button
         ref={headerRef}
-        className="group flex min-h-8 w-full items-center gap-2 text-left text-caption font-medium text-secondary hover:text-primary"
+        className="group inline-flex min-h-7 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pr-1.5 text-left text-caption font-medium text-secondary transition-colors duration-150 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
         type="button"
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => {
-          onExpandedChange?.(!expanded)
-          setExpanded(!expanded)
+          const next = !expanded
+          if (next) setContentMounted(true)
+          onExpandedChange?.(next)
+          setExpanded(next)
         }}
       >
         {active ? (
           <LoaderCircle
             aria-hidden="true"
-            className="session-activity-spin size-3.5 shrink-0"
-            strokeWidth={1.8}
+            className={`session-activity-spin size-3.5 shrink-0 ${iconAccentClass}`}
+            strokeWidth={1.9}
           />
-        ) : failedCount > 0 ? (
-          <X aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.8} />
+        ) : segmentOutcome === 'stopped' ? (
+          <Square aria-hidden="true" className="size-3 shrink-0 text-tertiary" strokeWidth={2} />
+        ) : segmentOutcome === 'interrupted' ? (
+          <AlertTriangle
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-status-warning-foreground"
+            strokeWidth={1.9}
+          />
         ) : (
-          <Check aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.8} />
+          <Check
+            aria-hidden="true"
+            className={`size-3.5 shrink-0 ${iconAccentClass}`}
+            strokeWidth={2}
+          />
         )}
-        <span>{label}</span>
-        {!expanded ? (
-          <ChevronDown aria-hidden="true" className="ml-auto size-3.5 shrink-0" strokeWidth={1.8} />
-        ) : null}
+        <span className="min-w-0 truncate tabular-nums">{summaryLabel}</span>
+        <ChevronRight
+          aria-hidden="true"
+          className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ease-out-pact group-hover:text-secondary ${expanded ? 'rotate-90' : ''}`}
+          strokeWidth={1.8}
+        />
       </button>
 
       <div
@@ -92,87 +807,81 @@ export function AgentActivityList({
         data-expanded={expanded}
         aria-hidden={!expanded}
         inert={!expanded}
+        onTransitionEnd={(event) => {
+          if (
+            !expanded &&
+            event.target === event.currentTarget &&
+            event.propertyName === 'grid-template-rows'
+          ) {
+            setContentMounted(false)
+          }
+        }}
       >
-        {expanded ? (
-          <div className="overflow-hidden">
-            {truncationNotice ? (
-              <p className="pt-1 text-caption text-tertiary">{truncationNotice}</p>
+        {showContent ? (
+          <div className="min-h-0 overflow-hidden">
+            {effectiveTruncationNotice ? (
+              <p className="pt-1 text-caption text-tertiary">{effectiveTruncationNotice}</p>
             ) : null}
-            <ol className="space-y-2 pb-1 pt-1">
-              {activities.map((activity) => (
-                <li key={activity.id} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-3">
-                  <div className="min-w-0">
-                    <p className="truncate text-caption font-medium text-primary">
-                      {activity.title}
-                    </p>
-                    {oversizedActivities?.[activity.id] && onLoadMoreBody ? (
-                      <LargeActivityPreview
-                        source={{
-                          activityId: activity.id,
-                          revision: oversizedActivities[activity.id]!.activity.detailRevision,
-                          bodyBytes: oversizedActivities[activity.id]!.detailBytes,
-                          preview: oversizedActivities[activity.id]!.preview,
-                          previewChars: oversizedActivities[activity.id]!.previewChars,
-                        }}
-                        expanded={expandedBody}
-                        onLoadMore={onLoadMoreBody}
-                      />
-                    ) : activity.detail ? (
-                      <p
-                        className={`${activity.kind === 'tool' ? 'font-mono' : ''} mt-0.5 whitespace-pre-wrap break-words text-caption leading-relaxed text-secondary`}
-                      >
-                        {activity.detail}
-                      </p>
-                    ) : activity.kind === 'reasoning' && activity.status === 'running' ? (
-                      <p className="mt-0.5 text-caption text-tertiary">Preparing a summary…</p>
-                    ) : null}
-                  </div>
-                  <ActivityStatus activity={activity} />
-                </li>
-              ))}
-            </ol>
-            <button
-              className="mt-1 flex min-h-7 w-full items-center justify-between text-caption text-tertiary transition-colors duration-150 hover:text-secondary"
-              type="button"
-              aria-label="Collapse work log"
-              aria-controls={detailsId}
-              aria-expanded
-              onClick={() => {
-                headerRef.current?.focus({ preventScroll: true })
-                onExpandedChange?.(false)
-                setExpanded(false)
-              }}
-            >
-              <span>Collapse</span>
-              <ChevronUp aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.8} />
-            </button>
+            {!active && progressSteps && progressSteps.length > 0 ? (
+              <ArchivedRunProgressSteps steps={progressSteps} embedded />
+            ) : null}
+            {loading && activities.length === 0 ? (
+              <div className="flex items-center gap-2 py-1.5 text-caption text-tertiary">
+                <LoaderCircle
+                  aria-hidden="true"
+                  className={`session-activity-spin size-3.5 shrink-0 ${iconAccentClass}`}
+                  strokeWidth={1.8}
+                />
+                <span>{t('conversation.work_log.loading')}</span>
+              </div>
+            ) : null}
+            {error && activities.length === 0 ? (
+              <div
+                className="flex flex-wrap items-center gap-2 py-1 text-caption text-danger"
+                role="alert"
+              >
+                <span>{error}</span>
+                {onRetry ? (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    {t('conversation.work_log.retry')}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {activities.length > 0 ? (
+              <>
+                <WorkLogEntriesList
+                  activities={activities}
+                  oversizedActivities={oversizedActivities}
+                  expandedBody={expandedBody}
+                  onLoadMoreBody={onLoadMoreBody}
+                />
+                {!active ? (
+                  <button
+                    className="mt-1 flex min-h-7 w-full cursor-pointer items-center justify-between rounded-control px-1 text-caption text-tertiary transition-colors duration-150 hover:text-secondary focus-visible:outline-2 focus-visible:outline-focus"
+                    type="button"
+                    aria-label={t('conversation.activity.collapse_aria')}
+                    aria-controls={detailsId}
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      headerRef.current?.focus({ preventScroll: true })
+                      onExpandedChange?.(false)
+                      setExpanded(false)
+                    }}
+                  >
+                    <span>{t('conversation.activity.collapse')}</span>
+                    <ChevronUp aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.8} />
+                  </button>
+                ) : null}
+              </>
+            ) : null}
           </div>
         ) : null}
       </div>
     </section>
-  )
-}
-
-function ActivityStatus({ activity }: { activity: AgentActivity }): React.JSX.Element {
-  if (activity.status === 'running') {
-    return (
-      <LoaderCircle
-        aria-label="Running"
-        className="session-activity-spin mt-0.5 size-3 shrink-0 text-tertiary"
-        strokeWidth={1.8}
-      />
-    )
-  }
-  if (activity.status === 'failed') {
-    return (
-      <X aria-label="Failed" className="mt-0.5 size-3 shrink-0 text-danger" strokeWidth={1.9} />
-    )
-  }
-  return (
-    <Check
-      aria-label="Completed"
-      className="mt-0.5 size-3 shrink-0 text-tertiary"
-      strokeWidth={1.9}
-    />
   )
 }

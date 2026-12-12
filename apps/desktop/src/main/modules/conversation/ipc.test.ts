@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => ({
   windows: new Map<object, unknown>(),
 }))
 vi.mock('electron', () => ({
+  app: { isPackaged: false },
   BrowserWindow: { fromWebContents: (sender: object) => harness.windows.get(sender) },
   ipcMain: {
     handle: (channel: string, handler: (...args: unknown[]) => unknown) =>
@@ -111,7 +112,6 @@ function patch(sessionId: string): ConversationPatch {
       {
         mode: 'replace',
         text: 'Transcript body',
-        hasActivities: false,
         hasComments: false,
         message: {
           id: randomUUID(),
@@ -456,5 +456,465 @@ describe('Conversation interest IPC owner', () => {
       error: { code: 'VALIDATION' },
     })
     expect(f.update.mock.calls.length).toBe(before)
+  })
+
+  it('allows two simultaneous active sessions per viewer for main + side chat and rejects three', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      mainId = randomUUID(),
+      sideChatId = randomUUID(),
+      thirdId = randomUUID()
+    const interest = harness.handlers.get(IPC_CHANNELS.conversationInterest)!
+    await expect(
+      interest(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionIds: [mainId, sideChatId], generation: 1 },
+      ),
+    ).resolves.toEqual(ready)
+    expect(f.update).toHaveBeenLastCalledWith([mainId, sideChatId], expect.any(Number))
+    expect(f.dispose.isSessionVisible(mainId)).toBe(true)
+    expect(f.dispose.isSessionVisible(sideChatId)).toBe(true)
+    const mainPatch = patch(mainId)
+    const sidePatch = patch(sideChatId)
+    f.publish(mainPatch, true)
+    f.publish(sidePatch, true)
+    expect(sender.send).toHaveBeenCalledTimes(2)
+
+    await expect(
+      interest(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionIds: [mainId, sideChatId, thirdId], generation: 2 },
+      ),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+  })
+
+  it('validates all 6 side-chat RPCs behind trusted main-frame access and releases their handlers on dispose', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      unregistered = new Contents(),
+      parentSessionId = randomUUID(),
+      sideChatId = randomUUID(),
+      operationId = randomUUID(),
+      now = new Date().toISOString()
+
+    const createReceipt = {
+      operationId,
+      sideChat: {
+        id: sideChatId,
+        parentSessionId,
+        projectId: randomUUID(),
+        title: 'New side chat',
+        origin: 'btw' as const,
+        anchorQuotePreview: null,
+        previewText: null,
+        status: 'draft' as const,
+        isRunning: false,
+        needsAttention: false,
+        hasUnread: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      cutoffId: randomUUID(),
+      maxMessageSequence: 0,
+    }
+    const listPage = {
+      parentSessionId,
+      items: [createReceipt.sideChat],
+      nextCursor: null,
+      prevCursor: null,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      activeCount: 0,
+      attentionCount: 0,
+      unreadCount: 0,
+    }
+    const syncReceipt = {
+      operationId,
+      sideChatId,
+      parentSessionId,
+      cutoffId: randomUUID(),
+      disposition: 'sent' as const,
+      mainMessageId: randomUUID(),
+      queuedOperationId: null,
+    }
+
+    const createSpy = vi
+      .spyOn(f.client, 'createSideChat')
+      .mockResolvedValue({ ok: true, value: createReceipt })
+    const readCreateSpy = vi
+      .spyOn(f.client, 'readCreateSideChatReceipt')
+      .mockResolvedValue({ ok: true, value: createReceipt })
+    const listSpy = vi
+      .spyOn(f.client, 'listSideChats')
+      .mockResolvedValue({ ok: true, value: listPage })
+    const discardSpy = vi
+      .spyOn(f.client, 'discardEmptySideChat')
+      .mockResolvedValue({ ok: true, value: { discarded: true } })
+    const syncSpy = vi
+      .spyOn(f.client, 'syncSideChatToMain')
+      .mockResolvedValue({ ok: true, value: syncReceipt })
+    const readSyncSpy = vi
+      .spyOn(f.client, 'readSyncSideChatReceipt')
+      .mockResolvedValue({ ok: true, value: syncReceipt })
+
+    const cases = [
+      {
+        channel: IPC_CHANNELS.sideChatCreate,
+        spy: createSpy,
+        valid: { origin: 'btw', operationId, parentSessionId },
+        invalid: [
+          { origin: 'btw', operationId, parentSessionId, extra: true },
+          {
+            origin: 'selection',
+            operationId,
+            parentSessionId,
+            messageId: randomUUID(),
+            quote: 'hello',
+            startOffset: 4,
+            endOffset: 4,
+          },
+        ],
+        expected: { ok: true, value: createReceipt },
+      },
+      {
+        channel: IPC_CHANNELS.sideChatCreateReceipt,
+        spy: readCreateSpy,
+        valid: { operationId },
+        invalid: [{ operationId: 'bad-id' }, { operationId, extra: 1 }],
+        expected: { ok: true, value: createReceipt },
+      },
+      {
+        channel: IPC_CHANNELS.sideChatList,
+        spy: listSpy,
+        valid: { parentSessionId },
+        invalid: [{ parentSessionId: 'bad-id' }, { parentSessionId, limit: 6 }],
+        expected: { ok: true, value: listPage },
+      },
+      {
+        channel: IPC_CHANNELS.sideChatDiscardEmpty,
+        spy: discardSpy,
+        valid: { sideChatId },
+        invalid: [{ sideChatId: 'bad-id' }, { sideChatId, force: true }],
+        expected: { ok: true, value: { discarded: true } },
+      },
+      {
+        channel: IPC_CHANNELS.sideChatSyncMain,
+        spy: syncSpy,
+        valid: {
+          operationId,
+          sideChatId,
+          content: '@Main takeaway',
+          expectedCommentsRevision: 0,
+        },
+        invalid: [
+          { operationId, sideChatId, content: '   ', expectedCommentsRevision: 0 },
+          {
+            operationId,
+            sideChatId,
+            inputId: randomUUID(),
+            content: 'cannot mix sealed and inline',
+            contentSha256: 'a'.repeat(64),
+            expectedCommentsRevision: 0,
+          },
+          {
+            operationId,
+            sideChatId,
+            content: 'x'.repeat(65 * 1024),
+            expectedCommentsRevision: 0,
+          },
+        ],
+        expected: { ok: true, value: syncReceipt },
+      },
+      {
+        channel: IPC_CHANNELS.sideChatSyncMainReceipt,
+        spy: readSyncSpy,
+        valid: { operationId },
+        invalid: [{ operationId: 'bad-id' }, { operationId, extra: true }],
+        expected: { ok: true, value: syncReceipt },
+      },
+    ] as const
+
+    for (const entry of cases) {
+      const handler = harness.handlers.get(entry.channel)
+      if (!handler) throw new Error(`Missing IPC handler for ${entry.channel}`)
+      // oxlint-disable-next-line no-await-in-loop -- Verify each channel independently before disposal.
+      await expect(
+        handler({ sender, senderFrame: sender.mainFrame }, entry.valid),
+      ).resolves.toEqual(entry.expected)
+      expect(entry.spy).toHaveBeenCalledTimes(1)
+      for (const bad of entry.invalid) {
+        // oxlint-disable-next-line no-await-in-loop -- Check each invalid payload sequentially.
+        await expect(
+          handler({ sender, senderFrame: sender.mainFrame }, bad),
+        ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+      }
+      expect(() =>
+        handler({ sender, senderFrame: { url: sender.mainFrame.url } }, entry.valid),
+      ).toThrow('Rejected IPC request from a non-main frame.')
+      expect(() =>
+        handler({ sender: unregistered, senderFrame: unregistered.mainFrame }, entry.valid),
+      ).toThrow('Rejected IPC request from an unregistered or inactive window.')
+      expect(entry.spy).toHaveBeenCalledTimes(1)
+    }
+
+    expect(syncSpy.mock.calls[0]![1]).toMatch(/^[a-f\d-]{36}$/iu)
+
+    f.dispose()
+    for (const entry of cases) {
+      expect(harness.handlers.has(entry.channel), `handler ${entry.channel} removed`).toBe(false)
+    }
+  })
+
+  it('marks resync.messages when stripping sessionControlActions or queue for hidden/uninterested windows', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      sessionId = randomUUID()
+    await f.select(sender, sessionId, 1)
+    sender.visible = false
+    sender.send.mockClear()
+
+    const receiptPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      sessionControlActions: [
+        {
+          id: randomUUID(),
+          sourceSessionId: sessionId,
+          sourceRunId: randomUUID(),
+          sourceMessageId: null,
+          kind: 'create_session' as const,
+          status: 'completed' as const,
+          targetProjectId: randomUUID(),
+          targetProjectName: 'Project',
+          targetSessionId: randomUUID(),
+          targetSessionTitle: 'Child Session',
+          crossProject: false,
+          summary: {},
+          hopDepth: 0,
+          deliveredMessageId: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+    }
+    f.publish(receiptPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentReceipt = sender.send.mock.calls[0]![1]
+    expect(sentReceipt).toBeTypeOf('object')
+    expect(
+      sentReceipt && typeof sentReceipt === 'object'
+        ? Reflect.get(sentReceipt, 'sessionControlActions')
+        : null,
+    ).toBeUndefined()
+    expect(
+      sentReceipt && typeof sentReceipt === 'object' ? Reflect.get(sentReceipt, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+
+    sender.send.mockClear()
+    const queuePatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      queue: {
+        enabled: false,
+        revision: 2,
+        input: {
+          id: randomUUID(),
+          revision: 2,
+          recipient: 'claude' as const,
+          preview: 'Incoming cross-session prompt',
+          workflowCommand: false,
+          state: 'paused' as const,
+          pauseReasonCode: 'cross_session_permission' as const,
+          imageCount: 0,
+          commentCount: 0,
+          skillCount: 0,
+        },
+      },
+    }
+    f.publish(queuePatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentQueue = sender.send.mock.calls[0]![1]
+    expect(sentQueue).toBeTypeOf('object')
+    expect(
+      sentQueue && typeof sentQueue === 'object' ? Reflect.get(sentQueue, 'queue') : null,
+    ).toBeUndefined()
+    expect(
+      sentQueue && typeof sentQueue === 'object' ? Reflect.get(sentQueue, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+
+    // Module C: hidden window stripping runs with leadHandoffProposal/leadHandoffState must also set resync.messages=true
+    sender.send.mockClear()
+    const handoffPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [
+        {
+          id: randomUUID(),
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex' as const,
+          status: 'completed' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+          leadHandoffState: 'pending' as const,
+          leadHandoffProposal: {
+            id: randomUUID(),
+            actionKind: 'create_session' as const,
+            targetLabel: 'New Audit',
+            draftInstruction: 'Check logs.',
+            crossProject: false,
+            createdAt: '2026-12-08T12:00:00.000Z',
+          },
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    }
+    f.publish(handoffPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentHandoff = sender.send.mock.calls[0]![1]
+    expect(
+      sentHandoff && typeof sentHandoff === 'object' ? Reflect.get(sentHandoff, 'resync') : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+
+    // Hidden window stripping delegations or active specialist runs must also set resync.messages=true
+    sender.send.mockClear()
+    const delegationPatch = {
+      ...patch(sessionId),
+      messages: [],
+      runs: [
+        {
+          id: randomUUID(),
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex' as const,
+          roleId: 'builtin:advisor',
+          roleSlug: 'advisor',
+          roleDisplayName: 'Advisor',
+          roleCapability: 'read_only' as const,
+          rolePersistence: 'ephemeral_cold' as const,
+          turnWriteAccess: 'read_only' as const,
+          status: 'running' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+      delegations: [
+        {
+          id: randomUUID(),
+          sessionId,
+          rootUserMessageId: randomUUID(),
+          parentRunId: randomUUID(),
+          turnSequenceOrdinal: 1,
+          targetRoleId: 'builtin:advisor',
+          targetRoleSlug: 'advisor',
+          targetRoleDisplayName: 'Advisor',
+          targetRoleRevision: 1,
+          targetAgentId: 'codex' as const,
+          capability: 'read_only' as const,
+          turnWriteAccess: 'read_only' as const,
+          status: 'running' as const,
+          goal: 'Inspect traces',
+          doneCriteria: 'Report causes',
+          createdAt: '2026-12-08T12:00:00.000Z',
+          updatedAt: '2026-12-08T12:00:00.000Z',
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    }
+    f.publish(delegationPatch, false)
+    expect(sender.send).toHaveBeenCalledTimes(1)
+    const sentDelegation = sender.send.mock.calls[0]![1]
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'delegations')
+        : null,
+    ).toBeUndefined()
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'runs')
+        : null,
+    ).toEqual([])
+    expect(
+      sentDelegation && typeof sentDelegation === 'object'
+        ? Reflect.get(sentDelegation, 'resync')
+        : null,
+    ).toEqual({
+      messages: true,
+      drafts: false,
+      activityRunIds: [],
+    })
+  })
+
+  it('validates conversationResolveLeadHandoff behind trusted main-frame access and releases it on dispose', async () => {
+    const f = fixture(),
+      sender = f.viewer(),
+      unregistered = new Contents(),
+      sessionId = randomUUID(),
+      runId = randomUUID()
+    const resolvedPatch = patch(sessionId)
+    const resolveSpy = vi
+      .spyOn(f.client, 'resolveLeadHandoffProposal')
+      .mockResolvedValue({ ok: true, value: resolvedPatch })
+    const handler = harness.handlers.get(IPC_CHANNELS.conversationResolveLeadHandoff)
+    if (!handler) throw new Error('Missing IPC handler for conversationResolveLeadHandoff')
+
+    await expect(
+      handler({ sender, senderFrame: sender.mainFrame }, { sessionId, runId, state: 'dismissed' }),
+    ).resolves.toEqual({ ok: true, value: resolvedPatch })
+    expect(resolveSpy).toHaveBeenCalledTimes(1)
+
+    for (const invalid of [
+      { sessionId: 'bad', runId, state: 'dismissed' },
+      { sessionId, runId, state: 'pending' },
+      { sessionId, runId, state: 'handed_off' },
+      { sessionId, runId, state: 'dismissed', extra: true },
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Validate each invalid payload independently.
+      await expect(
+        handler({ sender, senderFrame: sender.mainFrame }, invalid),
+      ).resolves.toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    }
+    expect(() =>
+      handler(
+        { sender, senderFrame: { url: sender.mainFrame.url } },
+        { sessionId, runId, state: 'dismissed' },
+      ),
+    ).toThrow('Rejected IPC request from a non-main frame.')
+    expect(() =>
+      handler(
+        { sender: unregistered, senderFrame: unregistered.mainFrame },
+        { sessionId, runId, state: 'dismissed' },
+      ),
+    ).toThrow('Rejected IPC request from an unregistered or inactive window.')
+
+    f.dispose()
+    expect(harness.handlers.has(IPC_CHANNELS.conversationResolveLeadHandoff)).toBe(false)
   })
 })

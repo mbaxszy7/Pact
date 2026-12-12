@@ -1,8 +1,11 @@
-import type {
-  RuntimeAgentId,
-  SessionActivity,
-  SessionStatus,
-  SessionTitleSource,
+import {
+  DEFAULT_SESSION_TITLE,
+  DEFAULT_SIDE_CHAT_TITLE,
+  type RuntimeAgentId,
+  type SessionActivity,
+  type SessionStatus,
+  type SessionTitleSource,
+  type TitlePlaceholderKind,
 } from '@pact/contracts'
 
 const PACT_PROMPT_ENVELOPE_MARKER = '"version":"pact-agent-prompt-v1"'
@@ -13,13 +16,38 @@ export interface LatestRunActivity {
   attemptCount: number
 }
 
+export interface ProjectedSessionTitle {
+  readonly title: string
+  readonly titleSource: SessionTitleSource
+  readonly titlePlaceholderKind?: TitlePlaceholderKind
+}
+
 export function projectSessionTitle(
   title: string,
   source: SessionTitleSource,
-): { title: string; titleSource: SessionTitleSource } {
-  return source === 'agent' && title.includes(PACT_PROMPT_ENVELOPE_MARKER)
-    ? { title: 'New session', titleSource: 'placeholder' }
-    : { title, titleSource: source }
+  placeholderOrKind: 'New session' | 'New side chat' | TitlePlaceholderKind = 'session',
+): ProjectedSessionTitle {
+  const kind: TitlePlaceholderKind =
+    placeholderOrKind === 'side_chat' || placeholderOrKind === 'New side chat'
+      ? 'side_chat'
+      : 'session'
+  const canonicalDefault = kind === 'side_chat' ? DEFAULT_SIDE_CHAT_TITLE : DEFAULT_SESSION_TITLE
+
+  if (source === 'agent' && title.includes(PACT_PROMPT_ENVELOPE_MARKER)) {
+    return {
+      title: canonicalDefault,
+      titleSource: 'placeholder',
+      titlePlaceholderKind: kind,
+    }
+  }
+  if (source === 'placeholder' && title === canonicalDefault) {
+    return {
+      title,
+      titleSource: 'placeholder',
+      titlePlaceholderKind: kind,
+    }
+  }
+  return { title, titleSource: source }
 }
 
 export function deriveSessionActivity(

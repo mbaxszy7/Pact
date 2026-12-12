@@ -1,9 +1,16 @@
-import { randomUUID } from 'node:crypto'
-
-import type {
-  DefaultSessionSettingsEditorState,
-  RpcResult,
+import {
+  resolveConfiguredAgents,
+  type DefaultSessionSettingsEditorState,
+  type ProjectSessionDefaultsEditorState,
+  type ProjectSessionDefaultsGetInput,
+  type ProjectSessionDefaultsResetInput,
+  type ProjectSessionDefaultsSaveInput,
+  type ProjectSessionDefaultsState,
+  type RequestedAgentsInput,
+  type RpcResult,
   SessionArchiveInput,
+  SessionPinInput,
+  SessionSidebarHiddenInput,
   SessionCatalogChange,
   SessionCatalogPage,
   SessionCatalogPageInput,
@@ -19,24 +26,61 @@ import type {
   NativeSessionOpenInput,
   NativeJumpListSuppressionInput,
   NativeSessionRow,
+  SessionPage,
+  SessionPageInput,
+  SessionGroupPage,
+  SessionGroupPageInput,
+  SessionGroupDetail,
+  SessionGroupDetailInput,
+  SessionMembership,
+  SessionMembershipInput,
+  LocateSessionNavigationInput,
+  LocatedSessionNavigation,
+  SessionCreationState,
+  SessionCreationStateInput,
+  CreateSessionGroupInput,
+  UpdateSessionGroupInput,
+  MoveSessionGroupInput,
+  DissolveSessionGroupInput,
+  SetSessionGroupInput,
+  SessionGroupMutation,
 } from '@pact/contracts'
-
 import {
   OversizedCatalogSessionError,
   ProjectCatalogRepository,
+  SessionPermissionConfirmationError,
+  SessionPinLimitError,
   SessionRepository,
+  SessionSettingsConflictError,
+  SessionWorktreeConflictError,
   StaleCatalogCursorError,
+  StaleSessionGroupError,
+  WorkspaceArchiveConflictError,
 } from '@pact/persistence'
 
+import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
+import {
+  SessionWorktreeError,
+  type PreparedNewWorktree,
+  type SessionWorktreeManager,
+} from '../session-worktree/session-worktree-manager'
+import {
+  defaultResolveSessionWorkspaceRoot,
+  type SessionWorkspaceRootResolver,
+} from './session-workspace-root'
 
 export class SessionWorkspace {
+  private pendingCreation: SessionCreationStateInput | undefined
+
   constructor(
     private readonly projects: ProjectCatalogRepository,
     private readonly sessions: SessionRepository,
     private readonly defaultSettings: DefaultSessionSettings,
     private readonly onTitleChanged?: (sessionId: string) => void,
     private readonly onNativeMetadataChanged?: () => void,
+    private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
+    private readonly sessionWorktrees?: SessionWorktreeManager,
   ) {}
 
   readQuitRecent(): NativeSessionRow[] {
@@ -97,13 +141,159 @@ export class SessionWorkspace {
     }
   }
 
-  async prepareCreation(projectId: string): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
+  loadPage(input: SessionPageInput): RpcResult<SessionPage> {
+    try {
+      return { ok: true, value: this.sessions.readSessionPage(input) }
+    } catch (error) {
+      if (error instanceof StaleCatalogCursorError) {
+        return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+      }
+      if (error instanceof OversizedCatalogSessionError) {
+        return { ok: false, error: { code: 'VALIDATION', message: error.message } }
+      }
+      return { ok: false, error: { code: 'INTERNAL', message: 'Sessions could not be loaded.' } }
+    }
+  }
+
+  loadGroups(input: SessionGroupPageInput): RpcResult<SessionGroupPage> {
+    try {
+      return { ok: true, value: this.sessions.readSessionGroups(input) }
+    } catch (error) {
+      if (error instanceof StaleSessionGroupError) {
+        return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+      }
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Session groups could not be loaded.' },
+      }
+    }
+  }
+
+  loadGroup(input: SessionGroupDetailInput): RpcResult<SessionGroupDetail> {
+    try {
+      return { ok: true, value: this.sessions.readSessionGroup(input) }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'The Session group could not be loaded.' },
+      }
+    }
+  }
+
+  loadMembership(input: SessionMembershipInput): RpcResult<SessionMembership> {
+    try {
+      return { ok: true, value: this.sessions.readSessionMembership(input) }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Session membership could not be loaded.' },
+      }
+    }
+  }
+
+  locate(input: LocateSessionNavigationInput): RpcResult<LocatedSessionNavigation> {
+    try {
+      return { ok: true, value: this.sessions.locateSessionNavigation(input) }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'The Session could not be located.' },
+      }
+    }
+  }
+
+  loadCreationState(input: SessionCreationStateInput): RpcResult<SessionCreationState> {
+    try {
+      const current = this.sessions.readSessionCreationState(input)
+      return {
+        ok: true,
+        value:
+          this.pendingCreation?.sessionId === input.sessionId &&
+          this.pendingCreation.projectId === input.projectId
+            ? {
+                state: 'pending',
+                revision: current.revision,
+                catalogRevision: current.catalogRevision,
+              }
+            : current,
+      }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'The Session creation state could not be loaded.' },
+      }
+    }
+  }
+
+  createGroup(input: CreateSessionGroupInput): RpcResult<SessionGroupMutation> {
+    try {
+      return { ok: true, value: this.sessions.createSessionGroup(input) }
+    } catch (error) {
+      return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be created.')
+    } finally {
+      this.nativeMetadataChanged()
+    }
+  }
+
+  updateGroup(input: UpdateSessionGroupInput): RpcResult<SessionGroupMutation> {
+    try {
+      return { ok: true, value: this.sessions.updateSessionGroup(input) }
+    } catch (error) {
+      return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be updated.')
+    }
+  }
+
+  moveGroup(input: MoveSessionGroupInput): RpcResult<SessionGroupMutation> {
+    try {
+      return { ok: true, value: this.sessions.moveSessionGroup(input) }
+    } catch (error) {
+      return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be moved.')
+    }
+  }
+
+  dissolveGroup(input: DissolveSessionGroupInput): RpcResult<SessionGroupMutation> {
+    try {
+      return { ok: true, value: this.sessions.dissolveSessionGroup(input) }
+    } catch (error) {
+      return SessionWorkspace.groupMutationFailure(
+        error,
+        'The Session group could not be dissolved.',
+      )
+    } finally {
+      this.nativeMetadataChanged()
+    }
+  }
+
+  setGroup(input: SetSessionGroupInput): RpcResult<SessionGroupMutation> {
+    try {
+      return { ok: true, value: this.sessions.setSessionGroup(input) }
+    } catch (error) {
+      return SessionWorkspace.groupMutationFailure(
+        error,
+        'The Session could not be moved to that group.',
+      )
+    } finally {
+      this.nativeMetadataChanged()
+    }
+  }
+
+  async prepareCreation(
+    projectId: string,
+    requestedAgents?: RequestedAgentsInput,
+  ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     const project = this.projects.find(projectId)
-    if (!project) {
+    if (!project || project.archivedAt) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
 
-    const prepared = await this.defaultSettings.loadEditorState(project.directoryPath)
+    const prepared =
+      typeof this.defaultSettings.loadProjectCreationEditorState === 'function'
+        ? await this.defaultSettings.loadProjectCreationEditorState(
+            projectId,
+            project.directoryPath,
+            requestedAgents,
+          )
+        : await this.defaultSettings.loadEditorState(project.directoryPath, requestedAgents)
     if (!prepared.ok) return prepared
     return prepared.value.current
       ? prepared
@@ -116,42 +306,194 @@ export class SessionWorkspace {
         }
   }
 
+  async loadProjectDefaults(
+    input: ProjectSessionDefaultsGetInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsEditorState>> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.loadProjectDefaultsEditorState(
+      input.projectId,
+      project.directoryPath,
+      input.requestedAgents,
+    )
+  }
+
+  async saveProjectDefaults(
+    input: ProjectSessionDefaultsSaveInput,
+  ): Promise<RpcResult<ProjectSessionDefaultsState>> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.saveProjectDefaults(input, project.directoryPath)
+  }
+
+  resetProjectDefaults(
+    input: ProjectSessionDefaultsResetInput,
+  ): RpcResult<ProjectSessionDefaultsState> {
+    const project = this.projects.find(input.projectId)
+    if (!project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+    }
+    return this.defaultSettings.resetProjectDefaults(input.projectId)
+  }
+
   async create(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>> {
     const project = this.projects.find(input.projectId)
     if (!project) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
-
-    const validation = await this.defaultSettings.validateSettings(
-      input.settings,
-      project.directoryPath,
-    )
-    if (!validation.ok) return validation
-
-    try {
-      const createdAt = new Date().toISOString()
+    if (this.pendingCreation !== undefined) {
       return {
-        ok: true,
-        value: this.sessions.create(
-          {
-            id: randomUUID(),
-            projectId: input.projectId,
-            title: 'New session',
-            createdAt,
-          },
-          input.settings,
-        ),
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Another Session is still being created.' },
       }
+    }
+    this.pendingCreation = { sessionId: input.sessionId, projectId: input.projectId }
+    try {
+      if (this.sessions.find(input.sessionId)) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'This Session already exists. Read its current state before retrying.',
+          },
+        }
+      }
+      const effectiveDefaultPermission =
+        typeof this.defaultSettings.effectiveDefaultPermissionMode === 'function'
+          ? this.defaultSettings.effectiveDefaultPermissionMode(input.projectId)
+          : this.defaultSettings.currentDefaultPermissionMode?.()
+      if (
+        input.settings.permissionMode === 'full' &&
+        input.confirmedFullAccess !== true &&
+        (effectiveDefaultPermission !== 'full' || input.saveAsProjectDefaults === true)
+      ) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
+        }
+      }
+      const validation = await this.defaultSettings.validateSettings(
+        input.settings,
+        project.directoryPath,
+      )
+      if (!validation.ok) return validation
+      const createdAt = new Date().toISOString()
+      const createOptions = {
+        confirmedFullAccess: input.confirmedFullAccess,
+        ...(input.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
+      }
+
+      const worktreeRequest = input.worktree
+      if (worktreeRequest && worktreeRequest.mode !== 'main') {
+        if (!this.sessionWorktrees) {
+          return {
+            ok: false,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE',
+              message: 'Isolated worktrees are unavailable in this runtime.',
+            },
+          }
+        }
+        if (worktreeRequest.mode === 'reuse') {
+          await this.sessionWorktrees.assertPreservedWorktreeReady(
+            input.projectId,
+            worktreeRequest.worktreeId,
+          )
+          const created = this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt,
+            },
+            input.settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
+            createOptions,
+          )
+          if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+          return { ok: true, value: created }
+        }
+        let prepared: PreparedNewWorktree | undefined
+        try {
+          prepared = await this.sessionWorktrees.prepareNewWorktree(input.projectId, {
+            baseRef: worktreeRequest.baseRef,
+            branchName: worktreeRequest.branchName,
+          })
+          const created = this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt,
+            },
+            input.settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            {
+              mode: 'new',
+              worktreeId: prepared.worktreeId,
+              canonicalPath: prepared.canonicalPath,
+              branchName: prepared.branchName,
+              baseCommitOid: prepared.baseCommitOid,
+            },
+            createOptions,
+          )
+          if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+          return {
+            ok: true,
+            value: {
+              ...created,
+              ...(prepared.copiedEnvFiles.length
+                ? { copiedEnvFiles: prepared.copiedEnvFiles }
+                : {}),
+              ...(prepared.skippedEnvSymlinks.length
+                ? { skippedEnvSymlinks: prepared.skippedEnvSymlinks }
+                : {}),
+            },
+          }
+        } catch (error) {
+          if (prepared) await prepared.rollback()
+          throw error
+        }
+      }
+
+      const created = this.sessions.create(
+        {
+          id: input.sessionId,
+          projectId: input.projectId,
+          title: 'New session',
+          createdAt,
+        },
+        input.settings,
+        input.groupId ?? null,
+        input.expectedGroupRevision,
+        undefined,
+        createOptions,
+      )
+      if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+      return { ok: true, value: created }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be created.')
     } finally {
+      this.pendingCreation = undefined
       this.nativeMetadataChanged()
     }
   }
 
   archive(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.archive(input.sessionId, input.operationId) }
+      return {
+        ok: true,
+        value: this.sessions.archive(input.sessionId, input.operationId, {
+          removeWorktree: input.worktreeDisposition === 'remove',
+        }),
+      }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be deleted.')
     } finally {
@@ -207,11 +549,53 @@ export class SessionWorkspace {
     }
   }
 
+  setSidebarHidden(input: SessionSidebarHiddenInput): RpcResult<SessionCatalogChange> {
+    try {
+      return { ok: true, value: this.sessions.setSidebarHidden(input) }
+    } catch (error) {
+      return SessionWorkspace.catalogMutationFailure(
+        error,
+        'Sidebar visibility could not be saved.',
+      )
+    }
+  }
+
+  setPinned(input: SessionPinInput): RpcResult<SessionCatalogChange> {
+    try {
+      return { ok: true, value: this.sessions.setPinned(input) }
+    } catch (error) {
+      if (error instanceof SessionPinLimitError) {
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION',
+            message: error.message,
+            messageKey: 'nav.pin_limit_reached',
+            messageParams: { max: error.max },
+          },
+        }
+      }
+      return SessionWorkspace.catalogMutationFailure(error, 'Session pin state could not be saved.')
+    }
+  }
+
   async loadSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
 
-    const prepared = await this.defaultSettings.loadEditorState(context.value.projectDirectory)
+    const requestedAgents =
+      input.requestedAgents ?? resolveConfiguredAgents(context.value.session.settings)
+    const prepared =
+      typeof this.defaultSettings.loadSessionEditorState === 'function'
+        ? await this.defaultSettings.loadSessionEditorState(
+            input.sessionId,
+            context.value.projectDirectory,
+            requestedAgents,
+          )
+        : await this.defaultSettings.loadEditorState(
+            context.value.projectDirectory,
+            requestedAgents,
+          )
     if (!prepared.ok) return prepared
     return {
       ok: true,
@@ -224,12 +608,22 @@ export class SessionWorkspace {
   ): Promise<RpcResult<SessionSettingsSaveResult>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
+    if (context.value.session.parentSessionId) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Side chat settings are read-only and inherit from the main chat.',
+        },
+      }
+    }
 
     const validation = await this.defaultSettings.validateSettings(
       input.settings,
       context.value.projectDirectory,
     )
     if (!validation.ok) return validation
+    const resolvedCatalogs = validation.value.modelCatalogs
 
     try {
       const current = this.sessions.find(input.sessionId)
@@ -238,32 +632,100 @@ export class SessionWorkspace {
       return {
         ok: true,
         value: {
-          catalogChange: this.sessions.saveSettings(input.sessionId, {
-            ...input.settings,
-            permissionModes: current.settings.permissionModes,
-            agents: {
-              claude: {
-                ...input.settings.agents.claude,
-                speed: current.settings.agents.claude.speed ?? 'native',
+          catalogChange: this.sessions.saveSettings(
+            input.sessionId,
+            {
+              lead: {
+                ...input.settings.lead,
+                permissionMode:
+                  input.settings.lead.permissionMode ?? current.settings.lead.permissionMode,
+                speed:
+                  input.settings.lead.agentId !== current.settings.lead.agentId
+                    ? 'native'
+                    : (input.settings.lead.speed ?? current.settings.lead.speed ?? 'native'),
               },
-              codex: {
-                ...input.settings.agents.codex,
-                speed: current.settings.agents.codex.speed ?? 'native',
-              },
+              roles: input.settings.roles,
             },
-          }),
-          modelCatalogs: validation.value.modelCatalogs,
+            input.expectedRevision,
+          ),
+          modelCatalogs: resolvedCatalogs,
         },
       }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session settings could not be saved.')
+    } finally {
+      this.nativeMetadataChanged()
     }
+  }
+
+  async saveSettingsAndReconcile(
+    input: SessionSettingsSaveInput,
+    reconcile: (sessionId: string) => Promise<void>,
+    onResult: (result: RpcResult<SessionSettingsSaveResult>) => void,
+  ): Promise<void> {
+    let result = await this.saveSettings(input)
+    if (result.ok || result.error.code === 'UNCERTAIN') {
+      try {
+        await reconcile(input.sessionId)
+      } catch {
+        recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
+        if (result.ok) {
+          result = {
+            ok: false,
+            error: {
+              code: 'UNCERTAIN',
+              message:
+                'Session settings were saved, but retiring the previous Full access agent process could not be confirmed.',
+            },
+          }
+        }
+      }
+    }
+    onResult(result)
+  }
+
+  async savePermissionAndReconcile(
+    input: SessionPermissionSaveInput,
+    reconcile: (sessionId: string) => Promise<void>,
+    onResult: (result: RpcResult<SessionCatalogChange>) => void,
+  ): Promise<void> {
+    let result = this.savePermission(input)
+    if (result.ok || result.error.code === 'UNCERTAIN') {
+      try {
+        await reconcile(input.sessionId)
+      } catch {
+        recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
+        if (result.ok) {
+          result = {
+            ok: false,
+            error: {
+              code: 'UNCERTAIN',
+              message:
+                'Session permission was saved, but retiring the previous Full access agent process could not be confirmed.',
+            },
+          }
+        }
+      }
+    }
+    onResult(result)
   }
 
   savePermission(input: SessionPermissionSaveInput): RpcResult<SessionCatalogChange> {
     try {
+      if (this.sessions.find(input.sessionId)?.parentSessionId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Side chat permissions are read-only and inherit from the main chat.',
+          },
+        }
+      }
       return { ok: true, value: this.sessions.savePermission(input) }
     } catch (error) {
+      if (error instanceof OversizedCatalogSessionError) {
+        return SessionWorkspace.catalogMutationFailure(error, 'Permissions could not be saved.')
+      }
       return {
         ok: false,
         error: {
@@ -276,6 +738,15 @@ export class SessionWorkspace {
 
   saveSpeed(input: SessionSpeedSaveInput): RpcResult<SessionCatalogChange> {
     try {
+      if (this.sessions.find(input.sessionId)?.parentSessionId) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Side chat speed is read-only and inherit from the main chat.',
+          },
+        }
+      }
       return { ok: true, value: this.sessions.saveSpeed(input) }
     } catch (error) {
       return {
@@ -305,19 +776,52 @@ export class SessionWorkspace {
     if (!project) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
-    return { ok: true, value: { session, projectDirectory: project.directoryPath } }
+    const effectiveCwd = this.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+    return { ok: true, value: { session, projectDirectory: effectiveCwd } }
   }
 
-  private static catalogMutationFailure(
-    error: unknown,
-    fallback: string,
-  ): { ok: false; error: { code: 'INTERNAL' | 'UNCERTAIN'; message: string } } {
+  private static catalogMutationFailure(error: unknown, fallback: string): RpcResult<never> {
+    if (error instanceof SessionWorktreeError) {
+      return { ok: false, error: { code: error.code, message: error.message } }
+    }
+    if (error instanceof SessionPermissionConfirmationError) {
+      return { ok: false, error: { code: 'VALIDATION', message: error.message } }
+    }
+    if (
+      error instanceof SessionSettingsConflictError ||
+      error instanceof StaleSessionGroupError ||
+      error instanceof SessionWorktreeConflictError ||
+      error instanceof WorkspaceArchiveConflictError
+    ) {
+      return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+    }
     return error instanceof OversizedCatalogSessionError
       ? {
           ok: false,
           error: {
             code: 'UNCERTAIN',
             message: `${error.message} The change may have been saved; refresh the Catalog before retrying.`,
+          },
+        }
+      : { ok: false, error: { code: 'INTERNAL', message: fallback } }
+  }
+
+  private static groupMutationFailure(
+    error: unknown,
+    fallback: string,
+  ): {
+    ok: false
+    error: { code: 'CONFLICT' | 'INTERNAL' | 'UNCERTAIN'; message: string }
+  } {
+    if (error instanceof SessionSettingsConflictError || error instanceof StaleSessionGroupError) {
+      return { ok: false, error: { code: 'CONFLICT', message: error.message } }
+    }
+    return error instanceof OversizedCatalogSessionError
+      ? {
+          ok: false,
+          error: {
+            code: 'UNCERTAIN',
+            message: `${error.message} The change may have been saved; reload before retrying.`,
           },
         }
       : { ok: false, error: { code: 'INTERNAL', message: fallback } }

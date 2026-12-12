@@ -1,0 +1,1262 @@
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
+
+import type { AgentCollaborationSourceReader, AgentRunInput } from '@pact/agent-runtime'
+import type {
+  CollaborationInputObservation,
+  CollaborationTask,
+  CollaborationTurnAuthorization,
+  DelegateRoleInput,
+  PactMcpServerName,
+} from '@pact/contracts'
+
+import {
+  COLLABORATION_PLAN_CHUNK_BYTES,
+  COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
+  LEAD_ROLE_ID,
+  PACT_MCP_SERVER_NAMES,
+  admitCollaborationReviewInput,
+  buildDelegateRoleToolDescription,
+  collaborationInputOutcomeAllowed,
+  collaborationInputResultSchema,
+  collaborationPlanRetentionInputSchema,
+  collaborationPublishPlanInputSchema,
+  collaborationPublishPlanInputShape,
+  collaborationReviewClaudeInputSchema,
+  collaborationSourceAnyReadSchema,
+  createSessionToolInputShape,
+  delegateRoleInputSchema,
+  delegateRoleInputShape,
+  listSessionsToolInputShape,
+  listTerminalsToolInputShape,
+  organizeSessionToolInputShape,
+  proposeLeadSessionActionToolInputShape,
+  readPactLogsToolInputShape,
+  readSessionToolInputShape,
+  readTerminalToolInputShape,
+  sendSessionMessageToolInputShape,
+  sessionTitleInputSchema,
+  sessionTitleInputShape,
+} from '@pact/contracts'
+
+import type { NativePermissionWait } from '../native-permission-wait'
+
+import {
+  collaborationInputResultDescription,
+  collaborationInputResultReceiptText,
+  collaborationInstructions,
+  collaborationPlanRetentionReceiptText,
+  collaborationSourceToolDescription,
+  frozenSourceInstructions,
+} from '../collaboration-prompt'
+import { readFrozenSourceTool } from '../frozen-source-reader'
+import { BoundedSourceReadQueue } from '../source-read-queue'
+
+interface ClaudeOpenPlanPublishState {
+  chunks: Buffer[]
+  byteLength: number
+  completedMarkdown?: string
+}
+
+export interface ClaudeTurnMcpServerParams {
+  readonly serverName: PactMcpServerName
+  readonly input: AgentRunInput
+  readonly workflow: CollaborationTask | undefined
+  readonly authorization: CollaborationTurnAuthorization | undefined
+  readonly hasSourceReader: boolean
+  readonly sourceReader: AgentCollaborationSourceReader | undefined
+  readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
+  readonly nativeInputResult: boolean
+  readonly nativeReview: boolean
+  readonly nativeOpenPlanPublish: boolean
+  readonly nativeRetention: boolean
+  readonly leadReadOnly?: boolean | undefined
+  readonly delegateRoleAllowed: boolean
+  readonly sessionControlReadAllowed?: boolean | undefined
+  readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
+  readonly sessionControlOrganizeAllowed?: boolean | undefined
+  readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
+  readonly consumeAdmittedSessionControlCall?:
+    | ((toolUseId: string | undefined, toolName: string, rawInput: unknown) => string | undefined)
+    | undefined
+  readonly sessionControlSignal?: AbortSignal | undefined
+  readonly openPlanPublish: ClaudeOpenPlanPublishState
+  readonly permissionWait: NativePermissionWait
+  readonly isRetired: () => boolean
+  readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
+  readonly consumeAdmittedWakeDelegationCall?:
+    | ((toolUseId: string | undefined, args: DelegateRoleInput) => string | undefined)
+    | undefined
+  readonly canRetainPlan: () => boolean
+  readonly isDelegationSlotTaken?: (capability?: 'read_only' | 'write') => boolean
+  readonly recordValidatedDelegation?: (
+    args: DelegateRoleInput,
+    toolUseId?: string,
+    capability?: 'read_only' | 'write',
+  ) => string | boolean
+  readonly recordRejectedDelegationCall?: (toolUseId?: string, args?: DelegateRoleInput) => void
+  readonly recordValidatedInputResult?: (
+    outcome: CollaborationInputObservation,
+    toolUseId?: string,
+  ) => void
+  readonly stageOpenPlanChunk?: (
+    raw: unknown,
+    toolUseId?: string,
+  ) =>
+    | { readonly ok: true; readonly final: boolean; readonly byteLength: number }
+    | { readonly ok: false; readonly error: string }
+}
+
+function extractClaudeToolUseId(extra: unknown): string | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const meta = Reflect.get(extra, '_meta')
+  if (meta && typeof meta === 'object') {
+    const namespacedId = Reflect.get(meta, 'claudecode/toolUseId')
+    if (typeof namespacedId === 'string' && namespacedId.trim().length > 0) {
+      return namespacedId.trim().slice(0, 200)
+    }
+  }
+  const toolUseId = Reflect.get(extra, 'toolUseId')
+  if (typeof toolUseId === 'string' && toolUseId.trim().length > 0) {
+    return toolUseId.trim().slice(0, 200)
+  }
+  if (meta && typeof meta === 'object') {
+    const metaToolUseId = Reflect.get(meta, 'toolUseId')
+    if (typeof metaToolUseId === 'string' && metaToolUseId.trim().length > 0) {
+      return metaToolUseId.trim().slice(0, 200)
+    }
+  }
+  return undefined
+}
+
+function extractClaudeToolSignal(extra: unknown): AbortSignal | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const rawSignal = Reflect.get(extra, 'signal')
+  return rawSignal instanceof AbortSignal ? rawSignal : undefined
+}
+
+function delegationToolResult(payload: Record<string, unknown>, isError: boolean) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+    isError,
+    structuredContent: { pactDelegation: payload },
+  }
+}
+
+/**
+ * Builds the capability-scoped per-run in-process Claude SDK MCP server (`pact_lead` vs
+ * `pact_specialist_review` / `pact_specialist_source`).
+ * `delegate_role` is physically registered and callable ONLY on `pact_lead` for Lead root turns.
+ */
+export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
+  const {
+    serverName,
+    input,
+    workflow,
+    authorization,
+    hasSourceReader,
+    sourceReader,
+    sourceGrant,
+    nativeInputResult,
+    nativeReview,
+    nativeOpenPlanPublish,
+    nativeRetention,
+    leadReadOnly,
+    delegateRoleAllowed,
+    sessionControlReadAllowed,
+    sessionControlCreateOrMessageAllowed,
+    sessionControlOrganizeAllowed,
+    sessionControlProposeLeadHandoffAllowed,
+    consumeAdmittedSessionControlCall,
+    sessionControlSignal,
+    openPlanPublish,
+    permissionWait,
+    isRetired,
+    isPostTerminalWakeDelegationAllowed,
+    consumeAdmittedWakeDelegationCall,
+    canRetainPlan,
+    isDelegationSlotTaken,
+    recordValidatedDelegation,
+    recordRejectedDelegationCall,
+    recordValidatedInputResult,
+    stageOpenPlanChunk,
+  } = params
+  const mergeSessionControlSignal = (extra: unknown): AbortSignal | undefined => {
+    const toolSignal = extractClaudeToolSignal(extra)
+    if (toolSignal && sessionControlSignal) {
+      return AbortSignal.any([toolSignal, sessionControlSignal])
+    }
+    return toolSignal ?? sessionControlSignal
+  }
+
+  const isLeadRoot =
+    serverName === PACT_MCP_SERVER_NAMES.lead &&
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    (input.subagentDepth ?? 0) === 0 &&
+    !input.delegationId
+  const isMainLeadRoot = isLeadRoot && !input.isSideChat
+  const isDirectSpecialist =
+    serverName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+    (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+    (input.subagentDepth ?? 0) === 0 &&
+    !input.delegationId &&
+    !input.isSideChat
+  const allowDelegateRole =
+    isMainLeadRoot &&
+    delegateRoleAllowed &&
+    typeof input.host?.workflow?.validateDelegation === 'function' &&
+    typeof input.host?.workflow?.enqueueDelegation === 'function' &&
+    typeof recordValidatedDelegation === 'function'
+  const allowSessionControlRead = Boolean(
+    sessionControlReadAllowed &&
+    (isMainLeadRoot || isDirectSpecialist) &&
+    input.host?.sessionControl &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlCreateOrMessage = Boolean(
+    sessionControlCreateOrMessageAllowed &&
+    isMainLeadRoot &&
+    input.host?.sessionControl?.canCreateOrMessage === true &&
+    typeof input.host?.sessionControl?.createSession === 'function' &&
+    typeof input.host?.sessionControl?.sendSessionMessage === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlOrganize = Boolean(
+    sessionControlOrganizeAllowed &&
+    isMainLeadRoot &&
+    input.host?.sessionControl?.canOrganize === true &&
+    typeof input.host?.sessionControl?.organizeSession === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlProposeLeadHandoff = Boolean(
+    sessionControlProposeLeadHandoffAllowed &&
+    isDirectSpecialist &&
+    input.host?.sessionControl?.canProposeLeadHandoff === true &&
+    typeof input.host?.sessionControl?.proposeLeadSessionAction === 'function' &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowReviewTool =
+    nativeReview &&
+    (serverName === PACT_MCP_SERVER_NAMES.lead ||
+      serverName === PACT_MCP_SERVER_NAMES.specialistReview)
+  const allowInputResultTool =
+    nativeInputResult && (isLeadRoot || serverName === PACT_MCP_SERVER_NAMES.specialistReview)
+
+  const peerServer = createSdkMcpServer({
+    name: serverName,
+    version: '1.0.0',
+    timeout: 10_000,
+    instructions: workflow
+      ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
+      : hasSourceReader
+        ? frozenSourceInstructions
+        : allowDelegateRole
+          ? 'Coordinate the user request: proactively delegate matching subtasks to active session roles via delegate_role (up to 4 read-only specialists in parallel, or 1 write specialist per turn); pass full multi-line context directly in brief (up to 16 KiB).'
+          : 'Complete the current user request directly.',
+    tools: [
+      ...(allowInputResultTool
+        ? [
+            tool(
+              'submit_input_result',
+              collaborationInputResultDescription,
+              collaborationInputResultSchema.shape,
+              async (raw, extra) => {
+                if (isRetired()) throw new Error('This input result belongs to a retired root.')
+                const result = collaborationInputResultSchema.parse(raw)
+                if (
+                  !workflow ||
+                  !collaborationInputOutcomeAllowed(workflow, authorization, result.outcome)
+                )
+                  throw new Error('This root is not authorized to submit that input result.')
+                recordValidatedInputResult?.(result, extractClaudeToolUseId(extra))
+                return {
+                  content: [
+                    {
+                      type: 'text' as const,
+                      text: collaborationInputResultReceiptText,
+                    },
+                  ],
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...((input.subagentDepth ?? 0) === 0 && input.promptEnvelope.requestSessionTitle
+        ? [
+            tool(
+              'publish_session_title',
+              'Supply a concise title during this same root Turn; never starts another model or edits the project.',
+              sessionTitleInputShape,
+              async (raw) => {
+                const parsed = sessionTitleInputSchema.safeParse(raw)
+                return {
+                  content: [
+                    {
+                      type: 'text',
+                      text: parsed.success
+                        ? 'Title validated. Continue your substantive answer.'
+                        : 'Invalid Session title.',
+                    },
+                  ],
+                  isError: !parsed.success,
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(isLeadRoot && nativeOpenPlanPublish
+        ? [
+            tool(
+              'publish_plan',
+              'Publish an updated Plan Markdown version in open collaboration mode. Pass text (<= 48 KiB UTF-8 per call), optional byte offset, and complete=true on the final chunk (or omit complete/offset to send a small plan in one call). Only use when revising or updating the Plan itself.',
+              collaborationPublishPlanInputShape,
+              async (raw, extra) => {
+                if (isRetired() || permissionWait.waiting) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: 'Publishing a Plan update is currently unavailable.',
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                if (stageOpenPlanChunk) {
+                  const staged = stageOpenPlanChunk(raw, extractClaudeToolUseId(extra))
+                  if (!staged.ok) {
+                    return {
+                      content: [{ type: 'text' as const, text: staged.error }],
+                      isError: true,
+                    }
+                  }
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: staged.final
+                          ? 'Plan accepted. Finish your root turn normally so Pact records the new Plan version.'
+                          : `Plan chunk recorded (${staged.byteLength} bytes). Continue with the next byte offset.`,
+                      },
+                    ],
+                  }
+                }
+                if (openPlanPublish.completedMarkdown !== undefined) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: 'A published Plan has already been finalized in this root turn.',
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const parsed = collaborationPublishPlanInputSchema.safeParse(raw)
+                if (!parsed.success) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: parsed.error.issues[0]?.message ?? 'Invalid publish_plan arguments.',
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const expectedOffset = openPlanPublish.byteLength
+                const offset = parsed.data.offset ?? expectedOffset
+                if (offset !== expectedOffset) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: `Expected Plan byte offset ${expectedOffset}, got ${offset}.`,
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const chunk = Buffer.from(parsed.data.text, 'utf8')
+                const nextByteLength = openPlanPublish.byteLength + chunk.byteLength
+                if (chunk.byteLength > COLLABORATION_PLAN_CHUNK_BYTES) {
+                  return {
+                    content: [{ type: 'text' as const, text: 'Plan chunk exceeds 48 KiB.' }],
+                    isError: true,
+                  }
+                }
+                if (nextByteLength > COLLABORATION_PUBLISHED_PLAN_MAX_BYTES) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: 'Published Plan exceeds the 2 MiB size limit.',
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const final = parsed.data.complete ?? true
+                openPlanPublish.chunks.push(chunk)
+                openPlanPublish.byteLength = nextByteLength
+                if (final) {
+                  const markdown = Buffer.concat(openPlanPublish.chunks).toString('utf8')
+                  if (!markdown.trim()) {
+                    openPlanPublish.chunks.pop()
+                    openPlanPublish.byteLength = expectedOffset
+                    return {
+                      content: [{ type: 'text' as const, text: 'Provide non-empty plan text.' }],
+                      isError: true,
+                    }
+                  }
+                  openPlanPublish.completedMarkdown = markdown
+                  openPlanPublish.chunks = []
+                }
+                return {
+                  content: [
+                    {
+                      type: 'text' as const,
+                      text: final
+                        ? 'Plan accepted. Finish your root turn normally so Pact records the new Plan version.'
+                        : `Plan chunk recorded (${openPlanPublish.byteLength} bytes). Continue with the next byte offset.`,
+                    },
+                  ],
+                }
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: false,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowDelegateRole
+        ? [
+            tool(
+              'delegate_role',
+              buildDelegateRoleToolDescription(input.promptEnvelope.compactRoster),
+              delegateRoleInputShape,
+              async (raw, extra) => {
+                if (isRetired()) {
+                  const wakeEnqueue = input.host?.workflow?.enqueueWakeDelegation
+                  if (
+                    isMainLeadRoot &&
+                    delegateRoleAllowed &&
+                    !permissionWait.waiting &&
+                    isPostTerminalWakeDelegationAllowed?.() === true &&
+                    typeof wakeEnqueue === 'function' &&
+                    typeof consumeAdmittedWakeDelegationCall === 'function'
+                  ) {
+                    const parsedWake = delegateRoleInputSchema.safeParse(raw)
+                    if (!parsedWake.success) {
+                      return delegationToolResult(
+                        {
+                          ok: false,
+                          code: 'invalid_arguments',
+                          message:
+                            parsedWake.error.issues[0]?.message ??
+                            'Invalid delegate_role arguments.',
+                          nextStep:
+                            'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
+                        },
+                        true,
+                      )
+                    }
+                    const admittedId = consumeAdmittedWakeDelegationCall(
+                      extractClaudeToolUseId(extra),
+                      parsedWake.data,
+                    )
+                    if (!admittedId || !isPostTerminalWakeDelegationAllowed?.()) {
+                      return delegationToolResult(
+                        {
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This background wake delegate_role call was not admitted by the active Lead root turn.',
+                          nextStep: 'Finish this wake notification without delegating.',
+                        },
+                        true,
+                      )
+                    }
+                    const enqueued = await wakeEnqueue({
+                      nativeCallId: `claude:wake:${admittedId.slice(0, 190)}`,
+                      roleSlug: parsedWake.data.roleSlug,
+                      goal: parsedWake.data.goal,
+                      doneCriteria: parsedWake.data.doneCriteria,
+                      ...(parsedWake.data.brief !== undefined
+                        ? { brief: parsedWake.data.brief }
+                        : {}),
+                      ...(parsedWake.data.contextRefs !== undefined
+                        ? { contextRefs: parsedWake.data.contextRefs }
+                        : {}),
+                      ...(parsedWake.data.suggestedPaths !== undefined
+                        ? { suggestedPaths: parsedWake.data.suggestedPaths }
+                        : {}),
+                      ...(parsedWake.data.contextMode !== undefined
+                        ? { contextMode: parsedWake.data.contextMode }
+                        : {}),
+                    })
+                    if (!enqueued.ok) {
+                      return delegationToolResult({ ...enqueued }, true)
+                    }
+                    return delegationToolResult(
+                      {
+                        ok: true,
+                        status: 'staged_pending_completion',
+                        delegationId: enqueued.delegationId,
+                        targetRoleSlug: enqueued.targetRoleSlug,
+                        staged: true,
+                        ...(enqueued.droppedPaths?.length
+                          ? { droppedPaths: enqueued.droppedPaths }
+                          : {}),
+                      },
+                      false,
+                    )
+                  }
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'delegate_role is unavailable for this turn.',
+                      nextStep: 'Finish this turn directly without delegating.',
+                    },
+                    true,
+                  )
+                }
+                if (
+                  !isLeadRoot ||
+                  permissionWait.waiting ||
+                  typeof input.host?.workflow?.validateDelegation !== 'function' ||
+                  typeof input.host?.workflow?.enqueueDelegation !== 'function' ||
+                  typeof recordValidatedDelegation !== 'function'
+                ) {
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'unauthorized_caller',
+                      message: 'delegate_role is unavailable for this turn.',
+                      nextStep: 'Finish this turn directly without delegating.',
+                    },
+                    true,
+                  )
+                }
+                if (isDelegationSlotTaken?.('read_only')) {
+                  const parsedForReject = delegateRoleInputSchema.safeParse(raw)
+                  recordRejectedDelegationCall?.(
+                    extractClaudeToolUseId(extra),
+                    parsedForReject.success ? parsedForReject.data : undefined,
+                  )
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'delegation_already_queued',
+                      message: 'Delegation slot capacity for this Lead turn is full.',
+                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
+                    },
+                    true,
+                  )
+                }
+                const parsed = delegateRoleInputSchema.safeParse(raw)
+                if (!parsed.success) {
+                  recordRejectedDelegationCall?.(extractClaudeToolUseId(extra))
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'invalid_arguments',
+                      message:
+                        parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
+                      nextStep:
+                        'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
+                    },
+                    true,
+                  )
+                }
+                // R6-F2: Validate read-only during MCP execution and stage; only commit to SQLite
+                // once Claude emits the matching non-error root `tool_result` frame.
+                const precheck = input.host.workflow.validateDelegation({
+                  roleSlug: parsed.data.roleSlug,
+                  goal: parsed.data.goal,
+                  doneCriteria: parsed.data.doneCriteria,
+                  ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
+                  ...(parsed.data.contextRefs !== undefined
+                    ? { contextRefs: parsed.data.contextRefs }
+                    : {}),
+                  ...(parsed.data.suggestedPaths !== undefined
+                    ? { suggestedPaths: parsed.data.suggestedPaths }
+                    : {}),
+                  ...(parsed.data.contextMode !== undefined
+                    ? { contextMode: parsed.data.contextMode }
+                    : {}),
+                })
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (!precheck.ok) {
+                  recordRejectedDelegationCall?.(toolUseId, parsed.data)
+                  return delegationToolResult({ ...precheck }, true)
+                }
+                const roleCapability = precheck.capability ?? 'read_only'
+                const stagedReceipt = recordValidatedDelegation(
+                  parsed.data,
+                  toolUseId,
+                  roleCapability,
+                )
+                if (!stagedReceipt) {
+                  recordRejectedDelegationCall?.(toolUseId, parsed.data)
+                  return delegationToolResult(
+                    {
+                      ok: false,
+                      code: 'delegation_already_queued',
+                      message:
+                        roleCapability === 'write'
+                          ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
+                          : 'Delegation slot capacity for this Lead turn is full.',
+                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
+                    },
+                    true,
+                  )
+                }
+                return delegationToolResult(
+                  {
+                    ok: true,
+                    status: 'staged_pending_completion',
+                    targetRoleSlug: parsed.data.roleSlug,
+                    staged: true,
+                    ...(typeof stagedReceipt === 'string' ? { stagingToken: stagedReceipt } : {}),
+                    ...(precheck.droppedPaths?.length
+                      ? { droppedPaths: precheck.droppedPaths }
+                      : {}),
+                  },
+                  false,
+                )
+              },
+              {
+                alwaysLoad: true,
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlRead
+        ? [
+            tool(
+              'list_sessions',
+              'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
+              listSessionsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'list_sessions', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This session listing call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.listSessions(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This session listing capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'list pact sessions find other conversations',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_session',
+              'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
+              readSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_session', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This session read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readSession(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This session read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'read pact session history messages official plan excerpt',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_pact_logs',
+              'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
+              readPactLogsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_pact_logs', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This diagnostic log read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readPactLogs(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This diagnostic log read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'read pact diagnostic logs run failure summaries',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'list_terminals',
+              'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
+              listTerminalsToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'list_terminals', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This terminal listing call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.listTerminals(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This terminal listing capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'list open project terminals command state exit code',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'read_terminal',
+              'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
+              readTerminalToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  !port ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_terminal', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This terminal read call was not admitted by the active root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readTerminal(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This terminal read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'read live open terminal tail output logs',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlCreateOrMessage
+        ? [
+            tool(
+              'create_session',
+              'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, groupId, or replyToCaller (send a read-only completion receipt back when finished). Main Lead only (<= 1/turn).',
+              createSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'create_session',
+                  raw,
+                )
+                if (isRetired() || !port?.createSession || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This create_session call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.createSession(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'create background pact session git worktree parallel work',
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+            tool(
+              'send_session_message',
+              'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" for non-workflow turns and replyToCaller for read-only completion receipt). Main Lead only (<= 3/turn, max hop depth 2).',
+              sendSessionMessageToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'send_session_message',
+                  raw,
+                )
+                if (isRetired() || !port?.sendSessionMessage || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This send_session_message call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.sendSessionMessage(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'send message steer another pact session cross-session',
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: false,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlOrganize
+        ? [
+            tool(
+              'organize_session',
+              'Organize a Pact root session by renaming it, pinning/unpinning it, or moving it to/from an existing project group (defaults to current session when sessionId is omitted). Main Lead only (<= 3/turn).',
+              organizeSessionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'organize_session',
+                  raw,
+                )
+                if (isRetired() || !port?.organizeSession || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This organize_session call was not admitted by the active main Lead root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.organizeSession(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'organize rename pin move pact session sidebar group',
+                annotations: {
+                  readOnlyHint: false,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlProposeLeadHandoff
+        ? [
+            tool(
+              'propose_lead_session_action',
+              'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. User-direct non-Lead roles only (max 1/turn, <= 4 KiB).',
+              proposeLeadSessionActionToolInputShape,
+              async (raw, extra) => {
+                const port = input.host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                const admittedCallId = consumeAdmittedSessionControlCall?.(
+                  toolUseId,
+                  'propose_lead_session_action',
+                  raw,
+                )
+                if (isRetired() || !port?.proposeLeadSessionAction || !admittedCallId) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This propose_lead_session_action call was not admitted by the active user-direct specialist turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.proposeLeadSessionAction(raw, {
+                  nativeCallId: `claude:${admittedCallId}`,
+                  signal: mergeSessionControlSignal(extra),
+                })
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'propose cross-session action handoff lead',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+    ],
+  })
+
+  if (allowReviewTool) {
+    peerServer.instance.registerTool(
+      'submit_review',
+      {
+        description:
+          'Submit this root independent review conclusion before writing your final natural-language review report (do not write the report beforehand or repeat it). needs_user requires up to three questions with optional choices; omit questions for other verdicts. Optionally include up to 24 concise prioritized structured findings (omit location for plan/architecture findings; keep total payload well under 64 KiB). Pact binds the reviewed sources and actor; this does not start another turn.',
+        inputSchema: collaborationReviewClaudeInputSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        _meta: { 'anthropic/alwaysLoad': true },
+      },
+      async (raw: unknown) => {
+        if (isRetired()) throw new Error('This review belongs to a retired root turn.')
+        const parsed = admitCollaborationReviewInput(raw)
+        if (!parsed.ok) throw new Error(parsed.error)
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: 'Verdict validated. Write your concise natural-language review report once in your final assistant response (do not repeat any report text already written) and end this root turn; Pact will bind it after normal completion.',
+            },
+          ],
+          structuredContent: { pactReview: parsed.data },
+        }
+      },
+    )
+  }
+
+  if (isLeadRoot && nativeRetention) {
+    peerServer.instance.registerTool(
+      'retain_current_plan',
+      {
+        description:
+          'Explicitly retain the current frozen official plan after handling the supplied input without changing that plan. Use an empty object. This does not approve implementation or replace independent review.',
+        inputSchema: collaborationPlanRetentionInputSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        _meta: { 'anthropic/alwaysLoad': true },
+      },
+      async (raw: unknown) => {
+        collaborationPlanRetentionInputSchema.parse(raw)
+        if (!canRetainPlan()) throw new Error('The current root cannot retain an unchanged plan.')
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: collaborationPlanRetentionReceiptText,
+            },
+          ],
+        }
+      },
+    )
+  }
+
+  if (hasSourceReader) {
+    const sourceReadQueue = new BoundedSourceReadQueue()
+    if (sessionControlSignal) {
+      if (sessionControlSignal.aborted) {
+        sourceReadQueue.dispose()
+      } else {
+        sessionControlSignal.addEventListener('abort', () => sourceReadQueue.dispose(), {
+          once: true,
+        })
+      }
+    }
+    peerServer.instance.registerTool(
+      'read_collaboration_source',
+      {
+        description: collaborationSourceToolDescription,
+        inputSchema: collaborationSourceAnyReadSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        _meta: { 'anthropic/alwaysLoad': true },
+      },
+      async (raw: unknown, extra?: { signal?: AbortSignal }) => {
+        if (isRetired() || sourceGrant?.active !== true)
+          throw new Error('This source reader belongs to a retired root Turn.')
+        return await sourceReadQueue.run(() => {
+          if (isRetired() || !sourceGrant.active)
+            throw new Error('This source reader belongs to a retired root Turn.')
+          const page = readFrozenSourceTool(sourceGrant, raw, sourceReader, undefined)
+          return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] }
+        }, mergeSessionControlSignal(extra))
+      },
+    )
+  }
+
+  return peerServer
+}

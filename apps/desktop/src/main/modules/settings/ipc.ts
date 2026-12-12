@@ -2,7 +2,11 @@ import { ipcMain } from 'electron'
 
 import type { DefaultSessionSettingsState, RpcResult } from '@pact/contracts'
 
-import { defaultSessionSettingsSaveInputSchema, IPC_CHANNELS } from '@pact/contracts'
+import {
+  defaultSessionSettingsSaveInputSchema,
+  IPC_CHANNELS,
+  requestedAgentsInputSchema,
+} from '@pact/contracts'
 
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
@@ -11,8 +15,18 @@ export function registerSettingsIpcHandlers(
   trust: RendererTrust,
   utilityClient: UtilityProcessClient,
 ): () => void {
-  ipcMain.handle(IPC_CHANNELS.defaultSessionSettingsGet, (event) => {
+  ipcMain.handle(IPC_CHANNELS.defaultSessionSettingsGet, (event, rawRequestedAgents?: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (rawRequestedAgents !== undefined) {
+      const parsed = requestedAgentsInputSchema.safeParse(rawRequestedAgents)
+      if (!parsed.success) {
+        return Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Requested Agent list is invalid.' },
+        })
+      }
+      return utilityClient.getDefaultSessionSettingsEditorState(parsed.data)
+    }
     return utilityClient.getDefaultSessionSettingsEditorState()
   })
 

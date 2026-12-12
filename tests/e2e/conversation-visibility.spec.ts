@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import type { DesktopBridge } from '../../packages/contracts/src/index.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { IPC_CHANNELS } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import { quitPact } from './native-quit.js'
@@ -29,12 +30,8 @@ async function seed(fixture: RuntimeFixture, history = 1, largeDetail = false) {
     db.sessionRepository.create(
       { id: sessionId, projectId, title: 'Visible Session', createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-        maxDiscussionRounds: 6,
-        runningMessagePolicy: 'immediate_safe_point',
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     db.sessionRepository.rename(sessionId, 'Visible Session')
@@ -98,11 +95,9 @@ test(
       // Wait for the actual user action to become available before pressing Enter.
       await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
       await window.getByRole('combobox', { name: 'Message', exact: true }).press('Enter')
-      await expect(
-        window.getByRole('button', { name: 'Working · 1 step', exact: true }),
-      ).toBeVisible()
-      await window.getByRole('button', { name: 'Show work log', exact: true }).click()
-      const historical = window.getByRole('button', { name: 'Work log · 1 step', exact: true })
+      await expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible()
+      const historical = window.locator('[data-pact-work-log-segment="0"] > button')
+      await historical.click()
       await expect(historical).toHaveAttribute('aria-expanded', 'true')
       const published = () =>
         window.evaluate(async () => {
@@ -115,9 +110,7 @@ test(
       await expect.poll(published).toBeGreaterThan(before)
       await expect(historical).toHaveAttribute('aria-expanded', 'true')
       await window.getByRole('button', { name: 'Collapse work log', exact: true }).click()
-      await expect(
-        window.getByRole('button', { name: 'Working · 1 step', exact: true }),
-      ).toBeVisible()
+      await expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible()
       await expect(window.getByText('Background result complete.', { exact: true })).toBeVisible()
       expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
     } finally {
@@ -178,9 +171,7 @@ test(
       const composer = window.getByRole('combobox', { name: 'Message', exact: true })
       await composer.fill('Keep the same Run while hiding its view.')
       await composer.press('Enter')
-      await expect(
-        window.getByRole('button', { name: 'Working · 1 step', exact: true }),
-      ).toBeVisible()
+      await expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible()
       const startedRun = await window.evaluate(async (id) => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
         const result = await bridge.getConversation({ scope: 'messages', sessionId: id })
@@ -338,7 +329,7 @@ test(
     try {
       const window = await app.firstWindow()
       await window.getByRole('button', { name: 'Visible Session', exact: true }).click()
-      await window.getByRole('button', { name: 'Show work log', exact: true }).click()
+      await window.locator('[data-pact-work-log-segment="0"] > button').click()
       await expect(window.getByRole('button', { name: 'Load more', exact: true })).toBeVisible()
       await app.evaluate(({ ipcMain }, channel) => {
         const handlers = Reflect.get(ipcMain, '_invokeHandlers')

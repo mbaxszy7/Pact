@@ -11,8 +11,9 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 
-import { skillSelectionsSchema, type SkillSelection } from '@pact/contracts'
+import { agentDisplayName, skillSelectionsSchema, type SkillSelection } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import {
   assertComposerEditCapacity,
   assertComposerEditLengths,
@@ -23,29 +24,40 @@ import {
 import { composerClipboardDigest } from './composer-clipboard-digest'
 import {
   composerDifference,
+  composerPactCommand,
   composerListCommand,
+  extractComposerFileMentions,
   formatComposerLists,
   indexComposerLists,
+  normalizeWorkspaceFilePath,
   replaceComposerDocument,
   sameComposerDocument,
   wholeComposerAtoms,
   type ComposerDocument,
+  type ComposerAtom,
   type ComposerRange,
   type ComposerReplacement,
   type ComposerListIndex,
 } from './composer-document'
+
+interface ComposerApplyOptions {
+  preserveExternalFocus?: boolean | undefined
+  rethrowCapacity?: boolean | undefined
+}
 
 export interface ComposerEditorHandle {
   focus(): void
   selection(): ComposerRange
   select(start: number, end?: number): void
   document(): ComposerDocument
+  isComposing(): boolean
   refuseEdit(message: string): void
   apply(
     value: ComposerDocument,
     selection: ComposerRange,
     replacements?: ComposerReplacement[],
-  ): void
+    options?: ComposerApplyOptions,
+  ): boolean
 }
 interface HistoryEntry {
   start: number
@@ -63,7 +75,7 @@ interface HistoryEntry {
 }
 interface Atom {
   host: HTMLSpanElement
-  skill: SkillSelection
+  token: ComposerAtom
   key: string
 }
 class ComposerAdmissionRefused extends Error {}
@@ -77,12 +89,14 @@ const CLIPBOARD_METADATA_BYTES = 64 * 1024
 export function ComposerEditor({
   value,
   disabled,
+  allowPactCommands = true,
   placeholder,
   onChange,
   admitEdit,
   onCursor,
   onKeyDown,
   onSkillOpen,
+  onFileMentionOpen,
   onImages,
   onNotice,
   editorRef,
@@ -93,6 +107,7 @@ export function ComposerEditor({
 }: {
   value: ComposerDocument
   disabled: boolean
+  allowPactCommands?: boolean | undefined
   placeholder: string
   onChange: (value: ComposerDocument, cursor: number, composing: boolean) => boolean | void
   admitEdit?: ((nextChars: number) => boolean) | undefined
@@ -100,6 +115,7 @@ export function ComposerEditor({
   onKeyDown: (event: KeyboardEvent) => void
   onImages?: ((files: readonly File[]) => void) | undefined
   onSkillOpen: (skill: SkillSelection) => void
+  onFileMentionOpen?: ((path: string) => void) | undefined
   onNotice: (message: string) => void
   editorRef: Ref<ComposerEditorHandle>
   controls?: string | undefined
@@ -107,6 +123,7 @@ export function ComposerEditor({
   describedBy?: string | undefined
   expanded: boolean
 }): React.JSX.Element {
+  const { t } = useI18n()
   const hostRef = useRef<HTMLDivElement>(null)
   const model = useRef(value)
   const callbacks = useRef({
@@ -115,11 +132,14 @@ export function ComposerEditor({
     onCursor,
     onKeyDown,
     onSkillOpen,
+    onFileMentionOpen,
     onImages,
     onNotice,
     disabled,
+    allowPactCommands,
+    t,
   })
-  const ownedAtoms = useRef(new Map<Node, SkillSelection>())
+  const ownedAtoms = useRef(new Map<Node, ComposerAtom>())
   const ownedMarkers = useRef(new Map<Node, string>())
   const ownedRows = useRef(new Map<Node, boolean>())
   const ownedTailBreak = useRef<HTMLBRElement | undefined>(undefined)
@@ -190,7 +210,8 @@ export function ComposerEditor({
       const marker = ownedMarkers.current.get(node)
       if (marker !== undefined) return marker.length
       const atom = ownedAtoms.current.get(node)
-      if (atom) return atom.name.length + 1
+      if (atom)
+        return ('kind' in atom && atom.kind === 'file' ? atom.path.length : atom.name.length) + 1
       if (node instanceof Text) return node.data.length
       if (node instanceof HTMLBRElement) return isPlaceholderBreak(node) ? 0 : 1
       return (
@@ -345,33 +366,53 @@ export function ComposerEditor({
       ownedMarkers.current.clear()
       ownedRows.current.clear()
       ownedTailBreak.current = undefined
-      const skills = documentValue.skills.toSorted((a, b) => a.start - b.start)
-      let skillAt = 0
+      const pact = allowPactCommands ? composerPactCommand(documentValue) : undefined
+      const fileMentions = extractComposerFileMentions(documentValue.text, {
+        requireTrailingSpace: true,
+      })
+      const tokens: ComposerAtom[] = [
+        ...documentValue.skills,
+        ...(pact ? [pact] : []),
+        ...fileMentions,
+      ].toSorted((a, b) => a.start - b.start)
+      let tokenAt = 0
       const append = (target: Node, start: number, end: number): void => {
         let cursor = start
-        while (skillAt < skills.length && skills[skillAt]!.start < end) {
-          const skill = skills[skillAt++]!
+        while (tokenAt < tokens.length && tokens[tokenAt]!.start < end) {
+          const token = tokens[tokenAt++]!
+          const expectedText =
+            'kind' in token && token.kind === 'file' ? `@${token.path}` : `/${token.name}`
           if (
-            skill.start < cursor ||
-            skill.end > end ||
-            documentValue.text.slice(skill.start, skill.end) !== `/${skill.name}`
+            token.start < cursor ||
+            token.end > end ||
+            documentValue.text.slice(token.start, token.end) !== expectedText
           )
             continue
-          if (skill.start > cursor)
+          if (token.start > cursor)
             target.appendChild(
-              document.createTextNode(documentValue.text.slice(cursor, skill.start)),
+              document.createTextNode(documentValue.text.slice(cursor, token.start)),
             )
-          const number = occurrences.get(skill.id) ?? 0
-          occurrences.set(skill.id, number + 1)
-          const key = `${skill.id}:${number}`
-          const atom = previous.get(key) ?? { key, skill, host: document.createElement('span') }
-          atom.skill = skill
+          const identity =
+            'agentId' in token
+              ? token.id
+              : token.kind === 'file'
+                ? `file:${token.path}`
+                : `pact:${token.name}`
+          const number = occurrences.get(identity) ?? 0
+          occurrences.set(identity, number + 1)
+          const key = `${identity}:${number}`
+          const atom = previous.get(key) ?? {
+            key,
+            token,
+            host: document.createElement('span'),
+          }
+          atom.token = token
           atom.host.contentEditable = 'false'
           atom.host.className = 'inline-block align-baseline'
-          ownedAtoms.current.set(atom.host, skill)
+          ownedAtoms.current.set(atom.host, token)
           nextAtoms.push(atom)
           target.appendChild(atom.host)
-          cursor = skill.end
+          cursor = token.end
         }
         target.appendChild(document.createTextNode(documentValue.text.slice(cursor, end)))
       }
@@ -380,7 +421,7 @@ export function ComposerEditor({
         index = indexComposerLists(documentValue.text)
         if (
           index.groups.length &&
-          index.rows.length * 4 + index.itemCount + skills.length * 8 > 10_000
+          index.rows.length * 4 + index.itemCount + tokens.length * 8 > 10_000
         )
           throw new Error('This draft exceeds the list projection capacity.')
         capacityNotice.current = false
@@ -388,9 +429,7 @@ export function ComposerEditor({
         index = undefined
         const hasListSyntax = /(?:^|\n)(?:\d+\. | {4}[a-z]+\. )/u.test(documentValue.text)
         if (!capacityNotice.current && (documentValue.text.length <= 100_000 || hasListSyntax))
-          notifyEditingFailure(
-            'List formatting capacity exceeded. The complete draft is shown as plain text.',
-          )
+          notifyEditingFailure(callbacks.current.t('conversation.composer.list_capacity_exceeded'))
         capacityNotice.current = true
       }
       listIndex.current = index
@@ -440,7 +479,7 @@ export function ComposerEditor({
         selectAfterCommit.current = range
       }
     },
-    [select, notifyEditingFailure],
+    [allowPactCommands, select, notifyEditingFailure],
   )
   const remember = useCallback(
     (
@@ -474,7 +513,7 @@ export function ComposerEditor({
       }
       entry.bytes = encoder.encode(JSON.stringify(entry)).byteLength
       if (entry.bytes > COMPOSER_HISTORY_BYTES)
-        throw new Error('This edit is too large to undo safely. Your draft was kept.')
+        throw new Error(callbacks.current.t('conversation.composer.undo_too_large'))
       return () => {
         const next = [...history.current.slice(0, historyIndex.current), entry]
         let bytes = next.reduce((sum, item) => sum + item.bytes, 0)
@@ -494,10 +533,23 @@ export function ComposerEditor({
       record = true,
       render = true,
       origin?: { document: ComposerDocument; range: ComposerRange },
+      options?: ComposerApplyOptions,
     ): boolean => {
+      const hostFocused =
+        typeof document !== 'undefined' &&
+        hostRef.current !== null &&
+        document.activeElement === hostRef.current
+      const projectedRange = options?.preserveExternalFocus && !hostFocused ? undefined : range
+      const fallbackRange =
+        options?.preserveExternalFocus && !hostFocused ? undefined : lastRange.current
       if (!skillSelectionsSchema.safeParse(next.skills).success) {
-        notifyEditingFailure('This edit exceeds the Composer capacity. Your draft was kept.')
-        if (!composing.current) project(model.current, lastRange.current)
+        if (!options?.rethrowCapacity) {
+          notifyEditingFailure(callbacks.current.t('conversation.composer.exceeds_capacity'))
+        }
+        if (!composing.current) project(model.current, fallbackRange)
+        if (options?.rethrowCapacity) {
+          throw new Error(callbacks.current.t('conversation.composer.exceeds_capacity'))
+        }
         return false
       }
       if (
@@ -506,8 +558,8 @@ export function ComposerEditor({
           (next.mention.start < 0 ||
             next.text.slice(next.mention.start, next.mention.end) !== next.mention.token))
       ) {
-        notifyEditingFailure('An input label no longer matched its text. Your draft was kept.')
-        if (!composing.current) project(model.current, lastRange.current)
+        notifyEditingFailure(callbacks.current.t('conversation.composer.label_mismatch'))
+        if (!composing.current) project(model.current, fallbackRange)
         return false
       }
       const previous = origin?.document ?? model.current
@@ -519,13 +571,18 @@ export function ComposerEditor({
             : undefined
         // The Hook owns cross-Session residency and may refuse before DOM/history installation.
         if (callbacks.current.onChange(next, range.end, composing.current) === false) {
-          if (!composing.current) project(model.current, lastRange.current)
+          if (!composing.current) project(model.current, fallbackRange)
           return false
         }
         installHistory?.()
       } catch (error) {
-        notifyEditingFailure(error instanceof Error ? error.message : 'Your draft was kept.')
-        if (!composing.current) project(model.current, lastRange.current)
+        if (!composing.current) project(model.current, fallbackRange)
+        if (options?.rethrowCapacity) throw error
+        notifyEditingFailure(
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.draft_kept'),
+        )
         return false
       }
       if (!sameComposerDocument(previous, next)) {
@@ -535,7 +592,7 @@ export function ComposerEditor({
       model.current = next
       published.current = next
       lastRange.current = range
-      if (render) project(next, range)
+      if (render) project(next, projectedRange)
       reportedCursor.current = range.end
       return true
     },
@@ -543,7 +600,11 @@ export function ComposerEditor({
   )
   const replace = useCallback(
     (range: ComposerRange, text: string, skills: SkillSelection[] = []): void => {
-      const expandedRange = wholeComposerAtoms(model.current, range)
+      const expandedRange = wholeComposerAtoms(
+        model.current,
+        range,
+        callbacks.current.allowPactCommands,
+      )
       try {
         assertComposerReplacementCapacity(
           model.current.text,
@@ -558,7 +619,11 @@ export function ComposerEditor({
         )
           return
       } catch (error) {
-        notifyEditingFailure(error instanceof Error ? error.message : 'Your draft was kept.')
+        notifyEditingFailure(
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.draft_kept'),
+        )
         return
       }
       const next = replaceComposerDocument(model.current, { ...expandedRange, text })
@@ -581,7 +646,7 @@ export function ComposerEditor({
         notifyEditingFailure(
           error instanceof Error
             ? error.message
-            : 'This list edit could not be applied. Your draft was kept.',
+            : callbacks.current.t('conversation.composer.list_edit_failed'),
         )
       }
     },
@@ -607,7 +672,11 @@ export function ComposerEditor({
           text: inserted,
         })
       } catch (error) {
-        notifyEditingFailure(error instanceof Error ? error.message : 'Your draft was kept.')
+        notifyEditingFailure(
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.draft_kept'),
+        )
         return
       }
       const skills = redo ? entry.afterSkills : entry.beforeSkills
@@ -646,8 +715,8 @@ export function ComposerEditor({
         const skill = ownedAtoms.current.get(node)
         if (skill) {
           const start = chars
-          appendText(`/${skill.name}`)
-          skills.push({ ...skill, start, end: chars })
+          appendText('kind' in skill && skill.kind === 'file' ? `@${skill.path}` : `/${skill.name}`)
+          if ('agentId' in skill) skills.push({ ...skill, start, end: chars })
           return
         }
         if (node instanceof Text) appendText(node.data)
@@ -669,7 +738,7 @@ export function ComposerEditor({
       if (host) for (const child of host.childNodes) visit(child)
       if (callbacks.current.admitEdit?.(chars) === false)
         throw new ComposerAdmissionRefused(
-          'Open drafts and pending messages need too much memory. Your previous draft was kept.',
+          callbacks.current.t('conversation.composer.memory_limit'),
         )
       text = pieces.join('')
       const prefix = editRange ? initial.text.slice(0, editRange.start) : ''
@@ -738,15 +807,22 @@ export function ComposerEditor({
     selection,
     select,
     document: () => model.current,
+    isComposing: () => composing.current,
     refuseEdit: notifyEditingFailure,
-    apply: (next, range, replacements = []) => {
-      if (composing.current) return
+    apply: (next, range, replacements = [], options) => {
+      if (composing.current) return false
       try {
         assertComposerEditCapacity(model.current.text, 0, model.current.text.length, next.text)
         const edited = formatComposerLists(model.current, next, replacements, range)
-        commit(edited.document, edited.selection)
+        return commit(edited.document, edited.selection, true, true, undefined, options)
       } catch (error) {
-        notifyEditingFailure(error instanceof Error ? error.message : 'Your draft was kept.')
+        if (options?.rethrowCapacity) throw error
+        notifyEditingFailure(
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.draft_kept'),
+        )
+        return false
       }
     },
   }))
@@ -757,9 +833,12 @@ export function ComposerEditor({
       onCursor,
       onKeyDown,
       onSkillOpen,
+      onFileMentionOpen,
       onImages,
       onNotice,
       disabled,
+      allowPactCommands,
+      t,
     }
   })
   useLayoutEffect(() => {
@@ -825,7 +904,9 @@ export function ComposerEditor({
           return true
         }
         notifyEditingFailure(
-          error instanceof Error ? error.message : 'This list edit could not be applied.',
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.list_edit_failed_short'),
         )
         return command === 'break'
       }
@@ -888,7 +969,11 @@ export function ComposerEditor({
           range = event.inputType.endsWith('Backward')
             ? { start: Math.max(0, range.start - 1), end: range.end }
             : { start: range.start, end: Math.min(model.current.text.length, range.end + 1) }
-        const expandedRange = wholeComposerAtoms(model.current, range)
+        const expandedRange = wholeComposerAtoms(
+          model.current,
+          range,
+          callbacks.current.allowPactCommands,
+        )
         beforeRange.current = range
         if (event.cancelable) {
           event.preventDefault()
@@ -923,6 +1008,17 @@ export function ComposerEditor({
         else {
           const edited = formatComposerLists(model.current, next.document, [next.edit], range)
           let repaint = edited.document.text !== next.document.text
+          const pact = callbacks.current.allowPactCommands
+            ? composerPactCommand(edited.document)
+            : undefined
+          const expectedNonSkillAtoms = [
+            ...(pact ? [pact] : []),
+            ...extractComposerFileMentions(edited.document.text, { requireTrailingSpace: true }),
+          ].toSorted((a, b) => a.start - b.start)
+          repaint ||=
+            JSON.stringify(
+              [...ownedAtoms.current.values()].filter((atom) => !('agentId' in atom)),
+            ) !== JSON.stringify(expectedNonSkillAtoms)
           try {
             const index = indexComposerLists(edited.document.text)
             const markers = index.rows
@@ -940,7 +1036,7 @@ export function ComposerEditor({
       } catch (error) {
         beforeRange.current = undefined
         if (!(error instanceof ComposerAdmissionRefused))
-          notifyEditingFailure('Pact could not apply this edit. Your previous draft was kept.')
+          notifyEditingFailure(callbacks.current.t('conversation.composer.apply_edit_failed'))
         project(model.current, lastRange.current)
       }
     }
@@ -971,7 +1067,7 @@ export function ComposerEditor({
           notifyEditingFailure(
             error instanceof Error
               ? error.message
-              : 'This composition could not be applied. Your draft was kept.',
+              : callbacks.current.t('conversation.composer.composition_failed'),
           )
         if (before) commit(before.document, before.range, false)
         else project(model.current, lastRange.current)
@@ -986,12 +1082,28 @@ export function ComposerEditor({
         if (event.key === 'Enter' || event.key === ' ') return
         const skill = ownedAtoms.current.get(target)!
         const start = offsetAt(target, 0, 'start')
-        const current = model.current.skills.find(
-          (entry) => entry.id === skill.id && entry.name === skill.name && entry.start === start,
-        )
-        if (current && (event.key === 'Backspace' || event.key === 'Delete')) {
+        const current =
+          'agentId' in skill
+            ? model.current.skills.find(
+                (entry) =>
+                  entry.id === skill.id && entry.name === skill.name && entry.start === start,
+              )
+            : 'kind' in skill && skill.kind === 'file'
+              ? extractComposerFileMentions(model.current.text, {
+                  requireTrailingSpace: true,
+                }).find((entry) => entry.path === skill.path && entry.start === start)
+              : callbacks.current.allowPactCommands
+                ? composerPactCommand(model.current)
+                : undefined
+        if (
+          current &&
+          current.start === start &&
+          (event.key === 'Backspace' || event.key === 'Delete')
+        ) {
           event.preventDefault()
-          replace({ start: current.start, end: current.end }, '')
+          const isFile = 'kind' in current && current.kind === 'file'
+          const eatSpace = isFile && model.current.text[current.end] === ' ' ? 1 : 0
+          replace({ start: current.start, end: current.end + eatSpace }, '')
           return
         }
       }
@@ -1036,7 +1148,11 @@ export function ComposerEditor({
       }
     }
     const copy = (event: ClipboardEvent): void => {
-      const range = wholeComposerAtoms(model.current, selection())
+      const range = wholeComposerAtoms(
+        model.current,
+        selection(),
+        callbacks.current.allowPactCommands,
+      )
       if (range.start === range.end) return
       event.preventDefault()
       const text = model.current.text.slice(range.start, range.end)
@@ -1058,9 +1174,7 @@ export function ComposerEditor({
           skills,
         })
         if (encoder.encode(metadata).byteLength > CLIPBOARD_METADATA_BYTES) {
-          notifyEditingFailure(
-            'The selected Skill labels exceed clipboard capacity. Your draft was kept.',
-          )
+          notifyEditingFailure(callbacks.current.t('conversation.composer.clipboard_capacity'))
           return
         }
       }
@@ -1085,7 +1199,7 @@ export function ComposerEditor({
         if (raw) {
           const byteLimit = modern ? CLIPBOARD_METADATA_BYTES : 512 * 1024
           if (raw.length > byteLimit || encoder.encode(raw).byteLength > byteLimit)
-            throw new Error('The selected Skill labels exceed clipboard capacity.')
+            throw new Error(callbacks.current.t('conversation.composer.clipboard_capacity_short'))
           const fragment: unknown = JSON.parse(raw)
           if (
             fragment &&
@@ -1103,12 +1217,14 @@ export function ComposerEditor({
               parsed.data.every((entry) => text.slice(entry.start, entry.end) === `/${entry.name}`)
             )
               skills = parsed.data
-            else throw new Error('Clipboard Skill labels do not match the copied text.')
-          } else throw new Error('Clipboard Skill labels do not match the copied text.')
+            else throw new Error(callbacks.current.t('conversation.composer.clipboard_mismatch'))
+          } else throw new Error(callbacks.current.t('conversation.composer.clipboard_mismatch'))
         }
       } catch (error) {
         notifyEditingFailure(
-          error instanceof Error ? error.message : 'Clipboard Skill labels could not be read.',
+          error instanceof Error
+            ? error.message
+            : callbacks.current.t('conversation.composer.clipboard_unreadable'),
         )
         return
       }
@@ -1126,9 +1242,7 @@ export function ComposerEditor({
         return
       }
       event.preventDefault()
-      notifyEditingFailure(
-        'Drag and drop is unavailable here. Copy and paste preserves Skill labels.',
-      )
+      notifyEditingFailure(callbacks.current.t('conversation.composer.drag_drop_unavailable'))
     }
     const dragStart = (event: DragEvent): void => {
       event.preventDefault()
@@ -1185,7 +1299,7 @@ export function ComposerEditor({
         suppressContentEditableWarning
         data-placeholder={placeholder}
         className="pact-composer-editor min-h-16 max-h-36 min-w-0 flex-1 overflow-y-auto bg-transparent px-2 py-2 text-body leading-relaxed whitespace-pre-wrap break-words text-primary outline-none"
-        aria-label="Message"
+        aria-label={t('conversation.composer.message_aria')}
         aria-disabled={disabled}
         role="combobox"
         tabIndex={0}
@@ -1198,22 +1312,68 @@ export function ComposerEditor({
       />
       {atoms.map((atom) =>
         createPortal(
-          <button
-            type="button"
-            contentEditable={false}
-            className="mx-0.5 inline-flex max-w-full items-baseline gap-1.5 rounded-control border border-border/60 bg-surface-muted px-2 py-0.5 align-baseline text-caption font-medium leading-normal text-primary hover:border-border-strong focus-visible:outline-2 focus-visible:outline-focus"
-            aria-label={`Open ${atom.skill.agentId === 'codex' ? 'Codex' : 'Claude Code'} Skill ${atom.skill.name}`}
-            title={`${atom.skill.agentId === 'codex' ? 'Codex' : 'Claude Code'} · ${atom.skill.name} · Open Skill document`}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => callbacks.current.onSkillOpen(atom.skill)}
-          >
-            <BookOpen
-              aria-hidden="true"
-              className="size-3.5 shrink-0 self-center"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 break-all">{atom.skill.name}</span>
-          </button>,
+          'agentId' in atom.token ? (
+            <button
+              type="button"
+              contentEditable={false}
+              className="mx-0.5 inline-flex max-w-full items-baseline gap-1.5 rounded-control border border-border/60 bg-surface-muted px-2 py-0.5 align-baseline text-caption font-medium leading-normal text-primary hover:border-border-strong focus-visible:outline-2 focus-visible:outline-focus"
+              aria-label={t('conversation.composer.open_skill_aria', {
+                agent: agentDisplayName(atom.token.agentId),
+                name: atom.token.name,
+              })}
+              title={t('conversation.composer.open_skill_title', {
+                agent: agentDisplayName(atom.token.agentId),
+                name: atom.token.name,
+              })}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if ('agentId' in atom.token) callbacks.current.onSkillOpen(atom.token)
+              }}
+            >
+              <BookOpen
+                aria-hidden="true"
+                className="size-3.5 shrink-0 self-center"
+                strokeWidth={1.75}
+              />
+              <span className="min-w-0 break-all">{atom.token.name}</span>
+            </button>
+          ) : atom.token.kind === 'file' ? (
+            <button
+              type="button"
+              contentEditable={false}
+              data-pact-file-mention={normalizeWorkspaceFilePath(atom.token.path)}
+              aria-label={t('conversation.mention.open_file_aria', {
+                path: normalizeWorkspaceFilePath(atom.token.path),
+              })}
+              title={normalizeWorkspaceFilePath(atom.token.path)}
+              className="mx-0.5 inline-flex max-w-full cursor-pointer items-baseline gap-0.5 rounded-md border border-border-strong bg-surface-raised px-1.5 py-0.5 align-baseline font-mono text-caption font-medium leading-normal text-primary hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if ('kind' in atom.token && atom.token.kind === 'file') {
+                  callbacks.current.onFileMentionOpen?.(normalizeWorkspaceFilePath(atom.token.path))
+                }
+              }}
+            >
+              <span aria-hidden="true" className="text-focus">
+                @
+              </span>
+              <span className="min-w-0 truncate">{atom.token.name}</span>
+            </button>
+          ) : (
+            <span
+              contentEditable={false}
+              data-pact-command={atom.token.name}
+              title={`Pact · ${atom.token.name}`}
+              className="mx-0.5 inline-flex max-w-full items-baseline gap-1.5 rounded-control border border-border/60 bg-surface-muted px-2 py-0.5 align-baseline text-caption font-medium leading-normal text-primary"
+            >
+              <BookOpen
+                aria-hidden="true"
+                className="size-3.5 shrink-0 self-center"
+                strokeWidth={1.75}
+              />
+              <span className="min-w-0 break-all">pact:{atom.token.name}</span>
+            </span>
+          ),
           atom.host,
           atom.key,
         ),

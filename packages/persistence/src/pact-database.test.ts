@@ -12,11 +12,12 @@ import {
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PATCH_BYTES,
   CONVERSATION_PATCH_TEXT_BYTES,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
-import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase, pactSchemaMeta } from './index.js'
+import { DEFAULT_APPEARANCE_SETTINGS, PactDatabase } from './index.js'
 import { seedHistoricalAnswerAttempt } from './legacy-database.test-support.js'
-import { conversationMessages } from './schema/index.js'
+import { conversationMessages, pactSchemaMeta } from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const temporaryDirectories: string[] = []
@@ -34,6 +35,88 @@ afterEach(async () => {
 })
 
 describe('Pact database migrations', () => {
+  it('adds scheduling receipts to the previous complete schema without rewriting workflow or journal facts', async () => {
+    const directory = await createTemporaryDirectory(),
+      filePath = join(directory, 'previous.sqlite')
+    const legacy = new Database(filePath),
+      migrations = readMigrationFiles({ migrationsFolder })
+    legacy.exec(
+      'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
+    )
+    legacy.transaction(() => {
+      // 0075 adds receipts; 0076 adds only global settings/activity indexes.
+      for (const [index, migration] of migrations
+        .slice(
+          0,
+          migrations.findIndex((candidate) =>
+            candidate.sql.join('\n').includes('CREATE TABLE `scheduling_handoffs`'),
+          ),
+        )
+        .entries()) {
+        for (const statement of migration.sql) legacy.exec(statement)
+        legacy
+          .prepare('INSERT INTO __drizzle_migrations (id, hash, created_at) VALUES (?, ?, ?)')
+          .run(index + 1, migration.hash, migration.folderMillis)
+      }
+    })()
+    const sessionId = randomUUID(),
+      projectId = randomUUID(),
+      taskId = randomUUID(),
+      runId = randomUUID(),
+      now = new Date().toISOString()
+    const state = JSON.stringify({
+      protocol: 'native-workflow-v1',
+      originalSource: 'preserve-complete-saved-source',
+      unknownDelivery: true,
+    })
+    legacy
+      .prepare(
+        'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(projectId, 'Migration fixture', '/migration-fixture', 'directory', now)
+    legacy
+      .prepare(
+        'INSERT INTO sessions (id, project_id, title, status, settings_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(sessionId, projectId, 'Saved workflow', 'paused', 1, now, now)
+    legacy
+      .prepare(
+        'INSERT INTO collaboration_tasks (id, session_id, state_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(taskId, sessionId, state, now)
+    legacy
+      .prepare(
+        'INSERT INTO agent_event_journal (session_id, sequence, run_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(sessionId, 0, runId, 'native.dispatch_observed', '{"phase":"possibly_sent"}', now)
+    legacy.close()
+    const db = await PactDatabase.open({ filePath, migrationsFolder })
+    try {
+      expect(
+        db.drizzle.get(
+          sql`SELECT state_json AS state FROM collaboration_tasks WHERE id = ${taskId}`,
+        ),
+      ).toEqual({ state })
+      expect(
+        db.drizzle.get(
+          sql`SELECT payload FROM agent_event_journal WHERE session_id = ${sessionId} AND sequence = 0`,
+        ),
+      ).toEqual({ payload: '{"phase":"possibly_sent"}' })
+      expect(
+        db.drizzle.get(
+          sql`SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'scheduling_handoffs'`,
+        ),
+      ).toEqual({
+        count: 0,
+      })
+      expect(db.drizzle.get(sql`SELECT count(*) AS count FROM __drizzle_migrations`)).toEqual({
+        count: migrations.length,
+      })
+    } finally {
+      db.close()
+    }
+  })
+
   it('applies all migrations to a fresh database', async () => {
     const database = await PactDatabase.open({
       filePath: ':memory:',
@@ -207,15 +290,8 @@ describe('Pact database migrations', () => {
     }
     const sessionId = randomUUID()
     const settings = {
-      primaryAgentId: 'codex' as const,
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: null, effort: null },
-      },
-      maxDiscussionRounds: 6,
-      runningMessagePolicy: 'immediate_safe_point' as const,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex' as const, model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude' as const)],
     }
     database.projectCatalogRepository.add(project)
 
@@ -234,25 +310,31 @@ describe('Pact database migrations', () => {
       projectId: project.id,
       title: 'New session',
       titleSource: 'placeholder',
+      titlePlaceholderKind: 'session',
       status: 'draft',
       activity: { state: 'idle' },
       hasUnread: false,
       settings: {
-        ...settings,
-        agents: {
-          claude: { ...settings.agents.claude, speed: 'native' },
-          codex: { ...settings.agents.codex, speed: 'native' },
-        },
-        permissionModes: { claude: 'ask', codex: 'native' },
+        lead: { ...settings.lead, speed: 'native', capability: 'write', permissionMode: 'native' },
+        roles: settings.roles.map((role) => ({ ...role, definitionRevision: 1, retiredAt: null })),
       },
       settingsRevision: 1,
       createdAt: project.createdAt,
       updatedAt: project.createdAt,
     })
 
-    const updatedSettings = { ...settings, maxDiscussionRounds: 4 }
+    const updatedSettings = {
+      ...settings,
+      lead: { ...settings.lead, model: 'gpt-5.4', effort: 'high' },
+    }
     expect(database.sessionRepository.saveSettings(sessionId, updatedSettings)).toMatchObject({
-      session: { id: sessionId, settings: updatedSettings, settingsRevision: 2 },
+      session: {
+        id: sessionId,
+        settings: {
+          lead: { agentId: 'codex', model: 'gpt-5.4', effort: 'high' },
+        },
+        settingsRevision: 2,
+      },
     })
 
     expect(database.sessionRepository.archive(sessionId).session).toMatchObject({
@@ -995,15 +1077,8 @@ function createConversationSession(database: PactDatabase): { sessionId: string 
   database.sessionRepository.create(
     { id: sessionId, projectId, title: 'New session', createdAt },
     {
-      primaryAgentId: 'codex',
-      agents: {
-        claude: { model: null, effort: null },
-        codex: { model: 'gpt-5.6-sol', effort: 'high' },
-      },
-      maxDiscussionRounds: 6,
-      runningMessagePolicy: 'immediate_safe_point',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: 'gpt-5.6-sol', effort: 'high' },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   return { sessionId }

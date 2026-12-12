@@ -10,11 +10,7 @@ import type {
   SessionSpeedSaveInput,
 } from '@pact/contracts'
 
-const speeds = {
-  native: { label: 'Native', description: 'Follow the CLI speed setting.' },
-  standard: { label: 'Standard', description: 'Request standard speed.' },
-  fast: { label: 'Fast', description: 'Request native acceleration. May increase usage or cost.' },
-}
+import { useI18n } from '../../i18n/LocaleProvider'
 
 /** Session preference only; admitted Runs retain their frozen settings revision. */
 export function SpeedMenu({
@@ -36,6 +32,21 @@ export function SpeedMenu({
   onSave: (input: SessionSpeedSaveInput) => Promise<boolean>
   onNotice: (message: string) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const speeds = {
+    native: {
+      label: t('conversation.speed_menu.native.label'),
+      description: t('conversation.speed_menu.native.desc'),
+    },
+    standard: {
+      label: t('conversation.speed_menu.standard.label'),
+      description: t('conversation.speed_menu.standard.desc'),
+    },
+    fast: {
+      label: t('conversation.speed_menu.fast.label'),
+      description: t('conversation.speed_menu.fast.desc'),
+    },
+  }
   const [saving, setSaving] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const panel = useRef<HTMLDivElement>(null)
@@ -45,8 +56,13 @@ export function SpeedMenu({
   const returnFocus = useRef(false)
   const inFlight = useRef(false)
   const mounted = useRef(true)
-  const selected = session.settings.agents[agent].speed ?? 'native'
-  const name = agent === 'claude' ? 'Claude Code' : 'Codex'
+  const selected: AgentSpeed =
+    agent === session.settings.lead.agentId
+      ? (session.settings.lead.speed ?? 'native')
+      : (session.settings.roles.find((role) => !role.retiredAt && role.agentId === agent)?.speed ??
+        'native')
+  const roleLabel = t('conversation.role.lead')
+  const nativeOnly = agent === 'agy'
   const id = `speed-${session.id}-${agent}`
   const pending =
     run?.agentId === agent &&
@@ -109,10 +125,7 @@ export function SpeedMenu({
       if (saved) {
         returnFocus.current = startedInMenu
         panel.current?.hidePopover()
-      } else
-        onNotice(
-          'Speed change was not confirmed. Check the refreshed selection before trying again.',
-        )
+      } else onNotice(t('conversation.speed_menu.save_failed'))
     } finally {
       inFlight.current = false
       if (mounted.current) setSaving(false)
@@ -139,19 +152,25 @@ export function SpeedMenu({
   }
 
   return (
-    <div className="shrink-0 text-caption">
+    <div className="min-w-0 text-caption">
       <button
         ref={trigger}
         type="button"
         popoverTarget={id}
         disabled={disabled || saving}
-        className="pact-agent-trigger"
+        className="pact-agent-trigger max-w-full"
         style={{ anchorName: `--${id}` }}
-        aria-label={`${name} speed: ${speeds[selected].label}`}
+        aria-label={t('conversation.speed_menu.trigger_aria', {
+          role: roleLabel,
+          speed: speeds[selected].label,
+        })}
         aria-haspopup="menu"
         aria-expanded={expanded}
         aria-controls={id}
-        title={`${name} speed for the next run: ${speeds[selected].label}`}
+        title={t('conversation.speed_menu.trigger_title', {
+          role: roleLabel,
+          speed: speeds[selected].label,
+        })}
         onKeyDown={(event) => {
           if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
           event.preventDefault()
@@ -159,7 +178,9 @@ export function SpeedMenu({
           focusChoice()
         }}
       >
-        <span className="whitespace-nowrap">Speed: {speeds[selected].label}</span>
+        <span className="truncate">
+          {t('conversation.speed_menu.trigger_label', { speed: speeds[selected].label })}
+        </span>
         <ChevronDown aria-hidden="true" className="pact-agent-chevron size-3 shrink-0" />
       </button>
       <div
@@ -168,7 +189,7 @@ export function SpeedMenu({
         popover="auto"
         role="menu"
         tabIndex={-1}
-        aria-label={`${name} speed`}
+        aria-label={t('conversation.speed_menu.menu_aria', { role: roleLabel })}
         className="pact-agent-popover pact-composer-popover"
         style={{ positionAnchor: `--${id}` }}
         onBeforeToggle={(event) => {
@@ -180,7 +201,9 @@ export function SpeedMenu({
         }}
         onKeyDown={navigateChoices}
       >
-        <p className="pact-composer-menu-heading">{name} · Speed</p>
+        <p className="pact-composer-menu-heading">
+          {t('conversation.speed_menu.heading', { role: roleLabel })}
+        </p>
         {(['native', 'standard', 'fast'] as const).map((speed) => (
           <button
             key={speed}
@@ -188,9 +211,9 @@ export function SpeedMenu({
             role="menuitemradio"
             aria-checked={selected === speed}
             data-speed={speed}
-            disabled={disabled || saving}
+            disabled={disabled || saving || (nativeOnly && speed !== 'native')}
             onClick={() => void choose(speed)}
-            className="pact-composer-menu-item"
+            className="pact-composer-menu-item disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span className="min-w-0 flex-1">
               <span className="block font-medium">{speeds[speed].label}</span>
@@ -203,12 +226,18 @@ export function SpeedMenu({
           {saving ? (
             <>
               <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
-              Saving…
+              {t('common.saving')}
             </>
           ) : (
             <>
-              <p>Next run · This Session</p>
-              {pending ? <p className="mt-1">Current work keeps its original speed.</p> : null}
+              <p>
+                {nativeOnly
+                  ? t('conversation.speed_menu.native_only')
+                  : t('conversation.speed_menu.next_run')}
+              </p>
+              {pending ? (
+                <p className="mt-1">{t('conversation.speed_menu.current_keeps')}</p>
+              ) : null}
               {fallback ? <p className="mt-1 text-status-warning-foreground">{fallback}</p> : null}
             </>
           )}

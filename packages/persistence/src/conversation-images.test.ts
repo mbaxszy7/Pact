@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 
+import { defaultBuiltInAdvisorRole, type DefaultSessionSettings } from '@pact/contracts'
+
 import { PactDatabase } from './pact-database.js'
 import { agentRuns, conversationImageAssets, sessions } from './schema/index.js'
 
@@ -19,14 +21,10 @@ async function fixture() {
     owner = randomUUID(),
     projectId = randomUUID(),
     now = new Date().toISOString()
-  const settings = {
-    primaryAgentId: 'codex',
-    agents: { codex: { model: null, effort: null }, claude: { model: null, effort: null } },
-    maxDiscussionRounds: 6,
-    runningMessagePolicy: 'immediate_safe_point',
-    maxReviewCycles: 3,
-    maxRepairAttempts: 3,
-  } as const
+  const settings: DefaultSessionSettings = {
+    lead: { agentId: 'codex', model: null, effort: null },
+    roles: [defaultBuiltInAdvisorRole('claude')],
+  }
   db.projectCatalogRepository.add({
     id: projectId,
     name: 'Images',
@@ -182,7 +180,8 @@ it('keeps immutable Fork images readable after deleting their original Session',
   const answer = f.repo
     .read(f.sessionId)
     .messages.findLast((message) => message.role === 'assistant')!
-  const selection = f.repo.selectForkSource(f.sessionId, answer.id, f.settings, 1)
+  const sessionSettings = f.db.sessionRepository.find(f.sessionId)!.settings
+  const selection = f.repo.selectForkSource(f.sessionId, answer.id, sessionSettings, 1)
   const boundary = (
     agentId: 'codex' | 'claude',
     runId: string,
@@ -234,15 +233,17 @@ it('returns image-only undelivered input durably without replaying its images in
     expectedGeneration: 1,
     abandon: false,
   })
+  const sourceRevisions = new Map<string, number>()
   const source = []
   for await (const chunk of f.repo.nativeContextRebuildSource(
     f.sessionId,
     new AbortController().signal,
     operationId,
+    sourceRevisions,
   ))
     source.push(chunk)
   expect(source.some((chunk) => chunk.kind === 'image')).toBe(false)
-  f.repo.freezeNativeRebuildSource(operationId, source)
+  f.repo.freezeNativeRebuildSource(operationId, source, sourceRevisions)
   f.repo.markNativeRebuildDispatched(operationId)
   f.repo.recordNativeRebuildIdentity(operationId, nativeId)
   f.repo.completeNativeRebuild(operationId, nativeId, undefined, {

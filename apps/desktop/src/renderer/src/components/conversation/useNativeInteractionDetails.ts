@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { NativeInteractionDetails } from '@pact/contracts'
+
+import { useI18n } from '../../i18n/LocaleProvider'
 
 /** At most eight mounted requests; one ≤32 KiB read/request, fenced by identity and 30s. */
 export function useNativeInteractionDetails(
@@ -12,6 +14,11 @@ export function useNativeInteractionDetails(
   loading: boolean
   retry: () => void
 } {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const [snapshot, setSnapshot] = useState<{
     operationId: string
     requestId: string
@@ -32,7 +39,7 @@ export function useNativeInteractionDetails(
         operationId,
         requestId,
         revision,
-        error: 'The native request took too long to load. Try again.',
+        error: tRef.current('conversation.native_details.timeout'),
       })
     }, 30000)
     void window.pact
@@ -57,7 +64,7 @@ export function useNativeInteractionDetails(
           operationId,
           requestId,
           revision,
-          error: 'The native request could not load. Try again.',
+          error: tRef.current('conversation.native_details.load_failed'),
         })
       })
     return () => {
@@ -76,7 +83,7 @@ export function useNativeInteractionDetails(
       : undefined
   return {
     details: current?.details,
-    error: operationId ? current?.error : 'This native request is no longer active.',
+    error: operationId ? current?.error : t('conversation.native_details.inactive'),
     loading: Boolean(operationId && !current),
     retry,
   }

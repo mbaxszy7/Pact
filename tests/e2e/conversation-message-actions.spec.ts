@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/index.js'
 import {
   agentRunActivities,
@@ -16,6 +17,74 @@ const migrationsFolder = resolve(import.meta.dirname, '../../packages/persistenc
 const createdAt = '2026-09-25T00:00:00.000Z'
 const assistantContent =
   'Here is the answer.\n\nThe Catalog keeps Session history durable while showing five recent entries.'
+
+test('renders Pact command badges from saved user messages', { tag: '@ui' }, async () => {
+  const fixture = await createRuntimeFixture()
+  let app: Awaited<ReturnType<typeof fixture.launch>> | undefined
+  try {
+    const projectDirectory = await fixture.createProjectDirectory('message-pact-badges')
+    const database = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    try {
+      const projectId = randomUUID()
+      const sessionId = randomUUID()
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Message badges',
+        directoryPath: projectDirectory,
+        kind: 'git',
+        createdAt,
+      })
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Pact message badges', createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      database.drizzle
+        .insert(conversationMessages)
+        .values(
+          ['plan', 'review', 'build'].map((command, sequence) => ({
+            id: randomUUID(),
+            sessionId,
+            role: 'user' as const,
+            content: `/${command} Inspect this change.`,
+            state: 'complete' as const,
+            sequence,
+            createdAt,
+            updatedAt: createdAt,
+          })),
+        )
+        .run()
+    } finally {
+      database.close()
+    }
+    app = await fixture.launch()
+    const window = await app.firstWindow()
+    await window.getByRole('button', { name: 'Pact message badges', exact: true }).click()
+    const messages = window.locator('article[data-pact-speaker="user"]')
+    await expect(messages).toHaveCount(3)
+    await expect(messages.locator('[data-pact-command]')).toHaveCount(3)
+    await Promise.all(
+      ['plan', 'review', 'build'].map(async (command) => {
+        const badge = messages.locator(`[data-pact-command="${command}"]`)
+        await expect(badge).toBeVisible()
+        await expect(badge).toHaveAttribute('title', `Pact · ${command}`)
+        await expect(badge).toHaveText(`/${command}`)
+        expect(
+          await badge.evaluate((element) =>
+            getComputedStyle(element.querySelector('.break-all')!, '::before').getPropertyValue(
+              'content',
+            ),
+          ),
+        ).toBe('"pact:"')
+      }),
+    )
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
 
 test(
   'keeps message actions with their bubble and collapses a long Work log from its foot',
@@ -42,15 +111,8 @@ test(
         database.sessionRepository.create(
           { id: sessionId, projectId, title: 'Message actions preview', createdAt },
           {
-            primaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            lead: { agentId: 'codex', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('claude')],
           },
         )
         database.drizzle
@@ -133,7 +195,9 @@ test(
       await expect(userActions.locator('time')).toHaveAttribute('datetime', createdAt)
       const userBubble = await user.locator('[data-pact-message-bubble]').boundingBox()
       const userActionsBox = await userActions.boundingBox()
-      const userCopyBox = await user.getByRole('button', { name: 'Copy You message' }).boundingBox()
+      const userCopyBox = await user
+        .getByRole('button', { name: 'Copy your message' })
+        .boundingBox()
       const assistantBubble = await assistant.locator('[data-pact-message-bubble]').boundingBox()
       if (!userBubble || !userActionsBox || !userCopyBox || !assistantBubble) {
         throw new Error('Message geometry is unavailable.')
@@ -162,7 +226,7 @@ test(
         throw new Error('Assistant message geometry is unavailable.')
       }
       expect(Math.abs(assistantActionsBox.x - assistantBubbleBox.x)).toBeLessThan(1)
-      await assistant.getByRole('button', { name: 'Copy Codex message' }).click()
+      await assistant.getByRole('button', { name: 'Copy Lead message' }).click()
       await expect
         .poll(async () => window.evaluate(() => Reflect.get(globalThis, 'copiedMessageText')))
         .toBe(assistantContent)
@@ -198,12 +262,21 @@ test(
       await expect(addComment.locator('svg')).toHaveCSS('height', '16px')
       await window.evaluate(() => getSelection()?.removeAllRanges())
 
-      await window.getByRole('button', { name: 'Show work log' }).click()
-      const workLog = window.getByRole('button', { name: 'Work log · 50 steps' })
+      const workLog = window.locator('[data-pact-work-log-segment="0"] > button')
+      await workLog.click()
+      await expect(workLog).toHaveText('Worked for 1s · 25 steps')
       await expect(workLog).toHaveAttribute('aria-expanded', 'true')
       await expect(window.locator('.agent-activity-reveal li')).toHaveCount(50)
       const collapse = window.getByRole('button', { name: 'Collapse work log' })
       await expect(collapse).toBeVisible()
+      await window.waitForFunction(() => {
+        const reveal = document.querySelector<HTMLElement>('.agent-activity-reveal')
+        const inner = reveal?.firstElementChild
+        if (!reveal || !(inner instanceof HTMLElement)) return false
+        return (
+          inner.scrollHeight > 0 && reveal.getBoundingClientRect().height >= inner.scrollHeight - 1
+        )
+      })
       await collapse.scrollIntoViewIfNeeded()
       await expect(collapse).toBeInViewport()
       const headerBounds = await workLog.boundingBox()
