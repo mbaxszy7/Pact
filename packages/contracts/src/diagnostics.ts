@@ -47,6 +47,8 @@ export const diagnosticRequestTypeSchema = z.enum([
   'locale.update.request',
   'runtime-preparation.get.request',
   'runtime-preparation.path.update.request',
+  'runtime-preparation.enabled.set.request',
+  'runtime-preparation.path.reset.request',
   'default-session-settings.get.request',
   'default-session-settings.save.request',
   'project-catalog.get.request',

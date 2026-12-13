@@ -164,23 +164,33 @@ export class DefaultSessionSettings {
   ) {}
 
   static selectInitialLeadAgent(
-    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
+    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state' | 'enabled'>[],
   ): RuntimeAgentId {
     const byId = new Map(agents.map((agent) => [agent.agentId, agent]))
-    return ALL_RUNTIME_AGENTS.find((agentId) => byId.get(agentId)?.state === 'ready') ?? 'claude'
+    return (
+      ALL_RUNTIME_AGENTS.find((agentId) => {
+        const agent = byId.get(agentId)
+        return agent?.enabled !== false && agent?.state === 'ready'
+      }) ??
+      ALL_RUNTIME_AGENTS.find((agentId) => byId.get(agentId)?.enabled !== false) ??
+      'claude'
+    )
   }
 
   static selectInitialAdvisorAgent(
-    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
+    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state' | 'enabled'>[],
     leadAgentId: RuntimeAgentId,
   ): RuntimeAgentId {
     const byId = new Map(agents.map((agent) => [agent.agentId, agent]))
-    const ready = ALL_RUNTIME_AGENTS.filter((agentId) => byId.get(agentId)?.state === 'ready')
+    const ready = ALL_RUNTIME_AGENTS.filter((agentId) => {
+      const agent = byId.get(agentId)
+      return agent?.enabled !== false && agent?.state === 'ready'
+    })
     return ready.find((agentId) => agentId !== leadAgentId) ?? leadAgentId
   }
 
   static createInitialSettings(
-    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state'>[],
+    agents: readonly Pick<RuntimeAgentReadiness, 'agentId' | 'state' | 'enabled'>[],
   ): DefaultSessionSettingsValue {
     const leadAgentId = DefaultSessionSettings.selectInitialLeadAgent(agents)
     const advisorAgentId = DefaultSessionSettings.selectInitialAdvisorAgent(agents, leadAgentId)
@@ -946,6 +956,17 @@ export class DefaultSessionSettings {
         const agent = byId.get(agentId)
         if (!activeMembers.has(agentId)) {
           return Promise.resolve(DefaultSessionSettings.unselectedCatalog(agentId, agent))
+        }
+        if (agent?.enabled === false) {
+          return Promise.resolve({
+            ...DefaultSessionSettings.unavailableCatalog(
+              agentId,
+              `${runtimeAgentDisplayName(agentId)} is disabled in Settings → Agent CLIs.`,
+              agent.version,
+            ),
+            detailCode: 'runtime.cli.error.agent_disabled',
+            detailParams: { agent: runtimeAgentDisplayName(agentId) },
+          })
         }
         if (agent?.state !== 'ready' || !agent.executablePath) {
           return Promise.resolve(

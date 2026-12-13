@@ -249,6 +249,10 @@ import {
   runtimePreparationInvalidatedEventSchema,
   type RuntimePreparationInvalidatedEvent,
   runtimeExecutablePathUpdateSchema,
+  runtimeAgentEnabledUpdateSchema,
+  runtimeExecutablePathResetSchema,
+  type RuntimeAgentEnabledUpdate,
+  type RuntimeExecutablePathReset,
   defaultSessionSettingsStateSchema,
   defaultSessionSettingsGetInputSchema,
   defaultSessionSettingsEditorStateSchema,
@@ -615,6 +619,16 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('runtime-preparation.path.update.request'),
     requestId: z.string().uuid(),
     input: runtimeExecutablePathUpdateSchema,
+  }),
+  z.strictObject({
+    type: z.literal('runtime-preparation.enabled.set.request'),
+    requestId: z.string().uuid(),
+    input: runtimeAgentEnabledUpdateSchema,
+  }),
+  z.strictObject({
+    type: z.literal('runtime-preparation.path.reset.request'),
+    requestId: z.string().uuid(),
+    input: runtimeExecutablePathResetSchema,
   }),
   z.object({
     type: z.literal('default-session-settings.get.request'),
@@ -1829,6 +1843,10 @@ export interface DesktopBridge {
     listener: (event: RuntimePreparationInvalidatedEvent) => void,
   ): () => void
   chooseRuntimeExecutable(agentId: RuntimeAgentId): Promise<RpcResult<RuntimePreparation>>
+  setRuntimeAgentEnabled?(input: RuntimeAgentEnabledUpdate): Promise<RpcResult<RuntimePreparation>>
+  resetRuntimeExecutablePath?(
+    input: RuntimeExecutablePathReset,
+  ): Promise<RpcResult<RuntimePreparation>>
   getDefaultSessionSettingsEditorState(
     requestedAgents?: RequestedAgentsInput,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>

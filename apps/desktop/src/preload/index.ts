@@ -80,6 +80,8 @@ import {
   projectScriptSchema,
   projectScriptsListInputSchema,
   projectScriptsListResultSchema,
+  runtimeAgentEnabledUpdateSchema,
+  runtimeExecutablePathResetSchema,
   runtimePreparationGetInputSchema,
   sessionUsageGetInputSchema,
   sessionUsageSnapshotSchema,
@@ -483,6 +485,10 @@ const bridge: DesktopBridge = {
       : invoke(IPC_CHANNELS.runtimePreparationGet, runtimePreparationGetInputSchema.parse(input)),
   onRuntimePreparationInvalidated,
   chooseRuntimeExecutable: (agentId) => invoke(IPC_CHANNELS.runtimeExecutableChoose, agentId),
+  setRuntimeAgentEnabled: (input) =>
+    invoke(IPC_CHANNELS.runtimeAgentEnabledSet, runtimeAgentEnabledUpdateSchema.parse(input)),
+  resetRuntimeExecutablePath: (input) =>
+    invoke(IPC_CHANNELS.runtimeExecutableReset, runtimeExecutablePathResetSchema.parse(input)),
   getDefaultSessionSettingsEditorState: (requestedAgents) =>
     requestedAgents !== undefined
       ? invoke(IPC_CHANNELS.defaultSessionSettingsGet, requestedAgents)

@@ -2108,6 +2108,7 @@ export function ComposerIsland({
                       insertDisabled={composerDisabled || inputTakeover}
                       visible={visible && !nativePresentationSuspended && !inputTakeover}
                       onOpenSessionSettings={onOpenSessionSettings}
+                      onOpenSetup={onOpenSetup}
                       onInsertRoleMention={handleInsertRoleMention}
                     />
                   ) : null}

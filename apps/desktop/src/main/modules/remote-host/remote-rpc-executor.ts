@@ -168,6 +168,10 @@ export function sanitizeRuntimePreparationForRemote(prep: RuntimePreparation): R
       return {
         agentId: agent.agentId,
         state: agent.state,
+        ...(agent.enabled !== undefined ? { enabled: agent.enabled } : {}),
+        ...(agent.pathSource ? { pathSource: agent.pathSource } : {}),
+        ...(agent.stale !== undefined ? { stale: agent.stale } : {}),
+        ...(agent.checking !== undefined ? { checking: agent.checking } : {}),
         checkedAt: agent.checkedAt,
         ...(safeVersion ? { version: safeVersion } : {}),
         ...(safeAgentInfoVersion ? { agentInfoVersion: safeAgentInfoVersion } : {}),
@@ -281,7 +285,17 @@ export class RemoteRpcExecutor {
             ? { success: true as const, data: undefined }
             : runtimePreparationGetInputSchema.safeParse(payload.input)
         if (!parsed.success) return invalid('Invalid runtime preparation input.')
-        const res = await this.utilityClient.getRuntimePreparation(parsed.data)
+        const sanitizedInput = parsed.data
+          ? (() => {
+              const {
+                targetHostKey: _omittedTarget,
+                expectedHostKey: _omittedExpected,
+                ...rest
+              } = parsed.data
+              return Object.keys(rest).length > 0 ? rest : undefined
+            })()
+          : undefined
+        const res = await this.utilityClient.getRuntimePreparation(sanitizedInput)
         return res.ok ? { ok: true, value: sanitizeRuntimePreparationForRemote(res.value) } : res
       }
       case 'default-session-settings.get.request': {

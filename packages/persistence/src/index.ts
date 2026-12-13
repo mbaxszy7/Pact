@@ -143,8 +143,10 @@ export {
 } from './session-worktree-repository.js'
 
 export {
+  type PersistedRuntimeReadinessCacheRow,
   type RuntimeAgentId,
   type RuntimePreparationRepository,
+  type RuntimeReadinessStateValue,
 } from './runtime-preparation-repository.js'
 export {
   buildFts5MatchExpression,

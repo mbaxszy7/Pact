@@ -3,7 +3,9 @@ import { dialog, type BrowserWindow, type Dialog, type OpenDialogOptions } from 
 import {
   agentDisplayName,
   type RpcResult,
+  type RuntimeAgentEnabledUpdate,
   type RuntimeAgentId,
+  type RuntimeExecutablePathReset,
   type RuntimePreparation,
   type RuntimePreparationGetInput,
   type SupportedUiLocale,
@@ -18,6 +20,8 @@ export interface RuntimePreparationController {
     agentId: RuntimeAgentId,
     owner?: BrowserWindow,
   ): Promise<RpcResult<RuntimePreparation>>
+  setAgentEnabled(input: RuntimeAgentEnabledUpdate): Promise<RpcResult<RuntimePreparation>>
+  resetExecutablePath(input: RuntimeExecutablePathReset): Promise<RpcResult<RuntimePreparation>>
 }
 
 class ElectronRuntimePreparationController implements RuntimePreparationController {
@@ -47,7 +51,27 @@ class ElectronRuntimePreparationController implements RuntimePreparationControll
     // remote readiness snapshot into Renderer's local query cache.
     return executablePath && !selection.canceled
       ? this.localUtilityClient.updateRuntimeExecutablePath({ agentId, executablePath })
-      : this.localUtilityClient.getRuntimePreparation()
+      : this.localUtilityClient.getRuntimePreparation({ cachedOnly: true })
+  }
+
+  setAgentEnabled(input: RuntimeAgentEnabledUpdate): Promise<RpcResult<RuntimePreparation>> {
+    if (!this.localUtilityClient.setRuntimeAgentEnabled) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime CLI toggles are unavailable.' },
+      })
+    }
+    return this.localUtilityClient.setRuntimeAgentEnabled(input)
+  }
+
+  resetExecutablePath(input: RuntimeExecutablePathReset): Promise<RpcResult<RuntimePreparation>> {
+    if (!this.localUtilityClient.resetRuntimeExecutablePath) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Runtime path reset is unavailable.' },
+      })
+    }
+    return this.localUtilityClient.resetRuntimeExecutablePath(input)
   }
 
   private executableDialogOptions(agentId: RuntimeAgentId): OpenDialogOptions {

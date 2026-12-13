@@ -4,6 +4,8 @@ export const enSettingsShellCatalog = {
   'settings.nav.heading': 'Settings',
   'settings.nav.aria_label': 'Settings navigation',
   'settings.nav.default_session': 'Default session',
+  'settings.nav.agent_clis': 'Agent CLIs',
+  'settings.nav.agent_clis_attention_aria': 'Agent CLIs need attention',
   'settings.nav.appearance': 'Appearance',
   'settings.nav.remote_control': 'Remote control',
   'settings.nav.about_updates': 'About & updates',
@@ -274,6 +276,95 @@ export const enSettingsShellCatalog = {
   'onboarding.degraded.dismiss_aria': 'Dismiss agent readiness notice',
   'onboarding.degraded.inline_recovery_aria': 'Agent setup required',
   'onboarding.degraded.role_hard_failure': '{agent}: {reason}',
+  'onboarding.streaming.subtitle':
+    'Shown only on first launch. Continue unlocks as soon as any single CLI is ready while slower checks keep streaming in the background.',
+  'onboarding.streaming.waiting': 'Checking local Agent CLIs in parallel…',
+  'onboarding.streaming.ready_while_checking': {
+    one: '{names} is ready — you can continue now while others finish checking…',
+    other: '{names} are ready — you can continue now while others finish checking…',
+  },
+
+  // Agent CLIs settings & structured CLI diagnostics
+  'agent_clis.title': 'Agent CLIs',
+  'agent_clis.subtitle':
+    'Manage available command-line agents, executable paths, and readiness checks. Disabled CLIs are skipped on startup.',
+  'agent_clis.checked_just_now': 'Checked just now',
+  'agent_clis.checked_relative': 'Checked {time}',
+  'agent_clis.checking_now': 'Checking…',
+  'agent_clis.refresh_all': 'Check all again',
+  'agent_clis.refresh_one_aria': 'Check {agent} again',
+  'agent_clis.toggle_aria': 'Enable {agent}',
+  'agent_clis.host_scope_label': 'Inspect and configure Agent CLIs on each device',
+  'agent_clis.host_local': 'This computer',
+  'agent_clis.host_remote': 'Remote · {name}',
+  'agent_clis.remote_readonly_hint':
+    'Remote Agent CLIs are read-only here. Change paths or toggles directly on that computer.',
+  'agent_clis.remote_loading': 'Checking remote Agent CLIs…',
+  'agent_clis.remote_load_error': 'Could not load Agent CLIs from {name}.',
+  'agent_clis.remote_action_hint':
+    'Check or sign in to this CLI directly on the remote computer, then refresh.',
+  'agent_clis.local_load_error': 'Could not load local Agent CLIs.',
+  'agent_clis.status.ready': 'Ready',
+  'agent_clis.status.checking': 'Checking…',
+  'agent_clis.status.signin_required': 'Sign-in required',
+  'agent_clis.status.setup_required': 'Setup required',
+  'agent_clis.status.missing': 'Not installed',
+  'agent_clis.status.upgrade': 'Upgrade required',
+  'agent_clis.status.startup_failed': 'Could not start',
+  'agent_clis.status.cannot_verify': 'Could not verify',
+  'agent_clis.status.disabled': 'Disabled',
+  'agent_clis.disabled_note': 'Disabled · Skipped on startup and hidden from role pickers',
+  'agent_clis.executable_label': 'Executable',
+  'agent_clis.source_auto': 'Auto-detected',
+  'agent_clis.source_custom': 'Custom path',
+  'agent_clis.path_not_detected': 'No path detected',
+  'agent_clis.path_hidden_remote': 'Managed on remote device',
+  'agent_clis.choose_path': 'Choose path…',
+  'agent_clis.reset_auto': 'Use auto-detected',
+  'agent_clis.resetting': 'Resetting…',
+  'agent_clis.auth_alert_prefix': 'Run ',
+  'agent_clis.auth_alert_suffix': ' in your terminal, then click Refresh on the right to re-check.',
+  'agent_clis.auth_claude_alert':
+    'Sign in with claude auth login or configure a compatible API backend, then click Refresh on the right.',
+  'agent_clis.missing_alert':
+    'Executable was not found on PATH. Install it and click Refresh, or choose its path manually.',
+  'agent_clis.action_error_dismiss_aria': 'Dismiss error',
+  'agent_clis.disabled_session_bar': {
+    one: '{names} is disabled. Enable it in Agent CLIs to continue this session.',
+    other: '{names} are disabled. Enable them in Agent CLIs to continue this session.',
+  },
+  'agent_clis.open_settings': 'Open Agent CLIs',
+  'agent_clis.roster_disabled_hint': 'Some roles use a disabled CLI.',
+
+  // Structured Utility runtime CLI detail & error codes
+  'runtime.cli.detail.disabled': 'Disabled in Agent CLIs settings.',
+  'runtime.cli.detail.missing_auto': 'Executable was not found on PATH.',
+  'runtime.cli.detail.missing_selected': 'The selected executable could not be found.',
+  'runtime.cli.detail.startup_failed': 'The CLI could not be started.',
+  'runtime.cli.detail.auth_startup_failed': 'The CLI could not start its sign-in check.',
+  'runtime.cli.detail.unsupported_version':
+    'Requires {agent} {minimumVersion} or later. Upgrade it, then check again.',
+  'runtime.cli.detail.version_unreadable':
+    'Could not read the installed version (requires {agent} {minimumVersion} or later).',
+  'runtime.cli.detail.auth_required_claude':
+    'Complete Claude Code login or compatible API configuration, then check again.',
+  'runtime.cli.detail.auth_required_codex': 'Run codex login in your terminal, then check again.',
+  'runtime.cli.detail.auth_required_agy': 'Run agy in your terminal to sign in, then check again.',
+  'runtime.cli.detail.auth_unrecognized': 'Pact could not confirm this CLI’s sign-in status.',
+  'runtime.cli.detail.version_timeout': 'Timed out while checking the CLI version.',
+  'runtime.cli.detail.auth_timeout': 'Timed out while checking the CLI sign-in status.',
+  'runtime.cli.detail.budget_exhausted': 'Verification timed out before completing. Try again.',
+  'runtime.cli.detail.cleanup_unconfirmed':
+    'A previous check did not finish shutting down cleanly. Try again shortly.',
+  'runtime.cli.detail.state_changed': 'CLI settings changed during verification. Checking again.',
+  'runtime.cli.detail.verification_failed': 'Pact could not verify {agent}. Try again.',
+  'runtime.cli.error.cannot_disable_last': 'At least one Agent CLI must remain enabled.',
+  'runtime.cli.error.cannot_disable_default_lead':
+    '{agent} is currently your default Lead Agent. Switch the default Lead Agent before disabling it.',
+  'runtime.cli.error.agent_disabled': '{agent} is disabled in Settings → Agent CLIs.',
+  'runtime.cli.error.invalid_executable': 'Choose a valid executable file for this Agent CLI.',
+  'runtime.cli.error.selection_superseded':
+    'A newer executable selection replaced this one. Check the current path.',
 
   // Archive Confirmation & Notice
   'archive.subject.session': 'Session',

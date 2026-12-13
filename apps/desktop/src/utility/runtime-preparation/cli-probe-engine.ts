@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, opendir, stat } from 'node:fs/promises'
+import { access, opendir, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 
 import type { RuntimeAgentId, RuntimeAgentReadiness } from '@pact/contracts'
@@ -244,6 +246,207 @@ export async function awaitAllWithinDeadline(
   }
 }
 
+const SHELL_EXECUTION_MS = 2_000
+const SHELL_TOTAL_MS = 3_000
+const MAX_PATH_ENTRIES = 128
+
+export class MacOsShellPathGate {
+  private task: Promise<void> | undefined
+  private inFlight = false
+  private refreshSeq = 0
+  private inheritedPath: string | undefined
+  private activeOwner: OwnedProcessGroup | undefined
+  private unconfirmedCloseError: Error | undefined
+
+  constructor(
+    private readonly options: {
+      readonly readInheritedPath: () => string
+      readonly environmentSignal: AbortSignal
+      readonly isDisposed: () => boolean
+      readonly onRefreshStarted: () => void
+    },
+  ) {}
+
+  unconfirmedOwnerError(): Error | undefined {
+    if (this.unconfirmedCloseError) return this.unconfirmedCloseError
+    if (this.activeOwner) return new Error('The shell process was not released.')
+    return undefined
+  }
+
+  async waitForSettlement(): Promise<void> {
+    if (this.task) await this.task.catch(() => undefined)
+  }
+
+  async prepare(
+    signal?: AbortSignal,
+    deadlineAt?: number,
+    options?: { readonly refreshShellPath?: boolean },
+  ): Promise<void> {
+    signal?.throwIfAborted()
+    if (this.options.isDisposed()) throw new Error('Runtime preparation is shutting down.')
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PreSpawnBudgetExhaustedError()
+    }
+    if (this.unconfirmedCloseError) {
+      throw this.unconfirmedCloseError
+    }
+    if (options?.refreshShellPath) {
+      const requestedSeq = this.refreshSeq
+      while (this.inFlight && this.task) {
+        const currentTask = this.task
+        // oxlint-disable-next-line no-await-in-loop -- Serialize concurrent shell PATH refreshes without overlapping OwnedProcessGroup instances.
+        await (!signal && deadlineAt === undefined
+          ? currentTask
+          : waitWithAbortAndDeadline(currentTask, signal, deadlineAt))
+        signal?.throwIfAborted()
+        if (this.options.isDisposed()) throw new Error('Runtime preparation is shutting down.')
+        if (this.unconfirmedCloseError) throw this.unconfirmedCloseError
+        // Coalesce onto a refresh started after our call began, then await activeTask below.
+        if (this.refreshSeq > requestedSeq) break
+      }
+      if (this.refreshSeq === requestedSeq) {
+        this.refreshSeq += 1
+        this.options.onRefreshStarted()
+        this.startResolution()
+      }
+    } else if (!this.task) {
+      this.startResolution()
+    }
+    const activeTask = this.task
+    if (activeTask) {
+      if (!signal && deadlineAt === undefined) await activeTask
+      else await waitWithAbortAndDeadline(activeTask, signal, deadlineAt)
+    }
+    signal?.throwIfAborted()
+    if (this.options.isDisposed()) throw new Error('Runtime preparation is shutting down.')
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PreSpawnBudgetExhaustedError()
+    }
+  }
+
+  private startResolution(): void {
+    this.inFlight = true
+    const run = this.resolveOnce()
+      .catch((error: unknown) => {
+        if (this.activeOwner) {
+          this.unconfirmedCloseError =
+            error instanceof Error ? error : new Error('The shell process was not released.')
+        }
+        throw error
+      })
+      .finally(() => {
+        this.inFlight = false
+      })
+    // Prevent unhandled rejections if a caller detaches via AbortSignal before settle.
+    void run.catch(() => undefined)
+    this.task = run
+  }
+
+  private async resolveOnce(): Promise<void> {
+    const inheritedPath = (this.inheritedPath ??= this.options.readInheritedPath())
+    const deadline = Date.now() + SHELL_TOTAL_MS
+    const executionDeadline = deadline - (SHELL_TOTAL_MS - SHELL_EXECUTION_MS)
+    const marker = `\0PACT_PATH_${randomUUID()}\0`
+    const output: Buffer[] = []
+    let capturedBytes = 0
+    let finished = false
+    let localOwner: OwnedProcessGroup | undefined
+    let resolveResult!: (value: string | undefined) => void
+    const result = new Promise<string | undefined>((resolve) => {
+      resolveResult = resolve
+    })
+    const settle = (value?: string): void => {
+      if (finished) return
+      finished = true
+      resolveResult(value)
+    }
+    const stop = (): void => settle()
+    const current = (): boolean =>
+      !finished && !this.options.isDisposed() && Date.now() < executionDeadline
+    const timer = setTimeout(stop, SHELL_EXECUTION_MS)
+    const signal = this.options.environmentSignal
+    signal.addEventListener('abort', stop, { once: true })
+    if (signal.aborted) stop()
+    // Startup output is untrusted and may contain secrets. Count both streams, retain only bounded
+    // stdout in memory for the framed PATH, and never send either stream to diagnostics.
+    const capture = (chunk: Buffer, stdout: boolean): void => {
+      if (!current()) return stop()
+      capturedBytes += chunk.length
+      if (capturedBytes > MAX_CAPTURE_BYTES) return stop()
+      if (stdout) output.push(chunk)
+    }
+    void (async () => {
+      const home = await realpath(homedir())
+      if (!current()) return stop()
+      const environment: NodeJS.ProcessEnv = { ...process.env }
+      if (inheritedPath) environment.PATH = inheritedPath
+      else delete environment.PATH
+      delete environment.ZDOTDIR
+      delete environment.PWD
+      delete environment.OLDPWD
+      const owner = new OwnedProcessGroup()
+      localOwner = owner
+      this.activeOwner = owner
+      const child = owner.spawn(
+        '/bin/zsh',
+        [
+          '-lic',
+          // Keep the shell alive until its process-group identity has been observed. EOF makes
+          // read return 1, so terminate explicitly with zero after clearing exit/history hooks.
+          `unset HISTFILE; unsetopt RCS; builtin printf '\\0${marker.slice(1, -1)}\\0%s\\0' "$PATH"; builtin read -r _pact_path_ack; exit 0`,
+        ],
+        { cwd: home, env: environment },
+      )
+      child.stdout.on('data', (chunk: Buffer) => capture(chunk, true))
+      child.stderr.on('data', (chunk: Buffer) => capture(chunk, false))
+      child.once('error', stop)
+      child.once('close', (code) => {
+        if (!current() || code !== 0) return stop()
+        const text = Buffer.concat(output).toString('utf8')
+        const start = text.indexOf(marker)
+        const end = text.indexOf('\0', start + marker.length)
+        if (start < 0 || end < 0 || text.indexOf(marker, start + marker.length) >= 0) return stop()
+        settle(text.slice(start + marker.length, end))
+      })
+      await owner.observe()
+      if (!current()) return stop()
+      child.stdin.end()
+    })().catch(stop)
+
+    let shellPath: string | undefined
+    try {
+      shellPath = await result
+    } finally {
+      finished = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', stop)
+      // Cleanup failure rejects the shared gate and retains this owner. No retry or partial PATH
+      // can turn an unconfirmed shell exit into a successful runtime preparation.
+      if (localOwner) {
+        await localOwner.close(Math.min(deadline, Date.now() + SHELL_TOTAL_MS - SHELL_EXECUTION_MS))
+        if (this.activeOwner === localOwner) {
+          this.activeOwner = undefined
+        }
+      }
+    }
+    if (shellPath === undefined || this.options.isDisposed() || Date.now() >= deadline) return
+    const paths = [inheritedPath ? inheritedPath.split(delimiter) : [], shellPath.split(delimiter)]
+    if (
+      paths.some(
+        (entries) =>
+          entries.length > MAX_PATH_ENTRIES || entries.some((entry) => !isAbsolute(entry)),
+      )
+    )
+      return
+    const merged = [...new Set(paths.flat())]
+    const effectivePath = merged.join(delimiter)
+    if (merged.length > MAX_PATH_ENTRIES || Buffer.byteLength(effectivePath) > MAX_CAPTURE_BYTES)
+      return
+    // Probes, model catalogs, recovery and native Agent children all inherit this same snapshot.
+    process.env.PATH = effectivePath
+  }
+}
+
 export class RuntimeCliProbeEngine {
   constructor(private readonly host: RuntimeCliProbeEngineHost) {}
 
@@ -281,7 +484,7 @@ export class RuntimeCliProbeEngine {
             agentId,
             state: 'cannot_verify',
             ...(selectedPath ? { executablePath: selectedPath } : {}),
-            detail: `${runtimeAgentDisplayName(agentId)} check could not be confirmed.`,
+            detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
             checkedAt,
           },
           'close_unconfirmed',
@@ -298,9 +501,9 @@ export class RuntimeCliProbeEngine {
           {
             agentId,
             state: 'missing',
-            detail: selectedPath
-              ? 'Saved executable path was not found. Choose a valid path or reinstall.'
-              : 'No executable was found.',
+            detailCode: selectedPath
+              ? 'runtime.cli.detail.missing_selected'
+              : 'runtime.cli.detail.missing_auto',
             checkedAt,
           },
           'missing',
@@ -348,7 +551,7 @@ export class RuntimeCliProbeEngine {
             agentId,
             state: 'cannot_verify',
             executablePath,
-            detail: `${runtimeAgentDisplayName(agentId)} version check cleanup could not be confirmed.`,
+            detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
             checkedAt,
           },
           'close_unconfirmed',
@@ -360,7 +563,7 @@ export class RuntimeCliProbeEngine {
             agentId,
             state: 'cannot_verify',
             executablePath,
-            detail: 'Verification budget exhausted before version check started.',
+            detailCode: 'runtime.cli.detail.budget_exhausted',
             checkedAt,
           },
           'cannot_verify',
@@ -372,7 +575,7 @@ export class RuntimeCliProbeEngine {
             agentId,
             state: 'cannot_verify',
             executablePath,
-            detail: 'Version check timed out.',
+            detailCode: 'runtime.cli.detail.version_timeout',
             checkedAt,
           },
           'version_timeout',
@@ -384,7 +587,7 @@ export class RuntimeCliProbeEngine {
             agentId,
             state: 'startup_failed',
             executablePath,
-            detail: 'The executable could not start.',
+            detailCode: 'runtime.cli.detail.startup_failed',
             checkedAt,
           },
           'startup_failed',
@@ -403,10 +606,11 @@ export class RuntimeCliProbeEngine {
             state: compatibility === 'outdated' ? 'unsupported_version' : 'cannot_verify',
             executablePath,
             ...(versionText ? { version: versionText } : {}),
-            detail:
+            detailCode:
               compatibility === 'outdated'
-                ? `Requires ${agentName} ${minimumVersion} or later. Upgrade ${agentName}, then check again.`
-                : `Could not read the ${agentName} version. Version ${minimumVersion} or later is required. Upgrade or select a supported installation, then check again.`,
+                ? 'runtime.cli.detail.unsupported_version'
+                : 'runtime.cli.detail.version_unreadable',
+            detailParams: { agent: agentName, minimumVersion },
             checkedAt,
           },
           compatibility === 'outdated' ? 'unsupported_version' : 'cannot_verify',
@@ -462,7 +666,7 @@ export class RuntimeCliProbeEngine {
             state: 'cannot_verify',
             executablePath,
             ...(versionText ? { version: versionText } : {}),
-            detail: `${agentName} authentication check cleanup could not be confirmed.`,
+            detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
             checkedAt,
           },
           'close_unconfirmed',
@@ -485,10 +689,10 @@ export class RuntimeCliProbeEngine {
             state: 'authentication_required',
             executablePath,
             ...(versionText ? { version: versionText } : {}),
-            detail:
+            detailCode:
               agentId === 'claude'
-                ? 'Run claude auth login in your terminal, or set up a login or compatible API configuration.'
-                : 'Run codex login in your terminal, then check again.',
+                ? 'runtime.cli.detail.auth_required_claude'
+                : 'runtime.cli.detail.auth_required_codex',
             checkedAt,
           },
           'not_signed_in',
@@ -503,7 +707,7 @@ export class RuntimeCliProbeEngine {
             state: 'cannot_verify',
             executablePath,
             ...(versionText ? { version: versionText } : {}),
-            detail: 'Verification budget exhausted before authentication check started.',
+            detailCode: 'runtime.cli.detail.budget_exhausted',
             checkedAt,
           },
           'cannot_verify',
@@ -516,7 +720,7 @@ export class RuntimeCliProbeEngine {
             state: 'cannot_verify',
             executablePath,
             ...(versionText ? { version: versionText } : {}),
-            detail: 'Authentication check timed out.',
+            detailCode: 'runtime.cli.detail.auth_timeout',
             checkedAt,
           },
           'auth_timeout',
@@ -529,9 +733,9 @@ export class RuntimeCliProbeEngine {
           state: auth.failedToStart ? 'startup_failed' : 'cannot_verify',
           executablePath,
           ...(versionText ? { version: versionText } : {}),
-          detail: auth.failedToStart
-            ? 'Authentication check could not start.'
-            : 'This CLI version did not return a recognized authentication status.',
+          detailCode: auth.failedToStart
+            ? 'runtime.cli.detail.auth_startup_failed'
+            : 'runtime.cli.detail.auth_unrecognized',
           checkedAt,
         },
         auth.failedToStart ? 'startup_failed' : 'cannot_verify',
@@ -547,7 +751,8 @@ export class RuntimeCliProbeEngine {
           agentId,
           state: 'cannot_verify',
           ...(executablePath ? { executablePath } : {}),
-          detail: `Could not verify ${runtimeAgentDisplayName(agentId)} installation.`,
+          detailCode: 'runtime.cli.detail.verification_failed',
+          detailParams: { agent: runtimeAgentDisplayName(agentId) },
           checkedAt,
         },
         this.host.hasUnconfirmedCleanup(agentId) ? 'close_unconfirmed' : 'cannot_verify',
@@ -669,7 +874,7 @@ export class RuntimeCliProbeEngine {
           state: 'cannot_verify',
           executablePath,
           ...(cliVersion ? { version: cliVersion } : {}),
-          detail: 'Antigravity authentication check could not be confirmed.',
+          detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
           checkedAt,
         },
         reason: 'close_unconfirmed',
@@ -686,7 +891,7 @@ export class RuntimeCliProbeEngine {
           state: 'cannot_verify',
           executablePath,
           ...(cliVersion ? { version: cliVersion } : {}),
-          detail: 'Verification budget exhausted before authentication check started.',
+          detailCode: 'runtime.cli.detail.budget_exhausted',
           checkedAt,
         },
         reason: 'cannot_verify',
@@ -807,7 +1012,7 @@ export class RuntimeCliProbeEngine {
               state: 'authentication_required',
               executablePath,
               ...versionFields,
-              detail: 'Run agy to sign in in your terminal, then check again.',
+              detailCode: 'runtime.cli.detail.auth_required_agy',
               checkedAt,
             },
             reason: 'not_signed_in',
@@ -820,7 +1025,7 @@ export class RuntimeCliProbeEngine {
               state: 'startup_failed',
               executablePath,
               ...versionFields,
-              detail: 'Authentication check could not start.',
+              detailCode: 'runtime.cli.detail.auth_startup_failed',
               checkedAt,
             },
             reason: 'startup_failed',
@@ -834,7 +1039,7 @@ export class RuntimeCliProbeEngine {
                 state: 'cannot_verify',
                 executablePath,
                 ...versionFields,
-                detail: 'Authentication check budget was exhausted before startup.',
+                detailCode: 'runtime.cli.detail.budget_exhausted',
                 checkedAt,
               },
               reason: 'cannot_verify',
@@ -846,7 +1051,7 @@ export class RuntimeCliProbeEngine {
               state: 'cannot_verify',
               executablePath,
               ...versionFields,
-              detail: 'Authentication check timed out.',
+              detailCode: 'runtime.cli.detail.auth_timeout',
               checkedAt,
             },
             reason: 'auth_timeout',
@@ -859,7 +1064,7 @@ export class RuntimeCliProbeEngine {
               state: 'cannot_verify',
               executablePath,
               ...versionFields,
-              detail: 'Antigravity authentication check could not be confirmed.',
+              detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
               checkedAt,
             },
             reason: 'close_unconfirmed',
@@ -872,7 +1077,7 @@ export class RuntimeCliProbeEngine {
           state: 'cannot_verify',
           executablePath,
           ...versionFields,
-          detail: 'This CLI version did not return a recognized authentication status.',
+          detailCode: 'runtime.cli.detail.auth_unrecognized',
           checkedAt,
         },
         reason: 'cannot_verify',

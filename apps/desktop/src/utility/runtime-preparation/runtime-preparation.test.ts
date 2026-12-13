@@ -576,7 +576,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
               agentId: 'agy',
               state: 'authentication_required',
               version: '1.5.9',
-              detail: expect.stringContaining('Run agy to sign in'),
+              detailCode: 'runtime.cli.detail.auth_required_agy',
             },
           ],
         },
@@ -603,7 +603,8 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
               agentId: 'agy',
               state: 'unsupported_version',
               version: '1.5.8',
-              detail: expect.stringContaining('1.5.9'),
+              detailCode: 'runtime.cli.detail.unsupported_version',
+              detailParams: { agent: 'Antigravity', minimumVersion: '1.5.9' },
             },
           ],
         },
@@ -645,7 +646,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
             {
               agentId: 'agy',
               state: 'cannot_verify',
-              detail: expect.stringContaining('could not be confirmed'),
+              detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
             },
           ],
         },
@@ -737,7 +738,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
               agentId: 'agy',
               state: 'cannot_verify',
               version: '1.5.9',
-              detail: 'Authentication check timed out.',
+              detailCode: 'runtime.cli.detail.auth_timeout',
             },
           ],
         },
@@ -781,7 +782,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
       value: {
         agentId: 'agy',
         state: 'cannot_verify',
-        detail: expect.stringContaining('could not be confirmed'),
+        detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
       },
     })
     expect(await exists(agy.factsPath)).toBe(false)
@@ -1018,7 +1019,7 @@ describe('Runtime version compatibility through real CLI probes', () => {
       const minimums = ['2.1.272', '0.159.2', '1.5.9']
       expect(
         result.value.agents.map(
-          (agent, index) => agent.detail?.includes(minimums[index]!) ?? false,
+          (agent, index) => agent.detailParams?.minimumVersion === minimums[index],
         ),
       ).toEqual([state !== 'ready', state !== 'ready', state !== 'ready'])
     },
@@ -1519,7 +1520,7 @@ if (args[0] === 'acp') {
         value: {
           agentId: 'agy',
           state: 'cannot_verify',
-          detail: 'Authentication check timed out.',
+          detailCode: 'runtime.cli.detail.auth_timeout',
         },
       })
       expect(await readSpawnCount()).toBe(4)
@@ -1539,7 +1540,7 @@ if (args[0] === 'acp') {
         value: {
           agentId: 'agy',
           state: 'cannot_verify',
-          detail: 'Authentication check timed out.',
+          detailCode: 'runtime.cli.detail.auth_timeout',
         },
       })
       expect(await readSpawnCount()).toBe(5)

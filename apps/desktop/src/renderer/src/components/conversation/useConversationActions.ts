@@ -89,11 +89,21 @@ function snapshotToTerminalDraft(
 }
 
 export function useConversationActions(host: ConversationActionsHost) {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const tRef = useRef(t)
+  const tKeyRef = useRef(tKey)
   useLayoutEffect(() => {
     tRef.current = t
-  }, [t])
+    tKeyRef.current = tKey
+  }, [t, tKey])
+  const localizeError = (error: {
+    readonly message: string
+    readonly messageKey?: string | undefined
+    readonly messageParams?: Record<string, string | number | boolean> | undefined
+  }): string =>
+    error.messageKey
+      ? (tKeyRef.current(error.messageKey, error.messageParams) ?? error.message)
+      : error.message
   const {
     sessionId,
     visible,
@@ -415,7 +425,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         if (outstanding?.operationId !== operationId) return true
         if (result.error.code === 'AGENT_CAPACITY') {
           composerStore.deletePendingSubmission(sessionId)
-          onNotice(result.error.message)
+          onNotice(localizeError(result.error))
           return false
         }
         if (result.error.code === 'NATIVE_CONTEXT_RECOVERY_REQUIRED') {
@@ -442,10 +452,11 @@ export function useConversationActions(host: ConversationActionsHost) {
         if (result.error.code !== 'TIMEOUT' && result.error.code !== 'UNCERTAIN') {
           composerStore.deletePendingSubmission(sessionId)
         }
-        outstanding.acknowledgementError = result.error.message
+        const localizedError = localizeError(result.error)
+        outstanding.acknowledgementError = localizedError
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
-          error: result.error.message,
+          error: localizedError,
         }))
         return false
       }
@@ -806,7 +817,9 @@ export function useConversationActions(host: ConversationActionsHost) {
           composerStore.releaseSubmittedDraft(pendingEntry.operationId)
           keepRemoteInput = false
         }
-        const message = result.ok ? t('conversation.actions.sync_failed') : result.error.message
+        const message = result.ok
+          ? t('conversation.actions.sync_failed')
+          : localizeError(result.error)
         onErrorNotice(message)
         composerStore.updateSessionOperations(ownerSessionId, (current) => ({
           ...current,
@@ -970,7 +983,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(path !== undefined ? { path } : {}),
       })
       if (!result.ok) {
-        onNotice(result.error.message)
+        onNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
@@ -993,7 +1006,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         decision,
       })
       if (!result.ok) {
-        onNotice(result.error.message)
+        onNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
@@ -1010,7 +1023,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       const result = await window.pact.respondNativeInput(input)
       if (!result.ok) {
-        onNotice(result.error.message)
+        onNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
@@ -1037,7 +1050,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(answer !== undefined ? { answer } : {}),
       })
       if (!result.ok) {
-        onErrorNotice(result.error.message)
+        onErrorNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
@@ -1058,7 +1071,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...input,
       })
       if (!result.ok) {
-        onErrorNotice(result.error.message)
+        onErrorNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
@@ -1120,7 +1133,14 @@ export function useConversationActions(host: ConversationActionsHost) {
           .finally(() => owner.controller.signal.removeEventListener('abort', abort))
       })
       if (owner.controller.signal.aborted) return false
-      projection.cachePatch(unwrapRpcResult(result))
+      if (!result.ok) {
+        if (composerStore.getActiveSessionId() === sessionId) {
+          onNotice(localizeError(result.error))
+          void refetchConversation({ cancelRefetch: false })
+        }
+        return false
+      }
+      projection.cachePatch(result.value)
       return true
     } catch (error) {
       if (composerStore.getActiveSessionId() === sessionId) {
@@ -1689,7 +1709,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           stoppingOperationId: undefined,
-          error: result.error.message,
+          error: localizeError(result.error),
         }))
         return false
       }
@@ -1714,7 +1734,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       const result = await window.pact.stopConversation({ sessionId, runId })
       if (!result.ok) {
-        onErrorNotice(result.error.message)
+        onErrorNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)

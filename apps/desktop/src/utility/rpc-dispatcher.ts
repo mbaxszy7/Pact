@@ -305,26 +305,46 @@ export function dispatchUtilityRpcRequest(
       return
 
     // ── Runtime Preparation, Default Settings & Provider Usage ────────────
-    case 'runtime-preparation.get.request':
+    case 'runtime-preparation.get.request': {
+      const input = request.input
+      const hasAgentSubset = Boolean(input?.agentIds && input.agentIds.length > 0)
+      const options =
+        input?.forceRefresh === true ||
+        input?.cachedOnly === true ||
+        input?.refreshShellPath === true ||
+        hasAgentSubset ||
+        input?.scopeAgents?.length
+          ? {
+              ...(input?.forceRefresh === true ? { forceRefresh: true } : {}),
+              ...(input?.cachedOnly === true ? { cachedOnly: true } : {}),
+              ...(input?.refreshShellPath === true ? { refreshShellPath: true } : {}),
+              ...(input?.scopeAgents?.length ? { scopeAgents: input.scopeAgents } : {}),
+              ...(hasAgentSubset ? { returnAllAgents: true } : {}),
+            }
+          : undefined
       replyAsync('runtime-preparation.response', request.requestId, () =>
         runtimePreparation.inspectReadiness(
           undefined,
+          hasAgentSubset ? input?.agentIds : undefined,
           undefined,
-          undefined,
-          request.input?.forceRefresh === true || request.input?.scopeAgents?.length
-            ? {
-                ...(request.input?.forceRefresh === true ? { forceRefresh: true } : {}),
-                ...(request.input?.scopeAgents?.length
-                  ? { scopeAgents: request.input.scopeAgents }
-                  : {}),
-              }
-            : undefined,
+          options,
         ),
       )
       return
+    }
     case 'runtime-preparation.path.update.request':
       replyAsync('runtime-preparation.response', request.requestId, () =>
         runtimePreparation.selectExecutable(request.input),
+      )
+      return
+    case 'runtime-preparation.enabled.set.request':
+      replyAsync('runtime-preparation.response', request.requestId, () =>
+        runtimePreparation.setAgentEnabled(request.input),
+      )
+      return
+    case 'runtime-preparation.path.reset.request':
+      replyAsync('runtime-preparation.response', request.requestId, () =>
+        runtimePreparation.resetExecutablePath(request.input),
       )
       return
     case 'default-session-settings.get.request':

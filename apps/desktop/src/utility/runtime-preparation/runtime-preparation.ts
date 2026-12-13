@@ -1,12 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { delimiter, isAbsolute } from 'node:path'
+import { createHash } from 'node:crypto'
+import { stat } from 'node:fs/promises'
 
 import type {
   RpcResult,
+  RuntimeAgentEnabledUpdate,
   RuntimeAgentId,
   RuntimeAgentReadiness,
+  RuntimeExecutablePathReset,
   RuntimeExecutablePathUpdate,
   RuntimePreparation as RuntimePreparationSnapshot,
   RuntimePreparationInvalidatedEvent,
@@ -25,7 +25,7 @@ import {
 import {
   awaitAllWithinDeadline,
   CLI_PROBE_CLEANUP_RESERVE_MS,
-  MAX_CAPTURE_BYTES,
+  MacOsShellPathGate,
   MAX_IN_FLIGHT_FS_OPS,
   MAX_UNCONFIRMED_AGY_PROBE_DIRS,
   PreSpawnBudgetExhaustedError,
@@ -41,18 +41,39 @@ import {
   type PriorityLookupResult,
   type ReadinessDiagnosticReason,
 } from './cli-probe-engine'
+import {
+  ALL_RUNTIME_AGENTS,
+  assembleCachedReadinessSnapshot,
+  BackgroundReadinessVerifier,
+  buildDisabledAgentReadiness,
+  buildPersistedReadyCandidate,
+  buildPreSpawnCannotVerifySnapshotData,
+  derivePathSource,
+  enrichAgentReadiness,
+  readEnabledAgentsMap,
+  shouldPersistReadinessState,
+  toPersistedReadinessCacheRow,
+  validateDisableAgentGuardrails,
+  verifyReadyCandidateOnDisk,
+} from './readiness-cache-store'
 
 export { runtimeAgentDisplayName }
 
 const AGY_ACP_EXTENDED_BUDGET_MS = 38_000
 const SELECT_EXECUTABLE_BUDGET_MS = 25_000
-const SHELL_EXECUTION_MS = 2_000
-const SHELL_TOTAL_MS = 3_000
-const MAX_PATH_ENTRIES = 128
 const MAX_CONSECUTIVE_TIMEOUTS = 2
 const INVALIDATION_COALESCE_MS = 250
 const READY_CACHE_MAX_ENTRIES = 3
 const READY_CACHE_MAX_BYTES = 16 * 1024
+
+const SELECTION_SUPERSEDED_ERROR = {
+  ok: false as const,
+  error: {
+    code: 'CONFLICT' as const,
+    message: 'Executable selection was superseded or timed out before saving.',
+    messageKey: 'runtime.cli.error.selection_superseded',
+  },
+}
 
 interface CachedReadyReadiness {
   readonly configKey: string
@@ -105,9 +126,9 @@ interface InFlightAgentProbe {
 
 export class RuntimePreparation {
   private configurationGeneration = 0
-  private environmentTask: Promise<void> | undefined
-  private environmentOwner: OwnedProcessGroup | undefined
   private readonly environmentAbort = new AbortController()
+  private readonly shellPathGate: MacOsShellPathGate
+  private readonly backgroundVerifier: BackgroundReadinessVerifier
   private readonly agyProbes = new Set<OwnedProcessGroup>()
   private readonly unconfirmedAgyProbes = new Map<OwnedProcessGroup, UnconfirmedAgyProbeArtifact>()
   private readonly inFlightAgentProbes = new Map<RuntimeAgentId, InFlightAgentProbe>()
@@ -176,6 +197,30 @@ export class RuntimePreparation {
     private readonly repository: RuntimePreparationRepository,
     private readonly options: { discoverShellPath?: boolean; env?: NodeJS.ProcessEnv } = {},
   ) {
+    this.shellPathGate = new MacOsShellPathGate({
+      readInheritedPath: () => process.env.PATH ?? '',
+      environmentSignal: this.environmentAbort.signal,
+      isDisposed: () => this.disposed,
+      onRefreshStarted: () => {
+        this.configurationGeneration += 1
+      },
+    })
+    this.backgroundVerifier = new BackgroundReadinessVerifier({
+      isDisposed: () => this.disposed,
+      isEnabled: (agentId) => readEnabledAgentsMap(this.repository)[agentId],
+      readSelectedPath: (agentId) => this.repository.readSelectedExecutablePath(agentId),
+      readLiveObserved: (agentId, selectedPath) =>
+        this.readCurrentLiveObserved(agentId, selectedPath),
+      generationKey: (agentId) =>
+        `${this.configurationGeneration}:${agentId}@${this.readinessGenerationOf(agentId)}`,
+      lookupReadyCache: (agentId, selectedPath, signal, deadlineAt) =>
+        this.lookupReadyCache(agentId, selectedPath, signal, deadlineAt),
+      prepareEnvironment: (signal, deadlineAt) => this.prepareEnvironment(signal, deadlineAt),
+      probeAgent: (agentId, selectedPath, signal, deadlineAt) =>
+        this.probeAgentCoalesced(agentId, selectedPath, signal, deadlineAt, undefined, false),
+      emitInvalidated: (agentId) => this.emitInvalidated(agentId),
+      budgetMs: READINESS_RPC_BUDGET_MS,
+    })
     this.probeEngine = new RuntimeCliProbeEngine({
       options: this.options,
       environmentAbort: this.environmentAbort,
@@ -205,7 +250,10 @@ export class RuntimePreparation {
   }
 
   static canCompleteOnboarding(preparation: Pick<RuntimePreparationSnapshot, 'agents'>): boolean {
-    return preparation.agents.filter((agent) => agent.state === 'ready').length >= 1
+    return (
+      preparation.agents.filter((agent) => agent.enabled !== false && agent.state === 'ready')
+        .length >= 1
+    )
   }
 
   static validateLeadReadiness(
@@ -220,7 +268,8 @@ export class RuntimePreparation {
       }
     }
     const byId = new Map(preparation.agents.map((agent) => [agent.agentId, agent]))
-    if (byId.get(leadAgentId)?.state !== 'ready') {
+    const lead = byId.get(leadAgentId)
+    if (!lead || lead.enabled === false || lead.state !== 'ready') {
       return {
         ok: false,
         code: 'RUNTIME_UNAVAILABLE',
@@ -234,24 +283,19 @@ export class RuntimePreparation {
     return this.lastAcpAgentInfoVersion
   }
 
-  /** One Utility-lifetime PATH snapshot; authentication and readiness are always checked afresh. */
-  async prepareEnvironment(signal?: AbortSignal, deadlineAt?: number): Promise<void> {
+  /** Resolves the macOS login shell PATH; passes `refreshShellPath: true` to explicitly re-read it without restarting Pact. */
+  async prepareEnvironment(
+    signal?: AbortSignal,
+    deadlineAt?: number,
+    options?: { readonly refreshShellPath?: boolean },
+  ): Promise<void> {
     signal?.throwIfAborted()
     if (this.disposed) throw new Error('Runtime preparation is shutting down.')
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
       throw new PreSpawnBudgetExhaustedError()
     }
     if (!this.options.discoverShellPath || process.platform !== 'darwin') return
-    this.environmentTask ??= this.resolveShellPath()
-    if (!signal && deadlineAt === undefined) await this.environmentTask
-    else {
-      await waitWithAbortAndDeadline(this.environmentTask, signal, deadlineAt)
-    }
-    signal?.throwIfAborted()
-    if (this.disposed) throw new Error('Runtime preparation is shutting down.')
-    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      throw new PreSpawnBudgetExhaustedError()
-    }
+    await this.shellPathGate.prepare(signal, deadlineAt, options)
   }
 
   private async runTrackedFsOp<T>(
@@ -291,6 +335,7 @@ export class RuntimePreparation {
     this.lastObservedReadiness.clear()
     this.confirmedUnsupportedVersions.clear()
     this.deleteReadyCache()
+    const bgTasks = this.backgroundVerifier.abortAllAndCollectTasks()
     const flightWaiters = new Set<Promise<void>>(this.closingAgentProbes)
     for (const entry of this.inFlightAgentProbes.values()) {
       entry.closing = true
@@ -301,7 +346,10 @@ export class RuntimePreparation {
     this.environmentAbort.abort()
     // The in-flight owner retains its original absolute cleanup deadline, including on Quit.
     this.disposal ??= (async () => {
-      await this.environmentTask
+      await this.shellPathGate.waitForSettlement()
+      if (bgTasks.length > 0) {
+        await awaitAllWithinDeadline(bgTasks, flushDeadlineAt)
+      }
       const gracefulDeadlineAt =
         flushDeadlineAt === undefined
           ? Date.now() + 2_000
@@ -341,7 +389,10 @@ export class RuntimePreparation {
           (this.cliProbes.get(agentId)?.size ?? 0) > 0 ||
           (this.unconfirmedCliProbes.get(agentId)?.size ?? 0) > 0,
       )
-      if (this.environmentOwner) throw new Error('The shell process was not released.')
+      const shellError = this.shellPathGate.unconfirmedOwnerError()
+      if (shellError) {
+        throw shellError
+      }
       if (
         closeResults.some((result) => result.status === 'rejected') ||
         !flightsSettled ||
@@ -360,117 +411,25 @@ export class RuntimePreparation {
     return this.disposal
   }
 
-  private async resolveShellPath(): Promise<void> {
-    const deadline = Date.now() + SHELL_TOTAL_MS
-    const executionDeadline = deadline - (SHELL_TOTAL_MS - SHELL_EXECUTION_MS)
-    const inheritedPath = process.env.PATH ?? ''
-    const marker = `\0PACT_PATH_${randomUUID()}\0`
-    const output: Buffer[] = []
-    let capturedBytes = 0
-    let finished = false
-    let resolveResult!: (value: string | undefined) => void
-    const result = new Promise<string | undefined>((resolve) => {
-      resolveResult = resolve
-    })
-    const settle = (value?: string): void => {
-      if (finished) return
-      finished = true
-      resolveResult(value)
-    }
-    const stop = (): void => settle()
-    const current = (): boolean => !finished && !this.disposed && Date.now() < executionDeadline
-    const timer = setTimeout(stop, SHELL_EXECUTION_MS)
-    const signal = this.environmentAbort.signal
-    signal.addEventListener('abort', stop, { once: true })
-    if (signal.aborted) stop()
-    // Startup output is untrusted and may contain secrets. Count both streams, retain only bounded
-    // stdout in memory for the framed PATH, and never send either stream to diagnostics.
-    const capture = (chunk: Buffer, stdout: boolean): void => {
-      if (!current()) return stop()
-      capturedBytes += chunk.length
-      if (capturedBytes > MAX_CAPTURE_BYTES) return stop()
-      if (stdout) output.push(chunk)
-    }
-    void (async () => {
-      const home = await realpath(homedir())
-      if (!current()) return stop()
-      const environment = { ...process.env }
-      delete environment.ZDOTDIR
-      delete environment.PWD
-      delete environment.OLDPWD
-      const owner = new OwnedProcessGroup()
-      this.environmentOwner = owner
-      const child = owner.spawn(
-        '/bin/zsh',
-        [
-          '-lic',
-          // Keep the shell alive until its process-group identity has been observed. EOF makes
-          // read return 1, so terminate explicitly with zero after clearing exit/history hooks.
-          `unset HISTFILE; unsetopt RCS; builtin printf '\\0${marker.slice(1, -1)}\\0%s\\0' "$PATH"; builtin read -r _pact_path_ack; exit 0`,
-        ],
-        { cwd: home, env: environment },
-      )
-      child.stdout.on('data', (chunk: Buffer) => capture(chunk, true))
-      child.stderr.on('data', (chunk: Buffer) => capture(chunk, false))
-      child.once('error', stop)
-      child.once('close', (code) => {
-        if (!current() || code !== 0) return stop()
-        const text = Buffer.concat(output).toString('utf8')
-        const start = text.indexOf(marker)
-        const end = text.indexOf('\0', start + marker.length)
-        if (start < 0 || end < 0 || text.indexOf(marker, start + marker.length) >= 0) return stop()
-        settle(text.slice(start + marker.length, end))
-      })
-      await owner.observe()
-      if (!current()) return stop()
-      child.stdin.end()
-    })().catch(stop)
-
-    let shellPath: string | undefined
-    try {
-      shellPath = await result
-    } finally {
-      finished = true
-      clearTimeout(timer)
-      signal.removeEventListener('abort', stop)
-      // Cleanup failure rejects the shared gate and retains this owner. No retry or partial PATH
-      // can turn an unconfirmed shell exit into a successful runtime preparation.
-      if (this.environmentOwner) {
-        await this.environmentOwner.close(
-          Math.min(deadline, Date.now() + SHELL_TOTAL_MS - SHELL_EXECUTION_MS),
-        )
-        this.environmentOwner = undefined
-      }
-    }
-    if (shellPath === undefined || this.disposed || Date.now() >= deadline) return
-    const paths = [inheritedPath ? inheritedPath.split(delimiter) : [], shellPath.split(delimiter)]
-    if (
-      paths.some(
-        (entries) =>
-          entries.length > MAX_PATH_ENTRIES || entries.some((entry) => !isAbsolute(entry)),
-      )
-    )
-      return
-    const merged = [...new Set(paths.flat())]
-    const effectivePath = merged.join(delimiter)
-    if (merged.length > MAX_PATH_ENTRIES || Buffer.byteLength(effectivePath) > MAX_CAPTURE_BYTES)
-      return
-    // Probes, model catalogs, recovery and native Agent children all inherit this same snapshot.
-    process.env.PATH = effectivePath
-  }
-
   private effectiveEnv(): NodeJS.ProcessEnv {
     return this.options.env ?? process.env
   }
 
   catalogIdentity(workingDirectory?: string, activePairKey?: string): string {
     const env = this.effectiveEnv()
+    const enabled = readEnabledAgentsMap(this.repository)
     return createHash('sha256')
       .update(
         JSON.stringify([
           workingDirectory,
           ...(activePairKey ? [activePairKey] : []),
           this.configurationGeneration,
+          this.readinessGenerationOf('claude'),
+          this.readinessGenerationOf('codex'),
+          this.readinessGenerationOf('agy'),
+          enabled.claude,
+          enabled.codex,
+          enabled.agy,
           this.repository.readSelectedExecutablePath('claude'),
           this.repository.readSelectedExecutablePath('codex'),
           this.repository.readSelectedExecutablePath('agy'),
@@ -484,11 +443,13 @@ export class RuntimePreparation {
 
   providerConfigurationKey(agentId: RuntimeAgentId): string {
     const env = this.effectiveEnv()
+    const enabled = readEnabledAgentsMap(this.repository)[agentId]
     return createHash('sha256')
       .update(
         JSON.stringify([
           agentId,
           this.configurationGeneration,
+          enabled,
           this.repository.readSelectedExecutablePath(agentId),
           env.PATH,
           env.LOCALAPPDATA,
@@ -543,8 +504,10 @@ export class RuntimePreparation {
     agentId: RuntimeAgentId,
     signal: AbortSignal,
   ): Promise<string | undefined> {
+    if (!readEnabledAgentsMap(this.repository)[agentId]) return undefined
     await this.prepareEnvironment(signal)
     signal.throwIfAborted()
+    if (!readEnabledAgentsMap(this.repository)[agentId]) return undefined
     const selected = this.repository.readSelectedExecutablePath(agentId)
     // A read-only history check needs an executable, not auth/version subprocesses.
     const executable =
@@ -556,7 +519,7 @@ export class RuntimePreparation {
             return pathHit.kind === 'found' ? pathHit.executablePath : undefined
           })()))
     signal.throwIfAborted()
-    return executable
+    return readEnabledAgentsMap(this.repository)[agentId] ? executable : undefined
   }
 
   subscribeInvalidated(listener: (event: RuntimePreparationInvalidatedEvent) => void): () => void {
@@ -619,15 +582,18 @@ export class RuntimePreparation {
   invalidateAgentReadiness(agentId?: RuntimeAgentId): void {
     this.bumpReadinessGeneration(agentId)
     this.deleteReadyCache(agentId)
+    this.repository.clearCachedReadiness?.(agentId)
     if (agentId) {
       this.lastObservedReadiness.delete(agentId)
       this.confirmedUnsupportedVersions.delete(agentId)
+      this.backgroundVerifier.clearAgent(agentId)
       if (this.lastPublishedState.get(agentId) === 'ready') {
         this.lastPublishedState.set(agentId, 'cannot_verify')
       }
     } else {
       this.lastObservedReadiness.clear()
       this.confirmedUnsupportedVersions.clear()
+      this.backgroundVerifier.clearAgent()
       for (const [id, state] of this.lastPublishedState.entries()) {
         if (state === 'ready') {
           this.lastPublishedState.set(id, 'cannot_verify')
@@ -685,6 +651,9 @@ export class RuntimePreparation {
   > {
     const effectiveDeadlineAt = deadlineAt ?? Date.now() + READINESS_RPC_BUDGET_MS
     let lockedConfigKey = this.providerConfigurationKey(provider)
+    if (!readEnabledAgentsMap(this.repository)[provider]) {
+      return { ok: true, configKey: lockedConfigKey }
+    }
     try {
       await this.prepareEnvironment(signal, effectiveDeadlineAt)
       signal?.throwIfAborted()
@@ -692,6 +661,9 @@ export class RuntimePreparation {
       signal?.throwIfAborted()
       const startGeneration = this.configurationGeneration
       lockedConfigKey = this.providerConfigurationKey(provider)
+      if (!readEnabledAgentsMap(this.repository)[provider]) {
+        return { ok: true, configKey: lockedConfigKey }
+      }
       if (this.isUsageBlockedByCleanup(provider)) {
         return { ok: true, configKey: lockedConfigKey, blockedByCleanup: true }
       }
@@ -904,80 +876,49 @@ export class RuntimePreparation {
   ): Promise<
     { readonly readiness: RuntimeAgentReadiness; readonly conclusionVersion: number } | undefined
   > {
-    const cached = this.readyCache.get(agentId)
-    if (!cached) return undefined
     const configKey = this.providerConfigurationKey(agentId)
-    if (
-      cached.generation !== this.configurationGeneration ||
-      cached.readinessGeneration !== this.readinessGenerationOf(agentId) ||
-      cached.conclusionVersion !== this.conclusionVersionOf(agentId) ||
-      cached.selectedPath !== selectedPath ||
-      cached.configKey !== configKey
-    ) {
-      return undefined
+    const startGeneration = this.configurationGeneration
+    const startReadinessGeneration = this.readinessGenerationOf(agentId)
+    const startConclusionVersion = this.conclusionVersionOf(agentId)
+    const inMemory = this.readyCache.get(agentId)
+    const validInMemory =
+      inMemory &&
+      inMemory.generation === startGeneration &&
+      inMemory.readinessGeneration === startReadinessGeneration &&
+      inMemory.conclusionVersion === startConclusionVersion &&
+      inMemory.selectedPath === selectedPath &&
+      inMemory.configKey === configKey
+        ? inMemory
+        : undefined
+    const persisted =
+      !validInMemory &&
+      this.repository.hasCompletedFirstUseSetup() &&
+      readEnabledAgentsMap(this.repository)[agentId] &&
+      this.readCurrentLiveObserved(agentId, selectedPath) === undefined
+        ? buildPersistedReadyCandidate(
+            agentId,
+            selectedPath,
+            this.repository.readCachedReadiness?.()?.[agentId],
+          )
+        : undefined
+    const candidate = validInMemory ?? persisted
+    if (!candidate) return undefined
+    const revokeCandidate = (): void => {
+      if (validInMemory) this.revokeReadyCacheEvidence(agentId, validInMemory)
+      else this.repository.clearCachedReadiness?.(agentId)
     }
-    // If we previously fell back to automatic discovery while an explicit selectedPath was missing,
-    // verify the selectedPath has not reappeared on disk.
-    if (
-      cached.discoverySource !== 'selected' &&
-      selectedPath &&
-      (await this.isExecutable(selectedPath, signal, deadlineAt))
-    ) {
-      this.revokeReadyCacheEvidence(agentId, cached)
-      return undefined
-    }
-    signal?.throwIfAborted()
-    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      throw new PreSpawnBudgetExhaustedError()
-    }
-    // On Windows, side-by-side Claude Desktop upgrades leave the older executable intact; re-run
-    // bounded filesystem-only discovery (0 subprocesses) so the newest completed install wins.
-    // Never swallow Desktop enumeration errors/overflows into a false cache hit!
-    let windowsDesktopClaudeWon = false
-    if (
-      agentId === 'claude' &&
-      process.platform === 'win32' &&
-      cached.discoverySource !== 'selected'
-    ) {
-      const desktopCheck = await this.checkWindowsDesktopClaudePrioritized(signal, deadlineAt)
-      signal?.throwIfAborted()
-      if (desktopCheck.kind === 'unverifiable') {
-        throw new PreSpawnUnverifiableError(desktopCheck.reason)
-      }
-      if (desktopCheck.kind === 'found') {
-        if (desktopCheck.executablePath !== cached.fingerprint.executablePath) {
-          this.revokeReadyCacheEvidence(agentId, cached)
-          return undefined
-        }
-        windowsDesktopClaudeWon = true
-      }
-    }
-    // For PATH / fallback-discovered entries, verify no higher-priority executable has appeared
-    // earlier on the inherited PATH up to the cached candidate (bounded fs-only check, 0 subprocesses).
-    if (cached.discoverySource !== 'selected' && !windowsDesktopClaudeWon) {
-      const pathCheck = await this.findOnInheritedPathPrioritized(agentId, {
-        stopAtPath: cached.fingerprint.executablePath,
-        signal,
-        deadlineAt,
-      })
-      signal?.throwIfAborted()
-      if (pathCheck.kind === 'unverifiable') {
-        throw new PreSpawnBudgetExhaustedError(pathCheck.reason)
-      }
-      if (
-        pathCheck.kind === 'found' &&
-        pathCheck.executablePath !== cached.fingerprint.executablePath
-      ) {
-        this.revokeReadyCacheEvidence(agentId, cached)
-        return undefined
-      }
-    }
-    const currentFingerprint = await this.fingerprintExecutable(
-      cached.fingerprint.executablePath,
+    const diskCheck = await verifyReadyCandidateOnDisk({
+      agentId,
+      selectedPath,
+      candidate,
       signal,
       deadlineAt,
-    )
-    signal?.throwIfAborted()
+      isExecutable: (path, s, d) => this.isExecutable(path, s, d),
+      checkWindowsDesktopClaudePrioritized: (s, d) =>
+        this.checkWindowsDesktopClaudePrioritized(s, d),
+      findOnInheritedPathPrioritized: (id, opts) => this.findOnInheritedPathPrioritized(id, opts),
+      fingerprintExecutable: (path, s, d) => this.fingerprintExecutable(path, s, d),
+    })
     if (this.disposed) {
       throw new Error('Runtime preparation is shutting down.')
     }
@@ -985,27 +926,90 @@ export class RuntimePreparation {
       throw new PreSpawnBudgetExhaustedError()
     }
     if (
-      this.readyCache.get(agentId) !== cached ||
-      cached.generation !== this.configurationGeneration ||
-      cached.readinessGeneration !== this.readinessGenerationOf(agentId) ||
-      cached.conclusionVersion !== this.conclusionVersionOf(agentId) ||
+      startGeneration !== this.configurationGeneration ||
+      startReadinessGeneration !== this.readinessGenerationOf(agentId) ||
       this.providerConfigurationKey(agentId) !== configKey
     ) {
       return undefined
     }
     if (
-      !currentFingerprint ||
-      !RuntimePreparation.fingerprintsMatch(cached.fingerprint, currentFingerprint)
+      !diskCheck.ok ||
+      !RuntimePreparation.fingerprintsMatch(candidate.fingerprint, diskCheck.currentFingerprint)
     ) {
-      this.revokeReadyCacheEvidence(agentId, cached)
+      if (validInMemory && this.readyCache.get(agentId) !== validInMemory) return undefined
+      revokeCandidate()
       return undefined
     }
     if (this.inFlightAgentProbes.has(agentId) || this.hasUnconfirmedCleanup(agentId)) {
       return undefined
     }
-    this.readyCache.delete(agentId)
-    this.readyCache.set(agentId, cached)
-    return { readiness: { ...cached.readiness }, conclusionVersion: cached.conclusionVersion }
+    if (validInMemory) {
+      if (
+        this.readyCache.get(agentId) !== validInMemory ||
+        startConclusionVersion !== this.conclusionVersionOf(agentId)
+      ) {
+        return undefined
+      }
+      this.readyCache.delete(agentId)
+      this.readyCache.set(agentId, validInMemory)
+      return {
+        readiness: enrichAgentReadiness(validInMemory.readiness, {
+          enabled: true,
+          selectedPath,
+          stale: false,
+        }),
+        conclusionVersion: validInMemory.conclusionVersion,
+      }
+    }
+    // If a concurrent reader just promoted the identical persisted fingerprint under the same
+    // live generation/configKey while our fs.stat was in flight, reuse that promoted entry cleanly.
+    const promotedSibling = this.readyCache.get(agentId)
+    if (
+      promotedSibling &&
+      promotedSibling.generation === startGeneration &&
+      promotedSibling.readinessGeneration === startReadinessGeneration &&
+      promotedSibling.selectedPath === selectedPath &&
+      promotedSibling.configKey === configKey &&
+      RuntimePreparation.fingerprintsMatch(
+        promotedSibling.fingerprint,
+        diskCheck.currentFingerprint,
+      )
+    ) {
+      return {
+        readiness: enrichAgentReadiness(promotedSibling.readiness, {
+          enabled: true,
+          selectedPath,
+          stale: false,
+        }),
+        conclusionVersion: promotedSibling.conclusionVersion,
+      }
+    }
+    if (startConclusionVersion !== this.conclusionVersionOf(agentId)) {
+      return undefined
+    }
+    const conclusionVersion = this.bumpConclusionVersion(agentId)
+    this.storeReadyCache(
+      agentId,
+      configKey,
+      startGeneration,
+      startReadinessGeneration,
+      conclusionVersion,
+      selectedPath,
+      candidate.discoverySource,
+      candidate.fingerprint,
+      candidate.readiness,
+    )
+    this.lastObservedReadiness.set(agentId, {
+      configKey,
+      generation: startGeneration,
+      readinessGeneration: startReadinessGeneration,
+      conclusionVersion,
+      selectedPath,
+      fingerprint: candidate.fingerprint,
+      readiness: candidate.readiness,
+    })
+    this.lastPublishedState.set(agentId, 'ready')
+    return { readiness: { ...candidate.readiness }, conclusionVersion }
   }
 
   private recordReadinessProbeDiagnostic(
@@ -1043,7 +1047,12 @@ export class RuntimePreparation {
     isForced: () => boolean,
     execution: AgentProbeExecution,
   ): Promise<AgentProbeOutcome> {
-    const { raw, reason, durationMs, exitCode, discoverySource, preFingerprint } = execution
+    const raw = enrichAgentReadiness(execution.raw, {
+      enabled: true,
+      selectedPath: createdSelectedPath,
+      stale: false,
+    })
+    const { reason, durationMs, exitCode, discoverySource, preFingerprint } = execution
     const isStillCurrent = (): boolean =>
       !this.disposed &&
       !controller.signal.aborted &&
@@ -1051,25 +1060,32 @@ export class RuntimePreparation {
       createdReadinessGeneration === this.readinessGenerationOf(agentId) &&
       this.providerConfigurationKey(agentId) === createdConfigKey
 
-    const staleOutcome = (detail: string): AgentProbeOutcome => ({
+    const staleOutcome = (detailCode: string): AgentProbeOutcome => ({
       raw: {
         agentId: raw.agentId,
         state: 'cannot_verify',
-        detail,
+        enabled: true,
+        pathSource: derivePathSource(createdSelectedPath),
+        detailCode,
         checkedAt: new Date().toISOString(),
       },
       stale: true,
     })
 
     if (!isStillCurrent()) {
-      return staleOutcome('Runtime state changed during verification.')
+      return staleOutcome('runtime.cli.detail.state_changed')
     }
 
     const commitPublished = (
-      readiness: RuntimeAgentReadiness,
+      readinessInput: RuntimeAgentReadiness,
       fingerprint?: ExecutableFingerprint,
       options?: { readonly preserveConclusionVersion?: boolean },
     ): number => {
+      const readiness = enrichAgentReadiness(readinessInput, {
+        enabled: true,
+        selectedPath: createdSelectedPath,
+        stale: false,
+      })
       const prevPublished = this.lastPublishedState.get(agentId)
       const conclusionVersion = options?.preserveConclusionVersion
         ? this.conclusionVersionOf(agentId)
@@ -1083,6 +1099,11 @@ export class RuntimePreparation {
         ...(fingerprint ? { fingerprint } : {}),
         readiness,
       })
+      if (shouldPersistReadinessState(readiness.state)) {
+        this.repository.writeCachedReadiness?.(
+          toPersistedReadinessCacheRow(readiness, fingerprint, discoverySource),
+        )
+      }
       if (readiness.state === 'unsupported_version' && fingerprint) {
         this.confirmedUnsupportedVersions.set(agentId, {
           configKey: createdConfigKey,
@@ -1094,8 +1115,18 @@ export class RuntimePreparation {
       } else if (readiness.state !== 'cannot_verify') {
         this.confirmedUnsupportedVersions.delete(agentId)
       }
+      const { wasChecking, signatureChanged } = this.backgroundVerifier.recordCommittedVerdict(
+        agentId,
+        readiness,
+      )
       this.lastPublishedState.set(agentId, readiness.state)
-      if (prevPublished !== undefined && prevPublished !== readiness.state) {
+      const isFirstUse = !this.repository.hasCompletedFirstUseSetup()
+      if (
+        isFirstUse ||
+        wasChecking ||
+        signatureChanged ||
+        (prevPublished !== undefined && prevPublished !== readiness.state)
+      ) {
         this.emitInvalidated(agentId)
       }
       return conclusionVersion
@@ -1111,12 +1142,12 @@ export class RuntimePreparation {
         )
       } catch (error) {
         if (error instanceof PreSpawnBudgetExhaustedError) {
-          return staleOutcome('Runtime verification deadline reached during fingerprint check.')
+          return staleOutcome('runtime.cli.detail.budget_exhausted')
         }
         throw error
       }
       if (!isStillCurrent()) {
-        return staleOutcome('Runtime state changed during verification.')
+        return staleOutcome('runtime.cli.detail.state_changed')
       }
       // Guard against executable swap mid-probe: pre-probe and post-probe fingerprints must match.
       const identityConsistent = Boolean(
@@ -1126,6 +1157,7 @@ export class RuntimePreparation {
       )
       if (!identityConsistent) {
         const existingReady = this.readyCache.get(agentId)
+        this.repository.clearCachedReadiness?.(agentId)
         if (existingReady) {
           this.revokeReadyCacheEvidence(agentId, existingReady)
         } else {
@@ -1139,7 +1171,7 @@ export class RuntimePreparation {
           }
           this.emitInvalidated(agentId)
         }
-        return staleOutcome('Executable changed during verification.')
+        return staleOutcome('runtime.cli.detail.state_changed')
       }
       if (this.hasUnconfirmedCleanup(agentId)) {
         // Do not cache ready while cleanup is unconfirmed, but return the current verified probe result.
@@ -1214,20 +1246,22 @@ export class RuntimePreparation {
           )
         } catch (error) {
           if (error instanceof PreSpawnBudgetExhaustedError) {
-            return staleOutcome('Runtime verification deadline reached during fingerprint check.')
+            return staleOutcome('runtime.cli.detail.budget_exhausted')
           }
           throw error
         }
         if (!isStillCurrent()) {
-          return staleOutcome('Runtime state changed during verification.')
+          return staleOutcome('runtime.cli.detail.state_changed')
         }
         if (this.hasUnconfirmedCleanup(agentId)) {
           return {
             raw: {
               agentId: raw.agentId,
               state: 'cannot_verify',
+              enabled: true,
+              pathSource: derivePathSource(createdSelectedPath),
               ...(raw.executablePath ? { executablePath: raw.executablePath } : {}),
-              detail: 'Runtime probe cleanup could not be confirmed.',
+              detailCode: 'runtime.cli.detail.cleanup_unconfirmed',
               checkedAt: new Date().toISOString(),
             },
           }
@@ -1243,6 +1277,7 @@ export class RuntimePreparation {
           const evicted = prior.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
           if (evicted) {
             this.deleteReadyCache(agentId)
+            this.repository.clearCachedReadiness?.(agentId)
             const conclusionVersion = commitPublished(raw, preFingerprint)
             this.recordReadinessProbeDiagnostic(raw, {
               phase: 'blocked',
@@ -1284,10 +1319,13 @@ export class RuntimePreparation {
     }
 
     if (!isStillCurrent()) {
-      return staleOutcome('Runtime state changed during verification.')
+      return staleOutcome('runtime.cli.detail.state_changed')
     }
     if (!startedWithAgyHook || raw.state !== 'ready') {
       this.deleteReadyCache(agentId)
+      if (raw.state === 'cannot_verify') {
+        this.repository.clearCachedReadiness?.(agentId)
+      }
     }
     const conclusionVersion = commitPublished(raw, preFingerprint)
     this.recordReadinessProbeDiagnostic(raw, {
@@ -1301,23 +1339,61 @@ export class RuntimePreparation {
 
   private buildPreSpawnCannotVerifySnapshot(
     requestedAgents: readonly RuntimeAgentId[],
-    detail: string,
   ): RuntimePreparationSnapshot {
-    const checkedAt = new Date().toISOString()
-    const firstUse = !this.repository.hasCompletedFirstUseSetup()
-    const defaultConfiguredAgents = firstUse
-      ? undefined
-      : this.repository.readDefaultConfiguredAgents?.()
+    return buildPreSpawnCannotVerifySnapshotData(this.repository, requestedAgents)
+  }
+
+  private readCurrentLiveObserved(
+    agentId: RuntimeAgentId,
+    selectedPath: string | undefined,
+  ): RuntimeAgentReadiness | undefined {
+    const observed = this.lastObservedReadiness.get(agentId)
+    if (
+      observed &&
+      observed.generation === this.configurationGeneration &&
+      observed.readinessGeneration === this.readinessGenerationOf(agentId) &&
+      observed.conclusionVersion === this.conclusionVersionOf(agentId) &&
+      observed.selectedPath === selectedPath &&
+      observed.configKey === this.providerConfigurationKey(agentId)
+    ) {
+      return observed.readiness
+    }
+    return undefined
+  }
+
+  private buildCachedReadinessSnapshot(
+    requestedAgents: readonly RuntimeAgentId[],
+    options?: {
+      readonly triggerBackground?: boolean
+      readonly scopeAgents?: readonly RuntimeAgentId[]
+      readonly forceCheckingAgents?: ReadonlySet<RuntimeAgentId>
+    },
+  ): RuntimePreparationSnapshot {
+    const assembled = assembleCachedReadinessSnapshot({
+      repository: this.repository,
+      requestedAgents,
+      liveObserved: (agentId, selectedPath) => this.readCurrentLiveObserved(agentId, selectedPath),
+      isChecking: (agentId) => this.inFlightAgentProbes.has(agentId),
+      forceCheckingAgents: options?.forceCheckingAgents,
+    })
+    this.backgroundVerifier.recordServedSnapshot(assembled.agents)
+    if (options?.triggerBackground && !assembled.firstUse && !this.disposed) {
+      const enabledMap = readEnabledAgentsMap(this.repository)
+      const preferred =
+        options.scopeAgents && options.scopeAgents.length > 0
+          ? options.scopeAgents
+          : requestedAgents
+      const unverifiedSet = new Set(assembled.unverifiedEnabledAgents)
+      const targets = preferred.filter((id) => enabledMap[id] && unverifiedSet.has(id))
+      if (targets.length > 0) {
+        this.backgroundVerifier.schedule(targets)
+      }
+    }
     return {
-      firstUse,
-      agents: requestedAgents.map((agentId) => ({
-        agentId,
-        state: 'cannot_verify',
-        detail,
-        checkedAt,
-      })),
-      ...(defaultConfiguredAgents && defaultConfiguredAgents.length > 0
-        ? { defaultConfiguredAgents }
+      firstUse: assembled.firstUse,
+      agents: assembled.agents,
+      ...(assembled.defaultConfiguredAgents && assembled.defaultConfiguredAgents.length > 0
+        ? { defaultConfiguredAgents: assembled.defaultConfiguredAgents }
         : {}),
     }
   }
@@ -1329,9 +1405,32 @@ export class RuntimePreparation {
     options?: {
       readonly agySessionHook?: AgyReadinessSessionHook
       readonly forceRefresh?: boolean
+      readonly forceRefreshAgents?: readonly RuntimeAgentId[]
+      readonly cachedOnly?: boolean
+      readonly refreshShellPath?: boolean
       readonly scopeAgents?: readonly RuntimeAgentId[]
+      readonly returnAllAgents?: boolean
     },
   ): Promise<RpcResult<RuntimePreparationSnapshot>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Runtime preparation is shutting down.' },
+      }
+    }
+    const requestedAgents = RuntimePreparation.normalizeRequestedAgents(agentIds)
+    if (options?.cachedOnly && !options.forceRefresh && !options.refreshShellPath) {
+      return {
+        ok: true,
+        value: this.buildCachedReadinessSnapshot(
+          options.returnAllAgents ? ALL_RUNTIME_AGENTS : requestedAgents,
+          {
+            triggerBackground: true,
+            ...(options.scopeAgents ? { scopeAgents: options.scopeAgents } : {}),
+          },
+        ),
+      }
+    }
     const maxBudgetMs = options?.agySessionHook
       ? AGY_ACP_EXTENDED_BUDGET_MS
       : READINESS_RPC_BUDGET_MS
@@ -1340,7 +1439,11 @@ export class RuntimePreparation {
         ? Math.min(deadlineAt, Date.now() + maxBudgetMs)
         : Date.now() + READINESS_RPC_BUDGET_MS
     try {
-      await this.prepareEnvironment(signal, effectiveDeadlineAt)
+      await this.prepareEnvironment(
+        signal,
+        effectiveDeadlineAt,
+        options?.refreshShellPath ? { refreshShellPath: true } : undefined,
+      )
       signal?.throwIfAborted()
       return {
         ok: true,
@@ -1351,6 +1454,8 @@ export class RuntimePreparation {
           options?.agySessionHook,
           options?.forceRefresh === true,
           options?.scopeAgents,
+          options?.forceRefreshAgents ? new Set(options.forceRefreshAgents) : undefined,
+          options?.returnAllAgents === true,
         ),
       }
     } catch (error) {
@@ -1363,8 +1468,7 @@ export class RuntimePreparation {
         return {
           ok: true,
           value: this.buildPreSpawnCannotVerifySnapshot(
-            RuntimePreparation.normalizeRequestedAgents(agentIds),
-            error.message,
+            options?.returnAllAgents ? ALL_RUNTIME_AGENTS : requestedAgents,
           ),
         }
       }
@@ -1380,6 +1484,16 @@ export class RuntimePreparation {
     signal?: AbortSignal,
     options?: { readonly forceRefresh?: boolean },
   ): Promise<RpcResult<RuntimeAgentReadiness>> {
+    if (!readEnabledAgentsMap(this.repository)[provider]) {
+      return {
+        ok: true,
+        value: buildDisabledAgentReadiness(
+          provider,
+          this.repository.readSelectedExecutablePath(provider),
+          this.repository.readCachedReadiness?.()?.[provider],
+        ),
+      }
+    }
     const deadlineAt = Date.now() + READINESS_RPC_BUDGET_MS
     try {
       await this.prepareEnvironment(signal, deadlineAt)
@@ -1406,7 +1520,9 @@ export class RuntimePreparation {
           value: {
             agentId: provider,
             state: 'cannot_verify',
-            detail: error.message,
+            enabled: true,
+            pathSource: derivePathSource(this.repository.readSelectedExecutablePath(provider)),
+            detailCode: 'runtime.cli.detail.budget_exhausted',
             checkedAt: new Date().toISOString(),
           },
         }
@@ -1416,6 +1532,117 @@ export class RuntimePreparation {
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
       }
     }
+  }
+
+  private resetSingleAgentState(
+    agentId: RuntimeAgentId,
+    options: {
+      readonly clearPersistedCache: boolean
+      readonly bumpSelectionGeneration: boolean
+      readonly forceAbortInFlight: boolean
+    },
+  ): void {
+    if (options.clearPersistedCache) {
+      this.repository.clearCachedReadiness?.(agentId)
+    }
+    if (options.bumpSelectionGeneration) {
+      this.selectExecutableGenerations.set(
+        agentId,
+        (this.selectExecutableGenerations.get(agentId) ?? 0) + 1,
+      )
+    }
+    this.bumpReadinessGeneration(agentId)
+    this.deleteReadyCache(agentId)
+    this.lastObservedReadiness.delete(agentId)
+    this.confirmedUnsupportedVersions.delete(agentId)
+    this.backgroundVerifier.clearAgent(agentId)
+    const existing = this.inFlightAgentProbes.get(agentId)
+    if (existing && (options.forceAbortInFlight || existing.subscribers.size === 0)) {
+      existing.closing = true
+      this.closingAgentProbes.add(existing.settled)
+      existing.controller.abort()
+    }
+    this.emitInvalidated(agentId)
+  }
+
+  private buildDisabledWitnessResult(agentId: RuntimeAgentId, selectedPath: string | undefined) {
+    return {
+      readiness: buildDisabledAgentReadiness(
+        agentId,
+        selectedPath,
+        this.repository.readCachedReadiness?.()?.[agentId],
+      ),
+      witness: {
+        generation: this.configurationGeneration,
+        readinessGeneration: this.readinessGenerationOf(agentId),
+        conclusionVersion: this.conclusionVersionOf(agentId),
+        selectedPath,
+        configKey: this.providerConfigurationKey(agentId),
+      },
+    }
+  }
+
+  async setAgentEnabled(
+    input: RuntimeAgentEnabledUpdate,
+  ): Promise<RpcResult<RuntimePreparationSnapshot>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Runtime preparation is shutting down.' },
+      }
+    }
+    const enabledMap = readEnabledAgentsMap(this.repository)
+    if (!input.enabled) {
+      const guardrailError = validateDisableAgentGuardrails({
+        agentId: input.agentId,
+        enabledMap,
+        defaultLeadAgentId: this.repository.readDefaultLeadAgent?.(),
+      })
+      if (guardrailError) return { ok: false, error: guardrailError }
+    }
+    this.repository.setAgentEnabled?.(input.agentId, input.enabled)
+    this.resetSingleAgentState(input.agentId, {
+      clearPersistedCache: false,
+      bumpSelectionGeneration: !input.enabled,
+      forceAbortInFlight: !input.enabled,
+    })
+    const snapshot = this.buildCachedReadinessSnapshot(ALL_RUNTIME_AGENTS, {
+      triggerBackground: false,
+      ...(input.enabled ? { forceCheckingAgents: new Set([input.agentId]) } : {}),
+    })
+    if (input.enabled) {
+      this.backgroundVerifier.schedule([input.agentId])
+    }
+    return { ok: true, value: snapshot }
+  }
+
+  async resetExecutablePath(
+    input: RuntimeExecutablePathReset,
+  ): Promise<RpcResult<RuntimePreparationSnapshot>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Runtime preparation is shutting down.' },
+      }
+    }
+    this.repository.clearSelectedExecutablePath?.(input.agentId)
+    this.resetSingleAgentState(input.agentId, {
+      clearPersistedCache: true,
+      bumpSelectionGeneration: true,
+      forceAbortInFlight: false,
+    })
+    if (!readEnabledAgentsMap(this.repository)[input.agentId]) {
+      return {
+        ok: true,
+        value: this.buildCachedReadinessSnapshot(ALL_RUNTIME_AGENTS, { triggerBackground: false }),
+      }
+    }
+    return this.inspectReadiness(
+      undefined,
+      [input.agentId],
+      Date.now() + SELECT_EXECUTABLE_BUDGET_MS,
+      { forceRefresh: true, returnAllAgents: true },
+    )
   }
 
   async selectExecutable(
@@ -1439,28 +1666,14 @@ export class RuntimePreparation {
       await waitWithAbortAndDeadline(this.prepareEnvironment(), undefined, deadlineAt)
     } catch (error) {
       if (error instanceof PreSpawnBudgetExhaustedError || isSupersededOrExpired()) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONFLICT',
-            message: 'Executable selection was superseded or timed out before saving.',
-          },
-        }
+        return SELECTION_SUPERSEDED_ERROR
       }
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
       }
     }
-    if (isSupersededOrExpired()) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Executable selection was superseded or timed out before saving.',
-        },
-      }
-    }
+    if (isSupersededOrExpired()) return SELECTION_SUPERSEDED_ERROR
     // Persist only a validated absolute executable path, then immediately re-run the same
     // readiness path used at startup so manual selection cannot bypass authentication checks.
     let executableOk = false
@@ -1468,47 +1681,40 @@ export class RuntimePreparation {
       executableOk = await this.isExecutable(input.executablePath, undefined, deadlineAt)
     } catch (error) {
       if (error instanceof PreSpawnBudgetExhaustedError || isSupersededOrExpired()) {
-        return {
-          ok: false,
-          error: {
-            code: 'CONFLICT',
-            message: 'Executable selection was superseded or timed out before saving.',
-          },
-        }
+        return SELECTION_SUPERSEDED_ERROR
       }
       return {
         ok: false,
         error: { code: 'INTERNAL', message: 'Runtime preparation could not be completed.' },
       }
     }
-    if (isSupersededOrExpired()) {
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message: 'Executable selection was superseded or timed out before saving.',
-        },
-      }
-    }
+    if (isSupersededOrExpired()) return SELECTION_SUPERSEDED_ERROR
     if (!executableOk) {
       return {
         ok: false,
-        error: { code: 'VALIDATION', message: 'Choose an executable file for this Agent.' },
+        error: {
+          code: 'VALIDATION',
+          message: 'Choose an executable file for this Agent.',
+          messageKey: 'runtime.cli.error.invalid_executable',
+        },
       }
     }
     this.repository.saveSelectedExecutablePath(input.agentId, input.executablePath)
-    this.configurationGeneration += 1
-    this.bumpReadinessGeneration()
-    this.deleteReadyCache()
     // Notify other open windows even when readiness transitions Ready -> Ready on a new path.
-    this.emitInvalidated(input.agentId)
-    const existing = this.inFlightAgentProbes.get(input.agentId)
-    if (existing && existing.subscribers.size === 0) {
-      existing.closing = true
-      this.closingAgentProbes.add(existing.settled)
-      existing.controller.abort()
+    this.resetSingleAgentState(input.agentId, {
+      clearPersistedCache: true,
+      bumpSelectionGeneration: false,
+      forceAbortInFlight: false,
+    })
+    if (!readEnabledAgentsMap(this.repository)[input.agentId]) {
+      return {
+        ok: true,
+        value: this.buildCachedReadinessSnapshot(ALL_RUNTIME_AGENTS, { triggerBackground: false }),
+      }
     }
-    return this.inspectReadiness(undefined, undefined, deadlineAt, { forceRefresh: true })
+    return this.inspectReadiness(undefined, undefined, deadlineAt, {
+      forceRefreshAgents: [input.agentId],
+    })
   }
 
   private static normalizeRequestedAgents(
@@ -1541,11 +1747,13 @@ export class RuntimePreparation {
       readonly stale?: true
     }
   }> {
-    const buildCannotVerifyResult = (detail: string, selectedPath: string | undefined) => ({
+    const buildCannotVerifyResult = (detailCode: string, selectedPath: string | undefined) => ({
       readiness: {
         agentId,
         state: 'cannot_verify' as const,
-        detail,
+        enabled: true,
+        pathSource: derivePathSource(selectedPath),
+        detailCode,
         checkedAt: new Date().toISOString(),
       },
       witness: {
@@ -1563,11 +1771,14 @@ export class RuntimePreparation {
       if (this.disposed) {
         throw new Error('Runtime preparation is shutting down.')
       }
-      // Always re-read the live selected executable path on every iteration (including after
-      // awaiting an older superseded flight) so stale choices never pair with a new generation.
+      // Always re-read the live enabled flag & selected executable path on every iteration
+      // (including after awaiting an older superseded flight) so disabled CLIs never spawn probes.
       const currentSelectedPath = this.repository.readSelectedExecutablePath(agentId)
+      if (!readEnabledAgentsMap(this.repository)[agentId]) {
+        return this.buildDisabledWitnessResult(agentId, currentSelectedPath)
+      }
       if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-        return buildCannotVerifyResult('Runtime preparation deadline reached.', currentSelectedPath)
+        return buildCannotVerifyResult('runtime.cli.detail.budget_exhausted', currentSelectedPath)
       }
 
       if (
@@ -1596,7 +1807,10 @@ export class RuntimePreparation {
               !this.disposed &&
               !signal?.aborted
             ) {
-              return buildCannotVerifyResult(error.message, currentSelectedPath)
+              return buildCannotVerifyResult(
+                'runtime.cli.detail.budget_exhausted',
+                currentSelectedPath,
+              )
             }
             throw error
           }
@@ -1618,10 +1832,7 @@ export class RuntimePreparation {
           throw new Error('Runtime preparation is shutting down.')
         }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-          return buildCannotVerifyResult(
-            'Runtime preparation deadline reached.',
-            currentSelectedPath,
-          )
+          return buildCannotVerifyResult('runtime.cli.detail.budget_exhausted', currentSelectedPath)
         }
       }
 
@@ -1650,7 +1861,10 @@ export class RuntimePreparation {
           await waitWithAbortAndDeadline(existing.settled, signal, deadlineAt)
         } catch (error) {
           if (error instanceof PreSpawnBudgetExhaustedError && !this.disposed && !signal?.aborted) {
-            return buildCannotVerifyResult(error.message, currentSelectedPath)
+            return buildCannotVerifyResult(
+              'runtime.cli.detail.budget_exhausted',
+              currentSelectedPath,
+            )
           }
           throw error
         }
@@ -1741,6 +1955,26 @@ export class RuntimePreparation {
             execution,
           ),
         )
+        .catch((error: unknown): AgentProbeOutcome => {
+          if (
+            !this.disposed &&
+            !this.environmentAbort.signal.aborted &&
+            controller.signal.aborted
+          ) {
+            return {
+              raw: {
+                agentId,
+                state: 'cannot_verify',
+                enabled: readEnabledAgentsMap(this.repository)[agentId],
+                pathSource: derivePathSource(this.repository.readSelectedExecutablePath(agentId)),
+                detailCode: 'runtime.cli.detail.state_changed',
+                checkedAt: new Date().toISOString(),
+              },
+              stale: true,
+            }
+          }
+          throw error
+        })
         .finally(() => {
           // Seal coalescing BEFORE subscriber `await entry.promise` continuations resume so a
           // sequential follow-up (e.g. `forceRefresh`) never coalesces onto an already-finished flight.
@@ -1924,7 +2158,7 @@ export class RuntimePreparation {
     }
 
     if (waitResult.kind === 'deadline') {
-      return buildCannotVerifyResult('Runtime preparation deadline reached.', entry.selectedPath)
+      return buildCannotVerifyResult('runtime.cli.detail.budget_exhausted', entry.selectedPath)
     }
     const { outcome } = waitResult
 
@@ -1943,13 +2177,16 @@ export class RuntimePreparation {
       } catch (error) {
         if (error instanceof PreSpawnBudgetExhaustedError && !this.disposed && !signal?.aborted) {
           return buildCannotVerifyResult(
-            error.message,
+            'runtime.cli.detail.budget_exhausted',
             this.repository.readSelectedExecutablePath(agentId),
           )
         }
         throw error
       }
       const latestSelectedPath = this.repository.readSelectedExecutablePath(agentId)
+      if (!readEnabledAgentsMap(this.repository)[agentId]) {
+        return this.buildDisabledWitnessResult(agentId, latestSelectedPath)
+      }
       return this.probeAgentCoalesced(
         agentId,
         latestSelectedPath,
@@ -1983,6 +2220,8 @@ export class RuntimePreparation {
     agySessionHook?: AgyReadinessSessionHook,
     forceRefresh = false,
     scopeAgents?: readonly RuntimeAgentId[],
+    forceRefreshAgents?: ReadonlySet<RuntimeAgentId>,
+    returnAllAgents = false,
   ): Promise<RuntimePreparationSnapshot> {
     const requestedAgents = RuntimePreparation.normalizeRequestedAgents(agentIds)
     const scopeSet =
@@ -2008,7 +2247,16 @@ export class RuntimePreparation {
       agentId: RuntimeAgentId,
     ): ReturnType<RuntimePreparation['probeAgentCoalesced']> => {
       const selectedPath = this.repository.readSelectedExecutablePath(agentId)
-      if (scopeSet && !scopeSet.has(agentId) && !(agentId === 'agy' && agySessionHook)) {
+      if (!readEnabledAgentsMap(this.repository)[agentId]) {
+        return Promise.resolve(this.buildDisabledWitnessResult(agentId, selectedPath))
+      }
+      const agentForce = forceRefresh || Boolean(forceRefreshAgents?.has(agentId))
+      if (
+        !agentForce &&
+        scopeSet &&
+        !scopeSet.has(agentId) &&
+        !(agentId === 'agy' && agySessionHook)
+      ) {
         const observed = this.lastObservedReadiness.get(agentId)
         if (
           observed &&
@@ -2020,7 +2268,11 @@ export class RuntimePreparation {
           observed.configKey === this.providerConfigurationKey(agentId)
         ) {
           return Promise.resolve({
-            readiness: { ...observed.readiness },
+            readiness: enrichAgentReadiness(observed.readiness, {
+              enabled: true,
+              selectedPath,
+              stale: false,
+            }),
             witness: {
               generation: observed.generation,
               readinessGeneration: observed.readinessGeneration,
@@ -2037,7 +2289,7 @@ export class RuntimePreparation {
         signal,
         deadlineAt,
         agentId === 'agy' ? agySessionHook : undefined,
-        forceRefresh,
+        agentForce,
       )
     }
     // The probes are independent and bounded, so startup latency is the slowest probe rather than
@@ -2054,9 +2306,10 @@ export class RuntimePreparation {
     for (let index = 0; index < settled.length; index += 1) {
       const item = settled[index]!
       const checkable =
-        item.readiness.state !== 'cannot_verify' ||
-        item.witness.conclusionVersion >= 0 ||
-        item.witness.stale === true
+        item.readiness.enabled !== false &&
+        (item.readiness.state !== 'cannot_verify' ||
+          item.witness.conclusionVersion >= 0 ||
+          item.witness.stale === true)
       if (checkable && !isWitnessCurrent(item.readiness.agentId, item.witness)) {
         staleIndices.push(index)
       }
@@ -2074,14 +2327,7 @@ export class RuntimePreparation {
         const reprobed = await Promise.all(
           staleIndices.map((index) => {
             const agentId = requestedAgents[index]!
-            return this.probeAgentCoalesced(
-              agentId,
-              this.repository.readSelectedExecutablePath(agentId),
-              signal,
-              deadlineAt,
-              agentId === 'agy' ? agySessionHook : undefined,
-              forceRefresh,
-            )
+            return probeOne(agentId)
           }),
         )
         signal?.throwIfAborted()
@@ -2095,41 +2341,66 @@ export class RuntimePreparation {
     // (including published `cannot_verify` with `conclusionVersion >= 0`) must match live
     // configuration and conclusionVersion at return time; if stale, adopt any confirmed matching
     // hard failure or downgrade to a neutral `cannot_verify` with stale path/version stripped.
+    const liveEnabledMap = readEnabledAgentsMap(this.repository)
     for (let index = 0; index < settled.length; index += 1) {
       const item = settled[index]!
+      const agentId = item.readiness.agentId
+      const liveSelectedPath = this.repository.readSelectedExecutablePath(agentId)
+      if (!liveEnabledMap[agentId]) {
+        settled[index] = {
+          readiness: buildDisabledAgentReadiness(
+            agentId,
+            liveSelectedPath,
+            this.repository.readCachedReadiness?.()?.[agentId],
+          ),
+          witness: item.witness,
+        }
+        continue
+      }
       const checkable =
         item.readiness.state !== 'cannot_verify' ||
         item.witness.conclusionVersion >= 0 ||
         item.witness.stale === true
-      if (checkable && !isWitnessCurrent(item.readiness.agentId, item.witness)) {
-        if (item.readiness.agentId === 'agy') {
+      if (checkable && !isWitnessCurrent(agentId, item.witness)) {
+        if (agentId === 'agy') {
           agySessionHook?.onReset?.()
         }
-        const liveObserved = this.lastObservedReadiness.get(item.readiness.agentId)
-        const liveSelectedPath = this.repository.readSelectedExecutablePath(item.readiness.agentId)
-        const liveConfigKey = this.providerConfigurationKey(item.readiness.agentId)
+        const liveObserved = this.lastObservedReadiness.get(agentId)
+        const liveConfigKey = this.providerConfigurationKey(agentId)
         const adoptConfirmedFailure =
           liveObserved &&
           liveObserved.generation === this.configurationGeneration &&
-          liveObserved.readinessGeneration === this.readinessGenerationOf(item.readiness.agentId) &&
-          liveObserved.conclusionVersion === this.conclusionVersionOf(item.readiness.agentId) &&
+          liveObserved.readinessGeneration === this.readinessGenerationOf(agentId) &&
+          liveObserved.conclusionVersion === this.conclusionVersionOf(agentId) &&
           liveObserved.selectedPath === liveSelectedPath &&
           liveObserved.configKey === liveConfigKey &&
           isConfirmedHardRuntimeFailure(liveObserved.readiness)
         settled[index] = {
           readiness: adoptConfirmedFailure
-            ? { ...liveObserved.readiness }
+            ? enrichAgentReadiness(liveObserved.readiness, {
+                enabled: true,
+                selectedPath: liveSelectedPath,
+                stale: false,
+              })
             : {
-                agentId: item.readiness.agentId,
+                agentId,
                 state: 'cannot_verify',
-                detail: 'Runtime state changed during verification.',
+                enabled: true,
+                pathSource: derivePathSource(liveSelectedPath),
+                detailCode: 'runtime.cli.detail.state_changed',
                 checkedAt: new Date().toISOString(),
               },
           witness: item.witness,
         }
       }
     }
-    const agents = settled.map((item) => item.readiness)
+    const probedById = new Map(settled.map((item) => [item.readiness.agentId, item.readiness]))
+    const agents =
+      returnAllAgents && requestedAgents.length < ALL_RUNTIME_AGENTS.length
+        ? this.buildCachedReadinessSnapshot(ALL_RUNTIME_AGENTS, {
+            triggerBackground: false,
+          }).agents.map((fallback) => probedById.get(fallback.agentId) ?? fallback)
+        : settled.map((item) => item.readiness)
     const firstUse = !this.repository.hasCompletedFirstUseSetup()
     const defaultConfiguredAgents = firstUse
       ? undefined

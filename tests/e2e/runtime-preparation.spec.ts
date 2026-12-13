@@ -179,14 +179,11 @@ test(
       await expect(window.locator('[data-agent-actions="disabled"]')).toBeVisible()
       await expect(window.getByRole('heading', { name: 'Start with a project' })).toBeVisible()
       await window.getByRole('button', { name: 'Review setup', exact: true }).click()
-      await expect(window.getByText('Detected: codex-cli 0.159.1', { exact: true })).toBeVisible()
+      await expect(window.getByRole('heading', { name: 'Agent CLIs', exact: true })).toBeVisible()
+      await expect(window.getByText('v0.159.1', { exact: true })).toBeVisible()
       await expect(window.getByText('Upgrade required', { exact: true })).toHaveCount(1)
-      await expect(
-        window.getByText('Ready to use in your sessions.', {
-          exact: true,
-        }),
-      ).toBeVisible()
-      await window.getByRole('button', { name: 'Back to workspace', exact: true }).first().click()
+      await expect(window.getByText('Ready', { exact: true })).toHaveCount(1)
+      await window.getByRole('button', { name: 'Back to app', exact: true }).click()
       await writeFile(codexPath, supported)
       await window.getByRole('button', { name: 'Retry', exact: true }).click()
       await expect(warning).toHaveCount(0)

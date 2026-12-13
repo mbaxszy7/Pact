@@ -3,14 +3,24 @@ import { AlertTriangle, ArrowLeft, FolderOpen, Plus, X } from 'lucide-react'
 import type { RuntimeAgentId, RuntimeAgentReadiness, RuntimePreparation } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
 
-import { isConfirmedHardRuntimeFailure, RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
+import {
+  isConfirmedHardRuntimeFailure,
+  isRuntimeAgentEnabled,
+  RUNTIME_MINIMUM_VERSIONS,
+} from '@pact/contracts'
 import { createI18n } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import {
+  AGENT_CLI_META,
+  resolveRuntimeStatusPresentation,
+  type RuntimeStatusTone,
+} from './runtime-cli-format'
 
 interface RuntimePreparationViewProps {
   preparation?: RuntimePreparation | undefined
   loading: boolean
+  explicitRecheck?: boolean | undefined
   choosingAgent?: RuntimeAgentId | undefined
   error?: string | undefined
   canReturnToWorkspace: boolean
@@ -20,103 +30,28 @@ interface RuntimePreparationViewProps {
   onChooseExecutable: (agentId: RuntimeAgentId) => void
 }
 
-const agentMeta = {
-  claude: { name: 'Claude Code', mark: 'C', installKey: 'onboarding.install.claude' as const },
-  codex: { name: 'Codex', mark: 'X', installKey: 'onboarding.install.codex' as const },
-  agy: { name: 'Antigravity', mark: 'A', installKey: 'onboarding.install.agy' as const },
-} as const
-
-function statusCopy(
-  agent: RuntimeAgentReadiness | undefined,
-  loading: boolean,
-  t: I18nRuntime['t'],
-): {
-  label: string
-  detail: string
-  tone: 'checking' | 'ready' | 'warning' | 'danger'
-} {
-  if (!agent) {
-    return loading
-      ? {
-          label: t('onboarding.status.checking'),
-          detail: t('onboarding.status.checking_detail'),
-          tone: 'checking',
-        }
-      : {
-          label: t('onboarding.status.not_checked'),
-          detail: t('onboarding.status.not_checked_detail'),
-          tone: 'warning',
-        }
-  }
-  switch (agent.state) {
-    case 'ready':
-      return {
-        label: t('onboarding.status.ready'),
-        detail: t('onboarding.status.ready_detail'),
-        tone: 'ready',
-      }
-    case 'missing':
-      return {
-        label: t('onboarding.status.missing'),
-        detail: agent.executablePath
-          ? (agent.detail ?? t(agentMeta[agent.agentId].installKey))
-          : agent.detail && agent.detail !== 'No executable was found.'
-            ? agent.detail
-            : t(agentMeta[agent.agentId].installKey),
-        tone: 'danger',
-      }
-    case 'unsupported_version':
-      return {
-        label: t('onboarding.status.upgrade'),
-        detail:
-          agent.detail ??
-          t('onboarding.status.upgrade_detail', {
-            minVersion: RUNTIME_MINIMUM_VERSIONS[agent.agentId],
-            agent: agentMeta[agent.agentId].name,
-          }),
-        tone: 'warning',
-      }
-    case 'authentication_required':
-      return {
-        label:
-          agent.agentId === 'claude'
-            ? t('onboarding.status.setup_required')
-            : t('onboarding.status.signin_required'),
-        detail:
-          agent.detail ??
-          (agent.agentId === 'claude'
-            ? t('onboarding.status.claude_auth')
-            : agent.agentId === 'agy'
-              ? t('onboarding.status.agy_auth')
-              : t('onboarding.status.codex_auth')),
-        tone: 'warning',
-      }
-    case 'startup_failed':
-      return {
-        label: t('onboarding.status.startup_failed'),
-        detail: agent.detail ?? t('onboarding.status.startup_failed_detail'),
-        tone: 'danger',
-      }
-    case 'cannot_verify':
-      return {
-        label: t('onboarding.status.cannot_verify'),
-        detail: agent.detail ?? t('onboarding.status.cannot_verify_detail'),
-        tone: 'warning',
-      }
-  }
-  return {
-    label: t('onboarding.status.cannot_verify'),
-    detail: t('onboarding.status.unreadable_detail'),
-    tone: 'warning',
-  }
-}
-
-const statusClasses = {
-  checking: 'bg-surface-muted text-secondary',
+const statusClasses: Record<RuntimeStatusTone, string> = {
+  checking: 'bg-status-info-muted text-status-info-foreground',
   ready: 'bg-status-ready-muted text-status-ready-foreground',
   warning: 'bg-status-warning-muted text-status-warning-foreground',
   danger: 'bg-danger-muted text-danger',
-} as const
+  neutral: 'bg-surface-muted text-secondary',
+}
+
+function isRowChecking(
+  readiness: RuntimeAgentReadiness | undefined,
+  loading: boolean,
+  hasExplicitChecking: boolean,
+  explicitRecheck: boolean,
+): boolean {
+  if (readiness && !isRuntimeAgentEnabled(readiness)) return false
+  if (readiness?.checking) return true
+  if (explicitRecheck) return true
+  if (hasExplicitChecking) return false
+  if (!loading) return false
+  if (!readiness) return true
+  return readiness.stale === true
+}
 
 function AgentBridge({
   preparation,
@@ -126,7 +61,9 @@ function AgentBridge({
   loading: boolean
 }): React.JSX.Element {
   const { t } = useI18n()
-  const readyCount = preparation?.agents.filter((agent) => agent.state === 'ready').length ?? 0
+  const readyCount =
+    preparation?.agents.filter((agent) => isRuntimeAgentEnabled(agent) && agent.state === 'ready')
+      .length ?? 0
   return (
     <div
       className="runtime-bridge"
@@ -157,25 +94,34 @@ function AgentBridge({
 function RuntimeRow({
   agentId,
   readiness,
-  loading,
+  checking,
   choosing,
   onChooseExecutable,
 }: {
   agentId: RuntimeAgentId
   readiness?: RuntimeAgentReadiness | undefined
-  loading: boolean
+  checking: boolean
   choosing: boolean
   onChooseExecutable: (agentId: RuntimeAgentId) => void
 }): React.JSX.Element {
-  const { t } = useI18n()
-  const status = statusCopy(loading ? undefined : readiness, loading, t)
-  const copy = agentMeta[agentId]
-  const hasExecutable = !loading && Boolean(readiness?.executablePath)
+  const { t, tKey } = useI18n()
+  const status = resolveRuntimeStatusPresentation(
+    checking ? undefined : readiness,
+    checking,
+    t,
+    tKey,
+    'onboarding',
+  )
+  const copy = AGENT_CLI_META[agentId]
+  const enabled = readiness ? isRuntimeAgentEnabled(readiness) : true
+  const hasExecutable = enabled && !checking && Boolean(readiness?.executablePath)
   return (
     <article
       className="runtime-row"
       data-agent={agentId}
-      data-state={loading ? 'checking' : (readiness?.state ?? 'cannot_verify')}
+      data-state={
+        !enabled ? 'disabled' : checking ? 'checking' : (readiness?.state ?? 'cannot_verify')
+      }
     >
       <span className="runtime-agent-mark" aria-hidden="true">
         <span>{copy.mark}</span>
@@ -186,7 +132,7 @@ function RuntimeRow({
             {copy.name}
           </h2>
           <span className={`runtime-status ${statusClasses[status.tone]}`} aria-live="polite">
-            {loading ? <span className="runtime-status-dot" aria-hidden="true" /> : null}
+            {checking ? <span className="runtime-status-dot" aria-hidden="true" /> : null}
             {status.label}
           </span>
         </div>
@@ -212,13 +158,13 @@ function RuntimeRow({
             </button>
           </div>
         ) : null}
-        {!loading && readiness?.version ? (
+        {enabled && !checking && readiness?.version ? (
           <p className="mt-1 text-caption text-tertiary">
             {t('onboarding.detected_version', { version: readiness.version })}
           </p>
         ) : null}
 
-        {!hasExecutable && !loading && readiness ? (
+        {enabled && !hasExecutable && !checking && readiness ? (
           <button
             className="runtime-locate-action"
             type="button"
@@ -230,7 +176,7 @@ function RuntimeRow({
           </button>
         ) : null}
 
-        {loading ? <div className="runtime-scan-line" aria-hidden="true" /> : null}
+        {checking ? <div className="runtime-scan-line" aria-hidden="true" /> : null}
       </div>
     </article>
   )
@@ -243,13 +189,15 @@ export function runtimeReadinessUnavailableReason(
   t: I18nRuntime['t'] = defaultI18n.t,
 ): string | undefined {
   if (!agent) return t('onboarding.status.not_checked')
+  if (!isRuntimeAgentEnabled(agent)) return t('agent_clis.status.disabled')
   if (agent.state === 'ready') return undefined
-  return statusCopy(agent, false, t).label
+  return resolveRuntimeStatusPresentation(agent, false, t, defaultI18n.tKey, 'onboarding').label
 }
 
 export function RuntimePreparationView({
   preparation,
   loading,
+  explicitRecheck = false,
   choosingAgent,
   error,
   canReturnToWorkspace,
@@ -258,10 +206,58 @@ export function RuntimePreparationView({
   onContinue,
   onChooseExecutable,
 }: RuntimePreparationViewProps): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, formatters } = useI18n()
   const readiness = new Map(preparation?.agents.map((agent) => [agent.agentId, agent]))
-  const readyCount = preparation?.agents.filter((agent) => agent.state === 'ready').length ?? 0
+  const hasExplicitChecking = Boolean(
+    preparation?.agents.some((agent) => isRuntimeAgentEnabled(agent) && agent.checking === true),
+  )
+  const claudeChecking = isRowChecking(
+    readiness.get('claude'),
+    loading,
+    hasExplicitChecking,
+    explicitRecheck,
+  )
+  const codexChecking = isRowChecking(
+    readiness.get('codex'),
+    loading,
+    hasExplicitChecking,
+    explicitRecheck,
+  )
+  const agyChecking = isRowChecking(
+    readiness.get('agy'),
+    loading,
+    hasExplicitChecking,
+    explicitRecheck,
+  )
+  const anyRowChecking = claudeChecking || codexChecking || agyChecking
+  const readyAgents =
+    preparation?.agents.filter(
+      (agent) =>
+        isRuntimeAgentEnabled(agent) &&
+        !agent.checking &&
+        !(loading && agent.stale === true) &&
+        agent.state === 'ready',
+    ) ?? []
+  const readyCount = readyAgents.length
   const ready = readyCount >= 1
+  const readyNames =
+    readyAgents.length > 0
+      ? formatters.formatList(readyAgents.map((agent) => AGENT_CLI_META[agent.agentId].name))
+      : ''
+
+  const footerHint = ready
+    ? anyRowChecking
+      ? t('onboarding.streaming.ready_while_checking', {
+          count: readyCount,
+          names: readyNames,
+        })
+      : canReturnToWorkspace
+        ? t('onboarding.footer.ready_workspace')
+        : t('onboarding.footer.ready_next')
+    : anyRowChecking || loading
+      ? t('onboarding.streaming.waiting')
+      : t('onboarding.footer.connect_one')
+
   return (
     <section
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-canvas text-primary"
@@ -295,13 +291,15 @@ export function RuntimePreparationView({
                   {t('onboarding.title')}
                 </h1>
                 <p className="mt-group max-w-[60ch] text-body leading-relaxed text-secondary">
-                  {t('onboarding.subtitle')}
+                  {canReturnToWorkspace
+                    ? t('onboarding.subtitle')
+                    : t('onboarding.streaming.subtitle')}
                 </p>
               </div>
               <div className="justify-self-start sm:justify-self-end">
-                <AgentBridge preparation={preparation} loading={loading} />
+                <AgentBridge preparation={preparation} loading={anyRowChecking || loading} />
                 <p className="mt-2 text-center text-caption text-tertiary tabular-nums">
-                  {loading
+                  {anyRowChecking && !ready
                     ? t('onboarding.checking_locally')
                     : t('onboarding.ready_summary', { readyCount })}
                 </p>
@@ -324,25 +322,25 @@ export function RuntimePreparationView({
               </div>
             ) : null}
 
-            <div className="runtime-agent-list" aria-busy={loading}>
+            <div className="runtime-agent-list" aria-busy={anyRowChecking || loading}>
               <RuntimeRow
                 agentId="claude"
                 readiness={readiness.get('claude')}
-                loading={loading}
+                checking={claudeChecking}
                 choosing={choosingAgent === 'claude'}
                 onChooseExecutable={onChooseExecutable}
               />
               <RuntimeRow
                 agentId="codex"
                 readiness={readiness.get('codex')}
-                loading={loading}
+                checking={codexChecking}
                 choosing={choosingAgent === 'codex'}
                 onChooseExecutable={onChooseExecutable}
               />
               <RuntimeRow
                 agentId="agy"
                 readiness={readiness.get('agy')}
-                loading={loading}
+                checking={agyChecking}
                 choosing={choosingAgent === 'agy'}
                 onChooseExecutable={onChooseExecutable}
               />
@@ -355,11 +353,7 @@ export function RuntimePreparationView({
                   aria-hidden="true"
                 />
                 <span className={ready ? 'text-status-ready-foreground' : 'text-secondary'}>
-                  {ready
-                    ? canReturnToWorkspace
-                      ? t('onboarding.footer.ready_workspace')
-                      : t('onboarding.footer.ready_next')
-                    : t('onboarding.footer.connect_one')}
+                  {footerHint}
                 </span>
               </output>
               <div className="flex flex-wrap items-center gap-2">
@@ -368,27 +362,31 @@ export function RuntimePreparationView({
                     className="pact-pressable h-9 cursor-pointer rounded-control border border-border-strong bg-surface-raised px-3.5 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                     type="button"
                     data-pact-runtime-recheck
-                    disabled={loading}
+                    disabled={anyRowChecking || loading}
                     onClick={onRetry}
                   >
-                    {loading ? t('onboarding.cta.checking') : t('onboarding.cta.check_again')}
+                    {anyRowChecking || loading
+                      ? t('onboarding.cta.checking')
+                      : t('onboarding.cta.check_again')}
                   </button>
                 ) : null}
                 <button
                   className="primary-action-button"
                   type="button"
-                  disabled={loading}
-                  data-busy={loading}
-                  aria-busy={loading}
+                  disabled={!ready && (anyRowChecking || loading)}
+                  data-busy={!ready && (anyRowChecking || loading)}
+                  aria-busy={!ready && (anyRowChecking || loading)}
                   onClick={ready ? onContinue : onRetry}
                 >
-                  {loading ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-                  {loading
-                    ? t('onboarding.cta.checking')
-                    : ready
-                      ? canReturnToWorkspace
-                        ? t('onboarding.back_to_workspace')
-                        : t('onboarding.cta.continue')
+                  {!ready && (anyRowChecking || loading) ? (
+                    <span className="primary-action-spinner" aria-hidden="true" />
+                  ) : null}
+                  {ready
+                    ? canReturnToWorkspace
+                      ? t('onboarding.back_to_workspace')
+                      : t('onboarding.cta.continue')
+                    : anyRowChecking || loading
+                      ? t('onboarding.cta.checking')
                       : t('onboarding.cta.check_again')}
                 </button>
               </div>
@@ -414,7 +412,8 @@ function buildDegradedReasonText(
   if (outdated.length > 0) {
     const upgradeDetails = formatters.formatList(
       outdated.map(
-        (agent) => `${agentMeta[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
+        (agent) =>
+          `${AGENT_CLI_META[agent.agentId].name} ${RUNTIME_MINIMUM_VERSIONS[agent.agentId]}+`,
       ),
     )
     parts.push(t('onboarding.degraded.upgrade_prefix', { details: upgradeDetails }))
@@ -425,28 +424,32 @@ function buildDegradedReasonText(
       parts.push(
         t('onboarding.degraded.auth_required', {
           count: authRequired.length,
-          names: formatters.formatList(authRequired.map((agent) => agentMeta[agent.agentId].name)),
+          names: formatters.formatList(
+            authRequired.map((agent) => AGENT_CLI_META[agent.agentId].name),
+          ),
         }),
       )
     } else if (missing.length === rest.length) {
       parts.push(
         t('onboarding.degraded.missing', {
           count: missing.length,
-          names: formatters.formatList(missing.map((agent) => agentMeta[agent.agentId].name)),
+          names: formatters.formatList(missing.map((agent) => AGENT_CLI_META[agent.agentId].name)),
         }),
       )
     } else if (startupFailed.length === rest.length) {
       parts.push(
         t('onboarding.degraded.startup_failed', {
           count: startupFailed.length,
-          names: formatters.formatList(startupFailed.map((agent) => agentMeta[agent.agentId].name)),
+          names: formatters.formatList(
+            startupFailed.map((agent) => AGENT_CLI_META[agent.agentId].name),
+          ),
         }),
       )
     } else {
       parts.push(
         t('onboarding.degraded.needs_attention', {
           count: rest.length,
-          names: formatters.formatList(rest.map((agent) => agentMeta[agent.agentId].name)),
+          names: formatters.formatList(rest.map((agent) => AGENT_CLI_META[agent.agentId].name)),
         }),
       )
     }
@@ -525,22 +528,49 @@ export function RuntimeDegradedNotice({
 export function RuntimeInlineRecoveryBar({
   preparation,
   relevantAgentIds,
+  includeHardFailed = true,
   onReview,
   onRetry,
+  onDismiss,
 }: {
   preparation: RuntimePreparation
   relevantAgentIds?: readonly RuntimeAgentId[] | undefined
+  includeHardFailed?: boolean | undefined
   onReview: () => void
   onRetry: () => void
+  onDismiss?: (() => void) | undefined
 }): React.JSX.Element | null {
   const { t, formatters } = useI18n()
   const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
-  const hardFailed = preparation.agents.filter(
-    (agent) =>
-      isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
+  const hardFailed = includeHardFailed
+    ? preparation.agents.filter(
+        (agent) =>
+          isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
+      )
+    : []
+  const disabledRelevant = preparation.agents.filter(
+    (agent) => !isRuntimeAgentEnabled(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
   )
-  if (hardFailed.length === 0) return null
-  const reasonText = buildDegradedReasonText(hardFailed, t, formatters)
+  if (hardFailed.length === 0 && disabledRelevant.length === 0) return null
+
+  const parts: string[] = []
+  if (hardFailed.length > 0) {
+    parts.push(buildDegradedReasonText(hardFailed, t, formatters))
+  }
+  if (disabledRelevant.length > 0) {
+    parts.push(
+      t('agent_clis.disabled_session_bar', {
+        count: disabledRelevant.length,
+        names: formatters.formatList(
+          disabledRelevant.map((agent) => AGENT_CLI_META[agent.agentId].name),
+        ),
+      }),
+    )
+  }
+  const reasonText = parts.join(' ')
+
+  const showRetry = hardFailed.length > 0
+
   return (
     <section
       aria-label={t('onboarding.degraded.inline_recovery_aria')}
@@ -552,20 +582,35 @@ export function RuntimeInlineRecoveryBar({
         <span className="truncate font-medium">{reasonText}</span>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          onClick={onRetry}
-          className="h-6 cursor-pointer rounded-control px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
-        >
-          {t('onboarding.degraded.retry')}
-        </button>
+        {showRetry ? (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="h-6 cursor-pointer rounded-control px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            {t('onboarding.degraded.retry')}
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={onReview}
           className="h-6 cursor-pointer rounded-control border border-current px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
         >
-          {t('onboarding.degraded.review_setup')}
+          {hardFailed.length > 0
+            ? t('onboarding.degraded.review_setup')
+            : t('agent_clis.open_settings')}
         </button>
+        {onDismiss ? (
+          <button
+            type="button"
+            data-pact-degraded-dismiss
+            aria-label={t('onboarding.degraded.dismiss_aria')}
+            onClick={onDismiss}
+            className="grid size-6 cursor-pointer place-items-center rounded-control hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            <X aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
+          </button>
+        ) : null}
       </div>
     </section>
   )

@@ -1,11 +1,18 @@
-import { ArrowLeft, Globe, Info, Palette, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeft, Globe, Info, Palette, SlidersHorizontal, Terminal } from 'lucide-react'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 
-export type SettingsPage = 'session-defaults' | 'appearance' | 'remote-control' | 'updates' | null
+export type SettingsPage =
+  | 'session-defaults'
+  | 'agent-clis'
+  | 'appearance'
+  | 'remote-control'
+  | 'updates'
+  | null
 
 interface SettingsNavigationProps {
   updateAvailable?: boolean
+  agentClisAttention?: boolean
   remoteControlActive?: boolean
   settingsPage: Exclude<SettingsPage, null>
   onBackToApp: () => void
@@ -15,6 +22,7 @@ interface SettingsNavigationProps {
 export function SettingsNavigation({
   settingsPage,
   updateAvailable,
+  agentClisAttention,
   remoteControlActive,
   onBackToApp,
   onOpenSettings,
@@ -54,6 +62,28 @@ export function SettingsNavigation({
               />
               <span className="truncate">{t('settings.nav.default_session')}</span>
             </span>
+          </button>
+          <button
+            className={navItemClass}
+            data-active={settingsPage === 'agent-clis'}
+            aria-current={settingsPage === 'agent-clis' ? 'page' : undefined}
+            type="button"
+            onClick={() => onOpenSettings('agent-clis')}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Terminal
+                aria-hidden="true"
+                className="size-[15px] shrink-0 text-tertiary group-data-[active=true]:text-focus"
+                strokeWidth={1.75}
+              />
+              <span className="truncate">{t('settings.nav.agent_clis')}</span>
+            </span>
+            {agentClisAttention ? (
+              <span
+                aria-label={t('settings.nav.agent_clis_attention_aria')}
+                className="size-1.5 shrink-0 rounded-full bg-status-warning-foreground"
+              />
+            ) : null}
           </button>
           <button
             className={navItemClass}

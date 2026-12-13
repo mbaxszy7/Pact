@@ -1570,7 +1570,13 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       rawPre.exec(
         'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
       )
-      const pre0129Migrations = allMigrations.slice(0, allMigrations.length - 1)
+      const idx0129 = allMigrations.findIndex((migration) =>
+        migration.sql.some((statement) =>
+          statement.includes('role_delegations_session_resume_failed_idx'),
+        ),
+      )
+      expect(idx0129).toBeGreaterThan(0)
+      const pre0129Migrations = allMigrations.slice(0, idx0129)
       rawPre.transaction(() => {
         for (const migration of pre0129Migrations) {
           for (const statement of migration.sql) rawPre.exec(statement)
