@@ -22,6 +22,20 @@ import { createRuntimeFixture, test } from '../runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
 
+function callPeer<T>(fn: () => T): RpcResult<T> {
+  try {
+    return { ok: true as const, value: fn() }
+  } catch (error) {
+    return {
+      ok: false as const,
+      error: {
+        code: 'VALIDATION' as const,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    }
+  }
+}
+
 function makeUsageSnapshot(
   provider: 'codex' | 'claude' | 'agy',
   usedPercent: number,
@@ -189,32 +203,18 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
         value: { ready: true },
       }),
       getRuntimePreparation: async () => ({ ok: true as const, value: remotePreparation }),
-      getProjectCatalog: async () => ({
-        ok: true as const,
-        value: peerDb.projectCatalogRepository.read(),
-      }),
-      getSessionCatalog: async (input: { projectId: string; cursor?: never }) => ({
-        ok: true as const,
-        value: peerDb.sessionRepository.readPage(input.projectId, input.cursor),
-      }),
+      getProjectCatalog: async () => callPeer(() => peerDb.projectCatalogRepository.read()),
+      getSessionCatalog: async (input: { projectId: string; cursor?: never }) =>
+        callPeer(() => peerDb.sessionRepository.readPage(input.projectId, input.cursor)),
       getSessionPage: async (
         input: Parameters<typeof peerDb.sessionRepository.readSessionPage>[0],
-      ) => ({
-        ok: true as const,
-        value: peerDb.sessionRepository.readSessionPage(input),
-      }),
+      ) => callPeer(() => peerDb.sessionRepository.readSessionPage(input)),
       getSessionGroups: async (
         input: Parameters<typeof peerDb.sessionRepository.readSessionGroups>[0],
-      ) => ({
-        ok: true as const,
-        value: peerDb.sessionRepository.readSessionGroups(input),
-      }),
+      ) => callPeer(() => peerDb.sessionRepository.readSessionGroups(input)),
       getConversation: async (
         input: Parameters<typeof peerDb.conversationRepository.readPage>[0],
-      ) => ({
-        ok: true as const,
-        value: peerDb.conversationRepository.readPage(input),
-      }),
+      ) => callPeer(() => peerDb.conversationRepository.readPage(input)),
       getProviderUsage: async (input?: { provider?: 'codex' | 'claude' | 'agy' }) => {
         const provider = input?.provider ?? 'codex'
         const used = provider === 'codex' ? 28 : 40

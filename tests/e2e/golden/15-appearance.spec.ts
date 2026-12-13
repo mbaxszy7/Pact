@@ -381,11 +381,35 @@ test('macOS page Alpha follows transparency strength while Solid stays opaque', 
     await openAppearanceSettings(window)
     await selectRadio(window, 'Light')
     await expect(window.locator('html')).toHaveAttribute('data-theme', 'light')
-    await selectRadio(window, 'Translucent')
-    const effective = await window.evaluate<'solid' | 'translucent' | null>(
-      'window.pact.getAppearanceSettings().then(result => result.ok ? result.value.effective.windowMaterial : null)',
+    const accessibilitySolid = await app.evaluate(
+      ({ nativeTheme }) =>
+        nativeTheme.prefersReducedTransparency ||
+        nativeTheme.shouldUseHighContrastColors ||
+        nativeTheme.inForcedColorsMode,
     )
-    test.skip(effective !== 'translucent', 'macOS accessibility settings require Solid')
+    await selectRadio(window, 'Translucent')
+    await expect
+      .poll(() =>
+        window.evaluate<RpcResult<AppearanceSnapshot>>('window.pact.getAppearanceSettings()'),
+      )
+      .toMatchObject({
+        ok: true,
+        value: {
+          requested: { windowMaterial: 'translucent' },
+          effective: { windowMaterial: accessibilitySolid ? 'solid' : 'translucent' },
+        },
+      })
+    if (accessibilitySolid) {
+      await expect(window.locator('html')).toHaveAttribute('data-material', 'solid')
+      await window.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          ),
+      )
+      expect(await navigationAlpha()).toBe(255)
+      return
+    }
     await expect(window.locator('html')).toHaveAttribute('data-material', 'translucent')
     await window.evaluate(
       () =>
