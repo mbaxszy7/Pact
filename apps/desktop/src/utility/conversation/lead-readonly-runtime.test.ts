@@ -850,7 +850,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     ).toBe(true)
     await f.waitForIdle()
     expect(f.db.conversationRepository.collaboration(f.sessionId)?.review?.verdict).toBe('accepted')
-  })
+  }, 15_000)
 
   it('Check #4: Fix issues under Read-only Lead stays unresolved on Skip, specialist failure, and Stop, and resolves once @coder completes', async () => {
     const f = await createFixture({

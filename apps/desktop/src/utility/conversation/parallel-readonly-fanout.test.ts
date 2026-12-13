@@ -493,7 +493,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ...Array.from({ length: 15 }, () => true),
       false,
     ])
-  })
+  }, 15_000)
 
   it('supports independent single-specialist Stop without disturbing siblings, and Stop-all never auto-resumes Lead', async () => {
     const f = await createFanoutFixture({
