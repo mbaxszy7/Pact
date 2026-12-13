@@ -117,7 +117,8 @@ jobs:
         run: |
           node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
-          mkdir -p "$RUNNER_TEMP/pact-golden-evidence"
+          mkdir -m 700 -p "$RUNNER_TEMP/pact-golden-evidence"
+          chmod 700 "$RUNNER_TEMP/pact-golden-evidence"
           PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/e2e-inventory.json" pnpm exec playwright test --list --reporter=json
       - name: Execute Golden Electron E2E lane (0 paid API)
         id: execute
