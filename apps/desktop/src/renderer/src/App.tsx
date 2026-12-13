@@ -11,6 +11,7 @@ import {
 
 import {
   isConfirmedHardRuntimeFailure,
+  isRuntimeAgentEnabled,
   LEAD_ROLE_ID,
   type AppearanceTheme,
   type ProjectCatalogState,
@@ -39,11 +40,13 @@ import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation
 import { useConversation } from './components/conversation/useConversation'
 import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
+import { localizeAppError } from './components/runtime-preparation/runtime-cli-format'
 import {
   RuntimeDegradedNotice,
   RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from './components/runtime-preparation/RuntimePreparationView'
+import { AgentClisSettingsView } from './components/settings/agent-clis/AgentClisSettingsView'
 import { AppearanceSettingsView } from './components/settings/appearance/AppearanceSettingsView'
 import { RemoteControlSettingsView } from './components/settings/remote-control/RemoteControlSettingsView'
 import {
@@ -78,9 +81,10 @@ import {
 export { requiredAgentsForSession } from './app/session-issues'
 
 function App(): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
   const [settingsPage, setSettingsPage] = useState<SettingsPage>(null)
+  const [returningFromRemote, setReturningFromRemote] = useState(false)
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>()
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>()
   const [dismissedRuntimeNoticeKey, setDismissedRuntimeNoticeKey] = useState<string | undefined>()
@@ -206,7 +210,6 @@ function App(): React.JSX.Element {
     !sessionSettings.creatingProjectId &&
     !presence.nativeAttentionOpen &&
     !presence.nativeQuitState &&
-    !runtime.isRuntimePreparationOpen &&
     !runtime.showFirstUseDefaults
 
   useAutoDismissSessionReminder({
@@ -528,6 +531,7 @@ function App(): React.JSX.Element {
           options?.projectId && remoteProjects?.some((project) => project.id === options.projectId),
         ))
     if (!options?.native && remoteControl.isRemoteActive && !isRemoteTarget) {
+      setReturningFromRemote(true)
       void remoteControl.activateHost(null)
     }
     const session = (isRemoteTarget ? remoteSessions : sessionWorkspace.catalog?.sessions)?.find(
@@ -569,6 +573,7 @@ function App(): React.JSX.Element {
   }
 
   const switchToLocalHost = (): void => {
+    setReturningFromRemote(true)
     void remoteControl.activateHost(null)
     setSelectedSessionId(undefined)
     setSelectedProjectId(undefined)
@@ -588,8 +593,6 @@ function App(): React.JSX.Element {
       notifications.showWarning(t('app.notice.session_unavailable'))
       return
     }
-    if (runtime.preparation && !runtime.preparation.firstUse)
-      runtime.setIsRuntimePreparationOpen(false)
     selectSession(accepted.id, {
       projectId: accepted.projectId,
       openingId,
@@ -946,7 +949,10 @@ function App(): React.JSX.Element {
       shouldInvalidate = true
     }
     if (shouldInvalidate) {
-      void queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
+      void queryClient.invalidateQueries({
+        queryKey: foundationQueryKeys.runtimePreparation,
+        exact: true,
+      })
     }
   }, [
     activeSideChatId,
@@ -960,12 +966,6 @@ function App(): React.JSX.Element {
     remoteControl.isRemoteActive,
     selectedSessionId,
   ])
-
-  useEffect(() => {
-    if (remoteControl.isRemoteActive && runtime.isRuntimePreparationOpen) {
-      runtime.setIsRuntimePreparationOpen(false)
-    }
-  }, [remoteControl.isRemoteActive, runtime])
 
   const focusRelevantAgents = useMemo<readonly RuntimeAgentId[] | undefined>(() => {
     const mainReq = selectedMainSession
@@ -992,38 +992,55 @@ function App(): React.JSX.Element {
     focusRelevantAgentsRef.current = focusRelevantAgents
   }, [focusRelevantAgents])
 
+  const hostStatusFailed = !remoteControl.hostResolved && Boolean(remoteControl.loadError)
+  const awaitingInitialBootstrap =
+    !remoteControl.isRemoteActive &&
+    !returningFromRemote &&
+    !runtime.workspaceBootstrapped &&
+    !preparation &&
+    !runtime.preparationError &&
+    !hostStatusFailed
+
+  if (settingsPage !== 'updates' && awaitingInitialBootstrap) {
+    return (
+      <>
+        <div className="h-full w-full bg-canvas" aria-busy="true" />
+        {quitConfirmation}
+      </>
+    )
+  }
+
   const showOnboardingGate =
     !remoteControl.isRemoteActive &&
     !runtime.workspaceBootstrapped &&
-    (!preparation || (preparation.firstUse && !runtime.showFirstUseDefaults))
+    ((preparation?.firstUse && !runtime.showFirstUseDefaults) ||
+      (!preparation && (Boolean(runtime.preparationError) || hostStatusFailed)))
 
-  if (
-    settingsPage !== 'updates' &&
-    (showOnboardingGate || (!remoteControl.isRemoteActive && runtime.isRuntimePreparationOpen))
-  ) {
-    const hostStatusFailed = !remoteControl.hostResolved && Boolean(remoteControl.loadError)
+  if (settingsPage !== 'updates' && showOnboardingGate) {
     return (
       <>
         <RuntimePreparationView
           preparation={preparation}
           loading={hostStatusFailed ? remoteControl.loading : runtime.loading}
+          explicitRecheck={runtime.refreshingAll}
           choosingAgent={runtime.choosingAgent}
-          error={hostStatusFailed ? remoteControl.loadError : runtime.preparationError}
-          canReturnToWorkspace={Boolean(
-            runtime.workspaceBootstrapped || (preparation && !preparation.firstUse),
-          )}
-          onBack={() => runtime.setIsRuntimePreparationOpen(false)}
+          error={
+            hostStatusFailed
+              ? remoteControl.loadError
+              : (localizeAppError(runtime.actionError, tKey) ?? runtime.preparationError)
+          }
+          canReturnToWorkspace={false}
+          onBack={() => undefined}
           onRetry={() => {
             if (hostStatusFailed) remoteControl.retry()
             else void runtime.refetchRuntimePreparation()
           }}
           onContinue={() => {
+            runtime.clearActionError()
             if (preparation?.firstUse) runtime.setShowFirstUseDefaults(true)
-            else runtime.setIsRuntimePreparationOpen(false)
           }}
           onChooseExecutable={(agentId) => void runtime.chooseRuntimeExecutable(agentId)}
         />
-        {!preparation?.firstUse ? sessionReminderNotice : null}
         {toastNotice}
         {quitConfirmation}
       </>
@@ -1059,7 +1076,10 @@ function App(): React.JSX.Element {
 
   const mainRequiredAgents = selectedMainSession
     ? requiredAgentsForSession(selectedMainSession, conversation.snapshot?.sessionIssues)
-    : preparation?.defaultConfiguredAgents
+    : preparation?.defaultConfiguredAgents?.filter((agentId) => {
+        const entry = preparation.agents.find((agent) => agent.agentId === agentId)
+        return !entry || isRuntimeAgentEnabled(entry)
+      })
   const activeWorkspaceDiff =
     changesTabVisible && panels.visibleWorkspaceChangesPanel
       ? {
@@ -1086,12 +1106,12 @@ function App(): React.JSX.Element {
       ? remoteControl.remoteCatalog.readyAgents
       : undefined
   // Derive active-host action permissions uniformly from the active host's readiness snapshot
-  // via `!isConfirmedHardRuntimeFailure`, falling back to matching sidebar catalog summary only
-  // while the active remote host's snapshot is still loading.
+  // via `isRuntimeAgentEnabled && !isConfirmedHardRuntimeFailure`, falling back to matching
+  // sidebar catalog summary only while the active remote host's snapshot is still loading.
   const activeSnapshotAllowedAgents = preparation
     ? new Set<RuntimeAgentId>(
         preparation.agents
-          .filter((agent) => !isConfirmedHardRuntimeFailure(agent))
+          .filter((agent) => isRuntimeAgentEnabled(agent) && !isConfirmedHardRuntimeFailure(agent))
           .map((agent) => agent.agentId),
       )
     : undefined
@@ -1159,8 +1179,22 @@ function App(): React.JSX.Element {
   if (dismissedRuntimeNoticeKey !== undefined && !runtimeNoticeVerdictKey) {
     setDismissedRuntimeNoticeKey(undefined)
   }
+  const disabledRelevantAgents =
+    !remoteControl.isRemoteActive && preparation && selectedMainSession
+      ? preparation.agents.filter(
+          (agent) =>
+            !isRuntimeAgentEnabled(agent) &&
+            (!relevantWorkspaceAgents || relevantWorkspaceAgents.includes(agent.agentId)),
+        )
+      : []
+  const localAgentClisAttention = Boolean(
+    runtime.localPreparation?.agents.some(
+      (agent) => isRuntimeAgentEnabled(agent) && isConfirmedHardRuntimeFailure(agent),
+    ),
+  )
   const showRuntimeNotice = Boolean(
     !remoteControl.isRemoteActive &&
+    settingsPage !== 'agent-clis' &&
     preparation &&
     hardFailedRelevantAgents.length > 0 &&
     !failingLeadHasRunningForegroundTurn &&
@@ -1169,16 +1203,20 @@ function App(): React.JSX.Element {
   const showInlineRuntimeRecovery = Boolean(
     !remoteControl.isRemoteActive &&
     preparation &&
-    !mainActionsEnabled &&
-    hardFailedRelevantAgents.length > 0 &&
-    runtimeNoticeDismissed &&
-    !failingLeadHasRunningForegroundTurn,
+    !failingLeadHasRunningForegroundTurn &&
+    (disabledRelevantAgents.length > 0 ||
+      (!mainActionsEnabled && hardFailedRelevantAgents.length > 0 && runtimeNoticeDismissed)),
   )
   const openRuntimeSetup = (): void => {
-    panels.invalidateContextRead()
-    panels.clearWorkspaceChangesPanel()
+    presence.beginUserSelection()
+    bumpInspectorNavigationEpoch()
+    presence.setNativeAttentionOpen(false)
+    panels.clearContextPanels()
+    projectDefaults.clear()
     sessionSettings.setSessionSettingsOpen(false)
-    runtime.setIsRuntimePreparationOpen(true)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    setSettingsPage('agent-clis')
   }
 
   const editingProjectDefaults = projectDefaults.editingProjectId
@@ -1244,6 +1282,7 @@ function App(): React.JSX.Element {
           error={projectCatalog.error}
           sessionError={sessionWorkspace.error}
           updateAvailable={updates.state?.updateAvailable ?? false}
+          agentClisAttention={localAgentClisAttention}
           remoteControlActive={Boolean(
             remoteControl.status?.relayConfigured && remoteControl.status?.hostEnabled,
           )}
@@ -1435,6 +1474,7 @@ function App(): React.JSX.Element {
               projectCatalog.catalog?.projects.some((project) => project.id === projectId),
             )
             if (remoteControl.isRemoteActive && isLocalProject) {
+              setReturningFromRemote(true)
               const selectionEpoch = presence.beginUserSelection()
               void (async () => {
                 const activated = await remoteControl.activateHost(null)
@@ -1621,6 +1661,7 @@ function App(): React.JSX.Element {
               <RuntimeInlineRecoveryBar
                 preparation={preparation}
                 relevantAgentIds={relevantWorkspaceAgents}
+                includeHardFailed={!showRuntimeNotice}
                 onReview={openRuntimeSetup}
                 onRetry={() => {
                   setDismissedRuntimeNoticeKey(undefined)
@@ -1696,6 +1737,41 @@ function App(): React.JSX.Element {
               />
             ) : settingsPage === 'remote-control' ? (
               <RemoteControlSettingsView flow={remoteControl} />
+            ) : settingsPage === 'agent-clis' ? (
+              <AgentClisSettingsView
+                localPreparation={runtime.localPreparation}
+                localLoading={runtime.localLoading}
+                localLoadError={runtime.localLoadError}
+                activeHostKey={remoteControl.activeHostKey}
+                activeRemotePreparation={
+                  remoteControl.isRemoteActive ? runtime.preparation : undefined
+                }
+                activeRemoteLoading={remoteControl.isRemoteActive ? runtime.loading : false}
+                activeRemoteLoadError={
+                  remoteControl.isRemoteActive ? runtime.preparationError : undefined
+                }
+                addedHosts={
+                  remoteControl.status?.relayConfigured ? remoteControl.status.addedHosts : []
+                }
+                choosingAgent={runtime.choosingAgent}
+                togglingAgent={runtime.togglingAgent}
+                resettingAgent={runtime.resettingAgent}
+                checkingAgents={runtime.checkingAgents}
+                refreshingAll={runtime.refreshingAll}
+                actionError={runtime.actionError}
+                onClearActionError={runtime.clearActionError}
+                onRetryLocalHydration={runtime.retryLocalHydration}
+                onRetryActiveRemote={runtime.refetchRuntimePreparation}
+                onCheckAllLocal={() => runtime.recheckLocalAgents({ refreshShellPath: true })}
+                onCheckOneLocal={(agentId) =>
+                  runtime.recheckLocalAgents({ agentIds: [agentId], refreshShellPath: true })
+                }
+                onSetAgentEnabled={(agentId, enabled) =>
+                  runtime.setRuntimeAgentEnabled(agentId, enabled)
+                }
+                onChooseExecutable={(agentId) => runtime.chooseRuntimeExecutable(agentId)}
+                onResetExecutablePath={(agentId) => runtime.resetRuntimeExecutablePath(agentId)}
+              />
             ) : settingsPage === 'session-defaults' ? (
               <DefaultSessionSettingsView
                 key={

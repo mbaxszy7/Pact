@@ -2,6 +2,7 @@ import { GitBranch } from 'lucide-react'
 
 import {
   isConfirmedHardRuntimeFailure,
+  isRuntimeAgentEnabled,
   type AnchoredComment,
   type CollaborationSession,
   type RuntimeAgentId,
@@ -20,6 +21,7 @@ import {
   ConversationView,
   type ConversationViewProps,
 } from '../components/conversation/ConversationView'
+import { RuntimeInlineRecoveryBar } from '../components/runtime-preparation/RuntimePreparationView'
 import { ConversationErrorBoundary } from '../components/workspace/ConversationErrorBoundary'
 import { useI18n } from '../i18n/LocaleProvider'
 import { requiredAgentsForSession } from './session-issues'
@@ -144,23 +146,26 @@ export function SideChatDetailView({
           ['waiting_user', 'checking', 'rebuilding'].includes(ctx.continuationState ?? ''),
       ),
     )
-  const hardFailedAgentSet = new Set(
+  const sideRequiredAgents = requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues)
+  const unavailableAgentSet = new Set(
     (preparation?.agents ?? [])
-      .filter((agent) => isConfirmedHardRuntimeFailure(agent))
+      .filter((agent) => !isRuntimeAgentEnabled(agent) || isConfirmedHardRuntimeFailure(agent))
       .map((agent) => agent.agentId),
   )
+  const sideChatDisabledAgents =
+    !isRemoteActive && preparation
+      ? preparation.agents.filter(
+          (agent) => !isRuntimeAgentEnabled(agent) && sideRequiredAgents.includes(agent.agentId),
+        )
+      : []
   const sideChatAgentActionsEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
     (isRemoteActive
       ? !remoteAgentReadinessKnown ||
-        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every((agentId) =>
-          readyAgentSet.has(agentId),
-        )
+        sideRequiredAgents.every((agentId) => readyAgentSet.has(agentId))
       : Boolean(preparation) &&
-        requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues).every(
-          (agentId) => !hardFailedAgentSet.has(agentId),
-        )) &&
+        sideRequiredAgents.every((agentId) => !unavailableAgentSet.has(agentId))) &&
     sideSession.status !== 'archived'
   const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree
   const sideChatMainSyncEnabled =
@@ -254,6 +259,18 @@ export function SideChatDetailView({
             sending={sideChatConversation.sending}
             stopping={sideChatConversation.stopping}
             agentActionsEnabled={sideChatAgentActionsEnabled}
+            runtimePreparation={preparation}
+            runtimeRecoveryBar={
+              !isRemoteActive && preparation && onOpenSetup && sideChatDisabledAgents.length > 0 ? (
+                <RuntimeInlineRecoveryBar
+                  preparation={preparation}
+                  relevantAgentIds={sideRequiredAgents}
+                  includeHardFailed={false}
+                  onReview={onOpenSetup}
+                  onRetry={() => undefined}
+                />
+              ) : undefined
+            }
             mainSyncEnabled={sideChatMainSyncEnabled}
             sideChatSettingsState={
               sideChatSettingsLoading ? 'loading' : sideChatSettingsError ? 'error' : undefined

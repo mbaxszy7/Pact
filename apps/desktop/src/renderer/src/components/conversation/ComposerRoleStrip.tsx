@@ -4,6 +4,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   agentDisplayName,
   isConfirmedHardRuntimeFailure,
+  isRuntimeAgentEnabled,
   LEAD_ROLE_ID,
   type RoleCapability,
   type RuntimeAgentId,
@@ -78,6 +79,7 @@ export function ComposerRoleStrip({
   insertDisabled,
   visible = true,
   onOpenSessionSettings,
+  onOpenSetup,
   onInsertRoleMention,
 }: {
   sessionId: string
@@ -87,6 +89,7 @@ export function ComposerRoleStrip({
   insertDisabled?: boolean | undefined
   visible?: boolean | undefined
   onOpenSessionSettings?: (() => void) | undefined
+  onOpenSetup?: (() => void) | undefined
   onInsertRoleMention?: ((slug: string) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
@@ -120,6 +123,10 @@ export function ComposerRoleStrip({
   const leadRole = roles[0]!
   const specialistCount = Math.max(0, roles.length - 1)
   const canInsertRole = Boolean(onInsertRoleMention && !insertDisabled)
+  const hasAnyDisabledRole = roles.some((role) => {
+    const readiness = readinessByAgent.get(role.agentId)
+    return Boolean(readiness && !isRuntimeAgentEnabled(readiness))
+  })
 
   return (
     <div
@@ -223,20 +230,24 @@ export function ComposerRoleStrip({
               ? `${role.cliShort} · ${role.modelLabel} · ${role.effortLabel}`
               : `${role.cliShort} · ${role.modelLabel}`
             const agentReadiness = readinessByAgent.get(role.agentId)
+            const isDisabledCli = Boolean(agentReadiness && !isRuntimeAgentEnabled(agentReadiness))
             const hasHardFailure = Boolean(
               agentReadiness && isConfirmedHardRuntimeFailure(agentReadiness),
             )
-            const hardFailureReason = hasHardFailure
-              ? runtimeReadinessUnavailableReason(agentReadiness, t)
-              : undefined
+            const unavailableReason =
+              isDisabledCli || hasHardFailure
+                ? runtimeReadinessUnavailableReason(agentReadiness, t)
+                : undefined
             const dotClass = hasHardFailure
               ? 'bg-status-warning ring-2 ring-status-warning-muted'
-              : speakerDotClass(role.agentId)
+              : isDisabledCli
+                ? 'bg-tertiary'
+                : speakerDotClass(role.agentId)
             const dotTitle =
-              hasHardFailure && hardFailureReason
+              (hasHardFailure || isDisabledCli) && unavailableReason
                 ? t('onboarding.degraded.role_hard_failure', {
                     agent: agentDisplayName(role.agentId),
-                    reason: hardFailureReason,
+                    reason: unavailableReason,
                   })
                 : undefined
 
@@ -249,6 +260,7 @@ export function ComposerRoleStrip({
                   data-pact-role-roster-row={role.id}
                   data-pact-role-roster-insert={slug}
                   data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
+                  data-pact-role-disabled-cli={isDisabledCli ? 'true' : undefined}
                   aria-label={t('conversation.composer.roster_insert_role_aria', { slug })}
                   title={dotTitle}
                   onClick={() => {
@@ -273,8 +285,8 @@ export function ComposerRoleStrip({
                     className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
                     title={dotTitle ?? modelMeta}
                   >
-                    {hasHardFailure && hardFailureReason
-                      ? `${role.cliShort} · ${hardFailureReason}`
+                    {(hasHardFailure || isDisabledCli) && unavailableReason
+                      ? `${role.cliShort} · ${unavailableReason}`
                       : modelMeta}
                   </span>
                 </button>
@@ -286,6 +298,7 @@ export function ComposerRoleStrip({
                 key={role.id}
                 data-pact-role-roster-row={role.id}
                 data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
+                data-pact-role-disabled-cli={isDisabledCli ? 'true' : undefined}
                 title={dotTitle}
                 className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5"
               >
@@ -305,14 +318,29 @@ export function ComposerRoleStrip({
                   className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
                   title={dotTitle ?? modelMeta}
                 >
-                  {hasHardFailure && hardFailureReason
-                    ? `${role.cliShort} · ${hardFailureReason}`
+                  {(hasHardFailure || isDisabledCli) && unavailableReason
+                    ? `${role.cliShort} · ${unavailableReason}`
                     : modelMeta}
                 </span>
               </div>
             )
           })}
         </div>
+        {hasAnyDisabledRole && onOpenSetup ? (
+          <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-1.5 text-caption text-secondary">
+            <span>{t('agent_clis.roster_disabled_hint')}</span>
+            <button
+              type="button"
+              onClick={() => {
+                hidePopoverSafely(popoverRef.current)
+                onOpenSetup()
+              }}
+              className="shrink-0 cursor-pointer font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              {t('agent_clis.open_settings')}
+            </button>
+          </div>
+        ) : null}
         {specialistCount > 0 && canInsertRole ? (
           <p className="border-t border-border px-3 py-1.5 text-caption text-tertiary">
             {t('conversation.composer.roster_insert_hint')}

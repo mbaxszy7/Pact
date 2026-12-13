@@ -60,6 +60,56 @@ export const runtimeCliPaths = sqliteTable('runtime_cli_paths', {
   updatedAt: text('updated_at').notNull(),
 })
 
+export const runtimeCliPreferences = sqliteTable(
+  'runtime_cli_preferences',
+  {
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).primaryKey(),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    updatedAt: text('updated_at').notNull(),
+  },
+  () => [
+    check('runtime_cli_preferences_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),
+    check('runtime_cli_preferences_enabled_check', sql.raw('enabled IN (0, 1)')),
+  ],
+)
+
+export const runtimeCliReadinessCache = sqliteTable(
+  'runtime_cli_readiness_cache',
+  {
+    agentId: text('agent_id', { enum: ['claude', 'codex', 'agy'] }).primaryKey(),
+    state: text('state', {
+      enum: [
+        'ready',
+        'missing',
+        'unsupported_version',
+        'authentication_required',
+        'startup_failed',
+        'cannot_verify',
+      ],
+    }).notNull(),
+    executablePath: text('executable_path'),
+    version: text('version'),
+    agentInfoVersion: text('agent_info_version'),
+    acpVersion: text('acp_version'),
+    fingerprintJson: text('fingerprint_json'),
+    detailCode: text('detail_code'),
+    detailParamsJson: text('detail_params_json'),
+    checkedAt: text('checked_at').notNull(),
+  },
+  () => [
+    check(
+      'runtime_cli_readiness_cache_agent_check',
+      sql.raw("agent_id IN ('claude', 'codex', 'agy')"),
+    ),
+    check(
+      'runtime_cli_readiness_cache_state_check',
+      sql.raw(
+        "state IN ('ready', 'missing', 'unsupported_version', 'authentication_required', 'startup_failed', 'cannot_verify')",
+      ),
+    ),
+  ],
+)
+
 export const defaultSessionSettings = sqliteTable(
   'default_session_settings',
   {

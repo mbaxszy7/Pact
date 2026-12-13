@@ -8,6 +8,7 @@ import {
   agentDisplayName,
   defaultBuiltInAdvisorRole,
   hasActiveWritableRole,
+  isRuntimeAgentEnabled,
   MAX_ROLES_PER_SCOPE,
   type AgentModelCatalog,
   type DefaultRole,
@@ -26,7 +27,10 @@ import { RoleEditorForm } from './RoleEditorForm'
 import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
 
 export type AgentPairAvailability = Partial<
-  Record<RuntimeAgentId, { available: boolean; reason?: string | undefined }>
+  Record<
+    RuntimeAgentId,
+    { available: boolean; disabled?: boolean | undefined; reason?: string | undefined }
+  >
 >
 
 export interface SessionPairNotice {
@@ -454,8 +458,10 @@ export function deriveAgentAvailability(
   const result: AgentPairAvailability = {}
   for (const agentId of AGENTS) {
     const entry = byId.get(agentId)
+    const disabled = Boolean(entry && !isRuntimeAgentEnabled(entry))
     result[agentId] = {
-      available: entry?.state === 'ready',
+      available: !disabled && entry?.state === 'ready',
+      disabled,
       reason: runtimeReadinessUnavailableReason(entry, t),
     }
   }
@@ -468,9 +474,10 @@ export function preferredReadyLeadAndAdvisor(
   fallbackAdvisor: RuntimeAgentId = 'codex',
 ): [RuntimeAgentId, RuntimeAgentId] {
   if (!preparation) return [fallbackLead, fallbackAdvisor]
-  const readyIds = AGENTS.filter(
-    (agentId) => preparation.agents.find((entry) => entry.agentId === agentId)?.state === 'ready',
-  )
+  const readyIds = AGENTS.filter((agentId) => {
+    const entry = preparation.agents.find((item) => item.agentId === agentId)
+    return Boolean(entry && isRuntimeAgentEnabled(entry) && entry.state === 'ready')
+  })
   if (readyIds.length === 0) return [fallbackLead, fallbackAdvisor]
   const lead = readyIds.includes(fallbackLead) ? fallbackLead : readyIds[0]!
   const advisor =
@@ -549,7 +556,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   onChange,
   onRefresh,
 }: SessionSettingsFieldsProps<T>): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const formatModel = (modelId: string | null, catalog: AgentModelCatalog | undefined): string =>
     modelId === null
       ? t('session_settings.cli_default')
@@ -739,7 +746,10 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
                 if (chosen) selectLeadAgent(chosen)
               }}
             >
-              {AGENTS.map((agentId) => {
+              {AGENTS.filter(
+                (agentId) =>
+                  !agentAvailability?.[agentId]?.disabled || agentId === settings.lead.agentId,
+              ).map((agentId) => {
                 const availability = agentAvailability?.[agentId]
                 const unavailable = availability ? !availability.available : false
                 const optionDisabled = unavailable && agentId !== settings.lead.agentId
@@ -916,9 +926,13 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           ) : null}
         </fieldset>
 
-        {!leadLoading && leadCatalog.status === 'unavailable' && leadCatalog.detail ? (
+        {!leadLoading &&
+        leadCatalog.status === 'unavailable' &&
+        (leadCatalog.detailCode || leadCatalog.detail) ? (
           <p className="text-caption leading-relaxed text-status-warning-foreground">
-            {leadCatalog.detail}
+            {(leadCatalog.detailCode
+              ? tKey(leadCatalog.detailCode, leadCatalog.detailParams)
+              : undefined) ?? leadCatalog.detail}
           </p>
         ) : null}
 

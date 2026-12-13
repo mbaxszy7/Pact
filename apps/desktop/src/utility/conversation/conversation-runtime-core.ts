@@ -128,6 +128,7 @@ import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
 import type { SkillsCoordinator } from './coordinators/skills-coordinator'
 
 import { observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import { buildUnavailableRequiredAgentError } from '../runtime-preparation/readiness-cache-store'
 import {
   canonicalizePathSync,
   defaultResolveSessionWorkspaceRoot,
@@ -628,21 +629,15 @@ export class ConversationRuntimeCore {
     const discoveredPaths: Partial<Record<RuntimeAgentId, string>> = {}
     const agentsById = new Map(readiness.value.agents.map((agent) => [agent.agentId, agent]))
     for (const agent of readiness.value.agents) {
-      if (agent.state === 'ready' && agent.executablePath) {
+      if (agent.enabled !== false && agent.state === 'ready' && agent.executablePath) {
         discoveredPaths[agent.agentId] = agent.executablePath
       }
     }
     for (const requiredAgent of requiredAgents) {
       if (!discoveredPaths[requiredAgent]) {
-        const detail = agentsById.get(requiredAgent)?.detail?.trim()
         return {
           ok: false,
-          error: {
-            code: 'RUNTIME_UNAVAILABLE',
-            message: detail
-              ? `${agentDisplayName(requiredAgent)}: ${detail}`
-              : `${agentDisplayName(requiredAgent)} must be ready.`,
-          },
+          error: buildUnavailableRequiredAgentError(requiredAgent, agentsById.get(requiredAgent)),
         }
       }
     }

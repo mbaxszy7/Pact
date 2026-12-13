@@ -41,6 +41,8 @@ export const IPC_CHANNELS = {
   runtimePreparationGet: 'pact:runtime-preparation:get',
   runtimePreparationInvalidated: 'pact:runtime-preparation:invalidated',
   runtimeExecutableChoose: 'pact:runtime-preparation:choose-executable',
+  runtimeAgentEnabledSet: 'pact:runtime-preparation:set-enabled',
+  runtimeExecutableReset: 'pact:runtime-preparation:reset-executable',
   defaultSessionSettingsGet: 'pact:default-session-settings:get',
   providerUsageGet: 'pact:provider-usage:get',
   providerUsageRefresh: 'pact:provider-usage:refresh',

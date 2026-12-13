@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
+  isRuntimeAgentEnabled,
   resolveConfiguredAgents,
+  type AppError,
   type AppInfo,
   type CollaborationSession,
   type DefaultSessionSettings,
@@ -23,22 +25,40 @@ import type {
 
 import { useDefaultSessionSettings } from '../components/settings/session/useDefaultSessionSettings'
 import { sessionScope } from '../components/workspace/session-catalog-cache'
-import { foundationQueryKeys, projectCatalogQueryKeys, unwrapRpcResult } from '../query-client'
+import {
+  defaultSessionSettingsQueryKeys,
+  foundationQueryKeys,
+  projectCatalogQueryKeys,
+  unwrapRpcResult,
+} from '../query-client'
 
 export interface RuntimePreparationFlow {
   appInfo: AppInfo | undefined
   preparation: RuntimePreparation | undefined
   localPreparation: RuntimePreparation | undefined
+  localLoading: boolean
+  localLoadError: string | undefined
   workspaceBootstrapped: boolean
   loading: boolean
   preparationError: string | undefined
+  actionError: AppError | undefined
+  clearActionError: () => void
   readyAgentSet: Set<RuntimeAgentId>
-  isRuntimePreparationOpen: boolean
-  setIsRuntimePreparationOpen: React.Dispatch<React.SetStateAction<boolean>>
   showFirstUseDefaults: boolean
   setShowFirstUseDefaults: React.Dispatch<React.SetStateAction<boolean>>
   choosingAgent: RuntimeAgentId | undefined
+  togglingAgent: RuntimeAgentId | undefined
+  resettingAgent: RuntimeAgentId | undefined
+  checkingAgents: ReadonlySet<RuntimeAgentId>
+  refreshingAll: boolean
   chooseRuntimeExecutable: (agentId: RuntimeAgentId) => Promise<void>
+  resetRuntimeExecutablePath: (agentId: RuntimeAgentId) => Promise<void>
+  setRuntimeAgentEnabled: (agentId: RuntimeAgentId, enabled: boolean) => Promise<void>
+  recheckLocalAgents: (options?: {
+    agentIds?: RuntimeAgentId[] | undefined
+    refreshShellPath?: boolean | undefined
+  }) => Promise<void>
+  retryLocalHydration: () => Promise<unknown>
   refetchRuntimePreparation: () => Promise<unknown>
   defaultSessionSettings: ReturnType<typeof useDefaultSessionSettings>
   saveDefaultSessionSettings: (
@@ -59,32 +79,68 @@ export function useRuntimePreparationFlow({
   getFocusRelevantAgents?: (() => readonly RuntimeAgentId[] | undefined) | undefined
 }): RuntimePreparationFlow {
   const queryClient = useQueryClient()
-  const [isRuntimePreparationOpen, setIsRuntimePreparationOpen] = useState(false)
   const [showFirstUseDefaults, setShowFirstUseDefaults] = useState(false)
   const [choosingAgent, setChoosingAgent] = useState<RuntimeAgentId | undefined>()
+  const [togglingAgent, setTogglingAgent] = useState<RuntimeAgentId | undefined>()
+  const [resettingAgent, setResettingAgent] = useState<RuntimeAgentId | undefined>()
+  const [checkingAgents, setCheckingAgents] = useState<ReadonlySet<RuntimeAgentId>>(() => new Set())
+  const [refreshingAll, setRefreshingAll] = useState(false)
+  const [firstUseProbing, setFirstUseProbing] = useState(false)
+  const [firstUseProbeError, setFirstUseProbeError] = useState<AppError | undefined>()
+  const [actionError, setActionError] = useState<AppError | undefined>()
   const forceNextRuntimeRefreshRef = useRef(false)
+  const focusLiveCheckRef = useRef(false)
   const pendingFocusScopeRef = useRef<readonly RuntimeAgentId[] | undefined>(undefined)
+  const firstUseProbeLaunchedRef = useRef(false)
+  const showFirstUseDefaultsRef = useRef(showFirstUseDefaults)
+  const firstUseProbingRef = useRef(firstUseProbing)
+  const localWriteSeqRef = useRef(0)
   const lastHostKeyRef = useRef(activeHostKey)
   const hostEpochRef = useRef(0)
+  const isRemoteHost = activeHostKey !== 'local'
+  const isRemoteHostRef = useRef(isRemoteHost)
+  useLayoutEffect(() => {
+    showFirstUseDefaultsRef.current = showFirstUseDefaults
+    firstUseProbingRef.current = firstUseProbing
+    isRemoteHostRef.current = isRemoteHost
+  }, [firstUseProbing, isRemoteHost, showFirstUseDefaults])
   useLayoutEffect(() => {
     if (lastHostKeyRef.current !== activeHostKey) {
       lastHostKeyRef.current = activeHostKey
       hostEpochRef.current += 1
       forceNextRuntimeRefreshRef.current = false
+      focusLiveCheckRef.current = false
       pendingFocusScopeRef.current = undefined
+      firstUseProbeLaunchedRef.current = false
     }
   }, [activeHostKey])
   const getFocusRelevantAgentsRef = useRef(getFocusRelevantAgents)
   useEffect(() => {
     getFocusRelevantAgentsRef.current = getFocusRelevantAgents
   }, [getFocusRelevantAgents])
-  const isRemoteHost = activeHostKey !== 'local'
-  const runtimePreparationQueryKey = useMemo(
+  const remotePreparationQueryKey = useMemo(
     () =>
       isRemoteHost
         ? ([...foundationQueryKeys.runtimePreparation, activeHostKey] as const)
-        : foundationQueryKeys.runtimePreparation,
+        : ([...foundationQueryKeys.runtimePreparation, '__inactive_remote__'] as const),
     [activeHostKey, isRemoteHost],
+  )
+  const activePreparationQueryKey = isRemoteHost
+    ? remotePreparationQueryKey
+    : foundationQueryKeys.runtimePreparation
+
+  const commitLocalPreparation = useCallback(
+    (seq: number, value: RuntimePreparation): void => {
+      if (seq === localWriteSeqRef.current) {
+        queryClient.setQueryData<RuntimePreparation>(foundationQueryKeys.runtimePreparation, value)
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: foundationQueryKeys.runtimePreparation,
+          exact: true,
+        })
+      }
+    },
+    [queryClient],
   )
 
   const appInfoQuery = useQuery({
@@ -93,22 +149,34 @@ export function useRuntimePreparationFlow({
     staleTime: Number.POSITIVE_INFINITY,
   })
 
-  const runtimePreparationQuery = useQuery({
-    queryKey: runtimePreparationQueryKey,
-    enabled: hostResolved,
+  // Sole TanStack Query owner for local readiness (`foundationQueryKeys.runtimePreparation`).
+  // Never mounts a second observer on this key so `query.options.queryFn` is never overwritten.
+  const localPreparationQuery = useQuery({
+    queryKey: foundationQueryKeys.runtimePreparation,
+    enabled:
+      hostResolved &&
+      (!isRemoteHost || settingsPage === 'agent-clis' || settingsPage === 'session-defaults'),
     queryFn: async () => {
+      if (isRemoteHostRef.current) {
+        return unwrapRpcResult(
+          await window.pact.getRuntimePreparation({ cachedOnly: true, targetHostKey: 'local' }),
+        )
+      }
       const startEpoch = hostEpochRef.current
-      const expectedHostKey = activeHostKey
       const forceRefresh = forceNextRuntimeRefreshRef.current
       forceNextRuntimeRefreshRef.current = false
+      const focusLiveCheck = focusLiveCheckRef.current
+      focusLiveCheckRef.current = false
       const focusScope = pendingFocusScopeRef.current
       pendingFocusScopeRef.current = undefined
       const result = await window.pact.getRuntimePreparation(
         forceRefresh
-          ? { forceRefresh: true, expectedHostKey }
-          : focusScope && focusScope.length > 0
-            ? { scopeAgents: [...focusScope], expectedHostKey }
-            : { expectedHostKey },
+          ? { forceRefresh: true, refreshShellPath: true, expectedHostKey: 'local' }
+          : focusLiveCheck
+            ? { expectedHostKey: 'local' }
+            : focusScope && focusScope.length > 0
+              ? { scopeAgents: [...focusScope], expectedHostKey: 'local' }
+              : { cachedOnly: true, expectedHostKey: 'local' },
       )
       if (hostEpochRef.current !== startEpoch) {
         throw new Error('Active host changed during readiness read.')
@@ -117,7 +185,31 @@ export function useRuntimePreparationFlow({
     },
     retry: 0,
     staleTime: Number.POSITIVE_INFINITY,
-    gcTime: isRemoteHost ? 5 * 60_000 : Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+    refetchOnWindowFocus: false,
+    refetchInterval: false,
+  })
+
+  // Sole TanStack Query owner for the active remote host's readiness (`[..., activeHostKey]`).
+  const remotePreparationQuery = useQuery({
+    queryKey: remotePreparationQueryKey,
+    enabled: hostResolved && isRemoteHost,
+    queryFn: async () => {
+      const startEpoch = hostEpochRef.current
+      const expectedHostKey = activeHostKey
+      const forceRefresh = forceNextRuntimeRefreshRef.current
+      forceNextRuntimeRefreshRef.current = false
+      const result = await window.pact.getRuntimePreparation(
+        forceRefresh ? { forceRefresh: true, expectedHostKey } : { expectedHostKey },
+      )
+      if (hostEpochRef.current !== startEpoch) {
+        throw new Error('Active host changed during readiness read.')
+      }
+      return unwrapRpcResult(result)
+    },
+    retry: 0,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 5 * 60_000,
     refetchOnWindowFocus: false,
     refetchInterval: false,
   })
@@ -131,40 +223,110 @@ export function useRuntimePreparationFlow({
     const returnedToLocal = prevRemoteHostRef.current && !isRemoteHost
     prevRemoteHostRef.current = isRemoteHost
     if (returnedToLocal && hostResolved) {
-      void queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
+      void queryClient.invalidateQueries({
+        queryKey: foundationQueryKeys.runtimePreparation,
+        exact: true,
+      })
     }
   }, [hostResolved, isRemoteHost, queryClient])
 
-  // Zero-polling readiness sync: invalidate the active host's RuntimePreparation query immediately
-  // when local Utility or the active remote Host pushes a readiness invalidation. (Remote catalog
-  // summaries are updated in parallel by useRemoteControl; switching hosts cleanly re-subscribes.)
+  // Zero-polling readiness sync: invalidate ONLY the active host's exact RuntimePreparation query
+  // when local Utility or the active remote Host pushes a readiness invalidation. On local host,
+  // re-reading uses cachedOnly:true (0ms) so streaming per-CLI updates arrive without spawning extra probes.
   useEffect(() => {
     if (!hostResolved || typeof window.pact?.onRuntimePreparationInvalidated !== 'function') {
       return undefined
     }
     return window.pact.onRuntimePreparationInvalidated(() => {
-      void queryClient.invalidateQueries({ queryKey: runtimePreparationQueryKey })
+      void queryClient.invalidateQueries({ queryKey: activePreparationQueryKey, exact: true })
     })
-  }, [hostResolved, queryClient, runtimePreparationQueryKey])
+  }, [activePreparationQueryKey, hostResolved, queryClient])
+
+  const localPreparation = localPreparationQuery.data
+  const workspaceBootstrapped = localPreparation?.firstUse === false
+
+  // Streaming first-use onboarding: initial cachedOnly read opens onboarding instantly with stale
+  // placeholders; launch one non-blocking live probe whose per-CLI completions stream via
+  // onRuntimePreparationInvalidated so Continue unlocks as soon as any single CLI is ready.
+  const needsFirstUseLiveProbe =
+    !isRemoteHost &&
+    hostResolved &&
+    localPreparation?.firstUse === true &&
+    localPreparation.agents.some((agent) => agent.stale === true || agent.checking === true)
+  useEffect(() => {
+    if (localPreparation?.firstUse === false) {
+      firstUseProbeLaunchedRef.current = false
+      return
+    }
+    if (!needsFirstUseLiveProbe || firstUseProbeLaunchedRef.current) return
+    firstUseProbeLaunchedRef.current = true
+    const startEpoch = hostEpochRef.current
+    const seq = ++localWriteSeqRef.current
+    void (async () => {
+      await Promise.resolve()
+      if (hostEpochRef.current !== startEpoch) {
+        firstUseProbeLaunchedRef.current = false
+        return
+      }
+      setFirstUseProbing(true)
+      setFirstUseProbeError(undefined)
+      try {
+        const result = await window.pact.getRuntimePreparation({ expectedHostKey: 'local' })
+        if (hostEpochRef.current !== startEpoch) {
+          firstUseProbeLaunchedRef.current = false
+          return
+        }
+        if (result.ok) {
+          commitLocalPreparation(seq, result.value)
+        } else {
+          setFirstUseProbeError(result.error)
+        }
+      } catch (error) {
+        if (hostEpochRef.current !== startEpoch) {
+          firstUseProbeLaunchedRef.current = false
+          return
+        }
+        setFirstUseProbeError({
+          code: 'INTERNAL',
+          message:
+            error instanceof Error ? error.message : 'Runtime preparation could not be completed.',
+        })
+      } finally {
+        setFirstUseProbing(false)
+      }
+    })()
+  }, [commitLocalPreparation, localPreparation?.firstUse, needsFirstUseLiveProbe])
 
   // Event-driven focus recovery: on window focus, pass `scopeAgents` for the active workspace's
   // required agents (or defaultConfiguredAgents when no session is open) so Utility performs O(1)
   // fs.stat fingerprint checks on ready CLIs (catching binary downgrades/upgrades) and re-probes
-  // only degraded active-workspace CLIs — spawning ZERO cold subprocesses for idle uninstalled CLIs.
+  // only degraded active-workspace CLIs — spawning ZERO cold subprocesses for disabled or idle CLIs.
   useEffect(() => {
     const onFocus = (): void => {
       if (document.hidden || isRemoteHost || !hostResolved) return
-      const state = queryClient.getQueryState<RuntimePreparation>(runtimePreparationQueryKey)
+      if (showFirstUseDefaultsRef.current || firstUseProbingRef.current) return
+      if (
+        queryClient.isFetching({
+          queryKey: foundationQueryKeys.runtimePreparation,
+          exact: true,
+        }) > 0
+      ) {
+        return
+      }
+      const state = queryClient.getQueryState<RuntimePreparation>(
+        foundationQueryKeys.runtimePreparation,
+      )
       const data = state?.data
-      if (isRuntimePreparationOpen || state?.status === 'error' || data?.firstUse === true) {
+      if (state?.status === 'error' || data?.firstUse === true) {
         pendingFocusScopeRef.current = undefined
+        focusLiveCheckRef.current = true
       } else {
         const focusScope = getFocusRelevantAgentsRef.current?.() ?? data?.defaultConfiguredAgents
         if (!focusScope || focusScope.length === 0) return
         pendingFocusScopeRef.current = focusScope
       }
       void queryClient.refetchQueries(
-        { queryKey: runtimePreparationQueryKey, type: 'active' },
+        { queryKey: foundationQueryKeys.runtimePreparation, exact: true, type: 'active' },
         { cancelRefetch: false },
       )
     }
@@ -172,49 +334,174 @@ export function useRuntimePreparationFlow({
     return () => {
       window.removeEventListener('focus', onFocus)
     }
-  }, [
-    hostResolved,
-    isRemoteHost,
-    isRuntimePreparationOpen,
-    queryClient,
-    runtimePreparationQueryKey,
-  ])
+  }, [hostResolved, isRemoteHost, queryClient])
 
-  const localPreparation = isRemoteHost
-    ? queryClient.getQueryData<RuntimePreparation>(foundationQueryKeys.runtimePreparation)
-    : runtimePreparationQuery.data
-  const workspaceBootstrapped = localPreparation?.firstUse === false
+  const firstUseReadyAgents = useMemo(() => {
+    if (!showFirstUseDefaults || !localPreparation?.firstUse) return undefined
+    const ready = localPreparation.agents
+      .filter((agent) => isRuntimeAgentEnabled(agent) && agent.state === 'ready')
+      .map((agent) => agent.agentId)
+    return ready.length > 0 ? ready : undefined
+  }, [localPreparation, showFirstUseDefaults])
 
   const defaultSessionSettings = useDefaultSessionSettings(
     showFirstUseDefaults || settingsPage === 'session-defaults',
+    firstUseReadyAgents,
   )
 
   const chooseRuntimeExecutable = async (agentId: RuntimeAgentId): Promise<void> => {
     if (choosingAgent) return
     setChoosingAgent(agentId)
+    setActionError(undefined)
+    const seq = ++localWriteSeqRef.current
     try {
       const result = await window.pact.chooseRuntimeExecutable(agentId)
       if (result.ok) {
-        queryClient.setQueryData<RuntimePreparation>(
-          foundationQueryKeys.runtimePreparation,
-          result.value,
-        )
+        commitLocalPreparation(seq, result.value)
       } else {
-        await queryClient.invalidateQueries({ queryKey: foundationQueryKeys.runtimePreparation })
+        setActionError(result.error)
+        await queryClient.invalidateQueries({
+          queryKey: foundationQueryKeys.runtimePreparation,
+          exact: true,
+        })
       }
+    } catch (error) {
+      setActionError({
+        code: 'INTERNAL',
+        message: error instanceof Error ? error.message : 'Failed to choose executable.',
+      })
     } finally {
       setChoosingAgent(undefined)
     }
   }
 
-  const preparation = runtimePreparationQuery.data
+  const resetRuntimeExecutablePath = async (agentId: RuntimeAgentId): Promise<void> => {
+    if (resettingAgent || typeof window.pact.resetRuntimeExecutablePath !== 'function') return
+    setResettingAgent(agentId)
+    setActionError(undefined)
+    const seq = ++localWriteSeqRef.current
+    try {
+      const result = await window.pact.resetRuntimeExecutablePath({ agentId })
+      if (result.ok) {
+        commitLocalPreparation(seq, result.value)
+      } else {
+        setActionError(result.error)
+      }
+    } catch (error) {
+      setActionError({
+        code: 'INTERNAL',
+        message: error instanceof Error ? error.message : 'Failed to reset executable path.',
+      })
+    } finally {
+      setResettingAgent(undefined)
+    }
+  }
+
+  const recheckLocalAgents = async (options?: {
+    agentIds?: RuntimeAgentId[] | undefined
+    refreshShellPath?: boolean | undefined
+  }): Promise<void> => {
+    const targetIds = options?.agentIds
+    const isSubset = Boolean(targetIds && targetIds.length > 0)
+    if (isSubset) {
+      if (refreshingAll || targetIds!.some((id) => checkingAgents.has(id))) return
+      setCheckingAgents((current) => new Set([...current, ...targetIds!]))
+    } else {
+      if (refreshingAll) return
+      setRefreshingAll(true)
+    }
+    setActionError(undefined)
+    setFirstUseProbeError(undefined)
+    const seq = ++localWriteSeqRef.current
+    try {
+      const result = await window.pact.getRuntimePreparation({
+        targetHostKey: 'local',
+        forceRefresh: true,
+        refreshShellPath: options?.refreshShellPath ?? true,
+        ...(isSubset ? { agentIds: targetIds } : {}),
+      })
+      if (result.ok) {
+        commitLocalPreparation(seq, result.value)
+      } else {
+        setActionError(result.error)
+      }
+    } catch (error) {
+      setActionError({
+        code: 'INTERNAL',
+        message: error instanceof Error ? error.message : 'Failed to recheck Agent CLIs.',
+      })
+    } finally {
+      if (isSubset) {
+        setCheckingAgents((current) => {
+          const next = new Set(current)
+          for (const id of targetIds!) next.delete(id)
+          return next
+        })
+      } else {
+        setRefreshingAll(false)
+      }
+    }
+  }
+
+  const setRuntimeAgentEnabled = async (
+    agentId: RuntimeAgentId,
+    enabled: boolean,
+  ): Promise<void> => {
+    if (togglingAgent || typeof window.pact.setRuntimeAgentEnabled !== 'function') return
+    setTogglingAgent(agentId)
+    setActionError(undefined)
+    const seq = ++localWriteSeqRef.current
+    let needsRemoteScopeConvergence = false
+    try {
+      const result = await window.pact.setRuntimeAgentEnabled({ agentId, enabled })
+      if (result.ok) {
+        commitLocalPreparation(seq, result.value)
+        void queryClient.invalidateQueries({
+          queryKey: defaultSessionSettingsQueryKeys.editor,
+        })
+        // While a remote workspace is active, ActiveHostRouter buffers local invalidation pushes;
+        // converge a newly re-enabled local CLI directly so the settings card never stays stuck at Checking.
+        if (
+          isRemoteHost &&
+          enabled &&
+          result.value.agents.some((agent) => agent.agentId === agentId && agent.checking === true)
+        ) {
+          needsRemoteScopeConvergence = true
+        }
+      } else {
+        setActionError(result.error)
+      }
+    } catch (error) {
+      setActionError({
+        code: 'INTERNAL',
+        message: error instanceof Error ? error.message : 'Failed to update Agent CLI setting.',
+      })
+    } finally {
+      setTogglingAgent(undefined)
+    }
+    if (needsRemoteScopeConvergence) {
+      await recheckLocalAgents({ agentIds: [agentId], refreshShellPath: false })
+    }
+  }
+
+  const activeQuery = isRemoteHost ? remotePreparationQuery : localPreparationQuery
+  const preparation = activeQuery.data
   const readyAgentSet = new Set<RuntimeAgentId>(
-    preparation?.agents.filter((agent) => agent.state === 'ready').map((agent) => agent.agentId) ??
-      [],
+    preparation?.agents
+      .filter((agent) => isRuntimeAgentEnabled(agent) && agent.state === 'ready')
+      .map((agent) => agent.agentId) ?? [],
   )
+  const effectiveFirstUseProbing = localPreparation?.firstUse === true && firstUseProbing
+  const effectiveFirstUseProbeError =
+    localPreparation?.firstUse === true ? firstUseProbeError : undefined
   const preparationError =
-    runtimePreparationQuery.error instanceof Error
-      ? runtimePreparationQuery.error.message
+    effectiveFirstUseProbeError?.message ??
+    (activeQuery.error instanceof Error ? activeQuery.error.message : undefined)
+  const effectiveActionError = actionError ?? effectiveFirstUseProbeError
+  const localLoading = isRemoteHost && localPreparationQuery.isFetching
+  const localLoadError =
+    isRemoteHost && localPreparationQuery.error instanceof Error
+      ? localPreparationQuery.error.message
       : undefined
 
   const saveDefaultSessionSettings = async (
@@ -222,6 +509,7 @@ export function useRuntimePreparationFlow({
     options?: { confirmedFullAccess?: boolean | undefined },
   ): Promise<void> => {
     if (!(await defaultSessionSettings.save(nextSettings, options))) return
+    ++localWriteSeqRef.current
     const currentLocal = queryClient.getQueryData<RuntimePreparation>(
       foundationQueryKeys.runtimePreparation,
     )
@@ -246,19 +534,35 @@ export function useRuntimePreparationFlow({
     appInfo: appInfoQuery.data,
     preparation,
     localPreparation,
+    localLoading,
+    localLoadError,
     workspaceBootstrapped,
-    loading: !hostResolved || runtimePreparationQuery.isFetching,
+    loading: !hostResolved || activeQuery.isFetching || effectiveFirstUseProbing || refreshingAll,
     preparationError,
+    actionError: effectiveActionError,
+    clearActionError: () => {
+      setActionError(undefined)
+      setFirstUseProbeError(undefined)
+    },
     readyAgentSet,
-    isRuntimePreparationOpen,
-    setIsRuntimePreparationOpen,
     showFirstUseDefaults,
     setShowFirstUseDefaults,
     choosingAgent,
+    togglingAgent,
+    resettingAgent,
+    checkingAgents,
+    refreshingAll,
     chooseRuntimeExecutable,
+    resetRuntimeExecutablePath,
+    setRuntimeAgentEnabled,
+    recheckLocalAgents,
+    retryLocalHydration: () => localPreparationQuery.refetch(),
     refetchRuntimePreparation: () => {
+      if (!isRemoteHost) {
+        return recheckLocalAgents({ refreshShellPath: true })
+      }
       forceNextRuntimeRefreshRef.current = true
-      return runtimePreparationQuery.refetch()
+      return remotePreparationQuery.refetch()
     },
     defaultSessionSettings,
     saveDefaultSessionSettings,

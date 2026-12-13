@@ -5,6 +5,7 @@ import {
   resolveConfiguredAgents,
   type DefaultSessionSettings,
   type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
 } from '@pact/contracts'
 
 import { defaultSessionSettingsQueryKeys, unwrapRpcResult } from '../../../query-client'
@@ -23,13 +24,23 @@ interface DefaultSessionSettingsFlow {
   ): Promise<boolean>
 }
 
-export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSettingsFlow {
+export function useDefaultSessionSettings(
+  enabled: boolean,
+  initialRequestedAgents?: RequestedAgentsInput,
+): DefaultSessionSettingsFlow {
   const queryClient = useQueryClient()
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | undefined>()
   const editorStateQuery = useQuery({
     queryKey: defaultSessionSettingsQueryKeys.editor,
-    queryFn: async () => unwrapRpcResult(await window.pact.getDefaultSessionSettingsEditorState()),
+    queryFn: async () =>
+      unwrapRpcResult(
+        await window.pact.getDefaultSessionSettingsEditorState(
+          initialRequestedAgents && initialRequestedAgents.length > 0
+            ? initialRequestedAgents
+            : undefined,
+        ),
+      ),
     enabled,
     retry: 0,
     staleTime: 0,

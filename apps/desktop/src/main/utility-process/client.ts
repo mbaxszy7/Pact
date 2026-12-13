@@ -109,6 +109,8 @@ import {
   type ReadSideChatReceiptInput,
   type ResolveLeadHandoffProposalInput,
   type RpcResult,
+  type RuntimeAgentEnabledUpdate,
+  type RuntimeExecutablePathReset,
   type RuntimeExecutablePathUpdate,
   type RuntimeHealth,
   type RuntimePreparation,
@@ -365,6 +367,10 @@ export interface UtilityProcessClient {
   getRuntimePreparation(input?: RuntimePreparationGetInput): Promise<RpcResult<RuntimePreparation>>
   updateRuntimeExecutablePath(
     input: RuntimeExecutablePathUpdate,
+  ): Promise<RpcResult<RuntimePreparation>>
+  setRuntimeAgentEnabled?(input: RuntimeAgentEnabledUpdate): Promise<RpcResult<RuntimePreparation>>
+  resetRuntimeExecutablePath?(
+    input: RuntimeExecutablePathReset,
   ): Promise<RpcResult<RuntimePreparation>>
   getDefaultSessionSettingsEditorState(
     requestedAgents?: RequestedAgentsInput,
@@ -761,6 +767,28 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     return ElectronUtilityProcessClient.toRuntimePreparationResult(
       await this.transport.request(
         { type: 'runtime-preparation.path.update.request', input },
+        'runtime-preparation.response',
+        RUNTIME_PREPARATION_TIMEOUT_MS,
+      ),
+    )
+  }
+  async setRuntimeAgentEnabled(
+    input: RuntimeAgentEnabledUpdate,
+  ): Promise<RpcResult<RuntimePreparation>> {
+    return ElectronUtilityProcessClient.toRuntimePreparationResult(
+      await this.transport.request(
+        { type: 'runtime-preparation.enabled.set.request', input },
+        'runtime-preparation.response',
+        RUNTIME_PREPARATION_TIMEOUT_MS,
+      ),
+    )
+  }
+  async resetRuntimeExecutablePath(
+    input: RuntimeExecutablePathReset,
+  ): Promise<RpcResult<RuntimePreparation>> {
+    return ElectronUtilityProcessClient.toRuntimePreparationResult(
+      await this.transport.request(
+        { type: 'runtime-preparation.path.reset.request', input },
         'runtime-preparation.response',
         RUNTIME_PREPARATION_TIMEOUT_MS,
       ),

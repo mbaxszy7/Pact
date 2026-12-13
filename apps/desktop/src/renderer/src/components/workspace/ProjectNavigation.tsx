@@ -108,6 +108,7 @@ interface ProjectNavigationProps {
   archivingSessionId?: string | undefined
   selectedSessionId?: string | undefined
   updateAvailable?: boolean
+  agentClisAttention?: boolean
   navigationVisible?: boolean
   platform?: string | undefined
   searchButtonRef?: React.RefObject<HTMLButtonElement | null> | undefined
@@ -259,6 +260,7 @@ export function ProjectNavigation({
   searchButtonRef,
   settingsButtonRef,
   updateAvailable,
+  agentClisAttention,
   navigationVisible = true,
   onOpenSearch,
   onAddProject,
@@ -2108,11 +2110,16 @@ export function ProjectNavigation({
         >
           <Settings aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
           <span className="truncate">{t('nav.settings')}</span>
-          {updateAvailable && (
+          {updateAvailable ? (
             <span className="ml-auto shrink-0 text-caption font-medium text-focus">
               {t('settings.nav.update_badge')}
             </span>
-          )}
+          ) : agentClisAttention ? (
+            <span
+              aria-label={t('settings.nav.agent_clis_attention_aria')}
+              className="ml-auto size-1.5 shrink-0 rounded-full bg-status-warning-foreground"
+            />
+          ) : null}
         </button>
       </div>
     </div>

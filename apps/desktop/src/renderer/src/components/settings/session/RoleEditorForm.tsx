@@ -112,7 +112,7 @@ export function RoleEditorForm({
   onCancel,
   onSave,
 }: RoleEditorFormProps): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const isEdit = role !== null
   const isBuiltin = Boolean(role?.isBuiltin)
 
@@ -123,7 +123,15 @@ export function RoleEditorForm({
     isBuiltin ? 'read_only' : (role?.capability ?? 'read_only'),
   )
   const [writeScopeText, setWriteScopeText] = useState(role?.writeScope?.join(', ') ?? '')
-  const [agentId, setAgentId] = useState<RuntimeAgentId>(role?.agentId ?? defaultAgentId)
+  const [agentId, setAgentId] = useState<RuntimeAgentId>(() => {
+    if (role?.agentId) return role.agentId
+    if (!agentAvailability?.[defaultAgentId]?.disabled) return defaultAgentId
+    return (
+      AGENTS.find((id) => agentAvailability?.[id]?.available) ??
+      AGENTS.find((id) => !agentAvailability?.[id]?.disabled) ??
+      defaultAgentId
+    )
+  })
   const [model, setModel] = useState<string | null>(role?.model ?? null)
   const [effort, setEffort] = useState<string | null>(role?.effort ?? null)
   const [instructions, setInstructions] = useState(role?.instructions ?? '')
@@ -394,19 +402,21 @@ export function RoleEditorForm({
               }
             }}
           >
-            {AGENTS.map((id) => {
-              const availability = agentAvailability?.[id]
-              const unavailable = availability ? !availability.available : false
-              const suffix = unavailable
-                ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
-                : ''
-              return (
-                <option key={id} value={id}>
-                  {agentDisplayName(id)}
-                  {suffix}
-                </option>
-              )
-            })}
+            {AGENTS.filter((id) => !agentAvailability?.[id]?.disabled || id === agentId).map(
+              (id) => {
+                const availability = agentAvailability?.[id]
+                const unavailable = availability ? !availability.available : false
+                const suffix = unavailable
+                  ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
+                  : ''
+                return (
+                  <option key={id} value={id}>
+                    {agentDisplayName(id)}
+                    {suffix}
+                  </option>
+                )
+              },
+            )}
           </SettingsSelect>
         </label>
 
@@ -483,9 +493,10 @@ export function RoleEditorForm({
         </div>
       </div>
 
-      {!refreshing && catalog.status === 'unavailable' && catalog.detail ? (
+      {!refreshing && catalog.status === 'unavailable' && (catalog.detailCode || catalog.detail) ? (
         <p className="text-caption leading-relaxed text-status-warning-foreground">
-          {catalog.detail}
+          {(catalog.detailCode ? tKey(catalog.detailCode, catalog.detailParams) : undefined) ??
+            catalog.detail}
         </p>
       ) : null}
 

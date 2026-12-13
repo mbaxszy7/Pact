@@ -59,6 +59,8 @@ const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'archiveProject',
   'restoreProject',
   'updateRuntimeExecutablePath',
+  'setRuntimeAgentEnabled',
+  'resetRuntimeExecutablePath',
   'saveDefaultSessionSettings',
   'saveProjectSessionDefaults',
   'resetProjectSessionDefaults',
@@ -459,7 +461,7 @@ export class ActiveHostRouter {
       const parsedPrep = runtimePreparationSchema.safeParse(prepRes.value)
       if (parsedPrep.success) {
         readyAgents = parsedPrep.data.agents
-          .filter((a) => !isConfirmedHardRuntimeFailure(a))
+          .filter((a) => a.enabled !== false && !isConfirmedHardRuntimeFailure(a))
           .map((a) => a.agentId)
       }
     }
@@ -547,6 +549,105 @@ export class ActiveHostRouter {
     }
   }
 
+  private async callRemoteRuntimePreparation(
+    transport: RemoteClientTransport,
+    forwardedInput?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
+  ): ReturnType<UtilityProcessClient['getRuntimePreparation']> {
+    let remoteRes = await transport.call(
+      'runtime-preparation.get.request',
+      forwardedInput ? { input: forwardedInput } : undefined,
+    )
+    // Backward compatibility with older Remote Hosts whose strict schema only accepts
+    // `{ forceRefresh, scopeAgents }`: downgrade gracefully on VALIDATION when new optional fields were sent.
+    const hasNewFields = Boolean(
+      forwardedInput &&
+      (forwardedInput.cachedOnly !== undefined ||
+        forwardedInput.refreshShellPath !== undefined ||
+        (forwardedInput.agentIds && forwardedInput.agentIds.length > 0)),
+    )
+    if (!remoteRes.ok && remoteRes.error.code === 'VALIDATION' && hasNewFields && forwardedInput) {
+      const legacyForce = Boolean(
+        forwardedInput.forceRefresh ||
+        forwardedInput.refreshShellPath ||
+        (forwardedInput.agentIds && forwardedInput.agentIds.length > 0),
+      )
+      const legacyInput: Record<string, unknown> = {
+        ...(legacyForce ? { forceRefresh: true } : {}),
+        ...(forwardedInput.scopeAgents?.length ? { scopeAgents: forwardedInput.scopeAgents } : {}),
+      }
+      remoteRes = await transport.call(
+        'runtime-preparation.get.request',
+        Object.keys(legacyInput).length > 0 ? { input: legacyInput } : undefined,
+      )
+    }
+    if (!remoteRes.ok) return remoteRes
+    const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
+    return parsedPrep.success
+      ? { ok: true, value: parsedPrep.data }
+      : {
+          ok: false,
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: 'Invalid remote runtime preparation response.',
+          },
+        }
+  }
+
+  private async readRemoteRuntimePreparation(
+    hostId: string,
+    forwardedInput?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
+  ): ReturnType<UtilityProcessClient['getRuntimePreparation']> {
+    if (this.disposed) {
+      return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'Router disposed.' } }
+    }
+    const unlocked = this.hostService.store.ensureSecretsUnlocked()
+    const snap = this.hostService.store.getSnapshot()
+    const target = snap.addedHosts.find((h) => h.hostId === hostId)
+    if (!target) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Remote device not found.' } }
+    }
+    if (!snap.relayUrl || !unlocked) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host is not connected.' },
+      }
+    }
+    let transport = this.activeTransport
+    if (!transport || transport.host.hostId !== hostId || !this.isTransportReusable(transport)) {
+      if (this.activeHostId !== null && this.activeHostId !== hostId) {
+        return {
+          ok: false,
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: 'Remote host is not connected.',
+          },
+        }
+      }
+      const epoch = ++this.activationEpoch
+      transport = this.openSingleTransport(target, snap.relayUrl, snap.relayToken, snap.identity)
+      await transport.waitUntilConnected(8_000)
+      if (epoch !== this.activationEpoch || this.disposed || this.activeTransport !== transport) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
+        }
+      }
+    }
+    const expectedTransport = transport
+    const result = await this.callRemoteRuntimePreparation(expectedTransport, forwardedInput)
+    const stillCurrent =
+      !this.disposed &&
+      this.activeTransport === expectedTransport &&
+      this.hostService.store.getSnapshot().addedHosts.some((h) => h.hostId === hostId)
+    if (!stillCurrent) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
+      }
+    }
+    return result
+  }
+
   /**
    * Creates a narrow routed `UtilityProcessClient` proxy for workspace IPC handlers
    * (conversation, search, provider-usage, workspace diffs/files/sessions).
@@ -586,6 +687,26 @@ export class ActiveHostRouter {
           return async (
             input?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
           ): ReturnType<UtilityProcessClient['getRuntimePreparation']> => {
+            const targetHostKey = input?.targetHostKey
+            if (targetHostKey !== undefined) {
+              const {
+                targetHostKey: _omittedTarget,
+                expectedHostKey: _omittedExpected,
+                ...rest
+              } = input ?? {}
+              const forwardedInput = Object.keys(rest).length > 0 ? rest : undefined
+              if (targetHostKey === 'local') {
+                return target.getRuntimePreparation(forwardedInput)
+              }
+              if (!targetHostKey.startsWith('remote:')) {
+                return {
+                  ok: false,
+                  error: { code: 'VALIDATION', message: 'Invalid runtime target host.' },
+                }
+              }
+              const targetHostId = targetHostKey.slice('remote:'.length)
+              return this.readRemoteRuntimePreparation(targetHostId, forwardedInput)
+            }
             const expectedHostKey = input?.expectedHostKey
             const startHostKey =
               this.activeHostId === null ? 'local' : `remote:${this.activeHostId}`
@@ -616,24 +737,7 @@ export class ActiveHostRouter {
                   },
                 }
               }
-              const remoteRes = await transport.call(
-                'runtime-preparation.get.request',
-                forwardedInput ? { input: forwardedInput } : undefined,
-              )
-              if (!remoteRes.ok) {
-                result = remoteRes
-              } else {
-                const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
-                result = parsedPrep.success
-                  ? { ok: true, value: parsedPrep.data }
-                  : {
-                      ok: false,
-                      error: {
-                        code: 'RUNTIME_UNAVAILABLE',
-                        message: 'Invalid remote runtime preparation response.',
-                      },
-                    }
-              }
+              result = await this.callRemoteRuntimePreparation(transport, forwardedInput)
             }
             if (expectedHostKey !== undefined) {
               const endHostKey =

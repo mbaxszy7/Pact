@@ -148,6 +148,7 @@ export interface WorkspaceViewProps {
   error?: string | undefined
   sessionError?: string | undefined
   updateAvailable?: boolean
+  agentClisAttention?: boolean
   remoteControlActive?: boolean
   remoteControl?: RemoteControlFlow | undefined
   onSelectRemoteSession?:
@@ -1570,6 +1571,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           props.settingsPage ? (
             <SettingsNavigation
               updateAvailable={props.updateAvailable ?? false}
+              agentClisAttention={props.agentClisAttention ?? false}
               remoteControlActive={props.remoteControlActive ?? false}
               settingsPage={props.settingsPage}
               onBackToApp={props.onBackToApp}
@@ -1578,6 +1580,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           ) : (
             <ProjectNavigation
               updateAvailable={props.updateAvailable ?? false}
+              agentClisAttention={props.agentClisAttention ?? false}
               navigationVisible={
                 navigationAvailable && navigationVisible && !props.nativePresentationSuspended
               }

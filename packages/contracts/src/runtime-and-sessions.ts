@@ -42,9 +42,17 @@ export const runtimeReadinessStateSchema = z.enum([
 ])
 export type RuntimeReadinessState = z.infer<typeof runtimeReadinessStateSchema>
 
+export const runtimeAgentPathSourceSchema = z.enum(['auto', 'custom'])
+export type RuntimeAgentPathSource = z.infer<typeof runtimeAgentPathSourceSchema>
+
+export function isRuntimeAgentEnabled(agent: Pick<RuntimeAgentReadiness, 'enabled'>): boolean {
+  return agent.enabled !== false
+}
+
 export function isConfirmedHardRuntimeFailure(
-  agent: Pick<RuntimeAgentReadiness, 'state'>,
+  agent: Pick<RuntimeAgentReadiness, 'state' | 'enabled'>,
 ): boolean {
+  if (agent.enabled === false) return false
   return (
     agent.state === 'missing' ||
     agent.state === 'unsupported_version' ||
@@ -63,6 +71,10 @@ export type RuntimePreparationInvalidatedEvent = z.infer<
 export const runtimeAgentReadinessSchema = z.strictObject({
   agentId: runtimeAgentIdSchema,
   state: runtimeReadinessStateSchema,
+  enabled: z.boolean().optional(),
+  pathSource: runtimeAgentPathSourceSchema.optional(),
+  stale: z.boolean().optional(),
+  checking: z.boolean().optional(),
   executablePath: z.string().optional(),
   version: z.string().optional(),
   agentInfoVersion: z.string().optional(),
@@ -88,8 +100,12 @@ export type RuntimePreparation = z.infer<typeof runtimePreparationSchema>
 
 export const runtimePreparationGetInputSchema = z.strictObject({
   forceRefresh: z.boolean().optional(),
+  cachedOnly: z.boolean().optional(),
+  refreshShellPath: z.boolean().optional(),
+  agentIds: z.array(runtimeAgentIdSchema).min(1).max(AGENTS.length).optional(),
   scopeAgents: z.array(runtimeAgentIdSchema).min(1).max(AGENTS.length).optional(),
   expectedHostKey: z.string().min(1).max(128).optional(),
+  targetHostKey: z.string().min(1).max(128).optional(),
 })
 export type RuntimePreparationGetInput = z.infer<typeof runtimePreparationGetInputSchema>
 
@@ -98,6 +114,17 @@ export const runtimeExecutablePathUpdateSchema = z.strictObject({
   executablePath: z.string().min(1),
 })
 export type RuntimeExecutablePathUpdate = z.infer<typeof runtimeExecutablePathUpdateSchema>
+
+export const runtimeAgentEnabledUpdateSchema = z.strictObject({
+  agentId: runtimeAgentIdSchema,
+  enabled: z.boolean(),
+})
+export type RuntimeAgentEnabledUpdate = z.infer<typeof runtimeAgentEnabledUpdateSchema>
+
+export const runtimeExecutablePathResetSchema = z.strictObject({
+  agentId: runtimeAgentIdSchema,
+})
+export type RuntimeExecutablePathReset = z.infer<typeof runtimeExecutablePathResetSchema>
 
 export const agentModelSelectionSchema = z
   .strictObject({

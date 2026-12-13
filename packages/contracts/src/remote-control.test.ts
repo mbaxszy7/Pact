@@ -93,6 +93,8 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       'terminal.create.request',
       'project-scripts.run.request',
       'runtime-preparation.path.update.request',
+      'runtime-preparation.enabled.set.request',
+      'runtime-preparation.path.reset.request',
       'default-session-settings.save.request',
       'project-session-defaults.save.request',
       'project-catalog.add.request',
