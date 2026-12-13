@@ -63,7 +63,7 @@ jobs:
     needs: changes
     if: github.event_name == 'pull_request'
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -411,7 +411,9 @@ jobs:
   deliver_dev:
     name: Deliver Dev
     needs: [checks, ci_complete]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.ci_complete.result == 'success'
+      && github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: macos-15
     timeout-minutes: 15
     env:
