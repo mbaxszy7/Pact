@@ -798,8 +798,8 @@ export async function main({
   runJob = run,
   beforeBuild,
 } = {}) {
-  if (!['all', 'ui', 'real', 'deterministic'].includes(lane)) {
-    throw failure('Choose E2E lane: all, ui, real or deterministic')
+  if (!['all', 'golden', 'extended', 'uncredentialed', 'real'].includes(lane)) {
+    throw failure('Choose E2E lane: all, golden, extended, uncredentialed or real')
   }
   requireRealScope(realScope)
   if (!['default', 'agy-collaboration'].includes(realProfile)) {
@@ -868,7 +868,12 @@ export async function main({
     )
     result = built
     if (built === 0) {
-      const projects = lane === 'all' ? ['ui', 'real', 'deterministic'] : [lane]
+      const projects =
+        lane === 'all'
+          ? ['golden', 'extended', 'real']
+          : lane === 'uncredentialed'
+            ? ['golden', 'extended']
+            : [lane]
       const targetArguments =
         realProfile === 'agy-collaboration'
           ? [...new Set(collabCases.map((item) => item.path)), '--grep', collabGrep]
@@ -997,7 +1002,12 @@ export async function mainWithReports({
     const identityPath = join(directory, 'identity.json')
     try {
       await writeFile(identityPath, JSON.stringify(identity), { mode: 0o600, flag: 'wx' })
-      const projects = lane === 'all' ? ['ui', 'real', 'deterministic'] : [lane]
+      const projects =
+        lane === 'all'
+          ? ['golden', 'extended', 'real']
+          : lane === 'uncredentialed'
+            ? ['golden', 'extended']
+            : [lane]
       let raw = null
       try {
         raw = await readE2EJson(rawPath)
@@ -1036,8 +1046,9 @@ export async function mainWithReports({
         }
       }
       if (projects.some((project) => project !== 'real')) {
+        const noCredProjects = projects.filter((selected) => selected !== 'real')
         if (raw)
-          for (const project of projects.filter((selected) => selected !== 'real')) {
+          for (const project of noCredProjects) {
             // oxlint-disable-next-line eslint/no-await-in-loop -- Private raw evidence is only used by the report owner and removed with this run.
             await writeFile(join(directory, `${project}.json`), JSON.stringify(raw), {
               mode: 0o600,
@@ -1049,21 +1060,22 @@ export async function mainWithReports({
           workspace: reportWorkspace,
           identityPath,
           inventoryPath,
+          lanes: noCredProjects,
           execution: Object.fromEntries(
-            projects
-              .filter((project) => project !== 'real')
-              .map((project) => [project, completed ? 'completed' : 'unavailable']),
+            noCredProjects.map((project) => [project, completed ? 'completed' : 'unavailable']),
           ),
         })
         for (const receipt of receipts) {
           console.log(
             `Safe ${receipt.report.lane} E2E report: ${receipt.report.reportFiles.localDirectory}/${receipt.report.reportFiles.markdown}`,
           )
+          if (!forwarded.length && !receipt.report.gatePassed) code = 1
           // Only an exclusively credential-free invocation owns exportable browser artifacts.
           // Explicit --output remains caller-owned; mixed/real runs retain safe summaries only.
           if (
-            ['ui', 'deterministic'].includes(lane) &&
-            receipt.report.lane === lane &&
+            ['golden', 'extended', 'uncredentialed'].includes(lane) &&
+            (receipt.report.lane === lane ||
+              (lane === 'uncredentialed' && receipt.report.lane === noCredProjects[0])) &&
             code !== 0 &&
             !forwarded.some((value) => value === '--output' || value.startsWith('--output='))
           ) {
@@ -1073,7 +1085,7 @@ export async function mainWithReports({
               await collectUiDiagnostics(
                 join(directory, 'test-results'),
                 join(receipt.directory, 'diagnostics'),
-                { lane },
+                { lane: receipt.report.lane },
               )
               collected = true
             } catch {

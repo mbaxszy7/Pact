@@ -92,7 +92,42 @@ async function copyDiagnostic(source, target, limit) {
   }
 }
 
-/** Collect only two named Playwright files from a no-credential executor. */
+const NO_CREDENTIAL_LANES = Object.freeze(['golden', 'extended'])
+const DIAGNOSTIC_LANES = Object.freeze(['golden', 'extended', 'uncredentialed'])
+
+function isNoCredentialCaseApplicable(lane, path, title, platform) {
+  if (
+    lane === 'golden' &&
+    path === 'tests/e2e/golden/15-appearance.spec.ts' &&
+    title === 'Windows keeps page Alpha and native controls while Solid remains opaque'
+  ) {
+    return platform === 'win32'
+  }
+  if (
+    lane === 'golden' &&
+    ((path === 'tests/e2e/golden/15-appearance.spec.ts' &&
+      (title === 'macOS page Alpha follows transparency strength while Solid stays opaque' ||
+        title ===
+          'macOS changes material in the same window without a restart notice and restores it on cold launch')) ||
+      path === 'tests/e2e/golden/14-remote-control-and-usage-scope.spec.ts' ||
+      path === 'tests/e2e/golden/17-provider-usage.spec.ts')
+  ) {
+    return platform !== 'win32'
+  }
+  if (
+    lane === 'extended' &&
+    (path === 'tests/e2e/extended/native-presentation.spec.ts' ||
+      path === 'tests/e2e/extended/native-session-navigation.spec.ts' ||
+      path === 'tests/e2e/extended/project-context.spec.ts' ||
+      (path === 'tests/e2e/extended/session-notifications.spec.ts' &&
+        title.startsWith('macOS Dock badge')))
+  ) {
+    return platform === 'darwin'
+  }
+  return true
+}
+
+/** Collect only named Playwright failure files from a no-credential executor. */
 export async function collectUiDiagnostics(
   source,
   output,
@@ -104,7 +139,7 @@ export async function collectUiDiagnostics(
   } = {},
 ) {
   if (
-    (lane !== undefined && !['ui', 'deterministic'].includes(lane)) ||
+    (lane !== undefined && !DIAGNOSTIC_LANES.includes(lane)) ||
     !Number.isSafeInteger(remainingBytes) ||
     remainingBytes < 0 ||
     remainingBytes > diagnosticLimits.totalBytes ||
@@ -251,7 +286,7 @@ export async function collectNoCredentialDiagnostics(evidence, output) {
     let count = 0
     for await (const entry of entries) {
       if (++count > 8) throw new Error('UI diagnostic evidence exceeds its entry bound')
-      if (['ui', 'deterministic'].includes(entry.name)) {
+      if (DIAGNOSTIC_LANES.includes(entry.name)) {
         const path = join(evidence, entry.name)
         const identity = await lstat(path)
         if (
@@ -262,7 +297,7 @@ export async function collectNoCredentialDiagnostics(evidence, output) {
           throw new Error('UI diagnostic lane must be a regular contained directory')
         laneDirectories.set(entry.name, identity)
       } else if (
-        !/^(ui|deterministic)(-summary)?\.(json|md)$/u.test(entry.name) ||
+        !/^(golden|extended|uncredentialed)(-summary)?\.(json|md)$/u.test(entry.name) ||
         !entry.isFile() ||
         entry.isSymbolicLink()
       )
@@ -284,8 +319,12 @@ export async function collectNoCredentialDiagnostics(evidence, output) {
     totalFiles,
     lanes,
   })
+  const lanesToCollect = [
+    ...NO_CREDENTIAL_LANES,
+    ...(laneDirectories.has('uncredentialed') ? ['uncredentialed'] : []),
+  ]
   try {
-    for (const lane of ['ui', 'deterministic']) {
+    for (const lane of lanesToCollect) {
       currentLane = lane
       // oxlint-disable-next-line no-await-in-loop -- The second lane receives only the remaining shared capacity after the first immutable collection.
       const collected = await collectUiDiagnostics(
@@ -339,7 +378,7 @@ function caseInventory(raw, lane, workspace) {
         const local = file.replaceAll('\\', '/')
         const path = local.startsWith('tests/e2e/') ? local : `tests/e2e/${local}`
         if (
-          !/^tests\/e2e\/[a-z\d._-]+\.spec\.ts$/u.test(path) ||
+          !/^tests\/e2e\/(?:golden|extended)\/[a-z\d._-]+\.spec\.ts$/u.test(path) ||
           typeof spec.title !== 'string' ||
           !spec.title.length ||
           spec.title.length > 512 ||
@@ -359,7 +398,7 @@ function caseInventory(raw, lane, workspace) {
   return items
 }
 
-/** The no-credential report is informational; it never replaces the existing result gate. */
+/** Authoritative verdict evaluator for no-credential Golden & Extended E2E lanes. */
 export function evaluateUiReport(
   raw,
   {
@@ -374,7 +413,7 @@ export function evaluateUiReport(
   },
 ) {
   if (
-    !['ui', 'deterministic'].includes(lane) ||
+    !NO_CREDENTIAL_LANES.includes(lane) ||
     !isAbsolute(workspace) ||
     !['completed', 'unavailable', 'deferred'].includes(execution) ||
     !['core', 'full'].includes(scope) ||
@@ -441,12 +480,7 @@ export function evaluateUiReport(
       failureCategory = 'invalid-evidence'
       issues.push('missing-result-or-retries')
     }
-    const applicable = !(
-      lane === 'ui' &&
-      item.path === 'tests/e2e/appearance.spec.ts' &&
-      item.title === 'Windows keeps page Alpha and native controls while Solid remains opaque' &&
-      platform !== 'win32'
-    )
+    const applicable = isNoCredentialCaseApplicable(lane, item.path, item.title, platform)
     if (!applicable && ['not-run', 'skipped'].includes(status)) {
       status = 'not-applicable'
       failureCategory = 'other-platform'
@@ -496,23 +530,32 @@ export function evaluateUiReport(
       'invalid-evidence',
     ].map((status) => [status, cases.filter((item) => item.status === status).length]),
   )
+  const uniqueIssues = [...new Set(issues)]
+  const applicableCases = cases.filter((item) => item.applicable)
+  const gatePassed =
+    execution === 'completed' &&
+    uniqueIssues.length === 0 &&
+    applicableCases.length > 0 &&
+    applicableCases.every((item) => item.status === 'passed')
   return {
     schemaVersion: 1,
     lane,
-    informational: true,
+    gatePassed,
     identity: publicIdentity,
     platform,
     architecture,
     execution,
     scope,
-    issues: [...new Set(issues)],
+    issues: uniqueIssues,
     counts,
     cases,
     diagnosticArtifact: `ui-diagnostics-${platform}-${architecture}`,
     resultGate:
-      scope === 'core'
-        ? 'Extended UI/deterministic regression is outside the required dual-Agent smoke gate. Deferred cases are not passes; source integrity and native checks remain required. This report never grants a passing check.'
-        : 'The existing immutable coverage/result gate remains authoritative. This report never grants a passing check.',
+      execution === 'deferred'
+        ? 'Deferred to an explicit uncredentialed full E2E run; deferred cases never pass a required gate.'
+        : gatePassed
+          ? 'Every discovered applicable case executed once and passed with authentic evidence.'
+          : 'No-credential E2E verdict failed: missing, skipped, failed, timed-out, retried, or unclassified cases block passing.',
   }
 }
 
@@ -526,9 +569,9 @@ const markdownCell = (value) =>
 
 export function uiReportMarkdown(report) {
   const lines = [
-    `# ${report.lane === 'ui' ? 'Electron UI' : 'Deterministic Electron'} E2E`,
+    `# ${report.lane === 'golden' ? 'Golden Electron' : 'Extended Electron'} E2E`,
     '',
-    `Platform: ${report.platform}/${report.architecture}; execution: **${report.execution}**; scope: **${report.scope}**.`,
+    `Platform: ${report.platform}/${report.architecture}; execution: **${report.execution}**; scope: **${report.scope}**; gate: **${report.gatePassed ? 'PASS' : 'FAIL'}**.`,
     report.resultGate,
   ]
   lines.push(reportIdentityMarkdown(report.identity))
@@ -562,6 +605,7 @@ export async function writeUiReports({
   identityPath,
   inventoryPath,
   summary,
+  lanes = [...NO_CREDENTIAL_LANES],
   execution = {},
   scope = 'full',
   platform = process.platform,
@@ -571,6 +615,9 @@ export async function writeUiReports({
 }) {
   if (
     typeof ci !== 'boolean' ||
+    !Array.isArray(lanes) ||
+    lanes.length === 0 ||
+    lanes.some((lane) => !NO_CREDENTIAL_LANES.includes(lane)) ||
     (runAttempt !== undefined && (!Number.isSafeInteger(runAttempt) || runAttempt < 1))
   )
     throw new Error('Invalid report execution identity')
@@ -593,7 +640,7 @@ export async function writeUiReports({
     /* Missing inventory cannot fabricate results. */
   }
   const reports = []
-  for (const lane of ['ui', 'deterministic']) {
+  for (const lane of lanes) {
     let raw = null
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Read and retain each independent native lane even when the other lane failed early.
@@ -642,25 +689,30 @@ export async function main(argv = process.argv.slice(2), source = process.env) {
       source.PACT_CI_DIAGNOSTIC_LANE !== 'uncredentialed'
     )
       throw new Error('UI reports require the explicit no-credential CI lane')
+    const selectedLanes = (source.PACT_NO_CREDENTIAL_LANES ?? 'golden,extended')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
     const reports = await writeUiReports({
       evidence: argv[2],
       workspace: argv[4],
       identityPath: argv[6],
       ci: true,
       inventoryPath: argv[8],
+      lanes: selectedLanes,
       summary: source.GITHUB_STEP_SUMMARY,
       scope: source.PACT_E2E_REPORT_SCOPE ?? 'full',
       runAttempt:
         source.GITHUB_RUN_ATTEMPT === undefined ? undefined : Number(source.GITHUB_RUN_ATTEMPT),
       execution: {
-        ui:
-          source.PACT_UI_EXECUTION_COMPLETED === 'true'
+        golden:
+          source.PACT_GOLDEN_EXECUTION_COMPLETED === 'true'
             ? 'completed'
             : source.PACT_E2E_REPORT_SCOPE === 'core'
               ? 'deferred'
               : 'unavailable',
-        deterministic:
-          source.PACT_DETERMINISTIC_EXECUTION_COMPLETED === 'true'
+        extended:
+          source.PACT_EXTENDED_EXECUTION_COMPLETED === 'true'
             ? 'completed'
             : source.PACT_E2E_REPORT_SCOPE === 'core'
               ? 'deferred'
@@ -678,6 +730,8 @@ export async function main(argv = process.argv.slice(2), source = process.env) {
       throw new Error(
         'Deferred E2E reports require authentic identity and complete discovery inventory',
       )
+    if (source.PACT_E2E_REPORT_SCOPE !== 'core' && reports.some(({ report }) => !report.gatePassed))
+      throw new Error('Required no-credential E2E verdict failed')
     return
   }
   if (

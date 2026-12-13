@@ -69,7 +69,7 @@ await test('preserves the actual Electron target state and bounded screenshot wi
     png = Buffer.from([0x89, 0x50, 0x4e, 0x47])
   await writeFile(join(directory, 'electron-state.json'), state)
   await writeFile(join(directory, 'electron-failure.png'), png)
-  const report = await collectUiDiagnostics(f.source, f.output, { lane: 'deterministic' })
+  const report = await collectUiDiagnostics(f.source, f.output, { lane: 'extended' })
   assert.equal(report.totalBytes, Buffer.byteLength(state) + png.length)
   assert.equal(report.files.length, 2)
   assert.equal(await readFile(join(f.output, 'test-case/electron-state.json'), 'utf8'), state)
@@ -169,28 +169,25 @@ await test('two lanes share the original total byte cap and preserve a completed
   context.after(() => rm(root, { recursive: true, force: true }))
   const evidence = join(root, 'evidence'),
     output = join(root, 'output')
-  await mkdir(join(evidence, 'ui/test-results/first'), { recursive: true })
-  await mkdir(join(evidence, 'deterministic/test-results/second'), { recursive: true })
-  const first = join(evidence, 'ui/test-results/first/trace.zip')
-  const second = join(evidence, 'deterministic/test-results/second/trace.zip')
+  await mkdir(join(evidence, 'golden/test-results/first'), { recursive: true })
+  await mkdir(join(evidence, 'extended/test-results/second'), { recursive: true })
+  const first = join(evidence, 'golden/test-results/first/trace.zip')
+  const second = join(evidence, 'extended/test-results/second/trace.zip')
   await writeFile(first, '')
   await truncate(first, diagnosticLimits.traceBytes)
   await writeFile(second, '')
   await truncate(second, diagnosticLimits.traceBytes)
-  await writeFile(
-    join(evidence, 'deterministic/test-results/second/error-context.md'),
-    'over total cap',
-  )
+  await writeFile(join(evidence, 'extended/test-results/second/error-context.md'), 'over total cap')
   await assert.rejects(collectNoCredentialDiagnostics(evidence, output), /bounded regular file/)
   assert.equal(
-    (await readFile(join(output, 'ui/first/trace.zip'))).length,
+    (await readFile(join(output, 'golden/first/trace.zip'))).length,
     diagnosticLimits.traceBytes,
   )
   const inventory = JSON.parse(await readFile(join(output, 'inventory.json'), 'utf8'))
   assert.equal(inventory.complete, false)
-  assert.equal(inventory.failedLane, 'deterministic')
+  assert.equal(inventory.failedLane, 'extended')
   assert.equal(inventory.totalBytes, diagnosticLimits.traceBytes)
-  assert.equal(inventory.lanes[0].lane, 'ui')
+  assert.equal(inventory.lanes[0].lane, 'golden')
   assert.equal((await readFile(first)).length, diagnosticLimits.traceBytes)
   assert.equal((await readFile(second)).length, diagnosticLimits.traceBytes)
 })
@@ -200,7 +197,7 @@ await test('accepts exactly 32 MiB across two complete traces without truncation
   context.after(() => rm(root, { recursive: true, force: true }))
   const evidence = join(root, 'evidence'),
     output = join(root, 'output')
-  for (const lane of ['ui', 'deterministic']) {
+  for (const lane of ['golden', 'extended']) {
     const directory = join(evidence, lane, 'test-results/only-case')
     // oxlint-disable-next-line no-await-in-loop -- Create both independently scoped explicit no-credential lane roots.
     await mkdir(directory, { recursive: true })
@@ -213,11 +210,34 @@ await test('accepts exactly 32 MiB across two complete traces without truncation
   assert.equal(inventory.complete, true)
   assert.equal(inventory.totalBytes, diagnosticLimits.totalBytes)
   assert.equal(inventory.totalFiles, 2)
-  for (const lane of ['ui', 'deterministic']) {
+  for (const lane of ['golden', 'extended']) {
     // oxlint-disable-next-line no-await-in-loop -- Verify no trace was truncated to satisfy the cross-lane total.
     const trace = await readFile(join(output, lane, 'only-case/trace.zip'))
     assert.equal(trace.length, diagnosticLimits.traceBytes)
   }
+})
+
+await test('aggregation also collects uncredentialed combined lane output within the shared 32 MiB cap', async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'pact-uncredentialed-lane-cap-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const evidence = join(root, 'evidence'),
+    output = join(root, 'output')
+  await mkdir(join(evidence, 'uncredentialed/test-results/only-case'), { recursive: true })
+  await writeFile(
+    join(evidence, 'uncredentialed/test-results/only-case/error-context.md'),
+    'combined lane failure',
+  )
+  const inventory = await collectNoCredentialDiagnostics(evidence, output)
+  assert.equal(inventory.complete, true)
+  assert.equal(inventory.totalFiles, 1)
+  assert.deepEqual(
+    inventory.lanes.map((item) => item.lane),
+    ['golden', 'extended', 'uncredentialed'],
+  )
+  assert.equal(
+    await readFile(join(output, 'uncredentialed/only-case/error-context.md'), 'utf8'),
+    'combined lane failure',
+  )
 })
 
 await test('aggregation refuses real/unknown directories, symlinked lanes and capacity inflation before copying', async (context) => {
@@ -236,7 +256,7 @@ await test('aggregation refuses real/unknown directories, symlinked lanes and ca
   await rm(join(evidence, 'unknown'), { recursive: true })
   const outside = join(root, 'outside')
   await mkdir(outside)
-  await symlink(outside, join(evidence, 'ui'), 'dir')
+  await symlink(outside, join(evidence, 'golden'), 'dir')
   await assert.rejects(collectNoCredentialDiagnostics(evidence, output), /regular contained/)
   await assert.rejects(
     collectUiDiagnostics(join(root, 'test-results'), output, { lane: 'real' }),
@@ -262,11 +282,11 @@ await test('two lanes also share the existing case/path capacity and cannot over
   context.after(() => rm(root, { recursive: true, force: true }))
   const evidence = join(root, 'evidence'),
     output = join(root, 'output')
-  await mkdir(join(evidence, 'ui/test-results'), { recursive: true })
-  await mkdir(join(evidence, 'deterministic/test-results/overflow-case'), { recursive: true })
+  await mkdir(join(evidence, 'golden/test-results'), { recursive: true })
+  await mkdir(join(evidence, 'extended/test-results/overflow-case'), { recursive: true })
   await Promise.all(
     Array.from({ length: diagnosticLimits.cases }, (_, index) =>
-      mkdir(join(evidence, 'ui/test-results', `case-${index}`)),
+      mkdir(join(evidence, 'golden/test-results', `case-${index}`)),
     ),
   )
   await assert.rejects(collectNoCredentialDiagnostics(evidence, output), /case bound/)
@@ -278,12 +298,15 @@ await test('two lanes also share the existing case/path capacity and cannot over
   assert.equal(await readFile(join(output, 'recovery.txt'), 'utf8'), 'retain first collection')
 })
 
-const reportFixture = (lane = 'ui') => ({
+const reportFixture = (lane = 'golden') => ({
   suites: [
     {
       specs: [
         {
-          file: 'native-ui.spec.ts',
+          file:
+            lane === 'golden'
+              ? 'golden/01-launch-and-db-migration.spec.ts'
+              : 'extended/workspace-shell.spec.ts',
           title: 'opens the controlled native window',
           tests: [
             {
@@ -310,7 +333,7 @@ const reportIdentity = {
   ref: 'refs/pull/12/merge',
 }
 const reportOptions = {
-  lane: 'ui',
+  lane: 'golden',
   inventory: reportFixture(),
   workspace: '/workspace/Pact',
   identity: reportIdentity,
@@ -319,7 +342,9 @@ const reportOptions = {
   architecture: 'arm64',
 }
 
-await test('no-credential reports show actual failure status and fixed categories without raw output or attachments', () => {
+await test('no-credential reports compute strict gatePassed and fixed categories without raw output or attachments', () => {
+  const passed = evaluateUiReport(reportFixture(), reportOptions)
+  assert.equal(passed.gatePassed, true)
   const raw = reportFixture(),
     secret = 'synthetic-private-report-output'
   const result = raw.suites[0].specs[0].tests[0]
@@ -331,8 +356,7 @@ await test('no-credential reports show actual failure status and fixed categorie
   })
   raw.config = { secret }
   const report = evaluateUiReport(raw, reportOptions)
-  assert.equal(report.informational, true)
-  assert.equal(Object.hasOwn(report, 'gatePassed'), false)
+  assert.equal(report.gatePassed, false)
   assert.equal(report.cases[0].status, 'timedOut')
   assert.equal(report.cases[0].durationMs, 12)
   assert.equal(report.cases[0].failureCategory, 'case-timeout')
@@ -340,8 +364,9 @@ await test('no-credential reports show actual failure status and fixed categorie
   assert.deepEqual(report.identity, reportIdentity)
 })
 
-await test('missing and cancelled executions retain every discovered case and never invent a passing outcome', () => {
+await test('missing and cancelled executions retain every discovered case and never pass the gate', () => {
   const report = evaluateUiReport(null, { ...reportOptions, execution: 'unavailable' })
+  assert.equal(report.gatePassed, false)
   assert.equal(report.cases.length, 1)
   assert.equal(report.cases[0].status, 'not-run')
   assert(report.issues.includes('runner-or-preparation-failed'))
@@ -349,10 +374,12 @@ await test('missing and cancelled executions retain every discovered case and ne
   assert.equal(report.counts.passed, 0)
   const repeated = reportFixture()
   repeated.suites[0].specs[0].tests[0].results.push({ status: 'passed', duration: 1 })
-  assert(evaluateUiReport(repeated, reportOptions).issues.includes('missing-result-or-retries'))
+  const repeatedReport = evaluateUiReport(repeated, reportOptions)
+  assert.equal(repeatedReport.gatePassed, false)
+  assert(repeatedReport.issues.includes('missing-result-or-retries'))
 })
 
-await test('core CI lists deferred extended cases without inventing passes or requiring their execution', () => {
+await test('core CI lists deferred extended cases without inventing passes or passing the lane gate', () => {
   const report = evaluateUiReport(null, {
     ...reportOptions,
     scope: 'core',
@@ -360,6 +387,7 @@ await test('core CI lists deferred extended cases without inventing passes or re
   })
   assert.deepEqual(report.issues, [])
   assert.equal(report.scope, 'core')
+  assert.equal(report.gatePassed, false)
   assert.equal(report.counts.passed, 0)
   assert.equal(report.counts['not-run'], 1)
   assert.deepEqual(
@@ -371,8 +399,7 @@ await test('core CI lists deferred extended cases without inventing passes or re
     })),
     [{ tier: 'extended', required: false, status: 'not-run', failureCategory: 'deferred' }],
   )
-  assert(uiReportMarkdown(report).includes('Deferred cases are not passes'))
-  assert.equal(Object.hasOwn(report, 'gatePassed'), false)
+  assert(uiReportMarkdown(report).includes('deferred cases never pass'))
 })
 
 await test('deferral cannot excuse invalid identity, discovery, unexpected evidence or an unavailable selected run', () => {
@@ -406,7 +433,7 @@ await test('deferral cannot excuse invalid identity, discovery, unexpected evide
   )
 })
 
-await test('CI core report entry preserves both deferred inventories and rejects absent discovery', async (context) => {
+await test('CI report entry enforces strict gatePassed on full scope and preserves deferred inventories on core scope', async (context) => {
   const root = await mkdtemp(join(tmpdir(), 'pact-ui-deferred-reports-'))
   context.after(() => rm(root, { recursive: true, force: true }))
   const identityPath = join(root, 'identity.json'),
@@ -415,7 +442,7 @@ await test('CI core report entry preserves both deferred inventories and rejects
   await writeFile(
     inventoryPath,
     JSON.stringify({
-      suites: [...reportFixture('ui').suites, ...reportFixture('deterministic').suites],
+      suites: [...reportFixture('golden').suites, ...reportFixture('extended').suites],
     }),
   )
   const source = {
@@ -436,21 +463,47 @@ await test('CI core report entry preserves both deferred inventories and rejects
   ]
   const evidence = join(root, 'valid')
   await main(args(evidence, inventoryPath), source)
-  for (const lane of ['ui', 'deterministic']) {
+  for (const lane of ['golden', 'extended']) {
     // oxlint-disable-next-line no-await-in-loop -- Check the independently persisted lane reports.
     const report = JSON.parse(await readFile(join(evidence, `${lane}-summary.json`), 'utf8'))
     assert.deepEqual(report.issues, [])
     assert.equal(report.execution, 'deferred')
+    assert.equal(report.gatePassed, false)
     assert.equal(report.cases[0].required, false)
     assert.equal(report.cases[0].failureCategory, 'deferred')
   }
+  const passingEvidence = join(root, 'passing-full')
+  await mkdir(passingEvidence)
+  await writeFile(join(passingEvidence, 'golden.json'), JSON.stringify(reportFixture('golden')))
+  await main(args(passingEvidence, inventoryPath), {
+    GITHUB_ACTIONS: 'true',
+    PACT_CI_DIAGNOSTIC_LANE: 'uncredentialed',
+    PACT_NO_CREDENTIAL_LANES: 'golden',
+    PACT_E2E_REPORT_SCOPE: 'full',
+    PACT_GOLDEN_EXECUTION_COMPLETED: 'true',
+  })
+  const failedFullEvidence = join(root, 'failed-full')
+  await mkdir(failedFullEvidence)
+  const failedRaw = reportFixture('golden')
+  failedRaw.suites[0].specs[0].tests[0].results[0].status = 'failed'
+  await writeFile(join(failedFullEvidence, 'golden.json'), JSON.stringify(failedRaw))
+  await assert.rejects(
+    main(args(failedFullEvidence, inventoryPath), {
+      GITHUB_ACTIONS: 'true',
+      PACT_CI_DIAGNOSTIC_LANE: 'uncredentialed',
+      PACT_NO_CREDENTIAL_LANES: 'golden',
+      PACT_E2E_REPORT_SCOPE: 'full',
+      PACT_GOLDEN_EXECUTION_COMPLETED: 'true',
+    }),
+    /verdict failed/,
+  )
   await assert.rejects(
     main(args(join(root, 'invalid'), join(root, 'absent.json')), source),
     /authentic identity and complete discovery/,
   )
   const unexpected = join(root, 'unexpected')
   await mkdir(unexpected)
-  await writeFile(join(unexpected, 'ui.json'), '{invalid')
+  await writeFile(join(unexpected, 'golden.json'), '{invalid')
   await assert.rejects(main(args(unexpected, inventoryPath), source), /unreadable evidence/)
 })
 
@@ -462,6 +515,7 @@ await test('candidate-controlled unknown titles and identity extensions cannot e
     ...reportOptions,
     identity: { ...reportIdentity, extra: secret },
   })
+  assert.equal(report.gatePassed, false)
   assert(report.issues.includes('case-absent-from-discovery-inventory'))
   assert.equal(report.cases[0].status, 'not-run')
   assert.equal(report.cases[1].title, 'Unclassified case 1')
@@ -470,7 +524,7 @@ await test('candidate-controlled unknown titles and identity extensions cannot e
 
 await test('native Windows-only appearance is declared non-applicable on macOS without treating another skip as success', () => {
   const raw = reportFixture()
-  raw.suites[0].specs[0].file = 'appearance.spec.ts'
+  raw.suites[0].specs[0].file = 'golden/15-appearance.spec.ts'
   raw.suites[0].specs[0].title =
     'Windows keeps page Alpha and native controls while Solid remains opaque'
   raw.suites[0].specs[0].tests[0].results[0].status = 'skipped'
@@ -485,6 +539,7 @@ await test('native Windows-only appearance is declared non-applicable on macOS w
   })
   assert.equal(windows.cases[0].status, 'skipped')
   assert.equal(windows.cases[0].required, true)
+  assert.equal(windows.gatePassed, false)
 })
 
 await test('both native lane reports persist even when the second lane did not start, and Actions summary points to reports and diagnostics', async (context) => {
@@ -496,18 +551,18 @@ await test('both native lane reports persist even when the second lane did not s
     summary = join(root, 'summary.md')
   await mkdir(evidence)
   const inventory = {
-    suites: [...reportFixture('ui').suites, ...reportFixture('deterministic').suites],
+    suites: [...reportFixture('golden').suites, ...reportFixture('extended').suites],
   }
   await writeFile(identityPath, JSON.stringify(reportIdentity))
   await writeFile(inventoryPath, JSON.stringify(inventory))
-  await writeFile(join(evidence, 'ui.json'), JSON.stringify(reportFixture()))
+  await writeFile(join(evidence, 'golden.json'), JSON.stringify(reportFixture('golden')))
   const reports = await writeUiReports({
     evidence,
     workspace: root,
     identityPath,
     inventoryPath,
     summary,
-    execution: { ui: 'completed' },
+    execution: { golden: 'completed' },
     platform: 'darwin',
     architecture: 'arm64',
   })
@@ -522,13 +577,15 @@ await test('both native lane reports persist even when the second lane did not s
     /attempt differs/,
   )
   assert.equal(reports.length, 2)
+  assert.equal(reports[0].report.gatePassed, true)
+  assert.equal(reports[1].report.gatePassed, false)
   assert.equal(reports[1].report.cases[0].status, 'not-run')
   const text = await readFile(summary, 'utf8')
-  assert(text.includes('ui-summary.md'))
-  assert(text.includes('deterministic-summary.md'))
+  assert(text.includes('golden-summary.md'))
+  assert(text.includes('extended-summary.md'))
   assert(text.includes('ui-diagnostics-'))
-  assert(text.includes('directory `ui/`'))
-  assert(text.includes('directory `deterministic/`'))
+  assert(text.includes('directory `golden/`'))
+  assert(text.includes('directory `extended/`'))
   assert(text.includes('retained for 14 days'))
   for (const report of reports) {
     assert.equal(
@@ -554,17 +611,17 @@ await test('CI reports use the same native run projection for Stable and Dev and
   await writeFile(
     inventoryPath,
     JSON.stringify({
-      suites: [...reportFixture('ui').suites, ...reportFixture('deterministic').suites],
+      suites: [...reportFixture('golden').suites, ...reportFixture('extended').suites],
     }),
   )
-  await writeFile(join(evidence, 'ui.json'), JSON.stringify(reportFixture()))
+  await writeFile(join(evidence, 'golden.json'), JSON.stringify(reportFixture('golden')))
   const reports = await writeUiReports({
     evidence,
     workspace: root,
     identityPath,
     inventoryPath,
     summary,
-    execution: { ui: 'completed' },
+    execution: { golden: 'completed' },
     platform: 'darwin',
     architecture: 'arm64',
     runAttempt: 2,
@@ -607,6 +664,7 @@ await test('inventory and execution accept absolute case paths from the same che
     inventory,
     workspace: '/workspace/Pact',
   })
+  assert.equal(report.gatePassed, true)
   assert.equal(report.cases[0].status, 'passed')
   assert.equal(report.issues.includes('missing-or-invalid-discovery-inventory'), false)
   assert.equal(report.issues.includes('case-absent-from-discovery-inventory'), false)

@@ -10,424 +10,71 @@ import {
 } from './e2e-report.mjs'
 import { isScriptEntry } from './script-entry.mjs'
 
-// Exact business cases, independent of a candidate's mutable tags or test outcome.
+// Exact physical-truth real CLI business cases, independent of mutable tags or outcomes.
 export const realCases = [
-  ...['codex', 'claude'].map((owner) => ({
-    path: 'tests/e2e/collaboration-result-real.spec.ts',
-    title: `real ${owner} retains an unchanged plan and settles its reply without implementation authority`,
-    tier: 'extended',
-    scenario: 'collaboration',
-  })),
   {
-    path: 'tests/e2e/skill-composer.spec.ts',
+    path: 'tests/e2e/real/01-claude-live-session-and-edits.spec.ts',
     title:
-      'real Skill menu stays outside the Composer, dismisses, and preserves Pact command badges',
-    tier: 'extended',
-    scenario: 'additional-regression',
+      'real Claude persistent session edits files, rejects Undo conflicts, and resumes cold via --resume',
+    tier: 'core',
+    scenario: 'claude-live-edits',
   },
   {
-    path: 'tests/e2e/skill-composer.spec.ts',
-    title: 'real Skill menu keeps Plan at its original click position while native catalogs load',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
+    path: 'tests/e2e/real/02-codex-app-server-and-checkpoint.spec.ts',
     title:
-      'real codex UI archive interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
+      'real Codex app-server edits via apply_patch, records Git checkpoints with Undo, and resumes cold via thread/resume',
+    tier: 'core',
+    scenario: 'codex-live-checkpoints',
   },
   {
-    path: 'tests/e2e/real-stop.spec.ts',
+    path: 'tests/e2e/real/03-permissions-and-physical-stop.spec.ts',
     title:
-      'real claude UI archive interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
+      'real ask permission executes its approved command once and does not grant a new Session',
+    tier: 'core',
+    scenario: 'permissions',
   },
   {
-    path: 'tests/e2e/anchored-comments.spec.ts',
-    title: 'persists a Message Comment draft and restores its Composer chip after restart',
-    tier: 'extended',
-    scenario: 'comment-variants',
-  },
-  {
-    path: 'tests/e2e/anchored-comments.spec.ts',
+    path: 'tests/e2e/real/03-permissions-and-physical-stop.spec.ts',
     title:
-      'preserves an eleven-Comment draft bundle across restart without the retired ten-item limit',
-    tier: 'extended',
-    scenario: 'comment-variants',
+      'real UI Stop physically terminates a delayed foreground shell command before its file write lands on disk',
+    tier: 'core',
+    scenario: 'physical-stop',
   },
   {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'previews and persists global Appearance settings across a real restart',
-    tier: 'extended',
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'restores the last committed appearance when a save fails',
-    tier: 'extended',
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'macOS page Alpha follows transparency strength while Solid stays opaque',
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/collaboration-result-real.spec.ts',
-    title: 'real codex submits a required plan in its first authorized root Turn @real',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/collaboration-result-real.spec.ts',
-    title: 'real claude submits a required plan in its first authorized root Turn @real',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/conversation-history-performance.spec.ts',
-    title: 'opens a 10,000-Message Session through bounded pages and keeps large bodies bounded',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/conversation-history-performance.spec.ts',
+    path: 'tests/e2e/real/04-role-delegation.spec.ts',
     title:
-      'Comment navigation mounts the exact offscreen source and preserves its selection while scrolling',
+      'real Claude Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
     tier: 'extended',
-    scenario: 'performance',
+    scenario: 'role-delegation',
   },
   {
-    path: 'tests/e2e/conversation-visibility.spec.ts',
-    title: 'read Retry never resends and hidden detail cancellation permits another expansion',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/default-session-settings.spec.ts',
-    title: 'saves first-use defaults and reopens the singleton from Settings',
-    tier: 'extended',
-    scenario: 'first-use',
-  },
-  {
-    path: 'tests/e2e/project-catalog.spec.ts',
-    title: 'adds, restores, collapses, archives, and re-adds a local Project',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/project-file-performance.spec.ts',
-    title: 'keeps maximum-size plain files complete while mounting only viewport code rows',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/project-file-performance.spec.ts',
+    path: 'tests/e2e/real/04-role-delegation.spec.ts',
     title:
-      'recreates JSON language service across TypeScript and releases Workers after repeated views',
+      'real Codex Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
     tier: 'extended',
-    scenario: 'performance',
+    scenario: 'role-delegation',
   },
   {
-    path: 'tests/e2e/project-file-performance.spec.ts',
-    title: 'applies the same Comment quote limit to LF-normalized CRLF files',
+    path: 'tests/e2e/real/05-multimodal-image-input.spec.ts',
+    title:
+      'real Codex and Claude read the exact six-digit code that exists only in attached image pixels',
     tier: 'extended',
-    scenario: 'performance',
+    scenario: 'image-input',
   },
   {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real explicit Claude request after peer failure never reruns Codex',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real large text exceeds the old Composer ceiling and preserves original Comments',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real background model failure remains attached to its Session Run',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real Fork refuses a source without peer Native history',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-environment.spec.ts',
+    path: 'tests/e2e/real/06-cli-probe-and-auth-loss.spec.ts',
     title: 'real CLIs report independent readiness and first-use gating',
     tier: 'extended',
     scenario: 'first-use',
   },
   {
-    path: 'tests/e2e/real-environment.spec.ts',
-    title: 'real configuration loss offers configuration recovery',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-environment.spec.ts',
-    title: 'real configuration loss keeps existing work readable',
+    path: 'tests/e2e/real/06-cli-probe-and-auth-loss.spec.ts',
+    title: 'real configuration loss offers recovery and keeps existing work readable',
     tier: 'extended',
     scenario: 'recovery',
   },
   {
-    path: 'tests/e2e/real-image-input.spec.ts',
-    title: 'real @all Agents read the same code that exists only in attached image pixels',
-    tier: 'extended',
-    scenario: 'image-input',
-  },
-  {
-    path: 'tests/e2e/real-initialization.spec.ts',
-    title:
-      'real unconfirmed Fork keeps the committed child locked and resumes the same candidate once after restart',
-    tier: 'extended',
-    scenario: 'candidate-recovery-variants',
-  },
-  {
-    path: 'tests/e2e/real-initialization.spec.ts',
-    title:
-      'real unconfirmed rebuild checks its actual candidate before one confirmed replacement and never replays',
-    tier: 'extended',
-    scenario: 'candidate-recovery-variants',
-  },
-  {
-    path: 'tests/e2e/real-input-return.spec.ts',
-    title: 'real occupied writer returns frozen Codex input and Comments; new draft empty',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-input-return.spec.ts',
-    title: 'real occupied writer returns frozen Codex input and Comments; new draft preserved',
-    tier: 'extended',
-    scenario: 'draft-integrity',
-  },
-  {
-    path: 'tests/e2e/real-inspection-fault.spec.ts',
-    title: 'real silent Retry reads actual evidence without authorizing generation',
-    tier: 'extended',
-    scenario: 'inspection-fault-variants',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real lost ACK recovers the actual completed result without resend; warm inspection',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real lost ACK recovers the actual completed result without resend; cold inspection',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real absence and empty interruption never authorize replay or old-task rebuild',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real completion releases the Composer while Native title evidence is delayed',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title:
-      'real graceful quit preserves interrupted text through a new explicit request and cold restart',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title: 'real @all completes each Agent once and keeps ordered distinct response rows',
-    tier: 'core',
-    scenario: 'routing',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title: 'real Claude follow-ups do not rerun Codex and both peer answers reach its next task',
-    tier: 'extended',
-    scenario: 'continuation',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title:
-      'real Native first title accepts an IPC rename and cold resume preserves title and identity',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real eight active Sessions reject a ninth without accepting input',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real sequential Sessions bound Adapter retention',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real inactive Session streaming retains completion, unread and Selection',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-permissions.spec.ts',
-    title: 'real once permission executes its actual command and does not grant a new Session',
-    tier: 'extended',
-    scenario: 'permissions',
-  },
-  {
-    path: 'tests/e2e/real-permissions.spec.ts',
-    title: 'real session permission executes its actual command and does not grant a new Session',
-    tier: 'extended',
-    scenario: 'permissions',
-  },
-  {
-    path: 'tests/e2e/real-recovery.spec.ts',
-    title:
-      'real Fork preserves both Native histories and the source draft through cold initialization without a Model task',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-recovery.spec.ts',
-    title:
-      'real Retry inspection of a moved Native record keeps the draft read-only and rebuilds once without replay',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-routing.spec.ts',
-    title:
-      'real @all preserves distinct ordered rows while the second Agent waits for actual permission',
-    tier: 'extended',
-    scenario: 'routing',
-  },
-  {
-    path: 'tests/e2e/real-settings.spec.ts',
-    title:
-      'real defaults and Session overrides preserve frozen native settings, next-task routing and cold copies',
-    tier: 'extended',
-    scenario: 'settings',
-  },
-  {
-    path: 'tests/e2e/real-source-read.spec.ts',
-    title: 'real source-read refusal remains distinct and accepts no input',
-    tier: 'extended',
-    scenario: 'source-integrity',
-  },
-  {
-    path: 'tests/e2e/real-startup.spec.ts',
-    title: 'real Session startup closes its native catalog processes without a Model Turn',
-    tier: 'extended',
-    scenario: 'first-use',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop preserves received text and unsent input before one explicit continuation; @all never starts its secondary',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop preserves received text and unsent input before one explicit continuation',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop retires an unanswered native permission without executing its command',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop retires an unanswered native permission without executing its command',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title:
-      'real Claude edits preserve native versions and whole-card Undo rejects conflicts without partial writes',
-    tier: 'extended',
-    scenario: 'changes',
-  },
-  {
-    path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title: 'real Codex edits record Git checkpoints with Before/After previews and reversible Undo',
-    tier: 'extended',
-    scenario: 'changes',
-  },
-  {
-    path: 'tests/e2e/session-catalog-performance.spec.ts',
-    title: 'loads five Sessions at a time and preserves activity and unread state after restart',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/session-catalog-performance.spec.ts',
-    title: 'bounds Project DOM and preserves keyboard focus after scrolling a large Catalog',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/session-workspace.spec.ts',
-    title: 'keeps Project context while creating, reopening, archiving, and restoring a Session',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/role-delegation-real.spec.ts',
-    title:
-      'real Claude Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/role-delegation-real.spec.ts',
-    title:
-      'real Codex Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',
     tier: 'extended',
@@ -435,7 +82,7 @@ export const realCases = [
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary codex plans and reviews code while Secondary agy reviews plan, implements under ask permissions, and cold session/load replay produces zero ghost edits',
     tier: 'extended',
@@ -443,7 +90,7 @@ export const realCases = [
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy Lead delegates read-only @advisor and writable @worker via delegate_role to Secondary codex',
     tier: 'extended',
@@ -451,7 +98,7 @@ export const realCases = [
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Lead agy completes prompt, cold SQLite trajectory verification, and Fork in isolated HOME',
     tier: 'extended',
@@ -459,7 +106,7 @@ export const realCases = [
     scenario: 'recovery',
   },
   {
-    path: 'tests/e2e/agy-collaboration-real.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real tri-agent collaboration coordinates Read-only agy Lead, claude @advisor, and codex @coder from /plan to code review',
     tier: 'extended',

@@ -738,7 +738,7 @@ await test(
     )
     await assert.rejects(
       main({
-        lane: 'ui',
+        lane: 'golden',
         runJob: async () => {
           throw new Error(syntheticSecret)
         },
@@ -811,19 +811,23 @@ await test('lane routing keeps one build, strict admission, integrity and a shar
     'exec',
     'playwright',
     'test',
-    '--project=ui',
+    '--project=golden',
+    '--project=extended',
     '--project=real',
-    '--project=deterministic',
     '--grep',
     'selected case',
   ])
 })
 
-await test('UI and deterministic lanes skip credential files while project overrides stay forbidden', async () => {
-  for (const lane of ['ui', 'deterministic']) {
+await test('golden, extended and uncredentialed lanes skip credential files while project overrides stay forbidden', async () => {
+  for (const [lane, expectedProjects] of [
+    ['golden', ['--project=golden']],
+    ['extended', ['--project=extended']],
+    ['uncredentialed', ['--project=golden', '--project=extended']],
+  ]) {
     const calls = []
     assert.equal(
-      // oxlint-disable-next-line eslint/no-await-in-loop -- These two independent DI-only cases must not read the user's configuration.
+      // oxlint-disable-next-line eslint/no-await-in-loop -- These independent DI-only cases must not read the user's configuration.
       await main({
         lane,
         loadConfiguration: async () => {
@@ -836,12 +840,12 @@ await test('UI and deterministic lanes skip credential files while project overr
       }),
       0,
     )
-    assert.deepEqual(calls[1], ['exec', 'playwright', 'test', `--project=${lane}`])
+    assert.deepEqual(calls[1], ['exec', 'playwright', 'test'].concat(expectedProjects))
   }
   await assert.rejects(
     main({
       lane: 'all',
-      forwarded: ['--project=ui'],
+      forwarded: ['--project=golden'],
       loadConfiguration: async () => {
         throw new Error('Must not load')
       },

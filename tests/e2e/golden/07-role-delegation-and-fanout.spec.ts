@@ -1,0 +1,511 @@
+import { expect, type ElectronApplication, type Page } from '@playwright/test'
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+
+import {
+  COLLABORATION_PROTOCOL,
+  DEFAULT_COLLABORATION_LIMITS,
+  defaultBuiltInAdvisorRole,
+} from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import { quitPact } from '../native-quit.js'
+import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
+import { createRuntimeFixture, test } from '../runtime-fixture.js'
+
+const execFileAsync = promisify(execFile)
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+
+async function initGitCommit(directory: string): Promise<void> {
+  await writeFile(join(directory, 'README.md'), '# Delegation fixture\n', 'utf8')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Pact Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@pact.invalid',
+    GIT_COMMITTER_NAME: 'Pact Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@pact.invalid',
+  }
+  await execFileAsync('git', ['add', 'README.md'], { cwd: directory, env: gitEnv })
+  await execFileAsync('git', ['commit', '-q', '-m', 'Initial commit'], {
+    cwd: directory,
+    env: gitEnv,
+  })
+}
+
+async function sendPrompt(page: Page, content: string): Promise<void> {
+  const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+  await expect(composer).toBeVisible({ timeout: 30_000 })
+  await expect(composer).toBeEnabled({ timeout: 30_000 })
+  await composer.fill(content)
+  await composer.press('Enter')
+}
+
+test('parallel read-only fan-out renders ParallelFanoutCard, supports queued Skip and SpecialistDetailPanel inspection, and resets panel on session switch', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const gitDir = await fixture.createProjectDirectory('delegation-fanout', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const fanoutSessionId = randomUUID()
+  const otherSessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const extraReadOnlyRoles = ['perf', 'security', 'triage', 'qa', 'docs', 'ux', 'infra'].map(
+    (slug, idx) => ({
+      id: randomUUID(),
+      slug,
+      isBuiltin: false,
+      displayName: slug.toUpperCase(),
+      specialty: `Read-only ${slug} specialist`,
+      capability: 'read_only' as const,
+      agentId: 'claude' as const,
+      model: null,
+      effort: null,
+      speed: 'native' as const,
+      instructions: '',
+      writeScope: [] as string[],
+      position: idx + 1,
+    }),
+  )
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Fanout Project',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: fanoutSessionId, projectId, title: 'Parallel Fanout Session', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude'), ...extraReadOnlyRoles],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+    db.sessionRepository.create(
+      { id: otherSessionId, projectId, title: 'Secondary Session', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Parallel Fanout Session', exact: true }).click()
+
+    // Fan out 8 read-only roles in one turn (exceeds per-session concurrency 6 -> 6 run, 2 queue).
+    await sendPrompt(
+      page,
+      '[fanout:advisor,perf,security,triage,qa,docs,ux,infra|Audit module delay:1500]',
+    )
+
+    const fanoutCard = page.locator('[data-pact-fanout-card]').first()
+    await expect(fanoutCard).toBeVisible({ timeout: 45_000 })
+
+    // While running, at least one queued row should expose Skip (skip_queued CAS); click it if visible.
+    const skipBtn = fanoutCard.locator('[data-pact-fanout-skip]').first()
+    const sawSkip = await skipBtn.isVisible({ timeout: 10_000 }).catch(() => false)
+    if (sawSkip) {
+      await skipBtn.click()
+    }
+
+    // Wait for the fan-out batch to settle and Lead to synthesize.
+    await expect(fanoutCard).toHaveAttribute('data-pact-fanout-state', 'settled', {
+      timeout: 60_000,
+    })
+    await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
+      'Lead synthesized fanout (8):',
+      { timeout: 45_000 },
+    )
+
+    // Clicking a specialist row opens SpecialistDetailPanel on the right (expand card first if auto-collapsed).
+    const expandBtn = fanoutCard.getByRole('button', { name: 'Details', exact: true })
+    if (await expandBtn.isVisible().catch(() => false)) {
+      await expandBtn.click()
+    }
+    const firstRowButton = fanoutCard.locator('[data-pact-fanout-row] button').first()
+    await firstRowButton.click()
+    await expect(page.locator('[data-pact-specialist-panel]')).toBeVisible()
+
+    // Switching to another session and back must keep SpecialistDetailPanel closed (no ghost reopen).
+    await page.getByRole('button', { name: 'Secondary Session', exact: true }).click()
+    await expect(page.locator('[data-pact-specialist-panel]')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Parallel Fanout Session', exact: true }).click()
+    await expect(page.locator('[data-pact-specialist-panel]')).toHaveCount(0)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('Lead delegates read-only consultations through 1-20 auto-dispatch, 20/20 limit Proposal Bar cold restart, Skip, and No-limit override', async () => {
+  test.setTimeout(240_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const directory = await fixture.createProjectDirectory('delegation-readonly', true)
+  await initGitCommit(directory)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Delegation ReadOnly',
+      directoryPath: directory,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Read-only Delegation', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+  } finally {
+    db.close()
+  }
+
+  let app = await fixture.launch()
+  try {
+    let page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Read-only Delegation', exact: true }).click()
+
+    await sendPrompt(page, '[delegate:advisor|chain:21|Check architecture invariants]')
+    const limitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
+    await expect(limitBar).toBeVisible({ timeout: 90_000 })
+    await expect(limitBar).toContainText('20 read-only consultations reached')
+    expect((await fixture.readClaudeFacts()).count).toBe(20)
+
+    await limitBar.getByRole('button', { name: 'Skip', exact: true }).click()
+    await expect(limitBar).toHaveCount(0, { timeout: 30_000 })
+    await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
+      'Lead finished directly after @advisor was declined (21/21).',
+      { timeout: 30_000 },
+    )
+    expect((await fixture.readClaudeFacts()).count).toBe(20)
+
+    // Cold restart while limit_read_only is pending cancels unstarted prompt cleanly.
+    await sendPrompt(page, '[delegate:advisor|chain:21|Cold restart guard]')
+    await expect(page.locator('[data-pact-delegation-bar="limit_read_only"]')).toBeVisible({
+      timeout: 90_000,
+    })
+    expect((await fixture.readClaudeFacts()).count).toBe(40)
+
+    await quitPact(app)
+    app = await fixture.launch()
+    page = await app.firstWindow()
+    await page.locator(`[data-session-menu="${sessionId}"] button[data-nav-primary]`).click()
+    await expect(page.getByRole('combobox', { name: 'Message', exact: true })).toBeEnabled({
+      timeout: 30_000,
+    })
+    await expect(page.locator('[data-pact-delegation-bar]')).toHaveCount(0)
+    expect((await fixture.readClaudeFacts()).count).toBe(40)
+
+    // No-limit override completes #21 cleanly.
+    await sendPrompt(page, '[delegate:advisor|chain:21|Deep audit]')
+    const secondLimitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
+    await expect(secondLimitBar).toBeVisible({ timeout: 90_000 })
+    await secondLimitBar
+      .getByRole('button', { name: 'No limit in this session', exact: true })
+      .click()
+    await expect(secondLimitBar).toHaveCount(0, { timeout: 30_000 })
+    await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
+      'Lead synthesized @advisor (21/21): Specialist @advisor report [chain:21|step:21|Deep audit]',
+      { timeout: 45_000 },
+    )
+
+    const readonly = ReadonlyFixtureDatabase.open(fixture)
+    try {
+      const delegations = readonly.drizzle.query.roleDelegations
+        .findMany({ where: (fields, { eq }) => eq(fields.sessionId, sessionId) })
+        .sync()
+      expect(delegations.filter((row) => row.status === 'completed')).toHaveLength(61)
+      expect(delegations.filter((row) => row.status === 'declined')).toHaveLength(1)
+      expect(delegations.filter((row) => row.status === 'cancelled')).toHaveLength(1)
+    } finally {
+      readonly.close()
+    }
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('writable role edits enforce Git session approval, 6/6 limit, non-Git Undo honesty, and Lead Read-only zero-writer guard', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const gitDir = await fixture.createProjectDirectory('delegation-git', true)
+  await initGitCommit(gitDir)
+  const nonGitDir = await fixture.createProjectDirectory('delegation-nongit', false)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const gitProjectId = randomUUID()
+  const gitSessionId = randomUUID()
+  const nonGitProjectId = randomUUID()
+  const nonGitSessionId = randomUUID()
+  const planSessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const workerRole = {
+    id: randomUUID(),
+    slug: 'worker',
+    isBuiltin: false,
+    displayName: 'Worker',
+    specialty: 'Persistent Codex worker role',
+    capability: 'write' as const,
+    agentId: 'codex' as const,
+    model: null,
+    effort: null,
+    instructions: '',
+    writeScope: ['*'],
+    position: 1,
+  }
+  try {
+    db.projectCatalogRepository.add({
+      id: gitProjectId,
+      name: 'Delegation Git',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: gitSessionId, projectId: gitProjectId, title: 'Git Delegation', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    db.sessionRepository.create(
+      { id: planSessionId, projectId: gitProjectId, title: 'Read-only Plan Guard', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    db.projectCatalogRepository.add({
+      id: nonGitProjectId,
+      name: 'Delegation NonGit',
+      directoryPath: nonGitDir,
+      kind: 'directory',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: nonGitSessionId, projectId: nonGitProjectId, title: 'NonGit Delegation', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex'), workerRole],
+      },
+    )
+
+    // Seed approved Plan v1 so we verify Lead Read-only zero-writer guard on Implement plan.
+    const taskId = randomUUID()
+    const planMsgId = randomUUID()
+    const planRun = db.conversationRepository.beginRun({
+      sessionId: planSessionId,
+      clientMessageId: planMsgId,
+      content: '/plan Add helper utility',
+      agentId: 'claude',
+      roleId: 'lead',
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      collaboration: {
+        protocol: COLLABORATION_PROTOCOL,
+        id: taskId,
+        sessionId: planSessionId,
+        kind: 'plan',
+        revision: 0,
+        owner: 'claude',
+        reviewer: 'codex',
+        reviewerRoleId: 'builtin:advisor',
+        reviewerRoleSlug: 'advisor',
+        reviewerRoleDisplayName: 'Chief Advisor',
+        task: 'Add helper utility',
+        taskMessageId: planMsgId,
+        stage: 'plan',
+        actor: 'claude',
+        status: 'running',
+        automation: 'active',
+        openMode: false,
+        planAuthor: 'claude',
+        runId: planMsgId,
+        inputSequence: 0,
+        handledInputSequence: 0,
+        planVersion: 0,
+        discussionRounds: 0,
+        reviewCycles: 0,
+        repairAttempts: 0,
+      },
+    })
+    db.conversationRepository.recordWorkflowPlan(planRun.run.id, {
+      nativeId: 'plan-ro-e2e',
+      text: '# Plan v1\n\n1. Create lead-ro-edit.txt via @coder.',
+    })
+    const finishSeed = (runId: string, agentId: 'claude' | 'codex', text: string) => {
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'session.started',
+        agentId,
+        nativeSessionId: `seed-${agentId}`,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'turn.started',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'text.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outputId: `out-${runId.slice(0, 8)}`,
+        text,
+      })
+      db.conversationRepository.applyEvent(planSessionId, runId, {
+        type: 'turn.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outcome: 'completed',
+      })
+      db.conversationRepository.recordNativeEffects(runId, 'settled')
+    }
+    finishSeed(planRun.run.id, 'claude', 'Drafted Plan v1.')
+    db.conversationRepository.finishCollaboration(planRun.run.id, true)
+    const afterPlan = db.conversationRepository.collaboration(planSessionId)!
+    const reviewMsgId = randomUUID()
+    const prepReview = db.conversationRepository.prepareCollaborationAction(
+      {
+        sessionId: planSessionId,
+        taskId: afterPlan.id,
+        revision: afterPlan.revision,
+        clientMessageId: reviewMsgId,
+        action: 'review_plan',
+      },
+      DEFAULT_COLLABORATION_LIMITS,
+    )
+    const reviewRun = db.conversationRepository.beginRun({
+      sessionId: planSessionId,
+      clientMessageId: reviewMsgId,
+      content: 'Review Plan v1.',
+      agentId: 'codex',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      roleDisplayName: 'Chief Advisor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 1,
+      collaboration: prepReview.next!,
+      expectedCollaborationRevision: afterPlan.revision,
+      collaborationActionReceiptId: prepReview.receipt.id,
+    })
+    db.conversationRepository.recordWorkflowReview(reviewRun.run.id, { verdict: 'accepted' })
+    finishSeed(reviewRun.run.id, 'codex', 'Approved Plan v1.')
+    db.conversationRepository.finishCollaboration(reviewRun.run.id, true)
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+
+    // 1. Add writable @worker in Session Settings and verify Git approval + 6/6 limit override.
+    await page.getByRole('button', { name: 'Git Delegation', exact: true }).click()
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await page.getByRole('button', { name: 'Add role', exact: true }).click()
+    await page.getByLabel('Display name').fill('Worker')
+    await page.getByLabel('@slug').fill('worker')
+    await page.getByLabel('Specialty').fill('Persistent Codex worker')
+    await page.getByRole('button', { name: 'Can edit files', exact: true }).click()
+    await page.getByLabel('Role Agent CLI').selectOption('codex')
+    await page.getByRole('button', { name: 'Save role', exact: true }).click()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+    await sendPrompt(page, '[delegate:worker|chain:7|write_file:worker-out.txt]')
+    const writeGitBar = page.locator('[data-pact-delegation-bar="write_git"]')
+    await expect(writeGitBar).toBeVisible({ timeout: 45_000 })
+    await writeGitBar.getByRole('button', { name: 'Allow @worker in session', exact: true }).click()
+
+    const limitWriteBar = page.locator('[data-pact-delegation-bar="limit_write"]')
+    await expect(limitWriteBar).toBeVisible({ timeout: 60_000 })
+    await limitWriteBar
+      .getByRole('button', { name: 'No limit in this session', exact: true })
+      .click()
+    await expect(page.locator('article[data-pact-speaker="claude"]').last()).toContainText(
+      'Lead synthesized @worker (7/7): Specialist @worker wrote worker-out.txt [chain:7|step:7|write_file:worker-out.txt].',
+      { timeout: 45_000 },
+    )
+    expect(await readFile(join(gitDir, 'worker-out.txt'), 'utf8')).toBe(
+      'delegated:worker:chain:7|step:7|write_file:worker-out.txt\n',
+    )
+
+    // 2. Non-Git repo shows write_non_git without session auto-approve.
+    await page.getByRole('button', { name: 'NonGit Delegation', exact: true }).click()
+    await sendPrompt(page, '[delegate:worker|chain:1|write_file:nongit.txt]')
+    const nonGitBar = page.locator('[data-pact-delegation-bar="write_non_git"]')
+    await expect(nonGitBar).toBeVisible({ timeout: 45_000 })
+    await expect(
+      nonGitBar.getByRole('button', { name: 'Allow @worker in session', exact: true }),
+    ).toHaveCount(0)
+    await nonGitBar.getByRole('button', { name: 'Allow once without Undo', exact: true }).click()
+    await expect(page.locator('article[data-pact-speaker="claude"]').last()).toContainText(
+      'Lead synthesized @worker (1/1): Specialist @worker wrote nongit.txt [chain:1|step:1|write_file:nongit.txt].',
+      { timeout: 45_000 },
+    )
+
+    // 3. Lead Read-only coordinator enforces zero-writer Implement plan guard until writable role is added.
+    await page.getByRole('button', { name: 'Read-only Plan Guard', exact: true }).click()
+    await page.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await page.getByRole('button', { name: 'Read-only', exact: true }).click()
+    await expect(page.locator('[data-pact-lead-readonly-hint]')).toBeVisible()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await expect(page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+    await page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+    await expect(page.locator('[data-pact-lead-readonly-trigger]')).toBeVisible()
+    await expect(page.locator('[data-pact-zero-writer-notice]')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Implement plan', exact: true })).toBeDisabled()
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

@@ -5,10 +5,13 @@ import { registerHooks } from 'node:module'
 // transform cache is keyed by filename across import/require, so Desktop's CJS
 // imports can otherwise reuse ESM text incorrectly labelled as CommonJS. Keep
 // this exact workspace package in its declared format; do not replace its code.
-const contractsSource = new URL('./packages/contracts/src/', import.meta.url).href
+const esmWorkspaceSources = [
+  new URL('./packages/contracts/src/', import.meta.url).href,
+  new URL('./packages/remote-relay/src/', import.meta.url).href,
+]
 registerHooks({
   load(url, context, nextLoad) {
-    if (url.startsWith(contractsSource) && url.endsWith('.ts'))
+    if (esmWorkspaceSources.some((prefix) => url.startsWith(prefix)) && url.endsWith('.ts'))
       return nextLoad(url, {
         ...context,
         format: 'module',
@@ -32,9 +35,13 @@ export default defineConfig({
   reporter: [['list']],
   timeout: 120_000,
   projects: [
-    { name: 'ui', grep: /@ui\b/u, use: { trace: 'retain-on-failure' } },
+    { name: 'golden', testMatch: 'golden/**/*.spec.ts', use: { trace: 'retain-on-failure' } },
+    { name: 'extended', testMatch: 'extended/**/*.spec.ts', use: { trace: 'retain-on-failure' } },
     // Secrets stay in private configuration files; do not export raw provider traces.
-    { name: 'real', grep: /@real\b/u, use: { trace: 'off', screenshot: 'off', video: 'off' } },
-    { name: 'deterministic', grep: /@deterministic\b/u, use: { trace: 'retain-on-failure' } },
+    {
+      name: 'real',
+      testMatch: 'real/**/*.spec.ts',
+      use: { trace: 'off', screenshot: 'off', video: 'off' },
+    },
   ],
 })

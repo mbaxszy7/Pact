@@ -248,23 +248,27 @@ void test('lane output is private and independent while local execution without 
   const directory = await mkdtemp(join(tmpdir(), 'pact-ci-lane-output-'))
   try {
     const env = { CI: 'true' }
-    assert.deepEqual(await evidenceEnvironment('ui', env, {}), { env, forwarded: [] })
-    const ui = await evidenceEnvironment('ui', env, { PACT_CI_EVIDENCE_DIR: directory })
-    const deterministic = await evidenceEnvironment('deterministic', env, {
+    assert.deepEqual(await evidenceEnvironment('golden', env, {}), { env, forwarded: [] })
+    const golden = await evidenceEnvironment('golden', env, { PACT_CI_EVIDENCE_DIR: directory })
+    const extended = await evidenceEnvironment('extended', env, {
       PACT_CI_EVIDENCE_DIR: directory,
     })
-    assert.equal(ui.env.PACT_E2E_OUTPUT_DIR, join(directory, 'ui/test-results'))
+    const uncredentialed = await evidenceEnvironment('uncredentialed', env, {
+      PACT_CI_EVIDENCE_DIR: directory,
+    })
+    assert.equal(golden.env.PACT_E2E_OUTPUT_DIR, join(directory, 'golden/test-results'))
+    assert.equal(extended.env.PACT_E2E_OUTPUT_DIR, join(directory, 'extended/test-results'))
     assert.equal(
-      deterministic.env.PACT_E2E_OUTPUT_DIR,
-      join(directory, 'deterministic/test-results'),
+      uncredentialed.env.PACT_E2E_OUTPUT_DIR,
+      join(directory, 'uncredentialed/test-results'),
     )
-    assert.notEqual(ui.env.PACT_E2E_OUTPUT_DIR, deterministic.env.PACT_E2E_OUTPUT_DIR)
-    await writeFile(join(directory, 'ui/recovery.txt'), 'retain incomplete lane')
-    await assert.rejects(evidenceEnvironment('ui', env, { PACT_CI_EVIDENCE_DIR: directory }), {
+    assert.notEqual(golden.env.PACT_E2E_OUTPUT_DIR, extended.env.PACT_E2E_OUTPUT_DIR)
+    await writeFile(join(directory, 'golden/recovery.txt'), 'retain incomplete lane')
+    await assert.rejects(evidenceEnvironment('golden', env, { PACT_CI_EVIDENCE_DIR: directory }), {
       code: 'EEXIST',
     })
     assert.equal(
-      await readFile(join(directory, 'ui/recovery.txt'), 'utf8'),
+      await readFile(join(directory, 'golden/recovery.txt'), 'utf8'),
       'retain incomplete lane',
     )
     await assert.rejects(
@@ -284,44 +288,44 @@ void test('two genuinely failed Playwright invocations preserve the first lane c
     const config = join(root, 'playwright.config.mjs')
     await writeFile(
       config,
-      `export default {testDir:'.',testMatch:'lanes.spec.mjs',outputDir:process.env.PACT_E2E_OUTPUT_DIR,retries:0,workers:1,projects:[{name:'ui',grep:/@ui\\b/},{name:'deterministic',grep:/@deterministic\\b/}]};\n`,
+      `export default {testDir:'.',testMatch:'lanes.spec.mjs',outputDir:process.env.PACT_E2E_OUTPUT_DIR,retries:0,workers:1,projects:[{name:'golden',grep:/@golden\\b/},{name:'extended',grep:/@extended\\b/}]};\n`,
     )
     await writeFile(
       join(root, 'lanes.spec.mjs'),
       `import {test,expect} from ${JSON.stringify(import.meta.resolve('@playwright/test'))};
 import {writeFile} from 'node:fs/promises';
-for(const lane of ['ui','deterministic']) test('synthetic '+lane+' failure',{tag:'@'+lane},async({},info)=>{
-await writeFile(info.outputPath('trace.zip'),Buffer.from([0x50,0x4b,lane==='ui'?1:2]));
+for(const lane of ['golden','extended']) test('synthetic '+lane+' failure',{tag:'@'+lane},async({},info)=>{
+await writeFile(info.outputPath('trace.zip'),Buffer.from([0x50,0x4b,lane==='golden'?1:2]));
 expect(1).toBe(2);
 });\n`,
     )
     const execute = promisify(execFile),
       cli = fileURLToPath(import.meta.resolve('@playwright/test/cli'))
     const env = ciEnvironment({ ...process.env, CI: 'true' })
-    const ui = await evidenceEnvironment('ui', env, { PACT_CI_EVIDENCE_DIR: evidence })
+    const golden = await evidenceEnvironment('golden', env, { PACT_CI_EVIDENCE_DIR: evidence })
     await assert.rejects(
       execute(
         process.execPath,
-        [cli, 'test', '--config', config, '--project=ui', ...ui.forwarded],
-        { cwd: root, env: ui.env, timeout: 20000, maxBuffer: 128 * 1024 },
+        [cli, 'test', '--config', config, '--project=golden', ...golden.forwarded],
+        { cwd: root, env: golden.env, timeout: 20000, maxBuffer: 128 * 1024 },
       ),
       { code: 1 },
     )
-    const cases = (await readdir(ui.env.PACT_E2E_OUTPUT_DIR, { withFileTypes: true })).filter(
+    const cases = (await readdir(golden.env.PACT_E2E_OUTPUT_DIR, { withFileTypes: true })).filter(
       (entry) => entry.isDirectory(),
     )
     assert.equal(cases.length, 1)
-    const firstContext = join(ui.env.PACT_E2E_OUTPUT_DIR, cases[0].name, 'error-context.md')
+    const firstContext = join(golden.env.PACT_E2E_OUTPUT_DIR, cases[0].name, 'error-context.md')
     const firstText = await readFile(firstContext, 'utf8')
-    assert.match(firstText, /synthetic ui failure/u)
-    const deterministic = await evidenceEnvironment('deterministic', env, {
+    assert.match(firstText, /synthetic golden failure/u)
+    const extended = await evidenceEnvironment('extended', env, {
       PACT_CI_EVIDENCE_DIR: evidence,
     })
     await assert.rejects(
       execute(
         process.execPath,
-        [cli, 'test', '--config', config, '--project=deterministic', ...deterministic.forwarded],
-        { cwd: root, env: deterministic.env, timeout: 20000, maxBuffer: 128 * 1024 },
+        [cli, 'test', '--config', config, '--project=extended', ...extended.forwarded],
+        { cwd: root, env: extended.env, timeout: 20000, maxBuffer: 128 * 1024 },
       ),
       { code: 1 },
     )
@@ -331,7 +335,7 @@ expect(1).toBe(2);
     assert.equal(collected.totalFiles, 4)
     assert.deepEqual(
       collected.lanes.map((lane) => lane.lane),
-      ['ui', 'deterministic'],
+      ['golden', 'extended'],
     )
     for (const lane of collected.lanes) {
       const context = lane.files.find((file) => file.path.endsWith('/error-context.md'))
@@ -340,10 +344,10 @@ expect(1).toBe(2);
       // oxlint-disable-next-line no-await-in-loop -- Verify both independently collected lane files after both genuine Playwright processes ended.
       const text = await readFile(join(output, lane.lane, context.path), 'utf8')
       assert(text.includes(`synthetic ${lane.lane} failure`))
-      if (lane.lane === 'ui') assert.equal(text, firstText)
+      if (lane.lane === 'golden') assert.equal(text, firstText)
       // oxlint-disable-next-line no-await-in-loop -- The first trace remains complete when the next lane's disposable output is initialized.
       const traceBytes = await readFile(join(output, lane.lane, trace.path))
-      assert.deepEqual(traceBytes, Buffer.from([0x50, 0x4b, lane.lane === 'ui' ? 1 : 2]))
+      assert.deepEqual(traceBytes, Buffer.from([0x50, 0x4b, lane.lane === 'golden' ? 1 : 2]))
     }
   } finally {
     await rm(root, { recursive: true, force: true })

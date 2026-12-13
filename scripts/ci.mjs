@@ -5,6 +5,7 @@ import {
   mkdtemp,
   writeFile,
   appendFile,
+  copyFile,
   rm,
   mkdir,
   lstat,
@@ -100,14 +101,14 @@ export async function evidenceEnvironment(lane, env, source) {
   const directory = source.PACT_CI_EVIDENCE_DIR
   if (!directory) return { env, forwarded: [] }
   if (
-    !['ui', 'deterministic', 'real'].includes(lane) ||
+    !['golden', 'extended', 'uncredentialed', 'real'].includes(lane) ||
     !isAbsolute(directory) ||
     Buffer.byteLength(directory) > 4096 ||
     /[\r\n\0]/u.test(directory)
   )
     throw new Error('CI evidence needs an explicit bounded private directory')
   const path = join(directory, `${lane}.json`)
-  const outputDir = ['ui', 'deterministic'].includes(lane)
+  const outputDir = ['golden', 'extended', 'uncredentialed'].includes(lane)
     ? join(directory, lane, 'test-results')
     : undefined
   if ([path, outputDir].some((value) => value && Buffer.byteLength(value) > 4096))
@@ -412,7 +413,7 @@ export async function main(args = process.argv.slice(2), source = process.env) {
     const scope = requireRealScope(forwarded[0] ?? 'full')
     const evidence = await evidenceEnvironment(lane, env, source)
     await real(evidence.env, source, workspace, evidence, false, scope)
-  } else if (['ui', 'deterministic'].includes(lane)) {
+  } else if (['golden', 'extended', 'uncredentialed'].includes(lane)) {
     const evidence = await evidenceEnvironment(lane, env, source)
     if (forwarded.some((value) => value.startsWith('--reporter')))
       throw new Error('CI evidence owns the test reporter')
@@ -425,8 +426,22 @@ export async function main(args = process.argv.slice(2), source = process.env) {
     })
     await validateEvidence(evidence.path)
     if (![0, 1].includes(code)) throw new Error('Electron runner did not complete normally')
-    if (source.GITHUB_OUTPUT)
-      await appendFile(source.GITHUB_OUTPUT, `${lane}_execution_completed=true\n`)
+    if (lane === 'uncredentialed' && evidence.path && source.PACT_CI_EVIDENCE_DIR) {
+      await Promise.all([
+        copyFile(evidence.path, join(source.PACT_CI_EVIDENCE_DIR, 'golden.json')),
+        copyFile(evidence.path, join(source.PACT_CI_EVIDENCE_DIR, 'extended.json')),
+      ])
+    }
+    if (source.GITHUB_OUTPUT) {
+      if (lane === 'uncredentialed') {
+        await appendFile(
+          source.GITHUB_OUTPUT,
+          'golden_execution_completed=true\nextended_execution_completed=true\n',
+        )
+      } else {
+        await appendFile(source.GITHUB_OUTPUT, `${lane}_execution_completed=true\n`)
+      }
+    }
     if (code !== 0) throw new Error('Required Electron E2E lane failed')
   } else if (lane === 'native') {
     if (forwarded.length > 1)

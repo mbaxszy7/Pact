@@ -45,7 +45,6 @@ export const windowsOwnerNativeCases = Object.freeze(
 export const agyNativeFiles = Object.freeze(['tests/native/agy-native.test.ts'])
 export const agyNativeCases = Object.freeze([
   'completes ACP initialize (clientInfo), zero-Turn session/new + session/load + session/close, and non-empty TrajectorySummary SQLite creation without model calls',
-  'verifies production AgyAgentAdapter zero-Turn Rebuild seed and cold-load verification receipt (negative and positive)',
   'prepares and executes an execution_id-closed SQLite Fork boundary with cold session/load verification and post-cut exclusion',
   'enforces explicit PACT_E2E_AGY_AUTH_DIR isolation without reading host HOME and rejects unsafe Windows .cmd paths',
 ])

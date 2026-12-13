@@ -1,0 +1,233 @@
+import { expect, type ElectronApplication } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import { quitPact } from '../native-quit.js'
+import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
+import { createRuntimeFixture, test } from '../runtime-fixture.js'
+
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+
+test('Controlled Stop preserves partial text, draft, and unsaved Comment before exactly one continuation across restart', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'controlled_stop',
+  })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  let observer: ReadonlyFixtureDatabase | undefined
+  let app: ElectronApplication | undefined
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Controlled Stop',
+      directoryPath: await fixture.createProjectDirectory('controlled-stop'),
+      kind: 'directory',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Controlled Stop', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+    db.close()
+
+    app = await fixture.launch()
+    let page = await app.firstWindow()
+    observer = ReadonlyFixtureDatabase.open(fixture)
+    await page.getByRole('button', { name: 'Controlled Stop', exact: true }).last().click()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('STOP_SOURCE controlled request')
+    await composer.press('Enter')
+    await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
+
+    const live = observer.conversationRepository.read(sessionId)
+    const original = live.runs[0]!
+    const user = live.messages.find((message) => message.role === 'user')!
+    const reply = live.messages.find((message) => message.role === 'assistant')!
+    expect(original).toMatchObject({ status: 'running', dispatchPhase: 'accepted' })
+
+    // Select text and open an unsaved Comment while typing a continuation draft.
+    await page.locator(`[data-pact-message-id="${user.id}"]`).scrollIntoViewIfNeeded()
+    await page.evaluate((messageId) => {
+      const host = document.querySelector(
+        `[data-pact-message-id="${messageId}"] [data-pact-message-content]`,
+      )
+      const walker = document.createTreeWalker(host!, NodeFilter.SHOW_TEXT)
+      let node: Node | null
+      while ((node = walker.nextNode())) {
+        if (!(node instanceof Text) || !node.data.includes('STOP_SOURCE')) continue
+        host!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+        const start = node.data.indexOf('STOP_SOURCE')
+        const range = document.createRange()
+        range.setStart(node, start)
+        range.setEnd(node, start + 'STOP_SOURCE'.length)
+        const selection = document.getSelection()
+        selection?.removeAllRanges()
+        selection?.addRange(range)
+        node.parentElement!.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }))
+        return
+      }
+      throw new Error('Controlled User Message quote unavailable')
+    }, user.id)
+    await page.getByRole('button', { name: 'Comment on selected text', exact: true }).click()
+    const comment = page.getByRole('textbox', { name: 'Comment', exact: true })
+    await comment.fill('Keep this unsaved Comment after Stop')
+    const draft = 'One explicit continuation'
+    await composer.fill(draft)
+    await expect.poll(() => composer.textContent()).toBe(draft)
+
+    // Stop active Lead response -> partial reply preserved, draft & unsaved comment intact.
+    await page.getByRole('button', { name: 'Stop Lead response', exact: true }).click()
+    await expect
+      .poll(() => observer!.conversationRepository.read(sessionId).runs[0]?.status)
+      .toBe('interrupted')
+    await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
+    await expect.poll(() => composer.textContent()).toBe(draft)
+    await expect(comment).toHaveValue('Keep this unsaved Comment after Stop')
+
+    await comment.press('Enter')
+    await expect(page.getByLabel('Attached Comment drafts')).toContainText(
+      'Keep this unsaved Comment after Stop',
+    )
+    const stopped = observer.conversationRepository.read(sessionId)
+    const preserved = stopped.messages.find((message) => message.id === reply.id)!
+    expect(preserved.state).toBe('incomplete')
+    expect((await fixture.readCodexFacts()).methods).toContain('turn/interrupt')
+    await expect(
+      readFile(join(fixture.directory, 'claude-sdk-state.json'), 'utf8'),
+    ).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // Explicit continuation resumes the same native thread once.
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await expect(page.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
+    await expect
+      .poll(() => observer!.conversationRepository.read(sessionId).runs.map((run) => run.status))
+      .toEqual(['interrupted', 'completed'])
+    const complete = observer.conversationRepository.read(sessionId)
+    expect(complete.runs[1]?.nativeSessionId).toBe(original.nativeSessionId)
+    expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(2)
+
+    await quitPact(app)
+    app = await fixture.launch()
+    page = await app.firstWindow()
+    await page.locator(`[data-session-menu="${sessionId}"] button[data-nav-primary]`).click()
+    const cold = observer.conversationRepository.read(sessionId)
+    expect(cold.messages).toEqual(complete.messages)
+    expect(cold.comments).toEqual(complete.comments)
+  } finally {
+    observer?.close()
+    if (app) await quitPact(app)
+    db.close()
+    await fixture.dispose()
+  }
+})
+
+test('active foreground turn queues a follow-up durably, while active background work keeps sending unlocked alongside independent Stop background', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'controlled_stop',
+    claudeConversation: 'background_task',
+  })
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const queueSessionId = randomUUID()
+  const bgSessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  let app: ElectronApplication | undefined
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Queue And Background',
+      directoryPath: await fixture.createProjectDirectory('queue-bg'),
+      kind: 'directory',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: queueSessionId, projectId, title: 'Foreground Queue Session', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+    db.sessionRepository.create(
+      { id: bgSessionId, projectId, title: 'Background Task Session', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    db.close()
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+
+    // Part A: Foreground turn running -> sending enters durable single-slot queue bar, can be removed cleanly.
+    await page.getByRole('button', { name: 'Foreground Queue Session', exact: true }).click()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('Start long foreground turn')
+    await composer.press('Enter')
+    await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
+
+    await composer.fill('Queued follow-up message')
+    await composer.press('Enter')
+    const queueBar = page.locator('[data-pact-queue-bar="queued"]')
+    await expect(queueBar).toBeVisible()
+    await expect(queueBar).toContainText('Queued follow-up message')
+
+    // Stop the active foreground turn -> queued follow-up stays paused rather than firing blindly.
+    await page.getByRole('button', { name: 'Stop Lead response', exact: true }).click()
+    await expect(page.locator('[data-pact-queue-bar="paused"]')).toBeVisible({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'Remove queued message', exact: true }).click()
+    await expect(page.locator('[data-pact-queue-bar]')).toHaveCount(0)
+
+    // Part B: Claude persistent session with live background task -> Composer stays unlocked for direct follow-up AND Stop background stops independently.
+    await page.getByRole('button', { name: 'Background Task Session', exact: true }).click()
+    await composer.fill('Start background audit')
+    await composer.press('Enter')
+    await expect(page.getByText('Started background audit job.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+
+    // Background indicator & independent Stop background button appear while Composer remains enabled.
+    await expect(page.getByText('Working in background', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    })
+    const stopBgBtn = page.getByRole('button', { name: 'Stop background', exact: true })
+    await expect(stopBgBtn).toBeVisible()
+    await expect(composer).toBeEnabled()
+
+    // User can send a follow-up message directly while background work is still running.
+    await composer.fill('Follow-up while background runs')
+    await composer.press('Enter')
+    await expect(
+      page.getByText('Follow-up answered while background active (#2).', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+
+    // Independent Stop background stops the background task cleanly without locking input.
+    await expect(stopBgBtn).toBeVisible()
+    await stopBgBtn.click()
+    await expect(stopBgBtn).toHaveCount(0, { timeout: 20_000 })
+    await expect(page.getByRole('region', { name: 'Background work', exact: true })).toHaveCount(
+      0,
+      {
+        timeout: 20_000,
+      },
+    )
+    await expect(composer).toBeEnabled()
+    await expect
+      .poll(async () => (await fixture.readClaudeFacts()).stoppedTasks ?? [], { timeout: 15_000 })
+      .toContain('bg-work-1')
+  } finally {
+    if (app) await quitPact(app)
+    db.close()
+    await fixture.dispose()
+  }
+})
