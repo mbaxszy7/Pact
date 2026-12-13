@@ -59,11 +59,7 @@ import type {
   SessionRepository,
 } from '@pact/persistence'
 
-import {
-  createRunStopAbortReason,
-  LoopCircuitBreaker,
-  type AgentAdapter,
-} from '@pact/agent-runtime'
+import { LoopCircuitBreaker, type AgentAdapter } from '@pact/agent-runtime'
 import {
   agentDisplayName,
   buildBoundedNativePlanId,
@@ -160,13 +156,25 @@ import {
   AGY_PREPARATION_TIMEOUT_MS,
   CAPACITY_NOTICE,
   MAX_ADAPTER_SLOTS,
+  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   PREPARATION_TIMEOUT_MS,
+  type AdmissionClass,
 } from './conversation-types'
 import { CrossAgentContextBroker, type CollectedHandoff } from './cross-agent-context-broker'
 import { type DiagnosticLogReaderFn } from './diagnostic-log-client'
 import { NativeForkFiles } from './native-fork-files'
 import { NativeWorkingMemory } from './native-working-memory'
 import { SessionControlToolBroker } from './session-control-tools'
+import {
+  abortActiveExecutionsForSessionAutoPause,
+  clearSessionLoopBreakerRun,
+  loopBreakerForSession,
+  loopBreakerStateForSession,
+  observeSessionBreakerDelegationSettlement,
+  observeSessionBreakerEvent,
+  readSessionUsageWithCompactions,
+  respondSessionLoopBreaker,
+} from './session-loop-breaker-host'
 import { SessionNotificationProjector } from './session-notification-projector'
 
 export interface ConversationCoordinatorRegistry {
@@ -210,7 +218,14 @@ export class ConversationRuntimeCore {
   readonly steerReceiptChecks = new Map<string, string>()
   private readonly backgroundStopEpochs = new Map<string, number>()
   private readonly stopEpochWatchers = new Map<string, number>()
-  private readonly adapterSlotReservations = new Map<symbol, string>()
+  private readonly adapterSlotReservations = new Map<
+    symbol,
+    {
+      readonly key: string
+      readonly admissionClass: AdmissionClass
+      readonly allowFanoutRebind?: boolean | undefined
+    }
+  >()
   directFanoutPrepCount = 0
   lastSettledStreamTrace: OwnedStreamTrace | undefined
   suppressedProgress = 0
@@ -553,6 +568,7 @@ export class ConversationRuntimeCore {
     // Always publish metadataPatch for non-archived sessions so role edits/retirements
     // immediately push invalidated Proposal Bars, write-grant revocations, and rebind_plan_reviewer (B2).
     if (!isArchived && !this.disposed) {
+      this.delegations.abortInvalidatedPreparations(sessionId)
       this.publish(this.conversations.metadataPatch(sessionId))
       this.collaboration.schedulePendingRoutedContinuations()
     }
@@ -729,36 +745,114 @@ export class ConversationRuntimeCore {
     }
   }
 
-  private pinnedAdapterSlotKeys(ignoreToken?: symbol): Set<string> {
-    const pinned = new Set<string>()
-    for (const [token, reservedKey] of this.adapterSlotReservations.entries()) {
-      if (token !== ignoreToken) pinned.add(reservedKey)
+  private pinnedAdapterSlotBreakdown(ignoreToken?: symbol): Map<string, AdmissionClass> {
+    const pinned = new Map<string, AdmissionClass>()
+    const mark = (key: string, admissionClass: AdmissionClass): void => {
+      const prior = pinned.get(key)
+      if (!prior || admissionClass === 'foreground') {
+        pinned.set(key, admissionClass)
+      }
     }
-    for (const [key, candidate] of this.adapters.entries())
+    for (const [token, reserved] of this.adapterSlotReservations.entries()) {
+      if (token !== ignoreToken) mark(reserved.key, reserved.admissionClass)
+    }
+    for (const [key, candidate] of this.adapters.entries()) {
       if (
-        !this.isCachedAdapterIdleEligible(candidate, key, ignoreToken ? [ignoreToken] : undefined)
+        this.isCachedAdapterIdleEligible(candidate, key, ignoreToken ? [ignoreToken] : undefined)
+      ) {
+        continue
+      }
+      const hasBackgroundReservation = pinned.get(key) === 'background_read_only'
+      const a = candidate.adapter
+      const hasForegroundOwner =
+        [...this.skillDiscoveries.values()].some((owner) => owner.adapter === a) ||
+        [...this.preparingSends.values()].some((preparing) => preparing.adapter === a) ||
+        [...this.preparingContinuations.values()].some(
+          (preparing) =>
+            preparing.sessionId === candidate.sessionId &&
+            preparing.protectedAgentId === candidate.agentId,
+        ) ||
+        [...this.nativeForks.values()].some((owner) => Boolean(owner.activeAdapters?.has(a))) ||
+        [...this.nativeChecks.values()].some((owner) => owner.adapter === a && !owner.silent) ||
+        [...this.activeExecutions.values()].some(
+          (execution) =>
+            execution.adapter === a &&
+            !(execution.run.delegationId && execution.run.turnWriteAccess === 'read_only'),
+        ) ||
+        [...this.nativeObservations.values()].some(
+          (owner) => owner.adapter === a && !owner.backgroundReadOnly,
+        )
+      const hasBackgroundReadOnlyOwner =
+        [...this.nativeChecks.values()].some((owner) => owner.adapter === a && owner.silent) ||
+        [...this.activeExecutions.values()].some(
+          (execution) =>
+            execution.adapter === a &&
+            Boolean(execution.run.delegationId && execution.run.turnWriteAccess === 'read_only'),
+        ) ||
+        [...this.nativeObservations.values()].some(
+          (owner) => owner.adapter === a && Boolean(owner.backgroundReadOnly),
+        )
+      mark(
+        key,
+        hasForegroundOwner || (!hasBackgroundReadOnlyOwner && !hasBackgroundReservation)
+          ? 'foreground'
+          : 'background_read_only',
       )
-        pinned.add(key)
+    }
     return pinned
   }
 
+  private pinnedAdapterSlotKeys(ignoreToken?: symbol): Set<string> {
+    return new Set(this.pinnedAdapterSlotBreakdown(ignoreToken).keys())
+  }
+
   pinnedAdapterSlotCount(): number {
-    return this.pinnedAdapterSlotKeys().size
+    return this.pinnedAdapterSlotBreakdown().size
   }
 
   tryReserveAdapterSlot(
     adapterKey: string,
-    maxSlots = MAX_ADAPTER_SLOTS,
+    maxSlotsOrOptions:
+      | number
+      | {
+          readonly maxSlots?: number | undefined
+          readonly admissionClass?: AdmissionClass | undefined
+          readonly allowFanoutRebind?: boolean | undefined
+        } = MAX_ADAPTER_SLOTS,
   ): AdapterSlotReservation | undefined {
-    const pinned = this.pinnedAdapterSlotKeys()
+    const maxSlots =
+      typeof maxSlotsOrOptions === 'number'
+        ? maxSlotsOrOptions
+        : (maxSlotsOrOptions.maxSlots ?? MAX_ADAPTER_SLOTS)
+    const admissionClass: AdmissionClass =
+      typeof maxSlotsOrOptions === 'number'
+        ? 'foreground'
+        : (maxSlotsOrOptions.admissionClass ?? 'foreground')
+    const allowFanoutRebind =
+      typeof maxSlotsOrOptions === 'number' ? false : Boolean(maxSlotsOrOptions.allowFanoutRebind)
+    const pinned = this.pinnedAdapterSlotBreakdown()
     if (!pinned.has(adapterKey) && pinned.size >= maxSlots) return undefined
+    if (admissionClass === 'background_read_only' && !pinned.has(adapterKey)) {
+      let backgroundPinned = 0
+      for (const cls of pinned.values()) {
+        if (cls === 'background_read_only') backgroundPinned += 1
+      }
+      if (backgroundPinned >= MAX_BACKGROUND_READ_ONLY_OPERATIONS) return undefined
+    }
     const token = Symbol(adapterKey)
-    this.adapterSlotReservations.set(token, adapterKey)
+    this.adapterSlotReservations.set(token, {
+      key: adapterKey,
+      admissionClass,
+      ...(allowFanoutRebind ? { allowFanoutRebind: true } : {}),
+    })
     return {
       token,
+      adapterKey,
+      admissionClass,
       release: () => {
         if (this.adapterSlotReservations.delete(token)) {
           this.recovery.scheduleDrainPendingSilentChecks()
+          this.collaboration.schedulePendingRoutedContinuations()
         }
       },
     }
@@ -772,7 +866,7 @@ export class ConversationRuntimeCore {
     if (
       adapterKey &&
       [...this.adapterSlotReservations.entries()].some(
-        ([token, reservedKey]) => reservedKey === adapterKey && !ignoreTokens?.includes(token),
+        ([token, reserved]) => reserved.key === adapterKey && !ignoreTokens?.includes(token),
       )
     )
       return false
@@ -844,6 +938,41 @@ export class ConversationRuntimeCore {
         return false
       })
     )
+  }
+
+  /**
+   * Disposes strictly the exact idle ephemeral fan-out adapter for `run` without evicting
+   * Lead's warm session adapter, cancelling session title syncs, or retiring session-scoped
+   * AGY Full Access leases.
+   */
+  async evictIdleFanoutAdapterForRun(
+    run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'fanoutBatchId'>,
+  ): Promise<void> {
+    if (!run.fanoutBatchId) return
+    const targetKey = `${run.sessionId}:${run.agentId}:fanout:${run.id}`
+    const previous = this.adapterSlotTail
+    const gate = Promise.withResolvers<void>()
+    this.adapterSlotTail = gate.promise
+    await previous
+    let evicted = false
+    try {
+      const candidate = this.adapters.get(targetKey)
+      if (!candidate || !this.isCachedAdapterIdleEligible(candidate, targetKey)) return
+      await Promise.all([
+        candidate.adapter.dispose(),
+        candidate.disposeExtra ? candidate.disposeExtra() : Promise.resolve(),
+      ])
+      if (this.adapters.get(targetKey) === candidate) {
+        this.adapters.delete(targetKey)
+        evicted = true
+      }
+    } finally {
+      gate.resolve()
+    }
+    if (evicted && !this.disposed) {
+      this.recovery.scheduleDrainPendingSilentChecks()
+      this.collaboration.schedulePendingRoutedContinuations()
+    }
   }
 
   async evictIdleAdaptersForSessions(sessionIds: ReadonlySet<string>): Promise<void> {
@@ -942,9 +1071,27 @@ export class ConversationRuntimeCore {
       const agyAppDataDir = agentId === 'agy' ? resolveEffectiveAgyAppDataDir() : undefined
       const key = slotSuffix ? `${sessionId}:${agentId}:${slotSuffix}` : `${sessionId}:${agentId}`
       const cached = this.adapters.get(key)
-      const hasLiveReservation = Boolean(
-        reservation && this.adapterSlotReservations.has(reservation.token),
+      const liveReservationEntry = reservation
+        ? this.adapterSlotReservations.get(reservation.token)
+        : undefined
+      const canRebindFanout = Boolean(
+        liveReservationEntry?.allowFanoutRebind &&
+        liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:fanout-`) &&
+        key.startsWith(`${sessionId}:${agentId}:fanout:`),
       )
+      const reservationMatchesKey = Boolean(
+        liveReservationEntry && (liveReservationEntry.key === key || canRebindFanout),
+      )
+      if (reservation && liveReservationEntry && !reservationMatchesKey) {
+        throw new Error('Adapter slot reservation does not match the requested adapter key.')
+      }
+      if (reservation && liveReservationEntry && canRebindFanout) {
+        this.adapterSlotReservations.set(reservation.token, {
+          key,
+          admissionClass: liveReservationEntry.admissionClass,
+        })
+      }
+      const hasLiveReservation = reservationMatchesKey
       const pinnedBefore = this.pinnedAdapterSlotKeys(
         hasLiveReservation ? reservation?.token : undefined,
       )
@@ -968,7 +1115,12 @@ export class ConversationRuntimeCore {
         return cached.adapter
       }
       const allocToken = hasLiveReservation ? undefined : Symbol(`alloc:${key}`)
-      if (allocToken) this.adapterSlotReservations.set(allocToken, key)
+      if (allocToken) {
+        this.adapterSlotReservations.set(allocToken, {
+          key,
+          admissionClass: reservation?.admissionClass ?? 'foreground',
+        })
+      }
       try {
         if (cached) {
           if (!this.isCachedAdapterIdleEligible(cached, key, [reservation?.token, allocToken])) {
@@ -989,15 +1141,15 @@ export class ConversationRuntimeCore {
         }
         const countOtherReservations = (): number => {
           const otherReservedKeys = new Set<string>()
-          for (const [token, reservedKey] of this.adapterSlotReservations.entries()) {
+          for (const [token, reserved] of this.adapterSlotReservations.entries()) {
             if (
               token === allocToken ||
               token === reservation?.token ||
-              reservedKey === key ||
-              this.adapters.has(reservedKey)
+              reserved.key === key ||
+              this.adapters.has(reserved.key)
             )
               continue
-            otherReservedKeys.add(reservedKey)
+            otherReservedKeys.add(reserved.key)
           }
           return otherReservedKeys.size
         }
@@ -1110,11 +1262,13 @@ export class ConversationRuntimeCore {
                 }
                 return false
               }
+              const attemptedPools = new Set<AgyAcpConnectionPool>()
               for (const [candidatePoolKey, candidatePool] of Array.from(this.agyConnectionPools)) {
                 const referencingEntries = [...this.adapters.entries()].filter(
                   ([, entry]) => entry.connectionPool === candidatePool,
                 )
                 if (referencingEntries.length === 0) {
+                  attemptedPools.add(candidatePool)
                   // oxlint-disable-next-line no-await-in-loop -- Wait for unreferenced pool retirement before allocating replacement.
                   if (await tryEvictCandidatePool(candidatePoolKey, candidatePool, [])) {
                     evictedPool = true
@@ -1126,11 +1280,14 @@ export class ConversationRuntimeCore {
                 for (const [candidatePoolKey, candidatePool] of Array.from(
                   this.agyConnectionPools,
                 )) {
+                  if (attemptedPools.has(candidatePool)) continue
                   const referencingEntries = [...this.adapters.entries()].filter(
                     ([, entry]) => entry.connectionPool === candidatePool,
                   )
                   if (
-                    referencingEntries.every(([, entry]) => this.isCachedAdapterIdleEligible(entry))
+                    referencingEntries.every(([refKey, entry]) =>
+                      this.isCachedAdapterIdleEligible(entry, refKey),
+                    )
                   ) {
                     // oxlint-disable-next-line no-await-in-loop -- Retire idle pool atomically and confirm physical release before replacing slot.
                     const evicted = await tryEvictCandidatePool(
@@ -2152,8 +2309,9 @@ export class ConversationRuntimeCore {
     this.drainingSessionPublications.add(sessionId)
     try {
       const buffers = new Set<AgentStreamBuffer>()
-      const activeBuffer = this.activeExecutions.get(sessionId)?.streamBuffer
-      if (activeBuffer) buffers.add(activeBuffer)
+      for (const execution of this.activeExecutions.forSession(sessionId)) {
+        if (execution.streamBuffer) buffers.add(execution.streamBuffer)
+      }
       for (const owner of this.nativeObservations.values()) {
         if (owner.archiver.sessionId !== sessionId) continue
         buffers.add(owner.archiver.foregroundBuffer)
@@ -2194,7 +2352,9 @@ export class ConversationRuntimeCore {
         this.archiveAndQuit.nativeMetadataChanged()
         this.collaboration.schedulePendingRoutedContinuations()
         patch.forkBlocked = this.gate.forkBlocked(patch.sessionId)
-        patch.sessionIssues = this.gate.sessionIssues(patch.sessionId, patch.nativeContexts ?? [])
+        if (patch.nativeContexts !== undefined) {
+          patch.sessionIssues = this.gate.sessionIssues(patch.sessionId, patch.nativeContexts)
+        }
         const collaboration = this.conversations.collaboration(patch.sessionId)
         const notification = collaboration
           ? this.collaboration.collaborationNotification(collaboration)
@@ -2253,70 +2413,12 @@ export class ConversationRuntimeCore {
     return { ok: true, value: patch }
   }
 
-  private static readonly MAX_LOOP_BREAKERS = 64
-  private static readonly MAX_RECENT_COMPACTIONS = 128
-  private static readonly MAX_SETTLED_DELEGATION_BREAKER_IDS = 256
-  private static readonly MAX_SEEN_BREAKER_TOOL_IDS = 512
-  private static readonly RECENT_COMPACTION_TTL_MS = 5 * 60_000
-
   loopBreakerFor(sessionId: string): LoopCircuitBreaker {
-    const existing = this.loopBreakers.get(sessionId)
-    if (existing) {
-      // Refresh LRU position.
-      this.loopBreakers.delete(sessionId)
-      this.loopBreakers.set(sessionId, existing)
-      return existing
-    }
-    if (this.loopBreakers.size >= ConversationRuntimeCore.MAX_LOOP_BREAKERS) {
-      let evictKey: string | undefined
-      for (const candidate of this.loopBreakers.keys()) {
-        if (!this.activeExecutions.has(candidate)) {
-          evictKey = candidate
-          break
-        }
-      }
-      evictKey ??= this.loopBreakers.keys().next().value
-      if (evictKey !== undefined) this.loopBreakers.delete(evictKey)
-    }
-    const created = new LoopCircuitBreaker()
-    this.loopBreakers.set(sessionId, created)
-    return created
+    return loopBreakerForSession(this, sessionId)
   }
 
   loopBreakerState(sessionId: string): LoopBreakerState | undefined {
-    const breaker = this.loopBreakers.get(sessionId)
-    if (!breaker) return undefined
-    return breaker.getState(Date.now())
-  }
-
-  private publishLoopBreakerIfChanged(
-    sessionId: string,
-    decision: { readonly changed: boolean; readonly state: LoopBreakerState },
-  ): void {
-    if (!decision.changed) return
-    const patch = this.conversations.metadataPatch(sessionId)
-    patch.loopBreaker = decision.state
-    this.publish(patch)
-  }
-
-  private recordRecentCompaction(sessionId: string, roleId: string, nowMs: number): void {
-    const key = `${sessionId}:${roleId}`
-    this.recentCompactions.delete(key)
-    if (this.recentCompactions.size >= ConversationRuntimeCore.MAX_RECENT_COMPACTIONS) {
-      const oldest = this.recentCompactions.keys().next().value
-      if (oldest !== undefined) this.recentCompactions.delete(oldest)
-    }
-    this.recentCompactions.set(key, nowMs)
-  }
-
-  private claimBoundedBreakerKey(set: Set<string>, key: string, maxItems: number): boolean {
-    if (set.has(key)) return false
-    if (set.size >= maxItems) {
-      const oldest = set.values().next().value
-      if (oldest !== undefined) set.delete(oldest)
-    }
-    set.add(key)
-    return true
+    return loopBreakerStateForSession(this, sessionId)
   }
 
   observeBreakerEvent(
@@ -2326,111 +2428,30 @@ export class ConversationRuntimeCore {
     roleSlug: string,
     event: NormalizedAgentEvent,
   ): void {
-    if (this.disposed) return
-    const nowMs = Date.now()
-    if (event.type === 'run.usage.updated') {
-      if (event.compacted) this.recordRecentCompaction(sessionId, roleId, nowMs)
-      return
-    }
-    if (
-      event.type !== 'tool.started' &&
-      event.type !== 'tool.completed' &&
-      event.type !== 'run.compaction'
-    ) {
-      return
-    }
-    const breaker = this.loopBreakerFor(sessionId)
-    let decision: ReturnType<LoopCircuitBreaker['onToolCall']> | undefined
-    if (event.type === 'tool.started') {
-      if (
-        !this.claimBoundedBreakerKey(
-          this.seenBreakerToolStarts,
-          `${runId}:${event.toolCallId}`,
-          ConversationRuntimeCore.MAX_SEEN_BREAKER_TOOL_IDS,
-        )
-      )
-        return
-      decision = event.argSignature
-        ? breaker.onToolCall({
-            roleSlug,
-            toolName: event.toolName,
-            argSignature: event.argSignature,
-            nowMs,
-          })
-        : breaker.onUnsignedToolCall(nowMs)
-    } else if (event.type === 'tool.completed') {
-      if (
-        !this.claimBoundedBreakerKey(
-          this.seenBreakerToolEnds,
-          `${runId}:${event.toolCallId}`,
-          ConversationRuntimeCore.MAX_SEEN_BREAKER_TOOL_IDS,
-        )
-      )
-        return
-      if (event.outcome === 'failed')
-        decision = breaker.onToolError({ roleSlug, toolName: event.toolName, nowMs })
-      else if (event.outcome === 'completed') decision = breaker.onToolSuccess(nowMs)
-    } else if (event.phase === 'started') {
-      decision = breaker.onCompactionStart(nowMs)
-    } else {
-      this.recordRecentCompaction(sessionId, roleId, nowMs)
-      decision = breaker.onCompactionEnd(nowMs)
-    }
-    if (!decision) return
-    this.publishLoopBreakerIfChanged(sessionId, decision)
-    if (decision.shouldAutoPause) {
-      if (this.delegations.onAutoPauseSession(sessionId)) {
-        this.abortActiveExecutionsForAutoPause(sessionId)
-      } else {
-        this.stopSession(sessionId)
-      }
-    }
+    observeSessionBreakerEvent(this, sessionId, runId, roleId, roleSlug, event)
   }
 
-  /**
-   * Reports each terminal delegation settlement (`completed` | `failed`) at most once per
-   * `delegationId`. Returns true only when `autoPauseEnabled` triggered a session stop.
-   */
+  clearLoopBreakerRun(sessionId: string, runId: string): void {
+    clearSessionLoopBreakerRun(this, sessionId, runId)
+  }
+
   observeBreakerDelegationSettlement(
     sessionId: string,
     delegationId: string,
     roleSlug: string,
     outcome: 'completed' | 'failed',
   ): boolean {
-    if (
-      this.disposed ||
-      !this.claimBoundedBreakerKey(
-        this.settledDelegationBreakerIds,
-        delegationId,
-        ConversationRuntimeCore.MAX_SETTLED_DELEGATION_BREAKER_IDS,
-      )
+    return observeSessionBreakerDelegationSettlement(
+      this,
+      sessionId,
+      delegationId,
+      roleSlug,
+      outcome,
     )
-      return false
-    const nowMs = Date.now()
-    if (outcome === 'completed') {
-      const existing = this.loopBreakers.get(sessionId)
-      if (existing)
-        this.publishLoopBreakerIfChanged(sessionId, existing.onDelegationSuccess({ nowMs }))
-      return false
-    }
-    const decision = this.loopBreakerFor(sessionId).onDelegationFailure({ roleSlug, nowMs })
-    this.publishLoopBreakerIfChanged(sessionId, decision)
-    if (decision.shouldAutoPause) {
-      // Signal sibling executions without marking `user_stopped` so parallel specialists drain and
-      // RoleDelegationCoordinator preserves one-click Resume Lead recovery.
-      this.abortActiveExecutionsForAutoPause(sessionId)
-      return true
-    }
-    return false
   }
 
   abortActiveExecutionsForAutoPause(sessionId: string): void {
-    for (const execution of this.activeExecutions.forSession(sessionId)) {
-      execution.autoPausedByBreaker = true
-      if (!execution.abortController.signal.aborted) {
-        execution.abortController.abort(createRunStopAbortReason('timeout'))
-      }
-    }
+    abortActiveExecutionsForSessionAutoPause(this, sessionId)
   }
 
   resetBreakerOnUserInput(sessionId: string): void {
@@ -2446,40 +2467,11 @@ export class ConversationRuntimeCore {
   }
 
   getSessionUsage(input: SessionUsageGetInput): RpcResult<SessionUsageSnapshot> {
-    if (this.disposed) return this.shuttingDown()
-    const session = this.sessions.find(input.sessionId)
-    if (!session || session.status === 'archived') {
-      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
-    }
-    const snapshot = this.conversations.readSessionUsageSnapshot(input.sessionId)
-    const nowMs = Date.now()
-    const roleContexts = snapshot.roleContexts.map((ctx) => {
-      const key = `${input.sessionId}:${ctx.roleId}`
-      const compactedAt = this.recentCompactions.get(key)
-      if (compactedAt === undefined) return ctx
-      if (nowMs - compactedAt >= ConversationRuntimeCore.RECENT_COMPACTION_TTL_MS) {
-        this.recentCompactions.delete(key)
-        return ctx
-      }
-      return { ...ctx, compactedRecently: true }
-    })
-    return { ok: true, value: { ...snapshot, roleContexts } }
+    return readSessionUsageWithCompactions(this, input)
   }
 
   respondLoopBreaker(input: LoopBreakerActionInput): RpcResult<LoopBreakerActionResult> {
-    if (this.disposed) return this.shuttingDown()
-    const session = this.sessions.find(input.sessionId)
-    if (!session || session.status === 'archived') {
-      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
-    }
-    const breaker = this.loopBreakerFor(input.sessionId)
-    const nowMs = Date.now()
-    const decision =
-      input.action === 'set_auto_pause'
-        ? breaker.setAutoPauseEnabled(Boolean(input.autoPauseEnabled), nowMs)
-        : breaker.onUserAction(input.action, nowMs)
-    this.publishLoopBreakerIfChanged(input.sessionId, decision)
-    return { ok: true, value: { sessionId: input.sessionId, state: decision.state } }
+    return respondSessionLoopBreaker(this, input)
   }
 }
 

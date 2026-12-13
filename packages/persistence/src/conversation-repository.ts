@@ -576,7 +576,10 @@ export class ConversationRepository {
     return mediaAndBodyQueries.sourceHasPendingFork(this.host, sourceSessionId)
   }
 
-  metadataPatch(sessionId: string, options: { draftsChanged?: boolean } = {}) {
+  metadataPatch(
+    sessionId: string,
+    options: { draftsChanged?: boolean; fanoutBatchId?: string | undefined } = {},
+  ) {
     return messageWindowQueries.metadataPatch(this.host, sessionId, options)
   }
 
@@ -2146,6 +2149,12 @@ export class ConversationRepository {
     return roleDelegationLifecycleQueries.recordDelegationDecision(this.host, input)
   }
 
+  skipQueuedReadOnlyDelegation(
+    input: Parameters<typeof roleDelegationLifecycleQueries.skipQueuedReadOnlyDelegation>[1],
+  ) {
+    return roleDelegationLifecycleQueries.skipQueuedReadOnlyDelegation(this.host, input)
+  }
+
   revokeDelegationPolicy(input: import('@pact/contracts').RevokeDelegationPolicyInput) {
     return roleDelegationLifecycleQueries.revokeDelegationPolicy(this.host, input)
   }
@@ -2236,6 +2245,20 @@ export class ConversationRepository {
 
   listExecutableDelegations(limit = 128) {
     return roleDelegationResumeQueries.listExecutableDelegations(this.host, limit)
+  }
+
+  listExecutableDelegationCandidates(
+    options?: Parameters<typeof roleDelegationResumeQueries.listExecutableDelegationCandidates>[1],
+  ) {
+    return roleDelegationResumeQueries.listExecutableDelegationCandidates(this.host, options)
+  }
+
+  listActiveBatchDelegationsForSession(sessionId: string, limit = 32) {
+    return roleDelegationResumeQueries.listActiveBatchDelegationsForSession(
+      this.host,
+      sessionId,
+      limit,
+    )
   }
 
   buildDelegationMicroLedger(sessionId: string, rootUserMessageId: string): string {

@@ -10,8 +10,11 @@ import { workspaceArchiveWorktreeInfoSchema } from './session-worktrees.js'
 import { MAX_TOTAL_TERMINALS, terminalQuitSummaryRowSchema } from './terminal.js'
 
 export const WORKSPACE_ARCHIVE_TASK_LIMIT = 5
+export const WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES = 2_048
 export const WORKSPACE_ARCHIVE_PREVIEW_MS = 120_000
 export const WORKSPACE_ARCHIVE_STOP_MS = 15_000
+
+const archiveUtf8Encoder = new TextEncoder()
 
 export const workspaceArchiveScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('session'), sessionId: z.string().uuid() }),
@@ -34,7 +37,15 @@ export const workspaceArchiveTaskSchema = z.strictObject({
   title: z.string().min(1).max(120),
   titlePlaceholderKind: titlePlaceholderKindSchema.optional(),
   state: z.enum(['running', 'preparing', 'continuing']),
-  identity: z.string().min(1).max(512),
+  identity: z
+    .string()
+    .min(1)
+    .max(WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES)
+    .refine(
+      (value) =>
+        archiveUtf8Encoder.encode(value).byteLength <= WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES,
+      `Workspace archive task identity must not exceed ${WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES} UTF-8 bytes.`,
+    ),
 })
 export type WorkspaceArchiveTask = z.infer<typeof workspaceArchiveTaskSchema>
 export const workspaceArchivePreviewSchema = z.strictObject({

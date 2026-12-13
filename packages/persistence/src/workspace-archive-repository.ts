@@ -188,8 +188,9 @@ function extractArchivePreviewTargets(
         clientMessageIds.add(m[1])
       else if ((m = /^(?:input|received):([^:]+)$/u.exec(part))?.[1]) inputIds.add(m[1])
       else if ((m = /^fanout:(?:[^:]+:)?([^:]+)$/u.exec(part))?.[1]) fanoutBatchIds.add(m[1])
+      else if ((m = /^delegation:batch:([^:]+)$/u.exec(part))?.[1]) fanoutBatchIds.add(m[1])
       else if ((m = /^delegation:([^:]+)(?::([^:]+))?$/u.exec(part))?.[1]) {
-        if (!m[2] && m[1] === task.sessionId) hasUnresolved = true
+        if ((!m[2] && m[1] === task.sessionId) || m[1] === 'batch') hasUnresolved = true
         else delegationIds.add(m[1])
       } else hasUnresolved = true
     }
@@ -549,6 +550,37 @@ export class WorkspaceArchiveRepository {
         ),
       )
       .limit(6)
+      .all()
+  }
+
+  pendingDelegations(scope: WorkspaceArchiveScope): Array<{
+    readonly sessionId: string
+    readonly identity: string
+  }> {
+    const tokenExpr = sql<string>`COALESCE('fanout:' || ${roleDelegations.fanoutBatchId}, 'delegation:' || ${roleDelegations.id})`
+    return this.database
+      .select({
+        sessionId: roleDelegations.sessionId,
+        identity: tokenExpr,
+      })
+      .from(roleDelegations)
+      .innerJoin(sessions, eq(sessions.id, roleDelegations.sessionId))
+      .where(
+        and(
+          scope.kind === 'session'
+            ? or(eq(sessions.id, scope.sessionId), eq(sessions.parentSessionId, scope.sessionId))
+            : and(eq(sessions.projectId, scope.projectId), isNull(sessions.archivedAt)),
+          or(
+            inArray(roleDelegations.status, ['queued_on_turn', 'approved', 'running']),
+            and(
+              inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+              isNull(roleDelegations.resumeClaimedAt),
+            ),
+          ),
+        ),
+      )
+      .groupBy(roleDelegations.sessionId, tokenExpr)
+      .limit(32)
       .all()
   }
 

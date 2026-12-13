@@ -1,6 +1,6 @@
 import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
 } from '@pact/contracts'
 
 import { isValidAgyTrajectoryId } from '../agy-native-storage'
@@ -155,7 +155,7 @@ export class McpCallCorrelator {
     const total = this.confirmedDelegationCount + this.pendingDelegationOwners.size
     if (this.hasWriteDelegation) return true
     if (capability === 'write') return total > 0
-    return total >= MAX_PARALLEL_READ_ONLY_FANOUT
+    return total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN
   }
 
   get isOpenPlanFinalizedOrPendingFinal(): boolean {
@@ -1812,7 +1812,7 @@ export class McpCallCorrelator {
         error:
           kind.capability === 'write'
             ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
-            : `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only delegations may be queued per Lead turn.`,
+            : `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued per Lead turn.`,
       }
     }
     if (kind.type === 'publish_plan_chunk' && this.isOpenPlanFinalizedOrPendingFinal) {
@@ -2110,7 +2110,7 @@ export class McpCallCorrelator {
       if (
         info.toolName === 'delegate_role' &&
         (cap === 'read_only'
-          ? this.confirmedDelegationCount < MAX_PARALLEL_READ_ONLY_FANOUT
+          ? this.confirmedDelegationCount < MAX_READ_ONLY_DELEGATIONS_PER_TURN
           : this.confirmedDelegationCount === 0)
       ) {
         this.confirmedDelegationCount += 1

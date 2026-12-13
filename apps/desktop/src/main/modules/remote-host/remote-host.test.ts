@@ -36,6 +36,7 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import {
+  hasCompactedPreStartBatchesUnrepresentableInRemoteV1,
   RemoteHostService,
   sanitizeConversationPatchForRemoteWire,
   sanitizeRemoteRpcValueForRemoteWire,
@@ -1093,6 +1094,37 @@ describe('B-P2 RemoteHost regression invariants', () => {
       terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
     })
     expect(JSON.stringify(sanitizedOpened)).not.toContain('"outcomeKind":"done"')
+
+    // 5. R4: Remote v1 fails closed whenever readPage set preStartDelegationsCompacted=true
+    // (including multi-message pages), strips the flag if sanitized directly, and passes normal pages.
+    const compactedMultiMessagePage = {
+      scope: 'messages',
+      sessionId: UUID_SESSION,
+      messages: [
+        { kind: 'complete', message: { id: crypto.randomUUID(), role: 'user' } },
+        { kind: 'complete', message: { id: crypto.randomUUID(), role: 'assistant' } },
+      ],
+      terminalPreStartDelegations: [],
+      preStartDelegationsCompacted: true as const,
+      fanoutBatches: [
+        {
+          batchId: crypto.randomUUID(),
+          parentRunId: crypto.randomUUID(),
+          rootUserMessageId: crypto.randomUUID(),
+          members: [],
+        },
+      ],
+    }
+    expect(hasCompactedPreStartBatchesUnrepresentableInRemoteV1(compactedMultiMessagePage)).toBe(
+      true,
+    )
+    expect(hasCompactedPreStartBatchesUnrepresentableInRemoteV1(messagesPage)).toBe(false)
+    const strippedCompacted = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.get.request',
+      compactedMultiMessagePage,
+    )
+    expect(JSON.stringify(strippedCompacted)).not.toContain('"fanoutBatches"')
+    expect(JSON.stringify(strippedCompacted)).not.toContain('"preStartDelegationsCompacted"')
   })
 
   it('keeps REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST in exact parity with utility rpc-dispatcher conversation.patch.response routes', async () => {

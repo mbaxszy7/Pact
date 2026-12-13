@@ -1587,5 +1587,45 @@ describe('Workspace archive durable native-work admission', () => {
         pSpecialistOnly.tasks,
       ),
     ).toContain(resumeLeadId)
+
+    // R2-1: pendingDelegations emits `fanout:<batchId>` and extractArchivePreviewTargets also
+    // supports legacy `delegation:batch:<batchId>` receipts so post-preview unknown runs block claim.
+    const queuedBatchId = randomUUID()
+    const queuedDelId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO role_delegations (id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, created_at, updated_at)
+          VALUES (${queuedDelId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r2-1', 0, ${queuedBatchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Queued', 'Done', 'queued_on_turn', ${createdAt}, ${createdAt})`,
+    )
+    const pendingRows = f.archives.pendingDelegations({ kind: 'session', sessionId: f.sessionId })
+    const batchIdentity = pendingRows.find((r) => r.identity.includes(queuedBatchId))?.identity
+    expect(batchIdentity).toBe(`fanout:${queuedBatchId}`)
+    const postPreviewSpecRunId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES (${postPreviewSpecRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${queuedDelId}, ${queuedBatchId}, 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
+    )
+    const pQueued = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      { sessionId: f.sessionId, title: 'Target', state: 'continuing', identity: batchIdentity! },
+    ])
+    const pLegacy = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      {
+        sessionId: f.sessionId,
+        title: 'Target',
+        state: 'continuing',
+        identity: `delegation:batch:${queuedBatchId}`,
+      },
+    ])
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pQueued.tasks,
+      ),
+    ).toContain(postPreviewSpecRunId)
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pLegacy.tasks,
+      ),
+    ).toContain(postPreviewSpecRunId)
   })
 })

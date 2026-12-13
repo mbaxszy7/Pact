@@ -1505,6 +1505,14 @@ export function ConversationView({
     [onRespondRoleDelegation],
   )
 
+  const handleSkipQueuedDelegation = useCallback(
+    (delegationId: string): Promise<boolean> => {
+      if (!onRespondRoleDelegation) return Promise.resolve(false)
+      return onRespondRoleDelegation(delegationId, 'skip_queued')
+    },
+    [onRespondRoleDelegation],
+  )
+
   const independentCheckRoleSlug = useMemo(() => {
     if (isSideChat || unfinishedTask) return undefined
     const activeRoles = resolveActiveRoles(session.settings.roles)
@@ -1825,6 +1833,9 @@ export function ConversationView({
                           liveStepByRunId={liveStepByRunId}
                           onSelectSpecialistRun={onSelectSpecialistRun}
                           onStopSpecialistRun={onStopSpecialistRun}
+                          onSkipQueuedDelegation={
+                            onRespondRoleDelegation ? handleSkipQueuedDelegation : undefined
+                          }
                           onFocusPendingForRun={handleFocusPendingForRun}
                           onRetryResumeDelegation={
                             onRespondRoleDelegation ? handleRetryResumeDelegation : undefined

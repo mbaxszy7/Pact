@@ -7,6 +7,7 @@ import {
   appearanceSnapshotSchema,
   appInfoSchema,
   buildBoundedDelegationSummary,
+  buildBoundedFanoutBatchProjection,
   buildDelegateRoleToolDescription,
   buildLeadCompactRosterPrompt,
   BUILTIN_ADVISOR_ROLE_ID,
@@ -28,19 +29,27 @@ import {
   defaultBuiltInSessionAdvisorRole,
   defaultSessionSettingsGetInputSchema,
   deriveRolePersistence,
+  fanoutBatchProjectionSchema,
   fitsLeadCompactRosterBudget,
   isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
+  MAX_AGENT_OPERATIONS,
   MAX_COMPACT_ROSTER_BYTES,
   MAX_DELEGATION_BRIEF_BYTES,
   MAX_DELEGATION_SUMMARY_BYTES,
+  MAX_FANOUT_BATCH_PROJECTION_BYTES,
   MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   MAX_ROLE_INSTRUCTIONS_BYTES,
+  measureLeadCompactRosterBytes,
   parseSpecialistNeedsLeadTag,
   parseSpecialistOutcomeTag,
   pendingNativeInteractionSchema,
   requestedAgentsInputSchema,
+  requiredReadOnlyDelegationApproval,
+  roleDelegationRespondInputSchema,
   roleDelegationSummarySchema,
+  USER_SKIPPED_QUEUED_REASON,
   runtimePreparationSchema,
   runtimeHealthSchema,
   serializeCompactRoster,
@@ -53,6 +62,8 @@ import {
   monacoIpcObservationSchema,
   nativeMemoryDiagnosticsSchema,
   utilityRequestSchema,
+  WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES,
+  workspaceArchiveTaskSchema,
 } from './index.js'
 
 const uuid = (index: number): string =>
@@ -880,14 +891,18 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       })),
     ]
     const renderedPrompt = buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('codex')])
-    expect(renderedPrompt).toContain('Respect user-configured role ownership')
-    expect(renderedPrompt).toContain('native read-only subagents in parallel')
+    expect(renderedPrompt).toContain('Specialty-first ownership')
+    expect(renderedPrompt).toContain('up to 16 independent read-only delegate_role calls')
+    expect(renderedPrompt).not.toContain('bundle related independent targets')
     expect(renderedPrompt).not.toContain('only when an isolated submodule')
     const renderedReadOnlyLeadPrompt = buildLeadCompactRosterPrompt(
       [defaultBuiltInAdvisorRole('codex')],
       { leadReadOnly: true },
     )
-    expect(renderedReadOnlyLeadPrompt).toContain('native read-only subagents in parallel')
+    expect(renderedReadOnlyLeadPrompt).toContain('Lead coordinator mode (Read-only):')
+    expect(renderedReadOnlyLeadPrompt).toContain(
+      'up to 16 independent read-only delegate_role calls',
+    )
 
     const renderedBytes = utf8ByteLength(buildLeadCompactRosterPrompt(rolesNearLimit))
     expect(renderedBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)
@@ -1115,7 +1130,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect((extremeSummary.repoModifiedPaths ?? []).length).toBeLessThanOrEqual(4)
 
     // 8. M2: quota calibration & honest specialist outcome classification + <pact_needs_lead> strip order
-    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(6)
+    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(20)
     expect(DELEGATION_READ_ONLY_MAX_LIMIT).toBe(20)
     expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(4)
 
@@ -1420,7 +1435,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         slug: `role-${idx}`,
         isBuiltin: false,
         displayName: `Specialist ${idx}`,
-        specialty: 'S'.repeat(100),
+        specialty: 'S'.repeat(104),
         capability: 'read_only' as const,
         agentId: 'claude' as const,
         model: 'claude-opus-5-5-extended-model-id',
@@ -1430,7 +1445,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       })),
     ]
     const fullWithMetaBytes = utf8ByteLength(
-      `Available session roles (delegate_role: up to 4 read-only in parallel, or 1 write per turn):\n${serializeCompactRoster(adaptiveTeam, { includeMetadata: true })}\n\n${buildLeadCompactRosterPrompt(
+      `Available session roles (delegate_role: up to 16 read-only per turn, or 1 write per turn):\n${serializeCompactRoster(adaptiveTeam, { includeMetadata: true })}\n\n${buildLeadCompactRosterPrompt(
         [defaultBuiltInAdvisorRole('claude')],
       )
         .split('\n\n')
@@ -1619,5 +1634,156 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     })
     expect(codeSummary.resumeFailureCode).toBe('restart_interrupted')
     expect(codeSummary.resumeFailureReason).toBeUndefined()
+  })
+
+  it('bounds 16-member CJK FanoutBatchProjection to 8 KiB, enforces unique delegationId, skip_queued schema, and read-only quota helper', () => {
+    expect(MAX_READ_ONLY_DELEGATIONS_PER_TURN).toBe(16)
+    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(20)
+    expect(
+      requiredReadOnlyDelegationApproval({ readOnlyUsed: 19, limitDisabled: false }),
+    ).toBeUndefined()
+    expect(requiredReadOnlyDelegationApproval({ readOnlyUsed: 20, limitDisabled: false })).toBe(
+      'limit_read_only',
+    )
+    expect(
+      requiredReadOnlyDelegationApproval({ readOnlyUsed: 25, limitDisabled: true }),
+    ).toBeUndefined()
+
+    const members: Parameters<typeof buildBoundedFanoutBatchProjection>[0]['members'] = Array.from(
+      { length: 16 },
+      (_, idx) => ({
+        delegationId: uuid(800 + idx),
+        ordinal: idx + 1,
+        roleSlug: `role-${idx + 1}`,
+        agentId: idx % 3 === 0 ? 'claude' : idx % 3 === 1 ? 'codex' : 'agy',
+        status:
+          idx < 2 ? 'completed' : idx < 8 ? 'running' : idx === 15 ? 'declined' : 'queued_on_turn',
+        goal: `并发审计目标-${idx + 1}：` + '深入验证跨进程队列调度与持久化契约边界'.repeat(12),
+        ...(idx < 8 ? { specialistRunId: uuid(900 + idx) } : {}),
+        ...(idx < 2 ? { outcomeKind: 'done' as const } : {}),
+        ...(idx === 15 ? { skipped: true } : {}),
+        canSkip: idx >= 8 && idx < 15,
+      }),
+    )
+    const bounded = buildBoundedFanoutBatchProjection({
+      batchId: uuid(799),
+      parentRunId: uuid(798),
+      rootUserMessageId: uuid(797),
+      members,
+    })
+    if (!bounded) throw new Error('expected non-empty fanout batch projection')
+    expect(bounded.members).toHaveLength(16)
+    expect(utf8ByteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(
+      MAX_FANOUT_BATCH_PROJECTION_BYTES,
+    )
+    expect(fanoutBatchProjectionSchema.safeParse(bounded).success).toBe(true)
+
+    // Reject duplicate delegationId in fanoutBatchProjectionSchema
+    expect(
+      fanoutBatchProjectionSchema.safeParse({
+        ...bounded,
+        members: [
+          bounded.members[0]!,
+          { ...bounded.members[1]!, delegationId: bounded.members[0]!.delegationId },
+        ],
+      }).success,
+    ).toBe(false)
+
+    // skip_queued validation: accepts plain skip_queued, rejects answer/expectedApprovalKind
+    expect(
+      roleDelegationRespondInputSchema.safeParse({
+        sessionId: uuid(790),
+        delegationId: uuid(791),
+        decision: 'skip_queued',
+      }).success,
+    ).toBe(true)
+    expect(
+      roleDelegationRespondInputSchema.safeParse({
+        sessionId: uuid(790),
+        delegationId: uuid(791),
+        decision: 'skip_queued',
+        answer: 'not allowed',
+      }).success,
+    ).toBe(false)
+    expect(
+      roleDelegationRespondInputSchema.safeParse({
+        sessionId: uuid(790),
+        delegationId: uuid(791),
+        decision: 'skip_queued',
+        expectedApprovalKind: 'limit_read_only',
+      }).success,
+    ).toBe(false)
+    expect(USER_SKIPPED_QUEUED_REASON).toBe('user_skipped_queued')
+
+    // measureLeadCompactRosterBytes covers all 3 variants including planning-stage readOnlyOnly
+    const roles = [defaultBuiltInAdvisorRole('codex')]
+    expect(measureLeadCompactRosterBytes(roles)).toBeGreaterThanOrEqual(
+      utf8ByteLength(buildLeadCompactRosterPrompt(roles, { readOnlyOnly: true })),
+    )
+
+    // Astra R1 A6: runtimeHealthSchema aligns nativeForks & forkPreparations with MAX_AGENT_OPERATIONS (8).
+    const healthBase = {
+      status: 'ready' as const,
+      database: 'ready' as const,
+      pid: 1234,
+      checkedAt: '2026-12-13T12:00:00.000Z',
+      conversation: {
+        interestedSessions: 0,
+        suppressedProgress: 0,
+        publishedProgress: 0,
+        activeExecutions: 0,
+        completeReads: 0,
+      },
+    }
+    expect(
+      runtimeHealthSchema.safeParse({
+        ...healthBase,
+        conversation: {
+          ...healthBase.conversation,
+          nativeForks: MAX_AGENT_OPERATIONS,
+          forkPreparations: MAX_AGENT_OPERATIONS,
+        },
+      }).success,
+    ).toBe(true)
+    expect(
+      runtimeHealthSchema.safeParse({
+        ...healthBase,
+        conversation: {
+          ...healthBase.conversation,
+          nativeForks: MAX_AGENT_OPERATIONS + 1,
+        },
+      }).success,
+    ).toBe(false)
+    expect(
+      runtimeHealthSchema.safeParse({
+        ...healthBase,
+        conversation: {
+          ...healthBase.conversation,
+          forkPreparations: MAX_AGENT_OPERATIONS + 1,
+        },
+      }).success,
+    ).toBe(false)
+
+    // Astra R1 A7: workspaceArchiveTaskSchema enforces 2048 UTF-8 bytes (not code points) on identity.
+    const exact2048Utf8 = `${'汉'.repeat(682)}ab` // 682 * 3 + 2 = 2048 bytes
+    const over2049Utf8 = '汉'.repeat(683) // 683 * 3 = 2049 bytes (only 683 code points!)
+    expect(utf8ByteLength(exact2048Utf8)).toBe(WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES)
+    expect(utf8ByteLength(over2049Utf8)).toBe(WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES + 1)
+    expect(
+      workspaceArchiveTaskSchema.safeParse({
+        sessionId: uuid(795),
+        title: 'Task',
+        state: 'continuing',
+        identity: exact2048Utf8,
+      }).success,
+    ).toBe(true)
+    expect(
+      workspaceArchiveTaskSchema.safeParse({
+        sessionId: uuid(795),
+        title: 'Task',
+        state: 'continuing',
+        identity: over2049Utf8,
+      }).success,
+    ).toBe(false)
   })
 })

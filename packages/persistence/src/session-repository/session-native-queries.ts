@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 
 import {
+  NATIVE_RECENT_CANDIDATES,
   SESSION_CATALOG_PAGE_BYTES,
   type CollaborationSession,
   type NativeJumpListSuppressionInput,
@@ -145,7 +146,7 @@ export function nativeRecent(database: PactDrizzleDatabase): NativeSessionRow[] 
       AND ${sessions.lastOpenedOrdinal} IS NOT NULL
       AND ${sessions.parentSessionId} IS NULL
     ORDER BY ${sessions.lastOpenedOrdinal} DESC, ${sessions.id} DESC
-    LIMIT 18
+    LIMIT ${NATIVE_RECENT_CANDIDATES}
   `)
   return ids.flatMap((row) => {
     const item = findNativeRow(database, row.id)

@@ -789,12 +789,24 @@ export function commitEvents(
         .map((id) => repo.findRun(id))
         .filter((entry): entry is AgentRun => Boolean(entry))
       const patchRuns = [...(run ? [run] : []), ...supersededHandoffRuns]
+      const removedMessageIds = changes.flatMap((change) => change.removedMessageIds ?? [])
+      const activityStates = changes.flatMap((change) => change.activityStates)
+      const streamDeltaOnly =
+        !archive &&
+        events.length > 0 &&
+        events.every((event) => event.type === 'text.delta') &&
+        removedMessageIds.length === 0 &&
+        activities.length === 0 &&
+        activityStates.length === 0 &&
+        supersededHandoffRuns.length === 0 &&
+        messages.every((change) => change.mode === 'append')
       return repo.createPatch(sessionId, {
         messages,
-        removedMessageIds: changes.flatMap((change) => change.removedMessageIds ?? []),
+        removedMessageIds,
         activities,
         ...(patchRuns.length > 0 ? { runs: patchRuns } : {}),
-        activityStates: changes.flatMap((change) => change.activityStates),
+        activityStates,
+        ...(streamDeltaOnly ? { streamDeltaOnly: true } : {}),
         ...(activityChanges.length > activities.length
           ? { resync: { messages: false, drafts: false, activityRunIds: [runId] } }
           : {}),

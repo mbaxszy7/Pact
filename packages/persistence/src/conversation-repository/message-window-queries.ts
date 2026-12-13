@@ -38,7 +38,8 @@ import {
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_PAGE_FANOUT_BATCHES,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   stripOversizedPatchRunFields,
   type AgentRun,
   type CollaborationDocument,
@@ -137,9 +138,11 @@ import {
 } from './types.js'
 import {
   activeDelegationSummaries,
+  activeFanoutBatchProjection,
+  projectFanoutBatchesForIds,
   projectSessionDelegationPolicy,
   readDelegationSummariesByIds,
-  readTerminalPreStartDelegationsForCandidates,
+  readPreStartDelegationContext,
   readWorkLogSummariesBatch,
   readWorkLogSummaryForSegment,
   recentTerminalPreStartDelegations,
@@ -199,7 +202,7 @@ function resolveProjectedSessionWorktree(
 export function metadataPatch(
   repo: ConversationRepositoryHost,
   sessionId: string,
-  options: { draftsChanged?: boolean } = {},
+  options: { draftsChanged?: boolean; fanoutBatchId?: string | undefined } = {},
 ) {
   const current = repo.database
     .select({ runId: sql<string>`json_extract(${collaborationTasks.stateJson}, '$.runId')` })
@@ -209,6 +212,7 @@ export function metadataPatch(
   const run = current && repo.findRun(current.runId)
   return createPatch(repo, sessionId, {
     runs: run ? [run] : [],
+    ...(options.fanoutBatchId ? { fanoutBatchId: options.fanoutBatchId } : {}),
     ...(options.draftsChanged
       ? {
           comments: {
@@ -980,6 +984,7 @@ export function readPage(
       session.id,
       session.status,
     )
+    const activeFanoutBatch = activeFanoutBatchProjection(repo, input.sessionId)
     const header: Extract<ConversationPage, { scope: 'messages' }>['header'] = {
       queue: repo.queueState(input.sessionId),
       ...(receivedInput ? { receivedInputIds: [receivedInput.id] } : {}),
@@ -1002,6 +1007,7 @@ export function readPage(
       nativeContexts: boundedHeaderNativeContexts(repo, input.sessionId),
       rebuildOperations: repo.rebuildOperations(input.sessionId),
       delegations: activeDelegationSummaries(repo, input.sessionId),
+      fanoutBatch: activeFanoutBatch,
       rebuildInputRecovery: repo.rebuildInputRecovery(input.sessionId),
       forkOperation: repo.forkOperation(input.sessionId),
       ...(latestRun ? { latestRun } : {}),
@@ -1083,7 +1089,7 @@ export function readPage(
         ),
       )
       .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
-      .limit(MAX_PARALLEL_READ_ONLY_FANOUT * 2)
+      .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN + 2)
       .all()
     const liveHeaderDelegations = (header.delegations ?? []).filter(
       (entry) =>
@@ -1120,12 +1126,13 @@ export function readPage(
     }
     const liveFanoutBatchIds = [
       ...new Set([
+        ...(activeFanoutBatch ? [activeFanoutBatch.batchId] : []),
         ...activeSessionRuns.flatMap((run) => (run.fanoutBatchId ? [run.fanoutBatchId] : [])),
         ...liveHeaderDelegations.flatMap((entry) =>
           entry.fanoutBatchId ? [entry.fanoutBatchId] : [],
         ),
       ]),
-    ].slice(0, MAX_PARALLEL_READ_ONLY_FANOUT)
+    ].slice(0, MAX_PAGE_FANOUT_BATCHES)
     if (liveFanoutBatchIds.length > 0) {
       const batchSiblingRows = repo.database
         .select(publicRunColumns)
@@ -1139,7 +1146,7 @@ export function readPage(
           ),
         )
         .orderBy(asc(agentRuns.createdAt), asc(sql`rowid`))
-        .limit(MAX_PARALLEL_READ_ONLY_FANOUT * 2)
+        .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN + 2)
         .all()
       for (const runRow of batchSiblingRows) {
         if (!liveSupplementById.has(runRow.id)) liveSupplementById.set(runRow.id, runRow)
@@ -1147,17 +1154,16 @@ export function readPage(
     }
     const liveSupplementRuns = [...liveSupplementById.values()].slice(
       0,
-      MAX_PARALLEL_READ_ONLY_FANOUT * 2,
+      MAX_READ_ONLY_DELEGATIONS_PER_TURN + 2,
     )
     const workLogSummaries = readWorkLogSummariesBatch(repo.database, input.sessionId, [
       ...new Set([...candidateRunIds, ...liveSupplementRuns.map((run) => run.id)]),
     ])
-    const candidatePreStartDelegations = readTerminalPreStartDelegationsForCandidates(
-      repo.database,
-      input.sessionId,
-      candidateRunIds,
-      pageUserIds,
-    )
+    const {
+      delegations: candidatePreStartDelegations,
+      parentRunsWithVisibleAssistant,
+      multiMemberBatchIds: multiMemberPreStartBatchIds,
+    } = readPreStartDelegationContext(repo.database, input.sessionId, candidateRunIds, pageUserIds)
     const headerDelegationIds = new Set((header.delegations ?? []).map((entry) => entry.id))
     const candidatePageDelegationIds: string[] = []
     for (const runRow of candidateRuns.values()) {
@@ -1204,6 +1210,17 @@ export function readPage(
     const runIds = new Set<string>()
     const admittedPreStartDelegationIds = new Set<string>()
     const admittedPageDelegationIds = new Set<string>()
+    const admittedFanoutBatchIds = new Set<string>()
+    const projectedBatchCache = new Map<
+      string,
+      ReturnType<typeof projectFanoutBatchesForIds>[number] | null
+    >()
+    const getProjectedBatch = (batchId: string) => {
+      if (projectedBatchCache.has(batchId)) return projectedBatchCache.get(batchId) ?? undefined
+      const projected = projectFanoutBatchesForIds(repo, input.sessionId, [batchId])[0] ?? null
+      projectedBatchCache.set(batchId, projected)
+      return projected ?? undefined
+    }
     const admitted: OutputTimelineItem[] = []
     for (const item of timelineItems.slice(0, CONVERSATION_PAGE_ITEMS)) {
       const row = candidateMap.get(item.id)!
@@ -1213,6 +1230,8 @@ export function readPage(
         ? [...page.terminalPreStartDelegations]
         : undefined
       const previousPageDelegations = page.pageDelegations ? [...page.pageDelegations] : undefined
+      const previousFanoutBatches = page.fanoutBatches ? [...page.fanoutBatches] : undefined
+      const previousPreStartCompacted = page.preStartDelegationsCompacted
       const segMeta = segmentMetas.get(row.id)
       const projectedMessage = {
         ...(segMeta ? segMeta : {}),
@@ -1307,19 +1326,31 @@ export function readPage(
         page.runs.push(summary)
         runIds.add(stepRun.id)
       }
-      const newlyMatchedDelegations = candidatePreStartDelegations.filter(
+      const newlyMatchedPreStart = candidatePreStartDelegations.filter(
         (delegation) =>
           !admittedPreStartDelegationIds.has(delegation.id) &&
           (row.role === 'assistant'
             ? row.runId !== null && delegation.parentRunId === row.runId
             : (row.runId !== null && delegation.parentRunId === row.runId) ||
               (delegation.rootUserMessageId === row.id &&
+                !parentRunsWithVisibleAssistant.has(delegation.parentRunId) &&
                 !candidateAssistantRunIds.has(delegation.parentRunId))),
       )
-      if (newlyMatchedDelegations.length > 0) {
+      const requiredPreStartBatchIds: string[] = []
+      for (const delegation of newlyMatchedPreStart) {
+        if (
+          delegation.fanoutBatchId &&
+          multiMemberPreStartBatchIds.has(delegation.fanoutBatchId) &&
+          !admittedFanoutBatchIds.has(delegation.fanoutBatchId) &&
+          !requiredPreStartBatchIds.includes(delegation.fanoutBatchId)
+        ) {
+          requiredPreStartBatchIds.push(delegation.fanoutBatchId)
+        }
+      }
+      if (newlyMatchedPreStart.length > 0) {
         page.terminalPreStartDelegations = [
           ...(page.terminalPreStartDelegations ?? []),
-          ...newlyMatchedDelegations,
+          ...newlyMatchedPreStart,
         ]
       }
       const newlyMatchedPageDelegations: RoleDelegationSummary[] = []
@@ -1336,7 +1367,73 @@ export function readPage(
       if (newlyMatchedPageDelegations.length > 0) {
         page.pageDelegations = [...(page.pageDelegations ?? []), ...newlyMatchedPageDelegations]
       }
+      const newlyAdmittedBatchIds: string[] = []
+      let preStartBatchOverflow = false
+      // On an indivisible first item with >MAX_PAGE_FANOUT_BATCHES pre-start batches, project the
+      // largest batches first so leftover rows stay within CONVERSATION_PAGE_ITEMS (25).
+      const orderedPreStartBatchIds =
+        admitted.length === 0 && requiredPreStartBatchIds.length > MAX_PAGE_FANOUT_BATCHES
+          ? (() => {
+              const counts = new Map<string, number>()
+              for (const d of newlyMatchedPreStart) {
+                if (d.fanoutBatchId)
+                  counts.set(d.fanoutBatchId, (counts.get(d.fanoutBatchId) ?? 0) + 1)
+              }
+              return requiredPreStartBatchIds.toSorted(
+                (a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0),
+              )
+            })()
+          : requiredPreStartBatchIds
+      for (const batchId of orderedPreStartBatchIds) {
+        if ((page.fanoutBatches?.length ?? 0) >= MAX_PAGE_FANOUT_BATCHES) {
+          preStartBatchOverflow = true
+          break
+        }
+        const projected = getProjectedBatch(batchId)
+        if (projected) {
+          page.fanoutBatches = [...(page.fanoutBatches ?? []), projected]
+          newlyAdmittedBatchIds.push(batchId)
+        }
+      }
+      for (const batchId of [
+        ...page.runs.slice(previousRuns.length).map((r) => r.fanoutBatchId),
+        ...newlyMatchedPageDelegations.map((d) => d.fanoutBatchId),
+      ]) {
+        if (
+          !batchId ||
+          admittedFanoutBatchIds.has(batchId) ||
+          newlyAdmittedBatchIds.includes(batchId) ||
+          (page.fanoutBatches?.length ?? 0) >= MAX_PAGE_FANOUT_BATCHES
+        ) {
+          continue
+        }
+        const projected = getProjectedBatch(batchId)
+        if (projected) {
+          page.fanoutBatches = [...(page.fanoutBatches ?? []), projected]
+          newlyAdmittedBatchIds.push(batchId)
+        }
+      }
+      // Keep multi-member pre-start rows in `terminalPreStartDelegations` for Remote v1 and
+      // 5th-batch-on-1-root fallback; split the page across messages first when admitted.length > 0,
+      // and only compact already-projected batch rows on an indivisible single-root message.
       if (
+        admitted.length === 0 &&
+        page.terminalPreStartDelegations?.length &&
+        page.fanoutBatches?.length &&
+        (page.terminalPreStartDelegations.length > CONVERSATION_PAGE_ITEMS || !fitsPage(page))
+      ) {
+        const projectedIds = new Set(page.fanoutBatches.map((batch) => batch.batchId))
+        const compacted = page.terminalPreStartDelegations.filter(
+          (entry) => !(entry.fanoutBatchId && projectedIds.has(entry.fanoutBatchId)),
+        )
+        if (compacted.length < page.terminalPreStartDelegations.length) {
+          page.preStartDelegationsCompacted = true
+          if (compacted.length > 0) page.terminalPreStartDelegations = compacted
+          else delete page.terminalPreStartDelegations
+        }
+      }
+      if (
+        (preStartBatchOverflow && admitted.length > 0) ||
         page.runs.length > CONVERSATION_PAGE_ITEMS ||
         (page.terminalPreStartDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
         (page.pageDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS ||
@@ -1357,13 +1454,26 @@ export function readPage(
         } else {
           delete page.pageDelegations
         }
+        if (previousFanoutBatches) {
+          page.fanoutBatches = previousFanoutBatches
+        } else {
+          delete page.fanoutBatches
+        }
+        if (previousPreStartCompacted) {
+          page.preStartDelegationsCompacted = true
+        } else {
+          delete page.preStartDelegationsCompacted
+        }
         runIds.clear()
         for (const run of previousRuns) runIds.add(run.id)
         if (admitted.length === 0) throw new OversizedConversationEntityError()
         break
       }
-      for (const delegation of newlyMatchedDelegations) {
+      for (const delegation of newlyMatchedPreStart) {
         admittedPreStartDelegationIds.add(delegation.id)
+      }
+      for (const batchId of newlyAdmittedBatchIds) {
+        admittedFanoutBatchIds.add(batchId)
       }
       for (const delegation of newlyMatchedPageDelegations) {
         admittedPageDelegationIds.add(delegation.id)
@@ -1422,6 +1532,26 @@ export function readPage(
       if (addedDelegationId) admittedPageDelegationIds.add(addedDelegationId)
     }
     attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsPage)
+    const supplementalBatchIds = [
+      ...new Set([
+        ...page.runs.flatMap((run) => (run.fanoutBatchId ? [run.fanoutBatchId] : [])),
+        ...(page.pageDelegations ?? []).flatMap((d) => (d.fanoutBatchId ? [d.fanoutBatchId] : [])),
+      ]),
+    ].filter((id) => !admittedFanoutBatchIds.has(id))
+    for (const batchId of supplementalBatchIds) {
+      if ((page.fanoutBatches?.length ?? 0) >= MAX_PAGE_FANOUT_BATCHES) break
+      const batch =
+        activeFanoutBatch?.batchId === batchId ? activeFanoutBatch : getProjectedBatch(batchId)
+      if (!batch) continue
+      const prior = page.fanoutBatches ? [...page.fanoutBatches] : undefined
+      page.fanoutBatches = [...(prior ?? []), batch]
+      if (!fitsPage(page)) {
+        if (prior) page.fanoutBatches = prior
+        else delete page.fanoutBatches
+        break
+      }
+      admittedFanoutBatchIds.add(batchId)
+    }
     if (target && input.includeHistoricalSource && !target.visible) page.hasNewer = true
     return page
   }
@@ -1918,21 +2048,31 @@ export function createPatch(
     latestRunRow ? toRun(repo, latestRunRow) : undefined,
   )
   const latestRunId = latestRun?.id
-  const received = repo.database
-    .select({ id: collaborationInputs.id })
-    .from(collaborationInputs)
-    .where(
-      and(
-        eq(collaborationInputs.sessionId, sessionId),
-        inArray(collaborationInputs.state, ['accepted', 'blocked']),
-      ),
-    )
-    .get()
-  const terminalPreStartDelegations =
-    input.terminalPreStartDelegations ?? recentTerminalPreStartDelegations(repo.database, sessionId)
+  const deltaOnly = Boolean(input.streamDeltaOnly)
+  const received = deltaOnly
+    ? undefined
+    : repo.database
+        .select({ id: collaborationInputs.id })
+        .from(collaborationInputs)
+        .where(
+          and(
+            eq(collaborationInputs.sessionId, sessionId),
+            inArray(collaborationInputs.state, ['accepted', 'blocked']),
+          ),
+        )
+        .get()
+  const terminalPreStartDelegations = deltaOnly
+    ? []
+    : (input.terminalPreStartDelegations ??
+      recentTerminalPreStartDelegations(repo.database, sessionId))
+  const fallbackBatchId =
+    input.fanoutBatchId ?? input.runs?.find((run) => run.fanoutBatchId)?.fanoutBatchId
+  const fanoutBatch = deltaOnly
+    ? undefined
+    : activeFanoutBatchProjection(repo, sessionId, fallbackBatchId)
   const patch: ConversationPatch = {
     version: 'conversation-patch-v1',
-    queue: repo.queueState(sessionId),
+    ...(deltaOnly ? {} : { queue: repo.queueState(sessionId) }),
     ...(input.receivedInputIds
       ? { receivedInputIds: input.receivedInputIds }
       : received
@@ -1948,15 +2088,20 @@ export function createPatch(
     ...(latestRunId ? { latestRunId } : {}),
     activities: input.activities ?? [],
     activityStates: input.activityStates ?? [],
-    nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
-    rebuildOperations: repo.rebuildOperations(sessionId),
-    delegations: activeDelegationSummaries(repo, sessionId),
+    ...(deltaOnly
+      ? {}
+      : {
+          nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
+          rebuildOperations: repo.rebuildOperations(sessionId),
+          delegations: activeDelegationSummaries(repo, sessionId),
+          fanoutBatch,
+          rebuildInputRecovery: repo.rebuildInputRecovery(sessionId),
+          forkOperation: repo.forkOperation(sessionId),
+        }),
     ...(terminalPreStartDelegations.length > 0 ? { terminalPreStartDelegations } : {}),
     ...(input.sessionControlActions?.length
       ? { sessionControlActions: input.sessionControlActions }
       : {}),
-    rebuildInputRecovery: repo.rebuildInputRecovery(sessionId),
-    forkOperation: repo.forkOperation(sessionId),
     ...(input.comments ? { comments: input.comments } : {}),
     ...(input.commentDraftReceipt ? { commentDraftReceipt: input.commentDraftReceipt } : {}),
     ...(input.resync ? { resync: input.resync } : {}),
@@ -1992,15 +2137,20 @@ export function createPatch(
     ...(patch.latestRunId ? { latestRunId: patch.latestRunId } : {}),
     activities: [],
     activityStates: patch.activityStates,
-    nativeContexts: patch.nativeContexts,
-    rebuildOperations: patch.rebuildOperations,
-    ...(patch.delegations ? { delegations: patch.delegations } : {}),
+    ...(patch.nativeContexts !== undefined ? { nativeContexts: patch.nativeContexts } : {}),
+    ...(patch.rebuildOperations !== undefined
+      ? { rebuildOperations: patch.rebuildOperations }
+      : {}),
+    ...(patch.delegations !== undefined ? { delegations: patch.delegations } : {}),
+    ...(patch.fanoutBatch !== undefined ? { fanoutBatch: patch.fanoutBatch } : {}),
     ...(patch.terminalPreStartDelegations
       ? { terminalPreStartDelegations: patch.terminalPreStartDelegations }
       : {}),
     ...(patch.sessionControlActions ? { sessionControlActions: patch.sessionControlActions } : {}),
-    rebuildInputRecovery: patch.rebuildInputRecovery,
-    forkOperation: patch.forkOperation,
+    ...(patch.rebuildInputRecovery !== undefined
+      ? { rebuildInputRecovery: patch.rebuildInputRecovery }
+      : {}),
+    ...(patch.forkOperation !== undefined ? { forkOperation: patch.forkOperation } : {}),
     ...(patch.commentDraftReceipt ? { commentDraftReceipt: patch.commentDraftReceipt } : {}),
     ...(patch.comments
       ? {
@@ -2032,6 +2182,7 @@ export function createPatch(
 
   const sheddableKeys = [
     'comments',
+    'fanoutBatch',
     'queue',
     'terminalPreStartDelegations',
     'sessionControlActions',

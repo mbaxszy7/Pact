@@ -149,12 +149,28 @@ export function sanitizeConversationPatchForRemoteWire(
 ): ConversationPatch {
   const nextDelegations = omitNeutralDoneOutcome(patch.delegations)
   const nextTerminalPreStart = omitNeutralDoneOutcome(patch.terminalPreStartDelegations)
-  if (!nextDelegations && !nextTerminalPreStart) return patch
+  const hasFanoutBatch = 'fanoutBatch' in patch && patch.fanoutBatch !== undefined
+  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) return patch
+  const { fanoutBatch: _omittedFanoutBatch, ...rest } = patch
   return {
-    ...patch,
+    ...rest,
     ...(nextDelegations ? { delegations: nextDelegations } : {}),
     ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
   }
+}
+
+/**
+ * Detects a message page whose pre-start terminal delegations were compacted into `fanoutBatches`
+ * (due to the 25-item or 1 MiB page budget), making it unrepresentable to a Remote v1 client once
+ * `fanoutBatches` is stripped on the wire.
+ */
+export function hasCompactedPreStartBatchesUnrepresentableInRemoteV1(value: unknown): boolean {
+  return Boolean(
+    value &&
+    typeof value === 'object' &&
+    Reflect.get(value, 'scope') === 'messages' &&
+    Reflect.get(value, 'preStartDelegationsCompacted') === true,
+  )
 }
 
 export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unknown): unknown {
@@ -166,33 +182,69 @@ export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unkno
       rawHeader && typeof rawHeader === 'object'
         ? omitNeutralDoneFromUnknownArray(Reflect.get(rawHeader, 'delegations'))
         : undefined
+    const hasHeaderFanoutBatch =
+      rawHeader !== null &&
+      typeof rawHeader === 'object' &&
+      'fanoutBatch' in rawHeader &&
+      Reflect.get(rawHeader, 'fanoutBatch') !== undefined
+    const hasPageFanoutBatches =
+      'fanoutBatches' in value && Reflect.get(value, 'fanoutBatches') !== undefined
+    const hasCompactedFlag =
+      'preStartDelegationsCompacted' in value &&
+      Reflect.get(value, 'preStartDelegationsCompacted') !== undefined
     const nextPageDelegations = omitNeutralDoneFromUnknownArray(
       Reflect.get(value, 'pageDelegations'),
     )
     const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
       Reflect.get(value, 'terminalPreStartDelegations'),
     )
-    if (!nextHeaderDelegations && !nextPageDelegations && !nextTerminalPreStart) return value
-    return {
-      ...value,
-      ...(nextHeaderDelegations && rawHeader && typeof rawHeader === 'object'
-        ? { header: { ...rawHeader, delegations: nextHeaderDelegations } }
-        : {}),
-      ...(nextPageDelegations ? { pageDelegations: nextPageDelegations } : {}),
-      ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+    if (
+      !nextHeaderDelegations &&
+      !nextPageDelegations &&
+      !nextTerminalPreStart &&
+      !hasHeaderFanoutBatch &&
+      !hasPageFanoutBatches &&
+      !hasCompactedFlag
+    ) {
+      return value
     }
+    const nextValue = Object.fromEntries(
+      Object.entries(value).filter(
+        ([key]) =>
+          !(hasPageFanoutBatches && key === 'fanoutBatches') &&
+          !(hasCompactedFlag && key === 'preStartDelegationsCompacted'),
+      ),
+    )
+    if (
+      rawHeader &&
+      typeof rawHeader === 'object' &&
+      (nextHeaderDelegations || hasHeaderFanoutBatch)
+    ) {
+      const nextHeader = Object.fromEntries(
+        Object.entries(rawHeader).filter(
+          ([key]) => !(hasHeaderFanoutBatch && key === 'fanoutBatch'),
+        ),
+      )
+      if (nextHeaderDelegations) nextHeader.delegations = nextHeaderDelegations
+      nextValue.header = nextHeader
+    }
+    if (nextPageDelegations) nextValue.pageDelegations = nextPageDelegations
+    if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
+    return nextValue
   }
   if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
     const nextDelegations = omitNeutralDoneFromUnknownArray(Reflect.get(value, 'delegations'))
     const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
       Reflect.get(value, 'terminalPreStartDelegations'),
     )
-    if (!nextDelegations && !nextTerminalPreStart) return value
-    return {
-      ...value,
-      ...(nextDelegations ? { delegations: nextDelegations } : {}),
-      ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
-    }
+    const hasFanoutBatch = 'fanoutBatch' in value && Reflect.get(value, 'fanoutBatch') !== undefined
+    if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) return value
+    const nextValue = Object.fromEntries(
+      Object.entries(value).filter(([key]) => !(hasFanoutBatch && key === 'fanoutBatch')),
+    )
+    if (nextDelegations) nextValue.delegations = nextDelegations
+    if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
+    return nextValue
   }
   return value
 }
@@ -2006,6 +2058,22 @@ export class RemoteHostService {
     }
     if (this.peers.get(peer.peerId) !== peer) return
     if (result.ok) {
+      if (
+        method === 'conversation.get.request' &&
+        hasCompactedPreStartBatchesUnrepresentableInRemoteV1(result.value)
+      ) {
+        this.sendEncryptedToPeer(peer.peerId, {
+          kind: 'rpc.response',
+          requestId,
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message:
+              'This message page requires a newer Pact client to display all parallel delegations.',
+          },
+        })
+        return
+      }
       const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value)
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',

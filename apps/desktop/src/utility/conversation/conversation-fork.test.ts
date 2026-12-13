@@ -417,14 +417,14 @@ it('releases Fork owners and preserves one committed child through 100 success/f
 
 it('bounds even synchronously rejected preparation requests and releases their entries', async () => {
   const f = await fixture()
-  const requests = Array.from({ length: 6 }, () =>
+  const requests = Array.from({ length: 9 }, () =>
     f.flow.forkSession({
       action: 'prepare',
       sourceSessionId: randomUUID(),
       messageId: randomUUID(),
     }),
   )
-  expect(f.flow.diagnostics().forkPreparations).toBe(5)
+  expect(f.flow.diagnostics().forkPreparations).toBe(8)
   expect((await Promise.all(requests)).every((reply) => !reply.ok)).toBe(true)
   expect(f.flow.diagnostics().forkPreparations).toBe(0)
   expect(native.preparing).toHaveLength(0)

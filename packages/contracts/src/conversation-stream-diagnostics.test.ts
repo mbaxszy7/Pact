@@ -80,9 +80,9 @@ it('keeps the fixed diagnostic finite, bounded and free of output or native para
   ).toBe(false)
 })
 it('rejects duplicate, excessive and inconsistent health identities while preserving legacy health', () => {
-  const base = health(Array.from({ length: 6 }, trace))
+  const base = health(Array.from({ length: 9 }, trace))
   expect(runtimeHealthSchema.safeParse(base).success).toBe(true)
-  expect(runtimeHealthSchema.safeParse(health(Array.from({ length: 7 }, trace))).success).toBe(
+  expect(runtimeHealthSchema.safeParse(health(Array.from({ length: 10 }, trace))).success).toBe(
     false,
   )
   expect(

@@ -55,11 +55,11 @@ test(
     const fixture = await createRuntimeFixture({ codexAppServer: 'shutdown_pending_delta' })
     let app: Awaited<ReturnType<typeof fixture.launch>> | undefined
     try {
-      const sessionIds = await seedSessions(fixture, 6)
+      const sessionIds = await seedSessions(fixture, 9)
       app = await fixture.launch()
       const window = await app.firstWindow()
       const accepted = await Promise.all(
-        sessionIds.slice(0, 5).map((sessionId) =>
+        sessionIds.slice(0, 8).map((sessionId) =>
           window.evaluate((id) => {
             const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
             return bridge.sendConversationMessage({
@@ -81,35 +81,35 @@ test(
           })
           return health.ok ? health.value.conversation?.activeExecutions : undefined
         })
-        .toBe(5)
+        .toBe(8)
 
-      await window.getByRole('button', { name: 'Capacity Session 5', exact: true }).click()
+      await window.getByRole('button', { name: 'Capacity Session 8', exact: true }).click()
       const composer = window.getByRole('combobox', { name: 'Message' })
-      await composer.fill('The sixth request stays here')
+      await composer.fill('The ninth request stays here')
       await window.getByRole('button', { name: 'Send message' }).click()
       await expect(window.locator('[data-pact-toast-tone="warning"]')).toContainText(
-        'At most 5 Sessions can run Agents at once.',
+        'At most 8 Sessions can run Agents at once.',
       )
-      await expect.poll(() => composer.textContent()).toBe('The sixth request stays here')
+      await expect.poll(() => composer.textContent()).toBe('The ninth request stays here')
       await expect(window.locator('article[data-pact-speaker="user"]')).toHaveCount(0)
-      const sixthPage = await window.evaluate((sessionId) => {
+      const ninthPage = await window.evaluate((sessionId) => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
         return bridge.getConversation({
           scope: 'messages',
           sessionId,
         })
-      }, sessionIds[5]!)
+      }, sessionIds[8]!)
       expect(
-        sixthPage.ok && sixthPage.value.scope === 'messages' && sixthPage.value.messages.length,
+        ninthPage.ok && ninthPage.value.scope === 'messages' && ninthPage.value.messages.length,
       ).toBe(0)
       const health = await window.evaluate(() => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
         return bridge.getRuntimeHealth()
       })
       expect(health.ok && health.value.conversation).toMatchObject({
-        activeExecutions: 5,
+        activeExecutions: 8,
         preparingExecutions: 0,
-        adapterSlots: 5,
+        adapterSlots: 8,
       })
     } finally {
       if (app) await closeRealWorkspace({ app, fixture })
@@ -123,7 +123,7 @@ test('sequential Sessions keep at most five Adapter slots', { tag: '@determinist
   const fixture = await createRuntimeFixture({ codexAppServer: 'complete' })
   let app: Awaited<ReturnType<typeof fixture.launch>> | undefined
   try {
-    const sessionIds = await seedSessions(fixture, 10)
+    const sessionIds = await seedSessions(fixture, 12)
     app = await fixture.launch()
     const window = await app.firstWindow()
     for (const sessionId of sessionIds) {
@@ -154,7 +154,7 @@ test('sequential Sessions keep at most five Adapter slots', { tag: '@determinist
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
         return bridge.getRuntimeHealth()
       })
-      expect(health.ok && (health.value.conversation?.adapterSlots ?? 0) <= 5).toBe(true)
+      expect(health.ok && (health.value.conversation?.adapterSlots ?? 0) <= 8).toBe(true)
     }
   } finally {
     if (app) await quitPact(app)

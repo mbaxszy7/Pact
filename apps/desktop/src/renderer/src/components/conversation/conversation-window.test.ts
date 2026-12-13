@@ -1354,4 +1354,139 @@ describe('Conversation resident window', () => {
       [run1Id, run2Id, run3Id, run4Id].toSorted(),
     )
   })
+
+  it('clears stale live fanoutBatch on authoritative null patch while preserving it on streamDeltaOnly (Astra R1 A4)', () => {
+    const user = message(0)
+    const parentRunId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+    const liveBatch = {
+      batchId,
+      parentRunId,
+      rootUserMessageId: user.id,
+      members: [
+        {
+          delegationId: crypto.randomUUID(),
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex' as const,
+          status: 'queued_on_turn' as const,
+          goal: 'Queued task 1',
+          canSkip: true,
+        },
+        {
+          delegationId: crypto.randomUUID(),
+          ordinal: 2,
+          roleSlug: 'security',
+          agentId: 'claude' as const,
+          status: 'queued_on_turn' as const,
+          goal: 'Queued task 2',
+          canSkip: true,
+        },
+      ],
+    }
+    const initialPage = page([user], { observationSequence: 1 })
+    initialPage.header.fanoutBatch = liveBatch
+    initialPage.fanoutBatches = [liveBatch]
+    const w0 = windowFromPage(initialPage)
+    expect(w0.view.fanoutBatches).toHaveLength(1)
+
+    // streamDeltaOnly omits fanoutBatch (undefined): live batch MUST be preserved.
+    const deltaPatch = patch(2)
+    delete deltaPatch.fanoutBatch
+    const wDelta = mergeConversationPatch(w0, deltaPatch).window
+    expect(wDelta.view.fanoutBatches).toHaveLength(1)
+    expect(wDelta.view.fanoutBatches?.[0]?.members[0]?.canSkip).toBe(true)
+
+    // Authoritative non-delta patch with fanoutBatch: null MUST clear stale live batch.
+    const clearPatch = { ...patch(3), fanoutBatch: null }
+    const wCleared = mergeConversationPatch(wDelta, clearPatch).window
+    expect(wCleared.view.fanoutBatches).toBeUndefined()
+
+    // Authoritative terminal cancelled projection replaces live batch with canSkip=false.
+    const cancelledBatch = {
+      ...liveBatch,
+      members: liveBatch.members.map((m) =>
+        Object.assign({}, m, {
+          status: 'cancelled' as const,
+          canSkip: false,
+        }),
+      ),
+    }
+    const wCancelled = mergeConversationPatch(wDelta, {
+      ...patch(3),
+      fanoutBatch: cancelledBatch,
+    }).window
+    expect(wCancelled.view.fanoutBatches).toHaveLength(1)
+    expect(
+      wCancelled.view.fanoutBatches?.[0]?.members.every(
+        (m) => m.status === 'cancelled' && !m.canSkip,
+      ),
+    ).toBe(true)
+
+    // R2-3: Stale obs=1 page arriving after obs=3 patch MUST NOT overwrite cancelled state or
+    // resurrect a cleared live batch, while still merging older settled historical batches.
+    const historicalMsg = message(1)
+    const historicalBatch = {
+      batchId: crypto.randomUUID(),
+      parentRunId: crypto.randomUUID(),
+      rootUserMessageId: historicalMsg.id,
+      members: [
+        {
+          delegationId: crypto.randomUUID(),
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex' as const,
+          status: 'completed' as const,
+          goal: 'Older completed',
+          canSkip: false,
+        },
+      ],
+    }
+    const stalePage = page([historicalMsg, user], { observationSequence: 1 })
+    stalePage.header.fanoutBatch = liveBatch
+    stalePage.fanoutBatches = [liveBatch, historicalBatch]
+    const wAfterStaleOnCancelled = mergeMessagePage(wCancelled, stalePage, 'older')
+    const mergedCancelled = wAfterStaleOnCancelled.view.fanoutBatches?.find(
+      (b) => b.batchId === liveBatch.batchId,
+    )
+    expect(mergedCancelled?.members.every((m) => m.status === 'cancelled' && !m.canSkip)).toBe(true)
+    expect(
+      wAfterStaleOnCancelled.view.fanoutBatches?.some((b) => b.batchId === historicalBatch.batchId),
+    ).toBe(true)
+
+    const wAfterStaleOnCleared = mergeMessagePage(wCleared, stalePage, 'around')
+    expect(
+      wAfterStaleOnCleared.view.fanoutBatches?.some((b) => b.batchId === liveBatch.batchId),
+    ).toBe(false)
+    expect(
+      wAfterStaleOnCleared.view.fanoutBatches?.some((b) => b.batchId === historicalBatch.batchId),
+    ).toBe(true)
+
+    // Bucket A Advisory: retaining >12 batches never evicts the active live batch.
+    let wCap = w0
+    for (let p = 0; p < 5; p += 1) {
+      const olderMsg = message(100 + p)
+      const olderBatches = Array.from({ length: 3 }, (_, j) => ({
+        batchId: crypto.randomUUID(),
+        parentRunId: crypto.randomUUID(),
+        rootUserMessageId: olderMsg.id,
+        members: [
+          {
+            delegationId: crypto.randomUUID(),
+            ordinal: j + 1,
+            roleSlug: 'advisor',
+            agentId: 'codex' as const,
+            status: 'completed' as const,
+            goal: `Hist ${p}-${j}`,
+            canSkip: false,
+          },
+        ],
+      }))
+      const histPage = page([olderMsg], { observationSequence: 1 })
+      histPage.fanoutBatches = olderBatches
+      wCap = mergeMessagePage(wCap, histPage, 'older')
+    }
+    expect(wCap.view.fanoutBatches!.length).toBeLessThanOrEqual(12)
+    expect(wCap.view.fanoutBatches!.some((b) => b.batchId === liveBatch.batchId)).toBe(true)
+  })
 })

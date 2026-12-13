@@ -172,6 +172,7 @@ export function codexPromptInput(
   envelope: AgentPromptEnvelope,
   navigate?: AgentSourceNavigation,
   navigateCutoff?: CutoffSourceNavigator,
+  options?: { readonly omitCompactRoster?: boolean | undefined },
 ) {
   type Input =
     | { type: 'text'; text: string; text_elements: never[] }
@@ -180,7 +181,7 @@ export function codexPromptInput(
   const input: Input[] = [
     {
       type: 'text',
-      text: serializeAgentPromptEnvelopeWithCutoffs(envelope, navigate, navigateCutoff),
+      text: serializeAgentPromptEnvelopeWithCutoffs(envelope, navigate, navigateCutoff, options),
       text_elements: [],
     },
   ]

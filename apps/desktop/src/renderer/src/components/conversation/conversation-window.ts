@@ -8,6 +8,7 @@ import type {
   ConversationPageMessage,
   ConversationPatch,
   ConversationSnapshot,
+  FanoutBatchProjection,
   NativeAgentContext,
   NativeRebuildOperation,
   AgentRun,
@@ -64,6 +65,7 @@ export interface ConversationViewProjection {
   forkBlocked?: boolean | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
   delegations?: RoleDelegationSummary[] | undefined
+  fanoutBatches?: FanoutBatchProjection[] | undefined
   terminalPreStartDelegations?: RoleDelegationSummary[] | undefined
   sessionControlActions?: SessionControlActionSummary[] | undefined
   rebuildInputRecovery?: ConversationSnapshot['rebuildInputRecovery']
@@ -76,6 +78,7 @@ export interface ConversationViewProjection {
 
 export const MAX_RESIDENT_ACTIVITY_SEGMENTS = 6
 const MAX_TERMINAL_PRE_START_DELEGATIONS = 150
+const MAX_RESIDENT_FANOUT_BATCHES = 12
 
 export function activitySegmentKey(runId: string, segmentOrdinal: number): string {
   return `${runId}:${segmentOrdinal}`
@@ -162,9 +165,82 @@ function isLiveDelegation(item: RoleDelegationSummary): boolean {
   )
 }
 
+function isLiveFanoutBatch(batch: FanoutBatchProjection): boolean {
+  return batch.members.some(
+    (member) =>
+      member.status === 'queued_on_turn' ||
+      member.status === 'awaiting_approval' ||
+      member.status === 'approved' ||
+      member.status === 'running' ||
+      member.clarificationStatus === 'pending_lead' ||
+      member.clarificationStatus === 'pending_user',
+  )
+}
+
+function mergeFanoutBatches(
+  current: readonly FanoutBatchProjection[] | undefined,
+  incomingBatches: readonly FanoutBatchProjection[] | undefined,
+  activeBatch: FanoutBatchProjection | null | undefined,
+  retainedRunIds?: ReadonlySet<string>,
+  retainedMessageIds?: ReadonlySet<string>,
+  preferCurrentBatches = false,
+): FanoutBatchProjection[] | undefined {
+  const incomingIds = new Set((incomingBatches ?? []).map((batch) => batch.batchId))
+  const byId = new Map<string, FanoutBatchProjection>()
+  for (const batch of current ?? []) {
+    if (
+      activeBatch !== undefined &&
+      activeBatch?.batchId !== batch.batchId &&
+      isLiveFanoutBatch(batch) &&
+      !incomingIds.has(batch.batchId)
+    ) {
+      continue
+    }
+    byId.set(batch.batchId, batch)
+  }
+  for (const batch of incomingBatches ?? []) {
+    if (preferCurrentBatches && (byId.has(batch.batchId) || isLiveFanoutBatch(batch))) {
+      continue
+    }
+    byId.set(batch.batchId, batch)
+  }
+  if (activeBatch) {
+    byId.set(activeBatch.batchId, activeBatch)
+  }
+  if (byId.size === 0) return undefined
+  const retained: FanoutBatchProjection[] = []
+  for (const batch of byId.values()) {
+    if (
+      activeBatch?.batchId === batch.batchId ||
+      isLiveFanoutBatch(batch) ||
+      !retainedRunIds ||
+      !retainedMessageIds ||
+      retainedRunIds.has(batch.parentRunId) ||
+      retainedMessageIds.has(batch.rootUserMessageId) ||
+      batch.members.some((m) => m.specialistRunId && retainedRunIds.has(m.specialistRunId))
+    ) {
+      retained.push(batch)
+    }
+  }
+  if (retained.length === 0) return undefined
+  if (retained.length <= MAX_RESIDENT_FANOUT_BATCHES) return retained
+  const priority: FanoutBatchProjection[] = []
+  const historical: FanoutBatchProjection[] = []
+  for (const batch of retained) {
+    if (activeBatch?.batchId === batch.batchId || isLiveFanoutBatch(batch)) {
+      priority.push(batch)
+    } else {
+      historical.push(batch)
+    }
+  }
+  const keepHistorical = Math.max(0, MAX_RESIDENT_FANOUT_BATCHES - priority.length)
+  return [...historical.slice(-keepHistorical), ...priority].slice(-MAX_RESIDENT_FANOUT_BATCHES)
+}
+
 function collectLiveRetainedRunIds(
   runs: readonly ConversationSnapshot['runs'][number][],
   delegations?: readonly RoleDelegationSummary[],
+  fanoutBatches?: readonly FanoutBatchProjection[],
 ): Set<string> {
   const activeFanoutBatchIds = new Set<string>()
   const retained = new Set<string>()
@@ -181,6 +257,14 @@ function collectLiveRetainedRunIds(
     if (delegation.specialistRunId) retained.add(delegation.specialistRunId)
     if (delegation.parentRunId) retained.add(delegation.parentRunId)
     if (delegation.fanoutBatchId) activeFanoutBatchIds.add(delegation.fanoutBatchId)
+  }
+  for (const batch of fanoutBatches ?? []) {
+    if (!isLiveFanoutBatch(batch)) continue
+    activeFanoutBatchIds.add(batch.batchId)
+    retained.add(batch.parentRunId)
+    for (const member of batch.members) {
+      if (member.specialistRunId) retained.add(member.specialistRunId)
+    }
   }
   if (activeFanoutBatchIds.size > 0) {
     for (const run of runs) {
@@ -831,6 +915,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
           [page.pageDelegations],
           initialRunIds,
         ),
+        fanoutBatches: mergeFanoutBatches(undefined, page.fanoutBatches, page.header.fanoutBatch),
         terminalPreStartDelegations: mergeTerminalPreStartDelegations(
           undefined,
           page.terminalPreStartDelegations,
@@ -1067,6 +1152,14 @@ export function mergeMessagePage(
             : (page.header.delegations ?? current.view.delegations),
           [sameIncarnation ? current.view.delegations : undefined, page.pageDelegations],
           runIds,
+        ),
+        fanoutBatches: mergeFanoutBatches(
+          sameIncarnation ? current.view.fanoutBatches : undefined,
+          page.fanoutBatches,
+          keepCurrentValues ? undefined : page.header.fanoutBatch,
+          runIds,
+          retainedIds,
+          keepCurrentValues,
         ),
         terminalPreStartDelegations: mergeTerminalPreStartDelegations(
           sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
@@ -1896,9 +1989,15 @@ export function mergeConversationPatch(
   for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
   for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
   if (latestRun) retainedRunIds.add(latestRun.id)
+  const nextFanoutBatches = mergeFanoutBatches(
+    current.view.fanoutBatches,
+    undefined,
+    patch.fanoutBatch,
+  )
   for (const id of collectLiveRetainedRunIds(
     [...runs.values()],
     patch.delegations ?? current.view.delegations,
+    nextFanoutBatches,
   )) {
     retainedRunIds.add(id)
   }
@@ -1944,6 +2043,13 @@ export function mergeConversationPatch(
       delegations: patch.delegations
         ? mergeResidentDelegations(patch.delegations, [current.view.delegations], retainedRunIds)
         : current.view.delegations,
+      fanoutBatches: mergeFanoutBatches(
+        current.view.fanoutBatches,
+        undefined,
+        patch.fanoutBatch,
+        retainedRunIds,
+        retainedMessageIds,
+      ),
       terminalPreStartDelegations: mergeTerminalPreStartDelegations(
         current.view.terminalPreStartDelegations,
         patch.terminalPreStartDelegations,

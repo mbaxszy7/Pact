@@ -638,6 +638,7 @@ export function registerConversationIpcHandlers(
         Boolean(payload.sessionControlActions?.length) ||
         payload.queue !== undefined ||
         Boolean(payload.delegations?.length) ||
+        payload.fanoutBatch !== undefined ||
         Boolean(payload.terminalPreStartDelegations?.length) ||
         payload.messages.some((change) => change.message.role !== 'user') ||
         payload.runs.some(

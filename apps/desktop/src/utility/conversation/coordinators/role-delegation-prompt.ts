@@ -156,7 +156,6 @@ export function buildSpecialistTaskPrompt(input: {
       input.strictFrozenReadOnly
         ? 'Access: Read-only (frozen workflow stage). Do not edit repository files or run mutating commands.'
         : 'Access: Read-only role. Do not modify repository files. You may inspect files, run read-only diagnostic commands, and use configured MCP tools under session permissions.',
-      'Parallelism: When this task spans multiple independent files, logs, or areas, you may use native read-only subagents in parallel and synthesize one concise result; skip subagents for simple single-target checks.',
     )
     if (input.clarification) {
       lines.push(

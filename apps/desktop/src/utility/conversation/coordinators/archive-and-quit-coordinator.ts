@@ -28,8 +28,10 @@ import type {
 
 import {
   classifyWorkspaceArchiveMessage,
+  NATIVE_MENU_ITEMS,
   NATIVE_QUIT_PREPARATION_MS,
   sessionDeletePreviewSchema,
+  WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES,
   WORKSPACE_ARCHIVE_PREVIEW_MS,
   WORKSPACE_ARCHIVE_STOP_MS,
   WORKSPACE_ARCHIVE_TASK_LIMIT,
@@ -45,6 +47,7 @@ import type { NativeObservation } from '../conversation-types'
 
 import { canonicalizePathSync } from '../../session-workspace/session-workspace-root'
 import { AgyAgentAdapter } from '../agy-agent-adapter'
+import { MAX_AGENT_OPERATIONS } from '../conversation-types'
 import { disposeDefaultAgySkillProbes } from '../native-skill-catalog'
 
 const COMPLETED_DELETE_RECEIPT_MAX_ITEMS = 16
@@ -167,7 +170,7 @@ export class ArchiveAndQuitCoordinator {
               : 'input',
         })
     }
-    if (attention.size > 8 || states.size > 5)
+    if (attention.size > MAX_AGENT_OPERATIONS || states.size > MAX_AGENT_OPERATIONS)
       throw new Error('Native owner metadata exceeds its item budget.')
     const running = [...states].flatMap(([id, state]) => {
       const row = this.core.sessions.findNativeRow(id)
@@ -190,9 +193,9 @@ export class ArchiveAndQuitCoordinator {
         .filter((item) => !liveIds.has(item.row.sessionId))
       const attention = [...live.attention, ...durable.map((item) => item.row)].slice(0, 5)
       const attentionIds = new Set(attention.map((row) => row.sessionId))
-      const running = live.running.filter(
-        (row) => !attentionIds.has(row.sessionId) && !liveIds.has(row.sessionId),
-      )
+      const running = live.running
+        .filter((row) => !attentionIds.has(row.sessionId) && !liveIds.has(row.sessionId))
+        .slice(0, NATIVE_MENU_ITEMS)
       const grouped = new Set([
         ...liveIds,
         ...attentionIds,
@@ -1096,17 +1099,25 @@ export class ArchiveAndQuitCoordinator {
       add(entry.sessionId, `route:${entry.userMessageId}:${entry.protectedAgentId}`, 'continuing')
     for (const { sessionId, identity } of this.core.delegations.activeSessionIdentities())
       add(sessionId, identity, 'continuing')
+    for (const entry of this.core.conversations.archives.pendingDelegations(scope))
+      add(entry.sessionId, entry.identity, 'continuing')
     for (const entry of this.core.conversations.pendingRoutedContinuations(scope))
       add(entry.sessionId, `pending:${entry.userMessageId}:${entry.agentId}`, 'continuing')
     for (const entry of this.core.conversations.archives.pendingInputs(scope))
       add(entry.sessionId, `input:${entry.id}`, 'continuing')
     const allTasks = [...identities].map(([sessionId, entry]) => {
       const meta = this.core.conversations.archives.sessionMetadata(sessionId)!
+      const identity = [...new Set(entry.ids)].toSorted().join('|')
+      if (Buffer.byteLength(identity, 'utf8') > WORKSPACE_ARCHIVE_IDENTITY_MAX_BYTES) {
+        throw new WorkspaceArchiveConflictError(
+          'Too many tasks changed at once. Nothing was stopped; try again.',
+        )
+      }
       const task: WorkspaceArchiveTask = {
         sessionId,
         title: meta.title,
         state: entry.state,
-        identity: entry.ids.toSorted().join('|'),
+        identity,
       }
       if (meta.titlePlaceholderKind) {
         task.titlePlaceholderKind = meta.titlePlaceholderKind
@@ -1283,9 +1294,20 @@ export class ArchiveAndQuitCoordinator {
           for (const task of work.tasks) {
             this.core.conversations.setReceivedInputState(task.sessionId, 'cancelled')
             this.core.conversations.pauseCollaboration(task.sessionId, 'user')
+            const cancelledDelegations = this.core.conversations.cancelActiveDelegationsForStop(
+              task.sessionId,
+              'workspace_archived',
+            )
             retiredPatches.push(
               this.core.conversations.cancelPendingRoutedContinuation(task.sessionId),
             )
+            if (cancelledDelegations.cancelledIds.length > 0) {
+              retiredPatches.push(
+                this.core.conversations.metadataPatch(task.sessionId, {
+                  fanoutBatchId: cancelledDelegations.affectedFanoutBatchIds[0],
+                }),
+              )
+            }
           }
         },
         { destructive },
@@ -1356,10 +1378,13 @@ export class ArchiveAndQuitCoordinator {
           .directFanoutSnapshots()
           .filter((owner) => owner.sessionId === sessionId)
         const continuation = this.core.preparingContinuations.get(sessionId)
+        const delegationPreparations =
+          this.core.delegations.preparationCompletionsForSession(sessionId)
         const promises = [
           ...executions.map((entry) => entry.completion),
           ...fanouts.map((entry) => entry.completion),
           continuation?.completion,
+          ...delegationPreparations,
           ...preparations.map((entry) => entry.task),
         ].filter((promise): promise is Promise<void> | Promise<RpcResult<ConversationPatch>> =>
           Boolean(promise),

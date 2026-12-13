@@ -5,17 +5,18 @@ import {
   buildBoundedDelegationSummary,
   decodeDelegationResumeFailure,
   defaultDelegationContextMode,
-  DELEGATION_READ_ONLY_AUTO_LIMIT,
   DELEGATION_READ_ONLY_MAX_LIMIT,
   DELEGATION_WRITE_MAX_LIMIT,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  USER_SKIPPED_QUEUED_REASON,
   delegateRoleInputSchema,
   delegationClarificationSchema,
   deriveRolePersistence,
   normalizeDelegationOutcomeKind,
+  requiredReadOnlyDelegationApproval,
   resolveLeadDelegationPolicy,
   writeApprovalGrantSchema,
   type CollaborationTask,
@@ -550,7 +551,7 @@ function countRootDelegationUsageTx(
             inArray(roleDelegations.status, ['failed', 'cancelled']),
             isNotNull(roleDelegations.specialistRunId),
           ),
-          sql`EXISTS (SELECT 1 FROM agent_runs r WHERE r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
+          sql`EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = ${roleDelegations.sessionId} AND r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
         ),
       ),
     )
@@ -596,16 +597,10 @@ export function evaluateRequiredApprovalKindTx(
     delegation.rootUserMessageId,
   )
   if (delegation.capability === 'read_only') {
-    if (quota.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT && !session.delegationLimitDisabled) {
-      return 'limit_read_only'
-    }
-    if (
-      quota.readOnlyUsed >= DELEGATION_READ_ONLY_AUTO_LIMIT &&
-      !session.autoApproveReadOnlyDelegations
-    ) {
-      return 'read_only_ask'
-    }
-    return undefined
+    return requiredReadOnlyDelegationApproval({
+      readOnlyUsed: quota.readOnlyUsed,
+      limitDisabled: session.delegationLimitDisabled,
+    })
   }
   if (!isGitRepo) {
     return 'write_non_git'
@@ -978,7 +973,7 @@ export function isLeadRunSupersededTx(
       and(
         eq(agentRuns.sessionId, parentRun.sessionId),
         ne(agentRuns.id, parentRun.id),
-        sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = ${agentRuns.id} OR d.id = ${agentRuns.delegationId}))`,
+        sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = "agent_runs"."id" OR d.id = "agent_runs"."delegation_id"))`,
         parentRowid !== undefined
           ? or(
               sql`rowid > ${parentRowid}`,
@@ -1188,11 +1183,11 @@ function validateRoleDelegationCandidateTx(
         nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
       }
     }
-    if (existingOnParent.length >= MAX_PARALLEL_READ_ONLY_FANOUT) {
+    if (existingOnParent.length >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
       return {
         ok: false,
         code: 'delegation_already_queued',
-        message: `At most ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only delegations may be queued in parallel per Lead turn.`,
+        message: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued in parallel per Lead turn.`,
         remainingQuota,
         nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
       }
@@ -1237,7 +1232,11 @@ function validateRoleDelegationCandidateTx(
   }
 
   const priorDeclinedRows = transaction
-    .select({ id: roleDelegations.id, goal: roleDelegations.goal })
+    .select({
+      id: roleDelegations.id,
+      goal: roleDelegations.goal,
+      declineReason: roleDelegations.declineReason,
+    })
     .from(roleDelegations)
     .where(
       and(
@@ -1251,9 +1250,10 @@ function validateRoleDelegationCandidateTx(
     .all()
   const priorDeclined = priorDeclinedRows.find(
     (row) =>
-      activeRole.capability === 'write' ||
-      parentIsReadOnly ||
-      row.goal.trim() === parsedData.goal.trim(),
+      row.declineReason !== USER_SKIPPED_QUEUED_REASON &&
+      (activeRole.capability === 'write' ||
+        parentIsReadOnly ||
+        row.goal.trim() === parsedData.goal.trim()),
   )
   if (priorDeclined) {
     return {
@@ -1658,6 +1658,7 @@ export function supersedeUnstartedDelegationsForParentRun(
     .update(roleDelegations)
     .set({
       status: 'cancelled',
+      clarificationJson: sql`CASE WHEN ${roleDelegations.clarificationJson} IS NOT NULL AND json_extract(${roleDelegations.clarificationJson}, '$.status') IN ('pending_lead', 'pending_user') THEN NULL ELSE ${roleDelegations.clarificationJson} END`,
       declineReason,
       resumeClaimedAt: now,
       updatedAt: now,
@@ -1698,7 +1699,11 @@ export function cancelUnstartedDelegationsForParentRun(
 ): ConversationPatch | undefined {
   const sessionId = host.database.transaction((transaction) => {
     const unstarted = transaction
-      .select({ id: roleDelegations.id, sessionId: roleDelegations.sessionId })
+      .select({
+        id: roleDelegations.id,
+        sessionId: roleDelegations.sessionId,
+        fanoutBatchId: roleDelegations.fanoutBatchId,
+      })
       .from(roleDelegations)
       .where(
         and(
@@ -1709,6 +1714,8 @@ export function cancelUnstartedDelegationsForParentRun(
       .all()
     if (unstarted.length === 0) return undefined
     const targetSessionId = unstarted[0]!.sessionId
+    const affectedFanoutBatchId =
+      unstarted.find((row) => row.fanoutBatchId !== null)?.fanoutBatchId ?? undefined
     const currentTask = collaboration(host, targetSessionId)
     const cleared = supersedeUnstartedDelegationsForParentRun(
       host,
@@ -1720,9 +1727,11 @@ export function cancelUnstartedDelegationsForParentRun(
       currentTask.revision += 1
       saveCollaboration(host, currentTask)
     }
-    return targetSessionId
+    return { sessionId: targetSessionId, fanoutBatchId: affectedFanoutBatchId }
   })
-  return sessionId ? host.metadataPatch(sessionId) : undefined
+  return sessionId
+    ? host.metadataPatch(sessionId.sessionId, { fanoutBatchId: sessionId.fanoutBatchId })
+    : undefined
 }
 
 /**
@@ -1738,6 +1747,7 @@ export function reconcileLeadTurnDelegations(
   readonly queuedDelegation?: StoredRoleDelegationRecord | undefined
   readonly queuedDelegations?: StoredRoleDelegationRecord[] | undefined
   readonly supersededDelegationId?: string | undefined
+  readonly supersededFanoutBatchId?: string | undefined
 } {
   return host.database.transaction((transaction) => {
     const queuedRows = transaction
@@ -1758,6 +1768,8 @@ export function reconcileLeadTurnDelegations(
       .all()
     const queued = queuedRows[0]
     if (!queued) return {}
+    const fanoutBatchId =
+      queuedRows.find((row) => row.fanoutBatchId !== null)?.fanoutBatchId ?? undefined
     if (options.planSubmitted) {
       const currentTask = collaboration(host, queued.sessionId)
       const cleared = supersedeUnstartedDelegationsForParentRun(
@@ -1770,7 +1782,10 @@ export function reconcileLeadTurnDelegations(
         currentTask.revision += 1
         saveCollaboration(host, currentTask)
       }
-      return { supersededDelegationId: queued.id }
+      return {
+        supersededDelegationId: queued.id,
+        ...(fanoutBatchId ? { supersededFanoutBatchId: fanoutBatchId } : {}),
+      }
     }
     const parentRun = transaction
       .select({
@@ -1803,7 +1818,10 @@ export function reconcileLeadTurnDelegations(
         currentTask.revision += 1
         saveCollaboration(host, currentTask)
       }
-      return { supersededDelegationId: queued.id }
+      return {
+        supersededDelegationId: queued.id,
+        ...(fanoutBatchId ? { supersededFanoutBatchId: fanoutBatchId } : {}),
+      }
     }
     const records = queuedRows.map(toDelegationRecord)
     return { queuedDelegation: records[0], queuedDelegations: records }

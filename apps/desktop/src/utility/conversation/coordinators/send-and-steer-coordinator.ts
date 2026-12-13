@@ -1690,7 +1690,11 @@ export class SendAndSteerCoordinator {
         this.core.recovery.preemptSilentNativeChecksForCapacity()
         firstFanoutSlot = this.core.tryReserveAdapterSlot(
           `${input.sessionId}:${agentId}:fanout-init:${input.clientMessageId}`,
-          MAX_ADAPTER_SLOTS,
+          {
+            maxSlots: MAX_ADAPTER_SLOTS,
+            admissionClass: 'foreground',
+            allowFanoutRebind: true,
+          },
         )
         if (!firstFanoutSlot) return this.core.capacityFailure()
       }
@@ -2385,7 +2389,11 @@ export class SendAndSteerCoordinator {
                 if (canAdmit) {
                   const siblingSlot = this.core.tryReserveAdapterSlot(
                     `${input.sessionId}:${siblingRole.agentId}:fanout-prep:${directFanoutBatchId}:${siblingRole.id}`,
-                    MAX_ADAPTER_SLOTS,
+                    {
+                      maxSlots: MAX_ADAPTER_SLOTS,
+                      admissionClass: 'foreground',
+                      allowFanoutRebind: true,
+                    },
                   )
                   if (siblingSlot) {
                     this.core.directFanoutPrepCount += 1

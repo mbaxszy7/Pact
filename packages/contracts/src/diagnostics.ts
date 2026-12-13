@@ -290,7 +290,16 @@ export const diagnosticEventSchema = z.strictObject({
   sourceRead: sourceReadDiagnosticSchema.optional(),
   planStage: z.enum(['capture', 'submission']).optional(),
   delegationStage: z
-    .enum(['evaluate', 'dispatch', 'settlement', 'resume', 'retry_resume', 'readonly_audit'])
+    .enum([
+      'admit',
+      'evaluate',
+      'dispatch',
+      'skip',
+      'settlement',
+      'resume',
+      'retry_resume',
+      'readonly_audit',
+    ])
     .optional(),
   readonlyAuditStage: z.enum(['baseline', 'final']).optional(),
   readonlyAuditReason: z
@@ -323,6 +332,9 @@ export const diagnosticEventSchema = z.strictObject({
       'settings_changed',
       'loop_breaker_paused',
       'resume_failed',
+      'capacity_deferred',
+      'approval_required',
+      'user_skipped_queued',
     ])
     .optional(),
   planReason: z

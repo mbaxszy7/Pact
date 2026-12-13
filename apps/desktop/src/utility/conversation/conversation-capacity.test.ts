@@ -62,7 +62,7 @@ async function fixture() {
     kind: 'git',
     createdAt,
   })
-  const sessionIds = Array.from({ length: 7 }, () => randomUUID())
+  const sessionIds = Array.from({ length: 10 }, () => randomUUID())
   sessionIds.forEach((sessionId, index) =>
     db.sessionRepository.create(
       { id: sessionId, projectId, title: `Session ${index}`, createdAt },
@@ -414,26 +414,26 @@ describe('App-wide Agent admission', () => {
     }
   })
 
-  it('reserves five slots before readiness and rejects the sixth without writes', async () => {
+  it('reserves eight slots before readiness and rejects the ninth without writes', async () => {
     const f = await fixture()
     const gate = Promise.withResolvers<RpcResult<RuntimePreparation>>()
     const probe = vi.spyOn(f.preparation, 'inspectReadiness').mockImplementation(() => gate.promise)
     try {
       const requests = f.sessionIds
-        .slice(0, 5)
+        .slice(0, 8)
         .map((sessionId) => f.conversation.send(sendInput(sessionId)))
       expect(f.conversation.diagnostics()).toMatchObject({
-        preparingExecutions: 5,
+        preparingExecutions: 8,
         activeExecutions: 0,
       })
       const before = f.db.conversationRepository.diagnostics().eventTransactions
-      const refused = await f.conversation.send(sendInput(f.sessionIds[5]!))
+      const refused = await f.conversation.send(sendInput(f.sessionIds[8]!))
       expect(refused).toMatchObject({ ok: false, error: { code: 'AGENT_CAPACITY' } })
-      await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(5))
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(8))
       expect(f.db.conversationRepository.diagnostics().eventTransactions).toBe(before)
       const page = f.db.conversationRepository.readPage({
         scope: 'messages',
-        sessionId: f.sessionIds[5]!,
+        sessionId: f.sessionIds[8]!,
       })
       expect(page.scope === 'messages' && page.messages.length).toBe(0)
 
@@ -441,8 +441,8 @@ describe('App-wide Agent admission', () => {
       await Promise.all(requests)
       expect(f.conversation.diagnostics()).toMatchObject({ preparingExecutions: 0 })
       probe.mockResolvedValue(ready)
-      expect((await f.conversation.send(sendInput(f.sessionIds[5]!))).ok).toBe(true)
-      expect(probe).toHaveBeenCalledTimes(6)
+      expect((await f.conversation.send(sendInput(f.sessionIds[8]!))).ok).toBe(true)
+      expect(probe).toHaveBeenCalledTimes(9)
     } finally {
       gate.resolve(unavailable)
       await f.conversation.dispose()

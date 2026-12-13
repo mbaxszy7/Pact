@@ -1,11 +1,13 @@
-import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
   defaultDelegationContextMode,
   defaultLeadPermissionMode,
+  LEAD_ROLE_ID,
+  MAX_DELEGATED_READ_ONLY_CONCURRENCY,
   MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  USER_SKIPPED_QUEUED_REASON,
   delegationClarificationSchema,
   deriveRolePersistence,
   type AgentRun,
@@ -131,7 +133,11 @@ export function recordDelegationDecision(
     readonly expectedApprovalKind?: RoleDelegationApprovalKind | undefined
   },
 ): DelegationDecisionOutcome {
-  if (input.decision === 'answer_clarification' || input.decision === 'retry_resume') {
+  if (
+    input.decision === 'answer_clarification' ||
+    input.decision === 'retry_resume' ||
+    input.decision === 'skip_queued'
+  ) {
     throw new RunOperationConflictError(
       `Decision "${input.decision}" cannot be recorded through approval resolution.`,
     )
@@ -387,6 +393,42 @@ export function recordDelegationDecision(
     if (!approvedRow) {
       throw new RunOperationConflictError('This delegation prompt already settled.')
     }
+    const reclassifiableApprovalKinds: RoleDelegationApprovalKind[] =
+      input.decision === 'disable_limit_and_allow' && row.capability === 'read_only'
+        ? ['limit_read_only', 'read_only_ask']
+        : input.decision === 'allow_session' && row.capability === 'read_only'
+          ? ['read_only_ask']
+          : []
+    if (reclassifiableApprovalKinds.length > 0) {
+      transaction
+        .update(roleDelegations)
+        .set({
+          status: 'queued_on_turn',
+          approvalKind: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(roleDelegations.sessionId, row.sessionId),
+            eq(roleDelegations.rootUserMessageId, row.rootUserMessageId),
+            row.fanoutBatchId
+              ? eq(roleDelegations.fanoutBatchId, row.fanoutBatchId)
+              : eq(roleDelegations.parentRunId, row.parentRunId),
+            ne(roleDelegations.id, row.id),
+            eq(roleDelegations.status, 'awaiting_approval'),
+            eq(roleDelegations.capability, 'read_only'),
+            eq(roleDelegations.turnWriteAccess, 'read_only'),
+            inArray(roleDelegations.approvalKind, reclassifiableApprovalKinds),
+            isNull(roleDelegations.specialistRunId),
+            isNull(roleDelegations.clarificationJson),
+            isNull(roleDelegations.resumeClaimedAt),
+            isNull(roleDelegations.resumeLeadRunId),
+            sql`NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = ${roleDelegations.sessionId} AND r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
+            sql`EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${roleDelegations.sessionId} AND sr.id = ${roleDelegations.targetRoleId} AND sr.retired_at IS NULL AND sr.definition_revision = ${roleDelegations.targetRoleRevision} AND sr.agent_id = ${roleDelegations.targetAgentId} AND sr.capability = ${roleDelegations.capability})`,
+          ),
+        )
+        .run()
+    }
     const restartPausedTask = findRestartPausedWorkflowTaskForDelegation(
       host,
       transaction,
@@ -408,7 +450,133 @@ export function recordDelegationDecision(
   return {
     action: result.action,
     delegation: toDelegationRecord(result.row),
-    patch: host.metadataPatch(input.sessionId),
+    patch: host.metadataPatch(input.sessionId, {
+      fanoutBatchId: result.row.fanoutBatchId ?? undefined,
+    }),
+  }
+}
+
+export type SkipQueuedDelegationOutcome = {
+  readonly action: 'skipped' | 'already_skipped'
+  readonly delegation: StoredRoleDelegationRecord
+  readonly patch: ConversationPatch
+}
+
+/**
+ * Atomically skips an unstarted queued read-only fan-out sibling without consuming quota or
+ * disturbing sibling runs. Requires a settled parent Lead turn, no clarification state, and
+ * zero prior non-Lead specialist runs so answered clarifications cannot be skipped.
+ */
+export function skipQueuedReadOnlyDelegation(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly delegationId: string
+  },
+): SkipQueuedDelegationOutcome {
+  const result = host.database.transaction((transaction) => {
+    assertSessionAvailable(transaction, input.sessionId)
+    const row = transaction
+      .select()
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.id, input.delegationId),
+          eq(roleDelegations.sessionId, input.sessionId),
+        ),
+      )
+      .get()
+    if (!row) {
+      throw new RunOperationConflictError('This delegation request is no longer available.')
+    }
+    if (row.status === 'declined' && row.declineReason === USER_SKIPPED_QUEUED_REASON) {
+      return { action: 'already_skipped' as const, row }
+    }
+    const parentRun = transaction
+      .select({
+        id: agentRuns.id,
+        sessionId: agentRuns.sessionId,
+        status: agentRuns.status,
+        controlDisposition: agentRuns.controlDisposition,
+        nativeEffectsState: agentRuns.nativeEffectsState,
+        userMessageId: agentRuns.userMessageId,
+        agentId: agentRuns.agentId,
+        bindingGeneration: agentRuns.bindingGeneration,
+        roleId: agentRuns.roleId,
+        delegationId: agentRuns.delegationId,
+        collaborationStage: agentRuns.collaborationStage,
+        turnWriteAccess: agentRuns.turnWriteAccess,
+      })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, row.parentRunId))
+      .get()
+    if (
+      !parentRun ||
+      parentRun.status !== 'completed' ||
+      parentRun.controlDisposition === 'abandoned' ||
+      parentRun.nativeEffectsState === 'pending' ||
+      parentRun.nativeEffectsState === 'unknown' ||
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        checkPendingQueue: row.nativeCallId.startsWith('claude:wake:'),
+      })
+    ) {
+      throw new RunOperationConflictError(
+        'This queued delegation can only be skipped after its Lead turn has settled.',
+      )
+    }
+    if (findRestartPausedWorkflowTaskForDelegation(host, transaction, row)) {
+      throw new RunOperationConflictError(
+        'Collaboration is paused after restart. Continue planning before modifying this delegation.',
+      )
+    }
+    const now = new Date().toISOString()
+    const skipped = transaction
+      .update(roleDelegations)
+      .set({
+        status: 'declined',
+        declineReason: USER_SKIPPED_QUEUED_REASON,
+        approvalKind: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(roleDelegations.id, input.delegationId),
+          eq(roleDelegations.sessionId, input.sessionId),
+          isNotNull(roleDelegations.fanoutBatchId),
+          eq(roleDelegations.capability, 'read_only'),
+          eq(roleDelegations.turnWriteAccess, 'read_only'),
+          inArray(roleDelegations.status, ['queued_on_turn', 'approved']),
+          isNull(roleDelegations.specialistRunId),
+          isNull(roleDelegations.clarificationJson),
+          isNull(roleDelegations.resumeClaimedAt),
+          isNull(roleDelegations.resumeLeadRunId),
+          sql`NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "role_delegations"."session_id" AND r.delegation_id = "role_delegations"."id" AND r.role_id <> ${LEAD_ROLE_ID})`,
+        ),
+      )
+      .returning()
+      .get()
+    if (!skipped) {
+      throw new RunOperationConflictError('This delegation has already started or settled.')
+    }
+    appendAgentEvent(transaction, {
+      sessionId: skipped.sessionId,
+      runId: skipped.parentRunId,
+      eventType: 'delegation.declined',
+      payload: JSON.stringify({
+        delegationId: skipped.id,
+        targetRoleSlug: skipped.targetRoleSlug,
+        reason: USER_SKIPPED_QUEUED_REASON,
+      }),
+      createdAt: now,
+    })
+    return { action: 'skipped' as const, row: skipped }
+  })
+  return {
+    action: result.action,
+    delegation: toDelegationRecord(result.row),
+    patch: host.metadataPatch(input.sessionId, {
+      fanoutBatchId: result.row.fanoutBatchId ?? undefined,
+    }),
   }
 }
 
@@ -482,6 +650,7 @@ export function beginDelegatedSpecialistRun(
   host: ConversationRepositoryHost,
   input: {
     readonly delegationId: string
+    readonly runId?: string | undefined
     readonly effectivePermissionMode?: SessionPermissionMode | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
     readonly inheritWorkflowScope?: boolean | undefined
@@ -518,6 +687,7 @@ export function beginDelegatedSpecialistRun(
       .select({
         id: agentRuns.id,
         sessionId: agentRuns.sessionId,
+        status: agentRuns.status,
         userMessageId: agentRuns.userMessageId,
         agentId: agentRuns.agentId,
         bindingGeneration: agentRuns.bindingGeneration,
@@ -532,16 +702,18 @@ export function beginDelegatedSpecialistRun(
       .where(eq(agentRuns.id, delegation.parentRunId))
       .get()
 
-    // Defence-in-depth (M4): for post-terminal Claude background wake delegations, evaluate full
-    // parent-turn supersession (including Lead CLI switches, newer foreign active runs, and pending
-    // user messages in ordinary chat) BEFORE generic capacity/unknown-effects conflicts so stale
-    // wakes deterministically settle as `turn_superseded` with zero quota consumed.
+    // Defence-in-depth (M4 + delayed refill): evaluate full parent-turn supersession (including
+    // Lead CLI switches, binding-generation changes, newer foreign runs, and pending user turns
+    // for background wakes) BEFORE capacity/unknown-effects conflicts so stale delegations
+    // deterministically settle as `turn_superseded` with zero quota consumed.
+    const isWakeDelegation = delegation.nativeCallId.startsWith('claude:wake:')
     if (
-      delegation.nativeCallId.startsWith('claude:wake:') &&
-      (!parentRun ||
-        isLeadRunSupersededTx(host, transaction, parentRun, {
-          checkPendingQueue: true,
-        }))
+      !parentRun ||
+      parentRun.status === 'failed' ||
+      parentRun.status === 'interrupted' ||
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        checkPendingQueue: isWakeDelegation,
+      })
     ) {
       const currentTask = collaboration(host, delegation.sessionId)
       const cleared = supersedeUnstartedDelegationsForParentRun(
@@ -587,7 +759,7 @@ export function beginDelegatedSpecialistRun(
     if (activeRuns.length > 0) {
       const compatibleFanout =
         isParallelReadOnlyFanout &&
-        activeRuns.length < MAX_PARALLEL_READ_ONLY_FANOUT &&
+        activeRuns.length < MAX_DELEGATED_READ_ONLY_CONCURRENCY &&
         activeRuns.every(
           (r) => r.fanoutBatchId === delegation.fanoutBatchId && r.turnWriteAccess === 'read_only',
         )
@@ -852,7 +1024,7 @@ export function beginDelegatedSpecialistRun(
       throw new RunOperationConflictError('The Session Lead settings revision is unavailable.')
     }
 
-    const runId = randomUUID()
+    const runId = input.runId ?? randomUUID()
     const turnWriteAccess = delegation.turnWriteAccess
     // Clamp permissionMode to 'ask' strictly for frozen workflow stages (e.g. /plan draft)
     // and Side Chats; custom read-only roles outside frozen stages inherit leadPermissionMode.
@@ -1024,7 +1196,9 @@ export function beginDelegatedSpecialistRun(
       ok: false,
       reason: created.reason,
       delegation: toDelegationRecord(created.delegation),
-      patch: host.metadataPatch(created.delegation.sessionId),
+      patch: host.metadataPatch(created.delegation.sessionId, {
+        fanoutBatchId: created.delegation.fanoutBatchId ?? undefined,
+      }),
     }
   }
 
@@ -1291,7 +1465,9 @@ export function settleDelegatedSpecialistRun(
   return {
     updated: true,
     delegation: toDelegationRecord(settled.row),
-    patch: host.metadataPatch(settled.row.sessionId),
+    patch: host.metadataPatch(settled.row.sessionId, {
+      fanoutBatchId: settled.row.fanoutBatchId ?? undefined,
+    }),
   }
 }
 

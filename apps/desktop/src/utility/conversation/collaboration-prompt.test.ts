@@ -278,5 +278,21 @@ describe('adversarial review instructions', () => {
     )
     expect(serialized).toContain(targetedRef.id)
     expect(serialized).toContain('"selectedFindingIds":["f1","f3"]')
+
+    // Astra R1 B-Adv1: legacy Codex without native turn root omits delegate_role guidance.
+    const legacyPlanPrompt = collaborationInstructions(
+      input.promptEnvelope.collaboration!,
+      input.promptEnvelope.collaborationAuthorization,
+      undefined,
+      { leadReadOnly: true, delegationAvailable: false },
+    )
+    expect(legacyPlanPrompt).not.toContain('delegate_role')
+    const legacyImplPrompt = collaborationInstructions(
+      { ...input.promptEnvelope.collaboration!, stage: 'implement' },
+      { ...input.promptEnvelope.collaborationAuthorization!, stage: 'implement' },
+      undefined,
+      { leadReadOnly: true, delegationAvailable: false },
+    )
+    expect(legacyImplPrompt).not.toContain('delegate_role')
   })
 })

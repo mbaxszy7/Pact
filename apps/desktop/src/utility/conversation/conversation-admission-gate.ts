@@ -14,7 +14,13 @@ import type { ConversationRuntimeCore } from './conversation-runtime-core'
 
 import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { isCodexArchivedSessionRejection } from './agent-execution-error'
-import { resolveSessionRoleConfig, type NativeObservation } from './conversation-types'
+import {
+  MAX_AGENT_OPERATIONS,
+  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
+  resolveSessionRoleConfig,
+  type AdmissionClass,
+  type NativeObservation,
+} from './conversation-types'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
 
@@ -62,6 +68,43 @@ export class ConversationAdmissionGate {
       [...this.core.skillDiscoveries.values()].filter(
         (owner) => ![...owner.readers].some((reader) => reader.reserved),
       ).length
+    )
+  }
+
+  backgroundReadOnlyOperationCount(): number {
+    let count = 0
+    for (const execution of this.core.activeExecutions.values()) {
+      if (execution.run.delegationId && execution.run.turnWriteAccess === 'read_only') {
+        count += 1
+      }
+    }
+    count += this.delegations?.backgroundReadOnlyPreparationCount() ?? 0
+    for (const owner of this.core.nativeChecks.values()) {
+      if (owner.silent) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /**
+   * Unified 8/6/2 admission budget:
+   * - `foreground`: up to `MAX_AGENT_OPERATIONS` (8) total operations.
+   * - `background_read_only`: bounded by `min(8 - totalUsed, 6 - backgroundUsed)` so automatic
+   *   read-only delegations and silent checks always preserve at least 2 foreground slots.
+   */
+  availableSlots(admissionClass: AdmissionClass = 'foreground'): number {
+    const totalUsed = this.operationCount()
+    if (admissionClass === 'foreground') {
+      return Math.max(0, MAX_AGENT_OPERATIONS - totalUsed)
+    }
+    const backgroundUsed = this.backgroundReadOnlyOperationCount()
+    return Math.max(
+      0,
+      Math.min(
+        MAX_AGENT_OPERATIONS - totalUsed,
+        MAX_BACKGROUND_READ_ONLY_OPERATIONS - backgroundUsed,
+      ),
     )
   }
 

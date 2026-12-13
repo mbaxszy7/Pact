@@ -13,6 +13,7 @@ import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   LEAD_ROLE_ID,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   PACT_MCP_SERVER_NAMES,
   admitCollaborationReviewInput,
   buildDelegateRoleToolDescription,
@@ -267,7 +268,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
       : hasSourceReader
         ? frozenSourceInstructions
         : allowDelegateRole
-          ? 'Coordinate the user request: proactively delegate matching subtasks to active session roles via delegate_role (up to 4 read-only specialists in parallel, or 1 write specialist per turn); pass full multi-line context directly in brief (up to 16 KiB).'
+          ? `Coordinate the user request: proactively delegate matching subtasks to active session roles via delegate_role (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only specialists per turn, or 1 write specialist per turn); pass full multi-line context directly in brief (up to 16 KiB).`
           : 'Complete the current user request directly.',
     tools: [
       ...(allowInputResultTool

@@ -114,7 +114,10 @@ export interface ConversationRepositoryHost {
   ): { text: string; hash: string }
   sealBody(row: typeof conversationBodyInputs.$inferSelect): ConversationInputReceipt
   forkOperation(sessionId: string): SessionForkOperation | undefined
-  metadataPatch(sessionId: string, options?: { draftsChanged?: boolean }): ConversationPatch
+  metadataPatch(
+    sessionId: string,
+    options?: { draftsChanged?: boolean; fanoutBatchId?: string | undefined },
+  ): ConversationPatch
   sessionHasNativeWork(sessionId: string): boolean
   inputBatchForMessage(
     sessionId: string,

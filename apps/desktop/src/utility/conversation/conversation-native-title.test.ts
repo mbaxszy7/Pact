@@ -498,7 +498,7 @@ describe('Conversation Native display title ownership', () => {
       )
       // oxlint-disable-next-line no-await-in-loop -- Serialize real Adapter slot admission and eviction.
       await f.send('codex', sessionId)
-      expect(f.flow.diagnostics().adapterSlots).toBeLessThanOrEqual(5)
+      expect(f.flow.diagnostics().adapterSlots).toBeLessThanOrEqual(8)
       expect(native.naming).toBeLessThanOrEqual(5)
     }
     await f.flow.dispose()

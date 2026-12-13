@@ -407,6 +407,8 @@ export interface PatchInput {
   comments?: ConversationPatch['comments']
   sessionControlActions?: ConversationPatch['sessionControlActions']
   terminalPreStartDelegations?: ConversationPatch['terminalPreStartDelegations']
+  fanoutBatchId?: string | undefined
+  streamDeltaOnly?: boolean | undefined
   resync?: ConversationPatch['resync']
 }
 

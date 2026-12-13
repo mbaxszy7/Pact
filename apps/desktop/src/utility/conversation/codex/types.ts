@@ -1722,6 +1722,7 @@ export function buildCodexTurnStartParams(params: {
   modeModel: string
   modeEffort: string | null | undefined
   serviceTier: 'fast' | 'priority' | 'default' | undefined
+  omitCompactRoster?: boolean | undefined
 }): Record<string, unknown> {
   const {
     threadId,
@@ -1736,6 +1737,7 @@ export function buildCodexTurnStartParams(params: {
     modeModel,
     modeEffort,
     serviceTier,
+    omitCompactRoster = false,
   } = params
   const leadReadOnly =
     readOnly && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
@@ -1750,7 +1752,10 @@ export function buildCodexTurnStartParams(params: {
               type: 'text',
               text: withSourceCallable(
                 workflow
-                  ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
+                  ? collaborationInstructions(workflow, authorization, undefined, {
+                      leadReadOnly,
+                      delegationAvailable: !omitCompactRoster,
+                    })
                   : frozenSourceInstructions,
               ),
             },
@@ -1768,6 +1773,7 @@ export function buildCodexTurnStartParams(params: {
         input.promptEnvelope,
         sourceReader ? (target) => sourceReader.navigation(target, sourceReadForm) : undefined,
         cutoffSourceNavigator(sourceReader, sourceReadForm),
+        omitCompactRoster ? { omitCompactRoster: true } : undefined,
       ),
     ],
     ...(workflow || readOnly ? phasePolicy : {}),

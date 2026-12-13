@@ -323,10 +323,10 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(hasActiveWritableRole([advisor, coder])).toBe(true)
 
     const roPrompt = buildLeadCompactRosterPrompt([advisor, coder], { leadReadOnly: true })
-    expect(roPrompt).toContain('Read-only coordinator')
+    expect(roPrompt).toContain('Lead coordinator mode (Read-only):')
     expect(roPrompt).toContain('@coder')
     const writePrompt = buildLeadCompactRosterPrompt([advisor, coder], { leadReadOnly: false })
-    expect(writePrompt).not.toContain('Read-only coordinator')
+    expect(writePrompt).not.toContain('Lead coordinator mode (Read-only):')
 
     // defaultSessionSettingsSchema validates the 4 KiB UTF-8 compact roster budget under BOTH modes
     expect(
@@ -2864,5 +2864,551 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(pageCombined.find((item) => item.id === dPartial.delegationId)?.outcomeKind).toBe(
       'partial',
     )
+  })
+
+  it('closes Astra R1 persistence invariants: pending-parent Skip refusal (A1), pending_user priority over resumeFailedAt (A2), >25 pre-start batch pagination (A3), and Lead CLI switch supersession (B4)', async () => {
+    // 1. A1: parentRun with nativeEffectsState='pending' refuses skip_queued and sets canSkip=false.
+    const env1 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead1 = beginLeadRun(env1.db, env1.sessionId, 'A1 pending parent')
+    completeRun(env1.db, env1.sessionId, lead1.id, 'claude', 'Background running.')
+    env1.db.conversationRepository.recordNativeEffects(lead1.id, 'pending', 'bg_task')
+    const wake1 = env1.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env1.sessionId,
+      rootUserMessageId: lead1.userMessageId,
+      parentRunId: lead1.id,
+      nativeCallId: 'claude:wake:1',
+      roleSlug: 'advisor',
+      goal: 'Wake 1',
+      doneCriteria: 'Done',
+      allowCompletedWake: true,
+    })
+    const wake2 = env1.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env1.sessionId,
+      rootUserMessageId: lead1.userMessageId,
+      parentRunId: lead1.id,
+      nativeCallId: 'claude:wake:2',
+      roleSlug: 'advisor',
+      goal: 'Wake 2',
+      doneCriteria: 'Done',
+      allowCompletedWake: true,
+    })
+    if (!wake1.ok || !wake2.ok) throw new Error('expected wake delegations')
+    const pendingPatch = env1.db.conversationRepository.metadataPatch(env1.sessionId)
+    expect(pendingPatch.fanoutBatch?.members.every((m) => !m.canSkip)).toBe(true)
+    expect(() =>
+      env1.db.conversationRepository.skipQueuedReadOnlyDelegation({
+        sessionId: env1.sessionId,
+        delegationId: wake1.delegationId,
+      }),
+    ).toThrow(/settled/u)
+    env1.db.conversationRepository.recordNativeEffects(lead1.id, 'settled')
+    const settledPatch = env1.db.conversationRepository.metadataPatch(env1.sessionId)
+    expect(settledPatch.fanoutBatch?.members.every((m) => m.canSkip)).toBe(true)
+    const skipped = env1.db.conversationRepository.skipQueuedReadOnlyDelegation({
+      sessionId: env1.sessionId,
+      delegationId: wake1.delegationId,
+    })
+    expect(skipped.action).toBe('skipped')
+
+    // 2. A2: pending_user stays at priority 0 ahead of 4 settled siblings carrying resumeFailedAt.
+    const env2 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead2 = beginLeadRun(env2.db, env2.sessionId, 'A2 five-member batch')
+    const fiveIds: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const enq = env2.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: env2.sessionId,
+        rootUserMessageId: lead2.userMessageId,
+        parentRunId: lead2.id,
+        nativeCallId: `a2-call-${i}`,
+        roleSlug: 'advisor',
+        goal: `Member ${i + 1}`,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error('expected enqueue')
+      fiveIds.push(enq.delegationId)
+    }
+    completeRun(env2.db, env2.sessionId, lead2.id, 'claude', 'Five delegated.')
+    env2.db.conversationRepository.reconcileLeadTurnDelegations(lead2.id, { planSubmitted: false })
+    for (let i = 0; i < 5; i += 1) {
+      const started = env2.db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: fiveIds[i]!,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!started.ok) throw new Error('expected specialist run')
+      completeRun(env2.db, env2.sessionId, started.run.id, 'codex', `Result ${i + 1}`)
+    }
+    env2.db.conversationRepository.recordDelegationClarification({
+      delegationId: fiveIds[0]!,
+      status: 'pending_user',
+      question: 'Which approach?',
+    })
+    for (let i = 1; i <= 3; i += 1) {
+      env2.db.conversationRepository.settleDelegatedSpecialistRun({
+        delegationId: fiveIds[i]!,
+        status: 'completed',
+        outcomeKind: 'done',
+      })
+    }
+    env2.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: fiveIds[4]!,
+      status: 'failed',
+      declineReason: 'workspace_record_failed',
+      suppressLeadResume: true,
+    })
+    const a2Patch = env2.db.conversationRepository.metadataPatch(env2.sessionId)
+    expect(a2Patch.delegations?.[0]?.id).toBe(fiveIds[0])
+    expect(a2Patch.delegations?.[0]?.clarification?.status).toBe('pending_user')
+    const failedResumeEntries = (a2Patch.delegations ?? []).filter((d) => d.resumeFailedAt != null)
+    expect(failedResumeEntries).toHaveLength(1)
+
+    // 3. A3 + R4: 26 pre-start terminal batch delegations under 1 rootUserMessageId paginate cleanly,
+    // mark preStartDelegationsCompacted=true even when other messages (earlier history or later
+    // summary reply) share the page via aroundMessageId or reverse pagination.
+    const env3 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const earlierLead = beginLeadRun(env3.db, env3.sessionId, 'Earlier ordinary history message')
+    completeRun(env3.db, env3.sessionId, earlierLead.id, 'claude', 'Earlier reply.')
+    let currentLead = beginLeadRun(env3.db, env3.sessionId, 'A3 root user message', {
+      expectedCommentsRevision: 1,
+    })
+    const rootUserMessageId = currentLead.userMessageId
+    let lastBatchFirstId = ''
+    for (let batchIdx = 0; batchIdx < 2; batchIdx += 1) {
+      const ids: string[] = []
+      for (let i = 0; i < 13; i += 1) {
+        const enq = env3.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env3.sessionId,
+          rootUserMessageId,
+          parentRunId: currentLead.id,
+          nativeCallId: `a3-${batchIdx}-${i}`,
+          roleSlug: 'advisor',
+          goal: `Pre-start ${batchIdx}-${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error('expected enqueue')
+        ids.push(enq.delegationId)
+      }
+      // End Lead without assistant message so both batches fall back to rootUserMessageId.
+      env3.db.conversationRepository.applyEvent(env3.sessionId, currentLead.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `t-${batchIdx}`,
+        outcome: 'completed',
+      })
+      for (const id of ids) {
+        env3.db.conversationRepository.skipQueuedReadOnlyDelegation({
+          sessionId: env3.sessionId,
+          delegationId: id,
+        })
+      }
+      lastBatchFirstId = ids[0]!
+      if (batchIdx === 0) {
+        const resumed = env3.db.conversationRepository.beginDelegationResumeLeadRun({
+          delegationId: ids[0]!,
+        })
+        if (!resumed?.run) throw new Error('expected Lead resume run reusing rootUserMessageId')
+        currentLead = resumed.run
+      }
+    }
+    // Resume Lead after the 2nd batch and emit a normal assistant summary message.
+    const finalResumed = env3.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: lastBatchFirstId,
+    })
+    if (!finalResumed?.run) throw new Error('expected final Lead resume run')
+    completeRun(env3.db, env3.sessionId, finalResumed.run.id, 'claude', 'Final Lead summary reply.')
+
+    // Forward aroundMessageId read: root user message (compacted) + final assistant reply (2 messages!).
+    const singleItemPage = env3.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3.sessionId,
+      aroundMessageId: rootUserMessageId,
+    })
+    if (singleItemPage.scope !== 'messages') throw new Error('expected messages page')
+    expect(singleItemPage.messages).toHaveLength(2)
+    expect(singleItemPage.terminalPreStartDelegations ?? []).toHaveLength(0)
+    expect(singleItemPage.preStartDelegationsCompacted).toBe(true)
+    expect(singleItemPage.fanoutBatches).toHaveLength(2)
+    expect(
+      singleItemPage.fanoutBatches!.reduce((sum, batch) => sum + batch.members.length, 0),
+    ).toBe(26)
+
+    // Reverse pagination: newest page stops cleanly before compacted root; next older page
+    // admits compacted root + earlier history messages and STILL sets preStartDelegationsCompacted=true!
+    const revPage1 = env3.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3.sessionId,
+    })
+    if (revPage1.scope !== 'messages') throw new Error('expected revPage1')
+    expect(revPage1.messages).toHaveLength(1)
+    expect(revPage1.preStartDelegationsCompacted).toBeUndefined()
+    expect(revPage1.hasOlder).toBe(true)
+    const revPage2 = env3.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3.sessionId,
+      beforeSequence: revPage1.messages[0]!.message.sequence,
+    })
+    if (revPage2.scope !== 'messages') throw new Error('expected revPage2')
+    expect(revPage2.messages.length).toBeGreaterThanOrEqual(2)
+    expect(revPage2.preStartDelegationsCompacted).toBe(true)
+    expect(revPage2.fanoutBatches).toHaveLength(2)
+
+    // 3b. R2-2: 5 x 2 pre-start terminal batches across 5 separate user messages paginate cleanly
+    // across 2 pages without advancing the cursor past the 5th batch, and keep terminalPreStartDelegations
+    // populated for Remote v1 compatibility.
+    const env3b = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const allFiveBatchDelIds: string[] = []
+    for (let msgIdx = 0; msgIdx < 5; msgIdx += 1) {
+      const lead = beginLeadRun(env3b.db, env3b.sessionId, `R2-2 separate msg #${msgIdx + 1}`, {
+        expectedCommentsRevision: msgIdx,
+      })
+      const ids: string[] = []
+      for (let i = 0; i < 2; i += 1) {
+        const enq = env3b.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env3b.sessionId,
+          rootUserMessageId: lead.userMessageId,
+          parentRunId: lead.id,
+          nativeCallId: `r2-2-sep-${msgIdx}-${i}`,
+          roleSlug: 'advisor',
+          goal: `Separate ${msgIdx}-${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error('expected enqueue')
+        ids.push(enq.delegationId)
+        allFiveBatchDelIds.push(enq.delegationId)
+      }
+      env3b.db.conversationRepository.applyEvent(env3b.sessionId, lead.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `t-sep-${msgIdx}`,
+        outcome: 'completed',
+      })
+      for (const id of ids) {
+        env3b.db.conversationRepository.skipQueuedReadOnlyDelegation({
+          sessionId: env3b.sessionId,
+          delegationId: id,
+        })
+      }
+      // Mark resume claimed so next user message starts cleanly.
+      env3b.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: ids[0]!,
+        yieldOnly: true,
+      })
+    }
+    const sepPage1 = env3b.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3b.sessionId,
+    })
+    if (sepPage1.scope !== 'messages') throw new Error('expected messages page')
+    expect(sepPage1.messages).toHaveLength(4)
+    expect(sepPage1.fanoutBatches).toHaveLength(4)
+    expect(sepPage1.terminalPreStartDelegations).toHaveLength(8)
+    expect(sepPage1.hasOlder).toBe(true)
+    const oldestMsgOnPage1 = sepPage1.messages[0]!
+    const sepPage2 = env3b.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3b.sessionId,
+      beforeSequence: oldestMsgOnPage1.message.sequence,
+    })
+    if (sepPage2.scope !== 'messages') throw new Error('expected messages page 2')
+    expect(sepPage2.messages).toHaveLength(1)
+    expect(sepPage2.fanoutBatches).toHaveLength(1)
+    expect(sepPage2.terminalPreStartDelegations).toHaveLength(2)
+    const deliveredViaBatches = new Set([
+      ...(sepPage1.fanoutBatches ?? []).flatMap((b) => b.members.map((m) => m.delegationId)),
+      ...(sepPage2.fanoutBatches ?? []).flatMap((b) => b.members.map((m) => m.delegationId)),
+    ])
+    const deliveredViaPreStart = new Set([
+      ...(sepPage1.terminalPreStartDelegations ?? []).map((d) => d.id),
+      ...(sepPage2.terminalPreStartDelegations ?? []).map((d) => d.id),
+    ])
+    expect(deliveredViaBatches).toEqual(new Set(allFiveBatchDelIds))
+    expect(deliveredViaPreStart).toEqual(new Set(allFiveBatchDelIds))
+
+    // 3c. R2-2: 5 x 2 pre-start terminal batches all under 1 assistantless root user message
+    // keep 4 in fanoutBatches AND all 10 in terminalPreStartDelegations with zero lost members.
+    const env3c = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    let singleRootLead = beginLeadRun(env3c.db, env3c.sessionId, 'R2-2 single root 5 batches')
+    const singleRootId = singleRootLead.userMessageId
+    const singleRootDelIds: string[] = []
+    for (let batchIdx = 0; batchIdx < 5; batchIdx += 1) {
+      const ids: string[] = []
+      for (let i = 0; i < 2; i += 1) {
+        const enq = env3c.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env3c.sessionId,
+          rootUserMessageId: singleRootId,
+          parentRunId: singleRootLead.id,
+          nativeCallId: `r2-2-single-${batchIdx}-${i}`,
+          roleSlug: 'advisor',
+          goal: `SingleRoot ${batchIdx}-${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error('expected enqueue')
+        ids.push(enq.delegationId)
+        singleRootDelIds.push(enq.delegationId)
+      }
+      env3c.db.conversationRepository.applyEvent(env3c.sessionId, singleRootLead.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `t-single-${batchIdx}`,
+        outcome: 'completed',
+      })
+      for (const id of ids) {
+        env3c.db.conversationRepository.skipQueuedReadOnlyDelegation({
+          sessionId: env3c.sessionId,
+          delegationId: id,
+        })
+      }
+      if (batchIdx < 4) {
+        const resumed = env3c.db.conversationRepository.beginDelegationResumeLeadRun({
+          delegationId: ids[0]!,
+        })
+        if (!resumed?.run) throw new Error('expected Lead resume run')
+        singleRootLead = resumed.run
+      }
+    }
+    const singleRootPage = env3c.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3c.sessionId,
+      aroundMessageId: singleRootId,
+    })
+    if (singleRootPage.scope !== 'messages') throw new Error('expected single-root page')
+    expect(singleRootPage.fanoutBatches).toHaveLength(4)
+    expect(new Set((singleRootPage.terminalPreStartDelegations ?? []).map((d) => d.id))).toEqual(
+      new Set(singleRootDelIds),
+    )
+
+    // 3d. R3: Two separate root messages each with 13 pre-start terminal delegations split across
+    // 2 pages so BOTH fanoutBatches AND Remote-v1 terminalPreStartDelegations deliver all 26 IDs.
+    const env3d = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const all26Ids: string[] = []
+    for (let msgIdx = 0; msgIdx < 2; msgIdx += 1) {
+      const lead = beginLeadRun(env3d.db, env3d.sessionId, `R3 split 13 #${msgIdx + 1}`, {
+        expectedCommentsRevision: msgIdx,
+      })
+      const ids: string[] = []
+      for (let i = 0; i < 13; i += 1) {
+        const enq = env3d.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env3d.sessionId,
+          rootUserMessageId: lead.userMessageId,
+          parentRunId: lead.id,
+          nativeCallId: `r3-13-${msgIdx}-${i}`,
+          roleSlug: 'advisor',
+          goal: `Split13 ${msgIdx}-${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error('expected enqueue')
+        ids.push(enq.delegationId)
+        all26Ids.push(enq.delegationId)
+      }
+      env3d.db.conversationRepository.applyEvent(env3d.sessionId, lead.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `t-split13-${msgIdx}`,
+        outcome: 'completed',
+      })
+      for (const id of ids) {
+        env3d.db.conversationRepository.skipQueuedReadOnlyDelegation({
+          sessionId: env3d.sessionId,
+          delegationId: id,
+        })
+      }
+      env3d.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: ids[0]!,
+        yieldOnly: true,
+      })
+    }
+    const splitP1 = env3d.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3d.sessionId,
+    })
+    if (splitP1.scope !== 'messages') throw new Error('expected messages page')
+    expect(splitP1.messages).toHaveLength(1)
+    expect(splitP1.terminalPreStartDelegations).toHaveLength(13)
+    expect(splitP1.hasOlder).toBe(true)
+    const splitP2 = env3d.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3d.sessionId,
+      beforeSequence: splitP1.messages[0]!.message.sequence,
+    })
+    if (splitP2.scope !== 'messages') throw new Error('expected messages page 2')
+    expect(splitP2.messages).toHaveLength(1)
+    expect(splitP2.terminalPreStartDelegations).toHaveLength(13)
+    expect(
+      new Set([
+        ...(splitP1.terminalPreStartDelegations ?? []).map((d) => d.id),
+        ...(splitP2.terminalPreStartDelegations ?? []).map((d) => d.id),
+      ]),
+    ).toEqual(new Set(all26Ids))
+
+    // 3e. R3: Single assistantless root message with 6 batches of sizes [2,2,2,2,13,13] (= 34)
+    // projects the 4 largest batches into fanoutBatches (30) and leaves 4 in terminalPreStartDelegations.
+    const env3e = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    let rootLead6 = beginLeadRun(env3e.db, env3e.sessionId, 'R3 six batches on 1 root')
+    const rootId6 = rootLead6.userMessageId
+    const all34Ids: string[] = []
+    const batchSizes = [2, 2, 2, 2, 13, 13]
+    for (let b = 0; b < batchSizes.length; b += 1) {
+      const ids: string[] = []
+      for (let i = 0; i < batchSizes[b]!; i += 1) {
+        const enq = env3e.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env3e.sessionId,
+          rootUserMessageId: rootId6,
+          parentRunId: rootLead6.id,
+          nativeCallId: `r3-6b-${b}-${i}`,
+          roleSlug: 'advisor',
+          goal: `SixBatch ${b}-${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error('expected enqueue')
+        ids.push(enq.delegationId)
+        all34Ids.push(enq.delegationId)
+      }
+      env3e.db.conversationRepository.applyEvent(env3e.sessionId, rootLead6.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `t-6b-${b}`,
+        outcome: 'completed',
+      })
+      for (const id of ids) {
+        env3e.db.conversationRepository.skipQueuedReadOnlyDelegation({
+          sessionId: env3e.sessionId,
+          delegationId: id,
+        })
+      }
+      if (b < batchSizes.length - 1) {
+        const resumed = env3e.db.conversationRepository.beginDelegationResumeLeadRun({
+          delegationId: ids[0]!,
+        })
+        if (!resumed?.run) throw new Error('expected Lead resume run')
+        rootLead6 = resumed.run
+      }
+    }
+    const page34 = env3e.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3e.sessionId,
+      aroundMessageId: rootId6,
+    })
+    if (page34.scope !== 'messages') throw new Error('expected messages page')
+    expect(page34.fanoutBatches).toHaveLength(4)
+    expect(page34.terminalPreStartDelegations).toHaveLength(4)
+    const union34 = new Set([
+      ...(page34.fanoutBatches ?? []).flatMap((batch) => batch.members.map((m) => m.delegationId)),
+      ...(page34.terminalPreStartDelegations ?? []).map((d) => d.id),
+    ])
+    expect(union34).toEqual(new Set(all34Ids))
+
+    // 3f. R3: Mixed pending_user + pending_lead siblings in one batch both clear pending clarifications
+    // when parent Lead turn is superseded (no stale pending_user projected in fanoutBatches).
+    const env3f = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead3f = beginLeadRun(env3f.db, env3f.sessionId, 'R3 mixed clarification supersede')
+    env3f.db.conversationRepository.applyEvent(env3f.sessionId, lead3f.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId: 'claude-3f-1',
+    })
+    const enqUser = env3f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env3f.sessionId,
+      rootUserMessageId: lead3f.userMessageId,
+      parentRunId: lead3f.id,
+      nativeCallId: 'r3-mix-user',
+      roleSlug: 'advisor',
+      goal: 'Needs user',
+      doneCriteria: 'Done',
+    })
+    const enqLead = env3f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env3f.sessionId,
+      rootUserMessageId: lead3f.userMessageId,
+      parentRunId: lead3f.id,
+      nativeCallId: 'r3-mix-lead',
+      roleSlug: 'advisor',
+      goal: 'Needs lead',
+      doneCriteria: 'Done',
+    })
+    if (!enqUser.ok || !enqLead.ok) throw new Error('expected mixed enqueue')
+    completeRun(env3f.db, env3f.sessionId, lead3f.id, 'claude', 'Done.')
+    const specU = env3f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqUser.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    const specL = env3f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enqLead.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!specU.ok || !specL.ok) throw new Error('expected specialist starts')
+    completeRun(env3f.db, env3f.sessionId, specU.run.id, 'codex', 'Asking user.')
+    completeRun(env3f.db, env3f.sessionId, specL.run.id, 'codex', 'Asking lead.')
+    env3f.db.conversationRepository.recordDelegationClarification({
+      delegationId: enqUser.delegationId,
+      status: 'pending_user',
+      question: 'User choice?',
+      options: [],
+    })
+    env3f.db.conversationRepository.recordDelegationClarification({
+      delegationId: enqLead.delegationId,
+      status: 'pending_lead',
+      question: 'Lead choice?',
+      options: [],
+    })
+    env3f.db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET agent_id = 'codex', binding_generation = binding_generation + 1 WHERE session_id = ${env3f.sessionId} AND role_id = 'lead'`,
+    )
+    expect(
+      env3f.db.conversationRepository.beginFanoutClarificationLeadRun({
+        delegationId: enqLead.delegationId,
+      }),
+    ).toBeUndefined()
+    const rowU = env3f.db.conversationRepository.getRoleDelegation(enqUser.delegationId)!
+    const rowL = env3f.db.conversationRepository.getRoleDelegation(enqLead.delegationId)!
+    expect(rowU.status).toBe('cancelled')
+    expect(rowU.clarification).toBeUndefined()
+    expect(rowL.status).toBe('cancelled')
+    expect(rowL.clarification).toBeUndefined()
+    const page3f = env3f.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env3f.sessionId,
+    })
+    if (page3f.scope !== 'messages') throw new Error('expected messages page')
+    for (const batch of page3f.fanoutBatches ?? []) {
+      expect(
+        batch.members.every(
+          (m) =>
+            m.clarificationStatus !== 'pending_user' && m.clarificationStatus !== 'pending_lead',
+        ),
+      ).toBe(true)
+    }
+
+    // 4. B4: Normal (non-wake) queued_on_turn delegation rejects as plan_superseded if Lead CLI switched.
+    const env4 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead4 = beginLeadRun(env4.db, env4.sessionId, 'B4 Lead CLI switch')
+    env4.db.conversationRepository.applyEvent(env4.sessionId, lead4.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId: 'claude-lead-1',
+    })
+    const del4 = env4.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env4.sessionId,
+      rootUserMessageId: lead4.userMessageId,
+      parentRunId: lead4.id,
+      nativeCallId: 'normal-b4-1',
+      roleSlug: 'advisor',
+      goal: 'Check auth',
+      doneCriteria: 'Done',
+    })
+    if (!del4.ok) throw new Error('expected enqueue')
+    completeRun(env4.db, env4.sessionId, lead4.id, 'claude', 'Done.')
+    // Switch Lead native context to codex in place.
+    env4.db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET agent_id = 'codex', binding_generation = binding_generation + 1 WHERE session_id = ${env4.sessionId} AND role_id = 'lead'`,
+    )
+    const superseded = env4.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: del4.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(superseded.ok).toBe(false)
+    if (superseded.ok) throw new Error('expected superseded')
+    expect(superseded.reason).toBe('plan_superseded')
+    expect(
+      env4.db.conversationRepository.countRootDelegationUsage(env4.sessionId, lead4.userMessageId)
+        .readOnlyUsed,
+    ).toBe(0)
   })
 })

@@ -357,4 +357,110 @@ describe('LoopCircuitBreaker', () => {
     }
     expect(breaker.getState(tAfterHold + 500).status).toBe('warning')
   })
+
+  it('isolates tool streaks per runId across concurrent fan-out siblings and clears on onRunFinished', () => {
+    const breaker = new LoopCircuitBreaker()
+    const t0 = 1_700_100_000_000
+
+    // Interleaved identical tool calls on run-a and run-b stay isolated (3 each < warning threshold 4).
+    for (let i = 0; i < 3; i += 1) {
+      expect(
+        breaker.onToolCall({
+          runId: 'run-a',
+          roleSlug: 'advisor',
+          toolName: 'read_file',
+          args: { path: 'src/a.ts' },
+          nowMs: t0 + i * 200,
+        }).state.status,
+      ).toBe('healthy')
+      expect(
+        breaker.onToolCall({
+          runId: 'run-b',
+          roleSlug: 'security',
+          toolName: 'read_file',
+          args: { path: 'src/a.ts' },
+          nowMs: t0 + i * 200 + 50,
+        }).state.status,
+      ).toBe('healthy')
+    }
+
+    // Interleaving a different tool on run-b MUST NOT reset run-a's streak.
+    breaker.onToolCall({
+      runId: 'run-b',
+      roleSlug: 'security',
+      toolName: 'grep_search',
+      args: { query: 'auth' },
+      nowMs: t0 + 800,
+    })
+
+    // 4th identical call on run-a triggers warning cleanly.
+    const warned = breaker.onToolCall({
+      runId: 'run-a',
+      roleSlug: 'advisor',
+      toolName: 'read_file',
+      args: { path: 'src/a.ts' },
+      nowMs: t0 + 900,
+    })
+    expect(warned.state.status).toBe('warning')
+    expect(warned.state.reason).toBe('repeat_tool')
+
+    // Tool success on run-b MUST NOT clear run-a's active warning; finishing run-a clears it.
+    breaker.onToolSuccess(t0 + 950, 'run-b')
+    expect(breaker.getState(t0 + 960).status).toBe('warning')
+    const afterFinish = breaker.onRunFinished('run-a', t0 + 1_000)
+    expect(afterFinish.state.status).toBe('healthy')
+
+    // Session-level repeat_delegation_failure remains session-owned across runs.
+    for (let i = 0; i < 2; i += 1) {
+      breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 2_000 + i * 100 })
+    }
+    expect(breaker.getState(t0 + 2_500).status).toBe('paused_for_user')
+    expect(breaker.getState(t0 + 2_500).reason).toBe('repeat_delegation_failure')
+    // Sibling run compaction start/end, lower-severity warnings, and onRunFinished MUST NOT clear
+    // or downgrade a session-owned `paused_for_user` alert (Astra R1 A5).
+    expect(breaker.onCompactionStart(t0 + 2_520, 'run-b').state.status).toBe('paused_for_user')
+    expect(breaker.onCompactionEnd(t0 + 2_540, 'run-b').state.status).toBe('paused_for_user')
+    for (let i = 0; i < 4; i += 1) {
+      const d = breaker.onToolCall({
+        runId: 'run-c',
+        roleSlug: 'perf',
+        toolName: 'read_file',
+        args: { path: 'src/c.ts' },
+        nowMs: t0 + 2_550 + i * 10,
+      })
+      expect(d.state.status).toBe('paused_for_user')
+      expect(d.state.reason).toBe('repeat_delegation_failure')
+    }
+    expect(breaker.onRunFinished('run-b', t0 + 2_600).state.status).toBe('paused_for_user')
+    expect(breaker.onRunFinished('run-c', t0 + 2_610).state.status).toBe('paused_for_user')
+    // Explicit user action clears the session-owned pause cleanly.
+    expect(breaker.onUserAction('continue', t0 + 2_700).state.status).toBe('healthy')
+
+    // R2-4: Enabling auto-pause AFTER a session-owned `repeat_delegation_failure` alert must still
+    // trigger one-shot `shouldAutoPause: true` when another Run escalates, preserving the session reason.
+    const breaker2 = new LoopCircuitBreaker({ autoPauseEnabled: false })
+    expect(breaker2.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 }).shouldAutoPause).toBe(
+      false,
+    )
+    const sessPause = breaker2.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 100 })
+    expect(sessPause.state.status).toBe('paused_for_user')
+    expect(sessPause.state.reason).toBe('repeat_delegation_failure')
+    expect(sessPause.shouldAutoPause).toBe(false)
+
+    breaker2.setAutoPauseEnabled(true, t0 + 200)
+    let autoPauseTriggers = 0
+    for (let i = 0; i < 8; i += 1) {
+      const d = breaker2.onToolCall({
+        runId: 'run-sibling',
+        roleSlug: 'perf',
+        toolName: 'read_file',
+        args: { path: 'src/loop.ts' },
+        nowMs: t0 + 300 + i * 10,
+      })
+      if (d.shouldAutoPause) autoPauseTriggers += 1
+      expect(d.state.reason).toBe('repeat_delegation_failure')
+      expect(d.state.roleSlug).toBe('advisor')
+    }
+    expect(autoPauseTriggers).toBe(1)
+  })
 })

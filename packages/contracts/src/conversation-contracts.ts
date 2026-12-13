@@ -45,9 +45,11 @@ import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.j
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
   contextModeSchema,
+  fanoutBatchProjectionSchema,
   MAX_DELEGATION_BRIEF_BYTES,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
+  MAX_PAGE_FANOUT_BATCHES,
   MAX_PARALLEL_READ_ONLY_FANOUT,
   MAX_ROLE_DISPLAY_NAME_CHARS,
   MAX_ROLES_PER_SCOPE,
@@ -1280,6 +1282,7 @@ const conversationPageHeaderSchema = z.strictObject({
     .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
     .optional(),
   delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
+  fanoutBatch: fanoutBatchProjectionSchema.nullable().optional(),
   rebuildInputRecovery: rebuildInputRecoverySchema.nullable().optional(),
   forkOperation: sessionForkOperationSchema.optional(),
   forkBlocked: z.boolean().optional(),
@@ -1443,6 +1446,8 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       .max(CONVERSATION_PAGE_ITEMS)
       .optional(),
     pageDelegations: z.array(roleDelegationSummarySchema).max(CONVERSATION_PAGE_ITEMS).optional(),
+    fanoutBatches: z.array(fanoutBatchProjectionSchema).max(MAX_PAGE_FANOUT_BATCHES).optional(),
+    preStartDelegationsCompacted: z.literal(true).optional(),
     runArtifacts: z
       .array(
         z.strictObject({
@@ -1623,6 +1628,7 @@ export const conversationPatchSchema = z
       .max(MAX_NATIVE_CONTEXT_PATCH_ITEMS)
       .optional(),
     delegations: z.array(roleDelegationSummarySchema).max(MAX_DELEGATION_PATCH_ITEMS).optional(),
+    fanoutBatch: fanoutBatchProjectionSchema.nullable().optional(),
     terminalPreStartDelegations: z
       .array(roleDelegationSummarySchema)
       .max(MAX_DELEGATION_PATCH_ITEMS)

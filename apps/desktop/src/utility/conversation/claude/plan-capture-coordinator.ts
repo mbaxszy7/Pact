@@ -17,7 +17,7 @@ import { resolveReadOnlyModeFlags, type AgentRunInput } from '@pact/agent-runtim
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   PACT_MCP_SERVER_NAMES,
   collaborationInputOutcomeAllowed,
   collaborationPlanRetentionInputSchema,
@@ -243,8 +243,10 @@ export class ClaudePlanCaptureCoordinator {
     inputDigest: string
     capability: 'read_only' | 'write'
     stagingToken: string
+    bytes: number
     toolUseId?: string | undefined
   }> = []
+  private stagedDelegationBytes = 0
   private committedDelegationCount = 0
   private hasWriteDelegation = false
   private readonly pendingDelegationCommits: Promise<void>[] = []
@@ -295,7 +297,7 @@ export class ClaudePlanCaptureCoordinator {
     const total = this.committedDelegationCount + this.validatedDelegations.length
     if (this.hasWriteDelegation) return true
     if (capability === 'write') return total > 0
-    return total >= MAX_PARALLEL_READ_ONLY_FANOUT
+    return total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN
   }
 
   private markDelegationToolSettled(toolUseId?: string): void {
@@ -339,6 +341,11 @@ export class ClaudePlanCaptureCoordinator {
     if (this.isDelegationSlotTaken(capability)) {
       return false
     }
+    const serialized = JSON.stringify(args)
+    const entryBytes = Math.max(Buffer.byteLength(serialized, 'utf8'), serialized.length * 2) + 128
+    if (this.stagedDelegationBytes + entryBytes > 256 * 1024) {
+      return false
+    }
     const inputDigest = digestDelegateRoleInput(args)
     let resolvedToolUseId = toolUseId
     if (resolvedToolUseId) {
@@ -368,8 +375,10 @@ export class ClaudePlanCaptureCoordinator {
       inputDigest,
       capability,
       stagingToken,
+      bytes: entryBytes,
       ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
     })
+    this.stagedDelegationBytes += entryBytes
     if (capability === 'write') this.hasWriteDelegation = true
     return stagingToken
   }
@@ -569,6 +578,9 @@ export class ClaudePlanCaptureCoordinator {
   private removeValidatedDelegationAt(index: number): void {
     if (index < 0 || index >= this.validatedDelegations.length) return
     const [removed] = this.validatedDelegations.splice(index, 1)
+    if (removed) {
+      this.stagedDelegationBytes = Math.max(0, this.stagedDelegationBytes - removed.bytes)
+    }
     if (removed?.capability === 'write' && this.committedDelegationCount === 0) {
       this.hasWriteDelegation = this.validatedDelegations.some((e) => e.capability === 'write')
     }
@@ -982,6 +994,7 @@ export class ClaudePlanCaptureCoordinator {
     const enqueue = this.host.input.host?.workflow?.enqueueDelegation
     if (typeof enqueue !== 'function') return
     this.validatedDelegations.splice(index, 1)
+    this.stagedDelegationBytes = Math.max(0, this.stagedDelegationBytes - staged.bytes)
     this.committedDelegationCount += 1
     if (staged.capability === 'write') this.hasWriteDelegation = true
     const commitArgs = staged.args
@@ -2373,6 +2386,7 @@ export class ClaudePlanCaptureCoordinator {
     this.workflowCalls.clear()
     this.planCalls.clear()
     this.validatedDelegations.length = 0
+    this.stagedDelegationBytes = 0
     this.committedDelegationCount = 0
     this.hasWriteDelegation = false
     this.pendingDelegationCommits.length = 0

@@ -631,10 +631,16 @@ export class CodexTurnSession {
         scPort?.canOrganize && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
         scPort?.canProposeLeadHandoff && roleId !== LEAD_ROLE_ID && !isSideChat ? '1' : '0',
       ].join('')
-      const delegateRoleDescription =
-        mcpServerName === PACT_MCP_SERVER_NAMES.lead && isLeadRoot && !isSideChat
+      const computeDelegateRoleDescription = (nativeRootSupported: boolean): string | undefined =>
+        nativeRootSupported &&
+        mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+        isLeadRoot &&
+        !isSideChat
           ? buildDelegateRoleToolDescription(input.promptEnvelope.compactRoster)
           : undefined
+      let delegateRoleDescription = computeDelegateRoleDescription(
+        this.runtime.nativeSourceContextSupported,
+      )
       let toolConfig:
         | {
             config: object
@@ -703,6 +709,9 @@ export class CodexTurnSession {
       }
       this.kernel.bindExecutor(connection.executorId)
       await this.runtime.connections.initializeConnection(connection, signal)
+      delegateRoleDescription = computeDelegateRoleDescription(
+        this.runtime.nativeSourceContextSupported,
+      )
       toolConfig ??= await this.runtime.connections.pactToolConfig(
         connection,
         peerToolUrl,
@@ -772,7 +781,10 @@ export class CodexTurnSession {
               ? input.host?.workflow?.enqueueDelegation
               : undefined,
           compactRoster:
-            mcpServerName === PACT_MCP_SERVER_NAMES.lead && isLeadRoot && !isSideChat
+            this.runtime.nativeSourceContextSupported &&
+            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+            isLeadRoot &&
+            !isSideChat
               ? input.promptEnvelope.compactRoster
               : undefined,
           sessionControl:
@@ -1138,6 +1150,7 @@ export class CodexTurnSession {
         modeModel,
         modeEffort: modeConfiguration?.effort,
         serviceTier: speed.serviceTier,
+        omitCompactRoster: !this.runtime.nativeSourceContextSupported,
       })
       const rootOperation = connection.requestOwned('turn/start', turnStartParams, {
         timeoutMs: Math.max(1, acceptanceDeadline - Date.now()),

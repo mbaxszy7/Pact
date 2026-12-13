@@ -41,8 +41,8 @@ async function sendPrompt(page: Page, content: string): Promise<void> {
   await composer.press('Enter')
 }
 
-test('@deterministic Lead delegates read-only consultations through auto-dispatch, Proposal Bar cold restart, Skip, Auto-approve in session, and 10/10 limit override', async () => {
-  test.setTimeout(180_000)
+test('@deterministic Lead delegates read-only consultations through 1-20 auto-dispatch, 20/20 limit Proposal Bar cold restart, Skip, and No-limit override', async () => {
+  test.setTimeout(240_000)
   const fixture = await createRuntimeFixture({
     mode: 'deterministic',
     codexAppServer: 'delegation',
@@ -82,32 +82,32 @@ test('@deterministic Lead delegates read-only consultations through auto-dispatc
     let page = await app.firstWindow()
     await page.getByRole('button', { name: 'Read-only Delegation', exact: true }).click()
 
-    // 1. Consultations #1..#3 auto-dispatch silently; #4 pauses with `read_only_ask`.
-    await sendPrompt(page, '[delegate:advisor|chain:4|Check architecture invariants]')
-    const askBar = page.locator('[data-pact-delegation-bar="read_only_ask"]')
-    await expect(askBar).toBeVisible({ timeout: 45_000 })
-    await expect(askBar).toContainText('Lead wants to consult @advisor')
-    await expect(askBar.getByRole('button', { name: 'Ask once', exact: true })).toBeVisible()
+    // 1. Consultations #1..#20 auto-dispatch silently; #21 pauses with `limit_read_only`.
+    await sendPrompt(page, '[delegate:advisor|chain:21|Check architecture invariants]')
+    const limitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
+    await expect(limitBar).toBeVisible({ timeout: 90_000 })
+    await expect(limitBar).toContainText('20 read-only consultations reached')
+    await expect(limitBar.getByRole('button', { name: 'Ask once', exact: true })).toBeVisible()
     await expect(
-      askBar.getByRole('button', { name: 'Auto-approve in session', exact: true }),
+      limitBar.getByRole('button', { name: 'No limit in this session', exact: true }),
     ).toBeVisible()
-    expect((await fixture.readClaudeFacts()).count).toBe(3)
+    expect((await fixture.readClaudeFacts()).count).toBe(20)
 
-    // 2. Clicking Skip declines #4 without starting Claude and resumes Lead directly.
-    await askBar.getByRole('button', { name: 'Skip', exact: true }).click()
-    await expect(askBar).toHaveCount(0, { timeout: 30_000 })
+    // 2. Clicking Skip declines #21 without starting Claude and resumes Lead directly.
+    await limitBar.getByRole('button', { name: 'Skip', exact: true }).click()
+    await expect(limitBar).toHaveCount(0, { timeout: 30_000 })
     await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
-      'Lead finished directly after @advisor was declined (4/4).',
+      'Lead finished directly after @advisor was declined (21/21).',
       { timeout: 30_000 },
     )
-    expect((await fixture.readClaudeFacts()).count).toBe(3)
+    expect((await fixture.readClaudeFacts()).count).toBe(20)
 
-    // 3. Cold restart while `read_only_ask` is pending cancels the unstarted prompt (I6/I12)
+    // 3. Cold restart while `limit_read_only` is pending cancels the unstarted prompt (I6/I12)
     //    without auto-running Specialist or deadlocking the Composer.
-    await sendPrompt(page, '[delegate:advisor|chain:4|Cold restart guard]')
-    const restartPendingBar = page.locator('[data-pact-delegation-bar="read_only_ask"]')
-    await expect(restartPendingBar).toBeVisible({ timeout: 45_000 })
-    expect((await fixture.readClaudeFacts()).count).toBe(6)
+    await sendPrompt(page, '[delegate:advisor|chain:21|Cold restart guard]')
+    const restartPendingBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
+    await expect(restartPendingBar).toBeVisible({ timeout: 90_000 })
+    expect((await fixture.readClaudeFacts()).count).toBe(40)
 
     await quitPact(app)
     app = await fixture.launch()
@@ -117,30 +117,28 @@ test('@deterministic Lead delegates read-only consultations through auto-dispatc
       timeout: 30_000,
     })
     await expect(page.locator('[data-pact-delegation-bar]')).toHaveCount(0)
-    expect((await fixture.readClaudeFacts()).count).toBe(6)
+    expect((await fixture.readClaudeFacts()).count).toBe(40)
 
-    // 4. New user message chains 11 read-only consultations:
-    //    #1..#3 auto -> #4 asks (`Auto-approve in session`) -> #5..#10 auto -> #11 hits 10/10 limit.
-    await sendPrompt(page, '[delegate:advisor|chain:11|Deep audit]')
-    const secondAskBar = page.locator('[data-pact-delegation-bar="read_only_ask"]')
-    await expect(secondAskBar).toBeVisible({ timeout: 45_000 })
-    await secondAskBar.getByRole('button', { name: 'Auto-approve in session', exact: true }).click()
-
-    const limitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
-    await expect(limitBar).toBeVisible({ timeout: 60_000 })
-    await expect(limitBar).toContainText('10 read-only consultations reached')
-    await limitBar.getByRole('button', { name: 'No limit in this session', exact: true }).click()
-    await expect(limitBar).toHaveCount(0, { timeout: 30_000 })
+    // 4. New user message chains 21 read-only consultations:
+    //    #1..#20 auto -> #21 hits 20/20 limit -> click "No limit in this session" -> completes #21!
+    await sendPrompt(page, '[delegate:advisor|chain:21|Deep audit]')
+    const secondLimitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
+    await expect(secondLimitBar).toBeVisible({ timeout: 90_000 })
+    await expect(secondLimitBar).toContainText('20 read-only consultations reached')
+    await secondLimitBar
+      .getByRole('button', { name: 'No limit in this session', exact: true })
+      .click()
+    await expect(secondLimitBar).toHaveCount(0, { timeout: 30_000 })
 
     await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
-      'Lead synthesized @advisor (11/11): Specialist @advisor report [chain:11|step:11|Deep audit]',
+      'Lead synthesized @advisor (21/21): Specialist @advisor report [chain:21|step:21|Deep audit]',
       { timeout: 45_000 },
     )
     await expect(page.getByRole('combobox', { name: 'Message', exact: true })).toBeEnabled({
       timeout: 30_000,
     })
 
-    // 5. Verify SQLite persistence and ephemeral_cold isolation across all 17 completed advisor runs.
+    // 5. Verify SQLite persistence and ephemeral_cold isolation across all 61 completed advisor runs.
     const readonly = ReadonlyFixtureDatabase.open(fixture)
     try {
       const delegations = readonly.drizzle.query.roleDelegations
@@ -151,7 +149,7 @@ test('@deterministic Lead delegates read-only consultations through auto-dispatc
       const completed = delegations.filter((row) => row.status === 'completed')
       const declined = delegations.filter((row) => row.status === 'declined')
       const cancelled = delegations.filter((row) => row.status === 'cancelled')
-      expect(completed).toHaveLength(17)
+      expect(completed).toHaveLength(61)
       expect(declined).toHaveLength(1)
       expect(declined[0]?.specialistRunId).toBeNull()
       expect(declined[0]?.resumeLeadRunId).toBeTruthy()
@@ -171,12 +169,12 @@ test('@deterministic Lead delegates read-only consultations through auto-dispatc
         })
         .sync()
       const advisorRuns = runs.filter((run) => run.roleId === 'builtin:advisor')
-      expect(advisorRuns).toHaveLength(17)
+      expect(advisorRuns).toHaveLength(61)
       const advisorNativeSessions = advisorRuns
         .map((run) => run.nativeSessionId)
         .filter((value): value is string => Boolean(value))
-      expect(advisorNativeSessions).toHaveLength(17)
-      expect(new Set(advisorNativeSessions).size).toBe(17)
+      expect(advisorNativeSessions).toHaveLength(61)
+      expect(new Set(advisorNativeSessions).size).toBe(61)
     } finally {
       readonly.close()
     }
