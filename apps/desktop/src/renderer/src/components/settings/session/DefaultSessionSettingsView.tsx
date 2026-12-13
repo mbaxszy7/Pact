@@ -32,6 +32,7 @@ interface DefaultSessionSettingsViewProps {
   loadError?: string | undefined
   firstUse: boolean
   onRetry: () => void
+  onBackToRuntimeSetup?: (() => void) | undefined
   onSave: (
     settings: DefaultSessionSettings,
     options?: { confirmedFullAccess?: boolean | undefined },
@@ -90,6 +91,7 @@ export function DefaultSessionSettingsView({
   loadError,
   firstUse,
   onRetry,
+  onBackToRuntimeSetup,
   onSave,
 }: DefaultSessionSettingsViewProps): React.JSX.Element {
   const { t } = useI18n()
@@ -223,46 +225,57 @@ export function DefaultSessionSettingsView({
                 <p>{t('session_settings.footer_hint')}</p>
               )}
             </div>
-            <button
-              className="primary-action-button"
-              type="button"
-              disabled={
-                saving ||
-                loading ||
-                pairCatalogLoading ||
-                editingRole !== null ||
-                !hasChanges ||
-                !leadReady ||
-                needsFullAccessConfirmation
-              }
-              data-busy={saving}
-              aria-busy={saving}
-              onClick={() => {
-                if (needsFullAccessConfirmation) return
-                const preserveExistingPermission =
-                  !hasWritableRole ||
-                  (settings.permissionMode === savedPermissionMode &&
-                    savedPermissionMode !== undefined)
-                const permissionChangedToFull =
-                  !preserveExistingPermission && settings.permissionMode === 'full'
-                if (permissionChangedToFull && !isFullAccessConfirmed) return
-                const payload: DefaultSessionSettings = preserveExistingPermission
-                  ? { lead: settings.lead, roles: settings.roles }
-                  : settings
-                if (permissionChangedToFull) {
-                  onSave(payload, { confirmedFullAccess: true })
-                } else {
-                  onSave(payload)
+            <div className="flex flex-wrap items-center gap-2">
+              {firstUse && onBackToRuntimeSetup && !leadReady ? (
+                <button
+                  className="pact-pressable h-9 cursor-pointer rounded-control border border-border-strong bg-surface-raised px-3.5 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  type="button"
+                  onClick={onBackToRuntimeSetup}
+                >
+                  {t('session_settings.back_to_runtime_setup')}
+                </button>
+              ) : null}
+              <button
+                className="primary-action-button"
+                type="button"
+                disabled={
+                  saving ||
+                  loading ||
+                  pairCatalogLoading ||
+                  editingRole !== null ||
+                  !hasChanges ||
+                  !leadReady ||
+                  needsFullAccessConfirmation
                 }
-              }}
-            >
-              {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {saving
-                ? t('session_settings.saving_defaults')
-                : firstUse
-                  ? t('session_settings.save_enter')
-                  : t('session_settings.save_defaults')}
-            </button>
+                data-busy={saving}
+                aria-busy={saving}
+                onClick={() => {
+                  if (needsFullAccessConfirmation) return
+                  const preserveExistingPermission =
+                    !hasWritableRole ||
+                    (settings.permissionMode === savedPermissionMode &&
+                      savedPermissionMode !== undefined)
+                  const permissionChangedToFull =
+                    !preserveExistingPermission && settings.permissionMode === 'full'
+                  if (permissionChangedToFull && !isFullAccessConfirmed) return
+                  const payload: DefaultSessionSettings = preserveExistingPermission
+                    ? { lead: settings.lead, roles: settings.roles }
+                    : settings
+                  if (permissionChangedToFull) {
+                    onSave(payload, { confirmedFullAccess: true })
+                  } else {
+                    onSave(payload)
+                  }
+                }}
+              >
+                {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
+                {saving
+                  ? t('session_settings.saving_defaults')
+                  : firstUse
+                    ? t('session_settings.save_enter')
+                    : t('session_settings.save_defaults')}
+              </button>
+            </div>
           </footer>
         </div>
       ) : null}

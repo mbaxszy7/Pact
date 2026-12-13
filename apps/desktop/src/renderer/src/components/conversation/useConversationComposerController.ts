@@ -12,6 +12,7 @@ import type {
 } from '@pact/contracts'
 
 import {
+  agentDisplayName,
   collaborationActor,
   isCollaborationOpenMode,
   MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
@@ -66,6 +67,8 @@ export interface UseConversationComposerControllerOptions {
   isSideChat: boolean
   activePair: readonly [RuntimeAgentId, RuntimeAgentId]
   defaultRecipient: RuntimeAgentId
+  disabledAgentSet?: ReadonlySet<RuntimeAgentId> | undefined
+  mainTargetAgentId?: RuntimeAgentId | undefined
   unfinishedTask?: CollaborationTask | undefined
   composer: string
   composerSkills: SkillSelection[]
@@ -164,6 +167,8 @@ export function useConversationComposerController({
   isSideChat,
   activePair,
   defaultRecipient,
+  disabledAgentSet,
+  mainTargetAgentId,
   unfinishedTask,
   composer,
   composerSkills,
@@ -768,6 +773,38 @@ export function useConversationComposerController({
     if (effectiveRoute.type === 'all' || sendRoute?.type === 'all') {
       onNotice(t('conversation.skill.retired_all'))
       return
+    }
+    if (disabledAgentSet && disabledAgentSet.size > 0) {
+      const targetAgents = new Set<RuntimeAgentId>()
+      if (effectiveRoute.type === 'main') {
+        if (mainTargetAgentId) targetAgents.add(mainTargetAgentId)
+      } else if (prefix.pact === 'review' || prefix.pact === 'plan') {
+        const activeRoles = resolveActiveRoles(session.settings.roles)
+        const explicitReviewer = prefix.roleSlug
+          ? resolveRoleBySlug(activeRoles, prefix.roleSlug)
+          : undefined
+        const resolvedReviewer =
+          explicitReviewer?.agentId ?? resolveAdvisorRole(activeRoles)?.agentId ?? activePair[1]
+        targetAgents.add(session.settings.lead.agentId)
+        targetAgents.add(resolvedReviewer)
+      } else {
+        if (prefix.roleSlugs && prefix.roleSlugs.length > 0) {
+          for (const slug of prefix.roleSlugs) {
+            const matchedRole = resolveRoleBySlug(session.settings.roles, slug)
+            if (matchedRole) targetAgents.add(matchedRole.agentId)
+          }
+        } else if (prefix.roleSlug) {
+          const matchedRole = resolveRoleBySlug(session.settings.roles, prefix.roleSlug)
+          if (matchedRole) targetAgents.add(matchedRole.agentId)
+        }
+        if (sendRoute?.type === 'agent') targetAgents.add(sendRoute.agentId)
+        else if (effectiveRoute.type === 'agent') targetAgents.add(effectiveRoute.agentId)
+      }
+      const disabledTarget = [...targetAgents].find((agentId) => disabledAgentSet.has(agentId))
+      if (disabledTarget) {
+        onNotice(t('runtime.cli.error.agent_disabled', { agent: agentDisplayName(disabledTarget) }))
+        return
+      }
     }
     if (!isSideChat && hasStagedReviewSelection) {
       await submitStagedReviewFix(document)

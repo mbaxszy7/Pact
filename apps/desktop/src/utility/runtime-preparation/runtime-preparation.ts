@@ -38,7 +38,6 @@ import {
   type AgySessionHookDispatch,
   type ExecutableDiscoverySource,
   type ExecutableFingerprint,
-  type PriorityLookupResult,
   type ReadinessDiagnosticReason,
 } from './cli-probe-engine'
 import {
@@ -283,6 +282,18 @@ export class RuntimePreparation {
     return this.lastAcpAgentInfoVersion
   }
 
+  isAgentEnabled(agentId: RuntimeAgentId): boolean {
+    return readEnabledAgentsMap(this.repository)[agentId]
+  }
+
+  findDisabledAgent(agentIds: readonly RuntimeAgentId[]): RuntimeAgentId | undefined {
+    const enabledMap = readEnabledAgentsMap(this.repository)
+    for (const agentId of agentIds) {
+      if (!enabledMap[agentId]) return agentId
+    }
+    return undefined
+  }
+
   /** Resolves the macOS login shell PATH; passes `refreshShellPath: true` to explicitly re-read it without restarting Pact. */
   async prepareEnvironment(
     signal?: AbortSignal,
@@ -367,14 +378,14 @@ export class RuntimePreparation {
         ...allCliProbes.map((probe) => probe.close(flushDeadlineAt)),
       ])
       const flightsSettled = await awaitAllWithinDeadline([...flightWaiters], flushDeadlineAt)
-      await this.reconcileUnconfirmedAgyProbes(flushDeadlineAt)
-      await this.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
+      await this.probeEngine.reconcileUnconfirmedAgyProbes(flushDeadlineAt)
+      await this.probeEngine.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
       const allArtifactCleanups: Array<Promise<unknown>> = []
       for (const set of this.pendingArtifactCleanupsByProvider.values()) {
         allArtifactCleanups.push(...set)
       }
       const artifactsSettled = await awaitAllWithinDeadline(allArtifactCleanups, flushDeadlineAt)
-      await this.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
+      await this.probeEngine.reconcileUnconfirmedAgyProbeDirs(flushDeadlineAt)
       const remainingArtifactCleanups = (['claude', 'codex', 'agy'] as const).some(
         (agentId) => (this.pendingArtifactCleanupsByProvider.get(agentId)?.size ?? 0) > 0,
       )
@@ -511,11 +522,15 @@ export class RuntimePreparation {
     const selected = this.repository.readSelectedExecutablePath(agentId)
     // A read-only history check needs an executable, not auth/version subprocesses.
     const executable =
-      selected && (await this.isExecutable(selected))
+      selected && (await this.probeEngine.isExecutable(selected))
         ? selected
-        : ((agentId === 'claude' ? await this.findWindowsDesktopClaude(signal) : undefined) ??
+        : ((agentId === 'claude'
+            ? await this.probeEngine.findWindowsDesktopClaude(signal)
+            : undefined) ??
           (await (async () => {
-            const pathHit = await this.findOnInheritedPathPrioritized(agentId, { signal })
+            const pathHit = await this.probeEngine.findOnInheritedPathPrioritized(agentId, {
+              signal,
+            })
             return pathHit.kind === 'found' ? pathHit.executablePath : undefined
           })()))
     signal.throwIfAborted()
@@ -613,8 +628,8 @@ export class RuntimePreparation {
       (this.unconfirmedAgyProbes.size > 0 || this.unconfirmedAgyProbeDirs.size > 0)
     ) {
       const work = Promise.all([
-        this.reconcileUnconfirmedAgyProbes(),
-        this.reconcileUnconfirmedAgyProbeDirs(),
+        this.probeEngine.reconcileUnconfirmedAgyProbes(),
+        this.probeEngine.reconcileUnconfirmedAgyProbeDirs(),
       ])
       if (!signal && deadlineAt === undefined) {
         await work
@@ -753,6 +768,10 @@ export class RuntimePreparation {
   ): void {
     if (this.readyCache.get(agentId) !== expectedEntry) return
     this.deleteReadyCache(agentId)
+    const persisted = this.repository.readCachedReadiness?.()?.[agentId]
+    if (!persisted || persisted.executablePath === expectedEntry.fingerprint.executablePath) {
+      this.repository.clearCachedReadiness?.(agentId)
+    }
     const observed = this.lastObservedReadiness.get(agentId)
     if (observed?.readiness.state === 'ready') {
       this.lastObservedReadiness.delete(agentId)
@@ -790,7 +809,7 @@ export class RuntimePreparation {
     signal?: AbortSignal,
     deadlineAt?: number,
   ): Promise<ExecutableFingerprint | undefined> {
-    if (!(await this.isExecutable(executablePath, signal, deadlineAt))) return undefined
+    if (!(await this.probeEngine.isExecutable(executablePath, signal, deadlineAt))) return undefined
     try {
       const info = await this.runTrackedFsOp(() => stat(executablePath), signal, deadlineAt)
       if (!info.isFile()) return undefined
@@ -903,20 +922,17 @@ export class RuntimePreparation {
         : undefined
     const candidate = validInMemory ?? persisted
     if (!candidate) return undefined
-    const revokeCandidate = (): void => {
-      if (validInMemory) this.revokeReadyCacheEvidence(agentId, validInMemory)
-      else this.repository.clearCachedReadiness?.(agentId)
-    }
     const diskCheck = await verifyReadyCandidateOnDisk({
       agentId,
       selectedPath,
       candidate,
       signal,
       deadlineAt,
-      isExecutable: (path, s, d) => this.isExecutable(path, s, d),
+      isExecutable: (path, s, d) => this.probeEngine.isExecutable(path, s, d),
       checkWindowsDesktopClaudePrioritized: (s, d) =>
-        this.checkWindowsDesktopClaudePrioritized(s, d),
-      findOnInheritedPathPrioritized: (id, opts) => this.findOnInheritedPathPrioritized(id, opts),
+        this.probeEngine.checkWindowsDesktopClaudePrioritized(s, d),
+      findOnInheritedPathPrioritized: (id, opts) =>
+        this.probeEngine.findOnInheritedPathPrioritized(id, opts),
       fingerprintExecutable: (path, s, d) => this.fingerprintExecutable(path, s, d),
     })
     if (this.disposed) {
@@ -936,8 +952,14 @@ export class RuntimePreparation {
       !diskCheck.ok ||
       !RuntimePreparation.fingerprintsMatch(candidate.fingerprint, diskCheck.currentFingerprint)
     ) {
-      if (validInMemory && this.readyCache.get(agentId) !== validInMemory) return undefined
-      revokeCandidate()
+      if (startConclusionVersion !== this.conclusionVersionOf(agentId)) return undefined
+      if (validInMemory) {
+        if (this.readyCache.get(agentId) !== validInMemory) return undefined
+        this.revokeReadyCacheEvidence(agentId, validInMemory)
+      } else {
+        this.bumpConclusionVersion(agentId)
+        this.repository.clearCachedReadiness?.(agentId)
+      }
       return undefined
     }
     if (this.inFlightAgentProbes.has(agentId) || this.hasUnconfirmedCleanup(agentId)) {
@@ -1678,7 +1700,11 @@ export class RuntimePreparation {
     // readiness path used at startup so manual selection cannot bypass authentication checks.
     let executableOk = false
     try {
-      executableOk = await this.isExecutable(input.executablePath, undefined, deadlineAt)
+      executableOk = await this.probeEngine.isExecutable(
+        input.executablePath,
+        undefined,
+        deadlineAt,
+      )
     } catch (error) {
       if (error instanceof PreSpawnBudgetExhaustedError || isSupersededOrExpired()) {
         return SELECTION_SUPERSEDED_ERROR
@@ -1771,8 +1797,11 @@ export class RuntimePreparation {
       if (this.disposed) {
         throw new Error('Runtime preparation is shutting down.')
       }
-      // Always re-read the live enabled flag & selected executable path on every iteration
-      // (including after awaiting an older superseded flight) so disabled CLIs never spawn probes.
+      // Always re-read the live enabled flag, selected executable path, and configuration epoch on
+      // every iteration so concurrent disables or path changes never spawn stale probes.
+      const iterGeneration = this.configurationGeneration
+      const iterReadinessGeneration = this.readinessGenerationOf(agentId)
+      const iterConfigKey = this.providerConfigurationKey(agentId)
       const currentSelectedPath = this.repository.readSelectedExecutablePath(agentId)
       if (!readEnabledAgentsMap(this.repository)[agentId]) {
         return this.buildDisabledWitnessResult(agentId, currentSelectedPath)
@@ -1833,6 +1862,20 @@ export class RuntimePreparation {
         }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
           return buildCannotVerifyResult('runtime.cli.detail.budget_exhausted', currentSelectedPath)
+        }
+        if (!readEnabledAgentsMap(this.repository)[agentId]) {
+          return this.buildDisabledWitnessResult(
+            agentId,
+            this.repository.readSelectedExecutablePath(agentId),
+          )
+        }
+        if (
+          iterGeneration !== this.configurationGeneration ||
+          iterReadinessGeneration !== this.readinessGenerationOf(agentId) ||
+          this.repository.readSelectedExecutablePath(agentId) !== currentSelectedPath ||
+          this.providerConfigurationKey(agentId) !== iterConfigKey
+        ) {
+          continue
         }
       }
 
@@ -1933,14 +1976,15 @@ export class RuntimePreparation {
       const createdSelectedPath = currentSelectedPath
       const createdConfigKey = this.providerConfigurationKey(agentId)
       const startedWithAgyHook = agentId === 'agy' && agySessionHook !== undefined
-      const promise = this.probeAgent(
-        agentId,
-        currentSelectedPath,
-        controller.signal,
-        flightDeadlineAt,
-        trackCleanupTask,
-        agySessionDispatch,
-      )
+      const promise = this.probeEngine
+        .probeAgent(
+          agentId,
+          currentSelectedPath,
+          controller.signal,
+          flightDeadlineAt,
+          trackCleanupTask,
+          agySessionDispatch,
+        )
         .then((execution) =>
           this.evaluateFlightOutcome(
             agentId,
@@ -2414,32 +2458,6 @@ export class RuntimePreparation {
     }
   }
 
-  private probeAgent(
-    agentId: RuntimeAgentId,
-    selectedPath: string | undefined,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-    trackCleanupTask?: (task: Promise<void>) => void,
-    agySessionDispatch?: AgySessionHookDispatch,
-  ): Promise<AgentProbeExecution> {
-    return this.probeEngine.probeAgent(
-      agentId,
-      selectedPath,
-      signal,
-      deadlineAt,
-      trackCleanupTask,
-      agySessionDispatch,
-    )
-  }
-
-  private reconcileUnconfirmedAgyProbeDirs(deadlineAt?: number): Promise<boolean> {
-    return this.probeEngine.reconcileUnconfirmedAgyProbeDirs(deadlineAt)
-  }
-
-  private reconcileUnconfirmedAgyProbes(deadlineAt?: number): Promise<boolean> {
-    return this.probeEngine.reconcileUnconfirmedAgyProbes(deadlineAt)
-  }
-
   private findExecutable(
     agentId: RuntimeAgentId,
     selectedPath: string | undefined,
@@ -2447,38 +2465,5 @@ export class RuntimePreparation {
     deadlineAt?: number,
   ): Promise<string | undefined> {
     return this.probeEngine.findExecutable(agentId, selectedPath, signal, deadlineAt)
-  }
-
-  private checkWindowsDesktopClaudePrioritized(
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<PriorityLookupResult> {
-    return this.probeEngine.checkWindowsDesktopClaudePrioritized(signal, deadlineAt)
-  }
-
-  private findOnInheritedPathPrioritized(
-    agentId: RuntimeAgentId,
-    options?: {
-      readonly stopAtPath?: string | undefined
-      readonly signal?: AbortSignal | undefined
-      readonly deadlineAt?: number | undefined
-    },
-  ): Promise<PriorityLookupResult> {
-    return this.probeEngine.findOnInheritedPathPrioritized(agentId, options)
-  }
-
-  private findWindowsDesktopClaude(
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<string | undefined> {
-    return this.probeEngine.findWindowsDesktopClaude(signal, deadlineAt)
-  }
-
-  private isExecutable(
-    filePath: string,
-    signal?: AbortSignal,
-    deadlineAt?: number,
-  ): Promise<boolean> {
-    return this.probeEngine.isExecutable(filePath, signal, deadlineAt)
   }
 }

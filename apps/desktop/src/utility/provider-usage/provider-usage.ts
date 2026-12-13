@@ -1408,107 +1408,121 @@ export class ProviderUsage {
       await chmod(agyProbeCwd, 0o700)
       signal.throwIfAborted()
       if (
-        !isAbsolute(agyLogFile) ||
-        agyLogFile.includes('\0') ||
-        Buffer.byteLength(agyLogFile, 'utf8') > MAX_LOG_FILE_PATH_BYTES
+        !this.runtimePreparation.isAgentEnabled('agy') ||
+        this.runtimePreparation.providerConfigurationKey('agy') !== configKey
       ) {
-        throw new Error('Unsafe Antigravity usage log path.')
-      }
-      probe = this.ownProbe(signal, () => {
-        if (child && !child.stdin.destroyed) child.stdin.end()
-      })
-      this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'active', probe })
+        outcome = {
+          status: 'unavailable',
+          fiveHour: null,
+          sevenDay: null,
+          identityConfirmed: false,
+          identityDigest: null,
+          message: 'Unavailable',
+        }
+      } else {
+        if (
+          !isAbsolute(agyLogFile) ||
+          agyLogFile.includes('\0') ||
+          Buffer.byteLength(agyLogFile, 'utf8') > MAX_LOG_FILE_PATH_BYTES
+        ) {
+          throw new Error('Unsafe Antigravity usage log path.')
+        }
+        probe = this.ownProbe(signal, () => {
+          if (child && !child.stdin.destroyed) child.stdin.end()
+        })
+        this.unconfirmedAgyDirs.set(agyProbeRoot, { state: 'active', probe })
 
-      const effectiveTimeoutMs = Math.min(AGY_QUERY_TIMEOUT_MS, timeoutMs)
-      const isWindowsCommand = process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
-      if (
-        isWindowsCommand &&
-        (isUnsafeWindowsCmdPath(executablePath) || isUnsafeWindowsCmdPath(agyLogFile))
-      ) {
-        throw new Error('Unsafe Windows executable or log path.')
-      }
-      const env = this.options.env
-      const target = isWindowsCommand ? resolveTrustedWindowsCmdExe(env) : executablePath
-      if (isWindowsCommand && !target) {
-        throw new Error('Trusted Windows command interpreter could not be confirmed.')
-      }
-      const resolvedTarget = target ?? executablePath
-      const args = isWindowsCommand
-        ? [
-            '/d',
-            '/s',
-            '/c',
-            `""${executablePath}" -p /usage --output-format json --log-file "${agyLogFile}""`,
-          ]
-        : ['-p', '/usage', '--output-format', 'json', '--log-file', agyLogFile]
+        const effectiveTimeoutMs = Math.min(AGY_QUERY_TIMEOUT_MS, timeoutMs)
+        const isWindowsCommand = process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
+        if (
+          isWindowsCommand &&
+          (isUnsafeWindowsCmdPath(executablePath) || isUnsafeWindowsCmdPath(agyLogFile))
+        ) {
+          throw new Error('Unsafe Windows executable or log path.')
+        }
+        const env = this.options.env
+        const target = isWindowsCommand ? resolveTrustedWindowsCmdExe(env) : executablePath
+        if (isWindowsCommand && !target) {
+          throw new Error('Trusted Windows command interpreter could not be confirmed.')
+        }
+        const resolvedTarget = target ?? executablePath
+        const args = isWindowsCommand
+          ? [
+              '/d',
+              '/s',
+              '/c',
+              `""${executablePath}" -p /usage --output-format json --log-file "${agyLogFile}""`,
+            ]
+          : ['-p', '/usage', '--output-format', 'json', '--log-file', agyLogFile]
 
-      const runningChild = probe.spawn(resolvedTarget, args, {
-        cwd: agyProbeCwd,
-        ...(env ? { env } : {}),
-        windowsHide: true,
-        windowsVerbatimArguments: isWindowsCommand,
-      })
-      child = runningChild
-      // Zero-Turn read-only command: close stdin immediately so interactive auth prompts never block.
-      runningChild.stdin.end()
+        const runningChild = probe.spawn(resolvedTarget, args, {
+          cwd: agyProbeCwd,
+          ...(env ? { env } : {}),
+          windowsHide: true,
+          windowsVerbatimArguments: isWindowsCommand,
+        })
+        child = runningChild
+        // Zero-Turn read-only command: close stdin immediately so interactive auth prompts never block.
+        runningChild.stdin.end()
 
-      const stdoutChunks: Buffer[] = []
-      const stderrChunks: Buffer[] = []
-      let totalBytes = 0
-      let overflowed = false
+        const stdoutChunks: Buffer[] = []
+        const stderrChunks: Buffer[] = []
+        let totalBytes = 0
+        let overflowed = false
 
-      const rawResult = await withProbeTimeout(
-        new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
-          (resolve, reject) => {
-            const onStdout = (chunk: Buffer): void => {
-              totalBytes += chunk.length
-              if (totalBytes > AGY_MAX_RAW_BYTES) {
-                overflowed = true
-                runningChild.stdout.destroy()
-                runningChild.stderr.destroy()
-                reject(new Error('Antigravity usage output exceeded its 64 KiB budget.'))
-                return
+        const rawResult = await withProbeTimeout(
+          new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
+            (resolve, reject) => {
+              const onStdout = (chunk: Buffer): void => {
+                totalBytes += chunk.length
+                if (totalBytes > AGY_MAX_RAW_BYTES) {
+                  overflowed = true
+                  runningChild.stdout.destroy()
+                  runningChild.stderr.destroy()
+                  reject(new Error('Antigravity usage output exceeded its 64 KiB budget.'))
+                  return
+                }
+                stdoutChunks.push(chunk)
               }
-              stdoutChunks.push(chunk)
-            }
-            const onStderr = (chunk: Buffer): void => {
-              totalBytes += chunk.length
-              if (totalBytes > AGY_MAX_RAW_BYTES) {
-                overflowed = true
-                runningChild.stdout.destroy()
-                runningChild.stderr.destroy()
-                reject(new Error('Antigravity usage output exceeded its 64 KiB budget.'))
-                return
+              const onStderr = (chunk: Buffer): void => {
+                totalBytes += chunk.length
+                if (totalBytes > AGY_MAX_RAW_BYTES) {
+                  overflowed = true
+                  runningChild.stdout.destroy()
+                  runningChild.stderr.destroy()
+                  reject(new Error('Antigravity usage output exceeded its 64 KiB budget.'))
+                  return
+                }
+                stderrChunks.push(chunk)
               }
-              stderrChunks.push(chunk)
-            }
-            const cleanupListeners = (): void => {
-              runningChild.stdout.off('data', onStdout)
-              runningChild.stderr.off('data', onStderr)
-            }
-            runningChild.stdout.on('data', onStdout)
-            runningChild.stderr.on('data', onStderr)
-            runningChild.once('error', (err) => {
-              cleanupListeners()
-              reject(err)
-            })
-            runningChild.once('close', (exitCode) => {
-              cleanupListeners()
-              if (overflowed) return
-              resolve({
-                exitCode,
-                stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-                stderr: Buffer.concat(stderrChunks).toString('utf8'),
+              const cleanupListeners = (): void => {
+                runningChild.stdout.off('data', onStdout)
+                runningChild.stderr.off('data', onStderr)
+              }
+              runningChild.stdout.on('data', onStdout)
+              runningChild.stderr.on('data', onStderr)
+              runningChild.once('error', (err) => {
+                cleanupListeners()
+                reject(err)
               })
-            })
-          },
-        ),
-        effectiveTimeoutMs,
-        'Antigravity usage check timed out.',
-        signal,
-      )
+              runningChild.once('close', (exitCode) => {
+                cleanupListeners()
+                if (overflowed) return
+                resolve({
+                  exitCode,
+                  stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+                  stderr: Buffer.concat(stderrChunks).toString('utf8'),
+                })
+              })
+            },
+          ),
+          effectiveTimeoutMs,
+          'Antigravity usage check timed out.',
+          signal,
+        )
 
-      outcome = this.parseAgyUsageOutput(rawResult, configKey, slot)
+        outcome = this.parseAgyUsageOutput(rawResult, configKey, slot)
+      }
     } catch (error) {
       hasBodyError = true
       bodyError = error

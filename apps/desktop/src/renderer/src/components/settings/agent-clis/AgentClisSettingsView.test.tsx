@@ -4,20 +4,24 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  AppError,
-  RemoteAddedHost,
-  RpcResult,
-  RuntimeAgentId,
-  RuntimePreparation,
+import {
+  defaultBuiltInAdvisorRole,
+  defaultBuiltInSessionAdvisorRole,
+  type AppError,
+  type RemoteAddedHost,
+  type RpcResult,
+  type RuntimeAgentId,
+  type RuntimePreparation,
 } from '@pact/contracts'
 
 import { useRuntimePreparationFlow } from '../../../app/useSessionSettingsFlow'
 import { LocaleProvider, useI18n } from '../../../i18n/LocaleProvider'
+import { ComposerRoleStrip } from '../../conversation/ComposerRoleStrip'
 import {
   RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from '../../runtime-preparation/RuntimePreparationView'
+import { RoleEditorForm } from '../session/RoleEditorForm'
 import { AgentClisSettingsView } from './AgentClisSettingsView'
 
 const checkedAt = '2026-12-13T08:00:00.000Z'
@@ -590,5 +594,342 @@ describe('AgentClisSettingsView & useRuntimePreparationFlow', () => {
     expect(onRetry).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
     expect(onReview).toHaveBeenCalledTimes(2)
+
+    // Remote read-only disabled recovery bar shows remote guidance without local action buttons.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <LocaleProvider>
+          <RuntimeInlineRecoveryBar
+            preparation={makePreparation({
+              agents: [
+                {
+                  agentId: 'codex',
+                  state: 'cannot_verify',
+                  enabled: false,
+                  detailCode: 'runtime.cli.detail.disabled',
+                  checkedAt,
+                },
+              ],
+            })}
+            relevantAgentIds={['codex']}
+            includeHardFailed={false}
+            readOnlyRemote
+          />
+        </LocaleProvider>
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText(/Codex is disabled on the remote computer/i)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Open Agent CLIs' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+  })
+
+  it('Astra renderer regressions: merges concurrent remote card refreshes, dynamically localizes remote errors, gates stale recheck Continue, and blocks disabled role insertion & new-role submission', async () => {
+    // 1. Concurrent inactive-remote single-card refreshes (slow Agy + fast Codex) both merge cleanly,
+    //    local locks never disable remote cards, and remote offline error updates when switching to zh-Hans.
+    let resolveAgy!: (value: RpcResult<RuntimePreparation>) => void
+    let resolveCodex!: (value: RpcResult<RuntimePreparation>) => void
+    let failNextRefresh = false
+    const getRuntimePreparation = vi.fn<
+      (options?: {
+        targetHostKey?: string
+        forceRefresh?: boolean
+        agentIds?: RuntimeAgentId[]
+      }) => Promise<RpcResult<RuntimePreparation>>
+    >((options) => {
+      if (options?.forceRefresh && failNextRefresh) {
+        return Promise.resolve({
+          ok: false as const,
+          error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'Remote host is not connected.' },
+        })
+      }
+      if (options?.agentIds?.[0] === 'agy') {
+        return new Promise<RpcResult<RuntimePreparation>>((resolve) => {
+          resolveAgy = resolve
+        })
+      }
+      if (options?.agentIds?.[0] === 'codex') {
+        return new Promise<RpcResult<RuntimePreparation>>((resolve) => {
+          resolveCodex = resolve
+        })
+      }
+      return Promise.resolve({
+        ok: true as const,
+        value: makePreparation({
+          agents: [
+            { agentId: 'claude', state: 'ready', enabled: true, version: '2.1.272', checkedAt },
+            {
+              agentId: 'codex',
+              state: 'authentication_required',
+              enabled: true,
+              version: '0.159.1',
+              checkedAt,
+            },
+            {
+              agentId: 'agy',
+              state: 'cannot_verify',
+              enabled: true,
+              version: '1.5.13',
+              checkedAt,
+            },
+          ],
+        }),
+      })
+    })
+    Reflect.set(window, 'pact', { getRuntimePreparation })
+
+    const noopAsync = vi.fn<() => Promise<void>>(async () => {})
+    const onRetryLocalHydration = vi.fn<() => Promise<void>>(async () => {})
+    const activeRemoteView = renderWithProviders(
+      <AgentClisSettingsView
+        localPreparation={makePreparation()}
+        activeHostKey="remote:host-r"
+        activeRemotePreparation={makePreparation()}
+        addedHosts={[makeRemoteHost('host-r', 'Build Mac')]}
+        checkingAgents={new Set()}
+        refreshingAll={false}
+        onClearActionError={noop}
+        onRetryLocalHydration={onRetryLocalHydration}
+        onCheckAllLocal={noopAsync}
+        onCheckOneLocal={noopAsync}
+        onSetAgentEnabled={noopAsync}
+        onChooseExecutable={noopAsync}
+        onResetExecutablePath={noopAsync}
+      />,
+    )
+    // Switching from active Remote tab back to This computer must trigger a fresh 0ms local cached read.
+    fireEvent.click(screen.getByRole('tab', { name: 'This computer' }))
+    expect(onRetryLocalHydration).toHaveBeenCalledTimes(1)
+    activeRemoteView.unmount()
+
+    renderWithProviders(
+      <>
+        <LocaleSwitcherButton />
+        <AgentClisSettingsView
+          localPreparation={makePreparation()}
+          choosingAgent="codex"
+          resettingAgent="agy"
+          addedHosts={[makeRemoteHost('host-r', 'Build Mac')]}
+          checkingAgents={new Set()}
+          refreshingAll={false}
+          onClearActionError={noop}
+          onRetryLocalHydration={noopAsync}
+          onCheckAllLocal={noopAsync}
+          onCheckOneLocal={noopAsync}
+          onSetAgentEnabled={noopAsync}
+          onChooseExecutable={noopAsync}
+          onResetExecutablePath={noopAsync}
+        />
+      </>,
+    )
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Remote · Build Mac' }))
+    await waitFor(() => {
+      expect(document.querySelector('[data-pact-cli-refresh="codex"]')).toBeTruthy()
+    })
+    // Local choosingAgent/resettingAgent must NOT disable remote card refresh buttons.
+    const codexRefresh = document.querySelector<HTMLButtonElement>(
+      '[data-pact-cli-refresh="codex"]',
+    )
+    const agyRefresh = document.querySelector<HTMLButtonElement>('[data-pact-cli-refresh="agy"]')
+    if (!codexRefresh || !agyRefresh) throw new Error('Missing remote refresh buttons')
+    expect(codexRefresh.disabled).toBe(false)
+    expect(agyRefresh.disabled).toBe(false)
+
+    // Launch slow Agy refresh first, then fast Codex refresh; Codex finishes first with Agy still checking!
+    fireEvent.click(agyRefresh)
+    fireEvent.click(codexRefresh)
+    await act(async () => {
+      resolveCodex({
+        ok: true,
+        value: makePreparation({
+          agents: [
+            { agentId: 'claude', state: 'ready', enabled: true, version: '2.1.272', checkedAt },
+            { agentId: 'codex', state: 'ready', enabled: true, version: '0.159.2', checkedAt },
+            {
+              agentId: 'agy',
+              state: 'cannot_verify',
+              enabled: true,
+              checking: true,
+              version: '1.5.13',
+              checkedAt,
+            },
+          ],
+        }),
+      })
+    })
+    await waitFor(() => {
+      expect(requireElement('[data-pact-cli-card="codex"]').dataset.state).toBe('ready')
+    })
+
+    // Slow Agy finishes AFTER Codex — MUST merge into cached preparation instead of being dropped!
+    await act(async () => {
+      resolveAgy({
+        ok: true,
+        value: makePreparation({
+          agents: [
+            { agentId: 'claude', state: 'ready', enabled: true, version: '2.1.272', checkedAt },
+            {
+              agentId: 'codex',
+              state: 'authentication_required',
+              enabled: true,
+              version: '0.159.1',
+              checkedAt,
+            },
+            { agentId: 'agy', state: 'ready', enabled: true, version: '1.5.14', checkedAt },
+          ],
+        }),
+      })
+    })
+    await waitFor(() => {
+      expect(requireElement('[data-pact-cli-card="agy"]').dataset.state).toBe('ready')
+    })
+    // Codex MUST stay ready (not clobbered by Agy's stale snapshot of Codex)!
+    expect(requireElement('[data-pact-cli-card="codex"]').dataset.state).toBe('ready')
+
+    // Trigger remote disconnected error, then switch locale to zh-Hans -> error updates live!
+    failNextRefresh = true
+    fireEvent.click(screen.getByRole('button', { name: 'Check all again' }))
+    await waitFor(() => {
+      expect(requireElement('[data-pact-agent-clis-error]').textContent).toContain(
+        'Remote computer is disconnected',
+      )
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'switch-zh' }))
+    await waitFor(() => {
+      expect(requireElement('[data-pact-agent-clis-error]').textContent).toContain('远程电脑已断开')
+    })
+    cleanup()
+
+    // 2. Onboarding explicitRecheck gates Continue on pre-recheck Ready, then unlocks as soon as
+    //    any fresh Ready CLI arrives with checkedAt >= recheckSinceIso.
+    const recheckSince = '2026-12-13T09:00:00.000Z'
+    const oldCheckedAt = '2026-12-13T08:00:00.000Z'
+    const newCheckedAt = '2026-12-13T09:00:01.000Z'
+    const onboarding = renderWithProviders(
+      <RuntimePreparationView
+        preparation={makePreparation({
+          firstUse: true,
+          agents: [
+            { agentId: 'claude', state: 'ready', enabled: true, checkedAt: oldCheckedAt },
+            { agentId: 'codex', state: 'missing', enabled: true, checkedAt: oldCheckedAt },
+            { agentId: 'agy', state: 'missing', enabled: true, checkedAt: oldCheckedAt },
+          ],
+        })}
+        loading={false}
+        explicitRecheck
+        recheckSinceIso={recheckSince}
+        canReturnToWorkspace={false}
+        onBack={noop}
+        onRetry={noop}
+        onContinue={noop}
+        onChooseExecutable={noop}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull()
+    onboarding.rerender(
+      <QueryClientProvider client={onboarding.queryClient}>
+        <LocaleProvider>
+          <RuntimePreparationView
+            preparation={makePreparation({
+              firstUse: true,
+              agents: [
+                { agentId: 'claude', state: 'ready', enabled: true, checkedAt: newCheckedAt },
+                { agentId: 'codex', state: 'missing', enabled: true, checkedAt: oldCheckedAt },
+                { agentId: 'agy', state: 'missing', enabled: true, checkedAt: oldCheckedAt },
+              ],
+            })}
+            loading={false}
+            explicitRecheck
+            recheckSinceIso={recheckSince}
+            canReturnToWorkspace={false}
+            onBack={noop}
+            onRetry={noop}
+            onContinue={noop}
+            onChooseExecutable={noop}
+          />
+        </LocaleProvider>
+      </QueryClientProvider>,
+    )
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeTruthy()
+    cleanup()
+
+    // 3. ComposerRoleStrip renders disabled role as non-clickable (does NOT insert @advisor).
+    const onInsertRoleMention = vi.fn<(slug: string) => void>()
+    const disabledAdvisorRole = defaultBuiltInSessionAdvisorRole('codex')
+    renderWithProviders(
+      <ComposerRoleStrip
+        sessionId="sess-1"
+        settings={{
+          lead: { agentId: 'claude', model: null, effort: null, speed: 'native' },
+          roles: [disabledAdvisorRole],
+        }}
+        runtimePreparation={makePreparation({
+          agents: [
+            { agentId: 'claude', state: 'ready', enabled: true, checkedAt },
+            { agentId: 'codex', state: 'cannot_verify', enabled: false, checkedAt },
+            { agentId: 'agy', state: 'ready', enabled: true, checkedAt },
+          ],
+        })}
+        onInsertRoleMention={onInsertRoleMention}
+      />,
+    )
+    const disabledRow = requireElement(`[data-pact-role-roster-row="${disabledAdvisorRole.id}"]`)
+    expect(disabledRow.tagName).toBe('DIV')
+    fireEvent.click(disabledRow)
+    expect(onInsertRoleMention).not.toHaveBeenCalled()
+    cleanup()
+
+    // 4. RoleEditorForm blocks saving a NEW role whose draft CLI became disabled mid-edit.
+    const onSaveRole = vi.fn<(role: unknown) => void>()
+    const newRoleProps = {
+      idPrefix: 'test',
+      scope: 'session' as const,
+      role: null,
+      defaultAgentId: 'codex' as const,
+      allActiveRoles: [defaultBuiltInAdvisorRole('claude')],
+      modelCatalogs: {
+        claude: { agentId: 'claude' as const, status: 'available' as const, models: [], checkedAt },
+        codex: { agentId: 'codex' as const, status: 'available' as const, models: [], checkedAt },
+      },
+      disabled: false,
+      refreshing: false,
+      onSave: onSaveRole,
+      onCancel: noop,
+    }
+    const roleForm = renderWithProviders(
+      <RoleEditorForm
+        {...newRoleProps}
+        agentAvailability={{
+          claude: { available: true, disabled: false },
+          codex: { available: true, disabled: false },
+          agy: { available: true, disabled: false },
+        }}
+      />,
+    )
+    fireEvent.change(screen.getByPlaceholderText('Security Auditor'), {
+      target: { value: 'Sec' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('security'), { target: { value: 'sec' } })
+    fireEvent.change(screen.getByPlaceholderText('When Lead should consult this role'), {
+      target: { value: 'Audit code' },
+    })
+    // Now remote host disables codex before submit!
+    roleForm.rerender(
+      <QueryClientProvider client={roleForm.queryClient}>
+        <LocaleProvider>
+          <RoleEditorForm
+            {...newRoleProps}
+            agentAvailability={{
+              claude: { available: true, disabled: false },
+              codex: { available: false, disabled: true, reason: 'Disabled' },
+              agy: { available: true, disabled: false },
+            }}
+          />
+        </LocaleProvider>
+      </QueryClientProvider>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Save role' }))
+    expect(onSaveRole).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toContain('Codex')
   })
 })

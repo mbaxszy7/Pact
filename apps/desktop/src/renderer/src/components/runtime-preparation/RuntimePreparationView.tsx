@@ -21,6 +21,7 @@ interface RuntimePreparationViewProps {
   preparation?: RuntimePreparation | undefined
   loading: boolean
   explicitRecheck?: boolean | undefined
+  recheckSinceIso?: string | undefined
   choosingAgent?: RuntimeAgentId | undefined
   error?: string | undefined
   canReturnToWorkspace: boolean
@@ -38,15 +39,24 @@ const statusClasses: Record<RuntimeStatusTone, string> = {
   neutral: 'bg-surface-muted text-secondary',
 }
 
+function isFreshForRecheck(
+  readiness: RuntimeAgentReadiness | undefined,
+  recheckSinceIso: string | undefined,
+): boolean {
+  if (!recheckSinceIso || !readiness?.checkedAt) return false
+  return readiness.checkedAt >= recheckSinceIso
+}
+
 function isRowChecking(
   readiness: RuntimeAgentReadiness | undefined,
   loading: boolean,
   hasExplicitChecking: boolean,
   explicitRecheck: boolean,
+  recheckSinceIso: string | undefined,
 ): boolean {
   if (readiness && !isRuntimeAgentEnabled(readiness)) return false
   if (readiness?.checking) return true
-  if (explicitRecheck) return true
+  if (explicitRecheck) return !isFreshForRecheck(readiness, recheckSinceIso)
   if (hasExplicitChecking) return false
   if (!loading) return false
   if (!readiness) return true
@@ -198,6 +208,7 @@ export function RuntimePreparationView({
   preparation,
   loading,
   explicitRecheck = false,
+  recheckSinceIso,
   choosingAgent,
   error,
   canReturnToWorkspace,
@@ -216,18 +227,21 @@ export function RuntimePreparationView({
     loading,
     hasExplicitChecking,
     explicitRecheck,
+    recheckSinceIso,
   )
   const codexChecking = isRowChecking(
     readiness.get('codex'),
     loading,
     hasExplicitChecking,
     explicitRecheck,
+    recheckSinceIso,
   )
   const agyChecking = isRowChecking(
     readiness.get('agy'),
     loading,
     hasExplicitChecking,
     explicitRecheck,
+    recheckSinceIso,
   )
   const anyRowChecking = claudeChecking || codexChecking || agyChecking
   const readyAgents =
@@ -235,6 +249,7 @@ export function RuntimePreparationView({
       (agent) =>
         isRuntimeAgentEnabled(agent) &&
         !agent.checking &&
+        !(explicitRecheck && !isFreshForRecheck(agent, recheckSinceIso)) &&
         !(loading && agent.stale === true) &&
         agent.state === 'ready',
     ) ?? []
@@ -529,6 +544,7 @@ export function RuntimeInlineRecoveryBar({
   preparation,
   relevantAgentIds,
   includeHardFailed = true,
+  readOnlyRemote = false,
   onReview,
   onRetry,
   onDismiss,
@@ -536,18 +552,21 @@ export function RuntimeInlineRecoveryBar({
   preparation: RuntimePreparation
   relevantAgentIds?: readonly RuntimeAgentId[] | undefined
   includeHardFailed?: boolean | undefined
-  onReview: () => void
-  onRetry: () => void
+  readOnlyRemote?: boolean | undefined
+  onReview?: (() => void) | undefined
+  onRetry?: (() => void) | undefined
   onDismiss?: (() => void) | undefined
 }): React.JSX.Element | null {
   const { t, formatters } = useI18n()
   const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
-  const hardFailed = includeHardFailed
-    ? preparation.agents.filter(
-        (agent) =>
-          isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
-      )
-    : []
+  const hardFailed =
+    includeHardFailed && !readOnlyRemote
+      ? preparation.agents.filter(
+          (agent) =>
+            isConfirmedHardRuntimeFailure(agent) &&
+            (!relevantSet || relevantSet.has(agent.agentId)),
+        )
+      : []
   const disabledRelevant = preparation.agents.filter(
     (agent) => !isRuntimeAgentEnabled(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
   )
@@ -559,17 +578,23 @@ export function RuntimeInlineRecoveryBar({
   }
   if (disabledRelevant.length > 0) {
     parts.push(
-      t('agent_clis.disabled_session_bar', {
-        count: disabledRelevant.length,
-        names: formatters.formatList(
-          disabledRelevant.map((agent) => AGENT_CLI_META[agent.agentId].name),
-        ),
-      }),
+      t(
+        readOnlyRemote
+          ? 'agent_clis.disabled_session_bar_remote'
+          : 'agent_clis.disabled_session_bar',
+        {
+          count: disabledRelevant.length,
+          names: formatters.formatList(
+            disabledRelevant.map((agent) => AGENT_CLI_META[agent.agentId].name),
+          ),
+        },
+      ),
     )
   }
   const reasonText = parts.join(' ')
 
-  const showRetry = hardFailed.length > 0
+  const showRetry = !readOnlyRemote && hardFailed.length > 0 && Boolean(onRetry)
+  const showReview = !readOnlyRemote && Boolean(onReview)
 
   return (
     <section
@@ -581,37 +606,41 @@ export function RuntimeInlineRecoveryBar({
         <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.9} />
         <span className="truncate font-medium">{reasonText}</span>
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        {showRetry ? (
-          <button
-            type="button"
-            onClick={onRetry}
-            className="h-6 cursor-pointer rounded-control px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            {t('onboarding.degraded.retry')}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          onClick={onReview}
-          className="h-6 cursor-pointer rounded-control border border-current px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
-        >
-          {hardFailed.length > 0
-            ? t('onboarding.degraded.review_setup')
-            : t('agent_clis.open_settings')}
-        </button>
-        {onDismiss ? (
-          <button
-            type="button"
-            data-pact-degraded-dismiss
-            aria-label={t('onboarding.degraded.dismiss_aria')}
-            onClick={onDismiss}
-            className="grid size-6 cursor-pointer place-items-center rounded-control hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            <X aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
-          </button>
-        ) : null}
-      </div>
+      {showRetry || showReview || onDismiss ? (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {showRetry && onRetry ? (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="h-6 cursor-pointer rounded-control px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              {t('onboarding.degraded.retry')}
+            </button>
+          ) : null}
+          {showReview && onReview ? (
+            <button
+              type="button"
+              onClick={onReview}
+              className="h-6 cursor-pointer rounded-control border border-current px-2 text-caption font-medium hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              {hardFailed.length > 0
+                ? t('onboarding.degraded.review_setup')
+                : t('agent_clis.open_settings')}
+            </button>
+          ) : null}
+          {onDismiss ? (
+            <button
+              type="button"
+              data-pact-degraded-dismiss
+              aria-label={t('onboarding.degraded.dismiss_aria')}
+              onClick={onDismiss}
+              className="grid size-6 cursor-pointer place-items-center rounded-control hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              <X aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   )
 }

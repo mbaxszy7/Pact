@@ -166,6 +166,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'session_settings.saving_short': '保存中',
   'session_settings.save_changes': '保存修改',
   'session_settings.save_role': '保存角色',
+  'session_settings.back_to_runtime_setup': '返回 CLI 检测',
 
   // Role editor form
   'role_editor.builtin_notice':
@@ -311,6 +312,13 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'agent_clis.disabled_session_bar': {
     other: '{names} 已禁用。请在「Agent CLIs」设置中启用后再继续此会话。',
   },
+  'agent_clis.disabled_session_bar_remote': {
+    other: '{names} 在远程电脑上已禁用。请在远程电脑的「Agent CLIs」设置中启用后再继续此会话。',
+  },
+  'agent_clis.startup_load_error_title': '无法加载 Agent CLI 状态',
+  'agent_clis.err.remote_disconnected': '远程电脑已断开连接，请重连后重试。',
+  'agent_clis.err.timeout': '请求超时，请重试。',
+  'agent_clis.err.action_failed': '无法更新 Agent CLI 设置，请重试。',
   'agent_clis.open_settings': '前往 Agent CLIs 设置',
   'agent_clis.roster_disabled_hint': '部分角色使用了已禁用的 CLI。',
 

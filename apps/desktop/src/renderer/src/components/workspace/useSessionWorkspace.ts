@@ -44,6 +44,7 @@ import {
   sessionWorkspaceQueryKeys,
   unwrapRpcResult,
 } from '../../query-client'
+import { localizeAppError } from '../runtime-preparation/runtime-cli-format'
 import {
   acceptSessionCatalogChange,
   applyGroupReceipt,
@@ -211,7 +212,7 @@ export function useSessionWorkspace(
   onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
   remoteRouting?: SessionWorkspaceRemoteRouting,
 ): SessionWorkspaceFlow {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
   const onSessionDeletedRef = useRef(onSessionDeleted)
   useLayoutEffect(() => {
@@ -239,7 +240,7 @@ export function useSessionWorkspace(
   const [archivingSessionId, setArchivingSessionId] = useState<string | undefined>()
   const [restoringSessionId, setRestoringSessionId] = useState<string | undefined>()
   const [pinningSessionId, setPinningSessionId] = useState<string | undefined>()
-  const [actionError, setActionError] = useState<string | undefined>()
+  const [actionError, setActionError] = useState<AppError | Error | string | undefined>()
   const [writingOrganization, setWritingOrganization] = useState(false)
   const [checkingWrite, setCheckingWrite] = useState(false)
   const [reader] = useState(navigationReader)
@@ -759,7 +760,7 @@ export function useSessionWorkspace(
       }
       return change.session
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Session could not be created.')
+      setActionError(error instanceof Error ? error : 'Session could not be created.')
       return undefined
     } finally {
       writePending.current = false
@@ -1263,9 +1264,7 @@ export function useSessionWorkspace(
       applyCatalogChange(saved.catalogChange, originHostKey)
       return editor
     } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : 'Session settings could not be saved.',
-      )
+      setActionError(error instanceof Error ? error : 'Session settings could not be saved.')
       return undefined
     } finally {
       settingsMutationPending.current = false
@@ -1446,7 +1445,7 @@ export function useSessionWorkspace(
     archivingSessionId,
     restoringSessionId,
     pinningSessionId,
-    error: actionError ?? catalogQuery.error?.message,
+    error: localizeAppError(actionError ?? catalogQuery.error ?? undefined, tKey, t),
     retry: () => {
       if (checkWrite.current) checkWrite.current()
       else {

@@ -109,10 +109,11 @@ export function AgentClisSettingsView({
   >({})
   const [remoteRefreshingByHost, setRemoteRefreshingByHost] = useState<Record<string, number>>({})
   const [remoteActionErrorByHost, setRemoteActionErrorByHost] = useState<
-    Record<string, string | undefined>
+    Record<string, AppError | undefined>
   >({})
   const requestEpochRef = useRef(0)
-  const remoteWriteSeqByHostRef = useRef(new Map<string, number>())
+  const remoteAllSeqByHostRef = useRef(new Map<string, number>())
+  const remoteCardSeqByKeyRef = useRef(new Map<string, number>())
   const mountedRef = useRef(true)
 
   const effectiveHostKey =
@@ -195,9 +196,16 @@ export function AgentClisSettingsView({
     ? t('agent_clis.checking_now')
     : formatRelativeCheckedTime(latestCheckedAt, nowMs, t, formatters)
 
-  const nextRemoteWriteSeq = (hostKey: string): number => {
-    const next = (remoteWriteSeqByHostRef.current.get(hostKey) ?? 0) + 1
-    remoteWriteSeqByHostRef.current.set(hostKey, next)
+  const nextRemoteAllSeq = (hostKey: string): number => {
+    const next = (remoteAllSeqByHostRef.current.get(hostKey) ?? 0) + 1
+    remoteAllSeqByHostRef.current.set(hostKey, next)
+    return next
+  }
+
+  const nextRemoteCardSeq = (hostKey: string, agentId: RuntimeAgentId): number => {
+    const key = `${hostKey}:${agentId}`
+    const next = (remoteCardSeqByKeyRef.current.get(key) ?? 0) + 1
+    remoteCardSeqByKeyRef.current.set(key, next)
     return next
   }
 
@@ -212,7 +220,7 @@ export function AgentClisSettingsView({
     const targetQueryKey = remoteQueryKey
     if (remoteRefreshingByHost[targetHostKey]) return
     const epoch = ++requestEpochRef.current
-    const writeSeq = nextRemoteWriteSeq(targetHostKey)
+    const allSeq = nextRemoteAllSeq(targetHostKey)
     setRemoteRefreshingByHost((current) => ({ ...current, [targetHostKey]: epoch }))
     setRemoteActionErrorByHost((current) => ({ ...current, [targetHostKey]: undefined }))
     try {
@@ -223,21 +231,25 @@ export function AgentClisSettingsView({
       })
       if (!mountedRef.current) return
       if (result.ok) {
-        if (remoteWriteSeqByHostRef.current.get(targetHostKey) === writeSeq) {
+        if (remoteAllSeqByHostRef.current.get(targetHostKey) === allSeq) {
           queryClient.setQueryData<RuntimePreparation>(targetQueryKey, result.value)
         }
         if (effectiveHostKeyRef.current === targetHostKey) setNowMs(readNowMs())
       } else if (effectiveHostKeyRef.current === targetHostKey) {
         setRemoteActionErrorByHost((current) => ({
           ...current,
-          [targetHostKey]: localizeAppError(result.error, tKey),
+          [targetHostKey]: result.error,
         }))
       }
     } catch (error) {
       if (mountedRef.current && effectiveHostKeyRef.current === targetHostKey) {
         setRemoteActionErrorByHost((current) => ({
           ...current,
-          [targetHostKey]: error instanceof Error ? error.message : undefined,
+          [targetHostKey]: {
+            code: 'INTERNAL',
+            message: error instanceof Error ? error.message : 'Failed to refresh Agent CLIs.',
+            ...(error instanceof Error ? {} : { messageKey: 'agent_clis.err.action_failed' }),
+          },
         }))
       }
     } finally {
@@ -262,7 +274,8 @@ export function AgentClisSettingsView({
     const targetQueryKey = remoteQueryKey
     const currentSet = remoteCheckingByHost[targetHostKey]
     if (remoteRefreshingByHost[targetHostKey] || currentSet?.has(agentId)) return
-    const writeSeq = nextRemoteWriteSeq(targetHostKey)
+    const startAllSeq = remoteAllSeqByHostRef.current.get(targetHostKey) ?? 0
+    const cardSeq = nextRemoteCardSeq(targetHostKey, agentId)
     setRemoteCheckingByHost((current) => {
       const nextSet = new Set(current[targetHostKey] ?? [])
       nextSet.add(agentId)
@@ -278,21 +291,37 @@ export function AgentClisSettingsView({
       })
       if (!mountedRef.current) return
       if (result.ok) {
-        if (remoteWriteSeqByHostRef.current.get(targetHostKey) === writeSeq) {
-          queryClient.setQueryData<RuntimePreparation>(targetQueryKey, result.value)
+        const latestAllSeq = remoteAllSeqByHostRef.current.get(targetHostKey) ?? 0
+        const latestCardSeq = remoteCardSeqByKeyRef.current.get(`${targetHostKey}:${agentId}`)
+        if (latestAllSeq === startAllSeq && latestCardSeq === cardSeq) {
+          const updatedAgent = result.value.agents.find((entry) => entry.agentId === agentId)
+          queryClient.setQueryData<RuntimePreparation>(targetQueryKey, (existing) => {
+            if (!existing || !updatedAgent) return result.value
+            const hasAgent = existing.agents.some((entry) => entry.agentId === agentId)
+            return {
+              ...existing,
+              agents: hasAgent
+                ? existing.agents.map((entry) => (entry.agentId === agentId ? updatedAgent : entry))
+                : [...existing.agents, updatedAgent],
+            }
+          })
         }
         if (effectiveHostKeyRef.current === targetHostKey) setNowMs(readNowMs())
       } else if (effectiveHostKeyRef.current === targetHostKey) {
         setRemoteActionErrorByHost((current) => ({
           ...current,
-          [targetHostKey]: localizeAppError(result.error, tKey),
+          [targetHostKey]: result.error,
         }))
       }
     } catch (error) {
       if (mountedRef.current && effectiveHostKeyRef.current === targetHostKey) {
         setRemoteActionErrorByHost((current) => ({
           ...current,
-          [targetHostKey]: error instanceof Error ? error.message : undefined,
+          [targetHostKey]: {
+            code: 'INTERNAL',
+            message: error instanceof Error ? error.message : 'Failed to refresh Agent CLI.',
+            ...(error instanceof Error ? {} : { messageKey: 'agent_clis.err.action_failed' }),
+          },
         }))
       }
     } finally {
@@ -309,8 +338,8 @@ export function AgentClisSettingsView({
   }
 
   const dismissibleActionError = isRemoteScope
-    ? remoteActionErrorByHost[effectiveHostKey]
-    : localizeAppError(actionError, tKey)
+    ? localizeAppError(remoteActionErrorByHost[effectiveHostKey], tKey, t)
+    : localizeAppError(actionError, tKey, t)
 
   const remoteQueryError = viewingActiveRemoteHost
     ? activeRemoteLoadError
@@ -392,7 +421,13 @@ export function AgentClisSettingsView({
                 role="tab"
                 aria-selected={!isRemoteScope}
                 data-pact-agent-clis-scope="local"
-                onClick={() => setSelectedHostKey('local')}
+                onClick={() => {
+                  const wasRemote = isRemoteScope
+                  setSelectedHostKey('local')
+                  if (wasRemote && activeHostKey !== 'local') {
+                    void onRetryLocalHydration()
+                  }
+                }}
                 className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-caption font-medium transition-colors ${
                   !isRemoteScope
                     ? 'bg-surface-raised text-primary shadow-xs'
@@ -508,9 +543,9 @@ export function AgentClisSettingsView({
                   enabled={enabled}
                   checking={rowChecking}
                   readOnly={isRemoteScope}
-                  choosing={choosingAgent === agentId}
-                  toggling={togglingAgent === agentId}
-                  resetting={resettingAgent === agentId}
+                  choosing={!isRemoteScope && choosingAgent === agentId}
+                  toggling={!isRemoteScope && togglingAgent === agentId}
+                  resetting={!isRemoteScope && resettingAgent === agentId}
                   onRefresh={() => void handleCheckOne(agentId)}
                   onToggle={(nextEnabled) => void onSetAgentEnabled(agentId, nextEnabled)}
                   onChoosePath={() => void onChooseExecutable(agentId)}
