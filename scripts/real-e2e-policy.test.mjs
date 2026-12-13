@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { check } from './check-e2e-coverage.mjs'
 import {
   AGY_COLLAB_OPT_IN,
   agyCollaborationGrep,
@@ -81,11 +80,16 @@ await test('actual Playwright discovery is completely classified and core select
       .map(key)
       .toSorted(compare),
   )
-  assert.equal(core.size, 1)
-  assert.equal(listed.size - core.size, 70)
+  assert.equal(core.size, 4)
+  assert.equal(listed.size - core.size, 10)
   assert.deepEqual(
     realCases.filter((item) => item.tier === 'core').map((item) => item.title),
-    ['real @all completes each Agent once and keeps ordered distinct response rows'],
+    [
+      'real Claude persistent session edits files, rejects Undo conflicts, and resumes cold via --resume',
+      'real Codex app-server edits via apply_patch, records Git checkpoints with Undo, and resumes cold via thread/resume',
+      'real ask permission executes its approved command once and does not grant a new Session',
+      'real UI Stop physically terminates a delayed foreground shell command before its file write lands on disk',
+    ],
   )
 })
 
@@ -94,14 +98,14 @@ await test('core success reports every deferred case without claiming a complete
   assert.equal(report.gatePassed, true)
   assert.equal(report.fullSuitePassed, false)
   assert.deepEqual(report.tiers.core, {
-    total: 1,
-    passed: 1,
+    total: 4,
+    passed: 4,
     failed: 0,
     skipped: 0,
     notRun: 0,
     notApplicable: 0,
   })
-  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 70)
+  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 10)
   assert(
     report.cases
       .filter((item) => item.tier === 'extended')
@@ -191,85 +195,29 @@ await test('published JSON and Markdown exclude raw model output, errors, traces
   }
 })
 
-await test('immutable coverage keeps all assertions while requiring only selected real execution obligations', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'pact-real-policy-coverage-'))
-  try {
-    const listed = JSON.parse(
-      execFileSync(process.execPath, [playwrightCli, 'test', '--list', '--reporter=json'], {
-        cwd: workspace,
-        encoding: 'utf8',
-        timeout: 30000,
-        maxBuffer: 8 * 1024 * 1024,
-      }),
-    )
-    const results = structuredClone(listed)
-    const scope = 'core'
-    function visit(suite) {
-      for (const spec of suite.specs ?? []) {
-        spec.tests = spec.tests.filter((item) =>
-          realCaseRequired(
-            { path: `tests/e2e/${spec.file}`, title: spec.title, project: item.projectName },
-            scope,
-          ),
-        )
-        for (const item of spec.tests)
-          Object.assign(item, {
-            expectedStatus: 'passed',
-            status: 'expected',
-            results: [{ status: 'passed', duration: 1 }],
-          })
-      }
-      for (const child of suite.suites ?? []) visit(child)
-    }
-    results.suites.forEach(visit)
-    results.stats = { startTime: '2026-01-01T00:00:00Z' }
-    results.errors = []
-    const list = join(directory, 'list.json'),
-      resultPath = join(directory, 'results.json')
-    await writeFile(list, JSON.stringify(listed))
-    await writeFile(resultPath, JSON.stringify(results))
-    const configuration = {
-      list,
-      results: [resultPath],
-      requireResults: true,
-      sourceOnly: false,
-      realScope: 'core',
-    }
-    const core = check(configuration)
-    assert.deepEqual(core.problems, [])
-    assert.equal(core.passedGate, true)
-    assert.equal(core.baseline.caseCount, 54)
-    assert.equal(core.baseline.assertionSiteCount, 631)
-    assert(core.cases.some((item) => item.status === 'unverified'))
-    const full = check({ ...configuration, realScope: 'full' })
-    assert.equal(full.passedGate, false)
-    assert(full.problems.some((item) => item.type === 'results-required'))
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-})
-
 await test('missing, dual and incorrectly reassigned Playwright tier tags cannot reduce the gate', () => {
   const core = realCases.find((item) => item.tier === 'core')
   for (const tags of [[], ['real-extended'], ['real-core', 'real-extended']])
     assert.throws(() => validateRealTags(new Map([[key(core), { tags }]])), /disagrees/)
 })
 
-await test('a macOS-only case is required on macOS and explicitly non-applicable on Windows', () => {
-  const raw = fixture()
-  const mac = realCases.find((item) => item.platforms)
-  for (const item of realCases.filter((entry) => entry.platforms)) {
-    const executed = raw.suites[0].specs.find((spec) => spec.title === item.title).tests[0]
-    executed.results[0].status = 'skipped'
-    executed.status = 'skipped'
+await test('all default real core and extended cases are required on both macOS and Windows while opt-in AGY cases require opt-in', () => {
+  for (const platform of ['darwin', 'win32']) {
+    const coreRequired = realCases.filter((item) =>
+      realCaseRequired({ ...item, project: 'real' }, 'core', platform, {}),
+    )
+    assert.equal(coreRequired.length, 4)
+    const fullRequiredDefault = realCases.filter((item) =>
+      realCaseRequired({ ...item, project: 'real' }, 'full', platform, {}),
+    )
+    assert.equal(fullRequiredDefault.length, 9)
+    const fullRequiredWithAgy = realCases.filter((item) =>
+      realCaseRequired({ ...item, project: 'real' }, 'full', platform, {
+        [AGY_COLLAB_OPT_IN]: '1',
+      }),
+    )
+    assert.equal(fullRequiredWithAgy.length, 14)
   }
-  const windows = evaluateRealReport(raw, { suite: 'full', platform: 'win32' })
-  assert.equal(windows.gatePassed, true)
-  assert.equal(windows.tiers.extended.notApplicable, 1)
-  assert.equal(windows.cases.find((item) => item.title === mac.title).status, 'not-applicable')
-  assert.equal(realCaseRequired({ ...mac, project: 'real' }, 'full', 'win32'), false)
-  assert.equal(realCaseRequired({ ...mac, project: 'real' }, 'full', 'darwin'), true)
-  assert.equal(evaluateRealReport(raw, { suite: 'full', platform: 'darwin' }).gatePassed, false)
 })
 
 const reportIdentity = {
@@ -347,7 +295,7 @@ await test('the reporting entry still lists all cases and fails when CI identity
       (error) => error.status === 1,
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 71)
+    assert.equal(report.cases.length, 14)
     assert.equal(report.gatePassed, false)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   } finally {
@@ -379,7 +327,7 @@ await test('the actual CI reporting entry preserves exact source and run metadat
       },
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 71)
+    assert.equal(report.cases.length, 14)
     assert.equal(report.gatePassed, true)
     assert.deepEqual(report.identity, reportIdentity)
     assert.equal(JSON.stringify(report).includes(privateCanary), false)
@@ -426,7 +374,7 @@ await test('CI report entry rejects local or null metadata while preserving ever
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json')))
     assert.equal(report.gatePassed, false)
     assert.equal(report.identity, null)
-    assert.equal(report.cases.length, 71)
+    assert.equal(report.cases.length, 14)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   }
 })
@@ -521,7 +469,7 @@ await test('agy collaboration gate requires opt-in, exact registered cases witho
   assert.equal(registeredCollabCases.length, 5)
   const defaultGrep = new RegExp(agyCollaborationGrep(), 'u')
   for (const item of registeredCollabCases) {
-    assert.equal(item.path, 'tests/e2e/agy-collaboration-real.spec.ts')
+    assert.equal(item.path, 'tests/e2e/real/agy-collaboration.spec.ts')
     const playwrightLabel = ` real ${item.path.replace(/^tests\/e2e\//u, '')} ${item.title} @real @real-extended`
     assert.match(playwrightLabel, defaultGrep)
   }

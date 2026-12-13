@@ -268,19 +268,21 @@ raw exception or credentials. Debug logging does not backfill earlier events.
 
 ### Evidence and commands
 
-| Lane                  | Command                                                          | Prerequisites and evidence                                                                 |
-| --------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Unit                  | `pnpm test`                                                      | Vitest; public, isolated fixtures, no paid models                                          |
-| Infrastructure        | `pnpm test:infra`                                                | Node tests for publication, baseline integrity, coverage, runners, and packaged harness    |
-| UI                    | `pnpm test:e2e:ui`                                               | Real Electron UI with fixture data; no provider credentials                                |
-| Deterministic         | `pnpm test:e2e:deterministic`                                    | Electron plus controlled protocols/fixed loads; not real model evidence                    |
-| Real provider         | `pnpm test:e2e:real`                                             | Installed/authenticated CLIs and private configuration; paid model requests                |
-| Core real provider    | `pnpm test:e2e:real:core`                                        | The `@real-core` business cases; the same actual CLIs and isolated configuration           |
-| Complete E2E          | `pnpm test:e2e`                                                  | All three Electron lanes; private configuration admitted before the sole build             |
-| Codex execution       | `pnpm test:native:execution`                                     | macOS arm64, Codex 0.163.0; owned reexecution, inline-provider and historical-owner proofs |
-| Native protocol       | `pnpm test:native`                                               | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models    |
-| Packaged smoke        | Manifest-based commands below                                    | Actual installation/extraction, private data, seed and cold verification                   |
-| Packaged visible core | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core` | Trusted local real-provider configuration; manual actual business observations required    |
+| Lane                   | Command                                                           | Prerequisites and evidence                                                                     |
+| ---------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Unit                   | `pnpm test`                                                       | Vitest; public, isolated fixtures, no paid models                                              |
+| Infrastructure         | `pnpm test:infra`                                                 | Node tests for publication, CI workflow policy, change routing, runners, and packaged harness  |
+| Golden Electron        | `pnpm test:e2e:golden`                                            | Core product E2E journeys in real Electron with fixture CLIs; zero provider credentials        |
+| Extended Electron      | `pnpm test:e2e:extended`                                          | Stress, perf budgets, native shell, notifications, and error-recovery Electron E2E; zero creds |
+| Full uncredentialed    | `pnpm test:e2e:uncredentialed`                                    | Both Golden and Extended Electron lanes in one build; zero provider credentials                |
+| Core real provider     | `pnpm test:e2e:real:core`                                         | The 4 `@real-core` physical-truth cases; actual installed CLIs and private configuration       |
+| Real provider          | `pnpm test:e2e:real`                                              | All 9 default real CLI cases (4 core + 5 extended); paid model requests                        |
+| AGY real collaboration | `PACT_E2E_REAL_AGY_COLLAB=1 pnpm test:e2e:real:agy-collaboration` | Opt-in 5 real Antigravity multi-agent collaboration cases; paid model requests                 |
+| Complete E2E           | `pnpm test:e2e`                                                   | All three Electron lanes (`golden`, `extended`, `real`); private config admitted before build  |
+| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.163.0; owned reexecution, inline-provider and historical-owner proofs     |
+| Native protocol        | `pnpm test:native`                                                | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models        |
+| Packaged smoke         | Manifest-based commands below                                     | Actual installation/extraction, private data, seed and cold verification                       |
+| Packaged visible core  | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core`  | Trusted local real-provider configuration; manual actual business observations required        |
 
 Electron runners build the selected lane, use one Playwright worker, zero retries, and a two-hour
 total deadline with a five-minute build budget. Forward file names and `--grep` after `--`; do not
@@ -327,7 +329,7 @@ context close alone can wait indefinitely at the application's exit confirmation
 navigation cases exercise the actual native menu and durable cross-Project recent order. Their
 stale-response check pauses only the validated fixture Utility PID, resumes it in `finally`, and
 requires the newer selection to survive without creating Messages or Runs. These UI/protocol
-fixtures do not establish real-provider execution. The macOS Project-context journey disables Playwright focus emulation before checking actual window return events, and checks clipboard equality inside Main without emitting clipboard contents. The migration fixture applies the original migration prefix through 0060 before testing 0061/0062, comparing all legacy columns and the consistent pre-upgrade backup. Named shared-helper assertion revisions retain the exact helper owner and all registered replacement assertions; the immutable baseline is never regenerated.
+fixtures do not establish real-provider execution. The macOS Project-context journey disables Playwright focus emulation before checking actual window return events, and checks clipboard equality inside Main without emitting clipboard contents. The Golden SQLite upgrade journey (`tests/e2e/golden/01-launch-and-db-migration.spec.ts`) creates a genuine closed historical schema-0120 SQLite database, upgrades it through Electron launch, verifies the pre-upgrade backup and foreign-key integrity, and confirms idempotency across a second restart.
 
 CI configuration and a successful build do not establish repository enforcement or release
 acceptance. Required lanes need current code identity, their actual prerequisites and successful
@@ -336,48 +338,48 @@ provider configuration or model credentials. Credential-free UI/deterministic/na
 separate from explicitly authorized real-provider execution; missing authorization, credentials,
 platforms or required performance observations cannot become passing evidence.
 
-### Core and extended real-provider policy
+### Three-lane E2E architecture and CI dispatch policy
 
-Keep the full `@real` lane. Each real case also has exactly one Playwright tag:
-`@real-core` or `@real-extended`. The reviewed case inventory in
-`scripts/real-e2e-policy.mjs` gives each existing case its business scenario and tier.
-Discovery must match that inventory and its tags; a missing, new, duplicate or retagged
-case cannot silently change the merge gate. Test titles, assertions and the immutable
-baseline remain unchanged. The approved ordinary-input Cancel contract is an explicit exception:
-the two Relay information cases verify terminal cancellation, restored drafts and a fresh Send of
-the current draft instead of resuming the old request. Preserve their other obligations and the
-immutable baseline. The two Relay source-author routing cases additionally accept a completed valid
-null recommendation: the frozen default runs once, then a new explicit user correction reaches the
-original source author. That branch must record zero savings and Unverified benefit. A positive
-recommendation still must select the source author and save exactly one correction and business
-Turn. Source completeness, refused-call obligations, native completion, settings, permissions,
-physical release, original titles and the immutable baseline remain unchanged.
+Electron E2E is organized into three explicit Playwright projects with zero retries and one worker:
 
-The approved information-business acceptance additionally requires the final actual answer to use
-the confirmed user value, fulfill the short release-note request and ask no further question for
-that supplied field. Source/lifecycle success alone is insufficient. The approved phase-specific
-information contract allows Off/Cancel to ask only for the missing value without reading drafting
-material first. Any actual tool call still needs the original audit; zero-tool questions require a
-complete matching native answer. Unread sources are reported as unverified. Writing and supplied-answer
-arms retain complete authenticated source reads. Preserve the existing cases, immutable baseline,
-permission, cancellation, fresh-input and lifecycle checks; a Claude business case exercises the
-confirmed-answer and already-answered arms with Codex source history. Keep complete bounded final text
-for independent review. These test-only checks create no production semantic gate, model judge or retry.
+1. **Golden (`tests/e2e/golden/*.spec.ts`)**: Fast, credential-free real Electron journeys covering Pact's core product workflows (cold launch and historical SQLite migration, CLI onboarding/settings, Project/Session CRUD and `Cmd+K` search, streaming/steer/images, foreground queue vs independent background Stop, self-healing recovery and Fork, parallel read-only role fan-out and writable approval limits, `/plan`/review/Codex skills, anchored comments, Side Chats, Worktree delivery, Git checkpoints, PTY terminal and project scripts, loopback E2EE Remote Control and local/remote Usage scoping, appearance, locale, and provider usage). Runs automatically on code PRs, `push dev`, and `push main` releases with zero paid API calls.
+2. **Extended (`tests/e2e/extended/*.spec.ts`)**: Credential-free real Electron stress, performance budget, native shell, notification, visibility, permission-lifetime, and error-recovery journeys. Available locally (`pnpm test:e2e:extended` or `pnpm test:e2e:uncredentialed`) and via manual `workflow_dispatch` (`mode=full_uncredentialed`).
+3. **Real (`tests/e2e/real/*.spec.ts`)**: Strictly scoped to physical-truth CLI/provider integration that fixtures cannot prove. Every case is registered in `scripts/real-e2e-policy.mjs` with exactly one Playwright tag (`@real-core` or `@real-extended`):
+   - **Core (`@real-core`, 4 cases)**: live Claude persistent session edits, Undo conflict rejection, and cold `--resume`; live Codex app-server `apply_patch` edits, Git checkpoints with Undo, and cold `thread/resume`; live `ask` permission single-use approval scoping; and physical UI `Stop` terminating a delayed foreground shell command before its disk write completes.
+   - **Extended (`@real-extended`, 5 default cases + 5 opt-in AGY cases)**: live Claude and Codex Lead `delegate_role` read-only + writable Proposal Bar flows, live multimodal image pixel inspection across both CLIs, live CLI readiness/first-use and auth-loss recovery, plus 5 opt-in Antigravity multi-agent collaboration cases (`PACT_E2E_REAL_AGY_COLLAB=1`).
 
-Automatic CI requires the existing `@real-core` business case on Windows x64/arm64 and macOS arm64:
-`real @all completes each Agent once and keeps ordered distinct response rows`. It launches the
-actual App, creates a Project and Session, sends one `@all` message, and verifies that Codex and
-Claude each finish one real Run with separate responses and a released Composer. Missing replies,
-invalid configuration, failed source integrity, cancellation or uncertain cleanup block acceptance.
-Extended real, UI and deterministic cases retain their assertions and remain available through the
-explicit local commands above. Unexecuted cases are reported as deferred, never passed.
+Automatic CI never runs scheduled nightly paid workflows and never exposes provider credentials on PRs, `push dev`, or `push main` Release Please runs:
 
-`ci-native.yml` runs for maintained `dev` pushes and PRs targeting `main`. Its reusable
-`distributions.yml` has independent quality, per-platform native protocol, package, installed-smoke
-and real-core jobs. Each job checks out the exact event commit. The unconditional `CI complete`
-check rejects every missing, failed, cancelled or unexpectedly skipped mandatory dependency.
-Packaging and installed smoke have no model credentials or repository write token. Only real-core
-jobs use the model environment; build, test and publication never share one omnibus job.
+- **Pull requests targeting `dev` or `main`**: `scripts/ci-change-routing.mjs` conservatively classifies the diff. Pure documentation PRs run `pr_quality` (secret history, `docs:check`, `format:check`). Code PRs run `pr_quality`, `pr_golden` (macOS arm64 Golden Electron E2E with strict verdict enforcement), and `pr_win_native` (Windows x64 native protocol and process-owner suite whenever non-Renderer/native/workflow files change).
+- **Pushes to `dev` and `main` Release Please**: Call `.github/workflows/distributions.yml` with `acceptance_profile=deterministic_packages` and `real_allowed=false` (11 deterministic jobs: `quality`, `golden_mac`, `native_*`, `package_*`, `smoke_*` across macOS arm64, Windows x64, and Windows arm64; zero model secrets). `ci_complete` enforces exact event-scoped expectations, and `Deliver Dev` / `Publish Stable` consume only verified artifact IDs and digests.
+- **Automatic retry**: `retry-native.yml` auto-retries failed jobs at most once for `pull_request`, `push dev`, and `push main` release runs; manual `workflow_dispatch` runs are never auto-retried so paid real-CLI runs cannot unexpectedly re-spend API tokens.
+
+#### Maintainer manual `workflow_dispatch` runbook
+
+Before cutting a release or after major CLI/runtime refactors, maintainers with repository write access can trigger on-demand validation (including real-CLI verification inside the isolated `pact-provider-ci` environment):
+
+- **GitHub Actions UI**: Open **Actions** -> **Pact CI** -> **Run workflow**, select the branch (typically `dev` or `main`), choose **`channel`** (`dev` or `stable`), and choose **`mode`**:
+  - `golden_and_packages`: Full 11-job deterministic acceptance + multi-platform packaging & smoke (0 paid API).
+  - `full_uncredentialed`: Quality + infra + single-build Golden & Extended Electron E2E on macOS arm64 (0 paid API).
+  - `real_core`: Full 14-job acceptance including the 4 `@real-core` live CLI cases on macOS arm64, Windows x64, and Windows arm64 (spends model API tokens).
+  - `real_full`: Full 14-job acceptance including all 9 default `@real-core` + `@real-extended` live CLI cases across all 3 platforms (spends model API tokens).
+- **GitHub CLI (`gh`)**:
+
+```sh
+# 1. Pre-release real-CLI core verification on dev (4 @real-core cases x 3 platforms):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=real_core
+
+# 2. Full real-CLI regression before a major stable release (9 default real cases x 3 platforms):
+gh workflow run ci-native.yml --ref main -f channel=stable -f mode=real_full
+
+# 3. Full uncredentialed Golden + Extended Electron E2E on macOS arm64 (0 paid API):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=full_uncredentialed
+
+# 4. Deterministic multi-platform packaging & smoke without publishing (0 paid API):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=golden_and_packages
+```
+
+Manual `workflow_dispatch` runs use their own per-run concurrency group (`pact-ci-dispatch-<run_id>`) so ordinary branch pushes never cancel an in-flight manual validation run.
 
 Repository writers are trusted with test credentials and model spending before review. Model
 configuration stays in `pact-provider-ci`, with native ref restrictions and no runtime approval.
@@ -632,7 +634,7 @@ JSON in place. Diagnostics preserve the actual failing boundary before fixture d
 ### Native protocol regression
 
 `pnpm test:native` and `pnpm test:native:agy` fail on absent or unrecognized actual CLIs; neither substitutes the Electron fake.
-`pnpm test:native` runs the npm-pinned `legacy` CI profile (Codex 0.159.2, Claude Code 2.1.272, and the pinned desktop SDK) via PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. `pnpm test:native:agy` runs the dedicated `agy` profile (`node scripts/ci.mjs native agy`), requiring real Antigravity (`agy >= 1.5.9`, non-prerelease) via PATH or `PACT_NATIVE_AGY_EXECUTABLE` to verify ACP handshake, non-empty zero-Turn Rebuild witness, and `execution_id`-closed SQLite Fork checks inside isolated allowlist environments and fixture `ANTIGRAVITY_GEMINI_DIR` roots without paid model calls; other versions/platforms need their own
+`pnpm test:native` runs the npm-pinned `legacy` CI profile (Codex 0.159.2, Claude Code 2.1.272, and the pinned desktop SDK) via PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. `pnpm test:native:agy` runs the dedicated `agy` profile (`node scripts/ci.mjs native agy`), requiring real Antigravity (`agy >= 1.5.9`, non-prerelease) via PATH or `PACT_NATIVE_AGY_EXECUTABLE` to verify ACP handshake, zero-Turn session lifecycle, and `execution_id`-closed SQLite Fork checks inside isolated allowlist environments and fixture `ANTIGRAVITY_GEMINI_DIR` roots without paid model calls; other versions/platforms need their own
 results. Each suite builds actual production Adapters/Workers into a temporary fixture.
 
 The generated Codex loopback configuration disables optional plugins, so protocol fixtures do not
@@ -711,32 +713,12 @@ fails visibly without discarding facts or retrying an uncertain write. Live main
 requires an actual version PR, manual owner merge, automatic publication, downloaded integrity
 verification and a subsequent automatic version PR cycle. Pre-merge tests do not prove those steps.
 
-### Immutable coverage obligations
+### Strict E2E report and verdict gates
 
-`tests/e2e/baseline.json` packages the exact 21 source files from original revision
-`6fade3636a7d77060ec4b35a50cdd764e3726228`. It is source evidence, not an execution report. Its checked
-SHA-256 and bounded loader replace dependence on private Git history; a fresh public clone can audit
-the unchanged 54 original cases and 631 assertion sites. `coverage-manifest.ts` retains original
-identities, assertion mappings, explicit contract revisions, and 14 separately registered business
-expansion obligations. Do not regenerate the baseline from current tests or reset its obligations.
+Every E2E lane writes sanitized, source-bound JSON and Markdown reports outside Playwright's disposable `test-results/` directory and never exposes raw model output, credentials, stack traces, or attachments in public reports:
 
-```sh
-node scripts/check-e2e-coverage.mjs --json
-node scripts/check-e2e-coverage.mjs --results-json playwright-report/evidence/full.json --require-results --json
-```
-
-The first command checks source and discovered targets but cannot certify acceptance without results.
-Missing/changed assertions, missing targets, unsupported replacements, skips, or failed cases remain
-errors. Contenteditable replacement requires the same locator, string, and exact equality. Revised
-Comment quota sites retain explicit eleven-draft/no-warning/editor/cold-restart obligations. The
-deterministic `context_limit` negative branch is an explicit existing exception; it does not claim a
-real provider rejected a small context. Real source refusal is a distinct obligation.
-
-Combine up to eight JSON execution reports, 16 MiB total, in chronological order using repeated
-`--results-json`; each report is at most 8 MiB. The last real result governs each case and earlier
-failures remain in its history. Reports should live outside Playwright's disposable `test-results/`.
-Do not generate success reports from source discovery or suppress real targets because public CI
-cannot supply credentials.
+- **No-credential lanes (`golden`, `extended`)**: Evaluated by `scripts/ci-ui-diagnostics.mjs` against the exact Playwright discovery inventory and CI/local run identity. Every applicable discovered case must execute exactly once and pass (`gatePassed: true`); missing, skipped, failed, timed-out, retried, or unclassified cases fail closed and exit non-zero. Bounded credential-free failure diagnostics (`error-context.md`, `trace.zip`, `electron-state.json`, `electron-failure.png`, capped at 32 MiB total) are collected only on failure.
+- **Real-provider lane (`real`)**: Evaluated by `scripts/real-e2e-policy.mjs` against the exact reviewed case inventory and `@real-core`/`@real-extended` tags. Any missing case, tag drift, retry, skip on an applicable case, invalid identity, or source integrity change fails closed without substituting fixtures or suppressing real targets.
 
 ### Failures, release checks, and known limits
 

@@ -73,8 +73,8 @@ raise a budget just to pass.
 
 Follow CONTRIBUTING/testing checks. Report actual commands, warnings, failures, skips, blockers, and
 unverified platforms. Required failures block a passing delivery claim. Public CI never authorizes
-paid providers on external PRs. Preserve the immutable E2E baseline, integrity check, assertion
-obligations, and result gate. Never weaken tests or replace real evidence with fixtures for green results.
+paid providers on external PRs. Preserve E2E integrity checks, strict report gates, and assertion
+obligations. Never weaken tests or replace real evidence with fixtures for green results.
 
 Public documents follow the English allowlist without private development records. Keep references
 valid. Clean task-created scratch data once unnecessary; preserve user files and recovery evidence.

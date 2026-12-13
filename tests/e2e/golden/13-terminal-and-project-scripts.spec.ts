@@ -1,0 +1,162 @@
+import { expect, type ElectronApplication } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+import type { DesktopBridge } from '../../../packages/contracts/src/index.js'
+
+import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import { quitPact } from '../native-quit.js'
+import { createRuntimeFixture, test } from '../runtime-fixture.js'
+
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+
+test('built-in Terminal opens, executes a real shell command, closes cleanly with zero orphan exit notice, and saves & runs Project Scripts', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+  try {
+    const projectDir = await fixture.createProjectDirectory('terminal-scripts-e2e', true)
+    await writeFile(
+      join(projectDir, 'package.json'),
+      JSON.stringify({
+        name: 'terminal-scripts-e2e',
+        scripts: { hello: 'echo PACT_PKG_SCRIPT_OK' },
+      }),
+      'utf8',
+    )
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const now = new Date().toISOString()
+    try {
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Terminal Project',
+        directoryPath: projectDir,
+        kind: 'git',
+        createdAt: now,
+      })
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Terminal Session', createdAt: now },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch()
+    let page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Terminal Session', exact: true }).click()
+
+    // 1. Open Project Terminal panel via top header toggle button.
+    const terminalToggle = page.getByRole('button', { name: 'Terminal', exact: true })
+    await expect(terminalToggle).toBeVisible()
+    await terminalToggle.click()
+    const terminalPanel = page.getByRole('region', { name: 'Project Terminal', exact: true })
+    await expect(terminalPanel).toBeVisible({ timeout: 20_000 })
+
+    // Wait for the real PTY shell to start and write a marker file via real terminal input.
+    const markerFile = join(projectDir, 'terminal-proof.txt')
+    let terminalInfo: { id: string; inputEpoch: number } | undefined
+    await expect
+      .poll(
+        async () => {
+          const found = await page.evaluate(async (pid) => {
+            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+            const res = await bridge.listTerminals({ projectId: pid })
+            if (
+              res.ok &&
+              res.value.terminals.length > 0 &&
+              res.value.terminals[0]!.state === 'running'
+            ) {
+              return {
+                id: res.value.terminals[0]!.id,
+                inputEpoch: res.value.terminals[0]!.inputEpoch,
+              }
+            }
+            return null
+          }, projectId)
+          if (found) terminalInfo = found
+          return found !== null
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true)
+    if (!terminalInfo) throw new Error('Built-in terminal did not reach running state')
+
+    const writeRes = await page.evaluate(
+      async ({ id, expectedEpoch, cmd }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        return bridge.writeTerminal({
+          terminalId: id,
+          streamId: crypto.randomUUID(),
+          chunkSeq: 0,
+          expectedEpoch,
+          data: cmd,
+        })
+      },
+      {
+        id: terminalInfo.id,
+        expectedEpoch: terminalInfo.inputEpoch,
+        cmd: 'echo PACT_TERM_LIVE_OK > terminal-proof.txt\r',
+      },
+    )
+    expect(writeRes.ok).toBe(true)
+
+    await expect
+      .poll(async () => readFile(markerFile, 'utf8').catch(() => ''), { timeout: 20_000 })
+      .toContain('PACT_TERM_LIVE_OK')
+
+    // 2. Save a Project Script through the real Project commands UI modal and execute it from the toolbar.
+    await page.locator('[data-project-scripts-empty]').click()
+    const modal = page.locator('[data-project-scripts-modal]')
+    await expect(modal).toBeVisible()
+    await modal.getByRole('textbox', { name: 'Name', exact: true }).fill('Write Script Marker')
+    await modal
+      .getByRole('textbox', { name: 'Command', exact: true })
+      .fill('echo PACT_SCRIPT_RUN_OK > script-proof.txt')
+    await modal.getByRole('button', { name: 'Add', exact: true }).click()
+    await expect(modal).toContainText('Write Script Marker')
+    await page.keyboard.press('Escape')
+    await expect(modal).toBeHidden()
+
+    const runPrimaryBtn = page.locator('[data-project-scripts-run-primary]')
+    await expect(runPrimaryBtn).toContainText('Write Script Marker')
+    await runPrimaryBtn.click()
+
+    await expect
+      .poll(async () => readFile(join(projectDir, 'script-proof.txt'), 'utf8').catch(() => ''), {
+        timeout: 20_000,
+      })
+      .toContain('PACT_SCRIPT_RUN_OK')
+
+    // 3. Close all terminals cleanly and restart -> zero orphan terminal exit warning!
+    const allTerminals = await page.evaluate(async (pid) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const res = await bridge.listTerminals({ projectId: pid })
+      if (!res.ok) throw new Error('listTerminals failed')
+      await Promise.all(
+        res.value.terminals.map((term) =>
+          bridge.closeTerminal({ terminalId: term.id, force: true }),
+        ),
+      )
+      return res.value.terminals.length
+    }, projectId)
+    expect(allTerminals).toBeGreaterThanOrEqual(1)
+
+    await quitPact(app)
+    app = await fixture.launch()
+    page = await app.firstWindow()
+    await expect(
+      page.getByText(/background terminal session.*may not have finished closing/iu),
+    ).toHaveCount(0)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

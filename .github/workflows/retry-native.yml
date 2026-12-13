@@ -43,7 +43,7 @@ jobs:
             const allowed =
               (run.name === 'Pact CI' && path === '.github/workflows/ci-native.yml' &&
                 ((run.event === 'push' && run.head_branch === 'dev') ||
-                  ['pull_request', 'workflow_dispatch'].includes(run.event))) ||
+                  run.event === 'pull_request')) ||
               (run.name === 'Pact release' && path === '.github/workflows/release-native.yml' &&
                 run.event === 'push' && run.head_branch === 'main');
             if (run.id !== runId || run.repository?.id !== 1416403312 || !allowed ||

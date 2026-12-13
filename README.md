@@ -186,12 +186,12 @@ Pact never installs or logs into CLIs on your behalf — keep provider credentia
 
 The live CI badge links directly to the **dev** workflow:
 
-| Layer                      | Coverage                                                                                                                                  |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| **Static &amp; contracts** | Publication allowlist (`pnpm docs:check`), i18n parity (`pnpm i18n:check`), Oxfmt, Oxlint, TypeScript, SQLite migrations, and unit tests. |
-| **Native integration**     | Protocol and deterministic load fixtures across Claude Code, Codex, and Antigravity; real-provider checks on trusted builds.              |
-| **Desktop delivery**       | Separate native protocol, packaging, E2E, and installed-package verification across macOS arm64, Windows x64, and Windows arm64.          |
-| **Integrity**              | Secret scanning, immutable E2E assertion obligations, and a required aggregate result gate.                                               |
+| Layer                      | Coverage                                                                                                                                                  |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Static &amp; contracts** | Publication allowlist (`pnpm docs:check`), i18n parity (`pnpm i18n:check`), Oxfmt, Oxlint, TypeScript, SQLite migrations, and unit tests.                 |
+| **Native integration**     | Protocol and deterministic load fixtures across Claude Code, Codex, and Antigravity; manual maintainer real-CLI verification on trusted builds.           |
+| **Desktop delivery**       | Separate quality, Golden Electron E2E, native protocol, packaging, and installed-package verification across macOS arm64, Windows x64, and Windows arm64. |
+| **Integrity**              | Secret scanning, strict no-credential and real E2E verdict gates, and exact artifact-digest verification.                                                 |
 
 <details>
 <summary><strong>Build and verification commands</strong></summary>
@@ -200,8 +200,9 @@ The live CI badge links directly to the **dev** workflow:
 pnpm check                  # Docs, i18n, formatting, lint, migrations, types, and unit tests
 pnpm build                  # Production Electron + Renderer + Utility bundle
 pnpm start                  # Launch production bundle with development Electron
-pnpm test:e2e:ui            # UI E2E suite (no provider credentials required)
-pnpm test:e2e:deterministic # Protocol and fixed-load fixtures
+pnpm test:e2e:golden         # Fast Golden Electron E2E suite (no provider credentials)
+pnpm test:e2e:extended       # Extended stress, performance & native-shell E2E (no credentials)
+pnpm test:e2e:uncredentialed # Golden + Extended Electron E2E in a single build
 pnpm verify:package --manifest MANIFEST # Exact distribution verification
 pnpm dist:mac               # Build macOS installers on macOS
 pnpm dist:win               # Build Windows installer on Windows

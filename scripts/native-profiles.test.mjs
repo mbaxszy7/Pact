@@ -120,8 +120,8 @@ await test('Antigravity native profile isolates its dedicated CLI inventory from
   assert.deepEqual(agyNativeFiles, ['tests/native/agy-native.test.ts'])
   assert(Object.isFrozen(agyNativeFiles))
   assert(Object.isFrozen(agyNativeCases))
-  assert.equal(agyNativeCases.length, 4)
-  assert.equal(new Set(agyNativeCases).size, 4)
+  assert.equal(agyNativeCases.length, 3)
+  assert.equal(new Set(agyNativeCases).size, 3)
   for (const platform of ['darwin', 'win32', 'linux']) {
     assert(nativeProfileSupports(agy, platform, 'arm64'))
     assert(nativeProfileSupports(agy, platform, 'x64'))

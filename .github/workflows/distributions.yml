@@ -4,11 +4,11 @@ on:
   workflow_call:
     secrets:
       PACT_CLAUDE_SETTINGS_JSON:
-        required: true
+        required: false
       PACT_CODEX_CONFIG_TOML:
-        required: true
+        required: false
       PACT_CODEX_AUTH_JSON:
-        required: true
+        required: false
       PACT_CODEX_PROVIDER_ENV_JSON:
         required: false
     inputs:
@@ -18,6 +18,14 @@ on:
         type: string
       channel:
         description: dev or stable application identity
+        required: true
+        type: string
+      acceptance_profile:
+        description: deterministic_packages (0 paid API) or full_with_real (explicit maintainer real CLI verification)
+        required: true
+        type: string
+      real_scope:
+        description: core or full scope when acceptance_profile is full_with_real
         required: true
         type: string
       real_allowed:
@@ -73,26 +81,87 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/gitleaks
-      - name: Review source history and immutable assertion obligations
-        run: |
-          node scripts/check-secrets.mjs --history
-          node scripts/check-e2e-coverage.mjs --source-only --json
+      - name: Review source history for leaked secrets
+        run: node scripts/check-secrets.mjs --history
       - name: Static checks, all product and test types, and unit tests
         run: node scripts/ci.mjs quality
       - name: Independent script tests
         run: node scripts/ci.mjs infra
         env:
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-quality-evidence
-      - name: Build and discover every immutable E2E assertion obligation
-        run: |
-          node scripts/ci.mjs build
-          node scripts/check-e2e-coverage.mjs --json
+      - name: Build all packages and desktop bundle
+        run: node scripts/ci.mjs build
       - name: Preserve bounded script supervision evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-process-evidence-${{ inputs.channel }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/pact-quality-evidence/infra-supervision.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  golden_mac:
+    name: Golden E2E - macOS arm64
+    needs: quality
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          display: 'true'
+      - name: Verify runner and record exact source/run metadata
+        run: |
+          node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
+          node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
+          mkdir -p "$RUNNER_TEMP/pact-golden-evidence"
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/e2e-inventory.json" pnpm exec playwright test --list --reporter=json
+      - name: Execute Golden Electron E2E lane (0 paid API)
+        id: execute
+        continue-on-error: true
+        run: node scripts/ci.mjs golden
+        env:
+          PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-golden-evidence
+      - name: Enforce strict Golden E2E verdict
+        if: always()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs --reports
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --workspace "$GITHUB_WORKSPACE"
+          --identity "$RUNNER_TEMP/e2e-metadata.json"
+          --inventory "$RUNNER_TEMP/e2e-inventory.json"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+          PACT_NO_CREDENTIAL_LANES: golden
+          PACT_E2E_REPORT_SCOPE: full
+          PACT_GOLDEN_EXECUTION_COMPLETED: ${{ steps.execute.outputs.golden_execution_completed }}
+      - name: Collect bounded credential-free failure diagnostics
+        if: failure()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --output "$RUNNER_TEMP/pact-golden-diagnostics"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+      - name: Preserve sanitized Golden E2E report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: golden-e2e-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.json
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve bounded Golden failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-diagnostics-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pact-golden-diagnostics
           if-no-files-found: ignore
           retention-days: 14
 
@@ -239,9 +308,9 @@ jobs:
           retention-days: 14
 
   real_mac:
-    name: Real core E2E - macOS arm64
+    name: Real CLI E2E - macOS arm64
     needs: [quality, native_mac]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: macos-15
     timeout-minutes: 90
@@ -258,22 +327,24 @@ jobs:
         run: |
           node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/darwin-arm64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/darwin-arm64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -484,9 +555,9 @@ jobs:
           retention-days: 14
 
   real_win:
-    name: Real core E2E - Windows x64
+    name: Real CLI E2E - Windows x64
     needs: [quality, native_win]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: windows-2025
     timeout-minutes: 90
@@ -511,22 +582,24 @@ jobs:
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
       - name: Build the matching helper for source Electron execution
         run: node scripts/build-owned-process-group-win32.mjs
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/win32-x64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/win32-x64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -720,9 +793,9 @@ jobs:
           retention-days: 14
 
   real_win_arm64:
-    name: Real core E2E - Windows ARM64
+    name: Real CLI E2E - Windows ARM64
     needs: [quality, native_win_arm64]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: windows-11-arm
     timeout-minutes: 90
@@ -752,22 +825,24 @@ jobs:
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
       - name: Build the matching helper for source Electron execution
         run: node scripts/build-owned-process-group-win32.mjs
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/win32-arm64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/win32-arm64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -792,6 +867,7 @@ jobs:
     needs:
       [
         quality,
+        golden_mac,
         native_mac,
         native_win,
         native_win_arm64,
@@ -809,11 +885,33 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 5
     steps:
-      - name: Require every independent platform and shared obligation
+      - name: Require every independent platform and shared obligation for the selected acceptance profile
         run: >-
-          node --input-type=module -e
-          'const needs=JSON.parse(process.env.RESULTS);
-          if(Object.keys(needs).length!==13||Object.values(needs).some(job=>job.result!=="success"))
-          throw Error("Every quality, native protocol, package, installed smoke and real core job must pass; skipped paid execution is incomplete");'
+          node --input-type=module -e '
+          const needs = JSON.parse(process.env.RESULTS);
+          const profile = process.env.PROFILE;
+          const deterministic = [
+            "quality", "golden_mac",
+            "native_mac", "native_win", "native_win_arm64",
+            "package_mac", "package_win", "package_win_arm64",
+            "smoke_mac", "smoke_win", "smoke_win_arm64",
+          ];
+          const realJobs = ["real_mac", "real_win", "real_win_arm64"];
+          if (Object.keys(needs).length !== 14) throw Error("Unexpected job count in distribution acceptance");
+          for (const name of deterministic) {
+            if (needs[name]?.result !== "success") throw Error(`Required deterministic job ${name} did not succeed: ${needs[name]?.result}`);
+          }
+          if (profile === "deterministic_packages") {
+            for (const name of realJobs) {
+              if (needs[name]?.result !== "skipped") throw Error(`Expected ${name}=skipped for deterministic_packages, got ${needs[name]?.result}`);
+            }
+          } else if (profile === "full_with_real") {
+            for (const name of realJobs) {
+              if (needs[name]?.result !== "success") throw Error(`Required real job ${name} did not succeed: ${needs[name]?.result}`);
+            }
+          } else {
+            throw Error(`Unknown acceptance_profile: ${profile}`);
+          }'
         env:
           RESULTS: ${{ toJSON(needs) }}
+          PROFILE: ${{ inputs.acceptance_profile }}

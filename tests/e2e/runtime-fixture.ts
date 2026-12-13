@@ -151,6 +151,8 @@ export interface RuntimeFixtureOptions {
   providerProfile?: ProviderConfigurationProfile
   configuration?: AnyProviderConfiguration
   transportFault?: NativeTransportFault
+  /** Skip opening/migrating SQLite during fixture setup so historical upgrade tests can seed an older DB first. */
+  skipDatabaseOpen?: boolean
   firstUse?: boolean
   sessionTitles?: boolean
   claude?: ProbeState
@@ -163,6 +165,7 @@ export interface RuntimeFixtureOptions {
     | 'fork_settings_once'
     | 'collaboration'
     | 'delegation'
+    | 'background_task'
   claudeResolvedModel?: string
   codexSkills?: Array<{
     name: string
@@ -217,6 +220,7 @@ export interface RuntimeFixture {
   claudeHome: string
   codexHome: string
   geminiHome: string
+  cliPaths: { claude?: string; codex: string; agy?: string }
   createProjectDirectory(name: string, git?: boolean): Promise<string>
   launch(extraEnvironment?: Record<string, string>): Promise<ElectronApplication>
   captureUiFailure(info: TestInfo): Promise<void>
@@ -236,6 +240,7 @@ export interface RuntimeFixture {
     settingsReads?: number
     resumes?: string[]
     metadataReads?: number
+    stoppedTasks?: string[]
   }>
 }
 
@@ -993,23 +998,25 @@ export async function createRuntimeFixture(
           writeAgyCli(directory, options.agy ?? 'authentication_required'),
         ])
       }
-      const database = await PactDatabase.open({ filePath: databaseFile, migrationsFolder })
-      try {
-        if (claudePath) {
-          database.runtimePreparationRepository.saveSelectedExecutablePath('claude', claudePath)
+      if (options.skipDatabaseOpen !== true) {
+        const database = await PactDatabase.open({ filePath: databaseFile, migrationsFolder })
+        try {
+          if (claudePath) {
+            database.runtimePreparationRepository.saveSelectedExecutablePath('claude', claudePath)
+          }
+          database.runtimePreparationRepository.saveSelectedExecutablePath('codex', codexPath)
+          if (agyPath) {
+            database.runtimePreparationRepository.saveSelectedExecutablePath('agy', agyPath)
+          }
+          if (options.firstUse !== true) {
+            database.defaultSessionSettingsRepository.save({
+              lead: { agentId: effectivePair[0], model: null, effort: null },
+              roles: [defaultBuiltInAdvisorRole(effectivePair[1])],
+            })
+          }
+        } finally {
+          database.close()
         }
-        database.runtimePreparationRepository.saveSelectedExecutablePath('codex', codexPath)
-        if (agyPath) {
-          database.runtimePreparationRepository.saveSelectedExecutablePath('agy', agyPath)
-        }
-        if (options.firstUse !== true) {
-          database.defaultSessionSettingsRepository.save({
-            lead: { agentId: effectivePair[0], model: null, effort: null },
-            roles: [defaultBuiltInAdvisorRole(effectivePair[1])],
-          })
-        }
-      } finally {
-        database.close()
       }
       // An owner deadline limits leaked fixtures even if a caller never reaches its finally.
       timeout = setTimeout(() => {
@@ -1024,6 +1031,11 @@ export async function createRuntimeFixture(
         claudeHome: environment.claudeHome,
         codexHome: environment.codexHome,
         geminiHome: environment.geminiHome,
+        cliPaths: {
+          ...(claudePath ? { claude: claudePath } : {}),
+          codex: codexPath,
+          ...(agyPath ? { agy: agyPath } : {}),
+        },
         configurationFingerprint: configuration?.configurationFingerprint ?? null,
         redactDiagnostic: redact,
         readTransportFacts: () => {
@@ -1410,6 +1422,11 @@ const delegationReport = async (prefix, facts, readSource) => {
   const specMatch = prefix.match(/Delegated task for @([a-z0-9-]+)[^\\n]*\\nGoal:\\s*([^\\n]+)\\nDone criteria:\\s*([^\\n]+)/u)
   if (specMatch) {
     const slug = specMatch[1], goal = specMatch[2].trim(), doneCriteria = specMatch[3].trim()
+    const delayMatch = goal.match(/delay:(\\d+)/u)
+    if (delayMatch) {
+      const waitMs = Math.min(10_000, Number(delayMatch[1]))
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs))
+    }
     facts.specialistCalls = (facts.specialistCalls ?? 0) + 1
     const writeMatch = goal.match(/write_file:([^\\s\\]]+)/u)
     if (writeMatch) {
@@ -1423,6 +1440,11 @@ const delegationReport = async (prefix, facts, readSource) => {
   }
   const jsonLine = prefix.split('\\n').findLast(line => line.startsWith('{') && line.includes('"pact-agent-prompt-v1"'))
   const context = jsonLine ? JSON.parse(jsonLine) : {}
+  const batchRes = context.delegationResolutions
+  if (Array.isArray(batchRes) && batchRes.length > 1) {
+    const summary = batchRes.map(item => '@' + item.targetRoleSlug + ':' + item.status).join(', ')
+    return { text: 'Lead synthesized fanout (' + batchRes.length + '): ' + summary }
+  }
   const res = context.delegationResolution
   if (res) {
     let fullReport = ''
@@ -1449,6 +1471,22 @@ const delegationReport = async (prefix, facts, readSource) => {
     const changed = (res.workspaceChanges?.files ?? []).map(file => file.path).join(',')
     return {
       text: 'Lead synthesized @' + res.targetRoleSlug + ' (' + stepLabel + '): ' + (fullReport || res.summary || 'ok') + (changed ? ' [files:' + changed + ']' : ''),
+    }
+  }
+  const fanoutMatch = prefix.match(/\\[fanout:([a-z0-9,-]+)\\|([^\\]]+)\\]/u)
+  if (fanoutMatch) {
+    const slugs = fanoutMatch[1].split(',').map(s => s.trim()).filter(Boolean)
+    const task = fanoutMatch[2].trim()
+    return {
+      tools: slugs.map((slug, index) => ({
+        tool: 'delegate_role',
+        args: {
+          roleSlug: slug,
+          goal: task + ' [branch ' + (index + 1) + '/' + slugs.length + ']',
+          doneCriteria: 'fanout:' + slugs.length + '|branch:' + (index + 1) + '|' + slug,
+        },
+      })),
+      text: 'Dispatched parallel read-only fan-out to ' + slugs.length + ' roles.',
     }
   }
   const initMatch = prefix.match(/\\[delegate:([a-z0-9-]+)\\|chain:(\\d+)\\|([^\\]]+)\\]/u)
@@ -1553,6 +1591,13 @@ for (;;) {
   const message = JSON.parse(line.value)
   if (message.type === 'control_request') {
     if (message.request.subtype === 'initialize') { collaborationPrefix = message.request.appendSystemPrompt ?? ''; sdkServers = message.request.sdkMcpServers ?? []; sdkHooks=message.request.hooks??{} }
+    if (scenario === 'background_task' && message.request.subtype === 'stop_task') {
+      const stoppedTaskId = message.request.task_id ?? 'bg-work-1'
+      facts.stoppedTasks = [...(facts.stoppedTasks ?? []), stoppedTaskId]; persist()
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } })
+      send({ type: 'system', subtype: 'task_notification', session_id: fallbackSessionId, task_id: stoppedTaskId, status: 'stopped', summary: 'Background task stopped.' })
+      continue
+    }
     let response = { commands: [], agents: [], output_style: 'default', available_output_styles: ['default'], models: forkScenario ? [{ value: 'opus', displayName: resolvedModel, description: 'Synthetic alias', resolvedModel }] : [], account: {}, hooks_applied: true, current_permission_mode: permissionMode }
     if (forkScenario) {
       if (message.request.subtype === 'set_model') model = message.request.model
@@ -1574,7 +1619,10 @@ for (;;) {
     }
     const count = facts.count + 1
     facts.count = count; writeFileSync(statePath, JSON.stringify(facts))
-    if (scenario !== 'delegation') await new Promise((resolve) => setTimeout(resolve, 1800))
+    if (scenario !== 'delegation' && scenario !== 'background_task') await new Promise((resolve) => setTimeout(resolve, 1800))
+    if (scenario === 'background_task' && count === 1) {
+      send({ type: 'system', subtype: 'task_started', session_id: sessionId, task_id: 'bg-work-1', description: 'Background audit job' })
+    }
     if (sessionTitles) {
       const own = pactServer()
       const args = {title:'Title from the authorized Turn'}
@@ -1593,13 +1641,17 @@ for (;;) {
         : await collaborationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
       if(report.plan)await nativePlan(sessionId,message.uuid,report.plan)
       if(report.fileChange)await nativeWrite(sessionId,message.uuid,report.fileChange)
-      if(report.tool){
-        const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+report.tool
-        send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id,name,input:report.args}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
-        const result=await sdkCall(report.tool,report.args,report.tool==='delegate_role'?{'claudecode/toolUseId':id}:undefined)
+      const toolCalls = report.tools ?? (report.tool ? [{ tool: report.tool, args: report.args }] : [])
+      for (const entry of toolCalls) {
+        const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+entry.tool
+        send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id,name,input:entry.args}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
+        const result=await sdkCall(entry.tool,entry.args,entry.tool==='delegate_role'?{'claudecode/toolUseId':id}:undefined)
         send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:id,content:result.content,is_error:result.isError??false}]}})
       }
       answer=report.text;persist()
+    }
+    if (scenario === 'background_task') {
+      answer = count === 1 ? 'Started background audit job.' : 'Follow-up answered while background active (#' + count + ').'
     }
     const failed = scenario === 'failure_once' && count === 1
     if (!failed) send({ type: 'assistant', session_id: sessionId, uuid: randomUUID(), parent_tool_use_id: null, user_message_uuid: message.uuid, message: { id: randomUUID(), role: 'assistant', type: 'message', model: 'claude-fixture', content: [{ type: 'text', text: answer }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })
@@ -1824,19 +1876,20 @@ for await (const line of lines) {
           : await collaborationReport(prefix, state, readSource)
         if(report.plan)send({method:'item/completed',params:{threadId,turnId,item:{id:'plan-'+turnId,type:'plan',text:report.plan}}})
         if(report.fileChange){const filePath=join(request.params.cwd??process.cwd(),report.fileChange.name);writeFileSync(filePath,report.fileChange.content);send({method:'item/completed',params:{threadId,turnId,item:{id:'fc-'+turnId,type:'fileChange',status:'completed',changes:[{path:filePath,kind:{type:'add'},diff:'@@ -0,0 +1,1 @@\\n+'+report.fileChange.content.trim()}]}}})}
-        if(report.tool){
-          const meta=report.tool==='delegate_role'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
-          let result=await call(report.tool,report.args,meta)
-          if(report.tool==='delegate_role'&&result.isError){
+        const toolCalls = report.tools ?? (report.tool ? [{ tool: report.tool, args: report.args }] : [])
+        for (const [toolIndex, entry] of toolCalls.entries()) {
+          const meta=entry.tool==='delegate_role'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
+          let result=await call(entry.tool,entry.args,meta)
+          if(entry.tool==='delegate_role'&&result.isError){
             for(let attempt=0;attempt<12&&result.isError;attempt++){
               await new Promise(resolve=>setTimeout(resolve,25))
-              result=await call(report.tool,report.args,meta)
+              result=await call(entry.tool,entry.args,meta)
             }
           }
-          if(report.tool==='delegate_role'&&result.isError){
+          if(entry.tool==='delegate_role'&&result.isError){
             throw Error('Fixture delegate_role failed: '+JSON.stringify(result.content))
           }
-          send({method:'item/completed',params:{threadId,turnId,item:{id:'workflow-'+turnId,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:report.tool,arguments:report.args,result,error:null,status:'completed'}}})
+          send({method:'item/completed',params:{threadId,turnId,item:{id:'workflow-'+turnId+'-'+toolIndex,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:entry.tool,arguments:entry.args,result,error:null,status:'completed'}}})
         }
         text=report.text
         persist();complete()

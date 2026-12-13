@@ -5,4 +5,3 @@
 *.png binary
 *.ico binary
 *.icns binary
-tests/e2e/baseline.json -text
