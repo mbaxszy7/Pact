@@ -771,14 +771,15 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           (Number(version[2]) === 159 && Number(version[3]) >= 2)),
       )
       // Only an observed Native generation proves immutable request-level Thread/Turn
-      // metadata. 0.167.0 and 0.171.0 retain that contract; keep the list exact rather than a range.
+      // metadata. 0.167.0, 0.171.0, and 0.177.3 retain that contract; keep the list exact rather than a range.
       // Unknown versions select legacy before dispatch; a refused new request is never retried.
       this.runtime.nativeSourceContextSupported = Boolean(
         version &&
         version[1] === '0' &&
         ((version[2] === '163' && version[3] === '0') ||
           (version[2] === '167' && version[3] === '0') ||
-          (version[2] === '171' && version[3] === '0')),
+          (version[2] === '171' && version[3] === '0') ||
+          (version[2] === '177' && version[3] === '3')),
       )
       this.runtime.peerToolServer.setCodexNativeTurnRootSupported(
         this.runtime.nativeSourceContextSupported,

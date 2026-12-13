@@ -1695,6 +1695,7 @@ export class ClaudeTurnSession {
   private bindLiveExitListener(live: ClaudeLiveSession): void {
     this.liveExitUnsubscribe?.()
     this.liveExitUnsubscribe = live.addExitListener((code, sig) => {
+      if (this.liveSession !== live) return
       this.actorExitCode = code
       this.actorExitSignal = sig
       this.actorExited = true
@@ -2288,6 +2289,8 @@ export class ClaudeTurnSession {
         const failedLive = this.liveSession
         const hadActor = this.actorObserved
         const actorWasExited = this.actorExited
+        this.liveExitUnsubscribe?.()
+        this.liveExitUnsubscribe = undefined
         this.session = undefined
         this.liveSession = undefined
         this.iterator = undefined

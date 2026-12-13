@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
 
-import type { AgentAdapter } from '@pact/agent-runtime'
 import type {
   AgentRun,
   CommentAnchor,
@@ -22,6 +21,7 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
+import { readRunStopAbortReason, type AgentAdapter } from '@pact/agent-runtime'
 import {
   compileNativeFormValidator,
   CONVERSATION_MARKDOWN_BYTES,
@@ -613,12 +613,16 @@ export class InteractionAndTitleCoordinator {
       } finally {
         clearTimeout(timeout)
         signal.removeEventListener('abort', abort)
+        const isUserStop =
+          source === 'aborted' && readRunStopAbortReason(signal)?.reason === 'user_stop'
         result.reject(
           new AgentExecutionError(
-            'runtime_incompatible',
+            isUserStop ? 'user_stopped' : 'runtime_incompatible',
             source === 'expired'
               ? 'The native interaction expired without a user decision.'
-              : 'The native interaction was interrupted without a user decision.',
+              : isUserStop
+                ? 'Stopped by the user.'
+                : 'The native interaction was interrupted without a user decision.',
             false,
           ),
         )

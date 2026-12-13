@@ -1814,6 +1814,7 @@ export class ArchiveAndQuitCoordinator {
     for (const check of nativeChecks) check.controller.abort()
     this.core.interestedSessionIds.clear()
     this.core.steerReceiptChecks.clear()
+    this.core.probedSteerReceiptRuns.clear()
     const executions = [...this.core.activeExecutions.values()]
     const preparing = [...this.core.preparingSends.values()]
     const preparingContinuations = [...this.core.preparingContinuations.values()]

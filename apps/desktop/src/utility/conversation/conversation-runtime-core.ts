@@ -216,6 +216,7 @@ export class ConversationRuntimeCore {
   readonly notificationListeners = new Set<(event: SessionNotificationEvent) => void>()
   interestedSessionIds = new Set<string>()
   readonly steerReceiptChecks = new Map<string, string>()
+  readonly probedSteerReceiptRuns = new Map<string, Set<string>>()
   private readonly backgroundStopEpochs = new Map<string, number>()
   private readonly stopEpochWatchers = new Map<string, number>()
   private readonly adapterSlotReservations = new Map<
@@ -2047,6 +2048,9 @@ export class ConversationRuntimeCore {
     }
     for (const id of this.steerReceiptChecks.keys()) {
       if (!input.data.sessionIds.includes(id)) this.steerReceiptChecks.delete(id)
+    }
+    for (const id of this.probedSteerReceiptRuns.keys()) {
+      if (!input.data.sessionIds.includes(id)) this.probedSteerReceiptRuns.delete(id)
     }
     for (const [key, check] of this.nativeChecks.entries()) {
       const checkSessionId =

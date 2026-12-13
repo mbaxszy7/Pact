@@ -754,6 +754,7 @@ it('cold message reads return before receipt I/O, check only once per interest, 
   const f = await fixture()
   const read = deferred()
   native.receipts.mockImplementation(async () => read.promise)
+  native.status.mockImplementation(async (input) => noRootEvidence(input))
   try {
     expect(f.db.conversationRepository.queueState(f.sessionId).input?.state).toBe('unknown')
     await f.load()
@@ -775,9 +776,10 @@ it('cold message reads return before receipt I/O, check only once per interest, 
     await vi.waitFor(() =>
       expect(f.flow.nativePresenceVersion().revision).toBeGreaterThan(pendingRevision),
     )
+    await vi.waitFor(() => expect(native.status).toHaveBeenCalledTimes(1))
     await f.load()
     expect(native.receipts).toHaveBeenCalledTimes(1)
-    expect(native.status).not.toHaveBeenCalled()
+    expect(native.status).toHaveBeenCalledTimes(1)
     expect(native.runCalls).toBe(0)
     expect(native.steer).not.toHaveBeenCalled()
     expect(f.db.conversationRepository.unresolvedSteerInputs(f.saved!.runId)).toHaveLength(1)
