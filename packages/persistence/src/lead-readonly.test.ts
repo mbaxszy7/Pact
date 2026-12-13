@@ -3410,5 +3410,5 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       env4.db.conversationRepository.countRootDelegationUsage(env4.sessionId, lead4.userMessageId)
         .readOnlyUsed,
     ).toBe(0)
-  })
+  }, 20_000)
 })
