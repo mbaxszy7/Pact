@@ -1114,8 +1114,8 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     const bindingPlans = after.filter((item) =>
       JSON.stringify(item.plan).includes('agent_runs_native_quit_unsettled_idx'),
     )
-    expect(bindingPlans).toHaveLength(1)
-    expect(bindingPlans[0]?.rows).toBe(0)
+    expect(bindingPlans).toHaveLength(2)
+    expect(bindingPlans.every((item) => item.rows === 0)).toBe(true)
     expect(afterStats.filter((item) => item.name.includes('_unsettled'))).toEqual(
       beforeStats.filter((item) => item.name.includes('_unsettled')),
     )
@@ -1124,7 +1124,7 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
     ).toBeGreaterThan(
       beforeStats.find((item) => item.name === 'agent_runs_native_generation_latest_idx')!.cells,
     )
-    expect(JSON.stringify(runPlan)).toContain('agent_runs_session_unsettled_work_idx')
+    expect(JSON.stringify(runPlan)).toContain('agent_runs_native_quit_unsettled_idx')
     expect(JSON.stringify(creationPlan)).toContain('native_rebuild_operations_unsettled_work_idx')
     expect(JSON.stringify(runPlan)).toContain('sessions_project_native_work_idx')
     expect(JSON.stringify(creationPlan)).toContain('sessions_project_native_work_idx')
@@ -1282,13 +1282,15 @@ it('projects response_too_large as retry_check while recoveryAction is retry and
     const retryContext = f.repo.nativeContext(agySessionId, 'agy')!
     expect(retryContext.recoveryAction).toBe('retry')
     const retryIssues = projectSessionIssues(agySessionId, [retryContext], [f.repo.findRun(run.id)])
+    expect(retryIssues.inputGate).toBe('open')
     expect(retryIssues.agents.find((issue) => issue.agentId === 'agy')).toMatchObject({
       agentId: 'agy',
-      phase: 'warning',
-      action: 'retry_check',
+      phase: 'notice',
+      action: 'none',
     })
 
-    // Simulating a checkNativeBinding failure that persists `response_too_large` with `recoveryAction: 'rebuild'`.
+    // Simulating a checkNativeBinding failure that persists `response_too_large` with `recoveryAction: 'rebuild'`
+    // still projects a non-blocking notice without locking the composer or offering Rebuild.
     f.repo.setContinuation(
       agySessionId,
       'agy',
@@ -1312,13 +1314,13 @@ it('projects response_too_large as retry_check while recoveryAction is retry and
       [],
       { sanitize: (value) => value },
     )
-    expect(rebuildIssues.inputGate).toBe('read_only')
+    expect(rebuildIssues.inputGate).toBe('open')
     expect(rebuildIssues.agents.find((issue) => issue.agentId === 'agy')).toMatchObject({
       agentId: 'agy',
-      phase: 'rebuild_offer',
-      action: 'rebuild',
-      title: 'Antigravity response too large',
-      reason: 'The response exceeds Pact’s size limit.',
+      phase: 'notice',
+      action: 'none',
+      noticeTone: 'warn',
+      titleKey: 'conversation.notice.response_too_large',
     })
   } finally {
     f.db.close()
@@ -1427,7 +1429,7 @@ describe('clean user stop persistence and issue projection', () => {
         inputGate: 'open',
       })
 
-      // 2. Unconfirmed post-dispatch user_stopped (10s timeout, dispatchPhase stays accepted) -> MUST surface recovery!
+      // 2. Unconfirmed post-dispatch user_stopped (10s timeout, dispatchPhase stays accepted) -> MUST surface a notice while keeping interactive input open!
       const timedOut = start(f).run
       const timedOutExec = randomUUID()
       f.repo.applyEvent(f.sessionId, timedOut.id, {
@@ -1443,7 +1445,8 @@ describe('clean user stop persistence and issue projection', () => {
         [f.repo.findRun(timedOut.id)],
       )
       expect(timedOutIssues.agents.length).toBeGreaterThan(0)
-      expect(timedOutIssues.inputGate).not.toBe('open')
+      expect(timedOutIssues.agents[0]).toMatchObject({ phase: 'notice', action: 'none' })
+      expect(timedOutIssues.inputGate).toBe('open')
 
       // 3. Real native 'failed' outcome after user_stopped -> MUST NOT be masked as clean stop!
       f.repo.recordNativeEvidence({

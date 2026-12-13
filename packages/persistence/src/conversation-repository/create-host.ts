@@ -190,6 +190,8 @@ export function createConversationRepositoryHost(
     isCurrentNativeCursor: (...args) => nativeControlQueries.isCurrentNativeCursor(host, ...args),
     latestAgentRun: (...args) => nativeControlQueries.latestAgentRun(host, ...args),
     hasCompleteResponse: (...args) => nativeControlQueries.hasCompleteResponse(host, ...args),
+    hasCompleteBackgroundReport: (...args) =>
+      nativeControlQueries.hasCompleteBackgroundReport(host, ...args),
     hasCommittedUserStop: (...args) => eventStreamQueries.hasCommittedUserStop(host, ...args),
     bindingHasUnsettledWork: (...args) =>
       nativeControlQueries.bindingHasUnsettledWork(host, ...args),

@@ -6,16 +6,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type {
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
-  AgentRunInput,
-} from '@pact/agent-runtime'
+import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   ConversationSendInput,
   DefaultSessionSettings,
   NormalizedAgentEvent,
-  NativeContextRebuildChunk,
   RpcResult,
   RuntimeAgentId,
   WorkspaceArchiveScope,
@@ -50,14 +45,6 @@ interface ControlledRun {
 const native = vi.hoisted(() => ({
   runs: new Map<string, ControlledRun>(),
   disposals: 0,
-  inspect:
-    vi.fn<
-      (
-        input: AgentNativeContextRebuildInput,
-        source: AsyncIterable<NativeContextRebuildChunk>,
-        signal: AbortSignal,
-      ) => Promise<AgentNativeContextRebuildResult | undefined>
-    >(),
 }))
 const cleanupGates: Array<() => void> = []
 
@@ -68,21 +55,6 @@ function adapter(agentId: RuntimeAgentId) {
   return class {
     readonly id = agentId
     readonly executorId = randomUUID()
-    inspectNativeRebuild = native.inspect
-    beginNativeRebuildCheck(
-      input: AgentNativeContextRebuildInput,
-      source: AsyncIterable<NativeContextRebuildChunk>,
-      signal: AbortSignal,
-    ) {
-      const result = this.inspectNativeRebuild(input, source, signal)
-      return {
-        result,
-        physicalCompletion: result.then(
-          () => undefined,
-          () => undefined,
-        ),
-      }
-    }
 
     hasActiveBackgroundWork(runId?: string) {
       return [...native.runs.values()].some(
@@ -245,7 +217,6 @@ afterEach(async () => {
   vi.restoreAllMocks()
   native.runs.clear()
   native.disposals = 0
-  native.inspect.mockReset()
 })
 
 async function fixture(withWorkspace = false) {
@@ -389,92 +360,6 @@ async function fixture(withWorkspace = false) {
     open,
     preparation,
   }
-}
-
-async function settledUnconfirmedCandidate(f: Awaited<ReturnType<typeof fixture>>) {
-  const repo = f.db.conversationRepository
-  const sessionId = f.sessionIds[0]
-  const original = repo.beginRun({
-    ...f.input(sessionId, 'Saved source for the old Claude binding.'),
-    agentId: 'claude',
-    settingsRevision: 1,
-    model: null,
-    effort: null,
-  })
-  const oldNativeSessionId = 'old-claude-before-archive'
-  for (const event of [
-    { type: 'session.started', agentId: 'claude', nativeSessionId: oldNativeSessionId },
-    { type: 'turn.started', agentId: 'claude', turnId: original.run.id },
-    {
-      type: 'text.completed',
-      agentId: 'claude',
-      turnId: original.run.id,
-      outputId: 'source-answer',
-      text: 'A completed saved answer.',
-    },
-  ] as const)
-    repo.applyEvent(sessionId, original.run.id, event)
-  repo.recordNativeEvidence({
-    kind: 'ended',
-    source: 'stored_terminal',
-    outcome: 'completed',
-    identity: {
-      sessionId,
-      agentId: 'claude',
-      runId: original.run.id,
-      requestId: original.run.id,
-      nativeSessionId: oldNativeSessionId,
-      nativeTurnId: original.run.id,
-      bindingGeneration: 1,
-    },
-  })
-  repo.applyEvent(sessionId, original.run.id, {
-    type: 'turn.completed',
-    agentId: 'claude',
-    turnId: original.run.id,
-    outcome: 'completed',
-  })
-  repo.recordNativeEffects(original.run.id, 'settled')
-  const rebuildId = randomUUID()
-  repo.beginNativeRebuild({
-    id: rebuildId,
-    sessionId,
-    agentId: 'claude',
-    expectedGeneration: 1,
-    abandon: false,
-  })
-  const chunks: NativeContextRebuildChunk[] = []
-  const sourceRevisions = new Map<string, number>()
-  for await (const chunk of repo.nativeContextRebuildSource(
-    sessionId,
-    new AbortController().signal,
-    rebuildId,
-    sourceRevisions,
-  ))
-    chunks.push(chunk)
-  repo.freezeNativeRebuildSource(rebuildId, chunks, sourceRevisions)
-  const creatingExecutorId = randomUUID()
-  const candidateNativeSessionId = 'settled-unconfirmed-claude'
-  repo.markNativeRebuildDispatched(rebuildId, creatingExecutorId)
-  repo.recordNativeRebuildIdentity(rebuildId, candidateNativeSessionId)
-  repo.recordNativeRebuildWork(rebuildId, creatingExecutorId, candidateNativeSessionId, 'settled')
-  repo.failNativeRebuild(rebuildId, 'The initialization reply was not confirmed.')
-  vi.spyOn(f.preparation, 'findRecoveryExecutable').mockResolvedValue(process.execPath)
-  native.inspect.mockImplementation(async (input, source) => {
-    const observed: NativeContextRebuildChunk[] = []
-    for await (const chunk of source) observed.push(chunk)
-    expect(observed).toEqual(chunks)
-    return { nativeSessionId: input.nativeSessionId! }
-  })
-  return { sessionId, rebuildId, oldNativeSessionId, candidateNativeSessionId, chunks }
-}
-
-function dividers(f: Awaited<ReturnType<typeof fixture>>, sessionId: string) {
-  const page = f.db.conversationRepository.readPage({ scope: 'messages', sessionId })
-  if (page.scope !== 'messages') throw new Error('Missing fixture messages')
-  return page.messages
-    .filter(({ message }) => message.role === 'system')
-    .map(({ message }) => message.id)
 }
 
 function recordingRun(f: Awaited<ReturnType<typeof fixture>>, index: number) {
@@ -1044,79 +929,6 @@ describe('Conversation workspace archive', () => {
     expect(native.runs.size).toBe(0)
   })
 
-  it('refuses inspecting an unconfirmed Rebuild candidate inside a claimed Project archive scope', async () => {
-    const f = await fixture()
-    const candidate = await settledUnconfirmedCandidate(f)
-    const active = await f.start(f.sessionIds[1])
-    const scope = { kind: 'project', projectId: f.projectId } as const
-    const preview = f.prepare(scope)
-    expect(preview.blockedReason).toBeUndefined()
-    expect(
-      f.db.drizzle.get<{ stage: string; nativeWorkState: string }>(
-        sql`SELECT stage, native_work_state AS nativeWorkState FROM native_rebuild_operations WHERE id=${candidate.rebuildId}`,
-      ),
-    ).toEqual({ stage: 'unconfirmed', nativeWorkState: 'settled' })
-    const prior = f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')
-    const priorDividers = dividers(f, candidate.sessionId)
-    const archived = f.archive(scope, preview.operationId)
-    await flush()
-    expect(f.receipt(preview.operationId).state).toBe('stopping')
-    const result = await f.owner.flow.rebuildNativeContext({
-      sessionId: candidate.sessionId,
-      agentId: 'claude',
-      intent: 'inspect',
-      clientOperationId: candidate.rebuildId,
-      expectedGeneration: 1,
-    })
-    const after = f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')
-    const observations = {
-      result,
-      adapterCalls: native.inspect.mock.calls.length,
-      bindingGeneration: after?.bindingGeneration,
-      nativeSessionId: after?.nativeSessionId,
-      dividerIds: dividers(f, candidate.sessionId),
-      archiveState: f.receipt(preview.operationId).state,
-    }
-    await end(active)
-    await archived
-    expect(observations).toMatchObject({
-      result: { ok: false, error: { code: 'CONFLICT' } },
-      adapterCalls: 0,
-      bindingGeneration: prior?.bindingGeneration,
-      nativeSessionId: prior?.nativeSessionId,
-      dividerIds: priorDividers,
-      archiveState: 'stopping',
-    })
-  })
-
-  it('permits a completed old Rebuild nonce receipt read inside a claimed archive without another probe', async () => {
-    const f = await fixture()
-    const candidate = await settledUnconfirmedCandidate(f)
-    const input = {
-      sessionId: candidate.sessionId,
-      agentId: 'claude',
-      intent: 'inspect',
-      clientOperationId: candidate.rebuildId,
-      expectedGeneration: 1,
-    } as const
-    expect(await f.owner.flow.rebuildNativeContext(input)).toMatchObject({ ok: true })
-    expect(native.inspect).toHaveBeenCalledTimes(1)
-    const prior = f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')
-    const priorDividers = dividers(f, candidate.sessionId)
-    const active = await f.start(f.sessionIds[1])
-    const scope = { kind: 'project', projectId: f.projectId } as const
-    const preview = f.prepare(scope)
-    const archived = f.archive(scope, preview.operationId)
-    await flush()
-    expect(f.receipt(preview.operationId).state).toBe('stopping')
-    expect(await f.owner.flow.rebuildNativeContext(input)).toMatchObject({ ok: true })
-    expect(native.inspect).toHaveBeenCalledTimes(1)
-    expect(f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')).toEqual(prior)
-    expect(dividers(f, candidate.sessionId)).toEqual(priorDividers)
-    await end(active)
-    expect(await archived).toMatchObject({ ok: true })
-  })
-
   it.each([-60_000, 60_000])(
     'enforces the elapsed archive deadline after a %i ms wall-clock change and never commits late',
     async (wallChange) => {
@@ -1174,56 +986,6 @@ describe('Conversation workspace archive', () => {
       })
     },
   )
-
-  it('permits unresolved candidate inspection but activates it only after the archive barrier is resolved and explicitly checked again', async () => {
-    const f = await fixture()
-    const candidate = await settledUnconfirmedCandidate(f)
-    const active = await f.start(f.sessionIds[1])
-    const scope = { kind: 'project', projectId: f.projectId } as const
-    const preview = f.prepare(scope)
-    const prior = f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')
-    const priorDividers = dividers(f, candidate.sessionId)
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] })
-    const archived = f.archive(scope, preview.operationId)
-    await flush()
-    await vi.advanceTimersByTimeAsync(WORKSPACE_ARCHIVE_STOP_MS)
-    expect(await archived).toMatchObject({ ok: false })
-    expect(f.receipt(preview.operationId).state).toBe('unresolved')
-    vi.useRealTimers()
-    const input = {
-      sessionId: candidate.sessionId,
-      agentId: 'claude',
-      intent: 'inspect',
-      clientOperationId: candidate.rebuildId,
-      expectedGeneration: 1,
-    } as const
-    expect(await f.owner.flow.rebuildNativeContext(input)).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT' },
-    })
-    expect(native.inspect).toHaveBeenCalledTimes(1)
-    expect(f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')).toEqual(prior)
-    expect(dividers(f, candidate.sessionId)).toEqual(priorDividers)
-    expect(f.db.conversationRepository.nativeRebuildOperation(candidate.rebuildId)?.stage).toBe(
-      'unconfirmed',
-    )
-    expect(f.receipt(preview.operationId).state).toBe('unresolved')
-    expect(f.commit).not.toHaveBeenCalled()
-    await end(active)
-    await vi.waitFor(() => expect(f.owner.flow.diagnostics().activeExecutions).toBe(0))
-    expect(f.receipt(preview.operationId).state).toBe('not_archived')
-    expect(await f.owner.flow.rebuildNativeContext(input)).toMatchObject({ ok: true })
-    expect(native.inspect).toHaveBeenCalledTimes(2)
-    expect(f.db.conversationRepository.nativeContext(candidate.sessionId, 'claude')).toMatchObject({
-      bindingGeneration: 2,
-      nativeSessionId: candidate.candidateNativeSessionId,
-    })
-    expect(dividers(f, candidate.sessionId)).toHaveLength(priorDividers.length + 1)
-    expect(await f.owner.flow.rebuildNativeContext(input)).toMatchObject({ ok: true })
-    expect(native.inspect).toHaveBeenCalledTimes(2)
-    expect(dividers(f, candidate.sessionId)).toHaveLength(priorDividers.length + 1)
-    expect(f.commit).not.toHaveBeenCalled()
-  })
 
   it('shares in-flight finish promises, enforces the 5-slot recording cap, and waits for finalization on dispose', async () => {
     const f = await fixture(true)

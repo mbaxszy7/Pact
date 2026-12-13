@@ -147,6 +147,21 @@ function useLiveNowMs(active: boolean): number {
   return nowMs
 }
 
+function localizeActivityTitle(activity: AgentActivity, t: I18nRuntime['t']): string {
+  if (
+    activity.toolName === 'background_task' ||
+    activity.nativeId?.startsWith('background-task:')
+  ) {
+    if (activity.status === 'failed') return t('conversation.activity.background_task.failed')
+    if (activity.status === 'interrupted') return t('conversation.activity.background_task.stopped')
+    return t('conversation.activity.background_task.completed')
+  }
+  if (activity.kind === 'reasoning' && (!activity.title || activity.title === 'Reasoning')) {
+    return t('conversation.work_log.thought_label')
+  }
+  return activity.title
+}
+
 function ToolKindIcon({
   activity,
   className = 'size-3.5 shrink-0',
@@ -317,10 +332,7 @@ function SingleActivityRow({
     isFailed || Boolean(oversized) || (autoExpandReasoning && isReasoning),
   )
   const detailId = useId()
-  const displayTitle =
-    isReasoning && (!activity.title || activity.title === 'Reasoning')
-      ? t('conversation.work_log.thought_label')
-      : activity.title
+  const displayTitle = localizeActivityTitle(activity, t)
 
   const rowHeader = (
     <>
@@ -489,14 +501,15 @@ export function LiveActivityBar({
     ?.split(/\r?\n/u)
     .find((line) => line.trim().length > 0)
     ?.trim()
+  const latestToolTitle = latestTool ? localizeActivityTitle(latestTool, t) : undefined
   const statusText = latestTool
     ? latestTool.status === 'running' &&
       classifyToolBucket(latestTool) === 'command' &&
       latestToolDetail
       ? t('conversation.work_log.running_command', { command: latestToolDetail })
-      : latestToolDetail && !latestTool.title.includes(latestToolDetail)
-        ? `${latestTool.title} · ${latestToolDetail}`
-        : latestTool.title
+      : latestToolDetail && latestToolTitle && !latestToolTitle.includes(latestToolDetail)
+        ? `${latestToolTitle} · ${latestToolDetail}`
+        : (latestToolTitle ?? latestTool.title)
     : latestReasoning
       ? t('conversation.work_log.thinking')
       : (fallbackLabel ?? t('conversation.work_log.working'))

@@ -1,7 +1,5 @@
 import { expect } from '@playwright/test'
 
-import type { DesktopBridge } from '../../packages/contracts/src/index.js'
-
 import {
   authMarker,
   closeRealWorkspace,
@@ -34,41 +32,14 @@ test(
           { timeout: 90_000 },
         )
         .toBe(1)
-      await expect(
-        ctx.page.getByRole('button', { name: 'Check session', exact: true }),
-      ).toBeVisible({
+      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled({
         timeout: 60_000,
       })
+      await expect(
+        ctx.page.getByRole('button', { name: 'Check session', exact: true }),
+      ).toHaveCount(0)
+      await expect(ctx.page.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)
       const original = await readRealConversation(ctx)
-      const checking = ctx.page.evaluate(
-        async ({ sessionId, runId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.retryConversationRun(runId, {
-            sessionId,
-            agentId: 'codex',
-            intent: 'inspect',
-          })
-        },
-        { sessionId: ctx.sessionId, runId: original.runs[0]!.id },
-      )
-      await expect
-        .poll(
-          async () =>
-            (await ctx.fixture.readTransportFacts()).some(
-              (row) => row.faultPhase === 'held-after-native',
-            ),
-          { timeout: 30_000 },
-        )
-        .toBe(true)
-      const result = await checking
-      expect(result).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeDisabled()
-      await expect(ctx.page.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible()
-      const after = await readRealConversation(ctx)
-      expect(after.runs.map((run) => run.id)).toEqual(original.runs.map((run) => run.id))
       expect(await forwarded(ctx)).toBe(1)
       await ctx.fixture.controlTransportFault('release')
       await restartRealWorkspace(ctx)

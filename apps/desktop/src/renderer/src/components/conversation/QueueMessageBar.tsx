@@ -39,7 +39,6 @@ interface QueueMessageBarProps {
   onEdit?: (() => Promise<boolean>) | undefined
   onResume: () => Promise<boolean>
   onSetEnabled: (enabled: boolean) => Promise<boolean>
-  onCheckStatus?: (() => Promise<boolean>) | undefined
 }
 
 /** A disposable view of the single durable queue entry; actions remain owned by useConversation. */
@@ -60,17 +59,15 @@ export function QueueMessageBar({
   onEdit,
   onResume,
   onSetEnabled,
-  onCheckStatus,
 }: QueueMessageBarProps): React.JSX.Element | null {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const id = useId().replaceAll(':', '')
   const menuId = `queue-actions-${id}`
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
-  const [checking, setChecking] = useState(false)
   const entry = queue.input
-  const busy = pending || checking || disabled
+  const busy = pending || disabled
   const locked = entry?.state === 'dispatching' || entry?.state === 'unknown'
   const removableDelivery = entry?.delivery?.canRemove === true
   useEffect(() => {
@@ -112,15 +109,6 @@ export function QueueMessageBar({
           ? items.length - 1
           : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
     items[next]?.focus()
-  }
-  const checkStatus = async (): Promise<void> => {
-    if (busy || !onCheckStatus) return
-    setChecking(true)
-    try {
-      await onCheckStatus()
-    } finally {
-      setChecking(false)
-    }
   }
   if (!entry) {
     return !queue.enabled ? (
@@ -173,9 +161,15 @@ export function QueueMessageBar({
   const isSending = entry.state === 'dispatching' || pending
   const isPaused = entry.state === 'paused'
   const isUnknown = entry.state === 'unknown'
-  const isQueueDisabled = !queue.enabled && !entry.originCrossSession
+  const isWaitingForBackground =
+    !isSending &&
+    entry.state === 'queued' &&
+    (entry.waitingForBackground === true ||
+      backgroundStatus === 'waiting' ||
+      backgroundStatus === 'waiting_incomplete')
+  const isQueueDisabled = !queue.enabled && !entry.originCrossSession && !isWaitingForBackground
   const stateLabel = stoppingBackground
-    ? t('conversation.stop.stopping')
+    ? t('conversation.queue.stopping_background_to_send')
     : entry.state === 'dispatching'
       ? t('conversation.queue.state.sending')
       : isUnknown
@@ -186,7 +180,7 @@ export function QueueMessageBar({
             ? t('conversation.queue.disabled')
             : backgroundStatus === 'waiting_incomplete'
               ? t('conversation.queue.state.waiting_incomplete')
-              : backgroundStatus === 'waiting'
+              : isWaitingForBackground
                 ? t('conversation.queue.state.waiting')
                 : t('conversation.queue.state.queued')
   const attachments = [
@@ -212,9 +206,12 @@ export function QueueMessageBar({
       : undefined
   const previewText = entry.preview || attachments || t('conversation.comment_source.message')
 
+  const localizedEntryReason = entry.reasonKey
+    ? (tKey(entry.reasonKey) ?? entry.reason)
+    : entry.reason
+
   const showSteerAction = !isSending && entry.state === 'queued' && showSteer && canSteer
   const showResumeAction = !isSending && isPaused && !stoppingBackground && canResume
-  const showCheckStatusAction = !isSending && isUnknown && Boolean(onCheckStatus)
   const showRemoveAction = !pending && (!locked || removableDelivery)
   const showMoreAction = !pending
 
@@ -228,15 +225,17 @@ export function QueueMessageBar({
         ? t('conversation.queue.rebuilt_unconfirmed').replace(/^\s*·\s*/u, '')
         : entry.pauseReasonCode === 'cross_session_permission'
           ? t('conversation.queue.paused_cross_session_permission')
-          : entry.reason
-            ? entry.reason
+          : localizedEntryReason
+            ? localizedEntryReason
             : backgroundStatus === 'waiting_incomplete'
               ? t('conversation.queue.state.waiting_incomplete')
-              : !isSending && entry.state === 'queued' && showSteer && !canSteer
-                ? agentMismatchReason
-                : isPaused && isQueueDisabled
-                  ? t('conversation.queue.disabled')
-                  : undefined
+              : isWaitingForBackground
+                ? t('conversation.queue.waiting_after_background')
+                : !isSending && entry.state === 'queued' && showSteer && !canSteer
+                  ? agentMismatchReason
+                  : isPaused && isQueueDisabled
+                    ? t('conversation.queue.disabled')
+                    : undefined
   const attachmentDetail = attachments && entry.preview ? attachments : undefined
   const hasSubRow = Boolean(supplementaryText || attachmentDetail)
 
@@ -256,7 +255,7 @@ export function QueueMessageBar({
             ? stateLabel
             : backgroundStatus === 'waiting_incomplete'
               ? t('conversation.queue.state.waiting')
-              : backgroundStatus === 'waiting'
+              : isWaitingForBackground
                 ? stateLabel
                 : !showSteerAction
                   ? stateLabel
@@ -353,16 +352,6 @@ export function QueueMessageBar({
             >
               <Play aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.9} />
               <span>{t('conversation.queue.resume')}</span>
-            </button>
-          ) : null}
-          {showCheckStatusAction && onCheckStatus ? (
-            <button
-              type="button"
-              disabled={busy}
-              className="inline-flex h-[26px] shrink-0 cursor-pointer items-center rounded-lg border border-border-strong bg-surface px-2 text-[11.5px] font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
-              onClick={() => void checkStatus()}
-            >
-              {checking ? t('common.checking') : t('conversation.queue.check_status')}
             </button>
           ) : null}
           {showRemoveAction ? (

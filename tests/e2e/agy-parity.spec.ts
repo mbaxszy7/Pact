@@ -1,6 +1,6 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
-import { createHash, randomUUID } from 'node:crypto'
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2152,43 +2152,12 @@ test(
         rawForkDb.close()
       }
 
-      // 5. Simulate missing native <forkSid>.db and execute zero-Turn Rebuild seed + cold session/load verification
+      // 5. Verify missing native <forkSid>.db no longer exposes manual Rebuild and keeps Composer open
       await rm(forkedDbPath, { force: true })
       await rm(`${forkedDbPath}-wal`, { force: true })
       await rm(`${forkedDbPath}-shm`, { force: true })
-
-      const turnsBeforeRebuild = (await agy.readFacts()).promptTurns
-      const rebuildResult = await window.evaluate(async (forkSid) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        return bridge.rebuildNativeContext({
-          sessionId: forkSid,
-          agentId: 'agy',
-          clientOperationId: crypto.randomUUID(),
-        })
-      }, forkedAgyContext.forkedSessionId)
-      expect(rebuildResult.ok).toBe(true)
-
-      await expect(
-        window.getByText('Antigravity native session rebuilt', { exact: true }),
-      ).toBeVisible({ timeout: 15_000 })
-      expect((await agy.readFacts()).promptTurns).toBe(turnsBeforeRebuild)
-
-      const rebuiltNativeSid = (() => {
-        const db = ReadonlyFixtureDatabase.open(fixture)
-        try {
-          const snapshot = db.conversationRepository.read(forkedAgyContext.forkedSessionId)
-          return snapshot.nativeContexts.find((c) => c.agentId === 'agy')?.nativeSessionId
-        } finally {
-          db.close()
-        }
-      })()
-      expect(rebuiltNativeSid).toBeDefined()
-      expect(rebuiltNativeSid).not.toBe(forkedAgyContext.nativeSessionId)
-      const rebuiltStat = await lstat(
-        join(agy.appDataDir, 'conversations', `${rebuiltNativeSid!}.db`),
-      )
-      expect(rebuiltStat.isFile()).toBe(true)
-      expect(createHash('sha256').update(rebuiltNativeSid!).digest('hex')).toHaveLength(64)
+      await expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)
+      await expect(window.getByRole('combobox', { name: 'Message' })).toBeEnabled()
     } finally {
       try {
         if (app) await quitPact(app)

@@ -189,14 +189,7 @@ function assertSafeLeadCapabilityChange(transaction: DrizzleTransaction, session
         OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
       AND ${agentRuns.roleId} = ${LEAD_ROLE_ID}
       AND ${agentRuns.turnWriteAccess} = 'write'
-      AND (
-        ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-        OR (
-          ${agentRuns.controlDisposition} <> 'abandoned'
-          AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
-          AND ${agentRuns.nativeOutcome} IS NULL
-        )
-      )
+      AND ${agentRuns.nativeEffectsState} = 'pending'
     LIMIT 1
   `)
   if (unsettledLeadWrite) {

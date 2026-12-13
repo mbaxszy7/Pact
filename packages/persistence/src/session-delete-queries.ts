@@ -45,6 +45,7 @@ import {
 } from './session-repository/session-group-queries.js'
 import {
   assertArchiveCommit,
+  SessionDeleteScopeChangedError,
   WorkspaceArchiveConflictError,
 } from './workspace-archive-repository.js'
 import { matchesPhysicalRoot } from './workspace-changes-repository.js'
@@ -59,6 +60,8 @@ export interface DeleteSessionPermanentlyInput {
   readonly operationId: string
   readonly removeWorktree: boolean
   readonly heldImageIds?: ReadonlySet<string> | undefined
+  readonly expectedWorktreeId?: string | null | undefined
+  readonly expectedSideChatIds?: readonly string[] | undefined
 }
 
 export interface SessionCheckpointRefTarget {
@@ -248,7 +251,9 @@ export function deleteSessionPermanently(
       )
     }
 
-    assertArchiveCommit(tx, { kind: 'session', sessionId: input.sessionId }, input.operationId)
+    assertArchiveCommit(tx, { kind: 'session', sessionId: input.sessionId }, input.operationId, {
+      destructive: true,
+    })
 
     if (hasActiveForkOperation(tx, input.sessionId)) {
       throw new WorkspaceArchiveConflictError(
@@ -270,13 +275,34 @@ export function deleteSessionPermanently(
       throw new WorkspaceArchiveConflictError('This Project is no longer available.')
     }
 
-    // 1. Collect all child side chats (UNFILTERED — includes archived side chats).
+    // 1. Collect all child side chats (UNFILTERED — includes archived side chats) and re-verify
+    // the previewed delete scope atomically before deleting any row.
     const childSideChats = tx
       .select({ id: sessions.id })
       .from(sessions)
       .where(eq(sessions.parentSessionId, input.sessionId))
       .all()
     const childIds = childSideChats.map((row) => row.id)
+    if (
+      input.expectedWorktreeId !== undefined &&
+      (target.worktreeId ?? null) !== input.expectedWorktreeId
+    ) {
+      throw new SessionDeleteScopeChangedError(
+        'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+      )
+    }
+    if (input.expectedSideChatIds !== undefined) {
+      const sortedCurrent = childIds.toSorted()
+      const sortedExpected = [...input.expectedSideChatIds].toSorted()
+      if (
+        sortedCurrent.length !== sortedExpected.length ||
+        sortedCurrent.some((id, index) => id !== sortedExpected[index])
+      ) {
+        throw new SessionDeleteScopeChangedError(
+          'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+        )
+      }
+    }
     const allSessionIds = [input.sessionId, ...childIds]
     const allSessionIdSet = new Set(allSessionIds)
 

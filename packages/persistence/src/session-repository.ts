@@ -1444,7 +1444,9 @@ export class SessionRepository {
         .get()
       if (!target) throw new Error('Session does not exist.')
       if (!target.archivedAt)
-        assertArchiveCommit(transaction, { kind: 'session', sessionId }, operationId)
+        assertArchiveCommit(transaction, { kind: 'session', sessionId }, operationId, {
+          destructive: Boolean(options?.removeWorktree),
+        })
       const cascadeScope = target.parentSessionId
         ? eq(sessions.id, sessionId)
         : or(eq(sessions.id, sessionId), eq(sessions.parentSessionId, sessionId))

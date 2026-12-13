@@ -1,0 +1,901 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion, vitest/require-mock-type-parameters -- Protocol stubs intentionally supply only fields consumed by the adapter. */
+import type { query as sdkQuery, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+
+import { randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import { realpathSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve as resolvePath } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import type { AgentRunInput } from '@pact/agent-runtime'
+import type { NormalizedAgentEvent } from '@pact/contracts'
+
+import { defaultBuiltInAdvisorRole, LEAD_ROLE_ID } from '@pact/contracts'
+import { PactDatabase } from '@pact/persistence'
+
+import { ProjectFileReader } from '../../project-file/project-file-reader'
+import { RuntimePreparation } from '../../runtime-preparation/runtime-preparation'
+import { runDirectoryWorker } from '../../workspace-changes/directory-worker.test-support'
+import { ClaudeAgentAdapter } from '../claude-agent-adapter'
+import { Conversation } from '../conversation'
+import {
+  CLAUDE_IDLE_SESSION_TTL_MS,
+  decideClaudeSessionTransition,
+  type ClaudeSessionReuseSignature,
+} from './live-session'
+import { CLAUDE_WAKE_LEASE_MS, ClaudeNativeWork } from './wake-lease'
+
+function makeRunInput(overrides: Partial<AgentRunInput> = {}): AgentRunInput {
+  const runId = overrides.runId ?? randomUUID()
+  const sessionId = overrides.sessionId ?? randomUUID()
+  const nativeSessionId = overrides.nativeSessionId ?? randomUUID()
+  return {
+    sessionId,
+    runId,
+    cwd: '/tmp/pact-claude-live-test',
+    model: 'claude-sonnet-5-5',
+    effort: null,
+    permissionMode: 'ask',
+    nativeSessionId,
+    nativeGeneration: randomUUID(),
+    bindingGeneration: 1,
+    roleId: 'lead',
+    promptEnvelope: {
+      message: {
+        id: runId,
+        content: 'Run turn task',
+      },
+      handoff: [],
+      comments: [],
+      sessionSettings: {
+        projectName: 'Pact',
+        projectDirectory: '/tmp/pact-claude-live-test',
+        sessionTitle: 'Live session test',
+      },
+    } as unknown as AgentRunInput['promptEnvelope'],
+    ...overrides,
+  }
+}
+
+class FakeChild extends EventEmitter {
+  stdin = new PassThrough()
+  stdout = new PassThrough()
+  stderr = new PassThrough()
+  exitCode: number | null = null
+  kill = vi.fn(() => true)
+}
+
+interface ControlledLiveHarness {
+  readonly receivedPrompts: SDKUserMessage[]
+  readonly isPromptClosed: () => boolean
+  readonly promptClosed: Promise<void>
+  readonly push: (message: SDKMessage) => void
+  readonly closeStream: () => void
+  readonly interrupt: ReturnType<typeof vi.fn<() => Promise<void>>>
+  readonly stopTask: ReturnType<typeof vi.fn<(taskId: string) => Promise<void>>>
+  readonly setModel: ReturnType<typeof vi.fn<(model?: string) => Promise<void>>>
+  readonly close: ReturnType<typeof vi.fn<() => void>>
+  readonly child: FakeChild
+  readonly spawn: ReturnType<typeof vi.fn>
+  readonly spawnCount: () => number
+  readonly getPreToolUseHook: () =>
+    | ((
+        hook: Record<string, unknown>,
+        toolUseId: string | undefined,
+        options: { signal: AbortSignal },
+      ) => Promise<unknown>)
+    | undefined
+  readonly query: typeof sdkQuery
+}
+
+function createControlledLiveHarness(): ControlledLiveHarness {
+  const receivedPrompts: SDKUserMessage[] = []
+  let promptClosed = Promise.withResolvers<void>()
+  let promptDone = false
+  let queue: Array<SDKMessage | Error | null> = []
+  let waiter: ((item: SDKMessage | Error | null) => void) | undefined
+  let spawns = 0
+  let child = new FakeChild()
+  const interrupt = vi.fn(async () => undefined)
+  const stopTask = vi.fn(async () => undefined)
+  const setModel = vi.fn(async (_model?: string) => undefined)
+  const close = vi.fn(() => {
+    closeStream()
+    if (child.exitCode === null) {
+      child.exitCode = 0
+      child.emit('close', 0, null)
+    }
+  })
+  let capturedPreToolUseHook:
+    | ((
+        hook: Record<string, unknown>,
+        toolUseId: string | undefined,
+        options: { signal: AbortSignal },
+      ) => Promise<unknown>)
+    | undefined
+
+  const push = (message: SDKMessage): void => {
+    if (waiter) {
+      const resolve = waiter
+      waiter = undefined
+      resolve(message)
+    } else {
+      queue.push(message)
+    }
+  }
+
+  const closeStream = (): void => {
+    if (waiter) {
+      const resolve = waiter
+      waiter = undefined
+      resolve(null)
+    } else {
+      queue.push(null)
+    }
+  }
+
+  const query = ((params: {
+    prompt: AsyncIterable<SDKUserMessage>
+    options?: {
+      spawnClaudeCodeProcess?: (opts: unknown) => FakeChild
+      hooks?: {
+        PreToolUse?: Array<{ hooks?: Array<NonNullable<typeof capturedPreToolUseHook>> }>
+      }
+    }
+  }) => {
+    spawns += 1
+    promptDone = false
+    promptClosed = Promise.withResolvers<void>()
+    queue = []
+    waiter = undefined
+    child = new FakeChild()
+    capturedPreToolUseHook = params.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
+    params.options?.spawnClaudeCodeProcess?.({
+      command: '/fake/claude',
+      args: [],
+      cwd: '/tmp/pact-claude-live-test',
+      env: process.env,
+    })
+
+    void (async () => {
+      try {
+        for await (const msg of params.prompt) {
+          receivedPrompts.push(msg)
+        }
+      } finally {
+        promptDone = true
+        promptClosed.resolve()
+      }
+    })()
+
+    const gen = (async function* (): AsyncGenerator<SDKMessage> {
+      while (true) {
+        const next =
+          queue.length > 0
+            ? queue.shift()!
+            : // oxlint-disable-next-line no-await-in-loop -- Controlled test stream reader
+              await new Promise<SDKMessage | Error | null>((resolve) => {
+                waiter = resolve
+              })
+        if (next === null) break
+        if (next instanceof Error) throw next
+        yield next
+      }
+    })()
+
+    return Object.assign(gen, {
+      interrupt,
+      stopTask,
+      setModel,
+      close,
+      initializationResult: vi.fn(async () => ({
+        current_permission_mode: 'default',
+        models: [],
+      })),
+      setPermissionMode: vi.fn(async () => undefined),
+      supportedCommands: vi.fn(async () => []),
+    }) as unknown as ReturnType<typeof sdkQuery>
+  }) as unknown as typeof sdkQuery
+
+  const spawn = vi.fn(() => child as never)
+
+  return {
+    receivedPrompts,
+    isPromptClosed: () => promptDone,
+    get promptClosed() {
+      return promptClosed.promise
+    },
+    push,
+    closeStream,
+    interrupt,
+    stopTask,
+    setModel,
+    close,
+    get child() {
+      return child
+    },
+    spawn,
+    spawnCount: () => spawns,
+    getPreToolUseHook: () => capturedPreToolUseHook,
+    query,
+  }
+}
+
+describe('Claude persistent live session & slim wake lease', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('decides reuse, in-session model update, or restart_and_resume purely from session signature', () => {
+    const base: ClaudeSessionReuseSignature = {
+      key: 's1:lead:main::0',
+      sessionId: 's1',
+      roleId: 'lead',
+      cwd: '/repo',
+      nativeSessionId: 'ns-1',
+      configHash: 'hash-a',
+      model: 'claude-sonnet-5-5',
+      effort: 'medium',
+      permissionMode: 'ask',
+      speed: 'standard',
+      requestSessionTitle: true,
+    }
+    expect(decideClaudeSessionTransition(undefined, base, true)).toEqual({
+      type: 'restart_and_resume',
+    })
+    expect(
+      decideClaudeSessionTransition(base, { ...base, requestSessionTitle: false }, true),
+    ).toEqual({ type: 'reuse' })
+    expect(
+      decideClaudeSessionTransition(
+        { ...base, requestSessionTitle: false },
+        { ...base, requestSessionTitle: true },
+        true,
+      ),
+    ).toEqual({ type: 'restart_and_resume' })
+    expect(
+      decideClaudeSessionTransition(base, { ...base, model: 'claude-opus-5-5' }, true),
+    ).toEqual({ type: 'update_model_in_session', model: 'claude-opus-5-5' })
+    expect(
+      decideClaudeSessionTransition(base, { ...base, model: 'claude-opus-5-5' }, false),
+    ).toEqual({ type: 'restart_and_resume' })
+    expect(decideClaudeSessionTransition(base, { ...base, permissionMode: 'full' }, true)).toEqual({
+      type: 'restart_and_resume',
+    })
+    expect(decideClaudeSessionTransition(base, { ...base, cwd: '/other' }, true)).toEqual({
+      type: 'restart_and_resume',
+    })
+  })
+
+  it('tracks monotonic wake candidates, observed run IDs, and bounded capacity in ClaudeNativeWork', () => {
+    const work = new ClaudeNativeWork()
+    const obsStart = work.observe({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-1',
+      session_id: 'ns-1',
+      run_id: 'run-1',
+    } as unknown as SDKMessage)
+    expect(obsStart.nonAmbientTaskStarted).toBe(true)
+    expect(work.active).toBe(true)
+    expect(work.hasObservedRunId('run-1')).toBe(true)
+    expect(work.activeTaskInstances().map((t) => t.taskId)).toEqual(['bg-1'])
+
+    const obsDone = work.observe({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-1',
+      status: 'completed',
+      session_id: 'ns-1',
+      user_message_uuid: 'run-1',
+    } as unknown as SDKMessage)
+    expect(obsDone.tasksBecameEmpty).toBe(true)
+    expect(obsDone.wakeNotification).toBe('eligible')
+    expect(work.active).toBe(false)
+    expect(work.hasWakeCandidate).toBe(true)
+
+    work.armWakeLease(CLAUDE_WAKE_LEASE_MS)
+    work.consumeWake()
+    expect(work.hasWakeCandidate).toBe(false)
+
+    // Ambient tasks do not make native work active or stoppable.
+    work.observe({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [{ task_id: 'ambient-1', ambient: true }],
+    } as unknown as SDKMessage)
+    expect(work.active).toBe(false)
+    expect(work.activeTaskInstances()).toEqual([])
+  })
+
+  it('reuses a single persistent Claude live session across Turn 1 and Turn 2 without respawning', async () => {
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const run2Id = randomUUID()
+
+    try {
+      const turn1 = (async () => {
+        const events: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          makeRunInput({ sessionId, nativeSessionId, runId: run1Id }),
+          new AbortController().signal,
+        )) {
+          events.push(ev)
+        }
+        return events
+      })()
+
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Turn 1 done',
+      } as SDKMessage)
+      const events1 = await turn1
+      expect(events1.some((e) => e.type === 'turn.completed')).toBe(true)
+      expect(harness.spawnCount()).toBe(1)
+      expect(harness.isPromptClosed()).toBe(false)
+      expect(adapter.hasActiveResources()).toBe(false)
+      expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 1 })
+      const exec1 = adapter.executorId
+
+      // Turn 2 reuses the exact same parked ClaudeLiveSession!
+      const turn2 = (async () => {
+        const events: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          makeRunInput({ sessionId, nativeSessionId, runId: run2Id }),
+          new AbortController().signal,
+        )) {
+          events.push(ev)
+        }
+        return events
+      })()
+
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run2Id,
+        result: 'Turn 2 done',
+      } as SDKMessage)
+      const events2 = await turn2
+      expect(events2.some((e) => e.type === 'turn.completed')).toBe(true)
+      expect(harness.spawnCount()).toBe(1)
+      expect(adapter.executorId).toBe(exec1)
+    } finally {
+      await adapter.dispose()
+      expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 })
+    }
+  })
+
+  it('updates model in-session on Turn 2 and restarts cleanly when permissionMode changes', async () => {
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+
+    try {
+      const runTurn = async (overrides: Partial<AgentRunInput>) => {
+        const runId = randomUUID()
+        const task = (async () => {
+          for await (const ev of adapter.run(
+            makeRunInput({ sessionId, nativeSessionId, runId, ...overrides }),
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })()
+        const expectedCount = harness.receivedPrompts.length + 1
+        await vi.waitFor(() =>
+          expect(harness.receivedPrompts.length).toBeGreaterThanOrEqual(expectedCount),
+        )
+        harness.push({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: nativeSessionId,
+          user_message_uuid: runId,
+          result: 'ok',
+        } as SDKMessage)
+        await task
+      }
+
+      await runTurn({ model: 'claude-sonnet-5-5', permissionMode: 'ask' })
+      expect(harness.spawnCount()).toBe(1)
+
+      // Model switch uses setModel in-session without respawning.
+      await runTurn({ model: 'claude-opus-5-5', permissionMode: 'ask' })
+      expect(harness.spawnCount()).toBe(1)
+      expect(harness.setModel).toHaveBeenCalledWith('claude-opus-5-5')
+
+      // Permission mode switch forces clean restart_and_resume.
+      await runTurn({ model: 'claude-opus-5-5', permissionMode: 'full' })
+      expect(harness.spawnCount()).toBe(2)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('keeps stdin open through background Bash wake, archives wake report, and reuses the same live session on Turn 2', async () => {
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const run2Id = randomUUID()
+    const reports: string[] = []
+    const effects: string[] = []
+
+    try {
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            sessionId,
+            nativeSessionId,
+            runId: run1Id,
+            host: {
+              effects: {
+                recordBackgroundReport: async (report) => {
+                  reports.push(report.text)
+                },
+                reportNativeEffects: (effect) => {
+                  effects.push(effect.state)
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bash-bg-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Started background check',
+      } as SDKMessage)
+      await turn1
+
+      // Background task is active and stoppable; stdin remains open.
+      expect(adapter.backgroundWork(run1Id, adapter.executorId)).toBe('stoppable')
+      expect(harness.isPromptClosed()).toBe(false)
+
+      // Background Bash finishes -> wake turn runs -> wake report archived -> wake result settles to idle!
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bash-bg-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'wake-msg-1',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Background check passed cleanly.' }],
+        },
+      } as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        result: 'Background check passed cleanly.',
+      } as SDKMessage)
+
+      await vi.waitFor(() => expect(effects).toContain('settled'))
+      expect(reports).toContain('Background check passed cleanly.')
+      expect(adapter.hasActiveBackgroundWork(run1Id)).toBe(false)
+      expect(harness.isPromptClosed()).toBe(false)
+
+      // Turn 2 immediately reuses the exact same persistent process!
+      const turn2 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({ sessionId, nativeSessionId, runId: run2Id }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run2Id,
+        result: 'Turn 2 after wake ok',
+      } as SDKMessage)
+      await turn2
+      expect(harness.spawnCount()).toBe(1)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('parks the persistent session cleanly when the 30s wake lease expires and closes it after the 3m idle TTL', async () => {
+    vi.useFakeTimers()
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const effects: string[] = []
+
+    try {
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            sessionId,
+            nativeSessionId,
+            runId: run1Id,
+            host: {
+              effects: {
+                reportNativeEffects: (effect) => {
+                  effects.push(effect.state)
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+
+      await vi.advanceTimersByTimeAsync(0)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-silent',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Started silent task',
+      } as SDKMessage)
+      await turn1
+
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-silent',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(adapter.backgroundWork(run1Id, adapter.executorId)).toBe('stoppable')
+
+      // Advance past the 30s wake lease -> settles cleanly while keeping live session parked.
+      await vi.advanceTimersByTimeAsync(CLAUDE_WAKE_LEASE_MS + 10)
+      expect(effects).toContain('settled')
+      expect(adapter.hasActiveBackgroundWork(run1Id)).toBe(false)
+      expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 1 })
+      expect(harness.isPromptClosed()).toBe(false)
+
+      // Advance past the 3-minute idle TTL -> parked live session closes automatically.
+      await vi.advanceTimersByTimeAsync(CLAUDE_IDLE_SESSION_TTL_MS + 10)
+      harness.child.emit('close', 0, null)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('fail-closes with unknown and closes live session if stopBackgroundWork control ACK rejects', async () => {
+    const harness = createControlledLiveHarness()
+    harness.stopTask.mockRejectedValueOnce(new Error('stopTask failed'))
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const effects: string[] = []
+
+    try {
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            sessionId,
+            nativeSessionId,
+            runId: run1Id,
+            host: {
+              effects: {
+                reportNativeEffects: (effect) => {
+                  effects.push(effect.state)
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-stuck',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Started stuck task',
+      } as SDKMessage)
+      await turn1
+
+      await expect(
+        adapter.stopBackgroundWork(run1Id, adapter.executorId, new AbortController().signal),
+      ).rejects.toThrow('stopTask failed')
+
+      expect(effects).toContain('unknown')
+      await vi.waitFor(() => expect(harness.isPromptClosed()).toBe(true))
+      harness.closeStream()
+      harness.child.emit('close', 1, null)
+      await vi.waitFor(() =>
+        expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
+      )
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('reuses one real ClaudeLiveSession across Conversation.send turns, hands off live background work immediately without queuing, and lets Stop background run independently during Turn 3', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pact-claude-e2e-live-'))
+    const realDir = realpathSync(dir)
+    const migrationsFolder = resolvePath(
+      import.meta.dirname,
+      '../../../../../../packages/persistence/drizzle',
+    )
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const now = '2026-12-13T00:00:00.000Z'
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Claude Live Integration',
+      directoryPath: realDir,
+      kind: 'directory',
+      createdAt: now,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Live Integration Session', createdAt: now },
+      {
+        lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          { agentId: 'claude', state: 'ready', executablePath: '/fake/claude', checkedAt: now },
+          { agentId: 'codex', state: 'ready', executablePath: '/fake/codex', checkedAt: now },
+          { agentId: 'agy', state: 'ready', executablePath: '/fake/agy', checkedAt: now },
+        ],
+      },
+    })
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const flow = new Conversation(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+    const coreObj = Reflect.get(flow, 'core') as { adapters: Map<string, unknown> }
+    coreObj.adapters.set(`${sessionId}:claude`, {
+      sessionId,
+      agentId: 'claude',
+      executablePath: '/fake/claude',
+      cwd: realDir,
+      adapter,
+    })
+
+    const sendMsg = async (content: string) => {
+      const rev = db.conversationRepository.read(sessionId).commentsRevision
+      return flow.send({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content,
+        expectedCommentsRevision: rev,
+        commentIds: [],
+      })
+    }
+
+    try {
+      // Turn 1: real Conversation.send (freezes inputBatchRef + FrozenSourceReader)
+      const send1 = await sendMsg('First real persistent turn')
+      expect(send1.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      const nativeSessionId = harness.receivedPrompts[0]!.session_id
+      const run1 = db.conversationRepository.latestAgentRun(
+        sessionId,
+        'claude',
+        undefined,
+        LEAD_ROLE_ID,
+      )!
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: nativeSessionId,
+        model: 'claude-sonnet-5-5',
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1.id,
+        result: 'Turn 1 complete',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+      expect(harness.spawnCount()).toBe(1)
+
+      // Turn 2: real Conversation.send reuses the SAME ClaudeLiveSession and starts a live background task
+      const send2 = await sendMsg('Second turn starts background watcher')
+      expect(send2.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      expect(harness.spawnCount()).toBe(1)
+      const run2 = db.conversationRepository.latestAgentRun(
+        sessionId,
+        'claude',
+        undefined,
+        LEAD_ROLE_ID,
+      )!
+      expect(run2.executorId).toBe(run1.executorId)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-live-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+        result: 'Background task started',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+
+      const pageAfterT2 = await flow.load({ scope: 'messages', sessionId })
+      if (!pageAfterT2.ok || pageAfterT2.value.scope !== 'messages') {
+        throw new Error('Expected messages page')
+      }
+      const bgIssueAfterT2 = pageAfterT2.value.header.sessionIssues?.agents.find(
+        (issue) => issue.phase === 'background_working',
+      )
+      expect(bgIssueAfterT2?.backgroundStop?.runId).toBe(run2.id)
+
+      // Turn 3: user sends immediately while bg-live-1 is STILL running -> NO queue, immediate execution on SAME live session!
+      const send3 = await sendMsg('Follow-up while background task keeps running')
+      expect(send3.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+      expect(harness.spawnCount()).toBe(1)
+      const run3 = db.conversationRepository.latestAgentRun(
+        sessionId,
+        'claude',
+        undefined,
+        LEAD_ROLE_ID,
+      )!
+      expect(run3.id).not.toBe(run2.id)
+      expect(run3.executorId).toBe(run1.executorId)
+
+      const pageDuringT3 = await flow.load({ scope: 'messages', sessionId })
+      if (!pageDuringT3.ok || pageDuringT3.value.scope !== 'messages') {
+        throw new Error('Expected messages page')
+      }
+      expect(pageDuringT3.value.header.queue?.input ?? null).toBeNull()
+      const bgIssueDuringT3 = pageDuringT3.value.header.sessionIssues?.agents.find(
+        (issue) => issue.phase === 'background_working',
+      )
+      expect(bgIssueDuringT3?.backgroundStop?.runId).toBe(run3.id)
+
+      // User independently clicks Stop background WHILE Turn 3 is streaming -> stops ONLY bg-live-1 without aborting Turn 3!
+      const stopResult = flow.stop({
+        sessionId,
+        background: bgIssueDuringT3!.backgroundStop!,
+      })
+      expect(stopResult.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.stopTask).toHaveBeenCalledWith('bg-live-1'))
+      expect(harness.interrupt).not.toHaveBeenCalled()
+      expect(harness.isPromptClosed()).toBe(false)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'stopped',
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+      } as unknown as SDKMessage)
+
+      // Turn 3 finishes normally with its reply!
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3.id,
+        result: 'Turn 3 completed without interruption',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+      expect(db.conversationRepository.findRun(run3.id)?.status).toBe('completed')
+      expect(db.conversationRepository.findRun(run3.id)?.nativeEffectsState).toBe('settled')
+    } finally {
+      await flow.dispose()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})

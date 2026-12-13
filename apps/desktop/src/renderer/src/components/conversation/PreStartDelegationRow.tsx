@@ -1,7 +1,7 @@
 import { ChevronRight } from 'lucide-react'
 import { useId, useState } from 'react'
 
-import type { RoleDelegationSummary } from '@pact/contracts'
+import { classifyCollaborationNotice, type RoleDelegationSummary } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { speakerCrestClasses } from './conversation-view-helpers'
@@ -17,7 +17,7 @@ export interface PreStartDelegationRowProps {
 export function PreStartDelegationRow({
   delegation,
 }: PreStartDelegationRowProps): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const [expanded, setExpanded] = useState(false)
   const detailsId = useId()
   const roleLabel = `@${delegation.targetRoleSlug}`
@@ -46,7 +46,11 @@ export function PreStartDelegationRow({
       ? t('conversation.delegation.pre_start.no_reason_declined')
       : t('conversation.delegation.pre_start.no_reason_cancelled')
 
-  const reasonText = delegation.declineReason?.trim() || fallbackReason
+  const rawDeclineReason = delegation.declineReason?.trim()
+  const classifiedDeclineReason = classifyCollaborationNotice(rawDeclineReason)
+  const reasonText = classifiedDeclineReason
+    ? tKey(classifiedDeclineReason.messageKey, classifiedDeclineReason.messageParams)
+    : rawDeclineReason || fallbackReason
 
   return (
     <article

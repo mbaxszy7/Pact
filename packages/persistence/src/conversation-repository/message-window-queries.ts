@@ -100,6 +100,7 @@ import {
 import { latestActiveOrEligibleRun } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
+  CONTEXT_CARRYOVER_MARKER,
   fitsPage,
   liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
@@ -1245,6 +1246,9 @@ export function readPage(
         ...toOriginSideChat(row, liveSideChatTitles),
         ...toOriginCrossSession(row, liveCrossSessionSources),
         ...toWorkspaceRestore(row, liveProtectiveIds),
+        ...(row.role === 'system' && row.content === CONTEXT_CARRYOVER_MARKER
+          ? { systemKind: 'context_carryover' as const }
+          : {}),
         ...toTerminalAttachments(row),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
       }
@@ -1790,6 +1794,7 @@ export function messageChange(
       createdAt: conversationMessages.createdAt,
       updatedAt: conversationMessages.updatedAt,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
+      isCarryoverMarker: sql<number>`CASE WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTEXT_CARRYOVER_MARKER} THEN 1 ELSE 0 END`,
       replacementText: sql<string | null>`CASE WHEN ${readReplacement ? 1 : 0} = 1 AND
           length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_PATCH_TEXT_BYTES}
           THEN ${conversationMessages.content} ELSE NULL END`,
@@ -1852,6 +1857,7 @@ export function messageChange(
       ...toOriginSideChat(row, liveSideChatTitles),
       ...toOriginCrossSession(row, liveCrossSessionSources),
       ...toWorkspaceRestore(row, liveProtectiveIds),
+      ...(row.isCarryoverMarker ? { systemKind: 'context_carryover' as const } : {}),
       ...toTerminalAttachments(row),
       ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
     },
@@ -2222,7 +2228,11 @@ export function submittedRunReceipt(
     run: existingRun,
     patch: createPatch(repo, input.sessionId, {
       resync: { messages: false, drafts: true, activityRunIds: [] },
-      messages: [messageChange(repo, existingMessage.id, 'replace', existingMessage.content)],
+      ...(existingMessage.isVisible
+        ? {
+            messages: [messageChange(repo, existingMessage.id, 'replace', existingMessage.content)],
+          }
+        : { removedMessageIds: [existingMessage.id] }),
       runs: [existingRun],
       comments: {
         revision: commentsRevision,
@@ -2308,6 +2318,9 @@ function toMessage(
     ...toOriginSideChat(row, resolvedTitles),
     ...toOriginCrossSession(row, resolvedCrossSessionSources),
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
+    ...(row.role === 'system' && row.content === CONTEXT_CARRYOVER_MARKER
+      ? { systemKind: 'context_carryover' as const }
+      : {}),
     ...toTerminalAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
   }

@@ -76,6 +76,8 @@ export {
 } from './side-chat-persistence.js'
 export {
   WorkspaceArchiveRepository,
+  extractArchivePreviewRunIds,
+  SessionDeleteScopeChangedError,
   WorkspaceArchiveConflictError,
   workspaceArchiveBlocked,
   archiveScopeHasNativeWork,

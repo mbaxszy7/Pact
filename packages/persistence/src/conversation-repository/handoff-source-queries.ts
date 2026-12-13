@@ -131,10 +131,11 @@ function handoffRows(
     ? (targetRoleId ?? LEAD_ROLE_ID)
     : (resolvePersistentRoleId(repo.database, sessionId, targetAgentId, targetRoleId) ??
       LEAD_ROLE_ID)
-  const targetContext = isEphemeralCold
+  const rawTargetContext = isEphemeralCold
     ? undefined
     : repo.database
         .select({
+          state: nativeAgentContexts.state,
           nativeSessionId: nativeAgentContexts.nativeSessionId,
           bindingGeneration: nativeAgentContexts.bindingGeneration,
           rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
@@ -148,6 +149,8 @@ function handoffRows(
           ),
         )
         .get()
+  const isMissingTargetContext = rawTargetContext?.state === 'missing'
+  const targetContext = isMissingTargetContext ? undefined : rawTargetContext
   const forkOperation = isEphemeralCold
     ? undefined
     : repo.database
@@ -184,9 +187,11 @@ function handoffRows(
   const rebuiltThrough = targetContext?.rebuiltThroughSequence ?? -1
   const forkThrough = targetForkedNativeSessionId ? (targetContext?.forkThroughSequence ?? -1) : -1
   const staleGenerationUncovered = (runTable: SQLWrapper) =>
-    targetContext
-      ? sql`(${runTable}.binding_generation <> ${targetContext.bindingGeneration} AND ${conversationMessages.sequence} > ${rebuiltThrough})`
-      : sql`0`
+    isMissingTargetContext
+      ? sql`1`
+      : targetContext
+        ? sql`(${runTable}.binding_generation <> ${targetContext.bindingGeneration} AND ${conversationMessages.sequence} > ${rebuiltThrough})`
+        : sql`0`
   const inheritedSameAgentRunUncovered = (runTable: SQLWrapper) =>
     targetForkedNativeSessionId && targetContext
       ? sql`(${runTable}.fork_source_run_id IS NOT NULL
@@ -275,6 +280,10 @@ function handoffRows(
                     isNull(conversationMessages.roleId),
                     ne(conversationMessages.roleId, resolvedRoleId),
                     ne(conversationMessages.agentId, targetAgentId),
+                    isMissingTargetContext ||
+                      (targetContext !== undefined && targetContext.nativeSessionId === null)
+                      ? sql`1`
+                      : sql`0`,
                     forkOperation
                       ? and(
                           lte(conversationMessages.sequence, forkOperation.sourceSequence),
@@ -488,6 +497,8 @@ export async function readCollaborationSource(
         eq(conversationMessages.id, messageId),
         eq(conversationMessages.sessionId, sessionId),
         eq(conversationMessages.role, 'user'),
+        eq(conversationMessages.isVisible, true),
+        sql`NOT EXISTS (SELECT 1 FROM ${conversationInputBatches} WHERE ${conversationInputBatches.sessionId} = ${sessionId} AND ${conversationInputBatches.messageId} = ${messageId} AND ${conversationInputBatches.bodyState} = 'withdrawn')`,
       ),
     )
     .get()
@@ -1190,6 +1201,23 @@ export function runHasRecordedCodeChanges(
   )
 }
 
+function isVisibleBatchAndMessage(
+  repo: ConversationRepositoryHost,
+  batch: { readonly bodyState: string; readonly messageId: string | null },
+): boolean {
+  if (batch.bodyState === 'withdrawn') return false
+  if (batch.messageId === null) return true
+  return Boolean(
+    repo.database
+      .select({ id: conversationMessages.id })
+      .from(conversationMessages)
+      .where(
+        and(eq(conversationMessages.id, batch.messageId), eq(conversationMessages.isVisible, true)),
+      )
+      .get(),
+  )
+}
+
 export function quotedSource(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -1212,7 +1240,11 @@ export function quotedSource(
     })
     .from(conversationMessages)
     .where(
-      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
+      and(
+        eq(conversationMessages.id, messageId),
+        eq(conversationMessages.sessionId, sessionId),
+        eq(conversationMessages.isVisible, true),
+      ),
     )
     .get()
   if (message && isConversationBackgroundReport(message))
@@ -1228,22 +1260,21 @@ export function quotedSource(
     }
   if (!message?.runId)
     throw new HandoffSourceUnavailableError('The frozen quoted Message is unavailable.')
-  const batch = inputBatchForMessage(repo, sessionId, messageId)
+  const batchRow = repo.database
+    .select()
+    .from(conversationInputBatches)
+    .where(
+      and(
+        eq(conversationInputBatches.sessionId, sessionId),
+        eq(conversationInputBatches.messageId, messageId),
+      ),
+    )
+    .get()
+  if (batchRow && !isVisibleBatchAndMessage(repo, batchRow)) {
+    throw new HandoffSourceUnavailableError('The frozen quoted Message is unavailable.')
+  }
   const documents: Array<{ key: string; source: CollaborationDocument }> = []
-  const inputBody =
-    message.role === 'user' && batch
-      ? repo.database
-          .select({ document: conversationInputBatches.bodyDocumentJson })
-          .from(conversationInputBatches)
-          .where(
-            and(
-              eq(conversationInputBatches.id, batch.id),
-              eq(conversationInputBatches.sessionId, sessionId),
-              eq(conversationInputBatches.messageId, messageId),
-            ),
-          )
-          .get()?.document
-      : undefined
+  const inputBody = message.role === 'user' && batchRow ? batchRow.bodyDocumentJson : undefined
   // User inputs are sealed by their Batch; response documents belong to assistant Messages.
   const body = inputBody
     ? collaborationDocumentSchema.parse(JSON.parse(inputBody))
@@ -1252,18 +1283,13 @@ export function quotedSource(
     repo.collaborationDocumentRow(sessionId, body)
     documents.push({ key: 'message', source: body })
   }
-  if (message.role === 'user' && batch) {
-    const saved = repo.database
-      .select()
-      .from(conversationInputBatches)
-      .where(eq(conversationInputBatches.id, batch.id))
-      .get()!
-    const declared = repo.userInformation(saved)
+  if (message.role === 'user' && batchRow) {
+    const declared = repo.userInformation(batchRow)
     if (declared) {
       repo.collaborationDocumentRow(sessionId, declared.document)
       documents.push({ key: 'user_information', source: declared.document })
     }
-  } else if (message.role === 'user' && !batch) {
+  } else if (message.role === 'user' && !batchRow) {
     const legacyCommentLimit = HANDOFF_PAGE_ITEMS * MAX_COMMENTS_PER_MESSAGE
     const legacyRows = repo.database
       .select()
@@ -1325,7 +1351,7 @@ export function quotedSource(
   return {
     sourceMessageId: messageId,
     sourceRevision: message.contentRevision,
-    batchId: batch?.id ?? null,
+    batchId: batchRow?.id ?? null,
     documentsJson: JSON.stringify(documents),
   }
 }
@@ -1374,6 +1400,8 @@ export function freezeRunSources(
       AND n.provisional_native_session_id=${context.nativeSessionId} AND n.stage='completed'
       AND n.native_work_state='settled' AND n.source_hash IS NOT NULL AND n.source_chunks_json IS NOT NULL
       AND n.through_sequence=${context.rebuiltThroughSequence ?? -1} AND m.sequence<=n.through_sequence
+      AND m.is_visible=1
+      AND (s.batch_id IS NULL OR NOT EXISTS (SELECT 1 FROM conversation_input_batches cb WHERE cb.id=s.batch_id AND cb.body_state='withdrawn'))
       ${workflow ? sql`AND NOT ${askOnlySource(repo, { runId: sql`m.run_id`, sourceMessageId: sql`m.source_message_id`, sessionId: sql`m.session_id`, role: sql`m.role` })}` : sql``}
       AND ((n.agent_id='codex' AND n.initialization_witness_json IS NOT NULL
           AND json_extract(n.initialization_witness_json,'$.kind')='codex_rollout_v1'
@@ -1654,6 +1682,7 @@ export function readWorkflowInputs(
         lte(conversationInputBatches.sequence, auth.inputSequence),
         gt(conversationInputBatches.sequence, offset),
         ne(conversationInputBatches.bodyState, 'withdrawn'),
+        sql`(${conversationInputBatches.messageId} IS NULL OR EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.id = ${conversationInputBatches.messageId} AND cm.is_visible = 1))`,
       ),
     )
     .orderBy(asc(conversationInputBatches.sequence))
@@ -1714,6 +1743,7 @@ export function readFrozenInputBatch(
     batch &&
     run &&
     batch.sessionId === run.sessionId &&
+    isVisibleBatchAndMessage(repo, batch) &&
     (batch.runId === runId ||
       (auth?.taskId === batch.taskId && batch.sequence <= auth.inputSequence) ||
       runHasBatchHandoff(repo, runId, batchId))

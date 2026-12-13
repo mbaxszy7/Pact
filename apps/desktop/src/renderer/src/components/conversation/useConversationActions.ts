@@ -6,13 +6,12 @@ import type {
   ConversationPage,
   ConversationQueueActionInput,
   ConversationSendInput,
+  ConversationStopInput,
   RevokeDelegationPolicyInput,
   RoleDelegationApprovalKind,
   RoleDelegationDecision,
-  RuntimeAgentId,
   SkillSelection,
   TerminalAttachmentSnapshot,
-  NativeContextRebuildInput,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -111,7 +110,6 @@ export function useConversationActions(host: ConversationActionsHost) {
   const currentOperations = sessionId ? composerState.operationsBySession[sessionId] : undefined
   const sending = Boolean(currentOperations?.sendingOperationId)
   const stopping = Boolean(currentOperations?.stoppingOperationId)
-  const checkingNativeTargetId = currentOperations?.nativeCheck?.runId
   const composerDraft = sessionId ? composerState.draftsBySession[sessionId] : undefined
   const composer = composerDraft?.text ?? ''
   const composerImages = composerDraft?.images ?? EMPTY_COMPOSER_IMAGES
@@ -964,33 +962,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }
 
-  const inspectNativeContext = async (runId: string, agentId: RuntimeAgentId): Promise<boolean> => {
-    if (!sessionId || checkingNativeTargetId) return false
-    const operationId = crypto.randomUUID()
-    composerStore.updateSessionOperations(sessionId, (current) => ({
-      ...current,
-      nativeCheck: { operationId, runId },
-    }))
-    try {
-      projection.cachePatch(
-        unwrapRpcResult(
-          await window.pact.retryConversationRun(runId, { intent: 'inspect', sessionId, agentId }),
-        ),
-      )
-      return true
-    } catch (error) {
-      if (error instanceof RpcError && error.code === 'NATIVE_CONTEXT_RECOVERY_REQUIRED')
-        return false
-      throw error
-    } finally {
-      composerStore.updateSessionOperations(sessionId, (current) =>
-        current.nativeCheck?.operationId === operationId
-          ? { ...current, nativeCheck: undefined }
-          : current,
-      )
-    }
-  }
-
   const undoWorkspaceChanges = async (changeSetId: string, path?: string): Promise<boolean> => {
     if (!sessionId) return false
     try {
@@ -1095,73 +1066,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     } catch {
       onErrorNotice(t('conversation.actions.policy_update_failed'))
       return false
-    }
-  }
-
-  const checkNativeContext = (agentId: RuntimeAgentId, runId?: string): Promise<boolean> => {
-    if (!sessionId) return Promise.resolve(false)
-    if (runId) return inspectNativeContext(runId, agentId)
-    const current = projection.getWindow()
-    const issue = current?.view.sessionIssues?.agents.find(
-      (entry) => entry.agentId === agentId && entry.action !== 'none',
-    )
-    const context =
-      (issue?.roleId
-        ? current?.view.nativeContexts.find(
-            (item) => item.agentId === agentId && item.roleId === issue.roleId,
-          )
-        : undefined) ??
-      current?.view.nativeContexts.find(
-        (item) =>
-          item.agentId === agentId && item.continuationState && item.continuationState !== 'ready',
-      ) ??
-      current?.view.nativeContexts.find((item) => item.agentId === agentId)
-    const matching = context
-      ? current?.view.runs.filter(
-          (item) =>
-            item.agentId === agentId &&
-            item.controlDisposition !== 'abandoned' &&
-            item.nativeSessionId === context.nativeSessionId &&
-            item.bindingGeneration === context.bindingGeneration,
-        )
-      : undefined
-    const run = matching?.find((item) => item.id === context?.lastRunId) ?? matching?.at(-1)
-    return inspectNativeContext(run?.id ?? sessionId, agentId)
-  }
-
-  const checkQueuedDelivery = async (): Promise<boolean> => {
-    const entry = projection.getWindow()?.view.queue?.input
-    if (!entry?.delivery || entry.recipient === 'all') return false
-    try {
-      const checked = await inspectNativeContext(entry.delivery.runId, entry.recipient)
-      if (!checked || projection.getWindow()?.view.queue?.input?.id === entry.id) {
-        onNotice(t('conversation.actions.delivery_unconfirmed'))
-        return false
-      }
-      return true
-    } catch (error) {
-      onNotice(
-        error instanceof Error ? error.message : t('conversation.actions.delivery_check_failed'),
-      )
-      return false
-    }
-  }
-
-  const rebuildNativeContext = async (
-    agentId: RuntimeAgentId,
-    options?: Omit<NativeContextRebuildInput, 'sessionId' | 'agentId'>,
-  ): Promise<boolean> => {
-    if (!sessionId) return false
-    try {
-      const result = await window.pact.rebuildNativeContext({ sessionId, agentId, ...options })
-      if (!result.ok && result.error.code === 'NATIVE_CONTEXT_RECOVERY_REQUIRED') return false
-      const patch = unwrapRpcResult(result)
-      projection.cachePatch(patch)
-      return true
-    } catch (error) {
-      throw error instanceof Error
-        ? error
-        : new Error(t('conversation.actions.rebuild_not_delivered'))
     }
   }
 
@@ -1487,15 +1391,26 @@ export function useConversationActions(host: ConversationActionsHost) {
         !recovery.draftEligibility.canRestore
       )
         return false
-      const context =
-        current.view.nativeContexts.find(
-          (item) =>
-            item.agentId === recovery.agentId &&
-            item.bindingGeneration === recovery.bindingGeneration,
-        ) ?? current.view.nativeContexts.find((item) => item.agentId === recovery.agentId)
+      const context = recovery.roleId
+        ? (current.view.nativeContexts.find(
+            (item) =>
+              item.roleId === recovery.roleId &&
+              item.agentId === recovery.agentId &&
+              item.bindingGeneration === recovery.bindingGeneration,
+          ) ??
+          current.view.nativeContexts.find(
+            (item) => item.roleId === recovery.roleId && item.agentId === recovery.agentId,
+          ))
+        : (current.view.nativeContexts.find(
+            (item) =>
+              item.agentId === recovery.agentId &&
+              item.bindingGeneration === recovery.bindingGeneration,
+          ) ?? current.view.nativeContexts.find((item) => item.agentId === recovery.agentId))
+      const unboundInitialReady = !context && recovery.bindingGeneration === 1
       if (
-        context?.bindingGeneration !== recovery.bindingGeneration ||
-        context.continuationState !== 'ready'
+        !unboundInitialReady &&
+        (context?.bindingGeneration !== recovery.bindingGeneration ||
+          context.continuationState !== 'ready')
       )
         return false
       if (automatic) returnAttempt.current = attempt
@@ -1627,11 +1542,10 @@ export function useConversationActions(host: ConversationActionsHost) {
         if (!preparedDraft) return false
         const patch = unwrapRpcResult(
           await bounded(
-            window.pact.rebuildNativeContext({
+            window.pact.resolveReturnedInput({
               sessionId,
-              agentId: recovery.agentId,
-              intent: 'claim_input',
-              expectedRebuildId: recovery.operationId,
+              operationId: recovery.operationId,
+              action: 'claim',
               expectedGeneration: recovery.bindingGeneration,
               expectedCommentsRevision: current.view.commentsRevision,
             }),
@@ -1731,11 +1645,10 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       projection.cachePatch(
         unwrapRpcResult(
-          await window.pact.rebuildNativeContext({
+          await window.pact.resolveReturnedInput({
             sessionId,
-            agentId: recovery.agentId,
-            intent: 'discard_input',
-            expectedRebuildId: recovery.operationId,
+            operationId: recovery.operationId,
+            action: 'discard',
           }),
         ),
       )
@@ -1750,6 +1663,7 @@ export function useConversationActions(host: ConversationActionsHost) {
 
   const stop = async (
     background?: import('@pact/contracts').BackgroundStopTarget,
+    dispatchQueuedInput?: ConversationStopInput['dispatchQueuedInput'],
   ): Promise<boolean> => {
     if (!sessionId || stopping) return false
     const preparing =
@@ -1769,6 +1683,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       const result = await window.pact.stopConversation({
         sessionId,
         ...(background ? { background } : {}),
+        ...(dispatchQueuedInput ? { dispatchQueuedInput } : {}),
       })
       if (!result.ok) {
         composerStore.updateSessionOperations(sessionId, (current) => ({
@@ -1821,9 +1736,6 @@ export function useConversationActions(host: ConversationActionsHost) {
     respondNativeInput,
     respondRoleDelegation,
     revokeDelegationPolicy,
-    checkNativeContext,
-    checkQueuedDelivery,
-    rebuildNativeContext,
     performQueueAction,
     returnQueuedInputToComposer,
     restoreReturnedInput,

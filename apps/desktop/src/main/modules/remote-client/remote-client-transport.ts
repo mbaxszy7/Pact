@@ -75,7 +75,6 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
 
 export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'conversation.send.request',
-  'conversation.retry.request',
   'session.create.request',
   'session.fork.request',
   'session-creation.prepare.request',
@@ -116,7 +115,7 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'conversation.input.request',
   'conversation.image.write.request',
   'conversation.stop.request',
-  'conversation.retry.request',
+  'conversation.returned-input.request',
   'conversation.breaker.respond.request',
   'conversation.queue.steer.request',
   'conversation.queue.return.request',
@@ -130,7 +129,6 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'native-permission.respond.request',
   'native-input.respond.request',
   'native-input.opened.request',
-  'native-context.rebuild.request',
   'comment-draft.save.request',
   'comment-draft.remove.request',
   'side-chat.create.request',

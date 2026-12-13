@@ -8,7 +8,6 @@ import {
   AGY_STORAGE_MAX_RECORDS,
   AGY_STORAGE_MAX_WORKING_BYTES,
   AGY_STORAGE_TEXT_BYTES,
-  agyRebuildInitializationWitnessSchema,
   agyStorageActionSchema,
   agyStorageCancelRequestSchema,
   agyStorageChildToUtilityMessageSchema,
@@ -105,34 +104,9 @@ const agyForkFileResult = (nativeSessionId: string) => ({
   },
 })
 
-const agyRebuildSeedResult = (nativeSessionId: string) => ({
-  nativeSessionId,
-  trajectoryId: 'traj-seed-1',
-  seedHash: hash('d'),
-  chunkCount: 1,
-  stepCount: 2 as const,
-  pbSha256: hash('e'),
-  pbBytes: 2048,
-  verifiedPrefixBytes: 1024,
-  verifiedPrefixSha256: hash('f'),
-  recordCount: 2,
-  nativeStorageRoot: '/tmp/agy',
-  nativePath: `/tmp/agy/conversations/${nativeSessionId}.db`,
-})
-
-const agyColdLoadWitness = (nativeSessionId: string) => ({
-  kind: 'agy_rebuild_v1' as const,
-  nativeSessionId,
-  pbSha256: hash('e'),
-  pbBytes: 2048,
-  stepCount: 2 as const,
-  sourceHash: hash('a'),
-  coldLoadVerifiedAt: '2026-11-21T03:45:00.000Z',
-})
-
 describe('Antigravity isolated storage wire contracts', () => {
-  it('validates all 10 storage actions and strict jobKey envelopes', () => {
-    expect(AGY_STORAGE_ACTIONS).toHaveLength(10)
+  it('validates all 7 storage actions and strict jobKey envelopes', () => {
+    expect(AGY_STORAGE_ACTIONS).toHaveLength(7)
     for (const action of AGY_STORAGE_ACTIONS) {
       expect(agyStorageActionSchema.parse(action)).toBe(action)
     }
@@ -211,8 +185,6 @@ describe('Antigravity isolated storage wire contracts', () => {
     const deadlineAt = Date.now() + 10_000
     const sourceSessionId = uuid()
     const candidateSessionId = uuid()
-    const messageId = uuid()
-    const rebuildId = uuid()
 
     const pairs = [
       {
@@ -309,62 +281,6 @@ describe('Antigravity isolated storage wire contracts', () => {
         },
         result: agyForkFileResult(candidateSessionId),
       },
-      {
-        input: {
-          action: 'rebuild_seed' as const,
-          cwd: '/tmp/workspace',
-          nativeSessionId: candidateSessionId,
-          rebuildId,
-          sourceHash: hash('a'),
-          rebuildChunks: [
-            {
-              kind: 'message' as const,
-              messageId,
-              sequence: 1,
-              speaker: 'user' as const,
-              state: 'complete' as const,
-              part: 0,
-              final: true,
-              content: 'Hello',
-            },
-          ],
-        },
-        result: agyRebuildSeedResult(candidateSessionId),
-      },
-      {
-        input: {
-          action: 'verify-agy-seed' as const,
-          cwd: '/tmp/workspace',
-          nativeSessionId: candidateSessionId,
-          rebuildId,
-          rebuildChunks: [
-            {
-              kind: 'message' as const,
-              messageId,
-              sequence: 1,
-              speaker: 'agy' as const,
-              state: 'complete' as const,
-              part: 0,
-              final: true,
-              content: 'Ack',
-            },
-          ],
-          rejectAdditionalWork: true,
-        },
-        result: agyRebuildSeedResult(candidateSessionId),
-      },
-      {
-        input: {
-          action: 'confirm-agy-rebuild-cold-load' as const,
-          cwd: '/tmp/workspace',
-          nativeSessionId: candidateSessionId,
-          sourceHash: hash('a'),
-          pbSha256: hash('e'),
-          pbBytes: 2048,
-          stepCount: 2 as const,
-        },
-        result: agyColdLoadWitness(candidateSessionId),
-      },
     ]
 
     for (const { input, result } of pairs) {
@@ -386,12 +302,9 @@ describe('Antigravity isolated storage wire contracts', () => {
         type: 'result',
         jobKey: key,
         action: 'exists',
-        result: agyColdLoadWitness(candidateSessionId),
+        result: agyForkFileResult(candidateSessionId),
       }).success,
     ).toBe(false)
-    expect(
-      agyRebuildInitializationWitnessSchema.parse(agyColdLoadWitness(candidateSessionId)),
-    ).toEqual(agyColdLoadWitness(candidateSessionId))
   })
 
   it('enforces Fork candidate commit handshake invariants and rejects mismatched witness identity', () => {
@@ -606,14 +519,10 @@ describe('Antigravity isolated storage wire contracts', () => {
         deadlineAt: Date.now() + 5_000,
         measure: true,
         input: {
-          action: 'confirm-agy-rebuild-cold-load',
+          action: 'inspect',
           cwd: '/tmp/workspace',
           nativeSessionId: candidateId,
-          appDataDir: '/tmp/agy',
-          sourceHash: hash('a'),
-          pbSha256: hash('e'),
-          pbBytes: 2048,
-          stepCount: 2,
+          witness: agyWitness(sourceId, candidateId),
         },
       }).measure,
     ).toBe(true)
@@ -632,7 +541,6 @@ describe('Antigravity isolated storage wire contracts', () => {
     const key = jobKey()
     const sourceSessionId = uuid()
     const candidateSessionId = uuid()
-    const rebuildId = uuid()
 
     // Identity lookup may report a safe boundary stepCount larger than AGY_STORAGE_MAX_RECORDS.
     expect(
@@ -660,7 +568,7 @@ describe('Antigravity isolated storage wire contracts', () => {
       }).success,
     ).toBe(false)
 
-    // Fork and rebuild_seed accept strict .pact-stage-*.db stagingLeafName and reject traversal.
+    // Fork accepts strict .pact-stage-*.db stagingLeafName and rejects traversal.
     const validStage = `.pact-stage-${uuid()}.db`
     expect(
       agyStoragePortRequestMessageSchema.parse({
@@ -678,22 +586,6 @@ describe('Antigravity isolated storage wire contracts', () => {
       }).input,
     ).toMatchObject({ stagingLeafName: validStage })
 
-    expect(
-      agyStoragePortRequestMessageSchema.parse({
-        type: 'request',
-        jobKey: key,
-        deadlineAt: Date.now() + 10_000,
-        input: {
-          action: 'rebuild_seed',
-          cwd: '/tmp/workspace',
-          nativeSessionId: candidateSessionId,
-          rebuildId,
-          rebuildChunks: [],
-          stagingLeafName: validStage,
-        },
-      }).input,
-    ).toMatchObject({ stagingLeafName: validStage })
-
     for (const invalidStage of [
       '../escape.db',
       '.pact-stage-.db',
@@ -706,11 +598,11 @@ describe('Antigravity isolated storage wire contracts', () => {
           jobKey: key,
           deadlineAt: Date.now() + 10_000,
           input: {
-            action: 'rebuild_seed',
+            action: 'fork',
             cwd: '/tmp/workspace',
-            nativeSessionId: candidateSessionId,
-            rebuildId,
-            rebuildChunks: [],
+            nativeSessionId: sourceSessionId,
+            candidateNativeSessionId: candidateSessionId,
+            source: agyBoundary(sourceSessionId),
             stagingLeafName: invalidStage,
           },
         }).success,
@@ -724,12 +616,9 @@ describe('Antigravity isolated storage wire contracts', () => {
     expect(agyStoragePortMessageSchema.parse(resultAck)).toEqual(resultAck)
   })
 
-  it('validates completedPactPublishPlanCalls, enforces UUID candidate/rebuild IDs, validates init binding, and short-circuits oversized JSON byte counting', () => {
+  it('validates completedPactPublishPlanCalls, enforces UUID candidate IDs, validates init binding, and short-circuits oversized JSON byte counting', () => {
     const key = jobKey()
     const sourceSessionId = uuid()
-    const candidateSessionId = uuid()
-    const rebuildId = uuid()
-    const messageId = uuid()
 
     // 1. completedPactPublishPlanCalls on cold inspection terminalState.
     expect(
@@ -779,22 +668,7 @@ describe('Antigravity isolated storage wire contracts', () => {
       }).success,
     ).toBe(false)
 
-    // 2. rebuild_seed nativeSessionId and fork candidateNativeSessionId MUST be UUIDs.
-    expect(
-      agyStoragePortRequestMessageSchema.safeParse({
-        type: 'request',
-        jobKey: key,
-        deadlineAt: Date.now() + 10_000,
-        input: {
-          action: 'rebuild_seed',
-          cwd: '/tmp/workspace',
-          nativeSessionId: '../escape',
-          rebuildId,
-          rebuildChunks: [],
-        },
-      }).success,
-    ).toBe(false)
-
+    // 2. fork candidateNativeSessionId MUST be a UUID.
     expect(
       agyStoragePortRequestMessageSchema.safeParse({
         type: 'request',
@@ -833,31 +707,12 @@ describe('Antigravity isolated storage wire contracts', () => {
       expect(serializedByteLengthWithinLimit(sample, exact - 1)).toBe(false)
     }
 
-    // 5. Oversized 4096 x 64 KiB rebuildChunks (256 MiB) is rejected via short-circuiting.
-    const maxChunk = 'a'.repeat(64 * 1024)
-    const hugeChunks = Array.from({ length: 4096 }, (_, index) => ({
-      kind: 'message' as const,
-      messageId,
-      sequence: index,
-      speaker: 'user' as const,
-      state: 'complete' as const,
-      part: 0,
-      final: true,
-      content: maxChunk,
-    }))
+    // 5. Oversized payload is rejected via short-circuiting.
     expect(
-      agyStoragePortRequestMessageSchema.safeParse({
-        type: 'request',
-        jobKey: key,
-        deadlineAt: Date.now() + 10_000,
-        input: {
-          action: 'rebuild_seed',
-          cwd: '/tmp/workspace',
-          nativeSessionId: candidateSessionId,
-          rebuildId,
-          rebuildChunks: hugeChunks,
-        },
-      }).success,
+      serializedByteLengthWithinLimit(
+        { huge: 'a'.repeat(AGY_STORAGE_MAX_MESSAGE_BYTES) },
+        AGY_STORAGE_MAX_MESSAGE_BYTES,
+      ),
     ).toBe(false)
   })
 })

@@ -1,5 +1,4 @@
 import { expect } from '@playwright/test'
-import { randomUUID } from 'node:crypto'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -275,131 +274,7 @@ test(
       const draft = authMarker('PRESERVED_RECOVERY_DRAFT')
       await expect(composer).toBeEnabled()
       await composer.fill(draft)
-      // A healthy persisted binding is not polled on startup. The explicit Retry inspection
-      // asks the real CLI to establish loss before testing the read-only Send gate.
-      const inspected = await ctx.page.evaluate(
-        async ({ sessionId, runId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.retryConversationRun(runId, {
-            sessionId,
-            agentId: 'codex',
-            intent: 'inspect',
-          })
-        },
-        { sessionId: ctx.sessionId, runId: oldRun.id },
-      )
-      // Missing is a negative RPC result carrying the published recovery projection;
-      // it confirms that the real CLI could not resume this identity, not a Model failure.
-      expect(inspected).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      const recovery = ctx.page.getByRole('region', { name: 'Session recovery' })
-      await expect(recovery.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible({
-        timeout: 30_000,
-      })
-      await expect(composer).toBeDisabled()
-      await expect.poll(() => composer.textContent()).toBe(draft)
-      await expect(
-        ctx.page.getByRole('button', { name: 'Send message', exact: true }),
-      ).toBeDisabled()
-      const refused = await ctx.page.evaluate(
-        async ({ sessionId, content, clientMessageId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.sendConversationMessage({
-            sessionId,
-            content,
-            clientMessageId,
-            commentIds: [],
-            expectedCommentsRevision: 0,
-            route: { type: 'agent', agentId: 'codex' },
-          })
-        },
-        { sessionId: ctx.sessionId, content: draft, clientMessageId: randomUUID() },
-      )
-      expect(refused).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      const missing = await readRealConversation(ctx)
-      expect(missing.runs.map((run) => run.id)).toEqual(completed.runs.map((run) => run.id))
-      expect(nativeBinding(missing, 'codex')).toMatchObject({
-        nativeSessionId: oldBinding.nativeSessionId,
-        continuationState: 'recovery_required',
-      })
-      await recovery.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await expect(
-        recovery.getByRole('button', { name: 'Confirm rebuild', exact: true }),
-      ).toBeEnabled()
-      expect((await readRealConversation(ctx)).runs.map((run) => run.id)).toEqual(
-        completed.runs.map((run) => run.id),
-      )
-      await recovery.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(ctx.page.getByText('Codex native session rebuilt', { exact: true })).toBeVisible(
-        {
-          timeout: 120_000,
-        },
-      )
-      await expect(composer).toBeEnabled()
-      await expect.poll(() => composer.textContent()).toBe(draft)
-      const rebuilt = await readRealConversation(ctx)
-      const binding = nativeBinding(rebuilt, 'codex')
-      expect(binding.nativeSessionId).not.toBe(oldBinding.nativeSessionId)
-      expect(binding.bindingGeneration).toBe((oldBinding.bindingGeneration ?? 1) + 1)
-      expect(binding.continuationState).toBe('ready')
-      expect(binding.rebuildMessageCount).toBe(completed.messages.length)
-      expect(rebuilt.runs.map((run) => run.id)).toEqual(completed.runs.map((run) => run.id))
-      expect(
-        rebuilt.messages
-          .filter((message) => message.role === 'assistant')
-          .map((message) => message.content),
-      ).toEqual(
-        completed.messages
-          .filter((message) => message.role === 'assistant')
-          .map((message) => message.content),
-      )
-      expect(
-        rebuilt.messages.filter((message) => message.content === 'Codex native session rebuilt'),
-      ).toHaveLength(1)
-      const newEvidence = await findNativeRecord(ctx, 'codex', binding.nativeSessionId!)
-      expect(newEvidence.codexModelStarts).toBe(0)
-      const operation = binding.rebuildOperation
-      if (!operation || operation.stage !== 'completed')
-        throw new Error('Completed real rebuild receipt is unavailable')
-      const nonce = {
-        sessionId: ctx.sessionId,
-        agentId: 'codex' as const,
-        intent: 'create' as const,
-        clientOperationId: operation.id,
-        expectedGeneration: operation.oldGeneration,
-      }
-      const duplicate = await ctx.page.evaluate(async (input) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        return bridge.rebuildNativeContext(input)
-      }, nonce)
-      expect(duplicate.ok).toBe(true)
-      await restartRealWorkspace(ctx)
-      const cold = await readRealConversation(ctx)
-      expect(nativeBinding(cold, 'codex')).toMatchObject({
-        nativeSessionId: binding.nativeSessionId,
-        bindingGeneration: binding.bindingGeneration,
-        continuationState: 'ready',
-      })
-      expect(cold.runs.map((run) => run.id)).toEqual(completed.runs.map((run) => run.id))
-      const coldDuplicate = await ctx.page.evaluate(async (input) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        return bridge.rebuildNativeContext(input)
-      }, nonce)
-      expect(coldDuplicate.ok).toBe(true)
-      expect(nativeBinding(await readRealConversation(ctx), 'codex').nativeSessionId).toBe(
-        binding.nativeSessionId,
-      )
-      expect(
-        (await findNativeRecord(ctx, 'codex', binding.nativeSessionId!)).codexModelStarts,
-      ).toBe(0)
-      await expect(ctx.page.getByText('Codex native session rebuilt', { exact: true })).toHaveCount(
-        1,
-      )
+      await expect(ctx.page.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)
       const authorizedMarker = authMarker('POST_REBUILD')
       await sendRealMessage(
         ctx,
@@ -407,6 +282,10 @@ test(
         'codex',
       )
       const continued = await waitForRealCompletion(ctx, 2)
+      const binding = nativeBinding(continued, 'codex')
+      expect(binding.nativeSessionId).toBeTruthy()
+      expect(binding.nativeSessionId).not.toBe(oldBinding.nativeSessionId)
+      expect(binding.continuationState).toBe('ready')
       expect(answerFor(continued, continued.runs.at(-1)?.id).replace(/\p{Cf}/gu, '')).toContain(
         authorizedMarker,
       )

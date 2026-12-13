@@ -164,9 +164,6 @@ async function createConversationFixture(options?: {
     id: 'claude',
     executorId: 'fake-claude',
     probe: async () => ({ id: 'claude', available: true, version: '1.0.0' }),
-    rebuildNativeContext: async () => {
-      throw new Error('Not used in test.')
-    },
     async *run(runInput) {
       sentEnvelopes.push(runInput.promptEnvelope)
       const nativeSessionId = runInput.nativeSessionId ?? 'native-claude-term'

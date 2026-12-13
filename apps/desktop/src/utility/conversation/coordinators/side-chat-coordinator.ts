@@ -97,13 +97,28 @@ export class SideChatCoordinator {
         'Respond to the pending native permission or question in this side chat first.',
       )
     }
+    const parentLiveBackground = Boolean(
+      this.core.gate.activeBackgroundOwner(parentSessionId, { includeEndingForeground: true }),
+    )
+    const parentFinalizing = Boolean(
+      this.core.executor.finalizingWorkspaceRunForSession(parentSessionId),
+    )
     if (
-      this.core.conversations.nativeRecoveryBlocksInput(sideChatId) ||
-      this.core.conversations.nativeRecoveryBlocksInput(parentSessionId)
+      this.core.conversations.nativeRecoveryBlocksInput(sideChatId, {
+        allowUnconfirmedHistory: true,
+      }) ||
+      this.core.conversations.nativeRecoveryBlocksInput(parentSessionId, {
+        allowUnconfirmedHistory: true,
+        allowLiveBackgroundQueue: parentLiveBackground,
+      })
     ) {
       return this.core.nativeRecoveryRequired()
     }
-    if (this.core.gate.hasBlockingBackgroundWork(parentSessionId)) {
+    if (
+      !parentLiveBackground &&
+      !parentFinalizing &&
+      this.core.gate.hasBlockingBackgroundWork(parentSessionId)
+    ) {
       throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
     }
     return undefined
@@ -127,18 +142,22 @@ export class SideChatCoordinator {
         input.origin === 'btw' &&
         !this.core.conversations.readCreateSideChatReceipt(input.operationId)
       ) {
-        const issues = this.core.gate.sessionIssues(
-          input.parentSessionId,
-          this.core.conversations.nativeContexts(input.parentSessionId),
-        )
-        if (issues.inputGate === 'read_only') {
+        if (this.core.conversations.forkOperation(input.parentSessionId)?.ready === false) {
           throw new RunOperationConflictError(
             'Finish or recover the active Fork before running /btw.',
           )
         }
-        if (this.core.conversations.nativeRecoveryBlocksInput(input.parentSessionId)) {
+        if (
+          this.core.conversations.nativeRecoveryBlocksInput(input.parentSessionId, {
+            allowUnconfirmedHistory: true,
+          })
+        ) {
           return this.core.nativeRecoveryRequired()
         }
+        const issues = this.core.gate.sessionIssues(
+          input.parentSessionId,
+          this.core.conversations.nativeContexts(input.parentSessionId),
+        )
         if (issues.inputGate === 'send_blocked') {
           throw new RunOperationConflictError(
             'Resolve the pending Session issue before running /btw.',
@@ -276,6 +295,7 @@ export class SideChatCoordinator {
     }
     const skillController = new AbortController()
     let skillTimeout: ReturnType<typeof setTimeout> | undefined
+    let releaseParentStopWatch: (() => void) | undefined
     try {
       if (this.core.disposed) return this.core.shuttingDown()
       if (input.inputId) {
@@ -360,10 +380,31 @@ export class SideChatCoordinator {
       }
       const prefix = parseComposerCommandPrefix(stripped.content, stripped.skills)
 
+      const parentStopWatch = this.core.beginStopEpochWatch(parentSessionId)
+      releaseParentStopWatch = parentStopWatch.release
+      const parentInitialActive = this.core.activeExecutions.get(parentSessionId)?.run
+      const parentInitialBg = this.core.gate.activeBackgroundOwner(parentSessionId, {
+        includeEndingForeground: true,
+      })
+      const parentInitialFinalizing =
+        this.core.executor.finalizingWorkspaceRunForSession(parentSessionId)
+      const parentInitialWaitContext = {
+        anchorRunId:
+          parentInitialActive?.id ?? parentInitialBg?.run.id ?? parentInitialFinalizing?.id,
+        stopEpoch: parentStopWatch.epoch,
+        stopObserved:
+          Boolean(parentInitialBg?.stopping) ||
+          this.core.activeExecutions
+            .forSession(parentSessionId)
+            .some((entry) => entry.cancelledByUser),
+      }
       const parentSavedTask = this.core.conversations.collaboration(parentSessionId)
       const parentTask = parentSavedTask?.status === 'complete' ? undefined : parentSavedTask
       const parentWaitingForWork =
-        parentTask?.status === 'running' || this.core.gate.hasSessionOperation(parentSessionId)
+        parentTask?.status === 'running' ||
+        this.core.gate.hasSessionOperation(parentSessionId) ||
+        Boolean(parentInitialBg) ||
+        Boolean(parentInitialFinalizing)
       if (
         input.userInformation &&
         (parentTask ||
@@ -390,20 +431,20 @@ export class SideChatCoordinator {
           'One message is already queued on the parent Session. Your draft was preserved.',
         )
       }
-      if (this.core.conversations.nativeRecoveryBlocksInput(parentSessionId)) {
-        return this.core.nativeRecoveryRequired()
-      }
-      if (this.core.gate.hasBlockingBackgroundWork(parentSessionId)) {
-        throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
-      }
-
       if (parentTask || parentWaitingForWork) {
         const parentPatch = this.core.conversations.metadataPatch(parentSessionId)
-        if (!parentTask && !parentPatch.queue?.enabled) {
+        if (
+          !parentTask &&
+          !parentInitialBg &&
+          !parentInitialFinalizing &&
+          !parentPatch.queue?.enabled
+        ) {
           throw new RunOperationConflictError('The queue is disabled. Your draft was preserved.')
         }
         const anchor =
           this.core.activeExecutions.get(parentSessionId)?.run ??
+          parentInitialBg?.run ??
+          parentInitialFinalizing ??
           (parentTask ? this.core.conversations.findRun(parentTask.runId) : undefined) ??
           AGENTS.map((agentId) => this.core.conversations.latestAgentRun(parentSessionId, agentId))
             .filter((run): run is AgentRun => Boolean(run))
@@ -430,6 +471,7 @@ export class SideChatCoordinator {
         ) {
           return this.core.capacityFailure()
         }
+        this.core.recovery.preemptSilentNativeChecksForCapacity()
         if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) {
           return this.core.capacityFailure()
         }
@@ -493,6 +535,7 @@ export class SideChatCoordinator {
       const sent = await this.core.sendAndSteer.sendWithOptions(sendInput, ownerKey, {
         originSideChat: prepared.originSideChat,
         syncMainOperationId: input.operationId,
+        initialWaitContext: parentInitialWaitContext,
       })
       if (!sent.ok) {
         const finalized = this.core.conversations.readSyncSideChatReceipt(input.operationId)
@@ -544,6 +587,7 @@ export class SideChatCoordinator {
       return this.core.sendFailure(error)
     } finally {
       if (skillTimeout) clearTimeout(skillTimeout)
+      releaseParentStopWatch?.()
       releaseSealedInput()
       releaseClonedImages?.()
       releaseSourceImages?.()

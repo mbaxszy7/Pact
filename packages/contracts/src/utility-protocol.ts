@@ -62,9 +62,8 @@ import {
   conversationInputWriteSchema,
   conversationInputStateSchema,
   conversationSendInputSchema,
-  conversationRetryInputSchema,
+  conversationReturnedInputActionSchema,
   conversationStopInputSchema,
-  nativeContextRebuildInputSchema,
   projectFileReadInputSchema,
   projectFileSchema,
   projectImageReadInputSchema,
@@ -107,9 +106,8 @@ import {
   type ConversationInputWrite,
   type ConversationInputState,
   type ConversationSendInput,
-  type ConversationRetryInput,
+  type ConversationReturnedInputActionInput,
   type ConversationStopInput,
-  type NativeContextRebuildInput,
   type ProjectFileReadInput,
   type ProjectFile,
   type ProjectImageReadInput,
@@ -919,9 +917,9 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: resolveLeadHandoffProposalInputSchema,
   }),
   z.object({
-    type: z.literal('conversation.retry.request'),
+    type: z.literal('conversation.returned-input.request'),
     requestId: z.string().uuid(),
-    input: conversationRetryInputSchema,
+    input: conversationReturnedInputActionSchema,
   }),
   z.object({
     type: z.literal('native-permission.respond.request'),
@@ -947,11 +945,6 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('conversation.stop.request'),
     requestId: z.string().uuid(),
     input: conversationStopInputSchema,
-  }),
-  z.object({
-    type: z.literal('native-context.rebuild.request'),
-    requestId: z.string().uuid(),
-    input: nativeContextRebuildInputSchema,
   }),
   z.object({
     type: z.literal('project-file.read.request'),
@@ -2001,12 +1994,10 @@ export interface DesktopBridge {
     sessionId: string,
     commentId: string,
   ): Promise<RpcResult<CommentSourceResolution>>
-  retryConversationRun(
-    runId: string,
-    options?: Omit<ConversationRetryInput, 'runId'>,
-  ): Promise<RpcResult<ConversationPatch>>
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>>
-  rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>>
+  resolveReturnedInput(
+    input: ConversationReturnedInputActionInput,
+  ): Promise<RpcResult<ConversationPatch>>
   onConversationChanged(listener: (patch: ConversationPatch) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
   readProjectImage?(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>

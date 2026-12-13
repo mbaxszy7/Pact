@@ -26,7 +26,7 @@ import {
   conversationPatchSchema,
   runtimePreparationInvalidatedEventSchema,
   sessionCatalogPushEventSchema,
-  conversationRetryInputSchema,
+  conversationReturnedInputActionSchema,
   conversationSendInputSchema,
   conversationInputWriteSchema,
   CONVERSATION_INPUT_WRITE_BYTES,
@@ -38,7 +38,6 @@ import {
   discardEmptySideChatInputSchema,
   listSideChatsInputSchema,
   loopBreakerActionInputSchema,
-  nativeContextRebuildInputSchema,
   readSideChatReceiptInputSchema,
   sessionForkInputSchema,
   sessionUsageGetInputSchema,
@@ -497,19 +496,6 @@ export function registerConversationIpcHandlers(
       : { ok: false, error: { code: 'VALIDATION', message: 'Choose a current Session queue.' } }
   })
 
-  ipcMain.handle(IPC_CHANNELS.conversationRetry, (event, runIdInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = conversationRetryInputSchema.safeParse(
-      typeof runIdInput === 'string' ? { runId: runIdInput } : runIdInput,
-    )
-    return input.success
-      ? utilityClient.retryConversationRun(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a valid Run to retry.' },
-        })
-  })
-
   ipcMain.handle(IPC_CHANNELS.conversationStop, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = conversationStopInputSchema.safeParse(rawInput)
@@ -521,14 +507,14 @@ export function registerConversationIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.nativeContextRebuild, (event, rawInput: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.conversationReturnedInput, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = nativeContextRebuildInputSchema.safeParse(rawInput)
+    const input = conversationReturnedInputActionSchema.safeParse(rawInput)
     return input.success
-      ? utilityClient.rebuildNativeContext(input.data)
+      ? utilityClient.resolveReturnedInput(input.data)
       : Promise.resolve({
           ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a Native Session to rebuild.' },
+          error: { code: 'VALIDATION' as const, message: 'Choose a returned input action.' },
         })
   })
 
@@ -755,8 +741,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.resumeConversationQueue)
     ipcMain.removeHandler(IPC_CHANNELS.setConversationQueueEnabled)
     ipcMain.removeHandler(IPC_CHANNELS.conversationStop)
-    ipcMain.removeHandler(IPC_CHANNELS.conversationRetry)
-    ipcMain.removeHandler(IPC_CHANNELS.nativeContextRebuild)
+    ipcMain.removeHandler(IPC_CHANNELS.conversationReturnedInput)
     ipcMain.removeHandler(IPC_CHANNELS.commentDraftSave)
     ipcMain.removeHandler(IPC_CHANNELS.commentDraftRemove)
     ipcMain.removeHandler(IPC_CHANNELS.commentSourceResolve)

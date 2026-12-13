@@ -238,37 +238,6 @@ export class InteractionAndTitleCoordinator {
           ))
       )
     }
-    const operation = this.core.conversations.nativeRebuildOperation(pending.operationId)
-    if (operation) {
-      const adapter = this.core.adapters.get(`${pending.sessionId}:${pending.agentId}`)?.adapter
-      const rebuildRoleId =
-        pending.roleId ?? this.core.conversations.nativeRebuildOperationRoleId(pending.operationId)
-      const context = this.core.conversations.nativeContext(
-        pending.sessionId,
-        pending.agentId,
-        rebuildRoleId,
-      )
-      const rebuild = this.core.nativeRebuilds.get(pending.sessionId)
-      try {
-        this.core.conversations.verifyRebuildReceipt(
-          pending.operationId,
-          pending.sessionId,
-          pending.agentId,
-          undefined,
-          rebuildRoleId,
-        )
-      } catch {
-        return false
-      }
-      return (
-        !['completed', 'failed', 'superseded'].includes(operation.stage) &&
-        (context?.bindingGeneration ?? 1) === operation.oldGeneration &&
-        pending.bindingGeneration === operation.oldGeneration + 1 &&
-        Boolean(adapter && this.core.adapterOwnsExecutor(adapter, pending.executorId)) &&
-        (rebuild?.rebuildId === pending.operationId ||
-          adapter?.hasActiveBackgroundWork?.(pending.operationId) === true)
-      )
-    }
     const run = this.core.conversations.findRun(pending.operationId)
     const effectiveRoleId = pending.roleId ?? run?.roleId
     const isEphemeralCold = (pending.rolePersistence ?? run?.rolePersistence) === 'ephemeral_cold'
@@ -738,10 +707,18 @@ export class InteractionAndTitleCoordinator {
       if (!session || session.status === 'archived') {
         return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
       }
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+        })
+      )
         return this.core.nativeRecoveryRequired()
       if (input.mode === 'create') await this.validateCommentAnchor(input.sessionId, input.anchor)
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+        })
+      )
         return this.core.nativeRecoveryRequired()
       if (this.core.disposed) return this.core.shuttingDown()
       const patch = this.core.conversations.saveCommentDraft(input)
@@ -765,7 +742,11 @@ export class InteractionAndTitleCoordinator {
 
   removeCommentDraft(input: CommentDraftRemoveInput): RpcResult<ConversationPatch> {
     try {
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+        })
+      )
         return this.core.nativeRecoveryRequired()
       const patch = this.core.conversations.removeCommentDraft(input)
       this.core.publish(patch)

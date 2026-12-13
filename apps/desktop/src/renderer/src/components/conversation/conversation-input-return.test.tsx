@@ -63,25 +63,20 @@ async function mountRecovery(
     ok: true,
     value: fixture.repo.readPage(input),
   }))
-  const rebuildNativeContext = vi.fn<DesktopBridge['rebuildNativeContext']>(async (input) => {
-    if (input.intent === 'claim_input')
+  const resolveReturnedInput = vi.fn<DesktopBridge['resolveReturnedInput']>(async (input) => {
+    if (input.action === 'claim')
       return {
         ok: true,
         value: fixture.repo.claimReturnedInput(
           input.sessionId,
-          input.expectedRebuildId!,
+          input.operationId,
           input.expectedGeneration!,
           input.expectedCommentsRevision!,
         ),
       }
-    if (input.intent === 'discard_input')
-      return {
-        ok: true,
-        value: fixture.repo.discardReturnedInput(input.sessionId, input.expectedRebuildId!),
-      }
     return {
       ok: true,
-      value: (await fixture.rebuild({ onPatch: (patch) => listener?.(patch) })).patch,
+      value: fixture.repo.discardReturnedInput(input.sessionId, input.operationId),
     }
   })
   const sendConversationMessage = vi.fn<DesktopBridge['sendConversationMessage']>(async (input) => {
@@ -96,7 +91,7 @@ async function mountRecovery(
   })
   const bridge = {
     getConversation,
-    rebuildNativeContext,
+    resolveReturnedInput,
     sendConversationMessage,
     writeConversationInput: vi.fn<DesktopBridge['writeConversationInput']>(async (input) => ({
       ok: true,
@@ -134,7 +129,8 @@ async function mountRecovery(
   })
   const rebuild = async () => {
     await act(async () => {
-      expect(await hook.result.current.rebuildNativeContext(fixture.agentId)).toBe(true)
+      const completed = await fixture.rebuild({ onPatch: (patch) => listener?.(patch) })
+      listener?.(completed.patch)
     })
   }
   const ready = async () => {
@@ -345,9 +341,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     ])
     expect(value.result.current.snapshot?.rebuildInputRecovery?.state).toBe('pending')
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(0)
   })
 
@@ -391,18 +385,14 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
       'Only Comment',
     ])
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(1)
     act(() => value.result.current.setComposer(''))
     await act(async () => {
       await Promise.resolve()
     })
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(1)
     await act(async () => {
       expect(
@@ -425,9 +415,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     })
     expect(value.result.current.composer).toBe('')
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(1)
     expect(value.result.current.snapshot?.rebuildInputRecovery?.state).toBe('installed')
   })
@@ -478,9 +466,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     expect(value.fixture.drafts()).toHaveLength(1)
     expect(value.fixture.revision()).toBe(beforeCloneRevision + 2)
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(1)
     const comments = value.result.current.snapshot!.draftComments.map((comment) => comment.id)
     await act(async () => {
@@ -523,7 +509,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
         expect(await value.result.current.history.restoreReturnedInput!()).toBe(false)
       })
       expect(value.fixture.drafts().map((comment) => comment.body)).toEqual(expectedBodies)
-      expect(value.bridge.rebuildNativeContext).not.toHaveBeenCalled()
+      expect(value.bridge.resolveReturnedInput).not.toHaveBeenCalled()
       expect(value.bridge.sendConversationMessage).not.toHaveBeenCalled()
     },
   )
@@ -565,9 +551,7 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     })
     expect(value.result.current.composer).toBe('New Session draft')
     expect(
-      value.bridge.rebuildNativeContext.mock.calls.filter(
-        ([input]) => input.intent === 'claim_input',
-      ),
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
     ).toHaveLength(0)
     expect(value.fixture.repo.rebuildInputRecovery(value.fixture.sessionId)?.state).toBe('pending')
   })
@@ -624,5 +608,22 @@ describe('Rebuild input recovery in the mounted Conversation Hook', () => {
     expect(value.result.current.composer).toBe('Keep this draft')
     expect(value.result.current.snapshot?.rebuildInputRecovery).toBeNull()
     expect(value.fixture.sourceMessage().content).toBe(value.fixture.content)
+  })
+
+  it('Carbon Finding #1: auto-restores returned input on a brand-new unbound first turn (no native_agent_contexts row)', async () => {
+    const value = await mountRecovery({ omitNativeContext: true })
+    await act(async () => {
+      const patch = value.fixture.repo.returnUnsentRunInput(
+        value.fixture.sessionId,
+        value.fixture.runId,
+      )
+      if (!patch) throw new Error('Expected returnUnsentRunInput patch')
+      value.publish(patch)
+    })
+    await value.ready()
+    expect(value.result.current.composer).toBe(value.fixture.content)
+    expect(
+      value.bridge.resolveReturnedInput.mock.calls.filter(([input]) => input.action === 'claim'),
+    ).toHaveLength(1)
   })
 })

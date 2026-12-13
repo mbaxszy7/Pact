@@ -2014,16 +2014,23 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
         .where(eq(agentRuns.id, failing.id))
         .run()
 
-      // Block if recovery_action is 'check'
-      db.drizzle.run(
-        sql`UPDATE native_agent_contexts SET recovery_action = 'check' WHERE session_id = ${sessionId} AND role_id = ${LEAD_ROLE_ID}`,
-      )
+      // Block if an explicit recovery check is in progress (continuationState = 'checking')
+      db.drizzle
+        .update(nativeAgentContexts)
+        .set({ continuationState: 'checking' })
+        .where(
+          and(
+            eq(nativeAgentContexts.sessionId, sessionId),
+            eq(nativeAgentContexts.roleId, LEAD_ROLE_ID),
+          ),
+        )
+        .run()
       expect(() =>
         sessions.saveSettings(sessionId, withLead(sessions.find(sessionId)!, 'agy', 'claude')),
       ).toThrow(/pending approval, question, or recovery check/)
       db.drizzle
         .update(nativeAgentContexts)
-        .set({ recoveryAction: 'retry' })
+        .set({ continuationState: 'recovery_required', recoveryAction: 'retry' })
         .where(
           and(
             eq(nativeAgentContexts.sessionId, sessionId),
@@ -2070,7 +2077,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       )
       expect(newLeadRun.status).toBe('completed')
 
-      // Whereas unknown_delivery on Lead STILL blocks inputGate & nativeRecoveryBlocksInput!
+      // Whereas unknown_delivery on Lead STILL blocks autonomous nativeRecoveryBlocksInput while keeping interactive Composer open with a notice.
       db.drizzle
         .update(nativeAgentContexts)
         .set({
@@ -2085,7 +2092,17 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
         )
         .run()
       expect(repo.nativeRecoveryBlocksInput(sessionId)).toBe(true)
-      expect(nativeSessionIssueMetadata(db.drizzle, sessionId).issues.inputGate).not.toBe('open')
+      const unknownMeta = nativeSessionIssueMetadata(db.drizzle, sessionId)
+      expect(unknownMeta.issues.inputGate).toBe('open')
+      expect(unknownMeta.issues.agents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            agentId: 'agy',
+            phase: 'notice',
+            action: 'none',
+          }),
+        ]),
+      )
     },
   )
 

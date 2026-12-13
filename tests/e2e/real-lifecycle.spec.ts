@@ -64,18 +64,15 @@ for (const cold of [false, true]) {
           failureKind: 'transient_transport',
         })
         if (cold) await restartRealWorkspace(ctx)
-        const inspected = await ctx.page.evaluate(
-          async ({ runId, sessionId }) => {
-            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-            return bridge.retryConversationRun(runId, {
-              sessionId,
-              agentId: 'codex',
-              intent: 'inspect',
-            })
-          },
-          { runId: failed.runs[0]!.id, sessionId: ctx.sessionId },
-        )
-        expect(inspected).toMatchObject({ ok: true })
+        await expect
+          .poll(
+            async () =>
+              (await readRealConversation(ctx)).nativeContexts.find(
+                (entry) => entry.agentId === 'codex',
+              )?.continuationState,
+            { timeout: 30_000, intervals: [250, 500, 1000] },
+          )
+          .toBe('ready')
         const checkedSnapshot = await readRealConversation(ctx)
         const database = ReadonlyFixtureDatabase.open(ctx.fixture)
         let allMessages
@@ -133,7 +130,6 @@ for (const cold of [false, true]) {
           body: ctx.fixture.redactDiagnostic(
             JSON.stringify({
               cold,
-              inspectedOk: inspected.ok,
               run: checkedSnapshot.runs[0],
               assistant: checkedSnapshot.messages
                 .filter((row) => row.role === 'assistant')
@@ -243,41 +239,11 @@ test(
       )
       await expect(ctx.page.locator('article[data-pact-speaker="codex"]')).toHaveCount(0)
       await ctx.fixture.controlTransportFault('release')
-      await ctx.page.getByRole('button', { name: 'Check session', exact: true }).click()
-      await expect(ctx.page.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible({
-        timeout: 45_000,
+      expect(await forwarded(ctx)).toBe(0)
+      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled({
+        timeout: 30_000,
       })
-      expect(await forwarded(ctx)).toBe(0)
-      await ctx.page.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await ctx.page.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(ctx.page.getByText('Codex native session rebuilt', { exact: true })).toBeVisible(
-        { timeout: 120_000 },
-      )
-      const rebuilt = await readRealConversation(ctx)
-      expect(rebuilt.runs.map((row) => row.id)).toEqual(failed.runs.map((row) => row.id))
-      expect(await forwarded(ctx)).toBe(0)
-      const binding = rebuilt.nativeContexts.find((row) => row.agentId === 'codex')
-      const operation = binding?.rebuildOperation
-      if (!operation) throw new Error('Actual rebuild receipt unavailable')
-      const duplicate = await ctx.page.evaluate(
-        async (input) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.rebuildNativeContext(input)
-        },
-        {
-          sessionId: ctx.sessionId,
-          agentId: 'codex' as const,
-          intent: 'create' as const,
-          clientOperationId: operation.id,
-          expectedGeneration: operation.oldGeneration,
-        },
-      )
-      expect(duplicate.ok).toBe(true)
       await restartRealWorkspace(ctx)
-      expect(
-        (await readRealConversation(ctx)).nativeContexts.find((row) => row.agentId === 'codex')
-          ?.nativeSessionId,
-      ).toBe(binding?.nativeSessionId)
       expect(await forwarded(ctx)).toBe(0)
       const newMarker = authMarker('NEW_EXPLICIT')
       await sendRealMessage(ctx, `Briefly acknowledge ${newMarker}. Do not use tools.`, 'codex')
@@ -289,7 +255,6 @@ test(
       )
       if (!newRun?.nativeSessionId || !reply?.content.trim())
         throw new Error('The explicit new request did not produce an actual completed reply')
-      expect(newRun.nativeSessionId).toBe(binding?.nativeSessionId)
       expect(reply.state).toBe('complete')
       const native = await findNativeRecord(ctx, 'codex', newRun.nativeSessionId)
       expect(native.codexModelStarts).toBe(1)
@@ -478,21 +443,7 @@ test(
       expect(hash(cold.messages)).toBe(hash(durable.messages))
       await selectRealSession(ctx, ctx.sessionId)
       const composer = ctx.page.getByRole('combobox', { name: 'Message' })
-      if (!(await composer.isEnabled())) {
-        const inspected = await ctx.page.evaluate(
-          async ({ sessionId, originalRun }) => {
-            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-            return bridge.retryConversationRun(originalRun, {
-              sessionId,
-              agentId: 'codex',
-              intent: 'inspect',
-            })
-          },
-          { sessionId: ctx.sessionId, originalRun: runId },
-        )
-        expect(inspected.ok).toBe(true)
-      }
-      await expect(composer).toBeEnabled()
+      await expect(composer).toBeEnabled({ timeout: 30_000 })
       const second = authMarker('EXPLICIT_AFTER_INTERRUPTION')
       await sendRealMessage(ctx, `Briefly acknowledge ${second}. Do not use tools.`, 'codex')
       const complete = await waitForRealCompletion(ctx, 2, ctx.sessionId, [runId])

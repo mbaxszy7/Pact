@@ -311,6 +311,65 @@ export function hasCompletedRunOutput(database: Reader, runId: string): boolean 
   return latestVisible.len > 0 || hasSealedPlanArtifact()
 }
 
+export function hasCompletedBackgroundReport(database: Reader, runId: string): boolean {
+  // An independent background report only fills a legitimate zero-body completion; it must never
+  // mask an unfrozen Steer tail cut or an unrecovered primary output failure.
+  const latestCut = latestOutputCut(database, runId)
+  if (latestCut && !latestCut.frozen) return false
+  const hasOutputUnavailable = Boolean(
+    database.get(sql`
+      SELECT sequence FROM agent_event_journal
+      WHERE run_id = ${runId} AND event_type = 'pact.output_unavailable'
+      LIMIT 1
+    `),
+  )
+  if (hasOutputUnavailable) return false
+  const hasIncompleteVisible = Boolean(
+    database.get(sql`
+      SELECT id FROM conversation_messages
+      WHERE run_id=${runId} AND role='assistant' AND is_visible=1 AND state<>'complete'
+      LIMIT 1
+    `),
+  )
+  if (hasIncompleteVisible) return false
+  const hasIncompleteBackgroundReport = Boolean(
+    database.get(sql`
+      SELECT m.id FROM agent_event_journal e
+      INNER JOIN conversation_messages m ON m.id = json_extract(e.payload, '$.messageId')
+      WHERE e.run_id = ${runId}
+        AND e.event_type IN ('background.report', 'background.report_pending', 'background.report_unavailable')
+        AND m.role = 'assistant'
+        AND m.is_visible = 1
+        AND m.state <> 'complete'
+      LIMIT 1
+    `),
+  )
+  if (hasIncompleteBackgroundReport) return false
+  return Boolean(
+    database.get(sql`
+      SELECT b.id FROM agent_event_journal e
+      INNER JOIN conversation_body_inputs b
+        ON b.id = COALESCE(json_extract(e.payload, '$.source.inputId'), json_extract(e.payload, '$.messageId'))
+      INNER JOIN conversation_messages m ON m.id = b.committed_message_id
+      WHERE e.run_id = ${runId}
+        AND e.event_type = 'background.report'
+        AND b.source_run_id = ${runId}
+        AND b.sealed = 1
+        AND b.chars > 0
+        AND m.run_id IS NULL
+        AND m.role = 'assistant'
+        AND m.is_visible = 1
+        AND m.state = 'complete'
+        AND length(CAST(m.content AS BLOB)) > 0
+      LIMIT 1
+    `),
+  )
+}
+
+export function hasCompleteOutputForSessionIssue(database: Reader, runId: string): boolean {
+  return hasCompletedRunOutput(database, runId) || hasCompletedBackgroundReport(database, runId)
+}
+
 /**
  * Seals the active pre-steer segment in place (keeping `M_k` visible and immutable so comment
  * anchors and FTS5 stay intact) and opens the next segment boundary after `inputMessageId`.

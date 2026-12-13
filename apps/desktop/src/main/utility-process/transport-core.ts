@@ -1167,17 +1167,13 @@ export class UtilityTransportCore {
         ? 'send'
         : type === 'conversation.stop.request'
           ? 'stop'
-          : type === 'conversation.retry.request'
-            ? 'native_check'
-            : type === 'session.fork.request'
-              ? 'fork'
-              : type.includes('rebuild')
-                ? 'native_rebuild'
-                : type.includes('undo')
-                  ? 'undo'
-                  : type.includes('runtime-preparation')
-                    ? 'readiness'
-                    : 'ipc'
+          : type === 'session.fork.request'
+            ? 'fork'
+            : type.includes('undo')
+              ? 'undo'
+              : type.includes('runtime-preparation')
+                ? 'readiness'
+                : 'ipc'
     const input = 'input' in payload ? payload.input : undefined
     const sessionId =
       input && typeof input === 'object'

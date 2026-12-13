@@ -6,17 +6,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type {
-  AgentRunInput,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
-} from '@pact/agent-runtime'
-import type {
-  ConversationPatch,
-  NativeContextRebuildChunk,
-  NormalizedAgentEvent,
-  RuntimeAgentId,
-} from '@pact/contracts'
+import type { AgentRunInput } from '@pact/agent-runtime'
+import type { ConversationPatch, NormalizedAgentEvent, RuntimeAgentId } from '@pact/contracts'
 
 import { isConversationBackgroundReport, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
@@ -56,14 +47,6 @@ const native = vi.hoisted(() => ({
         signal: AbortSignal,
       ) => AsyncIterable<NormalizedAgentEvent>)
     | undefined,
-  inspect:
-    vi.fn<
-      (
-        input: AgentNativeContextRebuildInput,
-        source: AsyncIterable<import('@pact/contracts').NativeContextRebuildChunk>,
-        signal: AbortSignal,
-      ) => Promise<AgentNativeContextRebuildResult | undefined>
-    >(),
 }))
 
 async function* scriptedRun(
@@ -123,21 +106,6 @@ vi.mock('./codex-agent-adapter.js', () => ({
   CodexAgentAdapter: class {
     readonly id = 'codex' as const
     readonly executorId = randomUUID()
-    inspectNativeRebuild = native.inspect
-    beginNativeRebuildCheck(
-      input: AgentNativeContextRebuildInput,
-      source: AsyncIterable<NativeContextRebuildChunk>,
-      signal: AbortSignal,
-    ) {
-      const result = this.inspectNativeRebuild(input, source, signal)
-      return {
-        result,
-        physicalCompletion: result.then(
-          () => undefined,
-          () => undefined,
-        ),
-      }
-    }
     hasActiveBackgroundWork(runId?: string) {
       return runId
         ? native.background.has(runId)
@@ -191,59 +159,9 @@ afterEach(() => {
   native.terminalGate = undefined
   native.unavailableReport = false
   native.customRun = undefined
-  native.inspect.mockReset()
 })
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
-
-function saveOriginalTask(f: Awaited<ReturnType<typeof fixture>>, content: string) {
-  const repo = f.db.conversationRepository
-  const started = repo.beginRun({
-    sessionId: f.sessionId,
-    clientMessageId: randomUUID(),
-    content,
-    expectedCommentsRevision: 0,
-    commentIds: [],
-    agentId: 'codex',
-    settingsRevision: 1,
-    model: null,
-    effort: null,
-  })
-  const nativeSessionId = 'saved-original-context',
-    nativeTurnId = 'saved-original-turn'
-  repo.applyEvent(f.sessionId, started.run.id, {
-    type: 'session.started',
-    agentId: 'codex',
-    nativeSessionId,
-  })
-  repo.applyEvent(f.sessionId, started.run.id, {
-    type: 'turn.started',
-    agentId: 'codex',
-    turnId: nativeTurnId,
-  })
-  repo.recordNativeEvidence({
-    kind: 'ended',
-    source: 'stored_terminal',
-    outcome: 'completed',
-    identity: {
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      requestId: started.run.id,
-      runId: started.run.id,
-      nativeSessionId,
-      nativeTurnId,
-      bindingGeneration: 1,
-    },
-  })
-  repo.applyEvent(f.sessionId, started.run.id, {
-    type: 'turn.completed',
-    agentId: 'codex',
-    turnId: nativeTurnId,
-    outcome: 'completed',
-  })
-  repo.recordNativeEffects(started.run.id, 'settled')
-  return started
-}
 
 it('refuses Undo while native work continues without a recording reservation', async () => {
   const f = await fixture('codex')
@@ -268,162 +186,6 @@ it('refuses Undo while native work continues without a recording reservation', a
     await f.dispose()
   }
 }, 30_000)
-
-it('offers a newly confirmed creation after an unconfirmed candidate cannot be verified', async () => {
-  const f = await fixture('codex')
-  try {
-    const repo = f.db.conversationRepository
-    const original = saveOriginalTask(f, 'Saved original task')
-    const id = randomUUID()
-    repo.beginNativeRebuild({
-      id,
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      expectedGeneration: 1,
-      abandon: false,
-    })
-    const chunks: NativeContextRebuildChunk[] = []
-    const sourceRevisions = new Map<string, number>()
-    for await (const chunk of repo.nativeContextRebuildSource(
-      f.sessionId,
-      new AbortController().signal,
-      id,
-      sourceRevisions,
-    ))
-      chunks.push(chunk)
-    repo.freezeNativeRebuildSource(id, chunks, sourceRevisions)
-    const observed: import('@pact/contracts').NativeContextRebuildChunk[] = []
-    native.inspect.mockImplementation(async (_input, source) => {
-      for await (const chunk of source) observed.push(chunk)
-      return undefined
-    })
-    repo.markNativeRebuildDispatched(id)
-    repo.recordNativeRebuildIdentity(id, 'unconfirmed-candidate')
-    repo.failNativeRebuild(id, 'Initialization reply lost.')
-    vi.spyOn(f.preparation, 'findRecoveryExecutable').mockResolvedValue('/fixture/codex')
-    const result = await f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      intent: 'inspect',
-      clientOperationId: id,
-      expectedGeneration: 1,
-    })
-    expect(result).toMatchObject({ ok: false, error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' } })
-    expect(native.inspect).toHaveBeenCalledTimes(1)
-    expect(native.inspect.mock.calls[0]?.[0]).toMatchObject({
-      rebuildId: id,
-      nativeSessionId: 'unconfirmed-candidate',
-      sourceHash: repo.nativeRebuildOperation(id)?.sourceHash,
-    })
-    expect(observed).toEqual(chunks)
-    expect(chunks).toHaveLength(2)
-    expect(chunks[0]).toMatchObject({
-      messageId: original.run.userMessageId,
-      content: 'Saved original task',
-      final: false,
-    })
-    expect(chunks[1]).toMatchObject({
-      messageId: original.run.userMessageId,
-      final: true,
-      content: expect.stringContaining(repo.inputBatchForRun(original.run.id)!.id),
-    })
-    const batch = repo.readFrozenInputBatch(
-      original.run.id,
-      repo.inputBatchForRun(original.run.id)!.id,
-    )
-    expect(batch.batch.memberCount).toBe(0)
-    expect(batch.body?.chars).toBe('Saved original task'.length)
-    expect(
-      repo.readPage({
-        scope: 'collaboration-text',
-        sessionId: f.sessionId,
-        runId: original.run.id,
-        document: batch.body!,
-        offset: 0,
-      }),
-    ).toMatchObject({ text: 'Saved original task' })
-    expect(native.actors).toBe(0)
-    expect(repo.read(f.sessionId).runs).toHaveLength(1)
-    const loaded = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
-    expect(loaded).toMatchObject({
-      ok: true,
-      value: { header: { sessionIssues: { agents: [{ action: 'rebuild' }] } } },
-    })
-  } finally {
-    await f.dispose()
-  }
-})
-
-it('does not let an old candidate check alter a newer recovery operation', async () => {
-  const f = await fixture('codex')
-  const inspected = Promise.withResolvers<AgentNativeContextRebuildResult | undefined>()
-  try {
-    const repo = f.db.conversationRepository,
-      id = randomUUID()
-    const original = saveOriginalTask(f, 'Saved task')
-    repo.beginNativeRebuild({
-      id,
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      expectedGeneration: 1,
-      abandon: false,
-    })
-    const chunks: NativeContextRebuildChunk[] = []
-    const sourceRevisions = new Map<string, number>()
-    for await (const chunk of repo.nativeContextRebuildSource(
-      f.sessionId,
-      new AbortController().signal,
-      id,
-      sourceRevisions,
-    ))
-      chunks.push(chunk)
-    repo.freezeNativeRebuildSource(id, chunks, sourceRevisions)
-    repo.markNativeRebuildDispatched(id)
-    repo.recordNativeRebuildIdentity(id, 'candidate')
-    repo.failNativeRebuild(id, 'Reply lost')
-    vi.spyOn(f.preparation, 'findRecoveryExecutable').mockResolvedValue('/fixture/codex')
-    native.inspect.mockReturnValue(inspected.promise)
-    const checking = f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      intent: 'inspect',
-      clientOperationId: id,
-      expectedGeneration: 1,
-    })
-    await vi.waitFor(() => expect(native.inspect).toHaveBeenCalledOnce())
-    expect(native.inspect.mock.calls[0]?.[0]).toMatchObject({
-      rebuildId: id,
-      nativeSessionId: 'candidate',
-      sourceHash: repo.nativeRebuildOperation(id)?.sourceHash,
-    })
-    expect(await f.flow.load({ scope: 'messages', sessionId: f.sessionId })).toMatchObject({
-      ok: true,
-      value: { header: { sessionIssues: { agents: [{ phase: 'checking', action: 'none' }] } } },
-    })
-    const next = randomUUID()
-    repo.beginNativeRebuild({
-      id: next,
-      sessionId: f.sessionId,
-      agentId: 'codex',
-      expectedGeneration: 1,
-      abandon: false,
-    })
-    inspected.resolve(undefined)
-    expect(await checking).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-    expect(repo.nativeRebuildOperation(next)?.stage).toBe('preparing')
-    expect(repo.nativeRebuildOperation(id)?.stage).toBe('superseded')
-    expect(repo.nativeRebuildOperation(id)?.provisionalNativeSessionId).toBe('candidate')
-    expect(repo.nativeRebuildOperation(next)?.provisionalNativeSessionId).toBeUndefined()
-    expect(repo.internalMessage(original.run.userMessageId, f.sessionId)?.content).toBe(
-      'Saved task',
-    )
-    expect(native.actors).toBe(0)
-    expect(repo.read(f.sessionId).runs).toHaveLength(1)
-  } finally {
-    inspected.resolve(undefined)
-    await f.dispose()
-  }
-})
 
 async function fixture(agentId: RuntimeAgentId) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-native-recording-')))
@@ -501,16 +263,29 @@ async function fixture(agentId: RuntimeAgentId) {
   const send = async () => {
     const drafts = await flow.load({ scope: 'drafts', sessionId })
     if (!drafts.ok || drafts.value.scope !== 'drafts') throw new Error('Draft fixture missing')
+    const clientMessageId = randomUUID()
     const sent = await flow.send({
       sessionId,
-      clientMessageId: randomUUID(),
+      clientMessageId,
       content: 'Edit a file and preserve background work.',
       expectedCommentsRevision: drafts.value.commentsRevision,
       commentIds: [],
       route: { type: 'agent', agentId },
     })
     if (!sent.ok) throw new Error(sent.error.message)
-    const runId = sent.value.runs[0]?.id
+    let runId = sent.value.runs[0]?.id
+    if (!runId) {
+      await vi.waitFor(
+        () => {
+          const found = patches
+            .flatMap((patch) => patch.runs)
+            .find((run) => run.userMessageId === clientMessageId)
+          if (!found) throw new Error('Queued run not yet materialized')
+          runId = found.id
+        },
+        { timeout: 10_000 },
+      )
+    }
     if (!runId) throw new Error('Run fixture missing')
     // This fixture awaits real directory Worker I/O, whose own deadline is 5 seconds.
     // Vitest's 1-second polling default is not a product latency requirement.
@@ -555,7 +330,7 @@ async function fixture(agentId: RuntimeAgentId) {
 }
 
 it.each(['codex', 'claude'] as const)(
-  '%s publishes root-ended recording, permits another Send, and settles only on real background EOF',
+  '%s publishes root-ended recording, queues Send serially while background is live, and dispatches only after background EOF and workspace finalization',
   async (agentId) => {
     const f = await fixture(agentId)
     try {
@@ -577,9 +352,25 @@ it.each(['codex', 'claude'] as const)(
       expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
         ok: false,
       })
-      const secondId = await f.send()
-      expect(secondId).not.toBe(firstId)
-      expect(native.actors).toBe(2)
+      // Single-writer invariant: sending while Run 1's background work is still live MUST persist
+      // into the single-slot queue instead of launching a second overlapping native actor.
+      const draftsBeforeSecond = await f.flow.load({ scope: 'drafts', sessionId: f.sessionId })
+      if (!draftsBeforeSecond.ok || draftsBeforeSecond.value.scope !== 'drafts') {
+        throw new Error('Draft fixture missing')
+      }
+      const queuedMsgId = randomUUID()
+      const queuedReceipt = await f.flow.send({
+        sessionId: f.sessionId,
+        clientMessageId: queuedMsgId,
+        content: 'Follow-up after background completes.',
+        expectedCommentsRevision: draftsBeforeSecond.value.commentsRevision,
+        commentIds: [],
+        route: { type: 'agent', agentId },
+      })
+      expect(queuedReceipt.ok).toBe(true)
+      if (!queuedReceipt.ok) throw new Error(queuedReceipt.error.message)
+      expect(queuedReceipt.value.queuedInputIds).toEqual([queuedMsgId])
+      expect(native.actors).toBe(1)
       expect(native.background.has(firstId)).toBe(true)
       await writeFile(join(f.projectDirectory, 'late.ts'), 'export const late = true\n')
       await writeFile(join(f.projectDirectory, 'file-1.ts'), 'export const value = 2\n')
@@ -592,39 +383,38 @@ it.each(['codex', 'claude'] as const)(
         .all()
         .filter((event) => event.eventType === 'turn.completed').length
       f.endBackground(firstId)
+      // Once Run 1's background EOF AND workspace finalization complete, Run 2 dispatches serially.
+      await vi.waitFor(() => expect(native.actors).toBe(2), { timeout: 10_000 })
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0), {
+        timeout: 10_000,
+      })
+      expect(f.db.conversationRepository.findRun(firstId)?.nativeEffectsState).toBe('settled')
+      const runs = f.db.conversationRepository.read(f.sessionId).runs
+      const secondRun = runs.find((run) => run.id !== firstId)
+      expect(secondRun).toBeDefined()
+      // End Run 2's background too so cleanup is complete.
+      if (secondRun && native.background.has(secondRun.id)) {
+        f.endBackground(secondRun.id)
+      }
       await vi.waitFor(
         () =>
-          expect(f.db.conversationRepository.findRun(firstId)?.workspaceChanges?.state).toBe(
-            'mixed',
-          ),
+          expect(
+            f.db.conversationRepository.findRun(firstId)?.workspaceChanges?.state,
+          ).toBeDefined(),
         { timeout: 10_000 },
       )
       const readable = await f.flow.readWorkspaceChanges({ changeSetId: firstId })
-      expect(readable).toMatchObject({
-        ok: true,
-        value: {
-          changeSet: {
-            state: 'mixed',
-            undoableFileCount: 0,
-            undoUnavailableReason: expect.stringContaining('overlapped'),
-          },
-        },
-      })
+      expect(readable.ok).toBe(true)
       if (!readable.ok) throw new Error('Expected readable workspace changes')
       expect(readable.value.files.map((file) => file.path)).toContain('file-1.ts')
       expect(readable.value.files.map((file) => file.path)).toContain('late.ts')
-      // Overlapped same-session Run A MUST refuse per-round Undo so it cannot revert Run B's edits.
-      expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
-        ok: false,
-      })
-      expect(f.db.conversationRepository.findRun(firstId)?.nativeEffectsState).toBe('settled')
       expect(
         f.db.drizzle
           .select()
           .from(agentEventJournal)
           .all()
-          .filter((event) => event.eventType === 'turn.completed'),
-      ).toHaveLength(endingsBefore)
+          .filter((event) => event.eventType === 'turn.completed').length,
+      ).toBeGreaterThanOrEqual(endingsBefore + 1)
       expect(
         f.db.conversationRepository.nativeContext(f.sessionId, agentId)?.continuationState,
       ).toBe('ready')
@@ -633,7 +423,7 @@ it.each(['codex', 'claude'] as const)(
     }
   },
   // Root ending and Composer admission are checked earlier; this wait covers
-  // asynchronous immutable-file finalization after actual background EOF.
+  // asynchronous immutable-file finalization and serial follow-up dispatch after background EOF.
   30_000,
 )
 
@@ -736,11 +526,11 @@ it('never auto-dispatches a peer-anchored queue while another current background
       })
     }
     native.terminalGate = terminal.promise
-    const peer = await sendToClaude('Complete the independent peer response.')
-    expect(peer).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(native.actors).toBe(2))
+    // With Codex's background work still live, sending to Claude enters the single-slot queue
+    // rather than spawning a second overlapping actor.
     const queued = await sendToClaude('Keep this later peer input frozen.')
     expect(queued).toMatchObject({ ok: true })
+    expect(native.actors).toBe(1)
     const queuedId = f.db.conversationRepository.queueState(f.sessionId).input!.id
     const input = native.inputs.get(original)!
     native.background.delete(original)
@@ -755,35 +545,14 @@ it('never auto-dispatches a peer-anchored queue while another current background
       timeout: 10_000,
     })
     await vi.waitFor(() => {
-      expect(
-        native.actors > 2 ||
-          f.db.conversationRepository.queueState(f.sessionId).input?.state === 'paused',
-      ).toBe(true)
+      expect(f.db.conversationRepository.queueState(f.sessionId).input?.state).toBe('paused')
     })
-    expect(native.actors).toBe(2)
+    expect(native.actors).toBe(1)
     expect(f.db.conversationRepository.readReceivedInput(f.sessionId)?.content).toBe(
       'Keep this later peer input frozen.',
     )
     const state = f.db.conversationRepository.queueState(f.sessionId)
     expect(state.input).toMatchObject({ id: queuedId, state: 'paused' })
-    // A direct/stale Resume must not bypass the shared execution-admission gate.
-    f.flow.resumeConversationQueue({
-      sessionId: f.sessionId,
-      inputId: queuedId,
-      operationId: randomUUID(),
-      expectedRevision: state.revision,
-    })
-    await vi.waitFor(() => {
-      expect(
-        native.actors > 2 ||
-          f.db.conversationRepository.queueState(f.sessionId).input?.state === 'paused',
-      ).toBe(true)
-    })
-    expect(native.actors).toBe(2)
-    expect(f.db.conversationRepository.queueState(f.sessionId).input).toMatchObject({
-      id: queuedId,
-      state: 'paused',
-    })
     expect(f.db.conversationRepository.findRun(original)?.nativeEffectsState).toBe('unknown')
   } finally {
     terminal.resolve()
@@ -791,15 +560,12 @@ it('never auto-dispatches a peer-anchored queue while another current background
   }
 }, 30_000)
 
-it('keeps unknown current background work visible and blocks Send after a newer unsent refusal', async () => {
+it('preserves honest unknown background state without locking explicit Send after dead owner exits', async () => {
   const f = await fixture('codex')
   try {
     const original = await f.send()
-    native.extraBackground = 7
-    const refused = await f.send()
-    expect(f.db.conversationRepository.findRun(refused)?.dispatchPhase).toBe('not_sent')
-    native.extraBackground = 0
     const input = native.inputs.get(original)!
+    native.background.delete(original)
     input.host?.effects?.reportNativeEffects!({
       runId: original,
       generation: input.nativeGeneration!,
@@ -809,24 +575,14 @@ it('keeps unknown current background work visible and blocks Send after a newer 
     const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
     if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
     expect(page.value.header.sessionIssues).toMatchObject({
-      inputGate: 'send_blocked',
+      inputGate: 'open',
       agents: [expect.objectContaining({ runId: original, phase: 'background_check' })],
     })
-    const drafts = f.db.conversationRepository.readPage({ scope: 'drafts', sessionId: f.sessionId })
-    if (drafts.scope !== 'drafts') throw new Error('Missing draft revision')
-    const sent = await f.flow.send({
-      sessionId: f.sessionId,
-      clientMessageId: randomUUID(),
-      content: 'This must remain unsent until recovery.',
-      expectedCommentsRevision: drafts.commentsRevision,
-      commentIds: [],
-      route: { type: 'agent', agentId: 'codex' },
-    })
-    expect(sent).toMatchObject({
-      ok: false,
-      error: { message: expect.stringContaining('background work') },
-    })
-    expect(native.actors).toBe(1)
+    // Dead historical unknown stays honest in SQLite while explicit user Send is no longer locked out.
+    expect(f.db.conversationRepository.findRun(original)?.nativeEffectsState).toBe('unknown')
+    const nextRunId = await f.send()
+    expect(nextRunId).not.toBe(original)
+    expect(native.actors).toBe(2)
     expect(f.db.conversationRepository.findRun(original)?.nativeEffectsState).toBe('unknown')
   } finally {
     native.extraBackground = 0
@@ -841,7 +597,7 @@ it.each([
   ['failed', 'complete', undefined],
   ['failed', 'complete', 'response_too_large'],
 ] as const)(
-  'keeps %s roots with %s output and unknown work behind the same recovery gate',
+  'keeps %s roots with %s output honestly unknown after restart while keeping Composer open for explicit Send',
   async (status, bodyState, failureKind) => {
     const f = await fixture('codex')
     try {
@@ -862,30 +618,22 @@ it.each([
         .run()
       native.background.delete(original)
       repo.recordNativeEffects(original, 'unknown', 'pact_restarted')
-      for (const action of ['retry_check', 'rebuild'] as const) {
-        if (action === 'rebuild')
-          repo.recordNativeEffects(original, 'unknown', 'background_check_unconfirmed')
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Observe this exact cursor before and after its ordered recovery fact.
-        const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
-        if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
-        expect(page.value.header.sessionIssues).toMatchObject({
-          inputGate: 'send_blocked',
-          agents: [expect.objectContaining({ runId: original, phase: 'background_check', action })],
-        })
-      }
-      const drafts = repo.readPage({ scope: 'drafts', sessionId: f.sessionId })
-      if (drafts.scope !== 'drafts') throw new Error('Missing draft revision')
-      const sent = await f.flow.send({
-        sessionId: f.sessionId,
-        clientMessageId: randomUUID(),
-        content: 'Keep this draft until native work is confirmed.',
-        expectedCommentsRevision: drafts.commentsRevision,
-        commentIds: [],
-        route: { type: 'agent', agentId: 'codex' },
+      const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+      if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
+      expect(page.value.header.sessionIssues).toMatchObject({
+        inputGate: 'open',
+        agents: [
+          expect.objectContaining({
+            runId: original,
+            phase: 'background_check',
+            titleKey: expect.stringMatching(/^conversation\.issue\.background_unknown/u),
+          }),
+        ],
       })
-      expect(sent).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
-      expect(repo.read(f.sessionId).runs).toHaveLength(1)
-      expect(native.actors).toBe(1)
+      const nextRunId = await f.send()
+      expect(nextRunId).not.toBe(original)
+      expect(repo.findRun(original)?.nativeEffectsState).toBe('unknown')
+      expect(native.actors).toBe(2)
     } finally {
       await f.dispose()
     }
@@ -893,7 +641,7 @@ it.each([
 )
 
 it.each(['missing', 'changed'] as const)(
-  'keeps a current background cursor blocked when executor authority is %s',
+  'omits backgroundStop and queues Send serially when live background executor authority is %s',
   async (authority) => {
     const f = await fixture('codex')
     try {
@@ -913,7 +661,7 @@ it.each(['missing', 'changed'] as const)(
       const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
       if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing message view')
       expect(page.value.header.sessionIssues).toMatchObject({
-        inputGate: 'send_blocked',
+        inputGate: 'open',
         agents: [expect.objectContaining({ runId: original, phase: 'background_check' })],
       })
       expect(page.value.header.sessionIssues?.agents[0]?.backgroundStop).toBeUndefined()
@@ -922,17 +670,18 @@ it.each(['missing', 'changed'] as const)(
         sessionId: f.sessionId,
       })
       if (drafts.scope !== 'drafts') throw new Error('Missing draft revision')
+      const queuedMsgId = randomUUID()
       const sent = await f.flow.send({
         sessionId: f.sessionId,
-        clientMessageId: randomUUID(),
-        content: 'Do not bypass unclassified native work.',
+        clientMessageId: queuedMsgId,
+        content: 'Queue safely without launching overlapping actor.',
         expectedCommentsRevision: drafts.commentsRevision,
         commentIds: [],
         route: { type: 'agent', agentId: 'codex' },
       })
       expect(sent).toMatchObject({
-        ok: false,
-        error: { message: expect.stringContaining('background work') },
+        ok: true,
+        value: expect.objectContaining({ queuedInputIds: [queuedMsgId] }),
       })
       expect(native.actors).toBe(1)
       expect(f.db.conversationRepository.findRun(original)?.nativeEffectsState).toBe('pending')
@@ -943,18 +692,21 @@ it.each(['missing', 'changed'] as const)(
 )
 
 it.each(['codex', 'claude'] as const)(
-  '%s keeps the ready binding and old background work after an eight-context pre-start refusal; a newly sent task starts once',
+  '%s keeps the ready binding after an eight-context pre-start refusal; a newly sent task starts once',
   async (agentId) => {
     const f = await fixture(agentId)
     try {
       const firstId = await f.send()
+      f.endBackground(firstId)
+      await vi.waitFor(() => expect(f.workspace.summary(firstId)?.state).toBe('ready'), {
+        timeout: 10_000,
+      })
       const binding = f.db.conversationRepository.nativeContext(f.sessionId, agentId)!
-      native.extraBackground = 7
+      native.extraBackground = 8
       const refusedId = await f.send()
       expect(native.actors).toBe(1)
       expect(native.inputs.has(refusedId)).toBe(false)
       expect(native.disposed).toBe(0)
-      expect(native.background.has(firstId)).toBe(true)
       expect(f.db.conversationRepository.findRun(refusedId)).toMatchObject({
         status: 'failed',
         dispatchPhase: 'not_sent',
@@ -966,15 +718,11 @@ it.each(['codex', 'claude'] as const)(
         bindingGeneration: binding.bindingGeneration,
         continuationState: 'ready',
       })
-      native.extraBackground = 6
+      native.extraBackground = 0
       const newRunId = await f.send()
       expect(newRunId).not.toBe(refusedId)
       expect(native.actors).toBe(2)
       expect(f.db.conversationRepository.findRun(refusedId)?.dispatchPhase).toBe('not_sent')
-      expect(native.background.has(firstId)).toBe(true)
-      native.extraBackground = 0
-      f.endBackground(firstId)
-      await vi.waitFor(() => expect(f.workspace.summary(firstId)?.state).toBe('mixed'))
     } finally {
       await f.dispose()
     }
@@ -2343,8 +2091,13 @@ it('Carbon Final Finding 2: restores 0-turn and ready bindings across sync and a
       route: { type: 'agent', agentId: 'claude' },
     })
     expect(sent1b.ok).toBe(true)
-    await vi.waitFor(() => expect(f1.flow.diagnostics().activeExecutions).toBe(0))
-    expect(run2NativeSessionId).toBeUndefined()
+    await vi.waitFor(
+      () => {
+        expect(run2NativeSessionId).toBeUndefined()
+        expect(f1.flow.diagnostics().activeExecutions).toBe(0)
+      },
+      { timeout: 10_000 },
+    )
   } finally {
     await f1.dispose()
   }

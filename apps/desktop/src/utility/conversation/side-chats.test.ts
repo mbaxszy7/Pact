@@ -906,15 +906,15 @@ describe('syncSideChatToMain behavior', () => {
       interval: 5,
     })
 
-    // 2. Recovery required on parent session (and on side chat).
+    // 2. Active native check on parent session (and on side chat).
     await f.sendAndSettle(f.parentSessionId, 'Establish parent native context')
-    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'recovery_required')
+    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'checking')
     expect(await trySync()).toMatchObject({
       ok: false,
       error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
     })
     f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'ready')
-    f.db.conversationRepository.setContinuation(sideChatId, 'codex', 'recovery_required')
+    f.db.conversationRepository.setContinuation(sideChatId, 'codex', 'checking')
     expect(await trySync()).toMatchObject({
       ok: false,
       error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
@@ -1159,7 +1159,7 @@ describe('syncSideChatToMain behavior', () => {
       ownerKey,
       Buffer.from('rollback-image-bytes'),
     )
-    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'recovery_required')
+    f.db.conversationRepository.setContinuation(f.parentSessionId, 'codex', 'checking')
     const failedSync = await f.conversation.syncSideChatToMain(
       {
         operationId: randomUUID(),

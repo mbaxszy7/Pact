@@ -707,10 +707,15 @@ export class ConversationRepository {
     return contextEngineQueries.readInitialUserRequestAnchor(this.host, sessionId, options)
   }
 
+  latestActivitySequence(sessionId: string): number {
+    return contextEngineQueries.latestActivitySequence(this.host, sessionId)
+  }
+
   readRecentActivityErrorSummary(
     sessionId: string,
     options?: {
       readonly maxBytes?: number | undefined
+      readonly throughSequence?: number | undefined
     },
   ): contextEngineQueries.RecentActivitySummaryItem[] {
     return contextEngineQueries.readRecentActivityErrorSummary(this.host, sessionId, options)
@@ -949,6 +954,9 @@ export class ConversationRepository {
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
+      initialQueueReasonKey?: string
+      allowBackgroundWait?: boolean
+      allowFinalizationWait?: boolean
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
@@ -979,8 +987,39 @@ export class ConversationRepository {
     sessionId: string,
     reason: string,
     reasonCode?: 'cross_session_permission',
+    reasonKey?: string,
   ): ConversationPatch {
-    return queueAndSteerQueries.pauseConversationQueue(this.host, sessionId, reason, reasonCode)
+    return queueAndSteerQueries.pauseConversationQueue(
+      this.host,
+      sessionId,
+      reason,
+      reasonCode,
+      reasonKey,
+    )
+  }
+
+  armQueuedDispatchAfterStop(
+    input: ConversationQueueActionInput,
+    target: import('@pact/contracts').BackgroundStopTarget,
+  ) {
+    return queueAndSteerQueries.armQueuedDispatchAfterStop(this.host, input, target)
+  }
+
+  revokeQueuedDispatchAfterStop(
+    sessionId: string,
+    targetRunId: string,
+    reason: string,
+    reasonKey?: string,
+    expectedArmedRevision?: number,
+  ): ConversationPatch | undefined {
+    return queueAndSteerQueries.revokeQueuedDispatchAfterStop(
+      this.host,
+      sessionId,
+      targetRunId,
+      reason,
+      reasonKey,
+      expectedArmedRevision,
+    )
   }
 
   removeQueuedConversationMessage(input: ConversationQueueActionInput): ConversationPatch {
@@ -1155,8 +1194,8 @@ export class ConversationRepository {
     )
   }
 
-  pendingCollaborationInputs() {
-    return collaborationQueries.pendingCollaborationInputs(this.host)
+  pendingCollaborationInputs(cursor?: { createdAt: string; id: string }, limit?: number) {
+    return collaborationQueries.pendingCollaborationInputs(this.host, cursor, limit)
   }
 
   readReceivedInput(sessionId: string) {
@@ -1407,6 +1446,10 @@ export class ConversationRepository {
     return nativeControlQueries.isCurrentBackgroundCursor(this.host, runId)
   }
 
+  hasUnsettledPersistentBindingWork(sessionId: string, roleId?: string): boolean {
+    return nativeControlQueries.hasUnsettledPersistentBindingWork(this.host, sessionId, roleId)
+  }
+
   ownsBackgroundControl(runId: string): boolean {
     return nativeControlQueries.ownsBackgroundControl(this.host, runId)
   }
@@ -1484,6 +1527,10 @@ export class ConversationRepository {
     return nativeControlQueries.hasCompleteResponse(this.host, runId)
   }
 
+  hasCompleteBackgroundReport(runId: string): boolean {
+    return nativeControlQueries.hasCompleteBackgroundReport(this.host, runId)
+  }
+
   bindingHasUnsettledWork(
     sessionId: string,
     agentId: RuntimeAgentId,
@@ -1529,6 +1576,13 @@ export class ConversationRepository {
 
   listSessionIdsWithNativeWork(limit = 128): { sessionIds: string[]; truncated: boolean } {
     return nativeControlQueries.listSessionIdsWithNativeWork(this.host, limit)
+  }
+
+  listSessionIdsWithNativeWorkPage(
+    limit = 128,
+    afterSessionId?: string,
+  ): { sessionIds: string[]; nextCursor?: string } {
+    return nativeControlQueries.listSessionIdsWithNativeWorkPage(this.host, limit, afterSessionId)
   }
 
   projectHasNativeWork(projectId: string): boolean {
@@ -1914,7 +1968,12 @@ export class ConversationRepository {
 
   nativeRecoveryBlocksInput(
     sessionId: string,
-    options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
+    options?: {
+      readonly ignoreFanoutBatchId?: string | null | undefined
+      readonly allowUnconfirmedHistory?: boolean | undefined
+      readonly allowLiveBackgroundQueue?: boolean | undefined
+      readonly allowPassiveRecovery?: boolean | undefined
+    },
   ): boolean {
     return nativeRebuildQueries.nativeRecoveryBlocksInput(this.host, sessionId, options)
   }
@@ -1953,6 +2012,22 @@ export class ConversationRepository {
       message,
       roleIds,
     )
+  }
+
+  invalidateMissingNativeContext(input: {
+    readonly sessionId: string
+    readonly agentId: RuntimeAgentId
+    readonly roleId?: string | undefined
+    readonly expectedGeneration: number
+    readonly expectedNativeSessionId: string
+    readonly failedRunId?: string | undefined
+    readonly reason?: string | undefined
+  }): ConversationPatch {
+    return nativeRebuildQueries.invalidateMissingNativeContext(this.host, input)
+  }
+
+  returnUnsentRunInput(sessionId: string, runId: string): ConversationPatch | undefined {
+    return nativeRebuildQueries.returnUnsentRunInput(this.host, sessionId, runId)
   }
 
   nativeContextRebuildSource(
@@ -2065,13 +2140,9 @@ export class ConversationRepository {
     )
   }
 
-  recordDelegationDecision(input: {
-    readonly sessionId: string
-    readonly delegationId: string
-    readonly decision: import('@pact/contracts').RoleDelegationDecision
-    readonly isGitRepo: boolean
-    readonly expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind | undefined
-  }) {
+  recordDelegationDecision(
+    input: Parameters<typeof roleDelegationLifecycleQueries.recordDelegationDecision>[1],
+  ) {
     return roleDelegationLifecycleQueries.recordDelegationDecision(this.host, input)
   }
 
@@ -2079,17 +2150,9 @@ export class ConversationRepository {
     return roleDelegationLifecycleQueries.revokeDelegationPolicy(this.host, input)
   }
 
-  beginDelegatedSpecialistRun(input: {
-    readonly delegationId: string
-    readonly effectivePermissionMode?: import('@pact/contracts').SessionPermissionMode | undefined
-    readonly handoffSourceRefs?:
-      | ReadonlyArray<import('./conversation-repository/types.js').HandoffSourceRef>
-      | undefined
-    readonly inheritWorkflowScope?: boolean | undefined
-    readonly authorization:
-      | { readonly mode: 'user_approved'; readonly isGitRepo?: boolean | undefined }
-      | { readonly mode: 'auto'; readonly isGitRepo: boolean }
-  }) {
+  beginDelegatedSpecialistRun(
+    input: Parameters<typeof roleDelegationLifecycleQueries.beginDelegatedSpecialistRun>[1],
+  ) {
     return roleDelegationLifecycleQueries.beginDelegatedSpecialistRun(this.host, input)
   }
 
@@ -2128,13 +2191,9 @@ export class ConversationRepository {
     return roleDelegationQueries.recordReadOnlyGitAuditUnavailable(this.host, input)
   }
 
-  beginDelegationResumeLeadRun(input: {
-    readonly delegationId: string
-    readonly handoffSourceRefs?:
-      | ReadonlyArray<import('./conversation-repository/types.js').HandoffSourceRef>
-      | undefined
-    readonly yieldOnly?: boolean | undefined
-  }) {
+  beginDelegationResumeLeadRun(
+    input: Parameters<typeof roleDelegationResumeQueries.beginDelegationResumeLeadRun>[1],
+  ) {
     return roleDelegationResumeQueries.beginDelegationResumeLeadRun(this.host, input)
   }
 
@@ -2144,10 +2203,9 @@ export class ConversationRepository {
     return roleDelegationResumeQueries.revertUnstartedDelegationResumeLeadRun(this.host, input)
   }
 
-  pausePlanOnDelegationResumeFailure(input: {
-    readonly delegationId: string
-    readonly reason: string
-  }) {
+  pausePlanOnDelegationResumeFailure(
+    input: Parameters<typeof roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure>[1],
+  ) {
     return roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure(this.host, input)
   }
 
@@ -2188,10 +2246,7 @@ export class ConversationRepository {
     )
   }
 
-  listDelegationsForFanoutBatch(
-    sessionId: string,
-    fanoutBatchId: string,
-  ): roleDelegationQueries.StoredRoleDelegationRecord[] {
+  listDelegationsForFanoutBatch(sessionId: string, fanoutBatchId: string) {
     return fanoutDelegationQueries.listDelegationsForFanoutBatch(
       this.host,
       sessionId,
@@ -2199,60 +2254,54 @@ export class ConversationRepository {
     )
   }
 
-  recordDelegationClarification(
+  recordDelegationClarification = (
     input: Parameters<typeof fanoutDelegationQueries.recordDelegationClarification>[1],
-  ): ReturnType<typeof fanoutDelegationQueries.recordDelegationClarification> {
-    return fanoutDelegationQueries.recordDelegationClarification(this.host, input)
-  }
+  ) => fanoutDelegationQueries.recordDelegationClarification(this.host, input)
 
-  resolveDelegationClarification(
+  resolveDelegationClarification = (
     input: Parameters<typeof fanoutDelegationQueries.resolveDelegationClarification>[1],
-  ): ReturnType<typeof fanoutDelegationQueries.resolveDelegationClarification> {
-    return fanoutDelegationQueries.resolveDelegationClarification(this.host, input)
-  }
+  ) => fanoutDelegationQueries.resolveDelegationClarification(this.host, input)
 
-  findLatestFanoutClarificationLeadRun(sessionId: string, delegationId: string) {
-    return fanoutDelegationQueries.findLatestFanoutClarificationLeadRun(
-      this.host,
-      sessionId,
-      delegationId,
-    )
-  }
+  findLatestFanoutClarificationLeadRun = (sessionId: string, delegationId: string) =>
+    fanoutDelegationQueries.findLatestFanoutClarificationLeadRun(this.host, sessionId, delegationId)
 
-  beginFanoutClarificationLeadRun(
+  beginFanoutClarificationLeadRun = (
     input: Parameters<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun>[1],
-  ): ReturnType<typeof fanoutDelegationQueries.beginFanoutClarificationLeadRun> {
-    return fanoutDelegationQueries.beginFanoutClarificationLeadRun(this.host, input)
-  }
+  ) => fanoutDelegationQueries.beginFanoutClarificationLeadRun(this.host, input)
 
-  beginDirectFanoutSiblingRun(
+  beginDirectFanoutSiblingRun = (
     input: Parameters<typeof fanoutDelegationQueries.beginDirectFanoutSiblingRun>[1],
-  ): ReturnType<typeof fanoutDelegationQueries.beginDirectFanoutSiblingRun> {
-    return fanoutDelegationQueries.beginDirectFanoutSiblingRun(this.host, input)
-  }
+  ) => fanoutDelegationQueries.beginDirectFanoutSiblingRun(this.host, input)
+
+  listUnsettledRunsForDelegationBatch = (
+    sessionId: string,
+    scope: Parameters<typeof roleDelegationResumeQueries.listUnsettledRunsForDelegationBatch>[2],
+  ) => roleDelegationResumeQueries.listUnsettledRunsForDelegationBatch(this.host, sessionId, scope)
+
+  readFanoutContextCutoff = (sessionId: string, fanoutBatchId: string) =>
+    fanoutDelegationQueries.readFanoutContextCutoff(this.host, sessionId, fanoutBatchId)
+
+  saveFanoutContextCutoff = (
+    input: Parameters<typeof fanoutDelegationQueries.saveFanoutContextCutoff>[1],
+  ) => fanoutDelegationQueries.saveFanoutContextCutoff(this.host, input)
+
+  readConservativeParentRunCutoff = (sessionId: string, parentRunId: string | undefined) =>
+    fanoutDelegationQueries.readConservativeParentRunCutoff(this.host, sessionId, parentRunId)
 
   hasCommittedUserStop(runId: string): boolean {
     return this.host.hasCommittedUserStop(runId)
   }
 
-  recordReadOnlyGitAuditRequired(
+  recordReadOnlyGitAuditRequired = (
     input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditRequired>[1],
-  ): void {
-    roleDelegationQueries.recordReadOnlyGitAuditRequired(this.host, input)
-  }
+  ) => roleDelegationQueries.recordReadOnlyGitAuditRequired(this.host, input)
 
-  recordReadOnlyGitAuditResult(
+  recordReadOnlyGitAuditResult = (
     input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditResult>[1],
-  ): ReturnType<typeof roleDelegationQueries.recordReadOnlyGitAuditResult> {
-    return roleDelegationQueries.recordReadOnlyGitAuditResult(this.host, input)
-  }
+  ) => roleDelegationQueries.recordReadOnlyGitAuditResult(this.host, input)
 
-  readPersistedRunAuditEvidence(
-    runId: string,
-    delegationId?: string,
-  ): ReturnType<typeof roleDelegationQueries.readPersistedRunAuditEvidence> {
-    return roleDelegationQueries.readPersistedRunAuditEvidence(this.host, runId, delegationId)
-  }
+  readPersistedRunAuditEvidence = (runId: string, delegationId?: string) =>
+    roleDelegationQueries.readPersistedRunAuditEvidence(this.host, runId, delegationId)
 
   hasDelegationsForResumeLeadRun(runId: string): boolean {
     return roleDelegationResumeQueries.hasDelegationsForResumeLeadRun(this.host, runId)

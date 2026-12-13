@@ -952,14 +952,7 @@ export class AgyStorageRunner {
             candidateSessionId: parsedRequest.data.candidateNativeSessionId,
             stagingLeafName: ownerStagingLeafName,
           }
-        : parsedRequest.data.action === 'rebuild_seed' &&
-            STRICT_UUID_RE.test(parsedRequest.data.nativeSessionId)
-          ? {
-              storageRoot: parsedRequest.data.storageRoot,
-              candidateSessionId: parsedRequest.data.nativeSessionId,
-              stagingLeafName: ownerStagingLeafName,
-            }
-          : undefined
+        : undefined
 
     try {
       reservation = new NativeWorkingMemory().reserve(NATIVE_OWNER_WORKING_BYTES)
@@ -988,17 +981,9 @@ export class AgyStorageRunner {
               ? { stagingLeafName: candidateStagingCleanup.stagingLeafName }
               : {}),
           }
-        : parsedRequest.data.action === 'rebuild_seed'
-          ? {
-              ...parsedRequest.data,
-              ...(tempStagingDir ? { tempStagingDir } : {}),
-              ...(candidateStagingCleanup
-                ? { stagingLeafName: candidateStagingCleanup.stagingLeafName }
-                : {}),
-            }
-          : tempStagingDir
-            ? { ...parsedRequest.data, tempStagingDir }
-            : parsedRequest.data
+        : tempStagingDir
+          ? { ...parsedRequest.data, tempStagingDir }
+          : parsedRequest.data
     const effectiveInput: AgyStorageRequestPayload = baseEffectiveInput
 
     // Validate the COMPLETE wire request (including 16 MiB aggregate cap) BEFORE transport.open

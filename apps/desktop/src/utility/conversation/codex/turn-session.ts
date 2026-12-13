@@ -39,6 +39,8 @@ import {
   isUserStopCancellationError,
   NativeCapacityError,
   NativeInputWithheldError,
+  NativeThreadArchivedError,
+  NativeThreadOccupiedError,
 } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
 
@@ -84,6 +86,7 @@ import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
 import { CodexTurnNativeObserver } from './native-event-observer'
+import { openCodexThread } from './thread-open'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
@@ -94,7 +97,6 @@ import {
   buildCodexStartupRequest,
   buildCodexTurnStartParams,
   classifyCodexRpcError,
-  classifyCodexStartupRejection,
   cleanTitle,
   confirmPermissionMode,
   describeTool,
@@ -177,13 +179,7 @@ export class CodexTurnSession {
         ),
       )
     const sourceGrant = grantCheck.grant ? { ...grantCheck.grant } : undefined
-    if (
-      this.runtime.nativeBackground.size +
-        this.runtime.nativeForkOwners.size +
-        [...this.runtime.nativeRebuildReceipts.values()].filter((receipt) => receipt.pending)
-          .length >=
-      8
-    )
+    if (this.runtime.nativeBackground.size + this.runtime.nativeForkOwners.size >= 8)
       await rejectBeforeStart(
         new NativeCapacityError(
           'Codex has too many owned native background contexts. Wait for one to settle; no new task was submitted.',
@@ -815,100 +811,157 @@ export class CodexTurnSession {
             signal,
           )
         }
+        const activeConnection = connection
         const startupRequest = buildCodexStartupRequest(input, toolConfig, forceStartupPolicy)
-        const startupOp = connection.requestOwned(startupRequest.method, startupRequest.params, {
-          timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
+        const message = await openCodexThread({
+          connection: activeConnection,
+          nativeSessionId: input.nativeSessionId,
           signal,
-          // A-F4: If Stop/timeout aborted foreground after thread startup write and before reply,
-          // bind the late reply to replay startup hooks, mark root Turn not started (never sending
-          // turn/start or fabricating confirmed-unsent), and let maybeSettle release cleanly.
-          onLateReply: (lateMessage) => {
-            if (background.closed || background.rootNotStarted) return
-            const lateError = Reflect.get(lateMessage, 'error')
-            if (lateError) {
-              lateStartupRejection = classifyCodexStartupRejection(lateError, input.nativeSessionId)
-              if (background.foregroundReleased) {
-                if (
-                  input.nativeSessionId &&
-                  lateStartupRejection instanceof AgentExecutionError &&
-                  lateStartupRejection.kind === 'context_resume_failed'
-                ) {
-                  input.host?.lifecycle?.recordNativeEvidence?.({
-                    kind: 'missing',
-                    source: 'native_error',
-                    identity: this.runtime.runIdentity(input, input.nativeSessionId),
-                  })
-                }
-                observer.reportUnknown(lateStartupRejection.message)
-              }
-              observer.markRootNotStartedIfUnsent(input.nativeSessionId)
-              observer.maybeSettle()
-              return
-            }
-            const lateResult = Reflect.get(lateMessage, 'result')
-            const lateThread =
-              lateResult && typeof lateResult === 'object'
-                ? Reflect.get(lateResult, 'thread')
-                : null
-            const lateThreadId =
-              lateThread && typeof lateThread === 'object'
-                ? Reflect.get(lateThread, 'id')
-                : undefined
-            if (
-              typeof lateThreadId === 'string' &&
-              lateThreadId &&
-              lateThreadId.length <= 1024 &&
-              (!input.nativeSessionId || input.nativeSessionId === lateThreadId) &&
-              (!provisionalThreadId || provisionalThreadId === lateThreadId)
-            ) {
-              threadId = lateThreadId
-              background.primaryThreadId = lateThreadId
-              const existingLateOwner = this.runtime.loadedThreadOwners.get(lateThreadId)
-              this.runtime.connections.rememberThreadOwner(
-                lateThreadId,
-                existingLateOwner ?? {
-                  sessionId: input.sessionId,
-                  roleId,
-                  mcpServerName,
-                  externalMcpDisabled: strictFrozenReadOnly,
-                  loadedWithExternalMcpServers:
-                    !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
-                  sideChat: isSideChat,
-                  sessionControlMask,
-                  delegateRoleDescription,
+          sendStartupAttempt: async (classifyRejection) => {
+            threadStartupDispatched = false
+            threadStartupCompleted = false
+            const startupOp = activeConnection.requestOwned(
+              startupRequest.method,
+              startupRequest.params,
+              {
+                timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
+                signal,
+                // A-F4: If Stop/timeout aborted foreground after thread startup write and before reply,
+                // bind the late reply to replay startup hooks, mark root Turn not started, and settle.
+                onLateReply: (lateMessage) => {
+                  if (background.closed || background.rootNotStarted) return
+                  const lateError = Reflect.get(lateMessage, 'error')
+                  if (lateError) {
+                    lateStartupRejection = classifyRejection(lateError)
+                    let evidenceFailed = false
+                    try {
+                      if (
+                        background.foregroundReleased &&
+                        input.nativeSessionId &&
+                        lateStartupRejection instanceof AgentExecutionError &&
+                        lateStartupRejection.kind === 'context_resume_failed' &&
+                        !(lateStartupRejection instanceof NativeThreadArchivedError)
+                      ) {
+                        input.host?.lifecycle?.recordNativeEvidence?.({
+                          kind: 'missing',
+                          source: 'native_error',
+                          identity: this.runtime.runIdentity(input, input.nativeSessionId),
+                        })
+                      }
+                    } catch {
+                      evidenceFailed = true
+                    }
+                    const isExplicitStartupRejection =
+                      lateStartupRejection instanceof NativeThreadArchivedError ||
+                      lateStartupRejection instanceof NativeThreadOccupiedError ||
+                      (lateStartupRejection instanceof AgentExecutionError &&
+                        lateStartupRejection.kind === 'context_resume_failed')
+                    const mustLockUnknown =
+                      evidenceFailed ||
+                      !isExplicitStartupRejection ||
+                      background.interactions.size > 0 ||
+                      background.operations.size > 0 ||
+                      background.spawns.size > 0 ||
+                      background.turns.size > 0 ||
+                      background.foregroundCommands.size > 0
+                    if (background.foregroundReleased && mustLockUnknown) {
+                      observer.reportUnknown(lateStartupRejection.message)
+                    }
+                    observer.markRootNotStartedIfUnsent(input.nativeSessionId)
+                    observer.maybeSettle()
+                    return
+                  }
+                  const lateResult = Reflect.get(lateMessage, 'result')
+                  const lateThread =
+                    lateResult && typeof lateResult === 'object'
+                      ? Reflect.get(lateResult, 'thread')
+                      : null
+                  const lateThreadId =
+                    lateThread && typeof lateThread === 'object'
+                      ? Reflect.get(lateThread, 'id')
+                      : undefined
+                  if (
+                    typeof lateThreadId === 'string' &&
+                    lateThreadId &&
+                    lateThreadId.length <= 1024 &&
+                    (!input.nativeSessionId || input.nativeSessionId === lateThreadId) &&
+                    (!provisionalThreadId || provisionalThreadId === lateThreadId)
+                  ) {
+                    threadId = lateThreadId
+                    background.primaryThreadId = lateThreadId
+                    const existingLateOwner = this.runtime.loadedThreadOwners.get(lateThreadId)
+                    this.runtime.connections.rememberThreadOwner(
+                      lateThreadId,
+                      existingLateOwner ?? {
+                        sessionId: input.sessionId,
+                        roleId,
+                        mcpServerName,
+                        externalMcpDisabled: strictFrozenReadOnly,
+                        loadedWithExternalMcpServers:
+                          !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
+                        sideChat: isSideChat,
+                        sessionControlMask,
+                        delegateRoleDescription,
+                      },
+                    )
+                    observer.drainPendingOwnedFacts(false)
+                    observer.markRootNotStartedIfUnsent(lateThreadId)
+                    observer.maybeSettle()
+                  } else {
+                    observer.reportUnknown(
+                      'Codex late thread startup reply carried an invalid or mismatched thread identity.',
+                    )
+                    observer.markRootNotStartedIfUnsent(input.nativeSessionId)
+                    observer.maybeSettle()
+                  }
                 },
-              )
-              observer.drainPendingOwnedFacts(false)
-              observer.markRootNotStartedIfUnsent(lateThreadId)
-              observer.maybeSettle()
-            } else {
-              observer.reportUnknown(
-                'Codex late thread startup reply carried an invalid or mismatched thread identity.',
-              )
-              observer.markRootNotStartedIfUnsent(input.nativeSessionId)
-              observer.maybeSettle()
+              },
+            )
+            threadStartupDispatched = startupOp.requestId !== null
+            void startupOp.physicalCompletion
+              .then((completion) => {
+                if (completion === 'not_sent') {
+                  observer.markRootNotStartedIfUnsent(input.nativeSessionId)
+                  observer.maybeSettle()
+                }
+                return undefined
+              })
+              .catch(() => undefined)
+            const reply = await startupOp.result
+            threadStartupCompleted = true
+            return reply
+          },
+          onUnarchiveLateReply: () => {
+            observer.markRootNotStartedIfUnsent(input.nativeSessionId)
+            observer.maybeSettle()
+          },
+          onExplicitRejection: () => {
+            observer.markRootNotStartedIfUnsent(input.nativeSessionId)
+          },
+          onUnarchiveDispatched: (physicalCompletion) => {
+            if (!input.nativeSessionId) return
+            const barrierKey = `${activeConnection.executorId}:${input.nativeSessionId}`
+            const done = physicalCompletion.then(
+              () => undefined,
+              () => undefined,
+            )
+            const entry = {
+              executorId: activeConnection.executorId,
+              threadId: input.nativeSessionId,
+              done,
             }
+            this.runtime.pendingSettingsBarriers.set(barrierKey, entry)
+            background.interactions.add(done)
+            void done.finally(() => {
+              if (this.runtime.pendingSettingsBarriers.get(barrierKey) === entry) {
+                this.runtime.pendingSettingsBarriers.delete(barrierKey)
+              }
+              background.interactions.delete(done)
+              observer.maybeSettle()
+              this.runtime.connections.scheduleIdleDisconnect()
+            })
           },
         })
-        threadStartupDispatched = startupOp.requestId !== null
-        void startupOp.physicalCompletion
-          .then((completion) => {
-            if (completion === 'not_sent') {
-              observer.markRootNotStartedIfUnsent(input.nativeSessionId)
-              observer.maybeSettle()
-            }
-            return undefined
-          })
-          .catch(() => undefined)
-        const message = await startupOp.result
-        threadStartupCompleted = true
-        const rpcError = Reflect.get(message, 'error')
-        if (rpcError) {
-          // An explicit startup rejection proves no Turn was submitted. This is
-          // not a completed Turn; outstanding startup interactions still drain.
-          observer.markRootNotStartedIfUnsent(input.nativeSessionId)
-          throw classifyCodexStartupRejection(rpcError, input.nativeSessionId)
-        }
         const result = Reflect.get(message, 'result')
         const thread = result && typeof result === 'object' ? Reflect.get(result, 'thread') : null
         const resolvedModel =

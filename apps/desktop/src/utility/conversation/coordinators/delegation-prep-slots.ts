@@ -321,56 +321,12 @@ export function hasOwnFanoutBatchDrainingInCore(
     }
     if (
       obsRun.nativeEffectsState === 'pending' ||
-      owner.adapter.hasActiveBackgroundWork?.(obsRunId)
+      (owner.adapter.hasLiveBackgroundWork
+        ? owner.adapter.hasLiveBackgroundWork(obsRunId)
+        : owner.adapter.hasActiveBackgroundWork?.(obsRunId))
     ) {
       return true
     }
-  }
-  return false
-}
-
-export function hasLiveAdapterBackgroundWorkInCore(
-  core: ConversationRuntimeCore,
-  sessionId: string,
-  ignoreFanoutBatchId?: string | null,
-): boolean {
-  let ignorableFanoutSlotKeys: Set<string> | undefined
-  if (ignoreFanoutBatchId) {
-    const siblings = core.conversations.listDelegationsForFanoutBatch(
-      sessionId,
-      ignoreFanoutBatchId,
-    )
-    for (const sibling of siblings) {
-      if (!sibling.specialistRunId) continue
-      const specialistRun = core.conversations.findRun(sibling.specialistRunId)
-      if (!specialistRun || specialistRun.nativeEffectsState === 'unknown') continue
-      ignorableFanoutSlotKeys ??= new Set()
-      ignorableFanoutSlotKeys.add(core.adapterSlotKeyForRun(specialistRun))
-    }
-    for (const active of core.activeExecutions.forSession(sessionId)) {
-      if (active.run.fanoutBatchId !== ignoreFanoutBatchId) continue
-      if (active.run.nativeEffectsState === 'unknown') continue
-      ignorableFanoutSlotKeys ??= new Set()
-      ignorableFanoutSlotKeys.add(core.adapterSlotKeyForRun(active.run))
-    }
-    for (const [obsRunId, owner] of core.nativeObservations.entries()) {
-      if (owner.sessionId !== sessionId) continue
-      const obsRun = core.conversations.findRun(obsRunId)
-      if (
-        !obsRun ||
-        obsRun.fanoutBatchId !== ignoreFanoutBatchId ||
-        obsRun.nativeEffectsState === 'unknown'
-      ) {
-        continue
-      }
-      ignorableFanoutSlotKeys ??= new Set()
-      ignorableFanoutSlotKeys.add(core.adapterSlotKeyForRun(obsRun))
-    }
-  }
-  for (const [key, entry] of core.adapters.entries()) {
-    if (!key.startsWith(`${sessionId}:`)) continue
-    if (ignorableFanoutSlotKeys?.has(key)) continue
-    if (entry.adapter.hasActiveBackgroundWork?.()) return true
   }
   return false
 }

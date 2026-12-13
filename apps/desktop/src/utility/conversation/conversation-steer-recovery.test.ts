@@ -207,7 +207,6 @@ function deferred() {
 }
 
 function noRootEvidence(input: AgentNativeProbeInput): NativeProbeResult {
-  if (input.target === 'initialized_binding') throw new Error('Expected the original Run')
   return {
     kind: 'no_evidence',
     identity: {
@@ -674,7 +673,9 @@ it('does not consume a legacy unknown Steer alias from a cold probe of the origi
   try {
     expect(f.saved!.request.inputId).toBe(f.saved!.runId)
     await f.restart()
-    expect((await f.flow.retry({ runId: f.saved!.runId })).ok).toBe(false)
+    f.flow.setInterests([f.sessionId])
+    await f.load()
+    await vi.waitFor(() => expect(native.receipts).toHaveBeenCalledTimes(1))
     expect.soft(f.db.conversationRepository.queueState(f.sessionId).input).toMatchObject({
       id: f.saved!.request.inputId,
       state: 'unknown',
@@ -703,12 +704,15 @@ it('ignores a cold root-client alias and continues to consume another accepted g
       .read(f.sessionId)
       .messages.find((message) => message.id === f.saved!.accepted!.inputId)!
     await f.restart()
-    expect((await f.flow.retry({ runId: f.saved!.runId })).ok).toBe(false)
-    expect(native.receipts).toHaveBeenCalledTimes(1)
-    expect(
-      f.db.drizzle.get(sql`SELECT state FROM conversation_queue_operations
-      WHERE id=${f.saved!.accepted!.operationId}`),
-    ).toEqual({ state: 'consumed' })
+    f.flow.setInterests([f.sessionId])
+    await f.load()
+    await vi.waitFor(() => expect(native.receipts).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() =>
+      expect(
+        f.db.drizzle.get(sql`SELECT state FROM conversation_queue_operations
+        WHERE id=${f.saved!.accepted!.operationId}`),
+      ).toEqual({ state: 'consumed' }),
+    )
     expect(
       f.db.drizzle.get(sql`SELECT state FROM conversation_queue_operations
       WHERE id=${f.saved!.request.operationId}`),
@@ -807,139 +811,6 @@ it('interest retirement aborts receipt I/O and rejects its late receipt without 
     expect(native.runCalls).toBe(0)
   } finally {
     physical.resolve()
-    await f.dispose()
-  }
-})
-
-it('an explicit full check waits for the receipt owner then still inspects the root', async () => {
-  const f = await fixture()
-  const read = deferred()
-  native.receipts.mockImplementation(async (input) => {
-    await read.promise
-    input.recordConsumption(input.unresolvedInputIds[0]!)
-  })
-  native.status.mockImplementation(async (input) => noRootEvidence(input))
-  try {
-    f.flow.setInterests([f.sessionId])
-    await f.load()
-    await vi.waitFor(() => expect(native.receipts).toHaveBeenCalledTimes(1))
-    const retry = f.flow.retry({ runId: f.saved!.runId })
-    expect(native.status).not.toHaveBeenCalled()
-    read.resolve()
-    expect((await retry).ok).toBe(false)
-    expect(native.status).toHaveBeenCalledTimes(1)
-    expect(native.receipts).toHaveBeenCalledTimes(1)
-    expect(f.db.conversationRepository.unresolvedSteerInputs(f.saved!.runId)).toHaveLength(0)
-    expect(native.status.mock.calls[0]![0]).toMatchObject({
-      runId: f.saved!.runId,
-      nativeInputIds: expect.arrayContaining([f.saved!.request.inputId]),
-    })
-    // Incorporation is independent of a reliable native ending.
-    expect(f.db.conversationRepository.findRun(f.saved!.runId)?.nativeOutcome).toBeUndefined()
-    expect(native.runCalls).toBe(0)
-  } finally {
-    read.resolve()
-    await f.dispose()
-  }
-})
-
-it('receipt timeout waits for physical cleanup and does not abort the independent root check', async () => {
-  const f = await fixture()
-  const physical = deferred()
-  const childAborted = deferred()
-  native.receipts.mockImplementation(async (_input, signal) => {
-    signal.addEventListener('abort', childAborted.resolve, { once: true })
-    await physical.promise
-    signal.throwIfAborted()
-  })
-  native.status.mockImplementation(async (input, signal) => {
-    expect(signal.aborted).toBe(false)
-    return noRootEvidence(input)
-  })
-  try {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const retry = f.flow.retry({ runId: f.saved!.runId })
-    await vi.waitFor(() => expect(native.receipts).toHaveBeenCalledTimes(1))
-    await vi.advanceTimersByTimeAsync(10_000)
-    await childAborted.promise
-    expect(native.status).not.toHaveBeenCalled()
-    // Another same-binding check must share the still-owned physical work.
-    const sameCheck = f.flow.retry({ runId: f.saved!.runId })
-    expect(native.receipts).toHaveBeenCalledTimes(1)
-    physical.resolve()
-    expect((await retry).ok).toBe(false)
-    expect((await sameCheck).ok).toBe(false)
-    expect(native.status).toHaveBeenCalledTimes(1)
-    expect(f.db.conversationRepository.unresolvedSteerInputs(f.saved!.runId)).toHaveLength(1)
-    expect(native.runCalls).toBe(0)
-  } finally {
-    physical.resolve()
-    vi.useRealTimers()
-    await f.dispose()
-  }
-})
-
-it('a root check timeout exposes Rebuild while retaining the unresolved physical check', async () => {
-  const f = await fixture()
-  const physical = deferred()
-  native.receipts.mockResolvedValue(undefined)
-  native.status.mockImplementation(async (input) => {
-    await physical.promise
-    return noRootEvidence(input)
-  })
-  try {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const retry = f.flow.retry({ runId: f.saved!.runId })
-    await vi.waitFor(() => expect(native.status).toHaveBeenCalledTimes(1))
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect((await retry).ok).toBe(false)
-    const page = await f.load()
-    expect(page.header.sessionIssues).toMatchObject({
-      inputGate: 'read_only',
-      agents: [expect.objectContaining({ agentId: 'codex', action: 'rebuild' })],
-    })
-    expect((await f.flow.retry({ runId: f.saved!.runId })).ok).toBe(false)
-    expect(native.status).toHaveBeenCalledTimes(1)
-    expect(native.runCalls).toBe(0)
-  } finally {
-    physical.resolve()
-    vi.useRealTimers()
-    await f.dispose()
-  }
-})
-
-it('a failed timeout projection cannot prevent logical failure or native cancellation', async () => {
-  const f = await fixture()
-  const physical = deferred()
-  let checkSignal: AbortSignal | undefined
-  native.receipts.mockResolvedValue(undefined)
-  native.status.mockImplementation(async (input, signal) => {
-    checkSignal = signal
-    await physical.promise
-    return noRootEvidence(input)
-  })
-  const original = f.db.conversationRepository.setContinuation.bind(f.db.conversationRepository)
-  const projection = vi
-    .spyOn(f.db.conversationRepository, 'setContinuation')
-    .mockImplementation((...args) => {
-      if (args[3]?.startsWith('Native state check timed out.'))
-        throw Error('Controlled projection failure')
-      return original(...args)
-    })
-  try {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const retry = f.flow.retry({ runId: f.saved!.runId })
-    await vi.waitFor(() => expect(native.status).toHaveBeenCalledTimes(1))
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect((await retry).ok).toBe(false)
-    expect(checkSignal?.aborted).toBe(true)
-    expect((await f.flow.retry({ runId: f.saved!.runId })).ok).toBe(false)
-    expect(native.status).toHaveBeenCalledTimes(1)
-    expect(native.runCalls).toBe(0)
-  } finally {
-    physical.resolve()
-    projection.mockRestore()
-    vi.useRealTimers()
     await f.dispose()
   }
 })

@@ -18,6 +18,10 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import type { AgentRun, ConversationPatch } from '@pact/contracts'
+
+import { recordDiagnostic } from '../../../diagnostics/utility-log'
+import { pathsOverlap } from '../../session-workspace/session-workspace-root'
 import {
   resolveHeadSubtreeOid,
   verifyGitWorktreeRoot,
@@ -1847,4 +1851,505 @@ export function diffReadOnlyGitSnapshots(
         : {}),
     },
   }
+}
+
+export function recordReadOnlyAuditDiagnostic(
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId'>,
+  stage: 'baseline' | 'final',
+  reason: string,
+  exitCode?: number,
+): void {
+  if (reason === 'snapshot_aborted') return
+  const safeReason = /^[a-z0-9_]{1,64}$/u.test(reason) ? reason : 'snapshot_failed'
+  recordDiagnostic({
+    operation: 'delegation',
+    phase: safeReason === 'snapshot_timeout_or_aborted' ? 'timeout' : 'failed',
+    level: 'warn',
+    scope: 'run',
+    delegationStage: 'readonly_audit',
+    readonlyAuditStage: stage,
+    readonlyAuditReason: safeReason,
+    sessionId: run.sessionId,
+    runId: run.id,
+    agentId: run.agentId,
+    ...(exitCode !== undefined ? { exitCode } : {}),
+  })
+}
+
+export async function computeReadOnlyGitAuditOutcome(entry: {
+  readonly cwd: string
+  readonly baseline: ReadOnlyGitSnapshotResult
+}): Promise<ReadOnlyGitAuditOutcome> {
+  if (entry.baseline.status === 'unavailable') {
+    return {
+      status: 'unavailable',
+      reason: entry.baseline.reason,
+      stage: 'baseline',
+      ...(entry.baseline.exitCode !== undefined ? { exitCode: entry.baseline.exitCode } : {}),
+    }
+  }
+  const after = await captureReadOnlyGitSnapshot(entry.cwd).catch(
+    (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+  )
+  return after.status === 'unavailable'
+    ? {
+        status: 'unavailable',
+        reason: after.reason,
+        stage: 'final',
+        ...(after.exitCode !== undefined ? { exitCode: after.exitCode } : {}),
+      }
+    : diffReadOnlyGitSnapshots(entry.baseline.snapshot, after.snapshot)
+}
+
+export async function awaitOverlappingReadOnlyAuditEntries(
+  entries: Iterable<{
+    readonly promise: Promise<void>
+    readonly readOnlyAudit: boolean
+    readonly canonicalCwd?: string | undefined
+  }>,
+  canonicalRoot: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const overlapping: Promise<void>[] = []
+  for (const entry of entries) {
+    if (!entry.readOnlyAudit || !entry.canonicalCwd) continue
+    if (pathsOverlap(entry.canonicalCwd, canonicalRoot)) {
+      overlapping.push(entry.promise.catch(() => undefined))
+    }
+  }
+  if (!overlapping.length) return
+  if (!signal) {
+    await Promise.all(overlapping)
+    return
+  }
+  signal.throwIfAborted()
+  let onAbort: (() => void) | undefined
+  try {
+    await Promise.race([
+      Promise.all(overlapping),
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () =>
+          reject(signal.reason ?? new Error('Aborted while awaiting read-only audit.'))
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+export function resolvePostCheckReadOnlyAuditOutcome(
+  audit: ReadOnlyGitAuditOutcome,
+  options: {
+    readonly overlappedAfter: boolean
+    readonly nativeEffectsState?: AgentRun['nativeEffectsState'] | undefined
+  },
+): ReadOnlyGitAuditOutcome {
+  if (options.overlappedAfter) {
+    return { status: 'unavailable', reason: 'concurrent_write_overlap', stage: 'final' }
+  }
+  if (
+    audit.status === 'clean' &&
+    (options.nativeEffectsState === 'unknown' || options.nativeEffectsState === 'pending')
+  ) {
+    return {
+      status: 'unavailable',
+      reason:
+        options.nativeEffectsState === 'unknown'
+          ? 'native_effects_unknown'
+          : 'native_effects_pending',
+      stage: 'final',
+    }
+  }
+  return audit
+}
+
+export function recordReadOnlyGitAuditOutcomeDiagnostics(
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId'>,
+  audit: Exclude<ReadOnlyGitAuditOutcome, { readonly status: 'clean' }>,
+  baselineUnavailable: boolean,
+): void {
+  if (audit.status === 'unavailable' && !baselineUnavailable) {
+    recordReadOnlyAuditDiagnostic(run, audit.stage, audit.reason, audit.exitCode)
+  } else if (audit.status === 'modified' && audit.diff.auditGapReason) {
+    recordReadOnlyAuditDiagnostic(
+      run,
+      'final',
+      audit.diff.auditGapReason,
+      audit.diff.auditGapExitCode,
+    )
+  }
+}
+
+export async function captureReadOnlyGitBaseline(
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId'>,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<ReadOnlyGitSnapshotResult> {
+  const baseline = await captureReadOnlyGitSnapshot(cwd, signal).catch(
+    (): ReadOnlyGitSnapshotResult => ({ status: 'unavailable', reason: 'snapshot_failed' }),
+  )
+  if (baseline.status === 'unavailable') {
+    recordReadOnlyAuditDiagnostic(run, 'baseline', baseline.reason, baseline.exitCode)
+  }
+  return baseline
+}
+
+export function hasOverlappingPathEntry(
+  entries: ReadonlyMap<string, string>,
+  canonicalRoot: string,
+  ignoreKey?: string,
+): boolean {
+  for (const [key, entryRoot] of entries.entries()) {
+    if (key !== ignoreKey && pathsOverlap(entryRoot, canonicalRoot)) return true
+  }
+  return false
+}
+
+export function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  maxEntries: number,
+  key: K,
+  value: V,
+  isProtectedKey?: (candidateKey: K) => boolean,
+): boolean {
+  if (map.size >= maxEntries && !map.has(key)) {
+    let evictKey: K | undefined
+    for (const candidate of map.keys()) {
+      if (!isProtectedKey || !isProtectedKey(candidate)) {
+        evictKey = candidate
+        break
+      }
+    }
+    if (evictKey === undefined) return false
+    map.delete(evictKey)
+  }
+  map.set(key, value)
+  return true
+}
+
+export interface ReadOnlyGitAuditEntry {
+  readonly cwd: string
+  readonly canonicalCwd: string
+  baseline?: ReadOnlyGitSnapshotResult | undefined
+  concurrentWriteOverlapped: boolean
+  computedAudit?: ReadOnlyGitAuditOutcome | undefined
+}
+
+export function markOverlappingReadOnlyAudits(
+  audits: Iterable<ReadOnlyGitAuditEntry>,
+  canonicalWriteRoot: string,
+): void {
+  for (const entry of audits) {
+    if (pathsOverlap(entry.canonicalCwd, canonicalWriteRoot)) {
+      entry.concurrentWriteOverlapped = true
+    }
+  }
+}
+
+export async function evaluateReadOnlyGitAuditEntry(
+  entry: ReadOnlyGitAuditEntry,
+  baseline: ReadOnlyGitSnapshotResult,
+  activeWriteCheckouts: ReadonlyMap<string, string>,
+  runId: string,
+  readNativeEffectsState: () => AgentRun['nativeEffectsState'] | undefined,
+): Promise<ReadOnlyGitAuditOutcome> {
+  if (entry.computedAudit) return entry.computedAudit
+  if (baseline.status === 'unavailable') {
+    const baselineAudit: ReadOnlyGitAuditOutcome = {
+      status: 'unavailable',
+      reason: baseline.reason,
+      stage: 'baseline',
+      ...(baseline.exitCode !== undefined ? { exitCode: baseline.exitCode } : {}),
+    }
+    entry.computedAudit = baselineAudit
+    return baselineAudit
+  }
+  const overlappedBefore =
+    entry.concurrentWriteOverlapped ||
+    hasOverlappingPathEntry(activeWriteCheckouts, entry.canonicalCwd, runId)
+  const rawAudit: ReadOnlyGitAuditOutcome = overlappedBefore
+    ? { status: 'unavailable', reason: 'concurrent_write_overlap', stage: 'final' }
+    : await computeReadOnlyGitAuditOutcome({ cwd: entry.cwd, baseline })
+  const audit = resolvePostCheckReadOnlyAuditOutcome(rawAudit, {
+    overlappedAfter:
+      !overlappedBefore &&
+      (entry.concurrentWriteOverlapped ||
+        hasOverlappingPathEntry(activeWriteCheckouts, entry.canonicalCwd, runId)),
+    nativeEffectsState: rawAudit.status === 'clean' ? readNativeEffectsState() : undefined,
+  })
+  entry.computedAudit = audit
+  return audit
+}
+
+export function persistReadOnlyGitAuditOutcome<TPatch>(
+  conversations: {
+    recordReadOnlyGitAuditResult: (input: {
+      sessionId: string
+      runId: string
+      outcome:
+        | { readonly status: 'clean' }
+        | ReturnType<typeof toReadOnlyGitAuditPersistenceOutcome>
+      delegationId?: string | undefined
+    }) => TPatch | undefined
+    getRoleDelegation: (id: string) => { status: string } | undefined
+    recordReadOnlyGitAuditUnavailable: (input: {
+      sessionId: string
+      runId: string
+      reason: string
+      stage: 'baseline' | 'final'
+      delegationId?: string | undefined
+    }) => TPatch | undefined
+  },
+  publishIfOpen: (patch: TPatch) => void,
+  settledAudits: Map<string, ReadOnlyGitAuditOutcome>,
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'delegationId' | 'roleId'>,
+  leadRoleId: string,
+  audit: ReadOnlyGitAuditOutcome,
+  baselineUnavailable: boolean,
+): void {
+  const delegationId = run.delegationId ?? undefined
+  if (audit.status === 'clean') {
+    const cleanPatch = conversations.recordReadOnlyGitAuditResult({
+      sessionId: run.sessionId,
+      runId: run.id,
+      outcome: { status: 'clean' },
+      delegationId,
+    })
+    if (cleanPatch) publishIfOpen(cleanPatch)
+    return
+  }
+  recordReadOnlyGitAuditOutcomeDiagnostics(run, audit, baselineUnavailable)
+  const persistedPatch = conversations.recordReadOnlyGitAuditResult({
+    sessionId: run.sessionId,
+    runId: run.id,
+    outcome: toReadOnlyGitAuditPersistenceOutcome(audit),
+    delegationId,
+  })
+  if (persistedPatch) publishIfOpen(persistedPatch)
+  const isSpecialistDelegation = Boolean(
+    run.delegationId && (run.roleId ?? leadRoleId) !== leadRoleId,
+  )
+  if (
+    isSpecialistDelegation &&
+    conversations.getRoleDelegation(run.delegationId!)?.status !== 'cancelled'
+  ) {
+    setBoundedMapEntry(settledAudits, 64, run.id, audit)
+    return
+  }
+  if (audit.status === 'unavailable') {
+    const patch = conversations.recordReadOnlyGitAuditUnavailable({
+      sessionId: run.sessionId,
+      runId: run.id,
+      reason: audit.reason,
+      stage: audit.stage,
+      ...(isSpecialistDelegation ? { delegationId: run.delegationId! } : {}),
+    })
+    if (patch) publishIfOpen(patch)
+  }
+}
+
+export async function finalizeReadOnlyGitSnapshotEntry<TPatch>(options: {
+  readonly snapshots: Map<string, ReadOnlyGitAuditEntry>
+  readonly activeWriteCheckouts: ReadonlyMap<string, string>
+  readonly settledAudits: Map<string, ReadOnlyGitAuditOutcome>
+  readonly conversations: Parameters<typeof persistReadOnlyGitAuditOutcome<TPatch>>[0] & {
+    findRun(runId: string): Pick<AgentRun, 'nativeEffectsState'> | undefined
+  }
+  readonly publishIfOpen: (patch: TPatch) => void
+  readonly run: AgentRun
+  readonly leadRoleId: string
+  readonly isClosedWithoutDrain: () => boolean
+}): Promise<void> {
+  const entry = options.snapshots.get(options.run.id)
+  if (!entry) return
+  if (!entry.baseline) {
+    options.snapshots.delete(options.run.id)
+    return
+  }
+  if (options.isClosedWithoutDrain()) return
+  const baselineUnavailable = entry.baseline.status === 'unavailable'
+  const audit = await evaluateReadOnlyGitAuditEntry(
+    entry,
+    entry.baseline,
+    options.activeWriteCheckouts,
+    options.run.id,
+    () => options.conversations.findRun(options.run.id)?.nativeEffectsState,
+  )
+  if (options.isClosedWithoutDrain()) return
+  persistReadOnlyGitAuditOutcome(
+    options.conversations,
+    options.publishIfOpen,
+    options.settledAudits,
+    options.run,
+    options.leadRoleId,
+    audit,
+    baselineUnavailable,
+  )
+  options.snapshots.delete(options.run.id)
+}
+
+export function publishWorkspaceChangesFinishResult(options: {
+  readonly conversations: {
+    recordWorkspaceChanges(summary: NonNullable<AgentRun['workspaceChanges']>): ConversationPatch
+    recordWorkspaceRecordingUnavailable(runId: string, reason: string): ConversationPatch
+  }
+  readonly publishIfOpen: (patch: ConversationPatch) => void
+  readonly run: Pick<AgentRun, 'id' | 'workspaceChanges'>
+  readonly summary:
+    | (NonNullable<AgentRun['workspaceChanges']> & {
+        readonly undoUnavailableReason?: string | null | undefined
+      })
+    | undefined
+}): void {
+  const { summary, run } = options
+  if (!summary) return
+  if (
+    summary.fileCount > 0 ||
+    summary.state === 'recovery_required' ||
+    run.workspaceChanges !== undefined
+  ) {
+    options.publishIfOpen(options.conversations.recordWorkspaceChanges(summary))
+  } else if (
+    summary.fileCount === 0 &&
+    summary.state === 'mixed' &&
+    summary.undoUnavailableReason
+  ) {
+    options.publishIfOpen(
+      options.conversations.recordWorkspaceRecordingUnavailable(
+        run.id,
+        summary.undoUnavailableReason,
+      ),
+    )
+  }
+}
+
+export async function prepareReadOnlyGitAuditBaseline(options: {
+  readonly snapshots: Map<string, ReadOnlyGitAuditEntry>
+  readonly activeWriteCheckouts: ReadonlyMap<string, string>
+  readonly conversations: {
+    recordReadOnlyGitAuditRequired(input: {
+      readonly sessionId: string
+      readonly runId: string
+      readonly delegationId?: string | undefined
+    }): void
+    recordReadOnlyGitAuditResult(input: {
+      readonly sessionId: string
+      readonly runId: string
+      readonly outcome: {
+        readonly status: 'unavailable'
+        readonly reason: string
+        readonly stage: 'baseline'
+      }
+      readonly delegationId?: string | undefined
+    }): ConversationPatch | undefined
+    recordReadOnlyGitAuditUnavailable(input: {
+      readonly sessionId: string
+      readonly runId: string
+      readonly reason: string
+      readonly stage: 'baseline' | 'final'
+      readonly delegationId?: string | undefined
+    }): ConversationPatch | undefined
+  }
+  readonly publishIfOpen: (patch: ConversationPatch) => void
+  readonly isOwnedAndOpen: () => boolean
+  readonly isProtectedSnapshotKey?: ((runId: string) => boolean) | undefined
+  readonly run: AgentRun
+  readonly cwd: string
+  readonly canonicalAuditCwd: string
+  readonly signal: AbortSignal
+}): Promise<void> {
+  const { snapshots, activeWriteCheckouts, run, cwd, canonicalAuditCwd, signal } = options
+  const delegationId = run.delegationId ?? undefined
+  const auditEntry: ReadOnlyGitAuditEntry = {
+    cwd,
+    canonicalCwd: canonicalAuditCwd,
+    concurrentWriteOverlapped: hasOverlappingPathEntry(
+      activeWriteCheckouts,
+      canonicalAuditCwd,
+      run.id,
+    ),
+  }
+  const admitted = setBoundedMapEntry(
+    snapshots,
+    64,
+    run.id,
+    auditEntry,
+    options.isProtectedSnapshotKey,
+  )
+  if (!admitted) {
+    // Hard 64-entry capacity with all existing owners protected: never evict a protected baseline
+    // and never silently report clean; persist explicit audit_snapshot_capacity_full instead.
+    options.conversations.recordReadOnlyGitAuditRequired({
+      sessionId: run.sessionId,
+      runId: run.id,
+      delegationId,
+    })
+    const resultPatch = options.conversations.recordReadOnlyGitAuditResult({
+      sessionId: run.sessionId,
+      runId: run.id,
+      outcome: {
+        status: 'unavailable',
+        reason: 'audit_snapshot_capacity_full',
+        stage: 'baseline',
+      },
+      delegationId,
+    })
+    if (resultPatch) options.publishIfOpen(resultPatch)
+    const unavailablePatch = options.conversations.recordReadOnlyGitAuditUnavailable({
+      sessionId: run.sessionId,
+      runId: run.id,
+      reason: 'audit_snapshot_capacity_full',
+      stage: 'baseline',
+      delegationId,
+    })
+    if (unavailablePatch) options.publishIfOpen(unavailablePatch)
+    return
+  }
+  const baseline = await captureReadOnlyGitBaseline(run, cwd, signal)
+  if (!options.isOwnedAndOpen()) {
+    snapshots.delete(run.id)
+    return
+  }
+  auditEntry.baseline = baseline
+  options.conversations.recordReadOnlyGitAuditRequired({
+    sessionId: run.sessionId,
+    runId: run.id,
+    delegationId,
+  })
+  if (baseline.status === 'unavailable') {
+    const baselinePatch = options.conversations.recordReadOnlyGitAuditResult({
+      sessionId: run.sessionId,
+      runId: run.id,
+      outcome: { status: 'unavailable', reason: baseline.reason, stage: 'baseline' },
+      delegationId,
+    })
+    if (baselinePatch) options.publishIfOpen(baselinePatch)
+  }
+}
+
+export function toReadOnlyGitAuditPersistenceOutcome(
+  audit: Exclude<ReadOnlyGitAuditOutcome, { readonly status: 'clean' }>,
+):
+  | {
+      readonly status: 'modified'
+      readonly paths: string[]
+      readonly pathHashes: string[]
+      readonly totalCount: number
+      readonly auditGapReason?: string | undefined
+    }
+  | {
+      readonly status: 'unavailable'
+      readonly reason: string
+      readonly stage: 'baseline' | 'final'
+    } {
+  return audit.status === 'modified'
+    ? {
+        status: 'modified',
+        paths: audit.diff.paths,
+        pathHashes: audit.diff.pathHashes,
+        totalCount: audit.diff.totalCount,
+        ...(audit.diff.auditGapReason ? { auditGapReason: audit.diff.auditGapReason } : {}),
+      }
+    : { status: 'unavailable', reason: audit.reason, stage: audit.stage }
 }

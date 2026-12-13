@@ -452,13 +452,20 @@ export class RunOutputArchiver {
     this.foregroundBuffer.discard()
     this.archiveBufferValue?.discard()
     if (!this.failureRecorded) {
+      let patch: ConversationPatch | undefined
       try {
-        const patch = this.host.recordOutputFailure(failure)
+        patch = this.host.recordOutputFailure(failure)
         this.failureRecorded = true
-        this.emitPublished(patch, false)
       } catch (recordError: unknown) {
         if (this.failureRecordingErrorValue === undefined) {
           this.failureRecordingErrorValue = recordError
+        }
+      }
+      if (patch) {
+        try {
+          this.emitPublished(patch, false)
+        } catch {
+          // Subscriber throw must not corrupt durability state of an already-committed failure record.
         }
       }
     }
@@ -671,13 +678,20 @@ export class RunOutputArchiver {
 
   private emitFailureEndingOnce(): void {
     if (this.failureEndingSettled || !this.outputFailureValue) return
+    let patch: ConversationPatch | undefined
     try {
-      const patch = this.host.settleKnownNativeEnding(this.outputFailureValue)
+      patch = this.host.settleKnownNativeEnding(this.outputFailureValue)
       this.failureEndingSettled = true
-      this.emitPublished(patch, false)
     } catch (settleError: unknown) {
       if (this.failureRecordingErrorValue === undefined) {
         this.failureRecordingErrorValue = settleError
+      }
+    }
+    if (patch) {
+      try {
+        this.emitPublished(patch, false)
+      } catch {
+        // Subscriber throw must not mask a committed failure ending.
       }
     }
   }

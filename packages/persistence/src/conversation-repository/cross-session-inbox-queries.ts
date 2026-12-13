@@ -258,17 +258,23 @@ export function coalesceCrossSessionQueuedInput(
       targetReadOnly: sessionTargetRow?.leadCapability === 'read_only',
     })
 
+    const hadArmedStopDispatch = Boolean(existingMeta.dispatchAfterStop)
     const nextQueueState: 'queued' | 'paused' =
       existingRow.queueState === 'paused' ||
       params.initialQueueState === 'paused' ||
-      mergedPauseForPrivilege
+      mergedPauseForPrivilege ||
+      hadArmedStopDispatch
         ? 'paused'
         : 'queued'
     const nextQueueReason =
       nextQueueState === 'paused'
         ? (existingRow.queueReason ??
           params.initialQueueReason?.slice(0, 512) ??
-          (mergedPauseForPrivilege ? CROSS_SESSION_PAUSED_PRIVILEGE_REASON : null))
+          (mergedPauseForPrivilege
+            ? CROSS_SESSION_PAUSED_PRIVILEGE_REASON
+            : hadArmedStopDispatch
+              ? 'A new cross-session message was combined into this queued message. Review and resume when ready.'
+              : null))
         : null
     const nextPauseReasonCode =
       nextQueueState === 'paused'
@@ -284,6 +290,9 @@ export function coalesceCrossSessionQueuedInput(
       !Array.isArray(parsedMetadata)
         ? Object.fromEntries(Object.entries(parsedMetadata))
         : {}
+    Reflect.deleteProperty(rawMetadata, 'dispatchAfterStop')
+    Reflect.deleteProperty(rawMetadata, 'dispatchAfterStopContent')
+    Reflect.deleteProperty(rawMetadata, 'manualResumePermit')
     const updatedMetadataJson = JSON.stringify({
       ...rawMetadata,
       originCrossSession: mergedOrigin,

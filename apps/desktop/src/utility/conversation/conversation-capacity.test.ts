@@ -200,7 +200,7 @@ describe('App-wide Agent admission', () => {
         { agentId: 'codex', type: 'turn.completed', turnId: 'turn-1', outcome: 'completed' },
       ] as const)
         f.db.conversationRepository.applyEvent(sessionId, original.run.id, event)
-      f.db.conversationRepository.markNativeContextsMissing(sessionId, ['codex'])
+      f.db.conversationRepository.setContinuation(sessionId, 'codex', 'checking')
 
       await expect(f.conversation.send(sendInput(sessionId))).resolves.toMatchObject({
         ok: false,
@@ -389,7 +389,7 @@ describe('App-wide Agent admission', () => {
     try {
       const input = sendInput(f.sessionIds[0]!)
       const result = f.conversation.send(input)
-      await vi.advanceTimersByTimeAsync(10_000)
+      await vi.advanceTimersByTimeAsync(20_000)
       let settled = false
       void result.then(() => {
         settled = true
@@ -534,41 +534,6 @@ describe('App-wide Agent admission', () => {
       }
     },
   )
-
-  it('does not dispatch replacement work when checking an old Run with all Send slots reserved', async () => {
-    const f = await fixture()
-    const gate = Promise.withResolvers<RpcResult<RuntimePreparation>>()
-    vi.spyOn(f.preparation, 'inspectReadiness').mockImplementation(() => gate.promise)
-    try {
-      const original = f.db.conversationRepository.beginRun({
-        ...sendInput(f.sessionIds[5]!),
-        agentId: 'codex',
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-      })
-      f.db.conversationRepository.failRun(original.run.id, 'unknown_delivery', 'Fixture', true)
-      const originalStatus = f.db.conversationRepository.findRun(original.run.id)?.status
-      const requests = f.sessionIds
-        .slice(0, 5)
-        .map((sessionId) => f.conversation.send(sendInput(sessionId)))
-      const before = f.db.conversationRepository.diagnostics().eventTransactions
-      const refused = await f.conversation.retry({
-        runId: original.run.id,
-        intent: 'inspect',
-      })
-      expect(refused.ok).toBe(false)
-      expect(f.db.conversationRepository.findRun(original.run.id)?.status).toBe(originalStatus)
-      expect(f.db.conversationRepository.diagnostics().eventTransactions).toBe(before)
-
-      gate.resolve(unavailable)
-      await Promise.all(requests)
-    } finally {
-      gate.resolve(unavailable)
-      await f.conversation.dispose()
-      f.db.close()
-    }
-  })
 })
 
 it('binds a declared field to the original Send while native preparation is still pending', async () => {

@@ -736,14 +736,9 @@ export function dispatchUtilityRpcRequest(
         conversation.respondNativePermission(request.input),
       )
       return
-    case 'conversation.retry.request':
-      replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.retry(request.input),
-      )
-      return
-    case 'native-context.rebuild.request':
-      replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.rebuildNativeContext(request.input),
+    case 'conversation.returned-input.request':
+      replySync('conversation.patch.response', request.requestId, () =>
+        conversation.resolveReturnedInput(request.input),
       )
       return
     case 'comment-draft.save.request':

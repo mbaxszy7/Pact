@@ -61,6 +61,8 @@ export const enFoundationCatalog = {
   'collaboration.notice.workspace_restored_after_accepted_review':
     'Workspace files were restored after the last accepted code review. Review code again before treating these changes as accepted.',
   'collaboration.notice.could_not_continue': 'Collaboration could not continue.',
+  'collaboration.notice.background_work_unconfirmed':
+    'Previous background work could not be confirmed before continuing this workflow. Resume when ready.',
 
   // Canonical workspace archive messages (classified via @pact/contracts/workspace-archive)
   'archive.blocked.too_many_active_tasks':

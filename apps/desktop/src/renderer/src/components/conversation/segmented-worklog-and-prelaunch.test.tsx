@@ -15,7 +15,12 @@ import type { ConversationHistoryControls } from './useConversation'
 
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { AgentActivityList, LiveActivityBar } from './AgentActivityList'
-import { activitySegmentKey, mergeActivityPage, windowFromPage } from './conversation-window'
+import {
+  MAX_RESIDENT_ACTIVITY_SEGMENTS,
+  activitySegmentKey,
+  mergeActivityPage,
+  windowFromPage,
+} from './conversation-window'
 import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 
@@ -180,23 +185,26 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     expect(pureToggle.textContent).not.toMatch(/0 step/iu)
   })
 
-  it('enforces 4-segment LRU cap while protecting the active streaming segment', () => {
+  it('enforces resident segment LRU cap while protecting the active streaming segment', () => {
     const sessionId = crypto.randomUUID()
     const incarnation = crypto.randomUUID()
     const userId = crypto.randomUUID()
-    const runs: AgentRun[] = Array.from({ length: 5 }, (_, index) => ({
-      id: crypto.randomUUID(),
-      sessionId,
-      userMessageId: userId,
-      agentId: 'codex',
-      status: index === 0 ? 'running' : 'completed',
-      attemptCount: 1,
-      settingsRevision: 1,
-      model: null,
-      effort: null,
-      createdAt: now,
-      updatedAt: now,
-    }))
+    const runs: AgentRun[] = Array.from(
+      { length: MAX_RESIDENT_ACTIVITY_SEGMENTS + 1 },
+      (_, index) => ({
+        id: crypto.randomUUID(),
+        sessionId,
+        userMessageId: userId,
+        agentId: 'codex',
+        status: index === 0 ? 'running' : 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    )
     const initialPage: Extract<ConversationPage, { scope: 'messages' }> = {
       scope: 'messages',
       sessionId,
@@ -237,7 +245,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     }
 
     let win = windowFromPage(initialPage)
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < runs.length; i += 1) {
       const r = runs[i]!
       win = mergeActivityPage(win, {
         scope: 'activities',
@@ -250,8 +258,8 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
       })!
     }
 
-    // Cap is 4 resident segments, and active running run[0] must survive eviction!
-    expect(Object.keys(win.activitySegments)).toHaveLength(4)
+    // Cap is MAX_RESIDENT_ACTIVITY_SEGMENTS resident segments, and active running run[0] must survive eviction!
+    expect(Object.keys(win.activitySegments)).toHaveLength(MAX_RESIDENT_ACTIVITY_SEGMENTS)
     expect(win.activitySegments[activitySegmentKey(runs[0]!.id, 0)]).toBeDefined()
     expect(win.activitySegments[activitySegmentKey(runs[1]!.id, 0)]).toBeUndefined()
   })

@@ -1886,28 +1886,16 @@ test(
         beforeInspectQuiescent.trajectory.stepCount,
       )
 
-      // Cold restart -> Check session (intent: 'inspect') adds zero user steps or runs
+      // Cold restart -> opening the session runs silent observation and adds zero user steps or runs
       await restartRealWorkspace(ctx)
       const beforeInspectRunIds = (await readRealConversation(ctx)).runs.map((run) => run.id)
-      const inspectResult = await ctx.page.evaluate(
-        async ({ runId, sessionId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.retryConversationRun(runId, {
-            sessionId,
-            agentId: 'agy',
-            intent: 'inspect',
-          })
-        },
-        { runId: collabRun.id, sessionId: ctx.sessionId },
-      )
-      expect(inspectResult.ok).toBe(true)
 
       await expect
         .poll(
           async () => {
             const snap = await readRealConversation(ctx)
             const agyCtx = snap.nativeContexts.find((c) => c.agentId === 'agy')
-            return agyCtx?.continuationState !== 'checking'
+            return agyCtx?.continuationState === 'ready'
           },
           { timeout: 30_000, intervals: [250, 500, 1000] },
         )

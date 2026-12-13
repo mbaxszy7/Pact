@@ -45,6 +45,7 @@ import {
   conversationImageAssets,
   conversationInputBatches,
   conversationQueueOperations,
+  nativeRebuildOperations,
   roleDelegations,
   sessionRoles,
   sessions,
@@ -69,6 +70,7 @@ import {
   workflowInputWasNotSent,
 } from './collaboration-document-queries.js'
 import {
+  consumeReturnedInputReceiptTx,
   withdrawInputBatch,
   saveCollaboration,
   finishCollaboration,
@@ -122,7 +124,7 @@ export function assertDecisionInput(
     previous &&
     ((previous.dispatchPhase === 'ended' && previous.nativeEffectsState === 'settled') ||
       workflowInputWasNotSent(repo, previous)) &&
-    !repo.nativeRecoveryBlocksInput(input.sessionId)
+    !repo.nativeRecoveryBlocksInput(input.sessionId, { allowUnconfirmedHistory: true })
   if (
     !task ||
     !decision ||
@@ -308,7 +310,7 @@ function freezeReplyCheckpoint(
     status === 'complete' ||
     (mode === 'ask_only' && actor !== collaborationAskActor(task)) ||
     !collaborationAskAvailable(task) ||
-    repo.nativeRecoveryBlocksInput(task.sessionId) ||
+    repo.nativeRecoveryBlocksInput(task.sessionId, { allowUnconfirmedHistory: true }) ||
     repo.hasPendingRoutedContinuation(task.sessionId)
   )
     return undefined
@@ -326,7 +328,8 @@ function freezeReplyCheckpoint(
   if (
     !binding?.nativeSessionId ||
     binding.bindingGeneration === undefined ||
-    binding.continuationState !== 'ready' ||
+    binding.state === 'missing' ||
+    (binding.continuationState !== 'ready' && binding.continuationState !== 'recovery_required') ||
     binding.permissionRequests?.length
   )
     return undefined
@@ -385,6 +388,9 @@ export function receiveCollaborationInput(
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
+    initialQueueReasonKey?: string
+    allowBackgroundWait?: boolean
+    allowFinalizationWait?: boolean
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
@@ -410,6 +416,10 @@ export function receiveCollaborationInput(
       initialQueueState === 'paused' ? (options?.initialQueueReason?.slice(0, 512) ?? null) : null
     const initialQueueReasonCode =
       initialQueueState === 'paused' ? options?.initialQueueReasonCode : undefined
+    const initialQueueReasonKey =
+      initialQueueState === 'paused' ? options?.initialQueueReasonKey : undefined
+    const allowBackgroundWait = options?.allowBackgroundWait === true
+    const allowFinalizationWait = options?.allowFinalizationWait === true
     const priorReceipt = receivedInputReceipt(
       repo,
       input.sessionId,
@@ -428,9 +438,9 @@ export function receiveCollaborationInput(
       .from(collaborationInputs)
       .where(inArray(collaborationInputs.state, ['accepted', 'blocked']))
       .get()!.value
-    if (count >= 5)
+    if (count >= 64)
       throw new RunOperationConflictError(
-        'All five received-input slots are occupied. Your draft was preserved.',
+        'Too many queued messages are pending across sessions. Your draft was preserved.',
       )
     const session = repo.database
       .select()
@@ -448,6 +458,7 @@ export function receiveCollaborationInput(
     if (
       !session.queueEnabled &&
       !originCrossSession &&
+      !allowBackgroundWait &&
       (!collaboration(repo, input.sessionId) ||
         collaboration(repo, input.sessionId)?.status === 'complete')
     )
@@ -749,17 +760,44 @@ export function receiveCollaborationInput(
         ...(originSideChat ? { originSideChat } : {}),
         ...(originCrossSession ? { originCrossSession } : {}),
         ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
+        ...(initialQueueReasonKey ? { pauseReasonKey: initialQueueReasonKey } : {}),
+        ...(allowBackgroundWait ? { allowBackgroundWait: true } : {}),
+        ...(allowFinalizationWait ? { allowFinalizationWait: true } : {}),
       }),
     )
     if (Buffer.byteLength(metadata) > 64 * 1024)
       throw new RunOperationConflictError('Received metadata exceeds 64 KiB.')
     const now = new Date().toISOString()
+    const queuedReturnId =
+      input.returnedInputOperationId ??
+      (!isExternalOrigin && freezeDrafts
+        ? repo.rebuildInputRecovery(input.sessionId)?.operationId
+        : undefined)
+    let withdrewPendingReturnedBatch = false
+    if (queuedReturnId) {
+      withdrewPendingReturnedBatch = consumeReturnedInputReceiptTx(repo, {
+        sessionId: input.sessionId,
+        operationId: queuedReturnId,
+        replacementMessageId: input.clientMessageId,
+        explicitReturnOperation: Boolean(input.returnedInputOperationId),
+        reason: input.returnedInputOperationId ? 'returned_input_queued' : 'new_input_queued',
+      })
+    }
+    const effectiveTask =
+      task && withdrewPendingReturnedBatch
+        ? (() => {
+            const refreshed = collaboration(repo, input.sessionId)
+            return refreshed && refreshed.id === task.id && refreshed.status !== 'complete'
+              ? refreshed
+              : undefined
+          })()
+        : task
     repo.freezeInputBatch({
       sessionId: input.sessionId,
       clientMessageId: input.clientMessageId,
       commentsRevision: session.commentsRevision,
       actor,
-      ...(task && !askOnly ? { taskId: task.id } : {}),
+      ...(effectiveTask && !askOnly ? { taskId: effectiveTask.id } : {}),
       inputId,
       ...(isExternalOrigin ? { pendingReceiptId: input.clientMessageId } : {}),
       preserveDraftComments: !freezeDrafts,
@@ -770,7 +808,7 @@ export function receiveCollaborationInput(
       .values({
         id: input.clientMessageId,
         sessionId: input.sessionId,
-        taskId: task?.id ?? null,
+        taskId: effectiveTask?.id ?? null,
         anchorRunId:
           anchorRunId ??
           task?.runId ??
@@ -853,8 +891,8 @@ export function receiveCollaborationInput(
       repo.requireInstalledQueueReturn(input.sessionId, input.queueReturnOperationId)
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
     }
-    if (!workflowCommand && !inTaskReview) {
-      if (!askOnly && task && task.awaitingDelegationId) {
+    if (effectiveTask && !workflowCommand && !inTaskReview) {
+      if (!askOnly && effectiveTask.awaitingDelegationId) {
         const cancelled = repo.database
           .update(roleDelegations)
           .set({
@@ -865,7 +903,7 @@ export function receiveCollaborationInput(
           })
           .where(
             and(
-              eq(roleDelegations.id, task.awaitingDelegationId),
+              eq(roleDelegations.id, effectiveTask.awaitingDelegationId),
               eq(roleDelegations.sessionId, input.sessionId),
               inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
             ),
@@ -874,9 +912,9 @@ export function receiveCollaborationInput(
           .get()
         if (cancelled) {
           saveCollaboration(repo, {
-            ...task,
+            ...effectiveTask,
             awaitingDelegationId: undefined,
-            revision: task.revision + 1,
+            revision: effectiveTask.revision + 1,
           })
         }
       }
@@ -906,19 +944,32 @@ export function receiveCollaborationInput(
   })
 }
 
-export function pendingCollaborationInputs(repo: ConversationRepositoryHost) {
+export function pendingCollaborationInputs(
+  repo: ConversationRepositoryHost,
+  cursor?: { createdAt: string; id: string },
+  limit = 16,
+) {
+  const safeLimit = Math.max(1, Math.min(limit, 64))
   return repo.database
     .select({
       sessionId: collaborationInputs.sessionId,
       id: collaborationInputs.id,
+      queueRevision: collaborationInputs.queueRevision,
       deadline: collaborationInputs.deadline,
+      createdAt: collaborationInputs.createdAt,
     })
     .from(collaborationInputs)
     .where(
-      and(eq(collaborationInputs.state, 'accepted'), eq(collaborationInputs.queueState, 'queued')),
+      and(
+        eq(collaborationInputs.state, 'accepted'),
+        eq(collaborationInputs.queueState, 'queued'),
+        cursor
+          ? sql`(${collaborationInputs.createdAt} > ${cursor.createdAt} OR (${collaborationInputs.createdAt} = ${cursor.createdAt} AND ${collaborationInputs.id} > ${cursor.id}))`
+          : undefined,
+      ),
     )
-    .orderBy(asc(collaborationInputs.createdAt))
-    .limit(5)
+    .orderBy(asc(collaborationInputs.createdAt), asc(collaborationInputs.id))
+    .limit(safeLimit)
     .all()
 }
 
@@ -1351,4 +1402,51 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
     .run()
   recoverUnsentPlanQuestions(repo)
   recoverIncompleteSyncMainOperations(repo.database)
+  // Reconcile pre-upgrade returned-input receipts (`pending`/`installed`) whose provably unsent
+  // batch is still referenced by an active task (bounded scan; idempotent `withdrawInputBatch`).
+  const legacyReturnedRows = repo.database
+    .select({
+      sessionId: nativeRebuildOperations.sessionId,
+      returnedInputJson: nativeRebuildOperations.returnedInputJson,
+    })
+    .from(nativeRebuildOperations)
+    .innerJoin(
+      collaborationTasks,
+      and(
+        eq(collaborationTasks.sessionId, nativeRebuildOperations.sessionId),
+        eq(collaborationTasks.active, true),
+      ),
+    )
+    .where(
+      and(
+        eq(nativeRebuildOperations.stage, 'completed'),
+        isNotNull(nativeRebuildOperations.returnedInputJson),
+      ),
+    )
+    .limit(128)
+    .all()
+  for (const row of legacyReturnedRows) {
+    if (!row.returnedInputJson) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(row.returnedInputJson)
+    } catch {
+      continue
+    }
+    if (!parsed || typeof parsed !== 'object') continue
+    const state = Reflect.get(parsed, 'state')
+    const runId = Reflect.get(parsed, 'runId')
+    const batchRef = Reflect.get(parsed, 'inputBatchRef')
+    const batchId = batchRef && typeof batchRef === 'object' ? Reflect.get(batchRef, 'id') : null
+    if (
+      (state !== 'pending' && state !== 'installed') ||
+      typeof runId !== 'string' ||
+      typeof batchId !== 'string'
+    ) {
+      continue
+    }
+    const run = repo.findRun(runId)
+    if (!run || !workflowInputWasNotSent(repo, run)) continue
+    withdrawInputBatch(repo, batchId)
+  }
 }

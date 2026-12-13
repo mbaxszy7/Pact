@@ -139,6 +139,39 @@ export function cloneActiveSessionRolesTx(
   }
 }
 
+export function buildResetRoleNativeContextValues(
+  nextAgentId: RuntimeAgentId,
+  nextGeneration: number,
+  updatedAt: string,
+  overrides?: {
+    readonly state?: 'superseded' | 'missing'
+    readonly recoveryReason?: string | null
+    readonly recoveryFailureKind?: 'context_resume_failed' | null
+    readonly recoveryFailureMessage?: string | null
+  },
+) {
+  return {
+    agentId: nextAgentId,
+    nativeSessionId: null,
+    bindingGeneration: nextGeneration,
+    executorId: null,
+    continuationState: 'ready' as const,
+    recoveryReason: overrides?.recoveryReason ?? null,
+    recoveryAction: null,
+    permissionRequestsJson: null,
+    state: overrides?.state ?? ('superseded' as const),
+    lastRunId: null,
+    recoveryFailureKind: overrides?.recoveryFailureKind ?? null,
+    recoveryFailureMessage: overrides?.recoveryFailureMessage ?? null,
+    rebuildMessageCount: null,
+    rebuiltThroughSequence: null,
+    forkThroughSequence: null,
+    deliveredCutoffIdsJson: null,
+    workspaceSyncJournalSeq: -1,
+    updatedAt,
+  }
+}
+
 export function resetRoleNativeContextForCliSwitch(
   transaction: DrizzleTransaction,
   sessionId: string,
@@ -156,26 +189,7 @@ export function resetRoleNativeContextForCliSwitch(
   if (!existing) return
   transaction
     .update(nativeAgentContexts)
-    .set({
-      agentId: nextAgentId,
-      nativeSessionId: null,
-      bindingGeneration: existing.bindingGeneration + 1,
-      executorId: null,
-      continuationState: 'ready',
-      recoveryReason: null,
-      recoveryAction: null,
-      permissionRequestsJson: null,
-      state: 'superseded',
-      lastRunId: null,
-      recoveryFailureKind: null,
-      recoveryFailureMessage: null,
-      rebuildMessageCount: null,
-      rebuiltThroughSequence: null,
-      forkThroughSequence: null,
-      deliveredCutoffIdsJson: null,
-      workspaceSyncJournalSeq: -1,
-      updatedAt,
-    })
+    .set(buildResetRoleNativeContextValues(nextAgentId, existing.bindingGeneration + 1, updatedAt))
     .where(
       and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
     )

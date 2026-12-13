@@ -83,6 +83,7 @@ export interface UseConversationComposerControllerOptions {
   mainSyncComposerBlocked: boolean
   sending: boolean
   responseInProgress: boolean
+  backgroundWorking?: boolean | undefined
   queueEnabled: boolean
   inputTakeover: boolean
   decisionKey?: string | undefined
@@ -180,6 +181,7 @@ export function useConversationComposerController({
   mainSyncComposerBlocked,
   sending,
   responseInProgress,
+  backgroundWorking = false,
   queueEnabled,
   inputTakeover,
   decisionKey,
@@ -851,7 +853,7 @@ export function useConversationComposerController({
       return
     }
     if (responseInProgress && !queueEnabled && !unfinishedTask) return
-    if (responseInProgress && queuedInput) {
+    if ((responseInProgress || backgroundWorking) && queuedInput) {
       onNotice(t('conversation.composer.queue_full'))
       return
     }

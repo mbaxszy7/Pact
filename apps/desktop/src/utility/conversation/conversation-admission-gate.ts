@@ -1,15 +1,31 @@
-import type { AgentRun, ConversationPatch, RuntimeAgentId, SessionIssues } from '@pact/contracts'
+import type {
+  AgentRun,
+  BackgroundStopTarget,
+  ConversationPatch,
+  NativeAgentContext,
+  RuntimeAgentId,
+  SessionIssues,
+} from '@pact/contracts'
 
-import { AGENTS, agentDisplayName, LEAD_ROLE_ID, resolveActiveRoles } from '@pact/contracts'
+import { AGENTS, LEAD_ROLE_ID, resolveActiveRoles } from '@pact/contracts'
 import { projectSessionIssues } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
-import type { NativeObservation } from './conversation-types'
 
 import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { isCodexArchivedSessionRejection } from './agent-execution-error'
+import { resolveSessionRoleConfig, type NativeObservation } from './conversation-types'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
+
+function isLiveBackgroundObservation(owner: NativeObservation | undefined, runId: string): boolean {
+  return Boolean(
+    owner &&
+    (owner.adapter.hasLiveBackgroundWork
+      ? owner.adapter.hasLiveBackgroundWork(runId)
+      : owner.adapter.hasActiveBackgroundWork?.(runId)),
+  )
+}
 
 /**
  * Single authoritative source of truth for Conversation admission, capacity,
@@ -21,6 +37,14 @@ import { presentSessionIssues } from './session-issues'
 export class ConversationAdmissionGate {
   constructor(private readonly core: ConversationRuntimeCore) {}
 
+  private get optionalExecutor(): ConversationRuntimeCore['executor'] | undefined {
+    return this.core.executor
+  }
+
+  private get optionalSendAndSteer(): ConversationRuntimeCore['sendAndSteer'] | undefined {
+    return this.core.sendAndSteer
+  }
+
   private get delegations(): ConversationRuntimeCore['delegations'] | undefined {
     return this.core.delegations
   }
@@ -31,13 +55,24 @@ export class ConversationAdmissionGate {
       this.core.preparingSends.size +
       this.core.preparingContinuations.size +
       this.core.routingOpenInputs.size +
-      this.core.nativeRebuilds.size +
+      this.core.directFanoutPrepCount +
       this.core.nativeChecks.size +
       this.core.nativeForks.size +
       (this.delegations?.activePreparationCount() ?? 0) +
       [...this.core.skillDiscoveries.values()].filter(
         (owner) => ![...owner.readers].some((reader) => reader.reserved),
       ).length
+    )
+  }
+
+  private hasWorkspaceFinalizationBarrier(
+    sessionId: string,
+    ignoreFanoutBatchId?: string | null,
+  ): boolean {
+    return (
+      Boolean(
+        this.optionalExecutor?.isSessionFinalizingWorkspaceChanges(sessionId, ignoreFanoutBatchId),
+      ) || Boolean(this.optionalExecutor?.hasFailedWorkspaceFinalization(sessionId))
     )
   }
 
@@ -59,22 +94,39 @@ export class ConversationAdmissionGate {
           (owner.sessionId === sessionId || owner.sourceSessionId === sessionId),
       ) ||
       this.core.activeExecutions.has(sessionId) ||
-      this.core.sendAndSteer.hasDirectFanout(sessionId) ||
+      Boolean(this.optionalSendAndSteer?.hasDirectFanout(sessionId)) ||
       this.core.preparingContinuations.has(sessionId) ||
+      this.hasWorkspaceFinalizationBarrier(sessionId) ||
       Boolean(
         allowUnresolvedArchive
           ? this.delegations?.isAdvancingOrPreparing(sessionId)
           : this.delegations?.hasPendingDelegation(sessionId, forNativeRecoveryRunId),
       ) ||
       this.core.routingOpenInputs.has(sessionId) ||
-      this.core.nativeRebuilds.has(sessionId) ||
       (includeBackground &&
-        [...this.core.adapters.entries()].some(
-          ([key, entry]) =>
-            key.startsWith(`${sessionId}:`) && Boolean(entry.adapter.hasActiveBackgroundWork?.()),
-        )) ||
+        (Boolean(this.activeBackgroundOwner(sessionId)) ||
+          this.hasWorkspaceFinalizationBarrier(sessionId) ||
+          [...this.core.adapters.entries()].some(
+            ([key, entry]) =>
+              key.startsWith(`${sessionId}:`) &&
+              Boolean(
+                entry.adapter.hasLiveBackgroundWork?.() ??
+                entry.adapter.hasActiveBackgroundWork?.(),
+              ),
+          ))) ||
       [...this.core.preparingSends.values()].some((entry) => entry.input.sessionId === sessionId)
     )
+  }
+
+  /**
+   * Returns true only when a persistent role's binding continuation state genuinely
+   * prevents explicit interactive Send (decoupling non-missing post-restart/disconnected recovery_required).
+   */
+  isBindingContinuationBlockingSend(
+    binding: Pick<NativeAgentContext, 'continuationState' | 'state' | 'recoveryAction'> | undefined,
+  ): boolean {
+    if (!binding || binding.continuationState === 'ready') return false
+    return binding.continuationState !== 'recovery_required'
   }
 
   isCurrentBackground(run: AgentRun): boolean {
@@ -85,7 +137,225 @@ export class ConversationAdmissionGate {
     )
   }
 
-  /** All new execution admissions share this gate; confirmed work permits explicit Send. */
+  /**
+   * Lists all live background execution owners currently holding native execution authority
+   * for this session (scoped strictly by sessionId, runId, generation, and cursor).
+   */
+  listLiveBackgroundOwners(
+    sessionId: string,
+    options?: {
+      readonly ignoreFanoutBatchId?: string | null | undefined
+      readonly includeEndingForeground?: boolean | undefined
+    },
+  ): Array<{
+    readonly run: AgentRun
+    readonly owner: NativeObservation
+    readonly work: 'working' | 'stoppable' | undefined
+    readonly stopping: boolean
+    readonly stopUnconfirmed: boolean
+  }> {
+    const ignoreBatch = options?.ignoreFanoutBatchId ?? null
+    const activeRunIds = new Set(
+      this.core.activeExecutions.forSession(sessionId).map((entry) => entry.run.id),
+    )
+    const owners: Array<{
+      readonly run: AgentRun
+      readonly owner: NativeObservation
+      readonly work: 'working' | 'stoppable' | undefined
+      readonly stopping: boolean
+      readonly stopUnconfirmed: boolean
+    }> = []
+    for (const [obsRunId, owner] of this.core.nativeObservations.entries()) {
+      if (owner.sessionId !== sessionId) continue
+      const inForeground = activeRunIds.has(obsRunId)
+      if (inForeground && !options?.includeEndingForeground) continue
+      if (!isLiveBackgroundObservation(owner, obsRunId)) continue
+      const run = this.core.conversations.findRun(obsRunId)
+      if (!run) continue
+      if (
+        inForeground &&
+        !(run.dispatchPhase === 'ended' && run.nativeEffectsState === 'pending')
+      ) {
+        continue
+      }
+      if (ignoreBatch && run.fanoutBatchId === ignoreBatch) continue
+      const work = run.executorId
+        ? owner.adapter.backgroundWork?.(run.id, run.executorId)
+        : undefined
+      owners.push({
+        run,
+        owner,
+        work,
+        stopping: Boolean(owner.backgroundStop),
+        stopUnconfirmed: Boolean(owner.backgroundStopUnconfirmed),
+      })
+    }
+    return owners
+  }
+
+  /**
+   * Returns the live background execution owner currently holding native execution authority
+   * for this session (scoped strictly by sessionId, runId, generation, and cursor).
+   */
+  activeBackgroundOwner(
+    sessionId: string,
+    options?: {
+      readonly ignoreFanoutBatchId?: string | null | undefined
+      readonly includeEndingForeground?: boolean | undefined
+    },
+  ) {
+    return this.listLiveBackgroundOwners(sessionId, options)[0]
+  }
+
+  /**
+   * Returns true when an ordinary Send can execute immediately in the SAME live persistent
+   * session while keeping existing background tasks running untouched (decoupled background/send).
+   */
+  canAcceptImmediateSendWithLiveBackground(params: {
+    readonly sessionId: string
+    readonly targetAgentId: RuntimeAgentId
+    readonly targetRoleId: string
+    readonly hasWorkflowTask: boolean
+    readonly hasPactCommand: boolean
+    readonly isParallelFanout: boolean
+    readonly isCleanBrief: boolean
+    readonly isAskOnly: boolean
+    readonly isReplyToDecision: boolean
+    readonly observedStop: boolean
+  }): boolean {
+    if (
+      params.hasWorkflowTask ||
+      params.hasPactCommand ||
+      params.isParallelFanout ||
+      params.isCleanBrief ||
+      params.isAskOnly ||
+      params.isReplyToDecision ||
+      params.observedStop
+    ) {
+      return false
+    }
+    if (this.core.activeExecutions.has(params.sessionId)) return false
+    if (this.hasSessionOperation(params.sessionId, false, undefined, true)) return false
+    const owners = this.listLiveBackgroundOwners(params.sessionId, {
+      includeEndingForeground: true,
+    })
+    if (owners.length !== 1) return false
+    const bg = owners[0]!
+    if (
+      bg.stopping ||
+      bg.stopUnconfirmed ||
+      bg.run.agentId !== params.targetAgentId ||
+      (bg.run.roleId ?? LEAD_ROLE_ID) !== params.targetRoleId ||
+      !bg.owner.adapter.canAcceptTurnWithLiveBackground
+    ) {
+      return false
+    }
+    const session = this.core.sessions.find(params.sessionId)
+    const project = session ? this.core.projects.find(session.projectId) : undefined
+    if (!session || !project || session.status === 'archived') return false
+    const roleConfig = resolveSessionRoleConfig(
+      session.settings,
+      params.targetAgentId,
+      params.targetRoleId,
+      { allowLegacyFallback: true },
+    )
+    if (roleConfig.roleId !== LEAD_ROLE_ID && roleConfig.roleCapability === 'read_only') {
+      return false
+    }
+    const effectiveCwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+    const nativeContext = this.core.conversations.nativeContext(
+      params.sessionId,
+      params.targetAgentId,
+      roleConfig.roleId,
+    )
+    const effectivePermissionMode = session.parentSessionId ? 'ask' : roleConfig.permissionMode
+    return bg.owner.adapter.canAcceptTurnWithLiveBackground({
+      sessionId: params.sessionId,
+      roleId: roleConfig.roleId,
+      cwd: effectiveCwd,
+      nativeSessionId: nativeContext?.nativeSessionId ?? bg.run.nativeSessionId,
+      model: roleConfig.model ?? undefined,
+      effort: roleConfig.effort ?? undefined,
+      permissionMode: effectivePermissionMode,
+      speed: roleConfig.speed,
+    })
+  }
+
+  /**
+   * Shared validator for composite "Stop background & send now" used both BEFORE calling
+   * `stopBackgroundWork` and again during `dispatchReceivedInput`. Accepts either an exact
+   * match on the effective queued anchor OR a sibling Run in the same parallel fan-out batch
+   * when the original anchor already settled cleanly.
+   */
+  queuedStopTargetMatchesAnchor(
+    sessionId: string,
+    effectiveAnchor: AgentRun,
+    target: BackgroundStopTarget,
+  ): boolean {
+    if (
+      target.runId === effectiveAnchor.id &&
+      (effectiveAnchor.bindingGeneration ?? 1) === target.bindingGeneration &&
+      effectiveAnchor.nativeSessionId === target.nativeSessionId &&
+      effectiveAnchor.executorId === target.executorId
+    ) {
+      return true
+    }
+    if (!effectiveAnchor.fanoutBatchId) return false
+    const targetRun = this.core.conversations.findRun(target.runId)
+    return Boolean(
+      targetRun &&
+      targetRun.sessionId === sessionId &&
+      targetRun.fanoutBatchId === effectiveAnchor.fanoutBatchId &&
+      (targetRun.bindingGeneration ?? 1) === target.bindingGeneration &&
+      targetRun.nativeSessionId === target.nativeSessionId &&
+      targetRun.executorId === target.executorId &&
+      effectiveAnchor.status === 'completed' &&
+      (effectiveAnchor.nativeEffectsState === 'settled' ||
+        effectiveAnchor.nativeEffectsState === 'not_dispatched'),
+    )
+  }
+
+  /**
+   * Dispatch-time settlement verifier for a composite Stop-and-Send target: requires BOTH
+   * identity match with `effectiveAnchor` AND confirmed settlement of the actual stopped `targetRun`.
+   */
+  classifyQueuedStopTargetForDispatch(
+    sessionId: string,
+    effectiveAnchor: AgentRun,
+    target: BackgroundStopTarget,
+  ): 'mismatch' | 'pending' | 'unknown' | 'settled' {
+    if (!this.queuedStopTargetMatchesAnchor(sessionId, effectiveAnchor, target)) {
+      return 'mismatch'
+    }
+    const targetRun = this.core.conversations.findRun(target.runId)
+    if (!targetRun || targetRun.sessionId !== sessionId) return 'mismatch'
+    if (targetRun.nativeEffectsState === 'unknown') return 'unknown'
+    if (
+      ['starting', 'running', 'recovering'].includes(targetRun.status) ||
+      targetRun.nativeEffectsState === 'pending' ||
+      !['ended', 'not_sent', 'rejected'].includes(targetRun.dispatchPhase ?? 'not_sent')
+    ) {
+      return 'pending'
+    }
+    if (
+      targetRun.nativeEffectsState === 'settled' ||
+      targetRun.nativeEffectsState === 'not_dispatched'
+    ) {
+      return 'settled'
+    }
+    return 'unknown'
+  }
+
+  /** True when a persistent binding (optionally scoped to targetRoleId) still has unsettled work. */
+  hasUnknownBackgroundForAutomaticWrite(sessionId: string, targetRoleId?: string): boolean {
+    return this.core.conversations.hasUnsettledPersistentBindingWork(sessionId, targetRoleId)
+  }
+
+  /**
+   * Single-writer execution gate: blocks launching an overlapping native actor when foreground
+   * Stop, live background work, or pending unsettled effects are active. Historical dead
+   * `unknown` runs with zero live owners never block explicit user Send or read-only delegations.
+   */
   hasBlockingBackgroundWork(
     sessionId: string,
     options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
@@ -100,8 +370,23 @@ export class ConversationAdmissionGate {
     ) {
       return true
     }
+    if (
+      this.activeBackgroundOwner(sessionId, options) ||
+      this.hasWorkspaceFinalizationBarrier(sessionId, ignoreBatch)
+    ) {
+      return true
+    }
     const activeRunIds = new Set(activeExecutions.map((entry) => entry.run.id))
     const contexts = this.core.conversations.nativeContexts(sessionId)
+    const isLiveForRun = (runId: string): boolean => {
+      const owner = this.core.nativeObservations.get(runId)
+      if (!owner) return false
+      return Boolean(
+        owner.adapter.hasLiveBackgroundWork
+          ? owner.adapter.hasLiveBackgroundWork(runId)
+          : owner.adapter.hasActiveBackgroundWork?.(runId),
+      )
+    }
     const hasBlockedContext = contexts.some((binding) => {
       const latest = this.core.conversations.latestAgentRun(
         sessionId,
@@ -112,25 +397,14 @@ export class ConversationAdmissionGate {
       if (
         latest &&
         ['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') &&
-        (['pending', 'unknown'].includes(latest.nativeEffectsState ?? '') ||
-          Boolean(
-            this.core.nativeObservations
-              .get(latest.id)
-              ?.adapter.hasActiveBackgroundWork?.(latest.id),
-          ))
+        (latest.nativeEffectsState === 'pending' || isLiveForRun(latest.id))
       ) {
         return true
       }
       const run = binding.lastRunId && this.core.conversations.findRun(binding.lastRunId)
       if (!run || !this.isCurrentBackground(run)) return false
-      const owner = this.ownedBackground(run)
-      return Boolean(
-        !owner ||
-        owner.backgroundStop ||
-        owner.backgroundStopUnconfirmed ||
-        run.nativeEffectsState === 'unknown' ||
-        !owner.adapter.backgroundWork?.(run.id, run.executorId!),
-      )
+      if (run.nativeEffectsState === 'pending') return true
+      return isLiveForRun(run.id)
     })
     if (hasBlockedContext) return true
     const unsettledCold = this.core.conversations.unsettledColdNativeRun(
@@ -139,19 +413,7 @@ export class ConversationAdmissionGate {
       ignoreBatch,
     )
     if (unsettledCold && !activeRunIds.has(unsettledCold.id)) {
-      const owner = this.core.nativeObservations.get(unsettledCold.id)
-      const activeColdWork = Boolean(
-        owner?.adapter.hasActiveBackgroundWork?.(unsettledCold.id) &&
-        unsettledCold.executorId &&
-        owner.adapter.backgroundWork?.(unsettledCold.id, unsettledCold.executorId),
-      )
-      if (
-        !owner ||
-        owner.backgroundStop ||
-        owner.backgroundStopUnconfirmed ||
-        unsettledCold.nativeEffectsState === 'unknown' ||
-        !activeColdWork
-      ) {
+      if (unsettledCold.nativeEffectsState === 'pending' || isLiveForRun(unsettledCold.id)) {
         return true
       }
     }
@@ -170,20 +432,22 @@ export class ConversationAdmissionGate {
         return false
       }
       return (
-        ['pending', 'unknown'].includes(latest.nativeEffectsState ?? '') ||
-        (['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') &&
-          Boolean(
-            this.core.nativeObservations
-              .get(latest.id)
-              ?.adapter.hasActiveBackgroundWork?.(latest.id),
-          ))
+        latest.nativeEffectsState === 'pending' ||
+        (['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') && isLiveForRun(latest.id))
       )
     })
   }
 
   ownedBackground(run: AgentRun): NativeObservation | undefined {
     const owner = this.core.nativeObservations.get(run.id)
-    return owner?.adapter.hasActiveBackgroundWork?.(run.id) &&
+    const live = owner
+      ? Boolean(
+          owner.adapter.hasLiveBackgroundWork
+            ? owner.adapter.hasLiveBackgroundWork(run.id)
+            : owner.adapter.hasActiveBackgroundWork?.(run.id),
+        )
+      : false
+    return live &&
       this.isCurrentBackground(run) &&
       this.core.conversations.ownsBackgroundControl(run.id)
       ? owner
@@ -224,7 +488,6 @@ export class ConversationAdmissionGate {
       [...this.core.preparingContinuations.values()].some((entry) => belongs(entry.sessionId)) ||
       (this.delegations?.activeSessionIds().some(belongs) ?? false) ||
       [...this.core.activeExecutions.values()].some((entry) => belongs(entry.run.sessionId)) ||
-      [...this.core.nativeRebuilds.keys()].some(belongs) ||
       [...this.core.forkPreparations.keys()].some(belongs) ||
       [...this.core.nativeForks.values()].some(
         (owner) =>
@@ -260,8 +523,22 @@ export class ConversationAdmissionGate {
       return pathsOverlap(canonicalizePathSync(effectiveCwd), targetRoot)
     }
 
-    const durable = this.core.conversations.listSessionIdsWithNativeWork(128)
-    if (durable.truncated || durable.sessionIds.some(sessionOverlapsTarget)) {
+    // Scan durable unsettled work in bounded indexed keyset pages (up to 64 × 128 = 8,192
+    // distinct sessions) so >128 historical-unknown sessions in unrelated checkouts never trigger
+    // a global fail-closed Undo cliff while overlapping checkouts stay strictly protected.
+    let cursor: string | undefined
+    for (let pageIndex = 0; pageIndex < 64; pageIndex += 1) {
+      const page = this.core.conversations.listSessionIdsWithNativeWorkPage(128, cursor)
+      if (page.sessionIds.some(sessionOverlapsTarget)) {
+        return true
+      }
+      if (!page.nextCursor) {
+        cursor = undefined
+        break
+      }
+      cursor = page.nextCursor
+    }
+    if (cursor !== undefined) {
       return true
     }
 
@@ -276,7 +553,6 @@ export class ConversationAdmissionGate {
       [...this.core.activeExecutions.values()].some((entry) =>
         sessionOverlapsTarget(entry.run.sessionId),
       ) ||
-      [...this.core.nativeRebuilds.keys()].some(sessionOverlapsTarget) ||
       [...this.core.forkPreparations.keys()].some(sessionOverlapsTarget) ||
       [...this.core.nativeForks.values()].some(
         (owner) =>
@@ -288,7 +564,8 @@ export class ConversationAdmissionGate {
           Boolean(entry.adapter.hasActiveBackgroundWork?.()) &&
           (pathsOverlap(canonicalizePathSync(entry.cwd), targetRoot) ||
             sessionOverlapsTarget(entry.sessionId)),
-      )
+      ) ||
+      Boolean(this.optionalExecutor?.hasOverlappingReadOnlyAudit(targetRoot))
     )
   }
 
@@ -298,7 +575,6 @@ export class ConversationAdmissionGate {
       this.core.preparingContinuations.has(sessionId) ||
       Boolean(this.delegations?.isAdvancingOrPreparing(sessionId)) ||
       this.core.routingOpenInputs.has(sessionId) ||
-      this.core.nativeRebuilds.has(sessionId) ||
       [...this.core.nativeChecks.keys()].some((key) => key.startsWith(`${sessionId}:`)) ||
       this.core.forkPreparations.has(sessionId) ||
       [...this.core.nativeForks.values()].some(
@@ -314,11 +590,12 @@ export class ConversationAdmissionGate {
       !this.core.sessions.nativeInitialized() ||
       this.core.nativeQuitPreparation?.sealed ||
       this.core.activeExecutions.size ||
+      (this.optionalSendAndSteer?.activeDirectFanoutCount() ?? 0) ||
+      (this.optionalExecutor?.finalizingAuditSnapshots().length ?? 0) ||
       this.core.preparingSends.size ||
       this.core.preparingContinuations.size ||
       (this.delegations?.activeSessionIds().length ?? 0) ||
       this.core.routingOpenInputs.size ||
-      this.core.nativeRebuilds.size ||
       this.core.nativeChecks.size ||
       this.core.forkPreparations.size ||
       this.core.nativeForks.size ||
@@ -411,6 +688,22 @@ export class ConversationAdmissionGate {
       }
       addRun(this.core.conversations.latestAgentRun(sessionId, agentId, context?.bindingGeneration))
     }
+    const liveBackgroundOwners = this.listLiveBackgroundOwners(sessionId)
+    const liveBackgroundRunIds = new Set<string>()
+    const priorityRunIds = new Set<string>()
+    for (const entry of liveBackgroundOwners) {
+      addRun(entry.run)
+      liveBackgroundRunIds.add(entry.run.id)
+    }
+    const queuedAnchorRunId =
+      this.core.conversations.receivedCollaborationInput(sessionId)?.anchorRunId
+    if (queuedAnchorRunId) {
+      const anchorRun = this.core.conversations.findRun(queuedAnchorRunId)
+      if (anchorRun && anchorRun.sessionId === sessionId) {
+        addRun(anchorRun)
+        priorityRunIds.add(anchorRun.id)
+      }
+    }
     addRun(this.core.conversations.unsettledColdNativeRun(sessionId))
     const activeSessionExecutions = this.core.activeExecutions.forSession(sessionId)
     for (const activeExecution of activeSessionExecutions) {
@@ -425,7 +718,10 @@ export class ConversationAdmissionGate {
       if (run.status === 'interrupted' && run.failureKind === 'user_stopped') {
         return this.core.conversations.hasOutputUnavailable(run.id) ? [run.id] : []
       }
-      return !this.core.conversations.hasCompleteResponse(run.id) ? [run.id] : []
+      return !this.core.conversations.hasCompleteResponse(run.id) &&
+        !this.core.conversations.hasCompleteBackgroundReport(run.id)
+        ? [run.id]
+        : []
     })
     const stoppingRunId = activeSessionExecutions.find((entry) => entry.cancelledByUser)?.run.id
     const projection = activeRoleIds
@@ -435,6 +731,8 @@ export class ConversationAdmissionGate {
           activeRoleIds,
           roleDisplayNames,
           ...(stoppingRunId ? { stoppingRunId } : {}),
+          ...(liveBackgroundRunIds.size > 0 ? { liveBackgroundRunIds } : {}),
+          ...(priorityRunIds.size > 0 ? { priorityRunIds } : {}),
         })
       : presentSessionIssues(
           sessionId,
@@ -444,6 +742,10 @@ export class ConversationAdmissionGate {
           incomplete,
           rebuildOperations,
           stoppingRunId,
+          {
+            ...(liveBackgroundRunIds.size > 0 ? { liveBackgroundRunIds } : {}),
+            ...(priorityRunIds.size > 0 ? { priorityRunIds } : {}),
+          },
         )
     for (const issue of projection.agents) {
       const run = [...runs, ...cursors].find((candidate) => candidate?.id === issue.runId)
@@ -453,21 +755,36 @@ export class ConversationAdmissionGate {
         const work = owner.adapter.backgroundWork?.(run.id, run.executorId)
         if (owner.backgroundStop) {
           issue.phase = 'background_stopping'
+          issue.backgroundStartedAt = run.createdAt
           issue.title = 'Stopping…'
+          issue.titleKey = 'conversation.issue.background_stopping.title'
           issue.reason = ''
+          delete issue.reasonKey
           issue.action = 'none'
-        } else if (owner.backgroundStopUnconfirmed && issue.action !== 'rebuild') {
+        } else if (owner.backgroundStopUnconfirmed) {
+          issue.backgroundStartedAt = run.createdAt
           issue.title = 'Stop not confirmed'
+          issue.titleKey = 'conversation.issue.background_stop_unconfirmed.title'
           issue.reason = work
             ? 'Stop was not confirmed. The native session still reports background work.'
             : 'Pact could not confirm that Stop ended the background work.'
-        } else if (run.nativeEffectsState === 'pending' && work && issue.action !== 'rebuild') {
+          issue.reasonKey = work
+            ? 'conversation.issue.background_stop_unconfirmed_active.reason'
+            : 'conversation.issue.background_stop_unconfirmed.reason'
+          issue.action = 'none'
+        } else if (run.nativeEffectsState === 'pending' && work) {
           issue.phase = 'background_working'
+          issue.backgroundStartedAt = run.createdAt
           issue.title =
             issue.resultDisposition === 'incomplete'
               ? 'Response incomplete. Background work continues.'
               : 'Working in background…'
+          issue.titleKey =
+            issue.resultDisposition === 'incomplete'
+              ? 'conversation.issue.background_working_incomplete.title'
+              : 'conversation.issue.background_working.title'
           issue.reason = ''
+          delete issue.reasonKey
           issue.action = 'none'
           if (work === 'stoppable' && owner.adapter.stopBackgroundWork) {
             issue.backgroundStop = {
@@ -478,18 +795,10 @@ export class ConversationAdmissionGate {
             }
           } else {
             issue.reason = 'The provider has not exposed a Stop target for this work.'
-            issue.action = 'retry_check'
+            issue.reasonKey = 'conversation.issue.background_working_unstoppable.reason'
+            issue.action = 'none'
           }
         }
-      }
-      if (
-        issue.rebuildId &&
-        this.core.nativeChecks.has(`${sessionId}:${issue.agentId}:rebuild:${issue.rebuildId}`)
-      ) {
-        issue.phase = 'checking'
-        issue.action = 'none'
-        issue.title = `Checking ${agentDisplayName(issue.agentId)} session`
-        issue.reason = ''
       }
       if (
         activeSessionExecutions.some((entry) => entry.run.id === issue.runId) &&
@@ -497,20 +806,191 @@ export class ConversationAdmissionGate {
       ) {
         issue.action = 'none'
       }
-      issue.abandon ||= this.core.conversations.bindingHasUnsettledWork(
-        sessionId,
-        issue.agentId,
-        issue.generation,
-        issue.roleId,
-      )
+    }
+    for (const activeEntry of activeSessionExecutions) {
+      const activeRun = this.core.conversations.findRun(activeEntry.run.id)
+      const activeOwner = activeRun ? this.core.nativeObservations.get(activeRun.id) : undefined
+      if (!activeRun || !activeOwner || !activeRun.executorId || !activeRun.nativeSessionId) {
+        continue
+      }
+      if (
+        projection.agents.some(
+          (issue) =>
+            issue.runId === activeRun.id &&
+            (issue.phase === 'background_working' || issue.phase === 'background_stopping'),
+        )
+      ) {
+        continue
+      }
+      const work = activeOwner.adapter.backgroundWork?.(activeRun.id, activeRun.executorId)
+      if (!work) continue
+      const roleId = activeRun.roleId ?? LEAD_ROLE_ID
+      const roleDisplayName = roleId !== LEAD_ROLE_ID ? roleDisplayNames?.get(roleId) : undefined
+      projection.agents.push({
+        agentId: activeRun.agentId,
+        ...(roleId !== LEAD_ROLE_ID ? { roleId } : {}),
+        ...(roleDisplayName ? { roleDisplayName } : {}),
+        generation: activeRun.bindingGeneration ?? 1,
+        nativeSessionId: activeRun.nativeSessionId,
+        runId: activeRun.id,
+        phase: activeOwner.backgroundStop ? 'background_stopping' : 'background_working',
+        backgroundStartedAt: activeRun.createdAt,
+        title: activeOwner.backgroundStop ? 'Stopping…' : 'Working in background…',
+        titleKey: activeOwner.backgroundStop
+          ? 'conversation.issue.background_stopping.title'
+          : 'conversation.issue.background_working.title',
+        reason:
+          work === 'stoppable' || !activeOwner.adapter.stopBackgroundWork
+            ? ''
+            : 'The provider has not exposed a Stop target for this work.',
+        ...(work !== 'stoppable' && !activeOwner.backgroundStop
+          ? { reasonKey: 'conversation.issue.background_working_unstoppable.reason' }
+          : {}),
+        inputDisposition: 'submitted',
+        resultDisposition: 'pending',
+        action: 'none',
+        ...(work === 'stoppable' &&
+        !activeOwner.backgroundStop &&
+        activeOwner.adapter.stopBackgroundWork
+          ? {
+              backgroundStop: {
+                runId: activeRun.id,
+                executorId: activeRun.executorId,
+                nativeSessionId: activeRun.nativeSessionId,
+                bindingGeneration: activeRun.bindingGeneration ?? 1,
+              },
+            }
+          : {}),
+      })
     }
     const stoppingExecution = activeSessionExecutions.find((entry) => entry.cancelledByUser)
     if (stoppingExecution) {
       if (projection.inputGate === 'open') projection.inputGate = 'send_blocked'
       projection.stoppingAgentId = stoppingExecution.run.agentId
-    } else if (projection.inputGate === 'open' && this.hasBlockingBackgroundWork(sessionId)) {
-      projection.inputGate = 'send_blocked'
+    } else if (projection.inputGate === 'send_blocked') {
+      const hasNonBackgroundBlock = projection.agents.some(
+        (issue) =>
+          issue.phase !== 'background_working' &&
+          issue.phase !== 'background_stopping' &&
+          issue.phase !== 'background_check' &&
+          issue.phase !== 'resolved',
+      )
+      if (!hasNonBackgroundBlock) {
+        projection.inputGate = 'open'
+      }
     }
     return projection
+  }
+
+  /**
+   * Walks completed delegation-resume Lead hops from `anchorRun` (bounded to 32 hops)
+   * so queued Stop/dispatch checks evaluate the actual active Lead continuation cursor.
+   */
+  resolveEffectiveAnchorRun(anchorRun: AgentRun, isWorkflowTask: boolean): AgentRun {
+    let effective = anchorRun
+    if (
+      isWorkflowTask ||
+      effective.status !== 'completed' ||
+      effective.nativeOutcome !== 'completed' ||
+      this.core.conversations.hasCompleteResponse(effective.id) ||
+      this.core.conversations.hasCompleteBackgroundReport(effective.id)
+    ) {
+      return effective
+    }
+    let cursorRunId = effective.id
+    for (let hop = 0; hop < 32; hop += 1) {
+      const delegation = this.core.conversations.listDelegationsForParentRun(cursorRunId)[0]
+      if (!delegation?.resumeLeadRunId) break
+      const nextLead = this.core.conversations.findRun(delegation.resumeLeadRunId)
+      if (!nextLead) break
+      effective = nextLead
+      cursorRunId = nextLead.id
+    }
+    return effective
+  }
+
+  /**
+   * Awaits any settling (post-terminal-status) executions, draining non-background native
+   * observations, and in-flight workspace-change finalizations sharing the same physical checkout
+   * without blocking on active turns, detached background tasks, or independent worktrees.
+   */
+  async awaitSettlingCheckoutExecutions(sessionId: string): Promise<void> {
+    const SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS = 2_000
+    const resolveCheckoutKey = (id: string): string | undefined => {
+      const session = this.core.sessions.find(id)
+      if (!session) return undefined
+      const worktreeId =
+        session.worktree?.id ??
+        (session.parentSessionId
+          ? this.core.sessions.find(session.parentSessionId)?.worktree?.id
+          : undefined)
+      return worktreeId ? `wt:${worktreeId}` : `proj:${session.projectId}`
+    }
+    const targetKey = resolveCheckoutKey(sessionId)
+    const matchesCheckout = (otherSessionId: string): boolean =>
+      otherSessionId === sessionId ||
+      (targetKey !== undefined && resolveCheckoutKey(otherSessionId) === targetKey)
+    const raceWithTimeout = async (promise: Promise<void>): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          promise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+    const waitedExecutionKeys = new Set<string>()
+    const waitedObservationRunIds = new Set<string>()
+    for (let pass = 0; pass < 3; pass += 1) {
+      if (this.core.disposed) return
+      const pending: Array<Promise<void>> = []
+      for (const [otherSessionId, execution] of this.core.activeExecutions) {
+        if (!matchesCheckout(otherSessionId)) continue
+        const otherRun = this.core.conversations.findRun(execution.run.id)
+        if (!otherRun || ['starting', 'running', 'recovering'].includes(otherRun.status)) continue
+        const waitKey = `${otherSessionId}:${execution.run.id}`
+        if (waitedExecutionKeys.has(waitKey)) continue
+        const barrier =
+          execution.currentRunSettled?.runId === execution.run.id
+            ? execution.currentRunSettled.promise
+            : execution.completion
+        if (!barrier) continue
+        waitedExecutionKeys.add(waitKey)
+        pending.push(
+          barrier.then(
+            () => undefined,
+            () => undefined,
+          ),
+        )
+      }
+      for (const [runId, owner] of this.core.nativeObservations) {
+        if (waitedObservationRunIds.has(runId) || !matchesCheckout(owner.sessionId)) continue
+        const savedRun = this.core.conversations.findRun(runId)
+        if (!savedRun || ['starting', 'running', 'recovering'].includes(savedRun.status)) continue
+        const executorId = savedRun.executorId ?? owner.adapter.executorId
+        if (executorId && owner.adapter.backgroundWork?.(runId, executorId)) continue
+        if (
+          savedRun.nativeEffectsState === 'unknown' &&
+          owner.adapter.hasActiveBackgroundWork?.(runId)
+        ) {
+          continue
+        }
+        waitedObservationRunIds.add(runId)
+        pending.push(raceWithTimeout(owner.released))
+      }
+      pending.push(...this.core.executor.finalizingPromisesForCheckout(matchesCheckout))
+      const finishingPromise = this.core.workspaceChanges?.awaitFinishingForSession(sessionId)
+      if (pending.length === 0 && !finishingPromise) break
+      // oxlint-disable-next-line no-await-in-loop -- Bounded 3-pass fixed-point drain catches finalizations launched by release().
+      const [, waitedFinishing] = await Promise.all([
+        pending.length > 0 ? Promise.all(pending) : Promise.resolve(),
+        finishingPromise ? finishingPromise.catch(() => false) : Promise.resolve(false),
+      ])
+      if (pending.length === 0 && !waitedFinishing) break
+    }
   }
 }

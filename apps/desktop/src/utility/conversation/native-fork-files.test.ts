@@ -2225,46 +2225,11 @@ async function createAgyWorkerShellFixture(storageRoot: string, sessionId: strin
   return { dbPath, trajectoryId }
 }
 
-it('executes Antigravity rebuildAgySeed, verifyAgySeed, exists, and inspectAgyRun through the real Worker', async () => {
+it('executes Antigravity exists through the real Worker', async () => {
   const storageRoot = join(directory, randomUUID())
   const cwd = await realpath(directory)
   const candidateSid = randomUUID()
-  const rebuildId = randomUUID()
-  const msgId = randomUUID()
-  const imgId = randomUUID()
   await createAgyWorkerShellFixture(storageRoot, candidateSid)
-
-  const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 4, 3, 2, 1])
-  const imgPath = join(storageRoot, `${imgId}.png`)
-  await writeFile(imgPath, imgBytes, { mode: 0o600 })
-  const imgSha = createHash('sha256').update(imgBytes).digest('hex')
-
-  const chunks = [
-    {
-      kind: 'image' as const,
-      messageId: msgId,
-      sequence: 1,
-      image: {
-        id: imgId,
-        name: 'worker-seed.png',
-        mediaType: 'image/png' as const,
-        bytes: imgBytes.byteLength,
-        width: 16,
-        height: 16,
-        sha256: imgSha,
-      },
-    },
-    {
-      kind: 'message' as const,
-      messageId: msgId,
-      sequence: 1,
-      speaker: 'agy' as const,
-      state: 'complete' as const,
-      part: 0,
-      final: true,
-      content: 'Worker rebuild seed payload.',
-    },
-  ]
 
   expect(
     await files.exists(
@@ -2278,97 +2243,6 @@ it('executes Antigravity rebuildAgySeed, verifyAgySeed, exists, and inspectAgyRu
       new AbortController().signal,
     ),
   ).toBe(true)
-
-  const sourceHash = hash('worker-rebuild-source-v1')
-  const seeded = await files.rebuildAgySeed(
-    {
-      cwd,
-      storageRoot,
-      nativeSessionId: candidateSid,
-      rebuildId,
-      sourceHash,
-      chunks,
-      images: [
-        {
-          id: imgId,
-          name: 'worker-seed.png',
-          path: imgPath,
-          mediaType: 'image/png',
-          bytes: imgBytes.byteLength,
-          width: 16,
-          height: 16,
-          sha256: imgSha,
-        },
-      ],
-    },
-    new AbortController().signal,
-  )
-  expect(seeded.stepCount).toBe(2)
-  expect(seeded.chunkCount).toBe(2)
-  expect(seeded.initializationWitness).toBeUndefined()
-  expect(workerLocation.live).toBe(0)
-
-  // Before cold-load verification receipt is sealed, read-only `rejectAdditionalWork: true` check MUST reject!
-  await expect(
-    files.verifyAgySeed(
-      {
-        cwd,
-        storageRoot,
-        nativeSessionId: candidateSid,
-        rebuildId,
-        sourceHash,
-        chunks,
-        rejectAdditionalWork: true,
-      },
-      new AbortController().signal,
-    ),
-  ).rejects.toThrow(/cold-load verification receipt/iu)
-
-  const confirmedWitness = await files.confirmAgyRebuildColdLoad(
-    {
-      cwd,
-      appDataDir: storageRoot,
-      nativeSessionId: candidateSid,
-      sourceHash,
-      pbSha256: seeded.pbSha256,
-      pbBytes: seeded.pbBytes,
-      stepCount: 2,
-    },
-    new AbortController().signal,
-  )
-  expect(confirmedWitness).toMatchObject({
-    kind: 'agy_rebuild_v1',
-    nativeSessionId: candidateSid,
-    sourceHash,
-    pbSha256: seeded.pbSha256,
-    pbBytes: seeded.pbBytes,
-    stepCount: 2,
-  })
-  expect(confirmedWitness.coldLoadVerifiedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u)
-
-  const verified = await files.verifyAgySeed(
-    {
-      cwd,
-      storageRoot,
-      nativeSessionId: candidateSid,
-      rebuildId,
-      sourceHash,
-      chunks,
-      rejectAdditionalWork: true,
-      expectedSeedHash: seeded.seedHash,
-      expectedTrajectoryId: seeded.trajectoryId,
-      expectedPbSha256: seeded.pbSha256,
-      expectedPbBytes: seeded.pbBytes,
-      expectedVerifiedPrefixSha256: seeded.verifiedPrefixSha256,
-      expectedVerifiedPrefixBytes: seeded.verifiedPrefixBytes,
-      expectedRecordCount: seeded.recordCount,
-    },
-    new AbortController().signal,
-  )
-  expect(verified).toEqual({
-    ...seeded,
-    initializationWitness: confirmedWitness,
-  })
   expect(workerLocation.live).toBe(0)
 })
 

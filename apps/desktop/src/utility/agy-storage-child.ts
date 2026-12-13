@@ -4,7 +4,6 @@ import { isAbsolute } from 'node:path'
 
 import {
   AGY_STORAGE_MAX_ERROR_BYTES,
-  agyRebuildSeedResultSchema,
   agyStorageInitMessageSchema,
   agyStorageJobKeySchema,
   agyStoragePortCandidateCommittedMessageSchema,
@@ -23,16 +22,13 @@ import {
 
 import { AgentExecutionError } from './conversation/agent-execution-error'
 import {
-  confirmAgyRebuildColdLoad,
   executeAgyFork,
   inspectAgyFork,
   inspectAgyTrajectory,
   prepareAgyFork,
   readAgyTrajectoryIdentityDetailed,
   resolveStorageRoot,
-  verifyAgyRebuildSeed,
   withAgyTempStagingRoot,
-  writeAgyRebuildSeed,
   type AgyForkOperationResult,
 } from './conversation/agy-native-storage'
 import { measureNativeWorkerReply } from './conversation/native-json-encoder'
@@ -197,75 +193,6 @@ async function executeAction(
         ...(input.nativeTurnId ? { nativeTurnId: input.nativeTurnId } : {}),
         ...(input.nativeInputIds ? { nativeInputIds: input.nativeInputIds } : {}),
         ...(input.includePlan !== undefined ? { includePlan: input.includePlan } : {}),
-        signal,
-        deadlineAt,
-      })
-    }
-
-    if (input.action === 'rebuild_seed') {
-      const rebuildInput: Parameters<typeof writeAgyRebuildSeed>[0] & {
-        stagingLeafName?: string
-      } = {
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        rebuildId: input.rebuildId,
-        ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-        chunks: input.rebuildChunks,
-        ...(input.rebuildImages ? { images: input.rebuildImages } : {}),
-        ...(input.stagingLeafName ? { stagingLeafName: input.stagingLeafName } : {}),
-        signal,
-        deadlineAt,
-      }
-      return agyRebuildSeedResultSchema.parse(writeAgyRebuildSeed(rebuildInput))
-    }
-
-    if (input.action === 'verify-agy-seed') {
-      return agyRebuildSeedResultSchema.parse(
-        verifyAgyRebuildSeed({
-          cwd: input.cwd,
-          nativeSessionId: input.nativeSessionId,
-          ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-          rebuildId: input.rebuildId,
-          ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-          chunks: input.rebuildChunks,
-          ...(input.rebuildImages ? { images: input.rebuildImages } : {}),
-          ...(input.expectedSeedHash ? { expectedSeedHash: input.expectedSeedHash } : {}),
-          ...(input.expectedTrajectoryId
-            ? { expectedTrajectoryId: input.expectedTrajectoryId }
-            : {}),
-          ...(input.expectedPbSha256 ? { expectedPbSha256: input.expectedPbSha256 } : {}),
-          ...(input.expectedPbBytes !== undefined
-            ? { expectedPbBytes: input.expectedPbBytes }
-            : {}),
-          ...(input.expectedVerifiedPrefixSha256
-            ? { expectedVerifiedPrefixSha256: input.expectedVerifiedPrefixSha256 }
-            : {}),
-          ...(input.expectedVerifiedPrefixBytes !== undefined
-            ? { expectedVerifiedPrefixBytes: input.expectedVerifiedPrefixBytes }
-            : {}),
-          ...(input.expectedRecordCount !== undefined
-            ? { expectedRecordCount: input.expectedRecordCount }
-            : {}),
-          ...(input.rejectAdditionalWork !== undefined
-            ? { rejectAdditionalWork: input.rejectAdditionalWork }
-            : {}),
-          signal,
-          deadlineAt,
-        }),
-      )
-    }
-
-    if (input.action === 'confirm-agy-rebuild-cold-load') {
-      return confirmAgyRebuildColdLoad({
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        ...(input.appDataDir ? { appDataDir: input.appDataDir } : {}),
-        sourceHash: input.sourceHash,
-        pbSha256: input.pbSha256,
-        pbBytes: input.pbBytes,
-        stepCount: 2,
         signal,
         deadlineAt,
       })

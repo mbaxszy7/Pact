@@ -57,6 +57,8 @@ export const zhHansFoundationCatalog: LocaleCatalog<FoundationCatalog> = {
   'collaboration.notice.workspace_restored_after_accepted_review':
     '上次审查通过后工作区文件已被恢复，请重新审查代码后再视为已通过。',
   'collaboration.notice.could_not_continue': '协作无法继续。',
+  'collaboration.notice.background_work_unconfirmed':
+    '先前的后台任务状态未能确认，已暂缓自动推进协作。确认后可继续。',
 
   // Canonical workspace archive messages
   'archive.blocked.too_many_active_tasks':

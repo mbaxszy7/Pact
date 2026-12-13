@@ -328,6 +328,13 @@ export class SkillsCoordinator {
         context.value.executablePaths[agentId],
         controller.signal,
         context.value.projectDirectory,
+        (acquired) => {
+          const current = this.core.skillDiscoveries.get(key)
+          if (current?.controller !== controller || controller.signal.aborted) {
+            throw new RunOperationConflictError('The native Skill discovery is no longer current.')
+          }
+          current.adapter = acquired
+        },
       )
       if (!adapter.discoverSkills) throw new Error('This runtime cannot discover native Skills.')
       const entries = await adapter.discoverSkills(

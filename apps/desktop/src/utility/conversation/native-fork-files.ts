@@ -6,15 +6,12 @@ import type {
   AgentNativeForkBoundary,
   AgentNativeForkSourceInput,
   AgentNativeForkWitness,
-  AgentPromptImage,
   AgyNativeForkCutMetadata,
-  AgyRebuildInitializationWitness,
   ClaudePlanCheckpointSource,
 } from '@pact/agent-runtime'
 
 import {
   agyNativeForkCutMetadataSchema,
-  agyRebuildInitializationWitnessSchema,
   collaborationRetainedPlanSchema,
   type AgyStorageAction,
   type AgyStorageRequestByAction,
@@ -40,11 +37,6 @@ import {
   isValidAgyTrajectoryId,
   type AgyColdInspectionInput,
   type AgyColdInspectionResult,
-  type AgyConfirmRebuildColdLoadInput,
-  type AgyRebuildSeedChunk,
-  type AgyRebuildSeedInput,
-  type AgyRebuildSeedResult,
-  type AgyRebuildSeedVerificationInput,
   type AgyTrajectoryIdentityResult,
 } from './agy-native-storage'
 import {
@@ -59,15 +51,7 @@ import {
 } from './claude-native-plan'
 import { NativeWorkingMemory, NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
 
-export {
-  type AgyColdInspectionInput,
-  type AgyColdInspectionResult,
-  type AgyConfirmRebuildColdLoadInput,
-  type AgyRebuildInitializationWitness,
-  type AgyRebuildSeedInput,
-  type AgyRebuildSeedResult,
-  type AgyRebuildSeedVerificationInput,
-}
+export { type AgyColdInspectionInput, type AgyColdInspectionResult }
 
 function digest(hash: unknown): boolean {
   return typeof hash === 'string' && /^[a-f\d]{64}$/u.test(hash)
@@ -157,9 +141,6 @@ export interface NativeForkFileInput {
     | 'read-answer'
     | 'verify-seed'
     | 'exists'
-    | 'rebuild_seed'
-    | 'verify-agy-seed'
-    | 'confirm-agy-rebuild-cold-load'
     | 'inspect-agy-run'
     | 'read-agy-trajectory-identity'
   expectedSeed?: Array<{ id: string; hash: string; images: number }>
@@ -191,20 +172,6 @@ export interface NativeForkFileInput {
   storageRoot?: string
   path?: string
   historyMode?: 'legacy' | 'paginated'
-  rebuildId?: string
-  sourceHash?: string
-  rebuildChunks?: readonly AgyRebuildSeedChunk[]
-  rebuildImages?: readonly AgentPromptImage[]
-  expectedSeedHash?: string
-  expectedTrajectoryId?: string
-  expectedPbSha256?: string
-  expectedPbBytes?: number
-  expectedVerifiedPrefixSha256?: string
-  expectedVerifiedPrefixBytes?: number
-  expectedRecordCount?: number
-  pbSha256?: string
-  pbBytes?: number
-  stepCount?: 2
   tempStagingDir?: string
 }
 
@@ -414,60 +381,6 @@ function answerResult(value: unknown): NativeForkAnswerResult {
   return value
 }
 
-function isAgyRebuildSeedResult(
-  value: unknown,
-  expectedSessionId: string,
-  expectedChunkCount: number,
-): value is AgyRebuildSeedResult {
-  if (
-    !isObject(value) ||
-    value.nativeSessionId !== expectedSessionId ||
-    typeof value.trajectoryId !== 'string' ||
-    !value.trajectoryId.length ||
-    value.trajectoryId.length > 256 ||
-    !digest(value.seedHash) ||
-    value.chunkCount !== expectedChunkCount ||
-    value.stepCount !== 2 ||
-    !digest(value.pbSha256) ||
-    typeof value.pbBytes !== 'number' ||
-    !Number.isSafeInteger(value.pbBytes) ||
-    value.pbBytes <= 0 ||
-    value.pbBytes > 64 * 1024 * 1024 ||
-    typeof value.verifiedPrefixBytes !== 'number' ||
-    !Number.isSafeInteger(value.verifiedPrefixBytes) ||
-    value.verifiedPrefixBytes <= 0 ||
-    value.verifiedPrefixBytes > 32 * 1024 * 1024 ||
-    !digest(value.verifiedPrefixSha256) ||
-    typeof value.recordCount !== 'number' ||
-    !Number.isSafeInteger(value.recordCount) ||
-    value.recordCount <= 0 ||
-    value.recordCount > 10_000 ||
-    typeof value.nativeStorageRoot !== 'string' ||
-    !value.nativeStorageRoot.length ||
-    value.nativeStorageRoot.length > 4096 ||
-    typeof value.nativePath !== 'string' ||
-    !value.nativePath.length ||
-    value.nativePath.length > 4096 ||
-    (value.initializationWitness !== undefined &&
-      !agyRebuildInitializationWitnessSchema.safeParse(value.initializationWitness).success) ||
-    Buffer.byteLength(JSON.stringify(value)) > 1024 * 1024
-  ) {
-    return false
-  }
-  return true
-}
-
-function validateAgyRebuildSeedResult(
-  value: unknown,
-  expectedSessionId: string,
-  expectedChunkCount: number,
-): AgyRebuildSeedResult {
-  if (!isAgyRebuildSeedResult(value, expectedSessionId, expectedChunkCount)) {
-    throw new Error('Invalid or oversized Antigravity rebuild seed worker result.')
-  }
-  return value
-}
-
 function isAgyColdInspectionResult(
   value: unknown,
   expectedSessionId: string,
@@ -590,9 +503,6 @@ function agyMutationKeyForRequest(
   if (request.action === 'fork') {
     return request.candidateNativeSessionId
   }
-  if (request.action === 'rebuild_seed' || request.action === 'confirm-agy-rebuild-cold-load') {
-    return request.nativeSessionId
-  }
   return undefined
 }
 
@@ -670,9 +580,6 @@ export class NativeForkFiles {
       input.action === 'read-answer' ||
       input.action === 'verify-seed' ||
       input.action === 'exists' ||
-      input.action === 'rebuild_seed' ||
-      input.action === 'verify-agy-seed' ||
-      input.action === 'confirm-agy-rebuild-cold-load' ||
       input.action === 'inspect-agy-run' ||
       input.action === 'read-agy-trajectory-identity'
     )
@@ -955,97 +862,6 @@ export class NativeForkFiles {
     }
     const witness = buildWitness(file, Boolean(input.markInitialized))
     return { nativeSessionId: file.nativeSessionId, witness, file }
-  }
-
-  async rebuildAgySeed(
-    input: AgyRebuildSeedInput,
-    signal: AbortSignal,
-  ): Promise<AgyRebuildSeedResult> {
-    return this.runAgy(
-      {
-        action: 'rebuild_seed',
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        rebuildId: input.rebuildId,
-        ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-        rebuildChunks: [...input.chunks],
-        ...(input.images ? { rebuildImages: [...input.images] } : {}),
-      },
-      signal,
-      (value) => validateAgyRebuildSeedResult(value, input.nativeSessionId, input.chunks.length),
-    )
-  }
-
-  async verifyAgySeed(
-    input: AgyRebuildSeedVerificationInput,
-    signal: AbortSignal,
-  ): Promise<AgyRebuildSeedResult> {
-    return this.runAgy(
-      {
-        action: 'verify-agy-seed',
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.storageRoot ? { storageRoot: input.storageRoot } : {}),
-        rebuildId: input.rebuildId,
-        ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-        rebuildChunks: [...input.chunks],
-        ...(input.images ? { rebuildImages: [...input.images] } : {}),
-        ...(input.expectedSeedHash ? { expectedSeedHash: input.expectedSeedHash } : {}),
-        ...(input.expectedTrajectoryId ? { expectedTrajectoryId: input.expectedTrajectoryId } : {}),
-        ...(input.expectedPbSha256 ? { expectedPbSha256: input.expectedPbSha256 } : {}),
-        ...(input.expectedPbBytes !== undefined ? { expectedPbBytes: input.expectedPbBytes } : {}),
-        ...(input.expectedVerifiedPrefixSha256
-          ? { expectedVerifiedPrefixSha256: input.expectedVerifiedPrefixSha256 }
-          : {}),
-        ...(input.expectedVerifiedPrefixBytes !== undefined
-          ? { expectedVerifiedPrefixBytes: input.expectedVerifiedPrefixBytes }
-          : {}),
-        ...(input.expectedRecordCount !== undefined
-          ? { expectedRecordCount: input.expectedRecordCount }
-          : {}),
-        ...(input.rejectAdditionalWork !== undefined
-          ? { rejectAdditionalWork: input.rejectAdditionalWork }
-          : {}),
-      },
-      signal,
-      (value) => validateAgyRebuildSeedResult(value, input.nativeSessionId, input.chunks.length),
-    )
-  }
-
-  async confirmAgyRebuildColdLoad(
-    input: AgyConfirmRebuildColdLoadInput,
-    signal: AbortSignal,
-  ): Promise<AgyRebuildInitializationWitness> {
-    const storageRoot = input.storageRoot ?? input.appDataDir
-    return this.runAgy(
-      {
-        action: 'confirm-agy-rebuild-cold-load',
-        cwd: input.cwd,
-        nativeSessionId: input.nativeSessionId,
-        ...(storageRoot ? { storageRoot } : {}),
-        sourceHash: input.sourceHash,
-        pbSha256: input.pbSha256,
-        pbBytes: input.pbBytes,
-        stepCount: 2,
-      },
-      signal,
-      (value) => {
-        const parsed = agyRebuildInitializationWitnessSchema.parse(value)
-        if (
-          parsed.nativeSessionId !== input.nativeSessionId ||
-          parsed.sourceHash !== input.sourceHash ||
-          parsed.pbSha256 !== input.pbSha256 ||
-          parsed.pbBytes !== input.pbBytes ||
-          parsed.stepCount !== 2
-        ) {
-          throw new Error(
-            'Antigravity rebuild cold-load receipt mismatched expected seed identity.',
-          )
-        }
-        return parsed
-      },
-    )
   }
 
   async inspectAgyRun(

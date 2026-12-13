@@ -1,11 +1,6 @@
-import type { AgentNativeForkBoundary, AgentPromptImage } from '@pact/agent-runtime'
+import type { AgentNativeForkBoundary } from '@pact/agent-runtime'
 
-import {
-  agyRebuildInitializationWitnessSchema,
-  type NativeContextRebuildChunk,
-  type NativeProbeResult,
-  type SessionPermissionMode,
-} from '@pact/contracts'
+import { type NativeProbeResult, type SessionPermissionMode } from '@pact/contracts'
 
 import type {
   AgyTrajectoryIdentityClientResult,
@@ -21,47 +16,7 @@ export function resolveEffectiveAgyAppDataDir(env: NodeJS.ProcessEnv = process.e
   return resolveAgyAppDataDir(env)
 }
 
-interface AgyColdLoadConfirmInput {
-  cwd: string
-  appDataDir?: string | undefined
-  storageRoot?: string | undefined
-  nativeSessionId: string
-  sourceHash: string
-  pbSha256: string
-  pbBytes: number
-  stepCount: 2
-}
-
-export interface AgyColdLoadStorageClient extends AgyNativeStorageClient {
-  writeRebuildSeed(
-    input: Parameters<NonNullable<AgyNativeStorageClient['writeRebuildSeed']>>[0],
-    signal: AbortSignal,
-  ): Promise<
-    Awaited<ReturnType<NonNullable<AgyNativeStorageClient['writeRebuildSeed']>>> & {
-      pbSha256: string
-      pbBytes: number
-    }
-  >
-  confirmRebuildColdLoad(
-    input: AgyColdLoadConfirmInput,
-    signal: AbortSignal,
-  ): Promise<import('@pact/agent-runtime').AgyRebuildInitializationWitness>
-  inspectRebuildSeed: NonNullable<AgyNativeStorageClient['inspectRebuildSeed']>
-}
-
-export function isVerifiedAgyRebuildWitness(
-  value: unknown,
-  expectedNativeSessionId: string,
-  expectedSourceHash?: string,
-): value is import('@pact/agent-runtime').AgyRebuildInitializationWitness {
-  const parsed = agyRebuildInitializationWitnessSchema.safeParse(value)
-  if (!parsed.success) return false
-  if (parsed.data.nativeSessionId !== expectedNativeSessionId) return false
-  if (expectedSourceHash !== undefined && parsed.data.sourceHash !== expectedSourceHash) {
-    return false
-  }
-  return true
-}
+export type AgyColdLoadStorageClient = AgyNativeStorageClient
 
 export interface AgyCapableForkFiles {
   execute(
@@ -116,63 +71,6 @@ export interface AgyCapableForkFiles {
     witness: import('@pact/agent-runtime').AgentNativeForkWitness
     file: NativeForkFileResult
   }>
-  rebuildAgySeed(
-    input: {
-      cwd: string
-      storageRoot?: string
-      nativeSessionId: string
-      rebuildId: string
-      sourceHash?: string
-      chunks: readonly NativeContextRebuildChunk[]
-      images?: readonly AgentPromptImage[]
-    },
-    signal: AbortSignal,
-  ): Promise<{
-    nativeSessionId: string
-    seedHash: string
-    chunkCount: number
-    stepCount: number
-    pbSha256?: string
-    pbBytes?: number
-    verifiedPrefixBytes: number
-    verifiedPrefixSha256: string
-    initializationWitness?: import('@pact/agent-runtime').AgyRebuildInitializationWitness
-  }>
-  verifyAgySeed(
-    input: {
-      cwd: string
-      storageRoot?: string
-      nativeSessionId: string
-      rebuildId: string
-      sourceHash?: string
-      chunks: readonly NativeContextRebuildChunk[]
-      rejectAdditionalWork?: boolean
-    },
-    signal: AbortSignal,
-  ): Promise<{
-    nativeSessionId: string
-    seedHash: string
-    chunkCount: number
-    stepCount: number
-    pbSha256?: string
-    pbBytes?: number
-    verifiedPrefixBytes: number
-    verifiedPrefixSha256: string
-    initializationWitness?: import('@pact/agent-runtime').AgyRebuildInitializationWitness
-  }>
-  confirmAgyRebuildColdLoad?(
-    input: {
-      cwd: string
-      storageRoot?: string | undefined
-      appDataDir?: string | undefined
-      nativeSessionId: string
-      sourceHash: string
-      pbSha256: string
-      pbBytes: number
-      stepCount: 2
-    },
-    signal: AbortSignal,
-  ): Promise<import('@pact/agent-runtime').AgyRebuildInitializationWitness>
   inspectAgyRun(
     input: {
       cwd: string
@@ -501,117 +399,6 @@ export function createAgyNativeStorageClient(
         ...(inspected.terminalState?.executionId
           ? { executionId: inspected.terminalState.executionId }
           : {}),
-      }
-    },
-
-    async writeRebuildSeed(input, signal) {
-      const chunks: NativeContextRebuildChunk[] = []
-      const images: AgentPromptImage[] = []
-      for await (const record of input.chunks) {
-        signal.throwIfAborted()
-        chunks.push(record.chunk)
-        if (record.resolvedImages) {
-          for (const image of record.resolvedImages.values()) images.push(image)
-        }
-      }
-      const storageRoot = input.appDataDir || defaultAppDataDir
-      const written = await capable.rebuildAgySeed(
-        {
-          cwd: input.cwd,
-          ...(storageRoot ? { storageRoot } : {}),
-          nativeSessionId: input.candidateSessionId,
-          rebuildId: input.candidateSessionId,
-          ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-          chunks,
-          ...(images.length ? { images } : {}),
-        },
-        signal,
-      )
-      const seedResult = {
-        seedHash: written.seedHash,
-        pbSha256: written.pbSha256 ?? written.verifiedPrefixSha256,
-        pbBytes: written.pbBytes ?? written.verifiedPrefixBytes,
-        chunkCount: written.chunkCount,
-        stepCount: written.stepCount,
-        verifiedPrefixBytes: written.verifiedPrefixBytes,
-        verifiedPrefixSha256: written.verifiedPrefixSha256,
-      }
-      return seedResult
-    },
-
-    async confirmRebuildColdLoad(input, signal) {
-      signal.throwIfAborted()
-      if (!capable.confirmAgyRebuildColdLoad) {
-        throw new Error('Antigravity rebuild cold-load confirmation is unavailable.')
-      }
-      const storageRoot = input.appDataDir || input.storageRoot || defaultAppDataDir
-      const witness = await capable.confirmAgyRebuildColdLoad(
-        {
-          cwd: input.cwd,
-          ...(storageRoot ? { storageRoot } : {}),
-          ...(input.appDataDir ? { appDataDir: input.appDataDir } : {}),
-          nativeSessionId: input.nativeSessionId,
-          sourceHash: input.sourceHash,
-          pbSha256: input.pbSha256,
-          pbBytes: input.pbBytes,
-          stepCount: input.stepCount,
-        },
-        signal,
-      )
-      if (!isVerifiedAgyRebuildWitness(witness, input.nativeSessionId, input.sourceHash)) {
-        throw new Error(
-          'Antigravity rebuild cold-load witness did not satisfy schema or sourceHash verification.',
-        )
-      }
-      return witness
-    },
-
-    async inspectRebuildSeed(input, signal) {
-      const chunks: NativeContextRebuildChunk[] = []
-      for await (const chunk of input.chunks) {
-        signal.throwIfAborted()
-        chunks.push(chunk)
-      }
-      const storageRoot = input.appDataDir || defaultAppDataDir
-      try {
-        const verified = await capable.verifyAgySeed(
-          {
-            cwd: input.cwd,
-            ...(storageRoot ? { storageRoot } : {}),
-            nativeSessionId: input.nativeSessionId,
-            rebuildId: input.nativeSessionId,
-            ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-            chunks,
-            rejectAdditionalWork: true,
-          },
-          signal,
-        )
-        if (
-          !isVerifiedAgyRebuildWitness(
-            verified.initializationWitness,
-            input.nativeSessionId,
-            input.sourceHash,
-          )
-        ) {
-          return {
-            verified: false,
-            seedHash: '',
-            stepCount: 0,
-          }
-        }
-        return {
-          verified: true,
-          seedHash: verified.seedHash,
-          stepCount: verified.stepCount,
-          initializationWitness: verified.initializationWitness,
-        }
-      } catch (error) {
-        if (signal.aborted) throw error
-        return {
-          verified: false,
-          seedHash: '',
-          stepCount: 0,
-        }
       }
     },
 

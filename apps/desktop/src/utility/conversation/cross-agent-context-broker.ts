@@ -206,6 +206,7 @@ export class CrossAgentContextBroker {
     targetRoleId?: string | undefined
     targetRolePersistence?: RolePersistence | undefined
     contextMode?: ContextMode | undefined
+    activityThroughSequence?: number | undefined
   }): Promise<CollectedHandoff> {
     const {
       sessionId,
@@ -217,6 +218,7 @@ export class CrossAgentContextBroker {
       targetRoleId,
       targetRolePersistence = 'persistent',
       contextMode,
+      activityThroughSequence,
     } = input
     if (contextMode === 'clean_brief') {
       return {
@@ -360,7 +362,12 @@ export class CrossAgentContextBroker {
       !workflow &&
       hasPriorHistory &&
       typeof this.deps.conversations.readRecentActivityErrorSummary === 'function'
-        ? this.deps.conversations.readRecentActivityErrorSummary(sessionId)
+        ? this.deps.conversations.readRecentActivityErrorSummary(
+            sessionId,
+            activityThroughSequence !== undefined
+              ? { throughSequence: activityThroughSequence }
+              : undefined,
+          )
         : []
     const anchorBytes = initialUserRequest
       ? Buffer.byteLength(JSON.stringify(initialUserRequest), 'utf8')

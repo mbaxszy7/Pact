@@ -312,8 +312,7 @@ export interface WorkspaceViewProps {
     | undefined
   onStopRun: ConversationFlow['stop']
   onStopSpecialistRun?: ((runId: string) => Promise<boolean>) | undefined
-  onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
-  onCheckNativeContext: ConversationFlow['checkNativeContext']
+  onOpenSetup?: (() => void) | undefined
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined

@@ -24,11 +24,6 @@ export {
   resolveAgyAppDataDir,
   resolveStorageRoot,
   withAgyTempStagingRoot,
-  type AgyRebuildSeedChunk,
-  type AgyRebuildSeedInput,
-  type AgyRebuildSeedVerificationInput,
-  type AgyRebuildSeedResult,
-  type AgyConfirmRebuildColdLoadInput,
   type AgyColdInspectionInput,
   type AgyColdInspectionResult,
   type AgyForkOperationResult,
@@ -62,11 +57,5 @@ export {
 } from './agy-storage/sqlite-validator'
 
 export { inspectAgyTrajectory } from './agy-storage/trajectory-inspector'
-
-export {
-  confirmAgyRebuildColdLoad,
-  verifyAgyRebuildSeed,
-  writeAgyRebuildSeed,
-} from './agy-storage/rebuild-seeder'
 
 export { prepareAgyFork, inspectAgyFork, executeAgyFork } from './agy-storage/fork-executor'

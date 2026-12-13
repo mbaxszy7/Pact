@@ -670,7 +670,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'conversation.image.write.request',
   'conversation.image.read.request',
   'conversation.stop.request',
-  'conversation.retry.request',
+  'conversation.returned-input.request',
   'conversation.usage.get.request',
   'conversation.breaker.respond.request',
   'conversation.queue.steer.request',
@@ -686,7 +686,6 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'native-input.read.request',
   'native-input.respond.request',
   'native-input.opened.request',
-  'native-context.rebuild.request',
   // Comments, skills & side chats
   'comment-draft.save.request',
   'comment-draft.remove.request',
@@ -741,7 +740,7 @@ export const REMOTE_ALLOWED_RPC_METHODS = new Set<string>(REMOTE_ALLOWED_RPC_MET
 export const REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST = [
   'conversation.send.request',
   'conversation.stop.request',
-  'conversation.retry.request',
+  'conversation.returned-input.request',
   'conversation.queue.steer.request',
   'conversation.queue.return.request',
   'conversation.queue.remove.request',
@@ -754,7 +753,6 @@ export const REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST = [
   'native-permission.respond.request',
   'native-input.respond.request',
   'native-input.opened.request',
-  'native-context.rebuild.request',
   'comment-draft.save.request',
   'comment-draft.remove.request',
   'workspace-changes.undo.request',

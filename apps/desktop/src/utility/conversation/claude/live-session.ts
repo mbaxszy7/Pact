@@ -1,0 +1,656 @@
+import type {
+  CanUseTool,
+  HookCallbackMatcher,
+  HookEvent,
+  HookInput,
+  HookJSONOutput,
+  OnElicitation,
+  query,
+  SDKMessage,
+  SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk'
+import type { ChildProcess } from 'node:child_process'
+
+import { createHash, randomUUID } from 'node:crypto'
+
+import type { AgentCollaborationSourceReader, AgentRunInput } from '@pact/agent-runtime'
+import type { RunEffectiveExecutionSettings, SessionPermissionMode } from '@pact/contracts'
+
+import { LEAD_ROLE_ID } from '@pact/contracts'
+
+import type { ClaudeNativeWorkHandoffState } from './wake-lease'
+
+import { AgentExecutionError } from '../agent-execution-error'
+import { withDeadline, type ClaudeTurnPolicy } from './permissions-and-settings'
+
+export const CLAUDE_IDLE_SESSION_TTL_MS = 180_000
+
+/**
+ * Immutable process-launch fingerprint for a persistent `ClaudeLiveSession`.
+ * Any change to `cwd`, `nativeSessionId`, `configHash`, `effort`, `permissionMode`,
+ * or `speed` forces a clean `restart_and_resume` instead of reusing the process.
+ */
+export interface ClaudeSessionReuseSignature {
+  readonly key: string
+  readonly sessionId: string
+  readonly roleId: string
+  readonly cwd: string
+  readonly nativeSessionId: string
+  readonly configHash: string
+  readonly model: string | undefined
+  readonly effort: string | undefined
+  readonly permissionMode: SessionPermissionMode | undefined
+  readonly speed: 'standard' | 'fast' | 'native' | undefined
+  readonly requestSessionTitle: boolean
+}
+
+export type ClaudeSessionTransition =
+  | { readonly type: 'reuse' }
+  | { readonly type: 'update_model_in_session'; readonly model: string }
+  | { readonly type: 'restart_and_resume' }
+
+/**
+ * Pure transition policy modeled on t3code `ProviderSessionTransitionPolicy`.
+ * Workflow, `/plan`, frozen-source, and settings-verified recovery runs always
+ * execute in isolated single-use sessions (`isPersistentSessionEligible === false`).
+ */
+export function decideClaudeSessionTransition(
+  current: ClaudeSessionReuseSignature | undefined,
+  target: ClaudeSessionReuseSignature,
+  supportsDynamicModel: boolean,
+): ClaudeSessionTransition {
+  if (!current) return { type: 'restart_and_resume' }
+  if (
+    current.key !== target.key ||
+    current.cwd !== target.cwd ||
+    current.nativeSessionId !== target.nativeSessionId ||
+    current.configHash !== target.configHash ||
+    current.effort !== target.effort ||
+    current.permissionMode !== target.permissionMode ||
+    current.speed !== target.speed ||
+    (!current.requestSessionTitle && target.requestSessionTitle)
+  ) {
+    return { type: 'restart_and_resume' }
+  }
+  if (current.model === target.model) {
+    return { type: 'reuse' }
+  }
+  if (
+    supportsDynamicModel &&
+    target.model &&
+    current.permissionMode !== 'auto' &&
+    target.permissionMode !== 'auto' &&
+    current.speed !== 'fast' &&
+    target.speed !== 'fast'
+  ) {
+    return { type: 'update_model_in_session', model: target.model }
+  }
+  return { type: 'restart_and_resume' }
+}
+
+export function computeClaudeSessionConfigHash(payload: Record<string, unknown>): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+}
+
+/**
+ * Pull-driven persistent async-iterable input queue modeled on Orca `createClaudeUserMessageQueue`.
+ * Pulls strictly on SDK demand (preventing premature `possibly_sent` on unconsumed cancellation)
+ * while keeping Claude Code's `stdin` open across turns and background wake rounds.
+ */
+export class ClaudePromptInbox {
+  private current: AsyncIterator<SDKUserMessage> | undefined
+  private wakeTurn: (() => void) | undefined
+  private closed = false
+
+  get isOpen(): boolean {
+    return !this.closed
+  }
+
+  attachTurn(iterable: AsyncIterable<SDKUserMessage>): boolean {
+    if (this.closed) return false
+    this.current = iterable[Symbol.asyncIterator]()
+    const wake = this.wakeTurn
+    this.wakeTurn = undefined
+    wake?.()
+    return true
+  }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    const active = this.current
+    this.current = undefined
+    void active?.return?.(undefined)?.catch(() => undefined)
+    const wake = this.wakeTurn
+    this.wakeTurn = undefined
+    wake?.()
+  }
+
+  readonly messages: AsyncIterable<SDKUserMessage> = {
+    [Symbol.asyncIterator]: (): AsyncIterator<SDKUserMessage> => ({
+      next: async (): Promise<IteratorResult<SDKUserMessage>> => {
+        while (true) {
+          if (this.closed) return { done: true, value: undefined }
+          const source = this.current
+          if (!source) {
+            // oxlint-disable-next-line no-await-in-loop -- Park until next turn attaches or inbox closes.
+            await new Promise<void>((resolve) => {
+              this.wakeTurn = resolve
+            })
+            continue
+          }
+          // oxlint-disable-next-line no-await-in-loop -- Pull strictly on SDK demand.
+          const result = await source.next()
+          if (!result.done) return result
+          if (this.current === source) {
+            this.current = undefined
+          }
+        }
+      },
+      return: async (): Promise<IteratorResult<SDKUserMessage>> => {
+        this.close()
+        return { done: true, value: undefined }
+      },
+    }),
+  }
+}
+
+export function wrapClaudeLiveSessionHooks(
+  live: ClaudeLiveSession,
+  enableBlockOnFailure: boolean,
+): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
+  return {
+    PreToolUse: [
+      {
+        ...(enableBlockOnFailure ? { onFailure: 'block' as const } : {}),
+        hooks: [
+          async (hook, toolUseId, options) => {
+            try {
+              if (hook.hook_event_name !== 'PreToolUse') return {}
+              if (!live.owner) {
+                void Reflect.get(hook, 'tool_name')
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'deny' as const,
+                    permissionDecisionReason: 'No active Pact turn owns this Claude session.',
+                  },
+                }
+              }
+              return await live.owner.handleHook('PreToolUse', hook, toolUseId, options)
+            } catch {
+              return {
+                hookSpecificOutput: {
+                  hookEventName: 'PreToolUse' as const,
+                  permissionDecision: 'deny' as const,
+                  permissionDecisionReason:
+                    'Pact PreToolUse guard failed closed due to an unexpected internal error.',
+                },
+              }
+            }
+          },
+        ],
+      },
+    ],
+    PostToolUse: [
+      {
+        hooks: [
+          async (hook, toolUseId, options) =>
+            live.owner ? live.owner.handleHook('PostToolUse', hook, toolUseId, options) : {},
+        ],
+      },
+    ],
+    PostToolUseFailure: [
+      {
+        hooks: [
+          async (hook, toolUseId, options) =>
+            live.owner ? live.owner.handleHook('PostToolUseFailure', hook, toolUseId, options) : {},
+        ],
+      },
+    ],
+  }
+}
+
+/**
+ * Dynamic per-turn callback surface delegated from a persistent `ClaudeLiveSession`.
+ * When `owner === undefined` (idle between turns), all permissions/hooks fail closed.
+ */
+export interface ClaudeBackgroundHandoff {
+  readonly workState: ClaudeNativeWorkHandoffState
+  readonly pendingRead?: Promise<IteratorResult<SDKMessage>> | undefined
+}
+
+export interface ClaudeLiveSessionOwner {
+  readonly input: AgentRunInput
+  readonly sessionControlSignal: AbortSignal
+  readonly sourceReader: AgentCollaborationSourceReader | undefined
+  readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
+  readonly canUseTool: CanUseTool
+  readonly onElicitation: OnElicitation
+  readonly handleHook: (
+    event: HookEvent,
+    input: HookInput,
+    toolUseId: string | undefined,
+    options: { signal: AbortSignal },
+  ) => Promise<HookJSONOutput>
+  readonly isRetired: () => boolean
+  readonly isPermissionWaiting: () => boolean
+  readonly isPostTerminalWakeDelegationAllowed: () => boolean
+  readonly consumeAdmittedSessionControlCall: (
+    toolUseId: string | undefined,
+    toolName: string,
+    rawInput: unknown,
+  ) => string | undefined
+  readonly consumeAdmittedWakeDelegationCall: (
+    toolUseId: string | undefined,
+    args: import('@pact/contracts').DelegateRoleInput,
+  ) => string | undefined
+  readonly isDelegationSlotTaken: (capability?: 'read_only' | 'write') => boolean
+  readonly recordValidatedDelegation: (
+    args: import('@pact/contracts').DelegateRoleInput,
+    toolUseId?: string,
+    capability?: 'read_only' | 'write',
+  ) => string | boolean
+  readonly recordRejectedDelegationCall: (
+    toolUseId?: string,
+    args?: import('@pact/contracts').DelegateRoleInput,
+  ) => void
+}
+
+/**
+ * Session-scoped persistent Claude Code Query connection.
+ * Lives across turns for the same `(sessionId, roleId)` until idle TTL, config change,
+ * error/abort teardown, `evictIdleAdaptersForCwd`, or `ClaudeAgentAdapter.dispose()`.
+ */
+export class ClaudeLiveSession {
+  readonly executorId: string
+  readonly inbox = new ClaudePromptInbox()
+  readonly abortController = new AbortController()
+  signature: ClaudeSessionReuseSignature
+  query: ReturnType<typeof query> | undefined
+  iterator: AsyncIterator<SDKMessage> | undefined
+  child: ChildProcess | undefined
+  actorObserved = false
+  actorExited = false
+  actorExitCode: number | null = null
+  actorExitSignal: NodeJS.Signals | null = null
+  nativeQueueCancellationSupported = false
+  cachedSpeedDetail: string | undefined
+  cachedEffectiveSettings: RunEffectiveExecutionSettings | undefined
+  pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
+  owner: ClaudeLiveSessionOwner | undefined
+  backgroundHandoffHandler: (() => Promise<ClaudeBackgroundHandoff | undefined>) | undefined
+  private closed = false
+  private closingTask: Promise<boolean> | undefined
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private idleDeadlineMs: number | undefined
+  private readonly actorExitDeferred = Promise.withResolvers<void>()
+  private readonly exitListeners = new Set<
+    (code: number | null, signal: NodeJS.Signals | null) => void
+  >()
+  private readonly exitWaiters = new Set<() => void>()
+
+  constructor(
+    signature: ClaudeSessionReuseSignature,
+    private readonly onClosed: (
+      session: ClaudeLiveSession,
+      closedQuery: ReturnType<typeof query> | undefined,
+    ) => void,
+    private readonly idleTtlMs = CLAUDE_IDLE_SESSION_TTL_MS,
+    executorId: string = randomUUID(),
+  ) {
+    this.signature = signature
+    this.executorId = executorId
+  }
+
+  get key(): string {
+    return this.signature.key
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  get isRetiring(): boolean {
+    return this.closed && this.actorObserved && !this.actorExited
+  }
+
+  get isIdle(): boolean {
+    return !this.closed && this.owner === undefined && this.backgroundHandoffHandler === undefined
+  }
+
+  canHandOffBackground(target: {
+    readonly cwd: string
+    readonly nativeSessionId?: string | undefined
+    readonly model?: string | undefined
+    readonly effort?: string | undefined
+    readonly permissionMode?: SessionPermissionMode | undefined
+    readonly speed?: 'standard' | 'fast' | 'native' | undefined
+  }): boolean {
+    if (this.closed || !this.backgroundHandoffHandler || !this.query || !this.iterator) {
+      return false
+    }
+    if (this.signature.cwd !== target.cwd) return false
+    if (target.nativeSessionId && this.signature.nativeSessionId !== target.nativeSessionId) {
+      return false
+    }
+    if (this.signature.effort !== target.effort) return false
+    if (this.signature.permissionMode !== target.permissionMode) return false
+    if (this.signature.speed !== target.speed) return false
+    return this.signature.model === target.model
+  }
+
+  addExitListener(
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): () => void {
+    if (this.actorExited) {
+      listener(this.actorExitCode, this.actorExitSignal)
+      return () => undefined
+    }
+    this.exitListeners.add(listener)
+    return () => {
+      this.exitListeners.delete(listener)
+    }
+  }
+
+  markActorExit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.actorExitCode = code
+    this.actorExitSignal = signal
+    this.actorExited = true
+    this.actorExitDeferred.resolve()
+    for (const wake of this.exitWaiters) wake()
+    this.exitWaiters.clear()
+    for (const listener of Array.from(this.exitListeners)) {
+      try {
+        listener(code, signal)
+      } catch {
+        // Exit notifications are best-effort across listeners.
+      }
+    }
+    if (this.owner === undefined) {
+      void this.close()
+    }
+  }
+
+  waitForActorExit(timeoutMs: number): Promise<boolean> {
+    if (!this.actorObserved || this.actorExited) return Promise.resolve(true)
+    if (timeoutMs <= 0) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        this.exitWaiters.delete(done)
+        resolve(this.actorExited)
+      }
+      const timer = setTimeout(done, timeoutMs)
+      timer.unref?.()
+      this.exitWaiters.add(done)
+      if (this.actorExited) done()
+    })
+  }
+
+  attachOwner(owner: ClaudeLiveSessionOwner): Promise<IteratorResult<SDKMessage>> | undefined {
+    this.clearIdleTimer()
+    this.idleDeadlineMs = undefined
+    this.backgroundHandoffHandler = undefined
+    this.owner = owner
+    const pending = this.pendingRead
+    this.pendingRead = undefined
+    return pending
+  }
+
+  parkIdle(pendingRead?: Promise<IteratorResult<SDKMessage>>, resetDeadline = true): void {
+    if (this.closed) return
+    this.owner = undefined
+    this.backgroundHandoffHandler = undefined
+    this.clearIdleTimer()
+    if (resetDeadline || this.idleDeadlineMs === undefined) {
+      this.idleDeadlineMs = Date.now() + this.idleTtlMs
+    }
+    const remainingMs = Math.max(0, this.idleDeadlineMs - Date.now())
+    if (remainingMs === 0) {
+      void this.close()
+      return
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.isIdle) void this.close()
+    }, remainingMs)
+    this.idleTimer.unref?.()
+
+    if (!this.iterator) return
+    const nextRead = pendingRead ?? this.pendingRead ?? this.iterator.next()
+    this.pendingRead = nextRead
+    void nextRead.then(
+      (result) => {
+        if (this.pendingRead !== nextRead || this.owner !== undefined || this.closed) {
+          return undefined
+        }
+        this.pendingRead = undefined
+        if (result.done) {
+          void this.close()
+          return undefined
+        }
+        const msg = result.value
+        // Harmless idle heartbeat while parked -> keep watching without resetting idle deadline.
+        if (
+          msg.type === 'system' &&
+          msg.subtype === 'session_state_changed' &&
+          msg.state === 'idle'
+        ) {
+          this.parkIdle(undefined, false)
+          return undefined
+        }
+        void this.close()
+        return undefined
+      },
+      () => {
+        if (this.pendingRead === nextRead && this.owner === undefined) {
+          this.pendingRead = undefined
+          void this.close()
+        }
+      },
+    )
+  }
+
+  close(): Promise<boolean> {
+    if (this.closingTask) return this.closingTask
+    this.closed = true
+    this.owner = undefined
+    this.backgroundHandoffHandler = undefined
+    this.clearIdleTimer()
+    this.idleDeadlineMs = undefined
+    this.inbox.close()
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort()
+    }
+    const activeQuery = this.query
+    this.query = undefined
+    this.iterator = undefined
+    this.pendingRead = undefined
+    this.closingTask = (async (): Promise<boolean> => {
+      let exited = true
+      try {
+        activeQuery?.close()
+        if (activeQuery) {
+          await Promise.resolve(activeQuery.return(undefined)).catch(() => undefined)
+        }
+        if (this.actorObserved && !this.actorExited) {
+          exited = await this.waitForActorExit(2_000)
+        }
+      } finally {
+        if (exited || !this.actorObserved || this.actorExited) {
+          this.onClosed(this, activeQuery)
+        } else {
+          // Keep retiring process registered until OS exit is actually confirmed.
+          void this.actorExitDeferred.promise.then(() => {
+            this.onClosed(this, activeQuery)
+            return undefined
+          })
+        }
+      }
+      return exited || !this.actorObserved || this.actorExited
+    })()
+    return this.closingTask
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+  }
+}
+
+export function buildClaudeSessionReuseSignature(
+  input: AgentRunInput,
+  policy: ClaudeTurnPolicy,
+  resolvedSessionId: string,
+): ClaudeSessionReuseSignature {
+  const roleId = input.roleId ?? LEAD_ROLE_ID
+  const key = `${input.sessionId}:${roleId}:${input.isSideChat ? 'side' : 'main'}:${input.delegationId ?? ''}:${input.subagentDepth ?? 0}`
+  return {
+    key,
+    sessionId: input.sessionId,
+    roleId,
+    cwd: input.cwd,
+    nativeSessionId: resolvedSessionId,
+    model: input.model ?? undefined,
+    effort: input.effort ?? undefined,
+    permissionMode: policy.effectivePermissionMode,
+    speed: input.speed,
+    requestSessionTitle: Boolean(input.promptEnvelope.requestSessionTitle),
+    configHash: computeClaudeSessionConfigHash({
+      cwd: input.cwd,
+      roleId,
+      isSideChat: Boolean(input.isSideChat),
+      delegationId: input.delegationId ?? null,
+      subagentDepth: input.subagentDepth ?? 0,
+      hasSourceReader: Boolean(input.host?.workflow?.sourceReader),
+      policy,
+      roleInstructions: input.roleInstructions ?? null,
+      compactRoster:
+        policy.isLeadRoot && policy.delegateRoleAllowed
+          ? (input.promptEnvelope.compactRoster ?? null)
+          : null,
+      inputPermissionMode: input.permissionMode ?? null,
+    }),
+  }
+}
+
+export interface ClaudeLiveSessionSelection {
+  readonly reuseLive?: ClaudeLiveSession | undefined
+  readonly reuseModelUpdate?: string | undefined
+  readonly persistentSignature?: ClaudeSessionReuseSignature | undefined
+  readonly handoff?: ClaudeBackgroundHandoff | undefined
+}
+
+/**
+ * Unified live-session admission before `bindExecutor`:
+ * - Persistent turns: hand off live background tasks, reuse idle session, update model in-session
+ *   (falling back cleanly before executor binding if `setModel` fails), or close & restart.
+ * - Isolated turns (`/plan`, workflow, `ephemeral_cold`, `recovery.expected`): close any idle
+ *   persistent session sharing the key or `nativeSessionId` before resuming independently.
+ */
+export async function acquireClaudeLiveSession(params: {
+  readonly liveSessions: ReadonlyMap<string, ClaudeLiveSession>
+  readonly input: AgentRunInput
+  readonly policy: ClaudeTurnPolicy
+  readonly resolvedSessionId: string
+  readonly startupDeadline: number
+  readonly signal: AbortSignal
+}): Promise<ClaudeLiveSessionSelection> {
+  const { liveSessions, input, policy, resolvedSessionId, startupDeadline, signal } = params
+  const candidateSignature = buildClaudeSessionReuseSignature(input, policy, resolvedSessionId)
+  if (!policy.persistentEligible) {
+    for (const existing of Array.from(liveSessions.values())) {
+      const sameTarget =
+        existing.key === candidateSignature.key ||
+        (Boolean(input.nativeSessionId) &&
+          existing.signature.nativeSessionId === input.nativeSessionId)
+      if (!sameTarget) continue
+      if (existing.isIdle) {
+        // oxlint-disable-next-line no-await-in-loop -- Bounded at most one matching live session per target.
+        const exited = await existing.close()
+        if (!exited) {
+          throw new AgentExecutionError(
+            'unknown_delivery',
+            'Previous Claude session did not exit before starting an isolated turn.',
+            false,
+          )
+        }
+      } else if (!existing.isClosed) {
+        throw new AgentExecutionError(
+          'native_session_occupied',
+          'This Claude session is currently busy.',
+          false,
+        )
+      }
+    }
+    return {}
+  }
+
+  let reuseLive: ClaudeLiveSession | undefined
+  let reuseModelUpdate: string | undefined
+  let persistentSignature: ClaudeSessionReuseSignature | undefined
+  let handoff: ClaudeBackgroundHandoff | undefined
+  const existing = liveSessions.get(candidateSignature.key)
+  if (existing?.backgroundHandoffHandler) {
+    const transition = decideClaudeSessionTransition(
+      existing.signature,
+      candidateSignature,
+      typeof existing.query?.setModel === 'function',
+    )
+    if (transition.type === 'reuse') {
+      const received = await existing.backgroundHandoffHandler()
+      if (received && !existing.isClosed) {
+        handoff = received
+        reuseLive = existing
+        persistentSignature = candidateSignature
+      }
+    }
+  } else if (existing?.isIdle) {
+    const transition = decideClaudeSessionTransition(
+      existing.signature,
+      candidateSignature,
+      typeof existing.query?.setModel === 'function',
+    )
+    if (transition.type === 'reuse') {
+      reuseLive = existing
+      persistentSignature = candidateSignature
+    } else if (transition.type === 'update_model_in_session') {
+      reuseLive = existing
+      reuseModelUpdate = transition.model
+      persistentSignature = candidateSignature
+    } else {
+      const exited = await existing.close()
+      if (!exited) {
+        throw new AgentExecutionError(
+          'unknown_delivery',
+          'Previous Claude session did not exit before restarting.',
+          false,
+        )
+      }
+      persistentSignature = candidateSignature
+    }
+  } else if (!existing) {
+    persistentSignature = candidateSignature
+  }
+
+  if (reuseLive && reuseModelUpdate && reuseLive.query) {
+    try {
+      await withDeadline(
+        reuseLive.query.setModel(reuseModelUpdate),
+        Math.max(1, Math.min(10_000, startupDeadline - Date.now())),
+        signal,
+      )
+    } catch (error) {
+      if (signal.aborted) throw error
+      const exited = await reuseLive.close()
+      if (!exited) throw error
+      reuseLive = undefined
+      reuseModelUpdate = undefined
+    }
+  }
+
+  return { reuseLive, reuseModelUpdate, persistentSignature, handoff }
+}

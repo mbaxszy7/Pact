@@ -125,7 +125,13 @@ export function settleKnownNativeEnding(
       .where(eq(agentRuns.id, runId))
       .run()
     if (status !== 'completed') {
-      supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(repo.database, run.sessionId)
+      const updated = repo.database
+        .update(agentRuns)
+        .set({ leadHandoffState: 'superseded', updatedAt: new Date().toISOString() })
+        .where(and(eq(agentRuns.id, runId), eq(agentRuns.leadHandoffState, 'pending')))
+        .returning({ id: agentRuns.id })
+        .all()
+      supersededHandoffRunIds = updated.map((row) => row.id)
     }
     if (cleanUserStopped)
       repo.database

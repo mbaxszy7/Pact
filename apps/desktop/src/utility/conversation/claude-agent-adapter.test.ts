@@ -38,7 +38,6 @@ vi.mock('node:worker_threads', async (original) => {
 import {
   createRunStopAbortReason,
   type AgentNativeProbeInput,
-  type AgentNativeContextRebuildInput,
   type AgentRunInput,
 } from '@pact/agent-runtime'
 import { collaborationSourceWireResultSchema, defaultBuiltInAdvisorRole } from '@pact/contracts'
@@ -2189,28 +2188,36 @@ describe('Claude Agent lifecycle', () => {
         state.read.reject(new Error('Owned SDK read failed without EOF or terminal receipt.'))
         state.child.exitCode = 1
         state.child.emit('close', 1, null)
-        // oxlint-disable-next-line no-await-in-loop -- Actual actor close plus rejected read releases transport, not the Native work fence.
+        // oxlint-disable-next-line no-await-in-loop -- Physical actor close plus rejected read releases live backgroundRuns ownership while SQLite keeps durable unknown facts.
         await vi.waitFor(() =>
           expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
         )
         unresolvedRuns.push(current.runId)
-        expect(adapter.hasActiveBackgroundWork(current.runId)).toBe(true)
+        expect(adapter.hasLiveBackgroundWork(current.runId)).toBe(false)
+        expect(adapter.hasActiveBackgroundWork(current.runId)).toBe(false)
         expect(evidence.mock.calls.some(([fact]) => fact.kind === 'ended')).toBe(false)
       }
       expect(nativeInputs).toHaveLength(8)
       expect(new Set(nativeInputs.map((prompt) => prompt.session_id)).size).toBe(8)
-      expect(unresolvedRuns.every((runId) => adapter.hasActiveBackgroundWork(runId))).toBe(true)
+      expect(unresolvedRuns.every((runId) => !adapter.hasLiveBackgroundWork(runId))).toBe(true)
+      // Once all 8 abnormal runs have physically exited, a 9th run is admitted cleanly without capacity exhaustion.
       const ninth = start()
       const admission = await Promise.race([
         ninth.outcome.then((error) => ({ status: 'rejected', error }) as const),
         ninthAccepted.promise.then(() => ({ status: 'accepted' }) as const),
       ])
-      expect(queryFactory).toHaveBeenCalledTimes(8)
-      expect(admission).toMatchObject({
-        status: 'rejected',
-        error: expect.any(NativeCapacityError),
-      })
-      expect(nativeInputs).toHaveLength(8)
+      expect(queryFactory).toHaveBeenCalledTimes(9)
+      expect(admission).toEqual({ status: 'accepted' })
+      expect(nativeInputs).toHaveLength(9)
+      controllers[8]!.abort()
+      await expect(ninth.outcome).resolves.toMatchObject({ kind: 'unknown_delivery' })
+      states[8]!.read.reject(new Error('Owned SDK read failed without EOF or terminal receipt.'))
+      states[8]!.child.exitCode = 1
+      states[8]!.child.emit('close', 1, null)
+      await vi.waitFor(() =>
+        expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
+      )
+      expect(adapter.hasLiveBackgroundWork(ninth.runId)).toBe(false)
     } finally {
       for (const controller of controllers) controller.abort()
       for (const state of states) {
@@ -2328,7 +2335,8 @@ describe('Claude Agent lifecycle', () => {
         expect(f.adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
       )
       expect(f.evidence.mock.calls.some(([fact]) => fact.kind === 'ended')).toBe(false)
-      expect(f.adapter.hasActiveBackgroundWork()).toBe(true)
+      expect(f.adapter.hasLiveBackgroundWork()).toBe(false)
+      expect(f.adapter.hasActiveBackgroundWork()).toBe(false)
       expect(f.report).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'unknown' }))
     } finally {
       await f.dispose()
@@ -2404,7 +2412,8 @@ describe('Claude Agent lifecycle', () => {
         await vi.waitFor(() =>
           expect(f.adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
         )
-        expect(f.adapter.hasActiveBackgroundWork()).toBe(true)
+        expect(f.adapter.hasLiveBackgroundWork()).toBe(false)
+        expect(f.adapter.hasActiveBackgroundWork()).toBe(false)
         expect(f.report).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'unknown' }))
       } finally {
         await f.dispose()
@@ -2471,7 +2480,8 @@ describe('Claude Agent lifecycle', () => {
         expect(f.adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 }),
       )
       expect(f.report).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'unknown' }))
-      expect(f.adapter.hasActiveBackgroundWork()).toBe(true)
+      expect(f.adapter.hasLiveBackgroundWork()).toBe(false)
+      expect(f.adapter.hasActiveBackgroundWork()).toBe(false)
     } finally {
       await f.dispose()
     }
@@ -2585,33 +2595,6 @@ describe('Claude Agent lifecycle', () => {
       await f.dispose()
     }
   })
-  it.each(['user', 'tool', 'changed-hash'] as const)(
-    'does not unlock a cold binding after additional native work: %s',
-    async (fault) => {
-      const f = await bootstrapFixture()
-      try {
-        await f.adapter.rebuildNativeContext(
-          rebuildInput(),
-          rebuildSource(),
-          new AbortController().signal,
-        )
-        if (fault !== 'changed-hash') await f.appendNativeWork(fault)
-        const cold = f.cold()
-        try {
-          const input = initializedInput()
-          if (fault === 'changed-hash') input.confirmedInitialization.sourceHash = 'b'.repeat(64)
-          await expect(
-            cold.probeNativeStatus(input, new AbortController().signal),
-          ).resolves.toMatchObject({ kind: 'no_evidence' })
-          expect(f.query).toHaveBeenCalledOnce()
-        } finally {
-          await cold.dispose()
-        }
-      } finally {
-        await f.adapter.dispose()
-      }
-    },
-  )
   it('requires exact persisted terminal identity and native existence, without resuming', async () => {
     const source = await savedClaudeAnswerFixture()
     const query = vi.fn(),
@@ -2833,76 +2816,6 @@ describe('Claude Agent lifecycle', () => {
     },
   )
 
-  it('settles naturally ended startup work after Auto refusal without declaring initialized history', async () => {
-    const f = await bootstrapFixture('permission-refused')
-    const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    try {
-      await expect(
-        f.adapter.rebuildNativeContext(
-          { ...rebuildInput(), permissionMode: 'auto', reportNativeWork: report },
-          rebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toMatchObject({ kind: 'runtime_incompatible' })
-      await vi.waitFor(() =>
-        expect(report).toHaveBeenCalledWith(expect.objectContaining({ state: 'settled' })),
-      )
-      expect(f.prompts).toEqual([])
-      expect(f.getSessionMessages).not.toHaveBeenCalled()
-      await expect(
-        f.adapter.inspectNativeRebuild(
-          rebuildInput(),
-          rebuildSource(),
-          new AbortController().signal,
-        ),
-      ).resolves.toBeUndefined()
-    } finally {
-      await f.adapter.dispose()
-    }
-  })
-
-  it('does not declare known unfinished startup Hooks settled from CLI exit alone', async () => {
-    const f = await bootstrapFixture('open-hook')
-    const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    try {
-      await expect(
-        f.adapter.rebuildNativeContext(
-          { ...rebuildInput(), reportNativeWork: report },
-          rebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toMatchObject({ kind: 'runtime_incompatible' })
-      expect(report).not.toHaveBeenCalled()
-    } finally {
-      await f.adapter.dispose()
-    }
-  })
-
-  it('records natural initialization settlement independently of later history readback failure', async () => {
-    const f = await bootstrapFixture('changed')
-    const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    const dispatched = vi.fn<
-      NonNullable<AgentNativeContextRebuildInput['onNativeCreationDispatched']>
-    >(async () => undefined)
-    try {
-      await expect(
-        f.adapter.rebuildNativeContext(
-          { ...rebuildInput(), onNativeCreationDispatched: dispatched, reportNativeWork: report },
-          rebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toMatchObject({ kind: 'protocol_error' })
-      expect(report).toHaveBeenCalledOnce()
-      expect(report.mock.calls[0]![0]).toMatchObject({
-        executorId: dispatched.mock.calls[0]![0],
-        nativeSessionId: rebuildInput().nativeSessionId,
-        state: 'settled',
-      })
-    } finally {
-      await f.adapter.dispose()
-    }
-  })
-
   it.each(['native', 'ask', 'full', 'auto'] as const)(
     'preserves native abilities in selected permission mode: %s',
     async (permissionMode) => {
@@ -2989,68 +2902,6 @@ describe('Claude Agent lifecycle', () => {
     expect(adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 })
     await adapter.dispose()
   })
-
-  it('rebuilds using false-only input, complete readback and actual natural child exit', async () => {
-    const f = await bootstrapFixture()
-    try {
-      await expect(
-        f.adapter.rebuildNativeContext(
-          rebuildInput(),
-          rebuildSource(),
-          new AbortController().signal,
-        ),
-      ).resolves.toEqual({ nativeSessionId: rebuildInput().nativeSessionId })
-      expect(f.prompts).toHaveLength(1)
-      expect(f.prompts.every((message) => message.shouldQuery === false)).toBe(true)
-      const content = JSON.parse(f.prompts[0]!.message.content as string)
-      expect(content.chunks.map((chunk: { kind: string }) => chunk.kind)).toEqual([
-        'message',
-        'comment',
-      ])
-      expect(f.query).toHaveBeenCalledOnce()
-      expect(f.adapter.diagnostics()).toEqual({ activeQueries: 0, activeSessions: 0 })
-      const cold = f.cold()
-      try {
-        await expect(
-          cold.probeNativeStatus(initializedInput(), new AbortController().signal),
-        ).resolves.toMatchObject({ kind: 'binding_ready' })
-        await expect(
-          cold.inspectNativeRebuild(rebuildInput(), rebuildSource(), new AbortController().signal),
-        ).resolves.toBeUndefined()
-        expect(f.query).toHaveBeenCalledOnce()
-      } finally {
-        await cold.dispose()
-      }
-    } finally {
-      await f.adapter.dispose()
-    }
-  })
-
-  it.each(['missing', 'changed', 'duplicate'] as const)(
-    'rejects %s historical seed readback without creating another Session',
-    async (fault) => {
-      const f = await bootstrapFixture(fault)
-      try {
-        await expect(
-          f.adapter.rebuildNativeContext(
-            rebuildInput(),
-            rebuildSource(),
-            new AbortController().signal,
-          ),
-        ).rejects.toBeDefined()
-        expect(f.query).toHaveBeenCalledOnce()
-        await expect(
-          f.adapter.inspectNativeRebuild(
-            rebuildInput(),
-            rebuildSource(),
-            new AbortController().signal,
-          ),
-        ).resolves.toBeUndefined()
-      } finally {
-        await f.adapter.dispose()
-      }
-    },
-  )
 
   it('does not treat a synthetic assistant error as accepted context', async () => {
     const adapter = new ClaudeAgentAdapter('/fake/claude', {
@@ -3741,7 +3592,8 @@ describe('Claude Agent lifecycle', () => {
         expect(effects).toHaveBeenLastCalledWith(
           expect.objectContaining({ state: overflow ? 'unknown' : 'settled' }),
         )
-        expect(adapter.hasActiveBackgroundWork(input.runId)).toBe(overflow)
+        expect(adapter.hasLiveBackgroundWork(input.runId)).toBe(false)
+        expect(adapter.hasActiveBackgroundWork(input.runId)).toBe(false)
       } finally {
         await adapter.dispose()
       }
@@ -4822,206 +4674,6 @@ function fakeQuery(
     close: vi.fn(),
     return: vi.fn(async () => ({ done: true, value: undefined })),
   })) as unknown as typeof sdkQuery
-}
-
-function rebuildInput() {
-  return {
-    rebuildId: 'debc7f83-13b6-4d17-88fa-cd2a3a8a9199',
-    sessionId: 'session-1',
-    nativeSessionId: '3b222d47-fd99-48b9-9b6e-c23428710e41',
-    sourceHash: 'a'.repeat(64),
-    cwd: resolveSourceFixturePath('/project'),
-    model: null,
-    effort: null,
-  }
-}
-function initializedInput() {
-  return {
-    target: 'initialized_binding' as const,
-    agentId: 'claude' as const,
-    requestId: rebuildInput().rebuildId,
-    sessionId: 'session-1',
-    bindingGeneration: 2,
-    nativeSessionId: rebuildInput().nativeSessionId,
-    cwd: resolveSourceFixturePath('/project'),
-    model: null,
-    effort: null,
-    confirmedInitialization: {
-      rebuildId: rebuildInput().rebuildId,
-      sourceHash: rebuildInput().sourceHash,
-    },
-    source: rebuildSource(),
-  }
-}
-async function bootstrapFixture(
-  fault?: 'missing' | 'changed' | 'duplicate' | 'permission-refused' | 'open-hook',
-) {
-  const profile = await mkdtemp(join(tmpdir(), 'pact-claude-seed-test-'))
-  bootstrapDirectories.push(profile)
-  const project = join(profile, 'projects', rebuildInput().cwd.replace(/[^a-z0-9]/giu, '-')),
-    path = join(project, rebuildInput().nativeSessionId + '.jsonl')
-  await mkdir(project, { recursive: true })
-  vi.stubEnv('CLAUDE_CONFIG_DIR', profile)
-  const prompts: SDKUserMessage[] = []
-  const child = new EventEmitter()
-  const query = vi.fn(
-    (request: {
-      prompt: AsyncIterable<SDKUserMessage>
-      options: { spawnClaudeCodeProcess: (spec: object) => unknown }
-    }) => {
-      request.options.spawnClaudeCodeProcess({
-        command: '/fake/claude',
-        args: [],
-        cwd: rebuildInput().cwd,
-        env: {},
-      })
-      return {
-        async *[Symbol.asyncIterator]() {
-          for await (const message of request.prompt) prompts.push(message)
-          const rows =
-            fault === 'missing'
-              ? []
-              : prompts.map((message, index) => ({
-                  ...message,
-                  sessionId: rebuildInput().nativeSessionId,
-                  cwd: rebuildInput().cwd,
-                  parentUuid: index ? prompts[index - 1]!.uuid : null,
-                  timestamp: new Date().toISOString(),
-                  message: {
-                    ...message.message,
-                    content: fault === 'changed' ? 'Changed' : message.message.content,
-                  },
-                }))
-          await writeFile(
-            path,
-            (fault === 'duplicate' ? [...rows, ...rows] : rows)
-              .map((row) => JSON.stringify(row) + '\n')
-              .join(''),
-          )
-          yield {
-            type: 'system',
-            subtype: 'init',
-            session_id: rebuildInput().nativeSessionId,
-          } as SDKMessage
-          yield {
-            type: 'result',
-            subtype: 'success',
-            is_error: false,
-            session_id: rebuildInput().nativeSessionId,
-            user_message_uuids: prompts.map((message) => message.uuid),
-            result: 'No response requested.',
-          } as SDKMessage
-          if (fault === 'open-hook')
-            yield {
-              type: 'system',
-              subtype: 'hook_started',
-              session_id: rebuildInput().nativeSessionId,
-              hook_id: 'unfinished-hook',
-            } as SDKMessage
-          child.emit('exit', 0, null)
-        },
-        initializationResult: vi.fn(async () => ({})),
-        setPermissionMode: vi.fn(async () => {
-          if (fault === 'permission-refused')
-            throw Object.assign(new Error('Cannot set permission mode to auto: fixture refusal'), {
-              errorClass: 'control_request_failed',
-              telemetryMessage: 'Claude Code control request failed (set_permission_mode)',
-            })
-        }),
-        close: vi.fn(),
-        return: vi.fn(async () => ({ done: true, value: undefined })),
-      }
-    },
-  )
-  const getSessionInfo = vi.fn(async () => ({
-    sessionId: rebuildInput().nativeSessionId,
-    fileSize: 1024,
-  }))
-  const getSessionMessages = vi.fn(async () => {
-    if (fault === 'missing') return []
-    const rows = prompts.map((message) => ({
-      ...message,
-      message: {
-        ...message.message,
-        content: fault === 'changed' ? 'Changed' : message.message.content,
-      },
-    }))
-    return fault === 'duplicate' ? [...rows, ...rows] : rows
-  })
-  const dependencies = {
-    query: query as never,
-    getSessionInfo: getSessionInfo as never,
-    getSessionMessages: getSessionMessages as never,
-    spawn: (() => child) as never,
-  }
-  return {
-    prompts,
-    query,
-    getSessionMessages,
-    appendNativeWork: async (kind: 'user' | 'tool') =>
-      appendFile(
-        path,
-        JSON.stringify({
-          type: kind === 'user' ? 'user' : 'assistant',
-          uuid: randomUUID(),
-          parentUuid: prompts.at(-1)!.uuid,
-          sessionId: rebuildInput().nativeSessionId,
-          cwd: rebuildInput().cwd,
-          timestamp: new Date().toISOString(),
-          message: {
-            role: kind === 'user' ? 'user' : 'assistant',
-            content:
-              kind === 'user'
-                ? 'Later request'
-                : [
-                    {
-                      type: 'tool_use',
-                      id: randomUUID(),
-                      name: 'Bash',
-                      input: { command: 'echo changed' },
-                    },
-                  ],
-          },
-        }) + '\n',
-      ),
-    adapter: new ClaudeAgentAdapter('/fake/claude', dependencies),
-    cold: () => new ClaudeAgentAdapter('/fake/claude', dependencies),
-  }
-}
-
-async function* rebuildSource() {
-  yield {
-    kind: 'message' as const,
-    messageId: 'message-1',
-    sequence: 0,
-    speaker: 'user' as const,
-    state: 'complete' as const,
-    part: 0,
-    final: true,
-    content: 'Original question',
-  }
-  yield {
-    kind: 'comment' as const,
-    messageId: 'message-1',
-    sequence: 0,
-    comment: {
-      id: 'comment-1',
-      sessionId: 'session-1',
-      body: 'A sent Comment',
-      state: 'sent' as const,
-      anchor: {
-        type: 'message' as const,
-        messageId: 'message-1',
-        contentHash: 'hash',
-        textBasis: 'markdown-visible-v2' as const,
-        startOffset: 0,
-        endOffset: 8,
-        quote: 'Original',
-      },
-      createdAt: '2026-09-29T00:00:00.000Z',
-      updatedAt: '2026-09-29T00:00:00.000Z',
-    },
-  }
 }
 
 it('registers the complete strict source schema on the actual SDK before native dispatch', async () => {

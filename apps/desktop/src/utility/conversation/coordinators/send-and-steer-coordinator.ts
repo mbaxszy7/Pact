@@ -19,9 +19,6 @@ import type {
   RpcResult,
   RuntimeAgentId,
   SessionRole,
-  SessionSettings,
-  TerminalAttachmentDraft,
-  TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -39,8 +36,6 @@ import {
   deriveRolePersistence,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
-  MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
-  MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
   crossSessionTargetExceedsSourcePrivilege,
@@ -50,13 +45,13 @@ import {
   resolveConfiguredAgents,
   resolveRoleById,
   resolveRoleBySlug,
-  terminalAttachmentSnapshotsSchema,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type {
   ActiveExecution,
+  AdapterSlotReservation,
   PreparedSession,
   PreparingSend,
   SendOptions,
@@ -65,126 +60,64 @@ import type { CollectedHandoff } from '../cross-agent-context-broker'
 
 import {
   BACKGROUND_INPUT_REASON,
+  classifyWaitAnchorRun,
+  failUnstartedRunBestEffort,
+  retryFailedFinalizationsBeforeSend,
+  sleepWithAbortSignal,
+  MAX_ADAPTER_SLOTS,
   MAX_AGENT_OPERATIONS,
+  resolveComposerRoleOrThrow,
+  resolveParallelReadOnlyRolesOrThrow,
   resolveSessionLeadAndAdvisor,
   resolveSessionRoleConfig,
-  sliceTerminalTailUtf8,
-  stripTerminalAnsiAndControl,
+  writeChunkedConversationInput,
 } from '../conversation-types'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+import { resolveTerminalAttachments } from './terminal-attachment-resolver'
 
-function fitTerminalSnapshotsJsonBudget(
-  snapshots: TerminalAttachmentSnapshot[],
-): TerminalAttachmentSnapshot[] {
-  if (Buffer.byteLength(JSON.stringify(snapshots), 'utf8') <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES) {
-    return terminalAttachmentSnapshotsSchema.parse(snapshots)
-  }
-  // Shrink excerpts proportionally when heavy JSON escaping inflates serialized payload over 36 KiB.
-  const adjusted = snapshots.map((item) => ({ ...item }))
-  for (let pass = 0; pass < 8; pass += 1) {
-    const currentBytes = Buffer.byteLength(JSON.stringify(adjusted), 'utf8')
-    if (currentBytes <= MAX_TERMINAL_ATTACHMENTS_JSON_BYTES) break
-    const overage = currentBytes - MAX_TERMINAL_ATTACHMENTS_JSON_BYTES + 256
-    const totalExcerptBytes = adjusted.reduce(
-      (sum, item) => sum + Buffer.byteLength(item.excerpt, 'utf8'),
-      0,
-    )
-    if (totalExcerptBytes <= 0) break
-    for (const item of adjusted) {
-      const itemBytes = Buffer.byteLength(item.excerpt, 'utf8')
-      if (itemBytes <= 0) continue
-      const trim = Math.max(64, Math.ceil((overage * itemBytes) / totalExcerptBytes))
-      const sliced = sliceTerminalTailUtf8(item.excerpt, Math.max(0, itemBytes - trim))
-      item.excerpt = sliced.text
-      if (sliced.clamped) item.truncated = true
-    }
-  }
-  return terminalAttachmentSnapshotsSchema.parse(adjusted)
-}
-
-function resolveParallelReadOnlyRolesOrThrow(
-  settings: SessionSettings,
-  prefix: ReturnType<typeof parseComposerCommandPrefix>,
-): SessionRole[] {
-  const slugs = prefix.roleSlugs
-  if (!slugs || slugs.length < 2) return []
-  const activeRoles = resolveActiveRoles(settings.roles)
-  const resolved: SessionRole[] = []
-  for (const slug of slugs) {
-    const role = resolveRoleBySlug(activeRoles, slug)
-    if (!role) {
-      const retiredRole = settings.roles.find((r) => r.slug === slug && Boolean(r.retiredAt))
-      throw new RunOperationConflictError(
-        retiredRole
-          ? `@${slug} has been retired in this Session. Choose active read-only @roles; your draft was preserved.`
-          : `No active role named @${slug} is configured in this Session. Your draft was preserved.`,
-      )
-    }
-    if (role.capability !== 'read_only') {
-      throw new RunOperationConflictError(
-        `Parallel @ mentions support read-only roles only (@${role.slug} can edit files). Your draft was preserved.`,
-      )
-    }
-    resolved.push(role)
-  }
-  return resolved
-}
-
-function resolveComposerRoleOrThrow(
-  settings: SessionSettings,
-  prefix: ReturnType<typeof parseComposerCommandPrefix>,
-): SessionRole | undefined {
-  if (!prefix.roleSlug) return undefined
-  const activeRoles = resolveActiveRoles(settings.roles)
-  const explicitRole = resolveRoleBySlug(activeRoles, prefix.roleSlug)
-  if (!explicitRole) {
-    const retiredRole = settings.roles.find(
-      (role) => role.slug === prefix.roleSlug && Boolean(role.retiredAt),
-    )
-    throw new RunOperationConflictError(
-      retiredRole
-        ? `@${prefix.roleSlug} has been retired in this Session. Choose an active @role; your draft was preserved.`
-        : `No active role named @${prefix.roleSlug} is configured in this Session. Your draft was preserved.`,
-    )
-  }
-  if (prefix.pact === 'plan' && explicitRole.capability !== 'read_only') {
-    throw new RunOperationConflictError(
-      `Plan reviewer @${explicitRole.slug} must be a read-only role. Choose @advisor or another read-only role; your draft was preserved.`,
-    )
-  }
-  return explicitRole
+type DirectFanoutOwner = {
+  readonly sessionId: string
+  readonly batchId: string
+  readonly controller: AbortController
+  completion: Promise<void>
 }
 
 export class SendAndSteerCoordinator {
-  private readonly activeDirectFanouts = new Map<string, Set<AbortController>>()
+  private readonly activeDirectFanouts = new Map<string, Set<DirectFanoutOwner>>()
 
   constructor(private readonly core: ConversationRuntimeCore) {}
 
   activeDirectFanoutCount(): number {
     let count = 0
-    for (const controllers of this.activeDirectFanouts.values()) {
-      count += controllers.size
+    for (const owners of this.activeDirectFanouts.values()) {
+      count += owners.size
     }
     return count
   }
 
   hasDirectFanout(sessionId: string): boolean {
-    const controllers = this.activeDirectFanouts.get(sessionId)
-    return Boolean(controllers && controllers.size > 0)
+    const owners = this.activeDirectFanouts.get(sessionId)
+    return Boolean(owners && owners.size > 0)
+  }
+
+  directFanoutSnapshots(): ReadonlyArray<DirectFanoutOwner> {
+    const snapshots: DirectFanoutOwner[] = []
+    for (const owners of this.activeDirectFanouts.values()) {
+      for (const owner of owners) snapshots.push(owner)
+    }
+    return snapshots
   }
 
   cancelDirectFanout(sessionId?: string): void {
     if (sessionId !== undefined) {
-      const controllers = this.activeDirectFanouts.get(sessionId)
-      if (!controllers) return
-      this.activeDirectFanouts.delete(sessionId)
-      for (const controller of controllers) controller.abort()
+      const owners = this.activeDirectFanouts.get(sessionId)
+      if (!owners) return
+      for (const owner of owners) owner.controller.abort()
       return
     }
-    for (const controllers of this.activeDirectFanouts.values()) {
-      for (const controller of controllers) controller.abort()
+    for (const owners of this.activeDirectFanouts.values()) {
+      for (const owner of owners) owner.controller.abort()
     }
-    this.activeDirectFanouts.clear()
   }
 
   async send(
@@ -200,16 +133,45 @@ export class SendAndSteerCoordinator {
     syncOptions?: {
       originSideChat?: OriginSideChat | undefined
       syncMainOperationId?: string | undefined
+      initialWaitContext?: {
+        readonly anchorRunId?: string | undefined
+        readonly stopEpoch: number
+        readonly stopObserved: boolean
+      }
     },
   ): Promise<RpcResult<ConversationPatch>> {
     let releaseImages: (() => void) | undefined
+    const stopWatch = syncOptions?.initialWaitContext
+      ? undefined
+      : this.core.beginStopEpochWatch(input.sessionId)
+    const baselineStopEpoch = syncOptions?.initialWaitContext?.stopEpoch ?? stopWatch!.epoch
     try {
       this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.sessionId)
       const savedTask = this.core.conversations.collaboration(input.sessionId)
       const task = savedTask?.status === 'complete' ? undefined : savedTask
       const preparing = this.core.preparingSends.has(input.clientMessageId)
-      const waitingForWork =
-        task?.status === 'running' || this.core.gate.hasSessionOperation(input.sessionId)
+      const initialActiveRun = this.core.activeExecutions.get(input.sessionId)?.run
+      const initialBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
+        includeEndingForeground: true,
+      })
+      const initialFinalizingWorkspaceRun = this.core.executor.finalizingWorkspaceRunForSession(
+        input.sessionId,
+      )
+      const initialWaitAnchorRunId =
+        syncOptions?.initialWaitContext?.anchorRunId ??
+        initialActiveRun?.id ??
+        initialBackgroundOwner?.run.id
+      const initialStopObserved =
+        Boolean(syncOptions?.initialWaitContext?.stopObserved) ||
+        Boolean(initialBackgroundOwner?.stopping) ||
+        this.core.activeExecutions
+          .forSession(input.sessionId)
+          .some((entry) => entry.cancelledByUser)
+      let waitingForWork =
+        task?.status === 'running' ||
+        this.core.gate.hasSessionOperation(input.sessionId) ||
+        Boolean(initialBackgroundOwner) ||
+        Boolean(initialFinalizingWorkspaceRun)
       const received = this.core.conversations.receivedInputReceipt(
         input.sessionId,
         input.clientMessageId,
@@ -238,6 +200,31 @@ export class SendAndSteerCoordinator {
         this.core.publish(submitted.patch)
         return { ok: true, value: submitted.patch }
       }
+      this.core.conversations.assertDecisionInput({ ...input, content })
+      if (this.core.conversations.receivedCollaborationInput(input.sessionId))
+        throw new RunOperationConflictError(
+          'One message is already queued. Your draft was preserved.',
+        )
+      if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
+      if (
+        !initialBackgroundOwner &&
+        !initialFinalizingWorkspaceRun &&
+        this.core.executor.hasFailedWorkspaceFinalization(input.sessionId)
+      ) {
+        const retried = await retryFailedFinalizationsBeforeSend(this.core, input.sessionId)
+        if (retried.blocked) return retried.blocked
+        waitingForWork = retried.waitingForWork
+      }
+      if (this.core.conversations.archives.blocksSession(input.sessionId))
+        return this.core.archiveBusy()
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+          allowLiveBackgroundQueue: Boolean(initialBackgroundOwner),
+        })
+      )
+        return this.core.nativeRecoveryRequired()
+      this.core.recovery.cancelSilentNativeChecks(input.sessionId)
       if (
         input.userInformation &&
         !preparing &&
@@ -254,17 +241,11 @@ export class SendAndSteerCoordinator {
         throw new RunOperationConflictError(
           'Reserved information supports a new ordinary message only. Remove it before queueing, steering, replying to a workflow, using Skills, images or @all. Your draft was kept.',
         )
-      this.core.conversations.assertDecisionInput({ ...input, content })
-      if (this.core.conversations.receivedCollaborationInput(input.sessionId))
-        throw new RunOperationConflictError(
-          'One message is already queued. Your draft was preserved.',
-        )
-      if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-      if (this.core.conversations.archives.blocksSession(input.sessionId))
-        return this.core.archiveBusy()
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
-        return this.core.nativeRecoveryRequired()
-      if (this.core.gate.hasBlockingBackgroundWork(input.sessionId))
+      if (
+        !initialBackgroundOwner &&
+        !initialFinalizingWorkspaceRun &&
+        this.core.gate.hasBlockingBackgroundWork(input.sessionId)
+      )
         throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
 
       if (input.imageIds?.length) {
@@ -358,12 +339,59 @@ export class SendAndSteerCoordinator {
         )
       }
       const resolvedTerminalAttachments = input.terminalAttachments?.length
-        ? await this.resolveTerminalAttachments(input.sessionId, input.terminalAttachments, {
+        ? await resolveTerminalAttachments(this.core, input.sessionId, input.terminalAttachments, {
             returnedInputOperationId: input.returnedInputOperationId,
             queueReturnOperationId: input.queueReturnOperationId,
           })
         : undefined
-      if (!preparing && (task || waitingForWork)) {
+      // Re-evaluate live ownership after async attachment prep while preserving causal
+      // dependency on the original active/background run and any concurrent normal Stop.
+      const currentBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
+        includeEndingForeground: true,
+      })
+      const initialAnchorAfterAttach = initialWaitAnchorRunId
+        ? this.core.conversations.findRun(initialWaitAnchorRunId)
+        : undefined
+      const observedNormalStopAfterAttach =
+        initialStopObserved ||
+        Boolean(currentBackgroundOwner?.stopping) ||
+        this.core.stopEpoch(input.sessionId) !== baselineStopEpoch
+      const initialAnchorStateAfterAttach = classifyWaitAnchorRun(
+        this.core.conversations,
+        initialAnchorAfterAttach,
+      )
+      const immediateAgentId =
+        explicitRole?.agentId ??
+        (input.route?.type === 'agent'
+          ? input.route.agentId
+          : prefix.route?.type === 'agent'
+            ? prefix.route.agentId
+            : targetSession?.settings.lead.agentId)
+      const canSendImmediatelyWithLiveBackground = Boolean(
+        currentBackgroundOwner &&
+        !initialFinalizingWorkspaceRun &&
+        immediateAgentId &&
+        this.core.gate.canAcceptImmediateSendWithLiveBackground({
+          sessionId: input.sessionId,
+          targetAgentId: immediateAgentId,
+          targetRoleId: explicitRole?.id ?? LEAD_ROLE_ID,
+          hasWorkflowTask: Boolean(task),
+          hasPactCommand: Boolean(prefix.pact),
+          isParallelFanout: parallelReadOnlyRoles.length >= 2,
+          isCleanBrief: input.contextMode === 'clean_brief',
+          isAskOnly: Boolean(input.askOnly),
+          isReplyToDecision: Boolean(input.replyToDecision),
+          observedStop: observedNormalStopAfterAttach,
+        }),
+      )
+      const currentWaitingForWork =
+        !canSendImmediatelyWithLiveBackground &&
+        (task?.status === 'running' ||
+          this.core.gate.hasSessionOperation(input.sessionId) ||
+          Boolean(currentBackgroundOwner) ||
+          observedNormalStopAfterAttach ||
+          initialAnchorStateAfterAttach !== 'completed')
+      if (!preparing && (task || currentWaitingForWork)) {
         if (task && (!prefix.pact || inTaskReview) && (input.route ?? prefix.route)?.type === 'all')
           throw new RunOperationConflictError(
             '@all is unavailable while a Pact task is unfinished. Choose one Agent.',
@@ -442,42 +470,40 @@ export class SendAndSteerCoordinator {
         if (this.core.sessionWorktrees) {
           await this.core.sessionWorktrees.assertSessionWorkspacePresent(input.sessionId)
         }
+        const liveBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
+          includeEndingForeground: true,
+        })
+        const latestInitialAnchor = initialWaitAnchorRunId
+          ? this.core.conversations.findRun(initialWaitAnchorRunId)
+          : undefined
+        const observedNormalStop =
+          observedNormalStopAfterAttach ||
+          Boolean(liveBackgroundOwner?.stopping) ||
+          this.core.stopEpoch(input.sessionId) !== baselineStopEpoch
+        const latestInitialAnchorState = classifyWaitAnchorRun(
+          this.core.conversations,
+          latestInitialAnchor,
+        )
+        const initialAnchorAbnormal =
+          initialAnchorStateAfterAttach === 'abnormal' || latestInitialAnchorState === 'abnormal'
         const bodyOwner = ownerKey ?? 'pact-received-input'
-        let retainedId = input.inputId
-        if (!retainedId) {
-          const initial = this.core.conversations.writeConversationInput(
-            { type: 'begin', sessionId: input.sessionId, clientMessageId: input.clientMessageId },
+        const retainedId =
+          input.inputId ??
+          writeChunkedConversationInput(
+            this.core.conversations,
+            input.sessionId,
+            input.clientMessageId,
+            content,
             bodyOwner,
           )
-          retainedId = initial.inputId
-          let offset = initial.offset
-          while (offset < content.length) {
-            let end = Math.min(content.length, offset + 8192)
-            if (
-              end < content.length &&
-              content.charCodeAt(end - 1) >= 0xd800 &&
-              content.charCodeAt(end - 1) <= 0xdbff
-            )
-              end--
-            this.core.conversations.writeConversationInput(
-              {
-                type: 'append',
-                sessionId: input.sessionId,
-                inputId: retainedId,
-                offset,
-                text: content.slice(offset, end),
-              },
-              bodyOwner,
-            )
-            offset = end
-          }
-          this.core.conversations.writeConversationInput(
-            { type: 'seal', sessionId: input.sessionId, inputId: retainedId },
-            bodyOwner,
-          )
-        }
         const anchor =
           this.core.activeExecutions.get(input.sessionId)?.run ??
+          liveBackgroundOwner?.run ??
+          currentBackgroundOwner?.run ??
+          initialBackgroundOwner?.run ??
+          latestInitialAnchor ??
+          this.core.executor.finalizingWorkspaceRunForSession(input.sessionId) ??
+          initialFinalizingWorkspaceRun ??
           (task ? this.core.conversations.findRun(task.runId) : undefined) ??
           AGENTS.map((agentId) => this.core.conversations.latestAgentRun(input.sessionId, agentId))
             .filter((run): run is AgentRun => Boolean(run))
@@ -531,18 +557,61 @@ export class SendAndSteerCoordinator {
             : queuedExplicitRole && queuedExplicitRole.id === queuedTargetRoleId
               ? queuedExplicitRole.slug
               : queuedActiveRoles.find((role) => role.id === queuedTargetRoleId)?.slug
+        const queuedForBackground = Boolean(
+          liveBackgroundOwner ||
+          currentBackgroundOwner ||
+          initialBackgroundOwner ||
+          initialFinalizingWorkspaceRun ||
+          this.core.executor.isSessionFinalizingWorkspaceChanges(input.sessionId),
+        )
+        const pauseForStop = observedNormalStop
+        const pauseForAbnormal = !pauseForStop && initialAnchorAbnormal
+        const pauseForUnknown =
+          pauseForAbnormal && latestInitialAnchor?.nativeEffectsState === 'unknown'
+        const allowFinalizationWait =
+          !initialActiveRun &&
+          !initialBackgroundOwner &&
+          !liveBackgroundOwner &&
+          !currentBackgroundOwner &&
+          !task &&
+          !observedNormalStop &&
+          !initialAnchorAbnormal &&
+          Boolean(initialFinalizingWorkspaceRun) &&
+          !this.core.activeExecutions.has(input.sessionId)
         const patch = this.core.conversations.receiveQueuedInput(
           { ...input, content },
           retainedId,
           actor,
           bodyOwner,
           anchor.id,
-          waitingForWork,
+          currentWaitingForWork,
           {
             ...(syncOptions?.originSideChat ? { originSideChat: syncOptions.originSideChat } : {}),
             ...(syncOptions?.syncMainOperationId
               ? { syncMainOperationId: syncOptions.syncMainOperationId }
               : {}),
+            ...(queuedForBackground || pauseForStop || pauseForAbnormal
+              ? { allowBackgroundWait: true }
+              : {}),
+            ...(allowFinalizationWait ? { allowFinalizationWait: true } : {}),
+            ...(pauseForStop
+              ? {
+                  initialQueueState: 'paused' as const,
+                  initialQueueReason:
+                    'Background task is stopping. Resume when ready, or edit or remove this message.',
+                  initialQueueReasonKey: 'conversation.queue.paused_background_stopped',
+                }
+              : pauseForAbnormal
+                ? {
+                    initialQueueState: 'paused' as const,
+                    initialQueueReason: pauseForUnknown
+                      ? 'Background work could not be confirmed. Resume when ready, or edit or remove this message.'
+                      : 'The previous execution did not complete normally. Resume when ready, or edit or remove this message.',
+                    initialQueueReasonKey: pauseForUnknown
+                      ? 'conversation.queue.paused_background_unconfirmed'
+                      : 'conversation.queue.paused_execution_incomplete',
+                  }
+                : {}),
             ...(queuedTargetRoleId ? { targetRoleId: queuedTargetRoleId } : {}),
             ...(queuedTargetRoleSlug ? { targetRoleSlug: queuedTargetRoleSlug } : {}),
             ...(resolvedTerminalAttachments?.length
@@ -575,6 +644,7 @@ export class SendAndSteerCoordinator {
             ? { syncMainOperationId: syncOptions.syncMainOperationId }
             : {}),
           ...(resolvedTerminalAttachments?.length ? { resolvedTerminalAttachments } : {}),
+          ...(canSendImmediatelyWithLiveBackground ? { allowLiveBackgroundHandoff: true } : {}),
         },
       ).then((result) => {
         if (result.ok && inputId)
@@ -584,6 +654,7 @@ export class SendAndSteerCoordinator {
     } catch (error) {
       return this.core.sendFailure(error)
     } finally {
+      stopWatch?.release()
       releaseImages?.()
     }
   }
@@ -612,7 +683,11 @@ export class SendAndSteerCoordinator {
   }
 
   resumeConversationQueue(input: ConversationQueueActionInput): RpcResult<ConversationPatch> {
-    if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+    if (
+      this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+        allowUnconfirmedHistory: true,
+      })
+    )
       return this.core.nativeRecoveryRequired()
     return this.mutateQueue(input.sessionId, () =>
       this.core.conversations.resumeConversationQueue(input),
@@ -873,7 +948,7 @@ export class SendAndSteerCoordinator {
         const queuedCutoffId = queued.metadata.originSideChat?.cutoffId
         const steerCutoffs = [
           ...new Set([
-            ...this.authorizedCutoffsForEnvelope(
+            ...this.core.contextBroker.authorizedCutoffsForEnvelope(
               { sessionId, userMessageId: queued.id },
               envelope,
               Boolean(this.core.sessions.find(sessionId)?.parentSessionId),
@@ -887,7 +962,7 @@ export class SendAndSteerCoordinator {
         ]
         const steerIsEphemeralCold = run.rolePersistence === 'ephemeral_cold'
         const steerInjectedCutoffs = steerCutoffs.length
-          ? this.attachCutoffSupplement(
+          ? this.core.contextBroker.attachCutoffSupplement(
               run.sessionId,
               run.agentId,
               run.bindingGeneration ?? 1,
@@ -1050,8 +1125,14 @@ export class SendAndSteerCoordinator {
     if (this.core.gate.nativeQuitSealed()) return Promise.resolve(this.core.quitPrepared())
     if (this.core.conversations.archives.blocksSession(input.sessionId))
       return Promise.resolve(this.core.archiveBusy())
-    if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+    if (
+      this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+        allowUnconfirmedHistory: true,
+        allowLiveBackgroundQueue: Boolean(options.allowLiveBackgroundHandoff),
+      })
+    )
       return Promise.resolve(this.core.nativeRecoveryRequired())
+    this.core.recovery.cancelSilentNativeChecks(input.sessionId)
     if (
       this.core.conversations
         .nativeContexts(input.sessionId)
@@ -1102,11 +1183,14 @@ export class SendAndSteerCoordinator {
     } catch (error) {
       return Promise.resolve(this.core.sendFailure(error))
     }
-    if (this.core.gate.hasBlockingBackgroundWork(input.sessionId))
+    if (
+      !options.allowLiveBackgroundHandoff &&
+      this.core.gate.hasBlockingBackgroundWork(input.sessionId)
+    )
       return Promise.resolve(
         this.core.sendFailure(new RunOperationConflictError(BACKGROUND_INPUT_REASON)),
       )
-    if (this.core.gate.hasSessionOperation(input.sessionId)) {
+    if (this.core.gate.hasSessionOperation(input.sessionId, !options.allowLiveBackgroundHandoff)) {
       return Promise.resolve({
         ok: false,
         error: {
@@ -1117,6 +1201,7 @@ export class SendAndSteerCoordinator {
         },
       })
     }
+    this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS)
       return Promise.resolve(this.core.capacityFailure())
 
@@ -1126,10 +1211,15 @@ export class SendAndSteerCoordinator {
     this.core.preparingSends.set(input.clientMessageId, entry)
     this.core.workspaceChanges?.cancelUndoForNativeSession(input.sessionId)
     const release = (): void => {
-      if (this.core.preparingSends.get(input.clientMessageId) === entry)
-        this.core.preparingSends.delete(input.clientMessageId)
-      if (!this.core.disposed)
-        this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
+      try {
+        if (this.core.preparingSends.get(input.clientMessageId) === entry)
+          this.core.preparingSends.delete(input.clientMessageId)
+        if (!this.core.disposed)
+          this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
+      } catch {
+        /* isolate metadata refresh failure from slot release */
+      }
+      this.core.recovery.scheduleDrainPendingSilentChecks()
       this.core.collaboration.schedulePendingRoutedContinuations()
     }
     void task.then(release, release)
@@ -1143,92 +1233,6 @@ export class SendAndSteerCoordinator {
     const activeRun = this.core.conversations.findRun(activeExecution.run.id)
     if (!activeRun || ['starting', 'running', 'recovering'].includes(activeRun.status)) return
     await activeExecution.completion.catch(() => undefined)
-  }
-
-  /**
-   * Awaits any settling (post-terminal-status) executions, draining non-background native
-   * observations, and in-flight workspace-change finalizations sharing the same physical checkout
-   * (including Side chats inheriting the parent worktree or main repo) without blocking on
-   * actively running turns, detached background tasks, or independent worktrees.
-   */
-  async awaitSettlingCheckoutExecutions(sessionId: string): Promise<void> {
-    const SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS = 2_000
-    const resolveCheckoutKey = (id: string): string | undefined => {
-      const session = this.core.sessions.find(id)
-      if (!session) return undefined
-      const worktreeId =
-        session.worktree?.id ??
-        (session.parentSessionId
-          ? this.core.sessions.find(session.parentSessionId)?.worktree?.id
-          : undefined)
-      return worktreeId ? `wt:${worktreeId}` : `proj:${session.projectId}`
-    }
-    const targetKey = resolveCheckoutKey(sessionId)
-    const matchesCheckout = (otherSessionId: string): boolean =>
-      otherSessionId === sessionId ||
-      (targetKey !== undefined && resolveCheckoutKey(otherSessionId) === targetKey)
-    const raceWithTimeout = async (promise: Promise<void>): Promise<void> => {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          promise.catch(() => undefined),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS)
-          }),
-        ])
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
-      }
-    }
-    const waitedExecutionKeys = new Set<string>()
-    const waitedObservationRunIds = new Set<string>()
-    for (let pass = 0; pass < 3; pass += 1) {
-      if (this.core.disposed) return
-      const pending: Array<Promise<void>> = []
-      for (const [otherSessionId, execution] of this.core.activeExecutions) {
-        if (!matchesCheckout(otherSessionId)) continue
-        const otherRun = this.core.conversations.findRun(execution.run.id)
-        if (!otherRun || ['starting', 'running', 'recovering'].includes(otherRun.status)) continue
-        const waitKey = `${otherSessionId}:${execution.run.id}`
-        if (waitedExecutionKeys.has(waitKey)) continue
-        const barrier =
-          execution.currentRunSettled?.runId === execution.run.id
-            ? execution.currentRunSettled.promise
-            : execution.completion
-        if (!barrier) continue
-        waitedExecutionKeys.add(waitKey)
-        pending.push(
-          barrier.then(
-            () => undefined,
-            () => undefined,
-          ),
-        )
-      }
-      for (const [runId, owner] of this.core.nativeObservations) {
-        if (waitedObservationRunIds.has(runId) || !matchesCheckout(owner.sessionId)) continue
-        const savedRun = this.core.conversations.findRun(runId)
-        if (!savedRun || ['starting', 'running', 'recovering'].includes(savedRun.status)) continue
-        const executorId = savedRun.executorId ?? owner.adapter.executorId
-        if (executorId && owner.adapter.backgroundWork?.(runId, executorId)) continue
-        if (
-          savedRun.nativeEffectsState === 'unknown' &&
-          owner.adapter.hasActiveBackgroundWork?.(runId)
-        ) {
-          continue
-        }
-        waitedObservationRunIds.add(runId)
-        pending.push(raceWithTimeout(owner.released))
-      }
-      pending.push(...this.core.executor.finalizingPromisesForCheckout(matchesCheckout))
-      const finishingPromise = this.core.workspaceChanges?.awaitFinishingForSession(sessionId)
-      if (pending.length === 0 && !finishingPromise) break
-      // oxlint-disable-next-line no-await-in-loop -- Bounded 3-pass fixed-point drain catches finalizations launched by release().
-      const [, waitedFinishing] = await Promise.all([
-        pending.length > 0 ? Promise.all(pending) : Promise.resolve(),
-        finishingPromise ? finishingPromise.catch(() => false) : Promise.resolve(false),
-      ])
-      if (pending.length === 0 && !waitedFinishing) break
-    }
   }
 
   private async sendWithInputRouting(
@@ -1329,6 +1333,7 @@ export class SendAndSteerCoordinator {
       () => controller.abort(),
       Math.max(0, options.preparationDeadlineAt - Date.now()),
     )
+    let firstFanoutSlot: AdapterSlotReservation | undefined
     try {
       const context = await Promise.race([
         this.core.prepareSession(input.sessionId, controller.signal, extraRequiredAgents),
@@ -1632,7 +1637,7 @@ export class SendAndSteerCoordinator {
           agentId,
           roleConfig.roleId,
         )
-        if (binding && binding.continuationState !== 'ready')
+        if (this.core.gate.isBindingContinuationBlockingSend(binding))
           return this.core.nativeRecoveryRequired()
       }
       const isPreDirectFanout = Boolean(
@@ -1643,7 +1648,14 @@ export class SendAndSteerCoordinator {
           (commandPrefix.roleSlugs && commandPrefix.roleSlugs.length >= 2)),
       )
       const preparing = this.core.preparingSends.get(input.clientMessageId)
-      if (preparing?.controller === controller) preparing.protectedAgentId = agentId
+      if (isPreDirectFanout) {
+        this.core.recovery.preemptSilentNativeChecksForCapacity()
+        firstFanoutSlot = this.core.tryReserveAdapterSlot(
+          `${input.sessionId}:${agentId}:fanout-init:${input.clientMessageId}`,
+          MAX_ADAPTER_SLOTS,
+        )
+        if (!firstFanoutSlot) return this.core.capacityFailure()
+      }
       const adapter = isPreDirectFanout
         ? undefined
         : await this.core.adapterFor(
@@ -1652,6 +1664,12 @@ export class SendAndSteerCoordinator {
             context.value.executablePaths[agentId],
             controller.signal,
             context.value.projectDirectory,
+            (acquired) => {
+              if (preparing?.controller === controller) {
+                preparing.protectedAgentId = agentId
+                preparing.adapter = acquired
+              }
+            },
           )
       const nativeContext =
         rolePersistence === 'persistent'
@@ -1675,16 +1693,28 @@ export class SendAndSteerCoordinator {
           )
         }
       }
+      const preSendFanoutThroughSequence = isPreDirectFanout
+        ? this.core.conversations.handoffRange(
+            input.sessionId,
+            agentId,
+            roleConfig.roleId,
+            'ephemeral_cold',
+          ).throughSequence
+        : undefined
+      const preSendActivityThroughSequence = isPreDirectFanout
+        ? this.core.conversations.latestActivitySequence(input.sessionId)
+        : undefined
       const handoff = await this.core.collectHandoff(
         input.sessionId,
         agentId,
         controller.signal,
         undefined,
-        undefined,
+        preSendFanoutThroughSequence,
         Boolean(options.collaboration || commandPrefix.pact),
         roleConfig.roleId,
         rolePersistence,
         effectiveContextMode,
+        preSendActivityThroughSequence,
       )
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted)
@@ -1698,10 +1728,15 @@ export class SendAndSteerCoordinator {
       const effectiveTerminalAttachments = options.resolvedTerminalAttachments?.length
         ? options.resolvedTerminalAttachments
         : input.terminalAttachments?.length
-          ? await this.resolveTerminalAttachments(input.sessionId, input.terminalAttachments, {
-              returnedInputOperationId: input.returnedInputOperationId,
-              queueReturnOperationId: input.queueReturnOperationId,
-            })
+          ? await resolveTerminalAttachments(
+              this.core,
+              input.sessionId,
+              input.terminalAttachments,
+              {
+                returnedInputOperationId: input.returnedInputOperationId,
+                queueReturnOperationId: input.queueReturnOperationId,
+              },
+            )
           : undefined
       const prompt = this.promptEnvelope(
         input.sessionId,
@@ -1794,7 +1829,7 @@ export class SendAndSteerCoordinator {
         adapter?.preflightPrompt?.({
           runId: input.clientMessageId,
           sessionId: input.sessionId,
-          ...(nativeContext?.nativeSessionId
+          ...(nativeContext?.state !== 'missing' && nativeContext?.nativeSessionId
             ? { nativeSessionId: nativeContext.nativeSessionId }
             : {}),
           peerAssistanceAllowed: false,
@@ -1809,7 +1844,12 @@ export class SendAndSteerCoordinator {
           ok: false,
           error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
         }
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId))
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+          allowLiveBackgroundQueue: Boolean(options.allowLiveBackgroundHandoff),
+        })
+      )
         return this.core.nativeRecoveryRequired()
       if (
         this.core.conversations
@@ -1827,7 +1867,7 @@ export class SendAndSteerCoordinator {
           agentId,
           roleConfig.roleId,
         )
-        if (binding && binding.continuationState !== 'ready')
+        if (this.core.gate.isBindingContinuationBlockingSend(binding))
           return this.core.nativeRecoveryRequired()
         if (
           binding?.bindingGeneration !== nativeContext?.bindingGeneration ||
@@ -1837,7 +1877,23 @@ export class SendAndSteerCoordinator {
             'The native binding changed during message preparation.',
           )
       }
-      if (this.core.gate.hasBlockingBackgroundWork(input.sessionId))
+      const liveBackgroundHandoffStillValid = Boolean(
+        options.allowLiveBackgroundHandoff &&
+        adapter?.canAcceptTurnWithLiveBackground?.({
+          sessionId: input.sessionId,
+          roleId: roleConfig.roleId,
+          cwd: context.value.projectDirectory,
+          nativeSessionId: nativeContext?.nativeSessionId,
+          model: roleConfig.model ?? undefined,
+          effort: roleConfig.effort ?? undefined,
+          permissionMode: context.value.session.parentSessionId ? 'ask' : roleConfig.permissionMode,
+          speed: roleConfig.speed,
+        }),
+      )
+      if (
+        !liveBackgroundHandoffStillValid &&
+        this.core.gate.hasBlockingBackgroundWork(input.sessionId)
+      )
         throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
       if (options.originSideChat) {
         const gateFailure = this.core.sideChats.checkSideChatSyncGateFailure(
@@ -2081,69 +2137,130 @@ export class SendAndSteerCoordinator {
             }
           : {}),
       })
-      prompt.inputBatchRef = this.core.conversations.inputBatchForRun(started.run.id) ?? undefined
-      if (collaboration) {
-        prompt.collaborationAuthorization =
-          this.core.conversations.collaborationTurnAuthorization(started.run.id) ?? undefined
-        prompt.collaboration = this.core.conversations.collaborationPromptState(
-          this.core.conversations.collaboration(input.sessionId, started.run.id, false)!,
-        )
-        prompt.requiredInputScopeRef = prompt.collaborationAuthorization?.sourceManifestRef
+      let handoffFirstSlot: AdapterSlotReservation | undefined
+      let frozenSettingsForExecution = effectiveSessionSettings
+      try {
+        prompt.inputBatchRef = this.core.conversations.inputBatchForRun(started.run.id) ?? undefined
+        if (collaboration) {
+          prompt.collaborationAuthorization =
+            this.core.conversations.collaborationTurnAuthorization(started.run.id) ?? undefined
+          prompt.collaboration = this.core.conversations.collaborationPromptState(
+            this.core.conversations.collaboration(input.sessionId, started.run.id, false)!,
+          )
+          prompt.requiredInputScopeRef = prompt.collaborationAuthorization?.sourceManifestRef
+        }
+        if (started.created) {
+          this.core.resetBreakerOnUserInput(input.sessionId)
+        }
+        this.core.publish(started.patch)
+        if (started.created) {
+          this.core.interactions.cancelTitleEnrichment(input.sessionId)
+          frozenSettingsForExecution =
+            this.core.sessions.findSettingsRevision(
+              input.sessionId,
+              started.run.settingsRevision,
+            ) ?? effectiveSessionSettings
+          handoffFirstSlot = firstFanoutSlot
+          firstFanoutSlot = undefined
+          void this.core.executor.execute(
+            started.run,
+            prompt,
+            context.value.projectDirectory,
+            frozenSettingsForExecution,
+            context.value.executablePaths,
+            handoffFirstSlot,
+            adapter,
+          )
+          handoffFirstSlot = undefined
+        }
+      } catch (execError) {
+        handoffFirstSlot?.release()
+        if (started.created) {
+          failUnstartedRunBestEffort(
+            this.core,
+            started.run.id,
+            execError,
+            'Execution failed to start.',
+            'run_start_failed',
+          )
+        }
+        throw execError
       }
       if (started.created) {
-        this.core.resetBreakerOnUserInput(input.sessionId)
-      }
-      this.core.publish(started.patch)
-      if (started.created) {
-        this.core.interactions.cancelTitleEnrichment(input.sessionId)
-        const frozenSettingsForExecution =
-          this.core.sessions.findSettingsRevision(input.sessionId, started.run.settingsRevision) ??
-          effectiveSessionSettings
-        const firstExecution = this.core.executor.execute(
-          started.run,
-          prompt,
-          context.value.projectDirectory,
-          frozenSettingsForExecution,
-          context.value.executablePaths,
-        )
         if (directFanoutBatchId && directFanoutRoles.length >= 2) {
           const siblingRoles = directFanoutRoles.slice(1)
+          const batchUserSeq = this.core.conversations.internalMessage(
+            started.run.userMessageId,
+            input.sessionId,
+          )?.sequence
+          const preUserSeq = batchUserSeq !== undefined ? batchUserSeq - 1 : undefined
+          const batchThroughSequence =
+            preSendFanoutThroughSequence !== undefined && preUserSeq !== undefined
+              ? Math.min(preSendFanoutThroughSequence, preUserSeq)
+              : (preSendFanoutThroughSequence ?? preUserSeq)
           const fanoutController = new AbortController()
-          let sessionControllers = this.activeDirectFanouts.get(input.sessionId)
-          if (!sessionControllers) {
-            sessionControllers = new Set()
-            this.activeDirectFanouts.set(input.sessionId, sessionControllers)
+          let sessionOwners = this.activeDirectFanouts.get(input.sessionId)
+          if (!sessionOwners) {
+            sessionOwners = new Set()
+            this.activeDirectFanouts.set(input.sessionId, sessionOwners)
           }
-          sessionControllers.add(fanoutController)
+          const fanoutOwner: DirectFanoutOwner = {
+            sessionId: input.sessionId,
+            batchId: directFanoutBatchId,
+            controller: fanoutController,
+            completion: Promise.resolve(),
+          }
+          sessionOwners.add(fanoutOwner)
+          type SiblingLaunchOutcome =
+            | { readonly kind: 'launched'; readonly completion: Promise<void> }
+            | { readonly kind: 'retry' }
+            | { readonly kind: 'stopped' }
+            | { readonly kind: 'failed' }
           const launchSibling = async (
             siblingRole: SessionRole,
-          ): Promise<{ readonly completion: Promise<void> } | undefined> => {
+            takeSiblingSlot: () => AdapterSlotReservation | undefined,
+          ): Promise<SiblingLaunchOutcome> => {
             if (
               fanoutController.signal.aborted ||
               this.core.disposed ||
-              this.core.gate.nativeQuitSealed() ||
-              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)
+              this.core.gate.nativeQuitSealed()
             ) {
-              return undefined
+              return { kind: 'stopped' }
+            }
+            if (
+              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+                allowUnconfirmedHistory: true,
+                ignoreFanoutBatchId: directFanoutBatchId,
+              })
+            ) {
+              return { kind: 'retry' }
             }
             const sibHandoff = await this.core.collectHandoff(
               input.sessionId,
               siblingRole.agentId,
               fanoutController.signal,
-              undefined,
-              undefined,
+              started.run.userMessageId,
+              batchThroughSequence,
               false,
               siblingRole.id,
               'ephemeral_cold',
               effectiveContextMode,
+              preSendActivityThroughSequence,
             )
             if (
               fanoutController.signal.aborted ||
               this.core.disposed ||
-              this.core.gate.nativeQuitSealed() ||
-              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)
+              this.core.gate.nativeQuitSealed()
             ) {
-              return undefined
+              return { kind: 'stopped' }
+            }
+            if (
+              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+                allowUnconfirmedHistory: true,
+                ignoreFanoutBatchId: directFanoutBatchId,
+              })
+            ) {
+              return { kind: 'retry' }
             }
             const sibPrompt = this.promptEnvelope(
               input.sessionId,
@@ -2181,91 +2298,108 @@ export class SendAndSteerCoordinator {
               handoffSourceRefs: sibHandoff.sourceRefs,
             })
             this.core.publish(sibStarted.patch)
+            let handoffSlot: AdapterSlotReservation | undefined
             try {
-              return {
-                completion: this.core.executor.execute(
-                  sibStarted.run,
-                  sibPrompt,
-                  context.value.projectDirectory,
-                  frozenSettingsForExecution,
-                  context.value.executablePaths,
-                ),
-              }
-            } catch (execError) {
-              const message =
-                execError instanceof Error
-                  ? execError.message.slice(0, 240)
-                  : 'Parallel specialist execution failed to start.'
-              this.core.publish(
-                this.core.conversations.failRun(sibStarted.run.id, 'protocol_error', message, true),
+              handoffSlot = takeSiblingSlot()
+              const completion = this.core.executor.execute(
+                sibStarted.run,
+                sibPrompt,
+                context.value.projectDirectory,
+                frozenSettingsForExecution,
+                context.value.executablePaths,
+                handoffSlot,
               )
-              return undefined
+              handoffSlot = undefined
+              return { kind: 'launched', completion }
+            } catch (execError) {
+              handoffSlot?.release()
+              failUnstartedRunBestEffort(
+                this.core,
+                sibStarted.run.id,
+                execError,
+                'Parallel specialist execution failed to start.',
+                'direct_fanout_start_failed',
+              )
+              return { kind: 'failed' }
             }
           }
-          void (async () => {
-            const inFlight = new Set<Promise<void>>()
-            const trackExecution = (exec: Promise<void>): void => {
-              const tracked = exec
-                .catch(() => undefined)
-                .finally(() => {
-                  inFlight.delete(tracked)
-                })
-              inFlight.add(tracked)
-            }
-            trackExecution(firstExecution)
-            const waitForCapacity = async (): Promise<boolean> => {
+          fanoutOwner.completion = (async () => {
+            const sleepBounded = (): Promise<void> =>
+              sleepWithAbortSignal(250, fanoutController.signal)
+            const waitForCapacity = async (
+              siblingRole: SessionRole,
+            ): Promise<AdapterSlotReservation | undefined> => {
               for (;;) {
                 if (
                   fanoutController.signal.aborted ||
                   this.core.disposed ||
                   this.core.gate.nativeQuitSealed()
                 ) {
-                  return false
+                  return undefined
                 }
+                this.core.recovery.preemptSilentNativeChecksForCapacity()
                 const available = Math.max(
                   0,
                   MAX_AGENT_OPERATIONS - this.core.gate.operationCount(),
                 )
                 const sessionActive = this.core.activeExecutions.forSession(input.sessionId).length
                 const canAdmit = sessionActive === 0 ? available >= 1 : available >= 2
-                if (canAdmit || inFlight.size === 0) return true
-                // oxlint-disable-next-line no-await-in-loop -- Bounded sleep until capacity frees or fan-out aborts.
-                await new Promise<void>((resolve) => {
-                  const onFanoutAbort = () => {
-                    clearTimeout(timer)
-                    resolve()
+                if (canAdmit) {
+                  const siblingSlot = this.core.tryReserveAdapterSlot(
+                    `${input.sessionId}:${siblingRole.agentId}:fanout-prep:${directFanoutBatchId}:${siblingRole.id}`,
+                    MAX_ADAPTER_SLOTS,
+                  )
+                  if (siblingSlot) {
+                    this.core.directFanoutPrepCount += 1
+                    return siblingSlot
                   }
-                  const timer = setTimeout(() => {
-                    fanoutController.signal.removeEventListener('abort', onFanoutAbort)
-                    resolve()
-                  }, 250)
-                  timer.unref?.()
-                  fanoutController.signal.addEventListener('abort', onFanoutAbort, { once: true })
-                })
+                }
+                // oxlint-disable-next-line no-await-in-loop -- Bounded sleep until capacity frees or fan-out aborts.
+                await sleepBounded()
               }
-            }
-            const drainSibling = async (index: number): Promise<void> => {
-              if (index >= siblingRoles.length) return
-              const ready = await waitForCapacity()
-              if (!ready) return
-              const launched = await launchSibling(siblingRoles[index]!).catch(() => undefined)
-              if (launched) {
-                trackExecution(launched.completion)
-              }
-              await drainSibling(index + 1)
             }
             try {
-              await drainSibling(0)
+              for (let index = 0; index < siblingRoles.length;) {
+                const siblingRole = siblingRoles[index]!
+                // oxlint-disable-next-line no-await-in-loop -- Admit siblings serially as capacity slots become available.
+                const siblingSlot = await waitForCapacity(siblingRole)
+                if (!siblingSlot) break
+                let siblingSlotOwner: AdapterSlotReservation | undefined = siblingSlot
+                let outcome: SiblingLaunchOutcome
+                try {
+                  // oxlint-disable-next-line no-await-in-loop -- Each sibling commits handoff and execution before releasing its prep slot.
+                  outcome = await launchSibling(siblingRole, () => {
+                    const taken = siblingSlotOwner
+                    siblingSlotOwner = undefined
+                    return taken
+                  }).catch((): SiblingLaunchOutcome => ({ kind: 'failed' }))
+                } finally {
+                  siblingSlotOwner?.release()
+                  this.core.directFanoutPrepCount = Math.max(0, this.core.directFanoutPrepCount - 1)
+                }
+                if (outcome.kind === 'stopped') break
+                if (outcome.kind === 'retry') {
+                  // oxlint-disable-next-line no-await-in-loop -- Back off iteratively while unrelated recovery blocks input.
+                  await sleepBounded()
+                  continue
+                }
+                index += 1
+              }
             } finally {
               const currentSet = this.activeDirectFanouts.get(input.sessionId)
-              currentSet?.delete(fanoutController)
+              currentSet?.delete(fanoutOwner)
               if (currentSet && currentSet.size === 0) {
                 this.activeDirectFanouts.delete(input.sessionId)
+              }
+              if (!this.core.disposed) {
+                this.core.collaboration.schedulePendingRoutedContinuations()
               }
             }
           })()
         }
       }
+      firstFanoutSlot?.release()
+      firstFanoutSlot = undefined
       return { ok: true, value: started.patch }
     } catch (error) {
       if (error instanceof RunOperationConflictError) {
@@ -2273,170 +2407,12 @@ export class SendAndSteerCoordinator {
       }
       return this.core.sendFailure(error)
     } finally {
+      firstFanoutSlot?.release()
       clearTimeout(timeout)
       controller.signal.removeEventListener('abort', onAbort)
       const entry = this.core.preparingSends.get(input.clientMessageId)
       if (entry?.controller === controller) this.core.preparingSends.delete(input.clientMessageId)
     }
-  }
-
-  private async resolveTerminalAttachments(
-    sessionId: string,
-    drafts: ReadonlyArray<TerminalAttachmentDraft>,
-    returnContext?: {
-      returnedInputOperationId?: string | undefined
-      queueReturnOperationId?: string | undefined
-    },
-  ): Promise<TerminalAttachmentSnapshot[]> {
-    const session = this.core.sessions.find(sessionId)
-    if (!session || session.status === 'archived') {
-      throw new RunOperationConflictError('The Session is unavailable.')
-    }
-    const project = this.core.projects.find(session.projectId)
-    const defaultCwd = session.worktree?.canonicalPath ?? project?.directoryPath ?? '/'
-    const verifiedReturnedByTerminalId = new Map<string, TerminalAttachmentSnapshot>()
-    if (returnContext?.returnedInputOperationId || returnContext?.queueReturnOperationId) {
-      const verified = this.core.conversations.verifiedReturnedTerminalAttachments(
-        sessionId,
-        returnContext,
-      )
-      for (const snapshot of verified) {
-        if (!verifiedReturnedByTerminalId.has(snapshot.terminalId)) {
-          verifiedReturnedByTerminalId.set(snapshot.terminalId, snapshot)
-        }
-      }
-    }
-    const snapshots: TerminalAttachmentSnapshot[] = []
-    const nowIso = new Date().toISOString()
-
-    for (const draft of drafts) {
-      const live = this.core.terminalCoordinator?.findTerminalSummary?.(draft.terminalId)
-      const ownership =
-        this.core.terminalCoordinator?.findTerminalOwnership?.(draft.terminalId) ??
-        (live
-          ? {
-              terminalId: live.id,
-              projectId: live.projectId,
-              title: live.title,
-              ...(live.defaultTitleIndex ? { defaultTitleIndex: live.defaultTitleIndex } : {}),
-              cwd: live.cwd,
-              ...(live.worktreeBranch !== undefined ? { worktreeBranch: live.worktreeBranch } : {}),
-            }
-          : undefined)
-      if (ownership && ownership.projectId !== session.projectId) {
-        throw new RunOperationConflictError(
-          'Attached terminal does not belong to the active project. Remove it and try again.',
-        )
-      }
-      const canReadLive = Boolean(
-        live &&
-        this.core.terminalCoordinator?.readPlainTailForContext &&
-        (draft.inputEpoch === undefined || live.inputEpoch === draft.inputEpoch),
-      )
-
-      let liveTail: { text: string; truncated: boolean; exitCode: number | null } | undefined
-      let resolvedLive = live
-      if (canReadLive && live) {
-        // oxlint-disable-next-line no-await-in-loop -- Bounded at <= 3 attached terminals per message.
-        const readResult = await this.core.terminalCoordinator!.readPlainTailForContext!(
-          draft.terminalId,
-          MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
-        )
-        const postLive = this.core.terminalCoordinator?.findTerminalSummary?.(draft.terminalId)
-        if (postLive && postLive.projectId !== session.projectId) {
-          throw new RunOperationConflictError(
-            'Attached terminal does not belong to the active project. Remove it and try again.',
-          )
-        }
-        const epochStillMatches =
-          draft.inputEpoch === undefined ||
-          (postLive !== undefined && postLive.inputEpoch === draft.inputEpoch)
-        if (readResult.ok && epochStillMatches) {
-          liveTail = readResult.value
-          resolvedLive = postLive ?? live
-        }
-      }
-
-      if (liveTail && resolvedLive) {
-        const sanitized = stripTerminalAnsiAndControl(liveTail.text)
-        const sliced = sliceTerminalTailUtf8(sanitized, MAX_TERMINAL_ATTACHMENT_TAIL_BYTES)
-        const resolvedFg = resolvedLive.foregroundCommand?.trim()
-        const resolvedLast = resolvedLive.lastCommand?.trim()
-        const liveCommand =
-          resolvedLast && resolvedFg && resolvedLast !== resolvedFg && resolvedLast.includes(' ')
-            ? resolvedLast
-            : resolvedFg || resolvedLast || undefined
-        snapshots.push({
-          terminalId: resolvedLive.id,
-          title: resolvedLive.title,
-          ...(resolvedLive.defaultTitleIndex
-            ? { defaultTitleIndex: resolvedLive.defaultTitleIndex }
-            : {}),
-          cwd: resolvedLive.cwd,
-          ...(resolvedLive.worktreeBranch !== undefined
-            ? { worktreeBranch: resolvedLive.worktreeBranch }
-            : {}),
-          ...(liveCommand
-            ? { command: liveCommand }
-            : draft.command
-              ? { command: draft.command }
-              : {}),
-          state: resolvedLive.state,
-          exitCode: liveTail.exitCode ?? resolvedLive.exitCode ?? null,
-          truncated: liveTail.truncated || sliced.clamped,
-          capturedAt: nowIso,
-          excerpt: sliced.text,
-        })
-        continue
-      }
-
-      const verifiedSnapshot = verifiedReturnedByTerminalId.get(draft.terminalId)
-      if (!ownership && verifiedSnapshot) {
-        snapshots.push({ ...verifiedSnapshot })
-        continue
-      }
-
-      if (!ownership) {
-        throw new RunOperationConflictError(
-          `Terminal "${draft.title}" does not belong to this project or is no longer verifiable. Remove the attachment and try again.`,
-        )
-      }
-
-      if (draft.capturedText !== undefined) {
-        const sanitized = stripTerminalAnsiAndControl(draft.capturedText)
-        const sliced = sliceTerminalTailUtf8(sanitized, MAX_TERMINAL_ATTACHMENT_TAIL_BYTES)
-        const authoritativeCwd = resolvedLive?.cwd ?? ownership.cwd ?? defaultCwd
-        const authoritativeWorktreeBranch = resolvedLive
-          ? resolvedLive.worktreeBranch
-          : ownership.worktreeBranch
-        const authoritativeDefaultTitleIndex =
-          resolvedLive?.defaultTitleIndex ?? ownership.defaultTitleIndex
-        snapshots.push({
-          terminalId: draft.terminalId,
-          title: resolvedLive?.title ?? ownership.title,
-          ...(authoritativeDefaultTitleIndex
-            ? { defaultTitleIndex: authoritativeDefaultTitleIndex }
-            : {}),
-          cwd: authoritativeCwd,
-          ...(authoritativeWorktreeBranch !== undefined
-            ? { worktreeBranch: authoritativeWorktreeBranch }
-            : {}),
-          ...(draft.command !== undefined ? { command: draft.command } : {}),
-          state: draft.state ?? resolvedLive?.state ?? 'exited',
-          exitCode: draft.exitCode ?? null,
-          truncated: Boolean(draft.capturedTruncated) || sliced.clamped,
-          capturedAt: draft.capturedAt ?? nowIso,
-          excerpt: sliced.text,
-        })
-        continue
-      }
-
-      throw new RunOperationConflictError(
-        `Terminal "${draft.title}" is no longer available and has no captured output snapshot. Remove the attachment and try again.`,
-      )
-    }
-
-    return fitTerminalSnapshotsJsonBudget(snapshots)
   }
 
   promptEnvelope(
@@ -2468,32 +2444,6 @@ export class SendAndSteerCoordinator {
       task,
       currentMessageId,
       signal,
-    )
-  }
-
-  authorizedCutoffsForEnvelope(
-    run: Pick<AgentRun, 'sessionId' | 'userMessageId'> & { id?: string | undefined },
-    envelope: AgentPromptEnvelope,
-    isSideChat: boolean,
-  ): string[] {
-    return this.core.contextBroker.authorizedCutoffsForEnvelope(run, envelope, isSideChat)
-  }
-
-  attachCutoffSupplement(
-    sessionId: string,
-    agentId: RuntimeAgentId,
-    bindingGeneration: number,
-    envelope: AgentPromptEnvelope,
-    authorizedCutoffIds: readonly string[],
-    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
-  ): string[] {
-    return this.core.contextBroker.attachCutoffSupplement(
-      sessionId,
-      agentId,
-      bindingGeneration,
-      envelope,
-      authorizedCutoffIds,
-      options,
     )
   }
 }

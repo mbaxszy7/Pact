@@ -224,6 +224,8 @@ export const enConversationCatalog = {
     'Resolve the pending native recovery before resuming Lead.',
   'conversation.delegation.resume_reason_background_work':
     'Active background work prevented automatic Lead resumption. Retry once it finishes.',
+  'conversation.delegation.resume_reason_background_unconfirmed':
+    'Previous background work could not be confirmed before resuming Lead. Review and retry when ready.',
   'conversation.delegation.retry_resume': 'Resume Lead',
   'conversation.delegation.retrying_resume': 'Resuming…',
   'conversation.dock.pending_aria': 'Pending approvals and decisions',
@@ -654,7 +656,7 @@ export const enConversationCatalog = {
   'conversation.queue.waiting_actor': "Waiting for {actor}'s current response.",
   'conversation.queue.then_replace': 'Then start this task instead of continuing /{kind}.',
   'conversation.queue.rebuilt_unconfirmed':
-    ' · The original execution was rebuilt. You can remove this item from the Pact queue; its delivery remains unconfirmed.',
+    ' · The original execution ended with unconfirmed delivery. You can remove this item from the queue.',
   'conversation.queue.paused_cross_session_permission':
     'Received from a lower-permission session. Resume when ready.',
   'conversation.queue.resume': 'Resume queue',
@@ -1060,17 +1062,7 @@ export const enConversationCatalog = {
   // SessionWarningCard
   'conversation.warning.request_failed': 'Couldn’t send that request. Try again.',
   'conversation.warning.background_aria': 'Background work',
-  'conversation.warning.recovery_aria': 'Session recovery',
-  'conversation.warning.rebuild_title': 'Rebuild {agent} session?',
-  'conversation.warning.rebuild_desc':
-    'Starts a new agent session. Chat history and drafts stay saved; the earlier task won’t run again.',
-  'conversation.warning.rebuild_abandon': ' Earlier work may still modify files.',
-  'conversation.warning.rebuild_prev_unconfirmed':
-    ' A previous attempt may have created a session.',
-  'conversation.warning.rebuilding': 'Rebuilding…',
-  'conversation.warning.confirm_rebuild': 'Confirm rebuild',
-  'conversation.warning.rebuild_ellipsis': 'Rebuild…',
-  'conversation.warning.check_session': 'Check session',
+  'conversation.warning.recovery_aria': 'Session notice',
 
   // TaskReplacementConfirmation
   'conversation.replacement.start_failed':
@@ -1177,9 +1169,6 @@ export const enConversationCatalog = {
     'The delegation decision could not be delivered. Try again.',
   'conversation.actions.policy_update_failed':
     'The session policy could not be updated. Try again.',
-  'conversation.actions.delivery_unconfirmed':
-    'The original delivery is still unconfirmed. Nothing was resent.',
-  'conversation.actions.delivery_check_failed': 'The original delivery could not be checked.',
   'conversation.actions.restore_receipt_unavailable':
     'The original restoration receipt is unavailable. Your current draft was kept.',
   'conversation.actions.recovery_still_available': 'Input recovery is still available.',
@@ -1201,8 +1190,6 @@ export const enConversationCatalog = {
   'conversation.actions.comment_refresh_failed_short': 'Comment refresh failed.',
   'conversation.actions.comment_save_failed': 'The Comment draft could not be saved.',
   'conversation.actions.comment_remove_failed': 'The Comment draft could not be removed.',
-  'conversation.actions.rebuild_not_delivered':
-    'The Native Session rebuild request could not be delivered. The binding was kept.',
   'conversation.actions.queue_action_unconfirmed_check':
     'The queue action could not be confirmed. Check its status before trying again.',
   'conversation.actions.queue_action_unconfirmed': 'The queue action could not be confirmed.',
@@ -1422,6 +1409,66 @@ export const enConversationCatalog = {
   'conversation.progress.incomplete': 'Some steps did not complete',
   'conversation.progress.toggle_aria': 'Toggle progress checklist',
   'conversation.progress.log_summary': 'Progress steps · {completed}/{total}',
+
+  // Background work, single-writer queue & self-healing notices
+  'conversation.issue.background_working.title': 'Working in background',
+  'conversation.issue.background_working_incomplete.title':
+    'Reply incomplete · Working in background',
+  'conversation.issue.background_working_unstoppable.reason':
+    'This provider does not expose a Stop target for this background task.',
+  'conversation.issue.background_stopping.title': 'Stopping background work…',
+  'conversation.issue.background_checking.title': 'Checking…',
+  'conversation.issue.background_stop_unconfirmed.title': 'Stop not confirmed',
+  'conversation.issue.background_stop_unconfirmed_active.reason':
+    'Stop was not confirmed. Background work is still reported.',
+  'conversation.issue.background_stop_unconfirmed.reason':
+    'Pact could not confirm whether the background task ended.',
+  'conversation.issue.background_unknown.title': 'Background task status unknown',
+  'conversation.issue.background_unknown_incomplete.title':
+    'Background task status unknown · Reply incomplete',
+  'conversation.issue.background_unknown_restarted.reason':
+    'Pact restarted before confirming whether the earlier background task finished.',
+  'conversation.issue.background_unknown.reason':
+    'Pact could not confirm whether the earlier background task finished.',
+  'conversation.issue.session_checking.title': 'Checking {agent} session',
+  'conversation.issue.task_stopped.title': '{agent} task stopped',
+  'conversation.issue.task_stopped.reason': 'This task was stopped. You can continue below.',
+  'conversation.notice.interrupted_network':
+    'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.',
+  'conversation.notice.interrupted_unconfirmed':
+    'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.',
+  'conversation.notice.session_occupied':
+    'This {agent} session is open in another window or terminal. Close it there, then send again.',
+  'conversation.notice.session_archived':
+    'This {agent} session is archived. Unarchive it in {agent} or update {agent}, then send again.',
+  'conversation.notice.auth_expired':
+    '{agent} sign-in expired. Sign in again to continue this session.',
+  'conversation.notice.quota_limit':
+    '{agent} usage limit reached. Send again once it resets to continue this session.',
+  'conversation.notice.permission_blocked': '{agent} request was blocked.',
+  'conversation.notice.response_too_large': '{agent} response was too large to display.',
+  'conversation.notice.context_carryover_pending':
+    'Previous conversation history is no longer available locally. Send again to continue with prior context.',
+  'conversation.notice.check_setup': 'Check setup',
+  'conversation.notice.dismiss_aria': 'Dismiss notice',
+  'conversation.system.context_carryover':
+    'Previous session unavailable · continued with prior context',
+  'conversation.background.strip_hint':
+    'Results will arrive automatically; you can still send a message now',
+  'conversation.background.stop_button': 'Stop background',
+  'conversation.composer.send_again': 'Send again',
+  'conversation.queue.paused_background_unconfirmed':
+    'Background work could not be confirmed. Resume when ready, or edit or remove this message.',
+  'conversation.queue.paused_background_stopped':
+    'Background task stopped. Resume when ready, or edit or remove this message.',
+  'conversation.queue.paused_execution_incomplete':
+    'The previous run did not complete normally. Resume when ready, or edit or remove this message.',
+  'conversation.queue.waiting_after_background':
+    'Queued · sends automatically after background work finishes',
+  'conversation.queue.stopping_background_to_send': 'Stopping background work…',
+  'conversation.activity.background_task.completed': 'Background task completed',
+  'conversation.activity.background_task.failed': 'Background task failed',
+  'conversation.activity.background_task.stopped': 'Background task stopped',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

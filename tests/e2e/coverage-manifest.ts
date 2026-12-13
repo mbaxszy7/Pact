@@ -734,6 +734,160 @@ function journey(
         }
       : {}),
     ...(file === 'agent-handoff.spec.ts' &&
+    title === 'a missing Native Session preserves the draft, locks input, and rebuilds in place'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 437,
+              reason:
+                'Module 2 self-healing recovery retires manual Rebuild and Check session actions in favor of automatic context carryover on Send.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 439,
+              reason:
+                'Module 2 replaces the blocking Session recovery card with a non-blocking Session notice strip.',
+              replacementAssertions: [
+                `expect(window.getByRole('region', { name: 'Session notice' })).toBeVisible({ timeout: 10_000 })`,
+              ],
+            },
+            {
+              originalLine: 442,
+              reason:
+                'Module 2 keeps the Composer unlocked for recovery notices so the user can edit or send again directly.',
+              replacementAssertions: [`expect(composer).toBeEnabled()`],
+            },
+            {
+              originalLine: 445,
+              reason:
+                'Module 2 shows the compact Send again action on context_carryover_pending instead of Confirm rebuild.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Send again', exact: true })).toBeVisible()`,
+              ],
+            },
+            {
+              originalLine: 448,
+              reason:
+                'Module 2 inserts the automatic context_carryover hairline divider on fresh Send instead of a manual rebuild divider.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-carryover-divider]')).toBeVisible({ timeout: 10_000 })`,
+              ],
+            },
+            {
+              originalLine: 451,
+              reason: 'Sending clears the non-blocking Session notice strip once carryover begins.',
+              replacementAssertions: [
+                `expect(window.getByRole('region', { name: 'Session notice' })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 454,
+              reason:
+                'Exactly one context_carryover divider is inserted for the automatic carryover continuation.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-carryover-divider]')).toHaveCount(1)`,
+              ],
+            },
+            {
+              originalLine: 470,
+              reason:
+                'Manual retryConversationRun is removed; cold relaunch keeps Session notice absent after carryover.',
+              replacementAssertions: [
+                `expect(window.getByRole('region', { name: 'Session notice' })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 471,
+              reason:
+                'Cold relaunch retains exactly one context_carryover divider without manual Rebuild.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-carryover-divider]')).toHaveCount(1)`,
+              ],
+            },
+            {
+              originalLine: 473,
+              reason:
+                'Cold relaunch adds zero extra model starts beyond the single user-authorized Send again turn.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)`,
+              ],
+            },
+            {
+              originalLine: 482,
+              reason:
+                'Automatic carryover starts on user Send again, recording the original user message plus the resumed user message and one carryover divider.',
+              replacementAssertions: [
+                `expect(page.messages.filter((entry) => entry.message.role === 'user')).toHaveLength(2)`,
+                `expect(page.messages.filter((entry) => entry.message.systemKind === 'context_carryover')).toHaveLength(1)`,
+              ],
+            },
+            {
+              originalLine: 483,
+              reason:
+                'Persisted binding advances to generation 2 in active/ready state without manual rebuild metadata.',
+              replacementAssertions: [
+                `expect(page.header.nativeContexts).toMatchObject([{ agentId: 'codex', state: 'active', continuationState: 'ready', bindingGeneration: 2 }])`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'agent-lifecycle.spec.ts' &&
+    title === 'absence cannot authorize replay: Retry and confirmed Rebuild start no old task'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 199,
+              reason:
+                'Module 2 removes Check session and surfaces a non-blocking Session notice without replaying the old task.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Check session', exact: true })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 203,
+              reason:
+                'Module 2 renders a non-blocking Session notice instead of requiring a manual Rebuild step.',
+              replacementAssertions: [
+                `expect(window.getByRole('region', { name: 'Session notice' })).toBeVisible({ timeout: 10_000 })`,
+              ],
+            },
+            {
+              originalLine: 206,
+              reason: 'Manual Rebuild action is removed from recovery notices.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 228,
+              reason: 'Manual Confirm rebuild action is retired.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Confirm rebuild', exact: true })).toHaveCount(0)`,
+              ],
+            },
+            {
+              originalLine: 229,
+              reason:
+                'Automatic self-healing keeps the existing native thread without creating a separate manual Rebuild thread.',
+              replacementAssertions: [
+                `expect((await fixture.readCodexFacts()).threadStarts).toBe(1)`,
+              ],
+            },
+            {
+              originalLine: 230,
+              reason:
+                'Composer Send remains enabled so the user can submit an explicit new task directly.',
+              replacementAssertions: [
+                `expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'agent-handoff.spec.ts' &&
     title ===
       'a failed candidate check offers one confirmed creation and never dispatches the old task'
       ? {

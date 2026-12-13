@@ -10,6 +10,8 @@ import {
   type SessionIssues,
 } from '@pact/contracts'
 
+import { truncateUtf16Safe } from './conversation-repository/helpers.js'
+
 export type SessionIssueRun = Pick<
   AgentRun,
   | 'id'
@@ -82,14 +84,34 @@ export function isRetiredAgentRecoverySettled(input: {
   if (input.hasPendingPermission || input.hasPendingRebuild || input.hasUnsettledRun) {
     return false
   }
-  if (input.continuationState === undefined || input.continuationState === 'ready') {
+  if (
+    input.continuationState === undefined ||
+    input.continuationState === 'ready' ||
+    input.continuationState === 'recovery_required'
+  ) {
     return true
   }
-  return (
-    input.continuationState === 'recovery_required' &&
-    input.recoveryAction !== 'check' &&
-    input.recoveryFailureKind !== 'unknown_delivery'
-  )
+  return false
+}
+
+function issueDisplayPriority(
+  issue: SessionIssue,
+  liveBackgroundRunIds?: ReadonlySet<string>,
+  priorityRunIds?: ReadonlySet<string>,
+  pendingRunIds?: ReadonlySet<string>,
+): number {
+  if (issue.runId && priorityRunIds?.has(issue.runId)) return 0
+  if (
+    issue.phase === 'background_working' ||
+    issue.phase === 'background_stopping' ||
+    (issue.runId && (liveBackgroundRunIds?.has(issue.runId) || pendingRunIds?.has(issue.runId)))
+  ) {
+    return 1
+  }
+  if (issue.phase === 'background_check' || issue.phase === 'background_checking') {
+    return 2
+  }
+  return issue.phase === 'resolved' ? 4 : 3
 }
 
 /** Pure, bounded projection of durable facts; never dispatches or infers an ending. */
@@ -106,6 +128,8 @@ export function projectSessionIssues(
     activeRoleIds?: readonly string[] | undefined
     roleDisplayNames?: ReadonlyMap<string, string> | undefined
     stoppingRunId?: string | undefined
+    liveBackgroundRunIds?: ReadonlySet<string> | undefined
+    priorityRunIds?: ReadonlySet<string> | undefined
   },
 ): SessionIssues {
   const isCodexArchivedSessionRejection = presentation?.isArchivedRejection ?? (() => false)
@@ -337,7 +361,37 @@ export function projectSessionIssues(
                 run.nativeEffectsState === 'not_dispatched' ||
                 run.nativeEffectsState === 'settled')))))
     if (cleanUserStop) continue
-    if (!blocked && !lostForeground && !failed && !incomplete && !unsettledEffects) continue
+    const carryoverPending = Boolean(
+      context &&
+      context.state === 'missing' &&
+      (context.continuationState === 'ready' || context.continuationState === 'recovery_required'),
+    )
+    const contextNoticeFailure =
+      context?.recoveryFailureKind &&
+      ['native_session_occupied', 'authentication_required', 'quota_or_rate_limit'].includes(
+        context.recoveryFailureKind,
+      )
+        ? context.recoveryFailureKind
+        : undefined
+    const isArchivedCodexNotice = Boolean(
+      agentId === 'codex' &&
+      context?.nativeSessionId &&
+      isCodexArchivedSessionRejection(
+        context.recoveryFailureMessage ?? context.recoveryReason,
+        context.nativeSessionId,
+      ),
+    )
+    const hasNonBlockingNotice =
+      carryoverPending || Boolean(contextNoticeFailure) || isArchivedCodexNotice
+    if (
+      !blocked &&
+      !lostForeground &&
+      !failed &&
+      !incomplete &&
+      !unsettledEffects &&
+      !hasNonBlockingNotice
+    )
+      continue
     const roleDisplayName =
       roleId && roleId !== LEAD_ROLE_ID
         ? (presentation?.roleDisplayNames?.get(roleId) ??
@@ -351,152 +405,96 @@ export function projectSessionIssues(
         : run.dispatchPhase === 'possibly_sent'
           ? 'possibly_submitted'
           : 'submitted'
-    const currentFailure = context?.recoveryFailureKind ?? (!blocked ? run?.failureKind : undefined)
-    const archived =
-      agentId === 'codex' &&
-      state === 'recovery_required' &&
-      Boolean(context?.nativeSessionId) &&
-      isCodexArchivedSessionRejection(
-        context!.recoveryFailureMessage ?? context!.recoveryReason,
-        context!.nativeSessionId!,
-      )
-    const repairRuntime =
-      currentFailure &&
-      [
-        'authentication_required',
-        'quota_or_rate_limit',
-        'permission_blocked',
-        'runtime_incompatible',
-        'response_too_large',
-      ].includes(currentFailure)
-    let phase: SessionIssue['phase'] = 'warning'
-    let action: SessionIssue['action'] = 'retry_check'
+    const currentFailure = context?.recoveryFailureKind ?? run?.failureKind
+    let phase: SessionIssue['phase'] = 'notice'
+    let noticeTone: SessionIssue['noticeTone'] = 'neutral'
+    let action: SessionIssue['action'] = 'none'
     let title = `${name} session needs attention`
+    let titleKey: SessionIssue['titleKey']
+    let titleParams: SessionIssue['titleParams']
     let reason =
-      (pending ? operation?.failureReason : context?.recoveryFailureMessage) ??
-      (operation?.stage === 'failed' && context?.recoveryAction !== 'rebuild'
-        ? operation.failureReason
-        : undefined) ??
-      context?.recoveryReason ??
-      run?.failureMessage ??
-      'Couldn’t confirm the session status.'
-    // Display a cause, not the transport's follow-up instructions or repeated assurances.
-    reason =
-      reason.replace(/^Native state check failed:\s*/u, '').split(/(?<=[.!?])\s+/u)[0] ?? reason
-    if (state === 'recovery_required' && backgroundRecovery && inputGate === 'open')
-      inputGate = 'send_blocked'
-    if (state === 'checking' && run?.dispatchPhase === 'ended' && context?.state === 'active') {
-      if (inputGate === 'open') inputGate = 'send_blocked'
-    } else if (blocked || lostForeground) inputGate = 'read_only'
+      context?.recoveryFailureMessage ?? context?.recoveryReason ?? run?.failureMessage ?? ''
+    let reasonKey: SessionIssue['reasonKey']
+    if (reason) {
+      reason =
+        reason.replace(/^Native state check failed:\s*/u, '').split(/(?<=[.!?])\s+/u)[0] ?? reason
+    }
+    // Recovery NEVER locks the Composer to read_only; only unready Native Fork sets read_only.
     if (state === 'checking') {
       phase = unsettledEffects ? 'background_checking' : 'checking'
+      noticeTone = undefined
       action = 'none'
       title = phase === 'background_checking' ? 'Checking…' : `Checking ${name} session`
+      titleKey =
+        phase === 'background_checking'
+          ? 'conversation.issue.background_checking.title'
+          : 'conversation.issue.session_checking.title'
+      if (phase !== 'background_checking') titleParams = { agent: name }
       reason = ''
-    } else if (pending && ['preparing', 'creating', 'seeding'].includes(operation.stage)) {
-      phase = 'rebuilding'
+    } else if (carryoverPending) {
+      phase = 'notice'
+      noticeTone = 'neutral'
       action = 'none'
-      title = `Rebuilding ${name} session`
-      reason = 'Restoring your saved conversation.'
-    } else if (operation?.stage === 'unconfirmed') {
-      phase = 'unconfirmed'
-      title = `${name} session not confirmed`
-      action =
-        operation.provisionalNativeSessionId && operation.checkAction !== 'rebuild'
-          ? 'inspect_rebuild'
-          : 'rebuild'
-      reason = 'Pact couldn’t confirm the new session.'
-    } else if (
-      !context &&
-      run &&
-      !run.nativeOutcome &&
-      ['possibly_sent', 'accepted'].includes(run.dispatchPhase ?? '')
-    ) {
-      inputGate = 'read_only'
-      phase = 'rebuild_offer'
-      action = 'rebuild'
-      title = `${name} session not confirmed`
-      reason = 'Pact couldn’t confirm whether the session received your message.'
-    } else if (
-      !context &&
-      run &&
-      run.rolePersistence === 'ephemeral_cold' &&
-      run.controlDisposition !== 'abandoned' &&
-      ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
-    ) {
-      inputGate = 'read_only'
-      phase = 'background_check'
-      action = 'rebuild'
       title =
-        run.nativeEffectsReason === 'pact_restarted'
-          ? 'Background task status unknown'
-          : `${name} background work not confirmed`
-      reason =
-        run.nativeEffectsReason === 'pact_restarted'
-          ? 'Pact restarted before confirming this background task ended. Acknowledge to continue.'
-          : 'Pact couldn’t confirm whether this background task ended. Acknowledge to continue.'
-    } else if (!context && !pending) {
+        'Previous conversation history is no longer available locally. Send again to continue with prior context.'
+      titleKey = 'conversation.notice.context_carryover_pending'
+      reason = ''
+    } else if (currentFailure === 'native_session_occupied') {
+      phase = 'notice'
+      noticeTone = 'warn'
       action = 'none'
+      title = `This ${name} session is open in another window or terminal. Close it there, then send again.`
+      titleKey = 'conversation.notice.session_occupied'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (isArchivedCodexNotice) {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'none'
+      title = `This ${name} session is archived. Unarchive it in ${name} or update ${name}, then send again.`
+      titleKey = 'conversation.notice.session_archived'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (currentFailure === 'authentication_required') {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'open_setup'
+      title = `${name} sign-in expired. Sign in again to continue this session.`
+      titleKey = 'conversation.notice.auth_expired'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (currentFailure === 'quota_or_rate_limit') {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'none'
+      title = `${name} usage limit reached. Send again once it resets to continue this session.`
+      titleKey = 'conversation.notice.quota_limit'
+      titleParams = { agent: name }
+      reason = ''
     } else if (
       unsettledEffects &&
-      !blocked &&
       !lostForeground &&
-      (!failed || (retainedCursor && run.dispatchPhase === 'ended'))
+      (run?.nativeEffectsState === 'pending' ||
+        !failed ||
+        (retainedCursor && run?.dispatchPhase === 'ended'))
     ) {
-      // Live ownership may refine the projection; pending alone proves no activity.
-      // A failed root does not establish that its current background work ended.
       phase = 'background_check'
-      const checked =
-        run.nativeEffectsReason === 'background_check_unconfirmed' ||
-        context?.recoveryAction === 'rebuild'
-      action = context ? (checked ? 'rebuild' : 'retry_check') : 'none'
-      title = checked
-        ? 'Session needs recovery'
-        : incomplete
-          ? 'Background task status unknown · Reply incomplete'
-          : 'Background task status unknown'
-      reason = checked
-        ? 'The original request ended. Rebuild to continue while earlier background work finishes.'
-        : run.nativeEffectsReason === 'pact_restarted'
+      noticeTone = undefined
+      action = 'none'
+      title = incomplete
+        ? 'Background task status unknown · Reply incomplete'
+        : 'Background task status unknown'
+      titleKey = incomplete
+        ? 'conversation.issue.background_unknown_incomplete.title'
+        : 'conversation.issue.background_unknown.title'
+      reason =
+        run.nativeEffectsReason === 'pact_restarted'
           ? 'Pact restarted before confirming this background task ended.'
           : 'Pact couldn’t confirm whether this background task ended.'
-    } else if (operation?.stage === 'failed' && context?.recoveryAction !== 'rebuild') {
-      action = context ? 'retry_check' : 'none'
-      title = `${name} session setup couldn’t start`
-      if (/adapter slots/iu.test(reason)) reason = 'All agent slots are currently in use.'
-      else if (/interaction slots/iu.test(reason))
-        reason = 'Too many requests are waiting for your response.'
-      else if (/history.*(?:exceeds|limit|large)/iu.test(reason))
-        reason = 'The saved conversation exceeds the restore limit.'
-    } else if (!blocked && !lostForeground && inputDisposition === 'not_submitted') {
-      phase = 'resolved'
-      action = 'none'
-      title = `${name} request was not started`
-      reason = 'Your message wasn’t sent. This session is ready.'
-    } else if (
-      repairRuntime &&
-      !(currentFailure === 'response_too_large' && context?.recoveryAction === 'rebuild')
-    ) {
-      action = context ? 'retry_check' : 'none'
-    } else if (currentFailure === 'native_session_occupied' && (blocked || lostForeground)) {
-      inputGate = 'read_only'
-      phase = 'rebuild_offer'
-      action = 'rebuild'
-      title = `${name} session is in use`
-      reason = 'Another app is using this session.'
-    } else if (context?.recoveryAction === 'rebuild' || archived) {
-      phase = 'rebuild_offer'
-      action = 'rebuild'
-      if (archived) {
-        title = `${name} session is archived`
-        reason = 'The saved session has been archived.'
-      } else if (context?.state === 'missing') {
-        title = `${name} session not found`
-        reason = 'The saved session could not be found.'
-      } else if (currentFailure === 'response_too_large') {
-        title = `${name} response too large`
-        reason = 'The response exceeds Pact’s size limit.'
-      } else title = `${name} session check failed`
+      reasonKey =
+        run.nativeEffectsReason === 'pact_restarted'
+          ? 'conversation.issue.background_unknown_restarted.reason'
+          : 'conversation.issue.background_unknown.reason'
     } else if (
       run?.dispatchPhase === 'ended' &&
       run.nativeOutcome === 'interrupted' &&
@@ -510,59 +508,49 @@ export function projectSessionIssues(
       (!run.failureKind || run.failureKind === 'user_stopped') &&
       (!run.failureMessage || run.failureKind === 'user_stopped')
     ) {
-      // An interrupted task may never produce a final answer. Preserve that
-      // fact without offering another check of an already resolved session.
       phase = 'resolved'
+      noticeTone = undefined
       action = 'none'
       title = `${name} task stopped`
+      titleKey = 'conversation.issue.task_stopped.title'
+      titleParams = { agent: name }
       reason = 'This task was stopped. You can continue below.'
-    } else if (context?.recoveryAction === 'none') {
+      reasonKey = 'conversation.issue.task_stopped.reason'
+    } else if (currentFailure === 'permission_blocked') {
+      phase = 'notice'
+      noticeTone = 'warn'
       action = 'none'
-    } else if (incomplete && !blocked) {
-      phase = 'resolved'
-      title = `${name} response incomplete`
-      reason = 'The task finished, but part of its reply wasn’t saved.'
+      title = `${name} request blocked`
+      titleKey = 'conversation.notice.permission_blocked'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (currentFailure === 'response_too_large') {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'none'
+      title = `${name} response too large`
+      titleKey = 'conversation.notice.response_too_large'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (uncertainWork || run?.nativeEffectsReason === 'pact_restarted') {
+      phase = 'notice'
+      noticeTone = 'neutral'
+      action = 'none'
+      title =
+        'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.'
+      titleKey = 'conversation.notice.interrupted_unconfirmed'
+      reason = ''
+    } else if (failed || incomplete || blocked || lostForeground) {
+      phase = 'notice'
+      noticeTone = 'neutral'
+      action = 'none'
+      title =
+        'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.'
+      titleKey = 'conversation.notice.interrupted_network'
+      reason = ''
+    } else {
+      continue
     }
-    // A just-failed setup reports its own cause, even when the old binding still needs replacement.
-    if (
-      operation?.stage === 'failed' &&
-      (!context || context.recoveryReason === operation.failureReason)
-    ) {
-      title = `${name} session setup couldn’t start`
-      reason = operation.failureReason?.split(/(?<=[.!?])\s+/u)[0] ?? reason
-      if (/adapter slots/iu.test(reason)) reason = 'All agent slots are currently in use.'
-      else if (/interaction slots/iu.test(reason))
-        reason = 'Too many requests are waiting for your response.'
-      else if (/history.*(?:exceeds|limit|large)/iu.test(reason))
-        reason = 'The saved conversation exceeds the restore limit.'
-    } else if (phase === 'warning' && lostForeground) {
-      reason =
-        state === 'waiting_user'
-          ? 'The previous task is waiting for your input.'
-          : 'The previous task is still running.'
-    } else if (phase === 'warning' && repairRuntime) {
-      if (currentFailure === 'authentication_required') {
-        title = `${name} authentication needed`
-        reason = 'Authentication failed. Check your sign-in or API credentials.'
-      } else if (currentFailure === 'quota_or_rate_limit') {
-        title = `${name} limit reached`
-        reason = 'A usage limit is blocking this request.'
-      } else if (currentFailure === 'permission_blocked') {
-        title = `${name} request blocked`
-        reason = 'The current permissions blocked this request.'
-      } else if (currentFailure === 'response_too_large') {
-        title = `${name} response too large`
-        reason = 'The response exceeds Pact’s size limit.'
-      } else if (/executable.*unavailable/iu.test(reason)) {
-        title = `${name} unavailable`
-        reason = `Couldn’t start ${name}. Check that it is installed and available.`
-      }
-    } else if (phase === 'warning' && /native transport disconnected/iu.test(reason)) {
-      title = `${name} connection lost`
-      reason = `Lost connection to ${name}.`
-    }
-    if (/connection reset|ECONNRESET/iu.test(reason))
-      reason = 'The connection was reset during the session check.'
     agents.push({
       agentId,
       ...(roleId ? { roleId } : {}),
@@ -570,12 +558,13 @@ export function projectSessionIssues(
       generation: context?.bindingGeneration ?? run?.bindingGeneration ?? 1,
       ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
       ...(run ? { runId: run.id } : {}),
-      ...(operation && !['completed', 'superseded'].includes(operation.stage)
-        ? { rebuildId: operation.id }
-        : {}),
       phase,
-      title,
+      ...(noticeTone ? { noticeTone } : {}),
+      title: truncateUtf16Safe(title, 120),
+      ...(titleKey ? { titleKey } : {}),
+      ...(titleParams ? { titleParams } : {}),
       reason: safeNativePermissionText(reason, 1024),
+      ...(reasonKey ? { reasonKey } : {}),
       inputDisposition,
       resultDisposition: incomplete
         ? 'incomplete'
@@ -585,17 +574,34 @@ export function projectSessionIssues(
             ? 'unavailable'
             : 'pending',
       action,
-      abandon: uncertainWork,
-      previousCreationUnconfirmed: operation?.stage === 'unconfirmed',
     })
+  }
+  const pendingRunIds = new Set<string>()
+  for (const runEntry of [...runs, ...cursors]) {
+    if (runEntry && runEntry.nativeEffectsState === 'pending') {
+      pendingRunIds.add(runEntry.id)
+    }
   }
   const boundedAgents =
     agents.length <= MAX_NATIVE_CONTEXT_PATCH_ITEMS
       ? agents
-      : [
-          ...agents.filter((issue) => issue.phase !== 'resolved'),
-          ...agents.filter((issue) => issue.phase === 'resolved'),
-        ].slice(0, MAX_NATIVE_CONTEXT_PATCH_ITEMS)
+      : [...agents]
+          .toSorted(
+            (left, right) =>
+              issueDisplayPriority(
+                left,
+                presentation?.liveBackgroundRunIds,
+                presentation?.priorityRunIds,
+                pendingRunIds,
+              ) -
+              issueDisplayPriority(
+                right,
+                presentation?.liveBackgroundRunIds,
+                presentation?.priorityRunIds,
+                pendingRunIds,
+              ),
+          )
+          .slice(0, MAX_NATIVE_CONTEXT_PATCH_ITEMS)
   return {
     sessionId,
     inputGate,

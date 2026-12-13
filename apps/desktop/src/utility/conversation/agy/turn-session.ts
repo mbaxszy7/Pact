@@ -38,9 +38,11 @@ import { NativePermissionWait } from '../native-permission-wait'
 import { bindAgySkillSelections } from '../native-skill-catalog'
 import { TurnResourceScope } from '../turn-resource-scope'
 import {
+  classifyAgySessionLoadError,
   formatAgyRpcErrorMessage,
   parseAgyPromptTerminalReply,
   validateAgyFrame,
+  validateAgyResponseSessionIdentity,
   type ParsedAgyPromptTerminalReply,
 } from './frame-validator'
 import { AgyRunMcpServer } from './peer-mcp-server'
@@ -955,16 +957,15 @@ export class AgyTurnSession {
           const loadError = Reflect.get(loadResp, 'error')
           const loadResult = Reflect.get(loadResp, 'result')
           if (loadError || !isPlainObject(loadResult)) {
-            throw new AgentExecutionError(
-              'context_resume_failed',
-              loadError
-                ? formatAgyRpcErrorMessage(
-                    loadError,
-                    'Antigravity could not load the saved native session.',
-                  )
-                : 'Antigravity could not load the saved native session.',
-              false,
-            )
+            throw classifyAgySessionLoadError(loadError, input.nativeSessionId)
+          }
+          const loadIdentity = validateAgyResponseSessionIdentity(
+            loadResult,
+            input.nativeSessionId,
+            'session/load',
+          )
+          if (!loadIdentity.ok) {
+            throw new AgentExecutionError('protocol_error', loadIdentity.message, false)
           }
           descriptor = parseAcpSessionDescriptor(loadResult, input.nativeSessionId)
           if (descriptor.configOptions.length === 0 && replayConfigOptions) {
@@ -1292,8 +1293,10 @@ export class AgyTurnSession {
           }
         } else if (hostTrajectory.status === 'invalid') {
           recordHostBeforeRootStart()
+          // session/load already succeeded: invalid local trajectory metadata does NOT prove
+          // the native session disappeared. Preserve the binding and block prompt dispatch.
           throw new AgentExecutionError(
-            input.nativeSessionId ? 'context_resume_failed' : 'protocol_error',
+            'protocol_error',
             hostTrajectory.reason ??
               'Antigravity trajectory storage metadata is invalid or corrupted.',
             false,
@@ -1327,11 +1330,13 @@ export class AgyTurnSession {
         } else if (hostTrajectory.status === 'missing') {
           if (activeRun.rootStepIdx === undefined) {
             recordHostBeforeRootStart()
+            // session/load succeeded, so a local trajectory miss is contradictory rather than
+            // affirmative missing-session proof. Preserve the binding and refuse prompt dispatch.
             throw new AgentExecutionError(
-              input.nativeSessionId ? 'context_resume_failed' : 'protocol_error',
+              'protocol_error',
               hostTrajectory.reason ??
                 (input.nativeSessionId
-                  ? 'Antigravity trajectory database for the resumed session is missing before prompt dispatch.'
+                  ? 'Antigravity trajectory database for the resumed session is unavailable before prompt dispatch.'
                   : 'Antigravity trajectory database for the new session is missing before prompt dispatch.'),
               false,
             )

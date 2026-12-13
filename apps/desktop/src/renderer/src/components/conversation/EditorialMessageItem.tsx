@@ -8,6 +8,7 @@ import {
   CornerUpLeft,
   Info,
   LoaderCircle,
+  RefreshCw,
   Sparkles,
   Split,
   Square,
@@ -795,6 +796,24 @@ export function EditorialMessageItem({
   }
 
   if (message.role === 'system') {
+    if (message.systemKind === 'context_carryover') {
+      return (
+        <div
+          data-pact-message-id={message.id}
+          data-pact-carryover-divider
+          tabIndex={-1}
+          ref={(element) => onRegisterMessageElement(message.id, element)}
+          className="flex items-center gap-3 py-2 text-caption text-tertiary select-none"
+        >
+          <hr aria-hidden="true" className="h-px min-w-8 flex-1 border-0 bg-border" />
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+            <RefreshCw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.8} />
+            <span>{t('conversation.system.context_carryover')}</span>
+          </span>
+          <hr aria-hidden="true" className="h-px min-w-8 flex-1 border-0 bg-border" />
+        </div>
+      )
+    }
     const workspaceRestore = message.workspaceRestore
     if (workspaceRestore) {
       const canUndoRestore = Boolean(

@@ -22,6 +22,7 @@ import type {
   RuntimeAgentId,
   SessionForkResult,
   SessionPermissionMode,
+  SessionRole,
   SessionSettings,
   SkillBinding,
   SkillDocument,
@@ -30,14 +31,16 @@ import type {
   TerminalSummary,
   TerminalTailReadResult,
 } from '@pact/contracts'
-import type { SessionRepository } from '@pact/persistence'
+import type { ConversationRepository, SessionRepository } from '@pact/persistence'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
+  parseComposerCommandPrefix,
   resolveActiveRoles,
   resolveAdvisorRole,
+  resolveRoleBySlug,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -51,6 +54,11 @@ export const DELIVERY_RECONCILIATION_TIMEOUT_MS = 10_000
 export const MAX_AGENT_OPERATIONS = 5
 export const BACKGROUND_INPUT_REASON = 'Check the background work before sending another message.'
 export const MAX_ADAPTER_SLOTS = 5
+
+export interface AdapterSlotReservation {
+  readonly token: symbol
+  readonly release: () => void
+}
 export const PREPARATION_TIMEOUT_MS = 20_000
 export const AGY_PREPARATION_TIMEOUT_MS = 38_000
 export const AGY_SKILL_DISCOVERY_OPERATION_MS = 36_000
@@ -98,16 +106,6 @@ export interface ActiveTitleEnrichment {
   promise: Promise<void>
 }
 
-export interface ActiveNativeRebuild {
-  adapter?: AgentAdapter | undefined
-  agentId: RuntimeAgentId
-  roleId?: string | undefined
-  rebuildId: string
-  abortController: AbortController
-  completion?: Promise<void> | undefined
-  executorId?: string | undefined
-}
-
 export interface CachedAdapter {
   sessionId: string
   agentId: RuntimeAgentId
@@ -139,6 +137,7 @@ export interface ActiveNativeTitleSync {
 export interface PreparingSend {
   input: ConversationSendInput
   options: SendOptions
+  adapter?: AgentAdapter | undefined
   protectedAgentId?: RuntimeAgentId | undefined
   controller: AbortController
   task: Promise<RpcResult<ConversationPatch>>
@@ -150,6 +149,7 @@ export interface SendOptions {
   imageOwnerKey?: string
   preserveDraftComments?: boolean
   sourceMessageId?: string
+  allowLiveBackgroundHandoff?: boolean | undefined
   expectedSettingsRevision?: number | undefined
   collaboration?: CollaborationTask | undefined
   expectedCollaborationRevision?: number | undefined
@@ -261,6 +261,7 @@ export interface ActiveNativeCheck {
   physicalOperations: Set<Promise<void>>
   logicalTimeout: () => void
   phase: 'checking' | 'cleanup_unconfirmed'
+  silent?: boolean | undefined
   adapter?: AgentAdapter | undefined
   receiptSessionId?: string | undefined
   targetRunId?: string | undefined
@@ -295,6 +296,7 @@ export interface SkillCatalogEntry {
 export interface SkillDiscoveryEntry {
   sessionId: string
   agentId: RuntimeAgentId
+  adapter?: AgentAdapter | undefined
   controller: AbortController
   readers: Set<{ reserved: boolean; documentRead: boolean; cancel: () => void }>
   invalidated?: boolean
@@ -506,4 +508,467 @@ export function resolveSessionRoleConfig(
       ? 'The target role is no longer configured in this Session.'
       : `Agent ${agentId} is no longer configured for any active role in this Session.`,
   )
+}
+
+export function resolveParallelReadOnlyRolesOrThrow(
+  settings: SessionSettings,
+  prefix: ReturnType<typeof parseComposerCommandPrefix>,
+): SessionRole[] {
+  const slugs = prefix.roleSlugs
+  if (!slugs || slugs.length < 2) return []
+  const activeRoles = resolveActiveRoles(settings.roles)
+  const resolved: SessionRole[] = []
+  for (const slug of slugs) {
+    const role = resolveRoleBySlug(activeRoles, slug)
+    if (!role) {
+      const retiredRole = settings.roles.find((r) => r.slug === slug && Boolean(r.retiredAt))
+      throw new RunOperationConflictError(
+        retiredRole
+          ? `@${slug} has been retired in this Session. Choose active read-only @roles; your draft was preserved.`
+          : `No active role named @${slug} is configured in this Session. Your draft was preserved.`,
+      )
+    }
+    if (role.capability !== 'read_only') {
+      throw new RunOperationConflictError(
+        `Parallel @ mentions support read-only roles only (@${role.slug} can edit files). Your draft was preserved.`,
+      )
+    }
+    resolved.push(role)
+  }
+  return resolved
+}
+
+export function resolveComposerRoleOrThrow(
+  settings: SessionSettings,
+  prefix: ReturnType<typeof parseComposerCommandPrefix>,
+): SessionRole | undefined {
+  if (!prefix.roleSlug) return undefined
+  const activeRoles = resolveActiveRoles(settings.roles)
+  const explicitRole = resolveRoleBySlug(activeRoles, prefix.roleSlug)
+  if (!explicitRole) {
+    const retiredRole = settings.roles.find(
+      (role) => role.slug === prefix.roleSlug && Boolean(role.retiredAt),
+    )
+    throw new RunOperationConflictError(
+      retiredRole
+        ? `@${prefix.roleSlug} has been retired in this Session. Choose an active @role; your draft was preserved.`
+        : `No active role named @${prefix.roleSlug} is configured in this Session. Your draft was preserved.`,
+    )
+  }
+  if (prefix.pact === 'plan' && explicitRole.capability !== 'read_only') {
+    throw new RunOperationConflictError(
+      `Plan reviewer @${explicitRole.slug} must be a read-only role. Choose @advisor or another read-only role; your draft was preserved.`,
+    )
+  }
+  return explicitRole
+}
+
+export function classifyWaitAnchorRun(
+  conversations: ConversationRepository,
+  run: AgentRun | undefined,
+): 'pending' | 'completed' | 'abnormal' {
+  if (!run) return 'completed'
+  if (['starting', 'running', 'recovering'].includes(run.status)) return 'pending'
+  if (
+    run.nativeEffectsState === 'unknown' ||
+    run.status === 'failed' ||
+    run.status === 'interrupted' ||
+    (run.dispatchPhase === 'ended' && run.nativeOutcome !== 'completed')
+  ) {
+    return 'abnormal'
+  }
+  if (run.nativeEffectsState === 'pending') return 'pending'
+  if (
+    run.status === 'completed' &&
+    run.dispatchPhase === 'ended' &&
+    run.nativeOutcome === 'completed'
+  ) {
+    if (
+      conversations.hasCompleteResponse(run.id) ||
+      conversations.hasCompleteBackgroundReport(run.id)
+    ) {
+      return 'completed'
+    }
+    let cursorRunId = run.id
+    for (let hop = 0; hop < 32; hop += 1) {
+      const delegations = conversations.listDelegationsForParentRun(cursorRunId)
+      if (delegations.length === 0) return 'abnormal'
+      if (
+        delegations.some(
+          (delegation) =>
+            delegation.status === 'queued_on_turn' ||
+            delegation.status === 'awaiting_approval' ||
+            delegation.status === 'approved' ||
+            delegation.status === 'running',
+        )
+      ) {
+        return 'pending'
+      }
+      const resumed = delegations.find((delegation) => Boolean(delegation.resumeLeadRunId))
+      if (!resumed?.resumeLeadRunId) {
+        if (
+          delegations.some(
+            (delegation) =>
+              delegation.status === 'completed' ||
+              delegation.status === 'declined' ||
+              delegation.status === 'failed',
+          )
+        ) {
+          return 'pending'
+        }
+        return 'abnormal'
+      }
+      const nextLead = conversations.findRun(resumed.resumeLeadRunId)
+      if (!nextLead) return 'abnormal'
+      if (['starting', 'running', 'recovering'].includes(nextLead.status)) return 'pending'
+      if (nextLead.nativeEffectsState === 'pending') return 'pending'
+      if (
+        nextLead.nativeEffectsState === 'unknown' ||
+        nextLead.status === 'failed' ||
+        nextLead.status === 'interrupted' ||
+        (nextLead.dispatchPhase === 'ended' && nextLead.nativeOutcome !== 'completed')
+      ) {
+        return 'abnormal'
+      }
+      if (
+        nextLead.status === 'completed' &&
+        nextLead.nativeOutcome === 'completed' &&
+        (conversations.hasCompleteResponse(nextLead.id) ||
+          conversations.hasCompleteBackgroundReport(nextLead.id))
+      ) {
+        return 'completed'
+      }
+      cursorRunId = nextLead.id
+    }
+    return 'abnormal'
+  }
+  return 'abnormal'
+}
+
+export function writeChunkedConversationInput(
+  conversations: ConversationRepository,
+  sessionId: string,
+  clientMessageId: string,
+  content: string,
+  bodyOwner: string,
+): string {
+  const initial = conversations.writeConversationInput(
+    { type: 'begin', sessionId, clientMessageId },
+    bodyOwner,
+  )
+  let offset = initial.offset
+  while (offset < content.length) {
+    let end = Math.min(content.length, offset + 8192)
+    if (
+      end < content.length &&
+      content.charCodeAt(end - 1) >= 0xd800 &&
+      content.charCodeAt(end - 1) <= 0xdbff
+    ) {
+      end--
+    }
+    conversations.writeConversationInput(
+      {
+        type: 'append',
+        sessionId,
+        inputId: initial.inputId,
+        offset,
+        text: content.slice(offset, end),
+      },
+      bodyOwner,
+    )
+    offset = end
+  }
+  conversations.writeConversationInput(
+    { type: 'seal', sessionId, inputId: initial.inputId },
+    bodyOwner,
+  )
+  return initial.inputId
+}
+
+export function sleepWithAbortSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export function failUnstartedRunBestEffort(
+  core: {
+    readonly disposed: boolean
+    readonly conversations: ConversationRepository
+    readonly sessionControlTools?: { onChildRunSettled(run: AgentRun): void } | undefined
+    publish(patch: ConversationPatch | undefined): void
+  },
+  runId: string,
+  error: unknown,
+  fallbackMessage: string,
+  effectsReason: string,
+): void {
+  const message = error instanceof Error ? error.message.slice(0, 240) : fallbackMessage
+  try {
+    core.publish(core.conversations.failRun(runId, 'protocol_error', message, false))
+  } catch {
+    // Continue independent best-effort settlement steps even if one write fails.
+  }
+  try {
+    core.publish(core.conversations.recordNativeEffects(runId, 'not_dispatched', effectsReason))
+  } catch {
+    // Continue independent best-effort workflow/child settlement using committed DB state.
+  }
+  try {
+    core.conversations.finishCollaboration(runId, false, message)
+    core.publish(core.conversations.reconcileCompletedCollaboration(runId))
+  } catch {
+    // Best-effort workflow settlement for runs that failed before entering native execution.
+  }
+  try {
+    const settled = core.conversations.findRun(runId)
+    if (
+      settled &&
+      settled.status === 'failed' &&
+      settled.nativeEffectsState === 'not_dispatched' &&
+      !core.disposed
+    ) {
+      core.sessionControlTools?.onChildRunSettled(settled)
+    }
+  } catch {
+    // Best-effort parent receipt delivery (deduplicated by receipt CAS).
+  }
+}
+
+export function settleRunPreDispatchFailure(input: {
+  readonly core: {
+    readonly disposed: boolean
+    readonly conversations: ConversationRepository
+    readonly interactions: { pendingNativeInteractions(sessionId: string): readonly unknown[] }
+    publish(patch: ConversationPatch | undefined): void
+  }
+  readonly adapter: { hasActiveBackgroundWork?(runId?: string): boolean }
+  readonly run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'roleId' | 'bindingGeneration'>
+  readonly isEphemeralCold: boolean
+  readonly savedRun: AgentRun
+  readonly info: {
+    readonly kind: import('@pact/contracts').RunFailureKind
+    readonly message: string
+    readonly nativeRejectionKind?: 'occupied' | 'archived' | undefined
+  }
+  readonly formatMessage: (text: string, maxChars: number) => string
+  readonly options?:
+    | { readonly provenUnsent?: boolean; readonly unchangedReadyBinding?: boolean }
+    | undefined
+}): void {
+  const { core, adapter, run, isEphemeralCold, savedRun, info, formatMessage, options } = input
+  const provenUnsent =
+    options?.provenUnsent ??
+    (!savedRun.nativeTurnId &&
+      !savedRun.nativeOutcome &&
+      ['not_sent', 'rejected'].includes(savedRun.dispatchPhase ?? '') &&
+      !adapter.hasActiveBackgroundWork?.(run.id) &&
+      core.interactions.pendingNativeInteractions(run.sessionId).length === 0)
+  const maybeReturnInput = () => {
+    core.publish(core.conversations.returnUnsentRunInput(run.sessionId, savedRun.id))
+  }
+  const returnablePreDispatchKind = [
+    'authentication_required',
+    'quota_or_rate_limit',
+    'runtime_incompatible',
+  ].includes(info.kind)
+  if (isEphemeralCold) {
+    if (provenUnsent && returnablePreDispatchKind) maybeReturnInput()
+    return
+  }
+  const currentContext = core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
+  const publishContinuation = (kind: import('@pact/contracts').RunFailureKind) => {
+    core.publish(
+      core.conversations.setContinuation(
+        run.sessionId,
+        run.agentId,
+        'ready',
+        formatMessage(info.message, 240),
+        run.bindingGeneration,
+        { kind, message: formatMessage(info.message, 1024), action: 'none' },
+        run.roleId,
+      ),
+    )
+  }
+  if (info.nativeRejectionKind === 'occupied' || info.nativeRejectionKind === 'archived') {
+    publishContinuation(
+      info.nativeRejectionKind === 'occupied' ? 'native_session_occupied' : 'context_resume_failed',
+    )
+    if (provenUnsent) maybeReturnInput()
+    return
+  }
+  if (info.kind === 'context_resume_failed') {
+    if (provenUnsent && currentContext?.nativeSessionId) {
+      core.publish(
+        core.conversations.invalidateMissingNativeContext({
+          sessionId: run.sessionId,
+          agentId: run.agentId,
+          roleId: run.roleId ?? LEAD_ROLE_ID,
+          expectedGeneration: currentContext.bindingGeneration ?? 1,
+          expectedNativeSessionId: currentContext.nativeSessionId,
+          failedRunId: savedRun.id,
+          reason: formatMessage(info.message, 1024),
+        }),
+      )
+    } else {
+      publishContinuation(info.kind)
+      if (provenUnsent) maybeReturnInput()
+    }
+    return
+  }
+  if (!options?.unchangedReadyBinding) {
+    publishContinuation(info.kind)
+    if (provenUnsent && returnablePreDispatchKind) {
+      maybeReturnInput()
+    }
+  }
+}
+
+export async function retryFailedFinalizationsBeforeSend(
+  core: {
+    readonly disposed: boolean
+    readonly conversations: ConversationRepository
+    readonly executor: {
+      hasFailedWorkspaceFinalization(sessionId: string): boolean
+      retryFailedWorkspaceFinalizations(sessionId: string): Promise<void>
+      finalizingWorkspaceRunForSession(sessionId: string): unknown
+    }
+    readonly gate: {
+      nativeQuitSealed(): boolean
+      hasSessionOperation(sessionId: string): boolean
+      activeBackgroundOwner(
+        sessionId: string,
+        options?: { includeEndingForeground?: boolean },
+      ): unknown
+    }
+    readonly archiveAndQuit: { readWorkspaceArchive(operationId: string): unknown }
+    shuttingDown(): RpcResult<never>
+    quitPrepared(): RpcResult<never>
+  },
+  sessionId: string,
+): Promise<{ readonly blocked?: RpcResult<never>; readonly waitingForWork: boolean }> {
+  try {
+    await core.executor.retryFailedWorkspaceFinalizations(sessionId)
+  } catch {
+    throw new RunOperationConflictError(
+      'Previous workspace changes or read-only audit could not be recorded. Try again when the workspace is ready.',
+    )
+  }
+  if (core.disposed) return { blocked: core.shuttingDown(), waitingForWork: false }
+  if (core.gate.nativeQuitSealed()) return { blocked: core.quitPrepared(), waitingForWork: false }
+  for (const opId of core.conversations.archives.unresolvedOperations({
+    kind: 'session',
+    sessionId,
+  })) {
+    core.archiveAndQuit.readWorkspaceArchive(opId)
+  }
+  const waitingForWork =
+    core.conversations.collaboration(sessionId)?.status === 'running' ||
+    core.gate.hasSessionOperation(sessionId) ||
+    Boolean(core.gate.activeBackgroundOwner(sessionId, { includeEndingForeground: true })) ||
+    Boolean(core.executor.finalizingWorkspaceRunForSession(sessionId))
+  return { waitingForWork }
+}
+
+export function applyUnknownNativeEffectsCleanup(
+  core: {
+    readonly disposed: boolean
+    readonly conversations: ConversationRepository
+    readonly workspaceChanges?: { observeUncertainEffects(runId: string): void } | undefined
+    readonly recovery: {
+      safeRevokeCompoundStop(sessionId: string, targetRunId: string, reason: string): void
+    }
+    readonly gate: { isCurrentBackground(run: AgentRun): boolean }
+    publish(patch: ConversationPatch | undefined): void
+  },
+  run: Pick<AgentRun, 'id' | 'sessionId'>,
+): Array<ConversationPatch | undefined> {
+  const patches: Array<ConversationPatch | undefined> = []
+  core.workspaceChanges?.observeUncertainEffects(run.id)
+  const cancelPatch = core.conversations.cancelUnstartedDelegationsForParentRun(
+    run.id,
+    'background_effects_uncertain',
+  )
+  const queuedInput = core.conversations.readReceivedInput(run.sessionId)
+  if (queuedInput?.metadata.dispatchAfterStop?.runId === run.id) {
+    // Publish delegation cancellation BEFORE safeRevokeCompoundStop so observation sequences stay monotonic.
+    core.publish(cancelPatch)
+    core.recovery.safeRevokeCompoundStop(
+      run.sessionId,
+      run.id,
+      'Background work could not be confirmed. Resume when ready, or edit or remove the queued message.',
+    )
+    return patches
+  }
+  if (cancelPatch) patches.push(cancelPatch)
+  const latestRun = core.conversations.findRun(run.id)
+  if (
+    queuedInput &&
+    latestRun &&
+    (queuedInput.anchorRunId === run.id || core.gate.isCurrentBackground(latestRun)) &&
+    !queuedInput.taskId &&
+    queuedInput.queueState === 'queued'
+  ) {
+    patches.push(
+      core.conversations.pauseConversationQueue(
+        run.sessionId,
+        'Background work could not be confirmed. Check its state before resuming, or edit or remove the queued message.',
+        undefined,
+        'conversation.queue.paused_background_unconfirmed',
+      ),
+    )
+  }
+  return patches
+}
+
+export function recordClosingNativeEvidence(
+  conversations: ConversationRepository,
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId'>,
+  owner: NativeObservation,
+  shutdown: NonNullable<NativeObservation['shutdown']> | undefined,
+  evidence: import('@pact/contracts').NativeProbeResult,
+): void {
+  try {
+    if (
+      !shutdown ||
+      evidence.kind !== 'ended' ||
+      evidence.source !== 'live_terminal' ||
+      evidence.identity.agentId !== run.agentId ||
+      evidence.identity.sessionId !== run.sessionId ||
+      evidence.identity.runId !== run.id ||
+      evidence.identity.requestId !== run.id ||
+      evidence.identity.nativeSessionId !== shutdown.nativeSessionId ||
+      evidence.identity.nativeTurnId !== shutdown.nativeTurnId ||
+      evidence.identity.executorId !== shutdown.executorId ||
+      evidence.identity.bindingGeneration !== shutdown.bindingGeneration
+    ) {
+      return
+    }
+    conversations.recordNativeEvidence({
+      kind: evidence.kind,
+      identity: evidence.identity,
+      source: evidence.source,
+      outcome: evidence.outcome,
+    })
+    shutdown.ended = true
+    if (shutdown.drained) {
+      conversations.recordNativeEffects(run.id, 'settled', 'native_work_drained')
+      shutdown.complete()
+    }
+  } catch {
+    if (owner.shutdown) {
+      owner.shutdown.failed = true
+      owner.shutdown.complete()
+    }
+  }
 }

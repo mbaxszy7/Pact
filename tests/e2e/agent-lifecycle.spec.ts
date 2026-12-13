@@ -235,39 +235,19 @@ test(
           return health.ok ? health.value.conversation?.activeExecutions : undefined
         })
         .toBe(0)
-      await window.getByRole('button', { name: 'Check session', exact: true }).click()
-      await expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible()
-      expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
-      await window.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await window.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(window.getByText('Codex native session rebuilt', { exact: true })).toBeVisible({
+      await expect(window.getByRole('button', { name: 'Check session', exact: true })).toHaveCount(
+        0,
+      )
+      await expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)
+      await expect(
+        window.getByRole('button', { name: 'Confirm rebuild', exact: true }),
+      ).toHaveCount(0)
+      await expect(window.getByRole('region', { name: 'Session notice' })).toBeVisible({
         timeout: 10_000,
       })
       expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
-      const duplicate = await window.evaluate(async () => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        const projects = await bridge.getProjectCatalog()
-        if (!projects.ok) throw new Error('Missing fixture Project')
-        const sessions = await bridge.getSessionCatalog(projects.value.projects[0]!.id)
-        if (!sessions.ok) throw new Error('Missing fixture Session')
-        const sessionId = sessions.value.sessions[0]!.id
-        const page = await bridge.getConversation({ scope: 'messages', sessionId })
-        if (!page.ok || page.value.scope !== 'messages') throw new Error('Missing fixture history')
-        const operation = page.value.header.nativeContexts?.[0]?.rebuildOperation
-        if (!operation) throw new Error('Missing completed rebuild nonce')
-        return (
-          await bridge.rebuildNativeContext({
-            sessionId,
-            agentId: 'codex',
-            intent: 'create',
-            clientOperationId: operation.id,
-            expectedGeneration: operation.oldGeneration,
-          })
-        ).ok
-      })
-      expect(duplicate).toBe(true)
-      expect((await fixture.readCodexFacts()).threadStarts).toBe(2)
-      expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
+      expect((await fixture.readCodexFacts()).threadStarts).toBe(1)
+      await expect(window.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
       await composer.fill('New independently submitted task')
       await composer.press('Enter')
       await expect(window.getByText('New task after recovery.')).toBeVisible({ timeout: 10_000 })

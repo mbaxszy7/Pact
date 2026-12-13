@@ -6,8 +6,6 @@ import type {
   AgentAdapter,
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
   AgentNativeForkBoundary,
   AgentNativeForkInput,
   AgentNativeForkInspection,
@@ -20,13 +18,16 @@ import type {
   AgentTitleEnrichmentInput,
 } from '@pact/agent-runtime'
 import type {
-  NativeContextRebuildChunk,
   NativeProbeResult,
   NormalizedAgentEvent,
+  SessionPermissionMode,
   SkillBinding,
 } from '@pact/contracts'
 
+import { LEAD_ROLE_ID } from '@pact/contracts'
+
 import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import type { ClaudeLiveSession } from './claude/live-session'
 
 import { AgentExecutionError } from './agent-execution-error'
 import { ClaudeLifecycleCoordinator } from './claude/fork-and-rebuild'
@@ -38,7 +39,6 @@ import {
   type ClaudeAdapterRuntime,
   type ClaudeAgentDependencies,
   type ClaudeBackgroundRunOwner,
-  type ClaudeRebuildReceipt,
   type ClaudeRecordableEvidence,
 } from './claude/types'
 import { NativeCheckOperation } from './native-check-operation'
@@ -64,9 +64,9 @@ export class ClaudeAgentAdapter implements AgentAdapter {
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const nativeEvidence = new Map<string, NativeProbeResult>()
-    const nativeRebuildReceipts = new Map<string, ClaudeRebuildReceipt>()
     const activeControllers = new Set<AbortController>()
     const activeSessions = new Set<ReturnType<typeof query>>()
+    const liveSessions = new Map<string, ClaudeLiveSession>()
     const backgroundDrains = new Set<Promise<void>>()
     const backgroundRuns = new Map<string, ClaudeBackgroundRunOwner>()
     const forkInitializing = new Set<string>()
@@ -83,9 +83,9 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       dependencies,
       evidenceCacheWork,
       nativeEvidence,
-      nativeRebuildReceipts,
       activeControllers,
       activeSessions,
+      liveSessions,
       backgroundDrains,
       backgroundRuns,
       nativeForkFiles,
@@ -101,9 +101,16 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       hookOnFailureSupported: undefined,
       skillCatalogChanged: undefined,
       hasActiveBackgroundWork: (runId?: string) => this.hasActiveBackgroundWork(runId),
+      hasLiveBackgroundWork: (runId?: string) => this.hasLiveBackgroundWork(runId),
+      hasActiveResources: () => this.hasActiveResources(),
       admitEvidenceCache: () => this.admitEvidenceCache(),
-      recordEvidence: (input, nativeSessionId, fact) =>
-        this.recordEvidence(input, nativeSessionId, fact),
+      evictOldestIdleLiveSession: async () => {
+        const idle = [...liveSessions.values()].find((candidate) => candidate.isIdle)
+        if (!idle) return false
+        return await idle.close()
+      },
+      recordEvidence: (input, nativeSessionId, fact, options) =>
+        this.recordEvidence(input, nativeSessionId, fact, options),
     }
 
     this.runtime = runtime
@@ -166,31 +173,6 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     return this.lifecycle.beginNativeStatusCheck(input, signal, context)
   }
 
-  rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult> {
-    return this.lifecycle.rebuildNativeContext(input, source, signal)
-  }
-
-  inspectNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.inspectNativeRebuild(input, source, signal)
-  }
-
-  beginNativeRebuildCheck(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.beginNativeRebuildCheck(input, source, signal, context)
-  }
-
   discoverSkills(cwd: string, signal: AbortSignal): Promise<SkillBinding[]> {
     return this.lifecycle.discoverSkills(cwd, signal)
   }
@@ -212,6 +194,29 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     if (owner?.executorId !== executorId || owner.work?.() !== 'stoppable' || !owner.stopWork)
       throw new Error('The original Claude background work is no longer available to stop.')
     await owner.stopWork(signal)
+  }
+
+  canAcceptTurnWithLiveBackground(input: {
+    readonly sessionId: string
+    readonly roleId?: string | undefined
+    readonly cwd: string
+    readonly nativeSessionId?: string | undefined
+    readonly model?: string | undefined
+    readonly effort?: string | undefined
+    readonly permissionMode?: SessionPermissionMode | undefined
+    readonly speed?: 'standard' | 'fast' | 'native' | undefined
+  }): boolean {
+    const roleId = input.roleId ?? LEAD_ROLE_ID
+    for (const live of this.runtime.liveSessions.values()) {
+      if (
+        live.signature.sessionId === input.sessionId &&
+        live.signature.roleId === roleId &&
+        live.canHandOffBackground(input)
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
   run(input: AgentRunInput, signal: AbortSignal): AsyncIterable<NormalizedAgentEvent> {
@@ -236,11 +241,12 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     this.runtime.nativeCheck.cancel()
     this.runtime.nativeEvidence.clear()
     this.runtime.evidenceCacheWork.release()
-    this.runtime.nativeRebuildReceipts.clear()
     await this.runtime.nativeForkFiles.dispose()
     for (const controller of this.runtime.activeControllers) controller.abort()
+    const live = [...this.runtime.liveSessions.values()]
     const sessions = [...this.runtime.activeSessions]
     for (const session of sessions) session.close()
+    const liveCloseResults = await Promise.allSettled(live.map((entry) => entry.close()))
     await Promise.allSettled([
       ...sessions.map((session) => session.return(undefined)),
       ...this.runtime.backgroundDrains,
@@ -250,22 +256,42 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     }
     this.runtime.activeControllers.clear()
     this.runtime.forkInitializing.clear()
-    this.runtime.activeSessions.clear()
     this.runtime.backgroundRuns.clear()
+    const anyRetiring =
+      liveCloseResults.some((result) => result.status === 'fulfilled' && !result.value) ||
+      [...this.runtime.liveSessions.values()].some((entry) => entry.isRetiring)
+    if (!anyRetiring) {
+      this.runtime.liveSessions.clear()
+      this.runtime.activeSessions.clear()
+    }
     await this.runtime.nativeCheck.join()
+    if (anyRetiring) {
+      throw new Error('One or more Claude processes did not exit before disposal finished.')
+    }
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string): boolean {
     if (runId) {
       return this.runtime.backgroundRuns.has(runId)
-    }
-    if (this.runtime.nativeCheck.active || this.runtime.nativeForkFiles.active) {
-      return true
     }
     for (const owner of this.runtime.backgroundRuns.values()) {
       if (owner.isDetached()) return true
     }
     return false
+  }
+
+  hasActiveResources(): boolean {
+    return (
+      this.runtime.nativeCheck.active ||
+      this.runtime.nativeForkFiles.active ||
+      this.runtime.forkInitializing.size > 0 ||
+      this.hasLiveBackgroundWork() ||
+      [...this.runtime.liveSessions.values()].some((entry) => entry.isRetiring)
+    )
+  }
+
+  hasActiveBackgroundWork(runId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
   }
 
   diagnostics(): { activeQueries: number; activeSessions: number } {
@@ -300,7 +326,9 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     input: AgentRunInput,
     nativeSessionId: string,
     fact: ClaudeRecordableEvidence,
+    options?: { readonly includeTurnId?: boolean | undefined },
   ): void {
+    const includeTurnId = fact.kind === 'missing' ? false : (options?.includeTurnId ?? false)
     const evidence: NativeProbeResult = {
       ...fact,
       identity: {
@@ -311,7 +339,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
         nativeSessionId,
         bindingGeneration: input.bindingGeneration ?? 1,
         executorId: this.runtime.backgroundRuns.get(input.runId)?.executorId ?? this.executorId,
-        nativeTurnId: input.runId,
+        ...(includeTurnId ? { nativeTurnId: input.runId } : {}),
       },
     }
     if (!this.runtime.disposed) {

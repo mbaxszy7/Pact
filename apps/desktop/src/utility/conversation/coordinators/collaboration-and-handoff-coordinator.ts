@@ -22,6 +22,9 @@ import {
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   crossSessionTargetExceedsSourcePrivilege,
+  activeQueuedStopTarget,
+  canAutoDispatchWhenQueueDisabled,
+  hasValidDispatchAfterStop,
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleById,
@@ -34,6 +37,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { SendOptions } from '../conversation-types'
 
 import { MAX_AGENT_OPERATIONS, resolveSessionLeadAndAdvisor } from '../conversation-types'
+import { SessionDeliveryLoop } from './session-delivery-loop'
 
 export async function loadCollaborationBasis(
   conversations: ConversationRepository,
@@ -139,7 +143,64 @@ function deriveCollaborationNotification(
  * and the coalesced continuation scheduler directly against `ConversationRuntimeCore`.
  */
 export class CollaborationAndHandoffCoordinator {
-  constructor(private readonly core: ConversationRuntimeCore) {}
+  private readonly deliveryLoop: SessionDeliveryLoop
+
+  constructor(private readonly core: ConversationRuntimeCore) {
+    this.deliveryLoop = new SessionDeliveryLoop(
+      async (sessionId) => {
+        await this.dispatchSessionStep(sessionId)
+      },
+      () => this.core.disposed,
+    )
+  }
+
+  private async dispatchSessionStep(sessionId: string): Promise<void> {
+    const pendingInput = this.core.conversations.receivedCollaborationInput(sessionId)
+    if (pendingInput?.queueState === 'queued') {
+      try {
+        await this.dispatchReceivedInput(sessionId)
+      } catch {
+        if (this.core.disposed) return
+        const current = this.core.conversations.receivedCollaborationInput(sessionId)
+        if (
+          current &&
+          current.id === pendingInput.id &&
+          current.queueState === 'queued' &&
+          current.queueRevision === pendingInput.queueRevision
+        ) {
+          this.core.publish(
+            this.core.conversations.pauseConversationQueue(
+              sessionId,
+              'Automatic delivery could not be prepared. Resume when ready.',
+            ),
+          )
+        }
+      }
+      return
+    }
+    const task = this.core.conversations.collaboration(sessionId)
+    if (task?.automation === 'active') {
+      try {
+        await this.dispatchWorkflowContinuation(sessionId)
+      } catch (error) {
+        if (this.core.disposed) return
+        const current = this.core.conversations.collaboration(sessionId)
+        if (!current || current.automation !== 'active') return
+        this.core.publish(
+          this.core.conversations.setCollaborationState({
+            ...current,
+            revision: current.revision + 1,
+            automation: 'paused',
+            pauseReason: 'failure',
+            notice: (error instanceof Error
+              ? error.message
+              : 'Collaboration could not continue.'
+            ).slice(0, 512),
+          }),
+        )
+      }
+    }
+  }
 
   collaborationNotification(
     task: CollaborationTask,
@@ -275,6 +336,26 @@ export class CollaborationAndHandoffCoordinator {
     if (this.core.conversations.archives.blocksSession(input.sessionId)) {
       return this.core.archiveBusy()
     }
+    if (
+      !this.core.gate.activeBackgroundOwner(input.sessionId) &&
+      !this.core.executor.isSessionFinalizingWorkspaceChanges(input.sessionId) &&
+      this.core.executor.hasFailedWorkspaceFinalization(input.sessionId)
+    ) {
+      try {
+        await this.core.executor.retryFailedWorkspaceFinalizations(input.sessionId)
+      } catch {
+        return this.core.sendFailure(
+          new RunOperationConflictError(
+            'Previous workspace changes or read-only audit could not be recorded. Try again when the workspace is ready.',
+          ),
+        )
+      }
+      if (this.core.disposed) return this.core.shuttingDown()
+      if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
+      if (this.core.conversations.archives.blocksSession(input.sessionId)) {
+        return this.core.archiveBusy()
+      }
+    }
     try {
       const context = this.core.sessions.find(input.sessionId)
       const task = this.core.conversations.collaboration(input.sessionId)
@@ -350,7 +431,11 @@ export class CollaborationAndHandoffCoordinator {
           'Restore the saved native plan before continuing collaboration.',
         )
       }
-      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId)) {
+      if (
+        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+          allowUnconfirmedHistory: true,
+        })
+      ) {
         return this.core.nativeRecoveryRequired()
       }
       const prepared = this.core.conversations.prepareCollaborationAction(
@@ -401,7 +486,9 @@ export class CollaborationAndHandoffCoordinator {
       !this.core.gate.hasSessionOperation(sessionId, true) &&
       this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
       !this.core.conversations.receivedCollaborationInput(sessionId) &&
-      !this.core.conversations.nativeRecoveryBlocksInput(sessionId) &&
+      !this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
+        allowUnconfirmedHistory: true,
+      }) &&
       !this.core.conversations.hasPendingRoutedContinuation(sessionId) &&
       this.core.interactions.pendingNativeInteractions(sessionId).length === 0
     )
@@ -476,6 +563,32 @@ export class CollaborationAndHandoffCoordinator {
       )
       return
     }
+    const sourceRun = this.core.conversations.findRun(task.runId)
+    const nextTurnWriteAccess =
+      next.stage === 'plan' || next.stage === 'plan_review' ? 'read_only' : 'write'
+    const nextTargetRoleId =
+      next.stage === 'plan_review' ? (next.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID) : LEAD_ROLE_ID
+    const workflowDependencyUnconfirmed =
+      (sourceRun &&
+        sourceRun.controlDisposition !== 'abandoned' &&
+        sourceRun.nativeEffectsState === 'unknown') ||
+      (nextTurnWriteAccess === 'write' &&
+        this.core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, nextTargetRoleId))
+    if (workflowDependencyUnconfirmed) {
+      const current = this.core.conversations.collaboration(sessionId)
+      if (current?.id !== task.id || current.revision !== task.revision) return
+      this.core.publish(
+        this.core.conversations.setCollaborationState({
+          ...task,
+          revision: task.revision + 1,
+          automation: 'paused',
+          pauseReason: 'failure',
+          notice:
+            'Background work could not be confirmed before continuing this workflow. Resume when ready.',
+        }),
+      )
+      return
+    }
     const result = await this.startWorkflowTurn(task, next)
     if (!result.ok) {
       const current = this.core.conversations.collaboration(sessionId)
@@ -493,14 +606,53 @@ export class CollaborationAndHandoffCoordinator {
   }
 
   async dispatchReceivedInput(sessionId: string): Promise<void> {
+    if (this.core.recovery.reconcilePendingStopRevocation(sessionId)) return
     if (
       this.core.disposed ||
       this.core.gate.nativeQuitSealed() ||
       this.core.routingOpenInputs.has(sessionId) ||
-      this.core.gate.hasSessionOperation(sessionId, true) ||
-      this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-      this.core.conversations.nativeRecoveryBlocksInput(sessionId)
+      this.core.executor.isSessionFinalizingWorkspaceChanges(sessionId) ||
+      this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
+        allowUnconfirmedHistory: true,
+      })
     ) {
+      return
+    }
+    if (this.core.executor.hasFailedWorkspaceFinalization(sessionId)) {
+      const pendingQueue = this.core.conversations.queueState(sessionId)
+      const pendingInput = this.core.conversations.readReceivedInput(sessionId)
+      if (pendingQueue.input?.state === 'queued' && pendingInput?.manuallyResumed) {
+        try {
+          await this.core.executor.retryFailedWorkspaceFinalizations(sessionId)
+        } catch {
+          return
+        }
+        if (
+          this.core.disposed ||
+          this.core.gate.nativeQuitSealed() ||
+          this.core.executor.hasFailedWorkspaceFinalization(sessionId)
+        ) {
+          return
+        }
+      } else {
+        if (pendingQueue.input?.state === 'queued') {
+          this.core.publish(
+            this.core.conversations.pauseConversationQueue(
+              sessionId,
+              'Workspace changes or read-only audit could not be recorded. Resume when ready.',
+              undefined,
+              'conversation.queue.paused_execution_incomplete',
+            ),
+          )
+        }
+        return
+      }
+    }
+    if (this.core.gate.hasSessionOperation(sessionId, true)) {
+      return
+    }
+    this.core.recovery.preemptSilentNativeChecksForCapacity()
+    if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) {
       return
     }
     const queue = this.core.conversations.queueState(sessionId)
@@ -509,13 +661,129 @@ export class CollaborationAndHandoffCoordinator {
     const task = this.core.conversations.collaboration(sessionId)
     const session = this.core.sessions.find(sessionId)
     const isCrossSessionInput = Boolean(input?.metadata.originCrossSession)
+    const dispatchAfterStopValid = hasValidDispatchAfterStop(
+      input?.metadata,
+      input?.inputId,
+      input?.digest,
+    )
+    const allowBackgroundDispatch = canAutoDispatchWhenQueueDisabled(
+      input?.metadata,
+      input?.inputId,
+      input?.digest,
+    )
     if (
       !input ||
-      (!queue.enabled && !input.taskId && !isCrossSessionInput) ||
+      (!queue.enabled &&
+        (Boolean(input.metadata.disabledByQueueToggle) ||
+          (!input.taskId && !isCrossSessionInput && !allowBackgroundDispatch))) ||
       input.state !== 'accepted' ||
       !session ||
       session.status === 'archived'
     ) {
+      return
+    }
+    const dispatchAfterStop = input.metadata.dispatchAfterStop
+    if (dispatchAfterStop && !dispatchAfterStopValid) {
+      this.core.recovery.safeRevokeCompoundStop(
+        sessionId,
+        dispatchAfterStop.runId,
+        'The queued message changed before stopping. Resume when ready, or edit or remove the queued message.',
+      )
+      return
+    }
+    const effectiveStopTarget = activeQueuedStopTarget(input.metadata, input.inputId, input.digest)
+    const targetRoleId = input.metadata.targetRoleId ?? LEAD_ROLE_ID
+    const anchorRunForGate =
+      isCrossSessionInput && input.anchorRunId === input.id
+        ? undefined
+        : this.core.conversations.findRun(input.anchorRunId)
+    const effectiveAnchorForDispatch = anchorRunForGate
+      ? this.core.gate.resolveEffectiveAnchorRun(anchorRunForGate, Boolean(input.taskId))
+      : undefined
+    const stopTargetDispatchState =
+      effectiveStopTarget && effectiveAnchorForDispatch
+        ? this.core.gate.classifyQueuedStopTargetForDispatch(
+            sessionId,
+            effectiveAnchorForDispatch,
+            effectiveStopTarget,
+          )
+        : effectiveStopTarget
+          ? ('mismatch' as const)
+          : undefined
+    if (stopTargetDispatchState === 'mismatch') {
+      if (dispatchAfterStop) {
+        this.core.recovery.safeRevokeCompoundStop(
+          sessionId,
+          dispatchAfterStop.runId,
+          'The background task changed before stopping. Resume when ready, or edit or remove the queued message.',
+        )
+      } else {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'The background task changed before stopping. Resume when ready, or edit or remove the queued message.',
+            undefined,
+            'conversation.queue.paused_background_unconfirmed',
+          ),
+        )
+      }
+      return
+    }
+    if (stopTargetDispatchState === 'unknown') {
+      if (dispatchAfterStop) {
+        this.core.recovery.safeRevokeCompoundStop(
+          sessionId,
+          dispatchAfterStop.runId,
+          'Stop was not confirmed. Resume when ready, or edit or remove the queued message.',
+        )
+      } else {
+        this.core.publish(
+          this.core.conversations.pauseConversationQueue(
+            sessionId,
+            'Stop was not confirmed. Resume when ready, or edit or remove the queued message.',
+            undefined,
+            'conversation.queue.paused_background_unconfirmed',
+          ),
+        )
+      }
+      return
+    }
+    if (stopTargetDispatchState === 'pending') {
+      return
+    }
+    const stopTargetSettled = stopTargetDispatchState === 'settled'
+    const targetBinding = this.core.conversations
+      .nativeContexts(sessionId)
+      .find((ctx) => (ctx.roleId ?? LEAD_ROLE_ID) === targetRoleId)
+    const targetUnconfirmed =
+      this.core.gate.hasUnknownBackgroundForAutomaticWrite(sessionId, targetRoleId) ||
+      anchorRunForGate?.nativeEffectsState === 'unknown' ||
+      Boolean(
+        targetBinding &&
+        targetBinding.continuationState === 'recovery_required' &&
+        !this.core.gate.isBindingContinuationBlockingSend(targetBinding),
+      ) ||
+      Boolean(
+        input.taskId &&
+        this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
+          allowUnconfirmedHistory: true,
+        }),
+      )
+    const allowFinalizationWait = Boolean(input.metadata.allowFinalizationWait)
+    if (
+      !input.manuallyResumed &&
+      !stopTargetSettled &&
+      !allowFinalizationWait &&
+      targetUnconfirmed
+    ) {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          'Background work could not be confirmed. Resume when ready, or edit or remove this message.',
+          undefined,
+          'conversation.queue.paused_background_unconfirmed',
+        ),
+      )
       return
     }
     const prefix: ComposerCommandPrefix = isCrossSessionInput
@@ -600,7 +868,8 @@ export class CollaborationAndHandoffCoordinator {
         !input.taskId &&
         anchor.status === 'completed' &&
         anchor.nativeOutcome === 'completed' &&
-        !this.core.conversations.hasCompleteResponse(anchor.id)
+        !this.core.conversations.hasCompleteResponse(anchor.id) &&
+        !this.core.conversations.hasCompleteBackgroundReport(anchor.id)
       ) {
         // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) when Lead delegated
         // without preamble text so M2 checks the final Lead response instead of falsely pausing.
@@ -635,28 +904,34 @@ export class CollaborationAndHandoffCoordinator {
       }
       if (
         !input.manuallyResumed &&
+        !stopTargetSettled &&
+        !allowFinalizationWait &&
         !input.taskId &&
         (effectiveAnchor.status !== 'completed' ||
           effectiveAnchor.nativeOutcome !== 'completed' ||
-          !this.core.conversations.hasCompleteResponse(effectiveAnchor.id))
+          (!this.core.conversations.hasCompleteResponse(effectiveAnchor.id) &&
+            !this.core.conversations.hasCompleteBackgroundReport(effectiveAnchor.id)))
       ) {
         this.core.publish(
           this.core.conversations.pauseConversationQueue(
             sessionId,
             'The execution did not complete normally. Resume the queued message when ready.',
+            undefined,
+            'conversation.queue.paused_execution_incomplete',
           ),
         )
         return
       }
       if (
-        (effectiveAnchor.dispatchPhase !== 'ended' &&
+        !allowFinalizationWait &&
+        ((effectiveAnchor.dispatchPhase !== 'ended' &&
           !(
             (input.manuallyResumed &&
               ['not_sent', 'rejected'].includes(effectiveAnchor.dispatchPhase ?? 'not_sent')) ||
             (input.taskId && this.core.conversations.workflowInputWasNotSent(effectiveAnchor))
           )) ||
-        (effectiveAnchor.nativeEffectsState !== 'settled' &&
-          effectiveAnchor.nativeEffectsState !== 'not_dispatched')
+          (effectiveAnchor.nativeEffectsState !== 'settled' &&
+            effectiveAnchor.nativeEffectsState !== 'not_dispatched'))
       ) {
         return
       }
@@ -842,6 +1117,7 @@ export class CollaborationAndHandoffCoordinator {
     const queuedLeadAndAdvisor = queuedSession
       ? resolveSessionLeadAndAdvisor(queuedSession.settings)
       : undefined
+    const initialQueueRevision = this.core.conversations.queueState(sessionId).revision
     const result = await this.core.sendAndSteer.enqueueSend(
       {
         sessionId,
@@ -926,10 +1202,28 @@ export class CollaborationAndHandoffCoordinator {
       !result.ok &&
       this.core.conversations.receivedCollaborationInput(sessionId)?.id === input.id
     ) {
-      const latestQueued = this.core.conversations.receivedCollaborationInput(sessionId)
-      if (latestQueued && latestQueued.queueRevision !== input.queueRevision) {
-        // Another cross-session message coalesced into this queued item during async prep:
-        // reschedule immediately to dispatch the fresh coalesced body without pausing.
+      const latestQueue = this.core.conversations.queueState(sessionId)
+      const latestQueued = this.core.conversations.readReceivedInput(sessionId)
+      const latestStillAllowedWhenDisabled = canAutoDispatchWhenQueueDisabled(
+        latestQueued?.metadata,
+        latestQueued?.inputId,
+        latestQueued?.digest,
+      )
+      const queueEligibilityChanged =
+        latestQueue.revision !== initialQueueRevision ||
+        latestQueue.input?.state !== 'queued' ||
+        !latestQueued ||
+        latestQueued.id !== input.id ||
+        latestQueued.inputId !== input.inputId ||
+        latestQueued.digest !== input.digest ||
+        latestQueued.queueRevision !== input.queueRevision ||
+        (!latestQueue.enabled &&
+          !latestQueued.taskId &&
+          !latestQueued.metadata.originCrossSession &&
+          !latestStillAllowedWhenDisabled)
+      if (queueEligibilityChanged) {
+        // Queue settings, state, or coalesced input changed during async prep:
+        // preserve the newer intent and re-evaluate eligibility instead of pausing.
         this.schedulePendingRoutedContinuations()
       } else {
         const isPrivilegePause =
@@ -946,10 +1240,20 @@ export class CollaborationAndHandoffCoordinator {
     }
   }
 
+  private queueScanDone = false
+  private workflowScanDone = false
+
   schedulePendingRoutedContinuations(continueWorkflowScan = false): void {
     if (this.core.disposed) return
-    if (!continueWorkflowScan && this.core.workflowCandidateCursor) {
-      this.core.workflowCandidateRescan = true
+    if (!continueWorkflowScan) {
+      this.queueScanDone = false
+      this.workflowScanDone = false
+      if (this.core.workflowCandidateCursor) {
+        this.core.workflowCandidateRescan = true
+      }
+      if (this.core.queueCandidateCursor) {
+        this.core.queueCandidateRescan = true
+      }
     }
     if (this.core.pendingContinuationScheduled) {
       this.core.pendingContinuationWakeAgain = true
@@ -964,7 +1268,14 @@ export class CollaborationAndHandoffCoordinator {
           this.core.pendingContinuationScheduled = false
           if (this.core.pendingContinuationWakeAgain) {
             this.core.pendingContinuationWakeAgain = false
-            this.schedulePendingRoutedContinuations(Boolean(this.core.workflowCandidateCursor))
+            this.schedulePendingRoutedContinuations(
+              Boolean(
+                this.core.workflowCandidateCursor ||
+                this.core.queueCandidateCursor ||
+                this.queueScanDone ||
+                this.workflowScanDone,
+              ),
+            )
           }
         })
     })
@@ -972,56 +1283,61 @@ export class CollaborationAndHandoffCoordinator {
 
   private async resumePendingRoutedContinuations(): Promise<void> {
     this.core.delegations?.reconcilePendingSessions()
-    for (const pending of this.core.conversations.pendingCollaborationInputs()) {
-      void this.dispatchReceivedInput(pending.sessionId).catch(() => {
-        if (
-          !this.core.disposed &&
-          this.core.conversations.receivedCollaborationInput(pending.sessionId)?.id === pending.id
-        ) {
-          this.core.publish(
-            this.core.conversations.pauseConversationQueue(
-              pending.sessionId,
-              'Automatic delivery could not be prepared. Resume when ready.',
-            ),
-          )
+    if (!this.queueScanDone) {
+      if (!this.core.queueCandidateCursor) this.core.queueCandidateRescan = false
+      const queuePageSize = 16
+      const queuedCandidates = this.core.conversations.pendingCollaborationInputs(
+        this.core.queueCandidateCursor,
+        queuePageSize,
+      )
+      for (const pending of queuedCandidates) {
+        void this.deliveryLoop.wake(pending.sessionId)
+      }
+      if (
+        queuedCandidates.length === queuePageSize &&
+        this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
+        !this.core.disposed
+      ) {
+        const lastQueued = queuedCandidates.at(-1)!
+        this.core.queueCandidateCursor = {
+          createdAt: lastQueued.createdAt,
+          id: lastQueued.id,
         }
-      })
-    }
-    if (!this.core.workflowCandidateCursor) this.core.workflowCandidateRescan = false
-    const workflowCandidates = this.core.conversations.pendingWorkflowTasks(
-      this.core.workflowCandidateCursor,
-    )
-    for (const pending of workflowCandidates) {
-      void this.dispatchWorkflowContinuation(pending.sessionId).catch((error) => {
-        const task = this.core.conversations.collaboration(pending.sessionId)
-        if (!task || task.automation !== 'active') return
-        this.core.publish(
-          this.core.conversations.setCollaborationState({
-            ...task,
-            revision: task.revision + 1,
-            automation: 'paused',
-            pauseReason: 'failure',
-            notice: (error instanceof Error
-              ? error.message
-              : 'Collaboration could not continue.'
-            ).slice(0, 512),
-          }),
-        )
-      })
-    }
-    if (
-      workflowCandidates.length === 5 &&
-      this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
-      !this.core.disposed
-    ) {
-      const last = workflowCandidates.at(-1)!
-      this.core.workflowCandidateCursor = { updatedAt: last.updatedAt, id: last.id }
-      this.core.pendingContinuationWakeAgain = true
-    } else {
-      this.core.workflowCandidateCursor = undefined
-      if (this.core.workflowCandidateRescan) {
-        this.core.workflowCandidateRescan = false
         this.core.pendingContinuationWakeAgain = true
+      } else {
+        this.core.queueCandidateCursor = undefined
+        if (this.core.queueCandidateRescan) {
+          this.core.queueCandidateRescan = false
+          this.core.pendingContinuationWakeAgain = true
+        } else {
+          this.queueScanDone = true
+        }
+      }
+    }
+    if (!this.workflowScanDone) {
+      if (!this.core.workflowCandidateCursor) this.core.workflowCandidateRescan = false
+      const workflowCandidates = this.core.conversations.pendingWorkflowTasks(
+        this.core.workflowCandidateCursor,
+      )
+      for (const pending of workflowCandidates) {
+        void this.deliveryLoop.wake(pending.sessionId)
+      }
+      if (
+        workflowCandidates.length === 5 &&
+        this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
+        !this.core.disposed
+      ) {
+        const last = workflowCandidates.at(-1)!
+        this.core.workflowCandidateCursor = { updatedAt: last.updatedAt, id: last.id }
+        this.core.pendingContinuationWakeAgain = true
+      } else {
+        this.core.workflowCandidateCursor = undefined
+        if (this.core.workflowCandidateRescan) {
+          this.core.workflowCandidateRescan = false
+          this.core.pendingContinuationWakeAgain = true
+        } else {
+          this.workflowScanDone = true
+        }
       }
     }
   }

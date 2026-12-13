@@ -48,6 +48,8 @@ import {
   type BackgroundReportIdentity,
 } from './types.js'
 
+export const CONTEXT_CARRYOVER_MARKER = 'pact:system:context_carryover'
+
 export function storedReceivedMetadata(json: string) {
   const value: unknown = JSON.parse(json)
   // Retain the stored receipt while discarding a retired, nonexecuting UI action.
@@ -286,6 +288,8 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
         .from(sql`conversation_input_batches b
           LEFT JOIN conversation_input_batch_members m ON m.batch_id=b.id`)
         .where(sql`b.task_id=${sql.placeholder('taskId')} AND b.sequence<=${sql.placeholder('inputSequence')}
+          AND b.body_state<>'withdrawn'
+          AND (b.message_id IS NULL OR EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.id=b.message_id AND cm.is_visible=1))
           AND (json_extract(b.body_document_json,'$.id')=${sql.placeholder('documentId')}
           OR json_extract(m.body_document_json,'$.id')=${sql.placeholder('documentId')}
           OR json_extract(m.anchor_document_json,'$.id')=${sql.placeholder('documentId')})`)
@@ -297,8 +301,10 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
         .from(sql`conversation_run_source_refs s
           LEFT JOIN conversation_input_batches b ON b.id=s.batch_id
           LEFT JOIN conversation_input_batch_members m ON m.batch_id=s.batch_id`)
-        .where(sql`s.run_id=${sql.placeholder('runId')} AND
-          (EXISTS (SELECT 1 FROM json_each(s.documents_json) j WHERE json_extract(j.value,'$.source.id')=${sql.placeholder('documentId')})
+        .where(sql`s.run_id=${sql.placeholder('runId')}
+          AND (b.id IS NULL OR b.body_state<>'withdrawn')
+          AND EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.id=s.source_message_id AND cm.is_visible=1)
+          AND (EXISTS (SELECT 1 FROM json_each(s.documents_json) j WHERE json_extract(j.value,'$.source.id')=${sql.placeholder('documentId')})
           OR json_extract(b.body_document_json,'$.id')=${sql.placeholder('documentId')}
           OR json_extract(m.body_document_json,'$.id')=${sql.placeholder('documentId')}
           OR json_extract(m.anchor_document_json,'$.id')=${sql.placeholder('documentId')})`)

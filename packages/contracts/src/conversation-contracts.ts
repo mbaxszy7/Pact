@@ -431,6 +431,7 @@ const conversationMessageBaseSchema = z.strictObject({
   originCrossSession: originCrossSessionSchema.optional(),
   workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
   workflowHandoff: workflowHandoffMessageMetaSchema.optional(),
+  systemKind: z.enum(['context_carryover']).optional(),
   content: z.string(),
   contentRevision: z.number().int().nonnegative(),
   state: z.enum(['complete', 'streaming', 'incomplete']),
@@ -442,6 +443,10 @@ const hasValidWorkspaceRestoreRole = (message: {
   role: 'user' | 'assistant' | 'system'
   workspaceRestore?: unknown
 }): boolean => !message.workspaceRestore || message.role === 'system'
+const hasValidSystemKindRole = (message: {
+  role: 'user' | 'assistant' | 'system'
+  systemKind?: unknown
+}): boolean => !message.systemKind || message.role === 'system'
 const hasValidWorkflowHandoffRole = (message: {
   role: 'user' | 'assistant' | 'system'
   workflowHandoff?: unknown
@@ -457,6 +462,7 @@ const hasValidTerminalAttachmentsRole = (message: {
 }): boolean => !message.terminalAttachments?.length || message.role === 'user'
 export const conversationMessageSchema = conversationMessageBaseSchema
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
+  .refine(hasValidSystemKindRole, 'Only system messages can carry systemKind metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
   .refine(
     hasValidCrossSessionOrigin,
@@ -469,6 +475,7 @@ export const conversationMessageSchema = conversationMessageBaseSchema
 const conversationMessageMetadataSchema = conversationMessageBaseSchema
   .omit({ content: true })
   .refine(hasValidWorkspaceRestoreRole, 'Only system messages can carry workspaceRestore metadata.')
+  .refine(hasValidSystemKindRole, 'Only system messages can carry systemKind metadata.')
   .refine(hasValidWorkflowHandoffRole, 'Only user messages can carry workflowHandoff metadata.')
   .refine(
     hasValidCrossSessionOrigin,
@@ -824,19 +831,18 @@ export const sessionIssueSchema = z.strictObject({
   generation: z.number().int().positive(),
   nativeSessionId: z.string().min(1).max(1024).optional(),
   runId: z.string().uuid().optional(),
-  rebuildId: z.string().uuid().optional(),
   phase: z.enum([
+    'notice',
     'warning',
     'checking',
-    'rebuild_offer',
-    'rebuilding',
-    'unconfirmed',
     'resolved',
     'background_working',
     'background_stopping',
     'background_check',
     'background_checking',
   ]),
+  noticeTone: z.enum(['neutral', 'warn']).optional(),
+  backgroundStartedAt: z.string().datetime().optional(),
   backgroundStop: backgroundStopTargetSchema.optional(),
   title: z.string().max(120),
   titleKey: errorMessageKeySchema.optional(),
@@ -846,10 +852,8 @@ export const sessionIssueSchema = z.strictObject({
   reasonParams: errorMessageParamsSchema.optional(),
   inputDisposition: z.enum(['not_submitted', 'possibly_submitted', 'submitted']),
   resultDisposition: z.enum(['pending', 'complete', 'incomplete', 'unavailable']),
-  action: z.enum(['retry_check', 'rebuild', 'inspect_rebuild', 'none']),
+  action: z.enum(['none', 'open_setup']),
   actionReason: z.string().max(512).optional(),
-  abandon: z.boolean(),
-  previousCreationUnconfirmed: z.boolean(),
 })
 export type SessionIssue = z.infer<typeof sessionIssueSchema>
 export const sessionIssuesSchema = z.strictObject({
@@ -870,6 +874,7 @@ export const rebuildInputRecoverySchema = z.strictObject({
     .optional(),
   operationId: z.string().uuid(),
   agentId: runtimeAgentIdSchema,
+  roleId: roleIdSchema.optional(),
   messageId: z.string().uuid(),
   bindingGeneration: z.number().int().positive(),
   state: z.enum(['pending', 'installed']),
@@ -927,7 +932,11 @@ export const conversationQueuedInputSchema = z.strictObject({
   state: z.enum(['queued', 'paused', 'dispatching', 'unknown']),
   delivery: z.strictObject({ runId: z.string().uuid(), canRemove: z.boolean() }).optional(),
   reason: z.string().max(512).optional(),
+  reasonKey: errorMessageKeySchema.optional(),
   pauseReasonCode: z.enum(['cross_session_permission']).optional(),
+  anchorRunId: z.string().min(1).max(128).optional(),
+  waitingForBackground: z.boolean().optional(),
+  dispatchAfterStopTarget: backgroundStopTargetSchema.optional(),
   originCrossSession: originCrossSessionSchema.optional(),
   /** Display-only projection of the task this queued command confirmed it replaces. */
   replacesTask: z
@@ -1885,37 +1894,135 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   originSideChat: originSideChatSchema.optional(),
   originCrossSession: originCrossSessionSchema.optional(),
   pauseReasonCode: z.enum(['cross_session_permission']).optional(),
+  pauseReasonKey: errorMessageKeySchema.optional(),
+  allowBackgroundWait: z.boolean().optional(),
+  allowFinalizationWait: z.boolean().optional(),
+  disabledByQueueToggle: z.boolean().optional(),
+  manualResumePermit: z
+    .strictObject({
+      inputId: z.string().uuid(),
+      digest: z.string().regex(/^[0-9a-f]{64}$/u),
+    })
+    .optional(),
+  stopDependency: backgroundStopTargetSchema.optional(),
+  stopDependencyContent: z
+    .strictObject({
+      inputId: z.string().uuid(),
+      digest: z.string().regex(/^[0-9a-f]{64}$/u),
+    })
+    .optional(),
+  dispatchAfterStop: backgroundStopTargetSchema.optional(),
+  dispatchAfterStopContent: z
+    .strictObject({
+      inputId: z.string().uuid(),
+      digest: z.string().regex(/^[0-9a-f]{64}$/u),
+      queueRevision: z.number().int().nonnegative(),
+      armedFromRevision: z.number().int().nonnegative(),
+    })
+    .optional(),
 })
 
-export const conversationRetryInputSchema = z.strictObject({
-  runId: z.string().uuid(),
-  intent: z.literal('inspect').optional(),
-  sessionId: z.string().uuid().optional(),
-  agentId: runtimeAgentIdSchema.optional(),
-})
-export type ConversationRetryInput = z.infer<typeof conversationRetryInputSchema>
+export type CollaborationReceivedMetadata = z.infer<typeof collaborationReceivedMetadataSchema>
 
-export const conversationStopInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  runId: z.string().uuid().optional(),
-  background: backgroundStopTargetSchema.optional(),
-})
+export function hasValidDispatchAfterStop(
+  metadata: CollaborationReceivedMetadata | undefined,
+  inputId: string | undefined,
+  digest: string | undefined,
+): boolean {
+  return Boolean(
+    metadata?.dispatchAfterStop &&
+    (!metadata.dispatchAfterStopContent ||
+      (metadata.dispatchAfterStopContent.inputId === inputId &&
+        metadata.dispatchAfterStopContent.digest === digest)),
+  )
+}
+
+export function hasValidStopDependency(
+  metadata: CollaborationReceivedMetadata | undefined,
+  inputId: string | undefined,
+  digest: string | undefined,
+): boolean {
+  return Boolean(
+    metadata?.stopDependency &&
+    (!metadata.stopDependencyContent ||
+      (metadata.stopDependencyContent.inputId === inputId &&
+        metadata.stopDependencyContent.digest === digest)),
+  )
+}
+
+export function activeQueuedStopTarget(
+  metadata: CollaborationReceivedMetadata | undefined,
+  inputId: string | undefined,
+  digest: string | undefined,
+): BackgroundStopTarget | undefined {
+  if (hasValidDispatchAfterStop(metadata, inputId, digest)) return metadata?.dispatchAfterStop
+  if (hasValidStopDependency(metadata, inputId, digest)) return metadata?.stopDependency
+  return undefined
+}
+
+export function hasValidManualResumePermit(
+  metadata: CollaborationReceivedMetadata | undefined,
+  inputId: string | undefined,
+  digest: string | undefined,
+): boolean {
+  return Boolean(
+    metadata?.manualResumePermit &&
+    metadata.manualResumePermit.inputId === inputId &&
+    metadata.manualResumePermit.digest === digest,
+  )
+}
+
+/**
+ * Unified eligibility predicate for a queued input when `session.queueEnabled` is `false`.
+ * Shared across Utility admission, failure handling, and SQLite `beginRun`.
+ */
+export function canAutoDispatchWhenQueueDisabled(
+  metadata: CollaborationReceivedMetadata | undefined,
+  inputId: string | undefined,
+  digest: string | undefined,
+  options?: { readonly dispatchAfterStopSettled?: boolean | undefined },
+): boolean {
+  if (metadata?.disabledByQueueToggle) return false
+  const dispatchAfterStopOk =
+    options?.dispatchAfterStopSettled !== undefined
+      ? options.dispatchAfterStopSettled
+      : hasValidDispatchAfterStop(metadata, inputId, digest)
+  return (
+    Boolean(metadata?.allowBackgroundWait) ||
+    dispatchAfterStopOk ||
+    hasValidManualResumePermit(metadata, inputId, digest)
+  )
+}
+
+export const conversationStopInputSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    runId: z.string().uuid().optional(),
+    background: backgroundStopTargetSchema.optional(),
+    dispatchQueuedInput: z
+      .strictObject({
+        inputId: z.string().uuid(),
+        expectedRevision: z.number().int().nonnegative(),
+        operationId: z.string().uuid(),
+      })
+      .optional(),
+  })
+  .refine(
+    (value) => !value.dispatchQueuedInput || Boolean(value.background),
+    'dispatchQueuedInput requires a matching background Stop target.',
+  )
 export type ConversationStopInput = z.infer<typeof conversationStopInputSchema>
 
-export const nativeContextRebuildInputSchema = z.strictObject({
+export const conversationReturnedInputActionSchema = z.strictObject({
   sessionId: z.string().uuid(),
-  agentId: runtimeAgentIdSchema,
-  roleId: roleIdSchema.optional(),
-  clientOperationId: z.string().uuid().optional(),
+  operationId: z.string().uuid(),
+  action: z.enum(['claim', 'discard']),
   expectedGeneration: z.number().int().positive().optional(),
-  expectedNativeSessionId: z.string().min(1).max(1024).optional(),
-  expectedRunId: z.string().uuid().nullable().optional(),
-  expectedRebuildId: z.string().uuid().nullable().optional(),
-  abandon: z.boolean().optional(),
-  intent: z.enum(['create', 'inspect', 'claim_input', 'discard_input']).optional(),
   expectedCommentsRevision: z.number().int().nonnegative().optional(),
 })
-export type NativeContextRebuildInput = z.infer<typeof nativeContextRebuildInputSchema>
+export type ConversationReturnedInputActionInput = z.infer<
+  typeof conversationReturnedInputActionSchema
+>
 
 export const nativeContextRebuildChunkSchema = z.discriminatedUnion('kind', [
   z.strictObject({

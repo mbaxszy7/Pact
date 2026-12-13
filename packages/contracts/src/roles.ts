@@ -842,6 +842,7 @@ export const delegationResumeFailureCodeSchema = z.enum([
   'dispatch_not_started',
   'native_recovery_required',
   'background_work_active',
+  'background_work_unconfirmed',
 ])
 export type DelegationResumeFailureCode = z.infer<typeof delegationResumeFailureCodeSchema>
 
@@ -853,6 +854,9 @@ const LEGACY_RESUME_FAILURE_TEXT_TO_CODE: Readonly<Record<string, DelegationResu
   'Lead resumption did not dispatch before failing.': 'dispatch_not_started',
   'Resolve the pending native recovery before resuming Lead.': 'native_recovery_required',
   'Active background work prevented automatic Lead resumption.': 'background_work_active',
+  'Active background work in another turn prevented automatic Lead resumption.':
+    'background_work_active',
+  'Background work could not be confirmed before resuming Lead.': 'background_work_unconfirmed',
 }
 
 const WORKSPACE_RECORD_FAILURE_PREFIX = 'Delegated changes could not be recorded safely:'

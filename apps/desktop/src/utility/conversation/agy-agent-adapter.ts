@@ -2,7 +2,6 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve as resolvePath } from 'node:path'
 
 import type {
-  NativeContextRebuildChunk,
   NativeEvidenceIdentity,
   NativeProbeResult,
   NormalizedAgentEvent,
@@ -14,8 +13,6 @@ import {
   type AgentAdapter,
   type AgentNativeCheckContext,
   type AgentNativeCheckOperation,
-  type AgentNativeContextRebuildInput,
-  type AgentNativeContextRebuildResult,
   type AgentNativeForkBoundary,
   type AgentNativeForkInput,
   type AgentNativeForkInspection,
@@ -34,7 +31,6 @@ import {
 import type {
   AgyAdapterRuntime,
   AgyOwnedRunHandle,
-  AgyRebuildReceipt,
   AgyRecordableEvidence,
 } from './agy/adapter-runtime'
 
@@ -143,7 +139,6 @@ export class AgyAgentAdapter implements AgentAdapter {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const nativeEvidence = new Map<string, NativeProbeResult>()
     const sessionModes = new Map<string, SessionModeState>()
-    const nativeRebuildReceipts = new Map<string, AgyRebuildReceipt>()
     const activeRuns = this.activeRuns
     const replayingSessions = new Map<string, number>()
     const ownedRunHandles = new Set<AgyOwnedRunHandle>()
@@ -161,7 +156,6 @@ export class AgyAgentAdapter implements AgentAdapter {
       evidenceCacheWork,
       nativeEvidence,
       sessionModes,
-      nativeRebuildReceipts,
       activeRuns,
       replayingSessions,
       ownedRunHandles,
@@ -275,7 +269,7 @@ export class AgyAgentAdapter implements AgentAdapter {
     if (active) active.retireSourceReader?.()
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string): boolean {
     if (runId !== undefined) {
       const run = this.runtime.activeRuns.get(runId)
       if (!run) return false
@@ -296,10 +290,24 @@ export class AgyAgentAdapter implements AgentAdapter {
     return false
   }
 
+  hasActiveResources(): boolean {
+    return (
+      this.runtime.nativeChecks.active ||
+      this.runtime.ownedForkFiles?.active === true ||
+      [...this.runtime.activeOwnedForkFiles].some((files) => files.active) ||
+      this.hasLiveBackgroundWork()
+    )
+  }
+
+  hasActiveBackgroundWork(runId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
+  }
+
   backgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {
     const run = this.runtime.activeRuns.get(runId)
     if (!run || run.executorId !== executorId) return undefined
-    if (run.backgroundUnconfirmed || run.controlDrainActive === true) return 'working'
+    // Unconfirmed background/control drain must NOT masquerade as confirmed safe 'working'.
+    if (run.backgroundUnconfirmed || run.controlDrainActive === true) return undefined
     if (run.activeBackgroundTasks.size > 0) return 'stoppable'
     return undefined
   }
@@ -618,31 +626,6 @@ export class AgyAgentAdapter implements AgentAdapter {
     return this.lifecycle.probeNativeInputs(input, signal)
   }
 
-  beginNativeRebuildCheck(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.beginNativeRebuildCheck(input, source, signal, context)
-  }
-
-  inspectNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.inspectNativeRebuild(input, source, signal)
-  }
-
-  rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult> {
-    return this.lifecycle.rebuildNativeContext(input, source, signal)
-  }
-
   prepareNativeFork(
     input: AgentNativeForkSourceInput,
     signal: AbortSignal,
@@ -711,7 +694,6 @@ export class AgyAgentAdapter implements AgentAdapter {
       }
       this.runtime.activeRuns.clear()
       this.runtime.sessionModes.clear()
-      this.runtime.nativeRebuildReceipts.clear()
       const joinOwnedRuns = async (): Promise<void> => {
         try {
           if (ownedRuns.length === 0) return

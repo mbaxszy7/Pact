@@ -1107,7 +1107,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
     const contractPatchMethods = [...REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST].toSorted((a, b) =>
       a.localeCompare(b),
     )
-    expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(19)
+    expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(18)
     expect(contractPatchMethods).toEqual(dispatchedPatchMethods)
   })
 })

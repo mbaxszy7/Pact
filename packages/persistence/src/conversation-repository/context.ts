@@ -265,7 +265,7 @@ export interface ConversationRepositoryHost {
   ): [RuntimeAgentId, RuntimeAgentId] | undefined
   queuedSteerDelivery(
     row: typeof collaborationInputs.$inferSelect,
-  ): { run: AgentRun; operationId: string; rebuildId: string | undefined } | undefined
+  ): { run: AgentRun; operationId: string; canReleaseSlot: boolean } | undefined
   queueState(sessionId: string): ConversationQueueState
   advanceQueue(sessionId: string, reason?: string | null): void
   requireInstalledQueueReturn(sessionId: string, operationId: string): void
@@ -307,6 +307,8 @@ export interface ConversationRepositoryHost {
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
+      initialQueueReasonKey?: string
+      allowBackgroundWait?: boolean
       syncMainOperationId?: string
       targetRoleId?: string
       targetRoleSlug?: string
@@ -347,7 +349,7 @@ export interface ConversationRepositoryHost {
   storedCollaboration(task: CollaborationTask): CollaborationTask
   assertWorkflowDispatch(runId: string): void
   decodedCollaboration(state: string, _hydrate?: boolean): CollaborationTask
-  withdrawInputBatch(batchId: string): void
+  withdrawInputBatch(batchId: string): boolean
   saveCollaboration(task: CollaborationTask): void
   planRevisionBasisMatches(current: CollaborationTask, next: CollaborationTask): boolean
   replaceCollaborationTask(
@@ -471,6 +473,7 @@ export interface ConversationRepositoryHost {
     roleId?: string,
   ): AgentRun | undefined
   hasCompleteResponse(runId: string): boolean
+  hasCompleteBackgroundReport(runId: string): boolean
   hasCommittedUserStop(runId: string): boolean
   bindingHasUnsettledWork(
     sessionId: string,
@@ -536,7 +539,15 @@ export interface ConversationRepositoryHost {
     sealedBody?: SealedBodyFact,
   ): ConversationPatch
   nativeContexts(sessionId: string): NativeAgentContext[]
-  nativeRecoveryBlocksInput(sessionId: string): boolean
+  nativeRecoveryBlocksInput(
+    sessionId: string,
+    options?: {
+      readonly ignoreFanoutBatchId?: string | null | undefined
+      readonly allowUnconfirmedHistory?: boolean | undefined
+      readonly allowLiveBackgroundQueue?: boolean | undefined
+      readonly allowPassiveRecovery?: boolean | undefined
+    },
+  ): boolean
   nativeContext(
     sessionId: string,
     agentId: RuntimeAgentId,

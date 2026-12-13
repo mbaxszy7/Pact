@@ -6,8 +6,6 @@ import type {
   AgentAdapter,
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
   AgentNativeForkBoundary,
   AgentNativeForkInput,
   AgentNativeForkInspection,
@@ -25,7 +23,6 @@ import type {
 import type {
   CollaborationInputObservation,
   CollaborationReviewObservation,
-  NativeContextRebuildChunk,
   NativeEvidenceIdentity,
   NativeProbeResult,
   NormalizedAgentEvent,
@@ -63,7 +60,6 @@ import {
   type CodexRunConfiguration,
   type CodexSettingsBarrier,
   type NativeBackground,
-  type NativeRebuildReceipt,
 } from './codex/types'
 import {
   collaborationInputResultAllowed,
@@ -110,7 +106,6 @@ export class CodexAgentAdapter implements AgentAdapter {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const terminalEvidence = new Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>()
     const ephemeralTerminalRunIds = new Set<string>()
-    const nativeRebuildReceipts = new Map<string, NativeRebuildReceipt>()
     const loadedThreadIds = new Set<string>()
     const loadedThreadConfigurations = new Map<string, CodexRunConfiguration>()
     const loadedThreadOwners = new Map<string, import('./codex/types').CodexLoadedThreadOwner>()
@@ -137,7 +132,6 @@ export class CodexAgentAdapter implements AgentAdapter {
       evidenceCacheWork,
       terminalEvidence,
       ephemeralTerminalRunIds,
-      nativeRebuildReceipts,
       connection: undefined as CodexAppServerConnection | undefined,
       connectionStarting: undefined,
       featureProbe: undefined,
@@ -276,31 +270,6 @@ export class CodexAgentAdapter implements AgentAdapter {
     context?: AgentNativeCheckContext,
   ): AgentNativeCheckOperation<NativeProbeResult> {
     return this.lifecycle.beginNativeStatusCheck(input, signal, context)
-  }
-
-  rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult> {
-    return this.lifecycle.rebuildNativeContext(input, source, signal)
-  }
-
-  inspectNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.inspectNativeRebuild(input, source, signal)
-  }
-
-  beginNativeRebuildCheck(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined> {
-    return this.lifecycle.beginNativeRebuildCheck(input, source, signal, context)
   }
 
   discoverSkills(cwd: string, signal: AbortSignal): Promise<SkillBinding[]> {
@@ -649,21 +618,26 @@ export class CodexAgentAdapter implements AgentAdapter {
     return disposal
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string): boolean {
     return (
-      (!runId &&
-        (this.runtime.nativeCheck.active ||
-          this.runtime.nativeInspection !== undefined ||
-          this.runtime.nativeForkFiles.active ||
-          this.runtime.pendingSettingsBarriers.size > 0)) ||
-      [...this.runtime.nativeForkOwners].some(([id]) => !runId || id === runId) ||
       [...this.runtime.nativeBackground].some(
         (background) => !runId || background.input.runId === runId,
-      ) ||
-      [...this.runtime.nativeRebuildReceipts].some(
-        ([id, receipt]) => receipt.pending && (!runId || runId === id),
-      )
+      ) || [...this.runtime.nativeForkOwners].some(([id]) => !runId || id === runId)
     )
+  }
+
+  hasActiveResources(): boolean {
+    return (
+      this.runtime.nativeCheck.active ||
+      this.runtime.nativeInspection !== undefined ||
+      this.runtime.nativeForkFiles.active ||
+      this.runtime.pendingSettingsBarriers.size > 0 ||
+      this.hasLiveBackgroundWork()
+    )
+  }
+
+  hasActiveBackgroundWork(runId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
   }
 
   backgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {

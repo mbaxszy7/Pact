@@ -71,7 +71,9 @@ export class ProjectCatalogRepository {
 
   archive(projectId: string, operationId?: string): ProjectCatalogState {
     return this.database.transaction(() => {
-      assertArchiveCommit(this.database, { kind: 'project', projectId }, operationId)
+      assertArchiveCommit(this.database, { kind: 'project', projectId }, operationId, {
+        destructive: false,
+      })
       const archivedAt = new Date().toISOString()
       const result = this.database
         .update(projects)

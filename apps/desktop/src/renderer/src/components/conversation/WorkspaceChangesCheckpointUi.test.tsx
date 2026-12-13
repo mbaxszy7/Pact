@@ -274,8 +274,6 @@ function makeConversationProps(
     onOpenComment: noop,
     onNotice: overrides.onNotice ?? noop,
     onStop: complete,
-    onRebuildNativeContext: complete,
-    onCheckNativeContext: complete,
     onRespondNativePermission: complete,
     onRespondNativeInput: complete,
     nativeInputDrafts: {},
