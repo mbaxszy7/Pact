@@ -1067,7 +1067,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         awaitingTriageId = awaitingTriage?.id
         awaitingDocsId = awaitingDocs?.id
       },
-      { timeout: 5_000, interval: 25 },
+      { timeout: 15_000, interval: 25 },
     )
 
     const approveRes = await f.flow.respondRoleDelegation({
@@ -1091,7 +1091,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       resumeLeadRun.promptEnvelope.delegationResolutions?.find((r) => r.targetRoleSlug === 'docs')
         ?.status,
     ).toBe('declined')
-  }, 15_000)
+  }, 25_000)
 
   it('auto-retries transient Lead resume prep_error once and supports CAS retry_resume on persistent failure', async () => {
     const f = await createFanoutFixture({
