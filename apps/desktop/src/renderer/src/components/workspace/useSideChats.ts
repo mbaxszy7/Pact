@@ -987,9 +987,16 @@ export function useSideChats({
           hasUnread: nextHasUnread,
           previewText: nextPreview,
           updatedAt: session.updatedAt,
+          ...(session.titlePlaceholderKind
+            ? { titlePlaceholderKind: session.titlePlaceholderKind }
+            : {}),
+        }
+        if (session.titlePlaceholderKind === undefined) {
+          delete updated.titlePlaceholderKind
         }
         if (
           existing.title === updated.title &&
+          existing.titlePlaceholderKind === updated.titlePlaceholderKind &&
           existing.status === updated.status &&
           existing.isRunning === updated.isRunning &&
           existing.needsAttention === updated.needsAttention &&

@@ -107,9 +107,7 @@ vi.mock('./codex-agent-adapter.js', () => ({
     readonly id = 'codex' as const
     readonly executorId = randomUUID()
     hasActiveBackgroundWork(runId?: string) {
-      return runId
-        ? native.background.has(runId)
-        : native.background.size + native.extraBackground > 0
+      return runId ? native.background.has(runId) : native.background.size > 0
     }
     backgroundWork(runId: string, executorId: string) {
       return executorId === this.executorId && native.background.has(runId)
@@ -130,9 +128,7 @@ vi.mock('./claude-agent-adapter.js', () => ({
     readonly id = 'claude' as const
     readonly executorId = randomUUID()
     hasActiveBackgroundWork(runId?: string) {
-      return runId
-        ? native.background.has(runId)
-        : native.background.size + native.extraBackground > 0
+      return runId ? native.background.has(runId) : native.background.size > 0
     }
     backgroundWork(runId: string, executorId: string) {
       return executorId === this.executorId && native.background.has(runId)

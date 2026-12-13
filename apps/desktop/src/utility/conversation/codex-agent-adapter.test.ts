@@ -5307,6 +5307,8 @@ it.each([
   'codex_cli_rs/0.167.0',
   'pact/0.171.0',
   'codex_cli_rs/0.171.0',
+  'pact/0.177.3',
+  'codex_cli_rs/0.177.3',
   'pact/0.162.1',
   'pact/0.164.0',
   'unknown',
@@ -5318,7 +5320,7 @@ it.each([
       collaborationAuthorization: _authorization,
       ...prompt
     } = planRunInput('codex').promptEnvelope
-    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:163|167|171)\.0$/u.test(version)
+    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:(?:163|167|171)\.0|177\.3)$/u.test(version)
     const runId = randomUUID(),
       grant = randomUUID(),
       batchId = randomUUID(),

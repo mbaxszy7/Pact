@@ -661,20 +661,9 @@ export class NativeRecoveryCoordinator {
         this.core.conversations.unresolvedSteerInputs(entry.id).length > 0,
     )
     if (!run) return
-    // The page RPC never waits for native I/O. Only mark dedup after the probe actually succeeds
-    // so admission contention or preemption lets a later page load retry the receipt check.
-    void this.inspectPreviousRun(run, true)
-      .then((result) => {
-        if (
-          result.ok &&
-          !this.core.disposed &&
-          this.core.interestedSessionIds.has(page.sessionId)
-        ) {
-          this.core.steerReceiptChecks.set(page.sessionId, intent)
-        }
-        return undefined
-      })
-      .catch(() => undefined)
+    // The page RPC never waits for native I/O. Record dedup synchronously upon probe completion
+    // inside inspectPreviousRun before startNativeCheck cleanup notifies presence listeners.
+    void this.inspectPreviousRun(run, true, intent).catch(() => undefined)
   }
 
   private async probeSteerInputs(
@@ -728,6 +717,22 @@ export class NativeRecoveryCoordinator {
         ),
       true,
     )
+    if (!controller.signal.aborted && !this.core.disposed) {
+      let runs = this.core.probedSteerReceiptRuns.get(run.sessionId)
+      if (!runs) {
+        if (this.core.probedSteerReceiptRuns.size >= 64) {
+          const oldest = this.core.probedSteerReceiptRuns.keys().next().value
+          if (oldest !== undefined) this.core.probedSteerReceiptRuns.delete(oldest)
+        }
+        runs = new Set()
+        this.core.probedSteerReceiptRuns.set(run.sessionId, runs)
+      }
+      if (runs.size >= 16) {
+        const oldestRun = runs.values().next().value
+        if (oldestRun !== undefined) runs.delete(oldestRun)
+      }
+      runs.add(run.id)
+    }
   }
 
   private admitSilentNativeCheck(
@@ -770,7 +775,11 @@ export class NativeRecoveryCoordinator {
     return { kind: 'admitted', reservation }
   }
 
-  inspectPreviousRun(run: AgentRun, receiptsOnly = false): Promise<RpcResult<ConversationPatch>> {
+  inspectPreviousRun(
+    run: AgentRun,
+    receiptsOnly = false,
+    receiptIntent?: string,
+  ): Promise<RpcResult<ConversationPatch>> {
     const key = `${run.sessionId}:${run.agentId}:${run.id}`
     const pending = this.core.nativeChecks.get(key)
     if (pending)
@@ -839,8 +848,17 @@ export class NativeRecoveryCoordinator {
               if (receiptsOnly || controller.signal.aborted) throw error
               // An unavailable input receipt must not suppress independent root inspection.
             }
-            if (receiptsOnly)
+            if (receiptsOnly) {
+              if (
+                receiptIntent &&
+                !controller.signal.aborted &&
+                !this.core.disposed &&
+                this.core.interestedSessionIds.has(run.sessionId)
+              ) {
+                this.core.steerReceiptChecks.set(run.sessionId, receiptIntent)
+              }
               return { ok: true, value: this.core.conversations.metadataPatch(run.sessionId) }
+            }
             const evidence = await this.runNativeCheck(controller, (checkContext, checkSignal) => {
               if (!adapter.beginNativeStatusCheck)
                 throw new Error('The runtime cannot own a native check.')
@@ -1517,7 +1535,7 @@ export class NativeRecoveryCoordinator {
               reservation,
             )
           }
-          if (run) {
+          if (run && !(silent && this.core.probedSteerReceiptRuns.get(sessionId)?.has(run.id))) {
             try {
               await this.probeSteerInputs(run, adapter, controller)
             } catch (error) {

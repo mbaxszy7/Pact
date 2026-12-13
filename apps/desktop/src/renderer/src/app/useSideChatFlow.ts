@@ -364,9 +364,13 @@ export function useSideChatFlow({
         ...sideChatSnapshotSession,
         hasUnread: resolvedHasUnread,
       }
+      if (sideChatSnapshotSession.titlePlaceholderKind === undefined) {
+        delete nextMerged.titlePlaceholderKind
+      }
       if (
         existing.title === nextMerged.title &&
         existing.titleSource === nextMerged.titleSource &&
+        existing.titlePlaceholderKind === nextMerged.titlePlaceholderKind &&
         existing.status === nextMerged.status &&
         existing.hasUnread === nextMerged.hasUnread &&
         existing.updatedAt === nextMerged.updatedAt
@@ -880,7 +884,14 @@ export function useSideChatFlow({
       if (selectedMainSession && cached.parentSessionId !== selectedMainSession.id) {
         return undefined
       }
-      return live ? { ...cached, ...live } : cached
+      if (live) {
+        const merged: CollaborationSession = { ...cached, ...live }
+        if (live.titlePlaceholderKind === undefined) {
+          delete merged.titlePlaceholderKind
+        }
+        return merged
+      }
+      return cached
     }
     if (!selectedMainSession) return undefined
     const summary = sideChats.items.find((item) => item.id === sideChatId)
@@ -909,7 +920,14 @@ export function useSideChatFlow({
       ...(summary ? { sideChatOrigin: summary.origin } : {}),
       ...(selectedMainSession.worktree ? { worktree: selectedMainSession.worktree } : {}),
     }
-    return live ? { ...fallback, ...live } : fallback
+    if (live) {
+      const merged: CollaborationSession = { ...fallback, ...live }
+      if (live.titlePlaceholderKind === undefined) {
+        delete merged.titlePlaceholderKind
+      }
+      return merged
+    }
+    return fallback
   }
 
   const syncWorktreeForParentSession = useCallback(

@@ -577,20 +577,22 @@ describe('Conversation workspace archive', () => {
     const f = await fixture()
     const first = await f.start(f.sessionIds[0])
     const second = await f.start(f.sessionIds[1])
-    // A failed non-progress publication is a real caller error after the existing
-    // Stop has aborted the Adapter. It cannot be turned into archive success.
-    const unsubscribe = f.owner.flow.subscribe((patch) => {
-      if (
-        patch.sessionId === second.input.sessionId &&
-        patch.runs.some((run) => run.failureKind === 'user_stopped')
-      )
-        throw new Error('Controlled Stop publication failure.')
-    })
+    // A Stop persistence failure after the existing Stop has aborted the Adapter is a real
+    // control error and cannot be turned into archive success.
+    const originalFailRun = f.db.conversationRepository.failRun.bind(f.db.conversationRepository)
+    const failRunSpy = vi
+      .spyOn(f.db.conversationRepository, 'failRun')
+      .mockImplementation((runId, failureKind, message, interrupted, options) => {
+        if (runId === second.input.runId && failureKind === 'user_stopped') {
+          throw new Error('Controlled Stop persistence failure.')
+        }
+        return originalFailRun(runId, failureKind, message, interrupted, options)
+      })
     const scope = { kind: 'project', projectId: f.projectId } as const
     const preview = f.prepare(scope)
     const archived = f.archive(scope, preview.operationId)
     await flush()
-    unsubscribe()
+    failRunSpy.mockRestore()
     expect([first.aborts, second.aborts]).toEqual([1, 1])
     await Promise.all([end(first), end(second)])
     expect(await archived).toMatchObject({ ok: false })

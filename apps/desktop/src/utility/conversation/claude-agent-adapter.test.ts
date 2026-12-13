@@ -6406,6 +6406,140 @@ describe('Claude structured review findings settlement', () => {
     }
   })
 
+  it('detaches failed attempt-0 live exit listener before closing so attempt-1 backgroundWork remains stoppable', async () => {
+    const attempt1Hold = Promise.withResolvers<void>()
+    let spawnIndex = 0
+    const children: Array<
+      EventEmitter & { stdin: { writable: boolean }; kill: ReturnType<typeof vi.fn> }
+    > = []
+    const query = vi.fn((params: Parameters<typeof sdkQuery>[0]) => {
+      const onFailure = params.options?.hooks?.PreToolUse?.[0]?.onFailure
+      const child = Object.assign(new EventEmitter(), {
+        stdin: { writable: true },
+        stderr: null,
+        kill: vi.fn(),
+      })
+      children.push(child)
+      const myIndex = spawnIndex++
+      params.options?.spawnClaudeCodeProcess?.({
+        command: '/fake/claude',
+        args: [],
+        cwd: '/tmp',
+        env: {},
+        signal: new AbortController().signal,
+      } as never)
+      const rejectError = new Error(
+        'The process answering initialize does not honor onFailure on hook matchers, so a hook that fails would not block. Update Claude Code if it is old, or remove onFailure: "block" from your hooks.',
+      )
+      return {
+        async *[Symbol.asyncIterator](): AsyncGenerator<SDKMessage, void, void> {
+          if (typeof params.prompt !== 'string') {
+            for await (const raw of params.prompt) {
+              if (onFailure === 'block') throw rejectError
+              const userUuid = typeof raw.uuid === 'string' ? raw.uuid : ''
+              const nativeSessionId =
+                typeof params.options?.sessionId === 'string'
+                  ? params.options.sessionId
+                  : typeof params.options?.resume === 'string'
+                    ? params.options.resume
+                    : randomUUID()
+              yield {
+                type: 'system',
+                subtype: 'init',
+                session_id: nativeSessionId,
+              } as unknown as SDKMessage
+              yield {
+                type: 'system',
+                subtype: 'task_started',
+                session_id: nativeSessionId,
+                task_id: 'bg-after-fallback',
+                description: 'Background task after legacy fallback',
+              } as unknown as SDKMessage
+              yield {
+                type: 'result',
+                subtype: 'success',
+                is_error: false,
+                user_message_uuid: userUuid,
+                session_id: nativeSessionId,
+                result: 'Attempt 1 live background started.',
+              } as SDKMessage
+              await attempt1Hold.promise
+              break
+            }
+          }
+        },
+        initializationResult: vi.fn(async () => ({ current_permission_mode: 'bypassPermissions' })),
+        setPermissionMode: vi.fn(async () => undefined),
+        stopTask: vi.fn(async () => undefined),
+        close: vi.fn(() => {
+          // Emit attempt-0 child close synchronously/microtask during failedLive.close().
+          if (myIndex === 0) {
+            queueMicrotask(() => child.emit('close', 0, null))
+          }
+        }),
+        return: vi.fn(async () => {
+          if (myIndex === 1) {
+            attempt1Hold.resolve()
+            queueMicrotask(() => child.emit('close', 0, null))
+          }
+          return { done: true, value: undefined }
+        }),
+      }
+    }) as unknown as typeof sdkQuery
+
+    const adapter = new ClaudeAgentAdapter('/fake/claude-2.1.272', {
+      query,
+      spawn: ((_cmd: string, _args: readonly string[]) => children.at(-1)) as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      const leadInput: AgentRunInput = {
+        ...runInput(),
+        permissionMode: 'full',
+        host: {
+          sessionControl: {
+            listSessions: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readSession: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readPactLogs: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            listTerminals: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+            readTerminal: async () => ({
+              ok: false as const,
+              code: 'unavailable' as const,
+              message: 'stub',
+            }),
+          },
+        },
+      }
+      const events: import('@pact/contracts').NormalizedAgentEvent[] = []
+      for await (const event of adapter.run(leadInput, new AbortController().signal)) {
+        events.push(event)
+      }
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+      )
+      expect(adapter.backgroundWork(leadInput.runId, adapter.executorId)).toBe('stoppable')
+    } finally {
+      attempt1Hold.resolve()
+      await adapter.dispose()
+    }
+  })
+
   it('fails closed in-process inside PreToolUse hook when an unexpected internal error occurs', async () => {
     let capturedPreHook:
       | ((

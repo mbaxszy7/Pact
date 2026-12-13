@@ -432,9 +432,16 @@ it('Stop, expiration and file-backed restart invalidate startup inputs without a
       expect(native.starts).toHaveLength(started)
       expect(native.replies).toEqual([])
       expect(native.dispatched).toBe(0)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Ensure the active execution settles before inspecting the post-interaction page.
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
       // oxlint-disable-next-line eslint/no-await-in-loop -- Each restart variant owns a separate database and must settle before disposal.
       const settledPage = await f.load()
-      expect(settledPage.messages.some((item) => item.message.role === 'user')).toBe(true)
+      expect(settledPage.messages.some((item) => item.message.role === 'user')).toBe(
+        reason !== 'expire',
+      )
+      expect(settledPage.header.rebuildInputRecovery?.state).toBe(
+        reason === 'expire' ? 'pending' : undefined,
+      )
       expect(settledPage.header.session.status).not.toBe('waiting_for_user')
       expect(settledPage.header.session.activity.state).not.toBe('waiting_for_user')
     } finally {
