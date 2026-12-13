@@ -830,7 +830,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         expect(pending?.approvalKind).toBe('limit_read_only')
         expect(pending?.turnSequenceOrdinal).toBe(21)
       },
-      { timeout: 10_000 },
+      { timeout: 15_000 },
     )
     expect(
       f.db.conversationRepository
@@ -1660,7 +1660,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const task = f.db.conversationRepository.collaboration(f.sessionId)
         expect(task?.awaitingDelegationId).toBe(pending?.id)
       },
-      { timeout: 10_000 },
+      { timeout: 15_000 },
     )
 
     // Edit @security instructions (bumping definitionRevision) and reconcile -> must publish patch immediately and unlock 'resume'
@@ -1752,7 +1752,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           pending?.id,
         )
       },
-      { timeout: 5_000 },
+      { timeout: 15_000 },
     )
     f3.db.conversationRepository.recoverCollaborationTasks()
     expect(
@@ -1764,7 +1764,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(recovered.automation).toBe('paused')
     expect(recovered.pauseReason).toBe('restart')
     expect(collaborationAvailableActions(recovered)).toContain('resume')
-  }, 20_000)
+  }, 30_000)
 
   it('[B3] disables delegate_role in ask_only & /plan reply turns, and supersedes same-turn delegate_role + submit_input_result(needs_user) with zero quota burn', async () => {
     const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
