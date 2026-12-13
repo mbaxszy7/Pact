@@ -86,34 +86,6 @@ export function reorderPeerKeys(
   return unchanged ? undefined : filtered
 }
 
-interface RemoteAddHeaderButtonProps {
-  readonly relayConfigured: boolean
-  readonly onClick: () => void
-  readonly className: string
-}
-
-/** Strictly hidden when no relay server is configured (zero visual noise for local-only users). */
-export function RemoteAddHeaderButton({
-  relayConfigured,
-  onClick,
-  className,
-}: RemoteAddHeaderButtonProps): React.JSX.Element | null {
-  const { t } = useI18n()
-  if (!relayConfigured) return null
-  return (
-    <button
-      type="button"
-      className={className}
-      aria-label={t('remote_control.devices.add_button')}
-      title={t('remote_control.devices.add_button')}
-      data-testid="sidebar-add-remote-device"
-      onClick={onClick}
-    >
-      <Globe aria-hidden="true" className="size-3.5 text-focus" strokeWidth={1.85} />
-    </button>
-  )
-}
-
 interface RemoteHostSidebarRowProps {
   readonly host: RemoteAddedHost
   readonly expanded: boolean
@@ -195,7 +167,7 @@ export function RemoteHostSidebarRow({
             disconnected ? 'text-secondary' : 'text-primary'
           }`}
         >
-          {label}
+          {host.name}
         </span>
       </button>
       <div className="flex shrink-0 items-center gap-0.5">

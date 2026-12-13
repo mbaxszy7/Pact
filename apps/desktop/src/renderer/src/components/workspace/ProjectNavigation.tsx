@@ -72,7 +72,6 @@ import {
   appendRemoteHostRows,
   localPeerKey,
   orderTopLevelPeers,
-  RemoteAddHeaderButton,
   RemoteSidebarListItem,
   usePeerReorderDrag,
   type RemoteSidebarNavRow,
@@ -131,7 +130,6 @@ interface ProjectNavigationProps {
   onArchiveSession: (sessionId: string) => void
   onDeleteSession?: ((sessionId: string) => void) | undefined
   remoteControl?: RemoteControlFlow | undefined
-  onOpenAddRemoteDevice?: (() => void) | undefined
   onSelectRemoteSession?:
     | ((hostId: string, projectId: string, sessionId: string) => void)
     | undefined
@@ -276,7 +274,6 @@ export function ProjectNavigation({
   onArchiveSession,
   onDeleteSession,
   remoteControl,
-  onOpenAddRemoteDevice,
   onSelectRemoteSession,
   onStartRemoteSession,
 }: ProjectNavigationProps): React.JSX.Element {
@@ -1593,13 +1590,6 @@ export function ProjectNavigation({
               <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
             )}
           </button>
-          {onOpenAddRemoteDevice ? (
-            <RemoteAddHeaderButton
-              relayConfigured={relayConfigured}
-              onClick={onOpenAddRemoteDevice}
-              className={ACTION}
-            />
-          ) : null}
         </div>
       </div>
       {dissolving && (
@@ -2098,7 +2088,18 @@ export function ProjectNavigation({
         )}
       </div>
       <div className="mt-auto flex flex-col items-start gap-0.5 pt-1">
-        <ProviderUsagePanel visible={navigationVisible} onInteract={() => drag.cancel()} />
+        <ProviderUsagePanel
+          visible={navigationVisible}
+          activeHost={(() => {
+            const active = remoteControl?.status?.activeHost
+            if (!active || active.kind !== 'remote' || active.hostName) return active
+            const matched = remoteControl?.status?.addedHosts.find(
+              (host) => host.hostId === active.hostId,
+            )
+            return matched ? { ...active, hostName: matched.name } : active
+          })()}
+          onInteract={() => drag.cancel()}
+        />
         <button
           ref={settingsButtonRef}
           className="flex min-h-9 w-full items-center gap-group rounded-xl px-group py-2 text-left text-body font-medium text-primary transition-colors duration-150 hover:bg-row-hover"

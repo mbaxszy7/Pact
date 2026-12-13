@@ -307,6 +307,11 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
 
   // ProviderUsagePanel
   'usage.trigger': '用量',
+  'usage.host.local': '本机',
+  'usage.host.remote': '远程 · {name}',
+  'usage.host.remote_fallback': '远程',
+  'usage.host.offline': '已断联',
+  'usage.host.reconnecting': '重连中',
   'usage.outdated': '已过期',
   'usage.refresh_aria': '刷新 {provider}',
   'usage.refresh_cooldown': '{seconds} 秒后可再次刷新',

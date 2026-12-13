@@ -8,6 +8,7 @@ import type {
   Project,
   ProviderUsageProvider,
   ProviderUsageSnapshot,
+  RemoteActiveHostContext,
   RpcResult,
 } from '@pact/contracts'
 
@@ -879,5 +880,138 @@ describe('ProviderUsagePanel & useProviderUsage', () => {
         '96% left',
       ),
     ).not.toBeNull()
+  })
+
+  it('displays local vs remote host scope, clears previous host cache on switch, and guards offline state', async () => {
+    const remoteHostId = '11111111111111111111111111111111'
+    const localHost: RemoteActiveHostContext = {
+      hostKey: 'local',
+      kind: 'local',
+      hostPlatform: 'darwin',
+      connectionState: 'connected',
+    }
+    const remoteConnectedHost: RemoteActiveHostContext = {
+      hostKey: `remote:${remoteHostId}`,
+      kind: 'remote',
+      hostId: remoteHostId,
+      hostName: 'SHGWF268',
+      hostPlatform: 'win32',
+      connectionState: 'connected',
+    }
+    const remoteOfflineHost: RemoteActiveHostContext = {
+      ...remoteConnectedHost,
+      connectionState: 'disconnected',
+    }
+    const remoteReconnectingHost: RemoteActiveHostContext = {
+      ...remoteConnectedHost,
+      connectionState: 'reconnecting',
+    }
+
+    let activeBackend: 'local' | 'remote' = 'local'
+    let resolveStaleLocalRefresh!: (result: RpcResult<ProviderUsageSnapshot>) => void
+    const getProviderUsage = vi.fn<DesktopBridge['getProviderUsage']>(async ({ provider }) => ({
+      ok: true,
+      value:
+        activeBackend === 'local'
+          ? makeSnapshot(provider, {
+              status: 'ready',
+              fiveHour: { usedPercent: 15, resetsAt: null },
+            })
+          : makeSnapshot(provider, {
+              status: 'ready',
+              fiveHour: { usedPercent: 72, resetsAt: null },
+            }),
+    }))
+    const refreshProviderUsage = vi.fn<DesktopBridge['refreshProviderUsage']>(({ provider }) => {
+      if (activeBackend === 'local' && provider === 'codex') {
+        return new Promise<RpcResult<ProviderUsageSnapshot>>((resolve) => {
+          resolveStaleLocalRefresh = resolve
+        })
+      }
+      return Promise.resolve({
+        ok: true,
+        value: makeSnapshot(provider, {
+          status: 'ready',
+          fiveHour: { usedPercent: activeBackend === 'local' ? 15 : 72, resetsAt: null },
+        }),
+      })
+    })
+    const cancelProviderUsage = vi.fn<DesktopBridge['cancelProviderUsage']>(async () => ({
+      ok: true,
+      value: { cancelled: false, settled: true },
+    }))
+    vi.stubGlobal('pact', {
+      getProviderUsage,
+      refreshProviderUsage,
+      cancelProviderUsage,
+    })
+
+    const view = render(<ProviderUsagePanel visible activeHost={localHost} />)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const trigger = screen.getByRole('button', { name: 'Usage' })
+    fireEvent.click(trigger)
+    let dialog = screen.getByRole('dialog', { name: 'Usage' })
+    expect(within(dialog).getByText('Local')).not.toBeNull()
+    expect(
+      within(dialog.querySelector<HTMLElement>('[data-provider-usage="codex"]')!).getByText(
+        '85% left',
+      ),
+    ).not.toBeNull()
+
+    // Start an in-flight local Codex refresh, then switch active host to remote SHGWF268.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Refresh Codex' }))
+    activeBackend = 'remote'
+    view.rerender(<ProviderUsagePanel visible activeHost={remoteConnectedHost} />)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    dialog = screen.getByRole('dialog', { name: 'Usage' })
+    expect(within(dialog).getByText('Remote · SHGWF268')).not.toBeNull()
+    expect(
+      within(dialog.querySelector<HTMLElement>('[data-provider-usage="codex"]')!).getByText(
+        '28% left',
+      ),
+    ).not.toBeNull()
+    // Switching host must NOT send a cancel RPC to the newly active remote host.
+    expect(cancelProviderUsage).not.toHaveBeenCalled()
+
+    // Late resolution of the old local refresh must be ignored and never overwrite remote usage.
+    await act(async () => {
+      resolveStaleLocalRefresh({
+        ok: true,
+        value: makeSnapshot('codex', {
+          status: 'ready',
+          fiveHour: { usedPercent: 1, resetsAt: null },
+        }),
+      })
+      await Promise.resolve()
+    })
+    expect(
+      within(dialog.querySelector<HTMLElement>('[data-provider-usage="codex"]')!).getByText(
+        '28% left',
+      ),
+    ).not.toBeNull()
+
+    // Offline remote host shows Offline badge and disables manual refresh.
+    view.rerender(<ProviderUsagePanel visible activeHost={remoteOfflineHost} />)
+    dialog = screen.getByRole('dialog', { name: 'Usage' })
+    expect(within(dialog).getByText('Offline')).not.toBeNull()
+    expect(
+      within(dialog).getByRole('button', { name: 'Refresh Codex' }).hasAttribute('disabled'),
+    ).toBe(true)
+
+    // Reconnecting remote host shows Reconnecting badge and keeps refresh disabled.
+    view.rerender(<ProviderUsagePanel visible activeHost={remoteReconnectingHost} />)
+    dialog = screen.getByRole('dialog', { name: 'Usage' })
+    expect(within(dialog).getByText('Reconnecting')).not.toBeNull()
+    expect(
+      within(dialog).getByRole('button', { name: 'Refresh Codex' }).hasAttribute('disabled'),
+    ).toBe(true)
   })
 })

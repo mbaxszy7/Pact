@@ -5,8 +5,8 @@ import {
   FileText,
   FolderClosed,
   GitBranch,
-  Globe,
   MessagesSquare,
+  Monitor,
   Pencil,
   SlidersHorizontal,
   SquareTerminal,
@@ -219,19 +219,21 @@ export function SessionHeader({
         <span
           className={`grid size-7 shrink-0 place-items-center ${
             isRemote
-              ? remoteOnline || remoteReconnecting
+              ? remoteReconnecting
                 ? 'text-focus'
-                : 'text-tertiary opacity-65'
+                : remoteOnline
+                  ? 'text-secondary'
+                  : 'text-tertiary opacity-65'
               : 'text-secondary'
           }`}
           title={remoteIconTooltip}
           data-testid={isRemote ? 'remote-session-host-icon' : undefined}
         >
           {isRemote ? (
-            <Globe
+            <Monitor
               aria-hidden="true"
               className={`size-4 ${remoteReconnecting ? 'pact-globe-breathe' : ''}`}
-              strokeWidth={1.85}
+              strokeWidth={1.75}
             />
           ) : (
             <FolderClosed aria-hidden="true" className="size-4" strokeWidth={1.75} />
