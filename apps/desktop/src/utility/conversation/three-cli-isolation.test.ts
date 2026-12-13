@@ -7468,6 +7468,33 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       const committed = peerServer.commitStagedDelegation(receipt, stageToken)
       expect(committed?.brief).toBe('Line A\nLine B')
       peerServer.endTurn(receipt)
+
+      // Codex nativeRootSupported === false MUST hide delegate_role from initialize & tools/list.
+      peerServer.setCodexNativeTurnRootSupported(false)
+      const unsupportedInit = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'codex', version: '1' },
+        },
+      })
+      expect(getStringField(getField(unsupportedInit, 'result'), 'instructions')).toBe(
+        'Complete the current user request directly.',
+      )
+      const unsupportedList = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/list',
+        params: {},
+      })
+      const unsupportedTools = getField(getField(unsupportedList, 'result'), 'tools')
+      expect(
+        Array.isArray(unsupportedTools) &&
+          unsupportedTools.some((t) => getStringField(t, 'name') === 'delegate_role'),
+      ).toBe(false)
     } finally {
       await peerServer.dispose()
     }

@@ -479,4 +479,100 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(doneView.container.textContent).toContain('Done')
     expect(doneView.container.textContent).not.toContain('Verified')
   })
+
+  it('renders 12-member FanoutBatchProjection with queued/skipped rows, running+queued submeta, and live Skip callback', async () => {
+    const now = '2026-12-13T12:00:00.000Z'
+    const onSkipQueued = vi.fn<(delegationId: string) => void>()
+    const onStop = vi.fn<(runId: string) => void>()
+    const entries: ParallelFanoutEntry[] = Array.from({ length: 12 }, (_, idx) => {
+      const id = `del-${idx + 1}`
+      if (idx < 2) {
+        return {
+          key: id,
+          run: makeRun({ id: `run-${idx + 1}`, roleSlug: 'advisor', status: 'completed' }),
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'advisor',
+            agentId: 'codex',
+            status: 'completed',
+            goal: `Completed check #${idx + 1}`,
+            specialistRunId: `run-${idx + 1}`,
+            outcomeKind: 'done',
+            canSkip: false,
+          },
+        }
+      }
+      if (idx < 8) {
+        return {
+          key: id,
+          run: makeRun({ id: `run-${idx + 1}`, roleSlug: 'perf', status: 'running' }),
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'perf',
+            agentId: 'codex',
+            status: 'running',
+            goal: `Running check #${idx + 1}`,
+            specialistRunId: `run-${idx + 1}`,
+            canSkip: false,
+          },
+        }
+      }
+      if (idx === 8) {
+        return {
+          key: id,
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'security',
+            agentId: 'claude',
+            status: 'declined',
+            goal: 'Already skipped check #9',
+            skipped: true,
+            canSkip: false,
+          },
+        }
+      }
+      return {
+        key: id,
+        member: {
+          delegationId: id,
+          ordinal: idx + 1,
+          roleSlug: 'reviewer',
+          agentId: 'agy',
+          status: 'queued_on_turn',
+          goal: `Queued check #${idx + 1}`,
+          canSkip: true,
+        },
+      }
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-12"
+          entries={entries}
+          onStopSpecialist={onStop}
+          onSkipQueuedDelegation={onSkipQueued}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).toContain('Parallel checks running (3/12 done)')
+    expect(container.textContent).toContain('6 running · 3 queued')
+    expect(container.querySelectorAll('[data-pact-fanout-stop]')).toHaveLength(6)
+    expect(container.querySelectorAll('[data-pact-fanout-skip]')).toHaveLength(3)
+    expect(container.textContent).toContain('Skipped before running')
+    expect(container.textContent).toContain('Queued to run when a slot opens')
+
+    const skipBtn = container.querySelector<HTMLButtonElement>('[data-pact-fanout-skip="del-10"]')
+    expect(skipBtn).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(skipBtn!)
+      await Promise.resolve()
+    })
+    expect(onSkipQueued).toHaveBeenCalledWith('del-10')
+    expect(now).toBeTruthy()
+  })
 })

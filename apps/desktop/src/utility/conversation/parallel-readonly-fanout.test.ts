@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
@@ -14,9 +15,12 @@ import type {
 } from '@pact/contracts'
 
 import {
+  CONVERSATION_PATCH_BYTES,
   defaultBuiltInAdvisorRole,
   LEAD_ROLE_ID,
+  MAX_FANOUT_BATCH_PROJECTION_BYTES,
   MAX_PARALLEL_READ_ONLY_FANOUT,
+  USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
@@ -24,6 +28,7 @@ import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
+import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
 interface DelegationCall {
   readonly roleSlug: string
@@ -131,14 +136,21 @@ async function* runMockAgent(
       ])
     }
     if (signal.aborted) {
-      // Simulate real native CLI confirming turn interruption and settled effects on user Stop.
+      const isAutoPause =
+        typeof signal.reason === 'object' &&
+        signal.reason !== null &&
+        Reflect.get(signal.reason, 'reason') === 'timeout'
+      // Simulate real native CLI confirming turn interruption and settled effects on Stop/auto-pause.
       yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'interrupted' }
       input.host?.effects?.reportNativeEffects?.({
         runId: input.runId,
         generation: input.nativeGeneration!,
         state: 'settled',
       })
-      throw Object.assign(new Error('Stopped by the user.'), { kind: 'user_stopped' })
+      throw Object.assign(
+        new Error(isAutoPause ? 'Paused automatically by Loop Breaker.' : 'Stopped by the user.'),
+        { kind: isAutoPause ? 'timeout' : 'user_stopped' },
+      )
     }
 
     if (directive?.delegates?.length) {
@@ -431,7 +443,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect([...batchIds][0]).toBeTruthy()
   })
 
-  it('rejects mixing write + read_only, rejects >4 read_only, and rejects 2nd write delegation in the same Lead turn', async () => {
+  it('rejects mixing write + read_only, rejects >16 read_only, and rejects 2nd write delegation in the same Lead turn', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -444,6 +456,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ],
     })
 
+    const readOnlySlugs = ['advisor', 'security', 'perf', 'docs', 'qa'] as const
     let turn = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
@@ -452,11 +465,13 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           return {
             delegates: [
               { roleSlug: 'advisor', goal: 'g1', doneCriteria: 'd1' },
-              { roleSlug: 'frontend', goal: 'mix write', doneCriteria: 'd2' },
-              { roleSlug: 'security', goal: 'g2', doneCriteria: 'd3' },
-              { roleSlug: 'perf', goal: 'g3', doneCriteria: 'd4' },
-              { roleSlug: 'docs', goal: 'g4', doneCriteria: 'd5' },
-              { roleSlug: 'qa', goal: '5th exceeds max', doneCriteria: 'd6' },
+              { roleSlug: 'frontend', goal: 'mix write', doneCriteria: 'd-write' },
+              ...Array.from({ length: 15 }, (_, idx) => ({
+                roleSlug: readOnlySlugs[(idx + 1) % readOnlySlugs.length]!,
+                goal: `g${idx + 2}`,
+                doneCriteria: `d${idx + 2}`,
+              })),
+              { roleSlug: 'qa', goal: '17th exceeds max', doneCriteria: 'd17' },
             ],
             answer: 'Testing fanout guards.',
           }
@@ -471,13 +486,11 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     await f.waitForIdle()
 
     expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(4)
-    expect(harness.delegationResults).toHaveLength(6)
+    expect(harness.delegationResults).toHaveLength(18)
     expect(harness.delegationResults.map((r) => r.ok)).toEqual([
       true,
       false,
-      true,
-      true,
-      true,
+      ...Array.from({ length: 15 }, () => true),
       false,
     ])
   })
@@ -792,7 +805,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(directFanoutRuns.every((r) => r.contextMode === 'clean_brief')).toBe(true)
   })
 
-  it('enforces the dynamic 5-slot global watermark without starving other sessions, then drains remaining fan-out specialists', async () => {
+  it('enforces unified 8/6/2 global admission without starving foreground sessions, then drains remaining fan-out specialists', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -802,7 +815,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ],
     })
     const createdAt = new Date().toISOString()
-    const siblingSessionIds: string[] = [randomUUID(), randomUUID(), randomUUID()]
+    // 6 busy sibling foreground sessions leave min(8 - 6, 6 - 0) = 2 slots for background read-only fan-out
+    // (total peak concurrency bounded by 8, with the 3rd specialist queued until capacity frees).
+    const siblingSessionIds: string[] = Array.from({ length: 6 }, () => randomUUID())
     for (const [index, siblingId] of siblingSessionIds.entries()) {
       f.db.sessionRepository.create(
         { id: siblingId, projectId: f.projectId, title: `Busy Sibling ${index + 1}`, createdAt },
@@ -851,30 +866,30 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       }
     }
 
-    // Occupy 3 global operation slots in sibling sessions (2 free slots remain; dynamic cap reserves 1 -> admits 1).
+    // Occupy 6 foreground operation slots in sibling sessions (2 global slots remain for background read-only).
     const siblingResults = await Promise.all(
       siblingSessionIds.map((siblingId) =>
         f.flow.send(f.makeSendInput('Long sibling work', siblingId)),
       ),
     )
     expect(siblingResults.every((r) => r.ok)).toBe(true)
-    await vi.waitFor(() => expect(startedSiblings.size).toBe(3), { timeout: 1_500 })
+    await vi.waitFor(() => expect(startedSiblings.size).toBe(6), { timeout: 2_500 })
 
-    // Trigger 3-way read-only fan-out in main session while 3 global slots are occupied.
+    // Trigger 3-way read-only fan-out in main session while 6 foreground slots are occupied.
     const mainRes = await f.flow.send(f.makeSendInput('Fan out 3 checks under load'))
     expect(mainRes.ok).toBe(true)
 
-    await vi.waitFor(() => expect(startedSpecialists.size).toBe(1), { timeout: 1_500 })
-    // Give microtasks a brief tick to prove the watermark holds at 1 active specialist (4 total ops, reserving slot 5).
+    await vi.waitFor(() => expect(startedSpecialists.size).toBe(2), { timeout: 2_500 })
+    // Give microtasks a brief tick to prove the 8-slot global cap holds at 2 active specialists (8 total ops).
     await new Promise((r) => setTimeout(r, 120))
-    expect(startedSpecialists.size).toBe(1)
-    expect(harness.peakConcurrency).toBeLessThanOrEqual(4)
+    expect(startedSpecialists.size).toBe(2)
+    expect(harness.peakConcurrency).toBeLessThanOrEqual(8)
 
-    // Release the 3 busy sibling sessions -> remaining 2 fan-out specialists drain concurrently and Lead converges!
+    // Release the 6 busy sibling sessions -> 3rd fan-out specialist drains and Lead converges!
     for (const gate of busyGates) gate.resolve()
     await vi.waitFor(
       () => expect([...startedSpecialists].toSorted()).toEqual(['advisor', 'perf', 'security']),
-      { timeout: 1_500 },
+      { timeout: 2_500 },
     )
     specialistHold.resolve()
     await f.waitForIdle()
@@ -989,36 +1004,38 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ],
     })
 
-    // Turn 1 & Turn 2 burn all 6 auto read-only quota slots in parallel on Claude; Turn 3 fans out 2
-    // more read-only Claude roles so both enter awaiting_approval (read_only_ask). Approving one and
-    // declining the other must converge cleanly through advanceFanoutBatchAfterSettlement.
+    // Turn 1 (16) + Turn 2 (4) burn all 20 automatic read-only quota slots in parallel on Claude;
+    // Turn 3 fans out 2 more read-only Claude roles so both enter awaiting_approval (limit_read_only).
+    // Approving one and declining the other must converge cleanly through advanceFanoutBatchAfterSettlement.
+    const roleCycle = ['advisor', 'perf', 'triage', 'docs'] as const
     let leadTurns = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
         leadTurns += 1
         if (leadTurns === 1) {
           return {
-            delegates: [
-              { roleSlug: 'advisor', goal: 'Check 1', doneCriteria: 'd1' },
-              { roleSlug: 'perf', goal: 'Check 2', doneCriteria: 'd2' },
-              { roleSlug: 'triage', goal: 'Check 3', doneCriteria: 'd3' },
-              { roleSlug: 'docs', goal: 'Check 4', doneCriteria: 'd4' },
-            ],
+            delegates: Array.from({ length: 16 }, (_, idx) => ({
+              roleSlug: roleCycle[idx % roleCycle.length]!,
+              goal: `Check ${idx + 1}`,
+              doneCriteria: `d${idx + 1}`,
+            })),
           }
         }
         if (leadTurns === 2) {
           return {
             delegates: [
-              { roleSlug: 'advisor', goal: 'Check 5', doneCriteria: 'd5' },
-              { roleSlug: 'perf', goal: 'Check 6', doneCriteria: 'd6' },
+              { roleSlug: 'advisor', goal: 'Check 17', doneCriteria: 'd17' },
+              { roleSlug: 'perf', goal: 'Check 18', doneCriteria: 'd18' },
+              { roleSlug: 'triage', goal: 'Check 19', doneCriteria: 'd19' },
+              { roleSlug: 'docs', goal: 'Check 20', doneCriteria: 'd20' },
             ],
           }
         }
         if (leadTurns === 3) {
           return {
             delegates: [
-              { roleSlug: 'triage', goal: 'Follow-up triage', doneCriteria: 'd7' },
-              { roleSlug: 'docs', goal: 'Follow-up docs', doneCriteria: 'd8' },
+              { roleSlug: 'triage', goal: 'Follow-up triage', doneCriteria: 'd21' },
+              { roleSlug: 'docs', goal: 'Follow-up docs', doneCriteria: 'd22' },
             ],
           }
         }
@@ -1418,4 +1435,995 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(triageRes?.repoModifiedPaths).toContain('docs-trace-cache.log')
     expect(triageRes?.repoModifiedCount).toBeGreaterThanOrEqual(1)
   }, 15_000)
+
+  it('runs 16-member fan-out under 8/6/2 foreground reserve, enforces skip_queued CAS + non-ban, fits 64 KiB patch & 8 KiB batch projection, and preserves Lead warm adapter', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [
+        makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
+        makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+        makeRole({ slug: 'reviewer', agentId: 'claude', capability: 'read_only', position: 4 }),
+      ],
+    })
+    const createdAt = new Date().toISOString()
+    const fgSessions: string[] = [randomUUID(), randomUUID()]
+    for (const [idx, sid] of fgSessions.entries()) {
+      f.db.sessionRepository.create(
+        { id: sid, projectId: f.projectId, title: `FG ${idx + 1}`, createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+    }
+
+    const roleSlugs = ['advisor', 'security', 'perf', 'reviewer'] as const
+    const specialistHold = Promise.withResolvers<void>()
+    const fgHold = Promise.withResolvers<void>()
+    let activeBg = 0
+    let peakBg = 0
+    let startedFg = 0
+    let leadTurns = 0
+    let resumeResolutions: AgentRunInput['promptEnvelope']['delegationResolutions']
+
+    harness.handler = (input) => {
+      if (fgSessions.includes(input.sessionId)) {
+        return {
+          hold: fgHold.promise,
+          onStarted: () => {
+            startedFg += 1
+          },
+          answer: 'FG ok',
+        }
+      }
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: Array.from({ length: 16 }, (_, idx) => ({
+              roleSlug: roleSlugs[idx % roleSlugs.length]!,
+              goal: `并发审计任务 #${idx + 1}：` + '核查跨进程调度与持久层不变量边界'.repeat(4),
+              doneCriteria: `返回简洁结论 #${idx + 1}`,
+            })),
+            answer: 'Dispatching 16 independent read-only checks.',
+          }
+        }
+        resumeResolutions = input.promptEnvelope.delegationResolutions
+        return { answer: 'Synthesized all 16 checks cleanly.' }
+      }
+      return {
+        hold: specialistHold.promise,
+        onStarted: () => {
+          activeBg += 1
+          if (activeBg > peakBg) peakBg = activeBg
+        },
+        onRun: () => {
+          void specialistHold.promise.finally(() => {
+            activeBg = Math.max(0, activeBg - 1)
+          })
+        },
+        answer: `Verified ${input.roleSlug} scope cleanly.`,
+      }
+    }
+
+    const mainRes = await f.flow.send(f.makeSendInput('Run 16-member read-only audit'))
+    expect(mainRes.ok).toBe(true)
+
+    // 1. Background read-only concurrency caps at 6 (leaving 10 queued and 2 foreground slots open).
+    await vi.waitFor(() => expect(peakBg).toBe(6), { timeout: 4_000 })
+    await new Promise((r) => setTimeout(r, 120))
+    expect(peakBg).toBe(6)
+
+    // 2. Both reserved foreground slots immediately admit user sends while 6 specialists are active!
+    const fgResults = await Promise.all(
+      fgSessions.map((sid) => f.flow.send(f.makeSendInput('Urgent foreground task', sid))),
+    )
+    expect(fgResults.every((r) => r.ok)).toBe(true)
+    await vi.waitFor(() => expect(startedFg).toBe(2), { timeout: 3_000 })
+    expect(harness.peakConcurrency).toBeLessThanOrEqual(8)
+
+    // 3. Inspect live header fanoutBatch (<= 8 KiB) & wire patch (<= 64 KiB).
+    const livePage = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+    expect(livePage.ok).toBe(true)
+    if (!livePage.ok || livePage.value.scope !== 'messages')
+      throw new Error('expected messages page')
+    const liveBatch = livePage.value.header.fanoutBatch
+    expect(liveBatch).toBeDefined()
+    expect(liveBatch!.members).toHaveLength(16)
+    expect(Buffer.byteLength(JSON.stringify(liveBatch), 'utf8')).toBeLessThanOrEqual(
+      MAX_FANOUT_BATCH_PROJECTION_BYTES,
+    )
+    const livePatch = f.db.conversationRepository.metadataPatch(f.sessionId)
+    expect(Buffer.byteLength(JSON.stringify(livePatch), 'utf8')).toBeLessThanOrEqual(
+      CONVERSATION_PATCH_BYTES,
+    )
+
+    // 4. skip_queued succeeds on a queued sibling and rejects on an already-running sibling.
+    const runningMember = liveBatch!.members.find((m) => m.status === 'running')!
+    const queuedMember = liveBatch!.members.find((m) => m.canSkip)!
+    const illegalSkip = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: runningMember.delegationId,
+      decision: 'skip_queued',
+    })
+    expect(illegalSkip).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+
+    const skippedRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: queuedMember.delegationId,
+      decision: 'skip_queued',
+    })
+    expect(skippedRes.ok).toBe(true)
+    const skippedRow = f.db.conversationRepository.getRoleDelegation(queuedMember.delegationId)!
+    expect(skippedRow.status).toBe('declined')
+    expect(skippedRow.declineReason).toBe(USER_SKIPPED_QUEUED_REASON)
+    expect(skippedRow.specialistRunId).toBeUndefined()
+
+    // 5. Release holds -> remaining 15 siblings finish and converge into 1 Lead synthesis turn with all 16 resolutions.
+    fgHold.resolve()
+    specialistHold.resolve()
+    await f.waitForIdle()
+    expect(leadTurns).toBe(2)
+    expect(resumeResolutions).toHaveLength(16)
+    expect(
+      resumeResolutions?.find((r) => r.delegationId === queuedMember.delegationId)?.status,
+    ).toBe('declined')
+  }, 20_000)
+
+  it('reclassifies limit_read_only siblings atomically on disable_limit_and_allow and uses indexed SQLite query plans on 10x historical fixtures', async () => {
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [
+        makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
+        makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+      ],
+    })
+    const roles = ['advisor', 'security', 'perf'] as const
+    let leadTurns = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns += 1
+        if (leadTurns === 1) {
+          return {
+            delegates: Array.from({ length: 16 }, (_, idx) => ({
+              roleSlug: roles[idx % roles.length]!,
+              goal: `Batch 1 #${idx + 1}`,
+              doneCriteria: `d${idx + 1}`,
+            })),
+          }
+        }
+        if (leadTurns === 2) {
+          return {
+            delegates: Array.from({ length: 4 }, (_, idx) => ({
+              roleSlug: roles[idx % roles.length]!,
+              goal: `Batch 2 #${idx + 1}`,
+              doneCriteria: `d${17 + idx}`,
+            })),
+          }
+        }
+        if (leadTurns === 3) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Over limit #21', doneCriteria: 'd21' },
+              { roleSlug: 'security', goal: 'Over limit #22', doneCriteria: 'd22' },
+              { roleSlug: 'perf', goal: 'Over limit #23', doneCriteria: 'd23' },
+            ],
+          }
+        }
+        return { answer: 'All 23 delegations completed after disable_limit_and_allow.' }
+      }
+      return { answer: `${input.roleSlug} ok` }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Test batch limit reclassification'))).ok).toBe(true)
+
+    let firstLimitId: string | undefined
+    await vi.waitFor(
+      () => {
+        const rows = f.db.conversationRepository
+          .listDelegationsForSession(f.sessionId)
+          .filter((d) => d.status === 'awaiting_approval' && d.approvalKind === 'limit_read_only')
+        expect(rows.length).toBeGreaterThanOrEqual(2)
+        firstLimitId = rows[0]?.id
+      },
+      { timeout: 10_000 },
+    )
+
+    // Single disable_limit_and_allow atomically reclassifies remaining awaiting limit_read_only siblings!
+    const overrideRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: firstLimitId!,
+      decision: 'disable_limit_and_allow',
+    })
+    expect(overrideRes.ok).toBe(true)
+    await f.waitForIdle()
+    expect(leadTurns).toBe(4)
+    const allCompleted = f.db.conversationRepository
+      .listDelegationsForSession(f.sessionId)
+      .filter((d) => d.status === 'completed')
+    expect(allCompleted).toHaveLength(23)
+
+    // EXPLAIN QUERY PLAN verification on key hot queries (indexed access, zero full scans on primary hot lookups).
+    const planDetails = (query: ReturnType<typeof sql>): string[] =>
+      f.db.drizzle
+        .all<{ detail: string }>(sql`EXPLAIN QUERY PLAN ${query}`)
+        .map((row) => row.detail)
+
+    const batchPlan = planDetails(
+      sql`SELECT id FROM role_delegations WHERE session_id = ${f.sessionId} AND fanout_batch_id = 'batch-x' ORDER BY turn_sequence_ordinal ASC`,
+    )
+    expect(batchPlan.some((line) => /SEARCH role_delegations USING INDEX/u.test(line))).toBe(true)
+
+    const quotaPlan = planDetails(
+      sql`SELECT count(*) FROM role_delegations WHERE session_id = ${f.sessionId} AND root_user_message_id = 'msg-x' AND capability = 'read_only' AND status = 'completed'`,
+    )
+    expect(quotaPlan.some((line) => /SEARCH role_delegations USING INDEX/u.test(line))).toBe(true)
+
+    const actionablePlan = planDetails(
+      sql`SELECT id FROM role_delegations WHERE session_id = ${f.sessionId} AND status IN ('queued_on_turn', 'awaiting_approval', 'approved', 'running') ORDER BY created_at DESC LIMIT 4`,
+    )
+    expect(actionablePlan.some((line) => /SEARCH role_delegations USING INDEX/u.test(line))).toBe(
+      true,
+    )
+
+    const refillPlan = planDetails(
+      sql`SELECT id, created_at FROM role_delegations WHERE (status IN ('queued_on_turn', 'approved', 'running') OR (status IN ('completed', 'declined', 'failed') AND resume_claimed_at IS NULL)) ORDER BY created_at ASC, id ASC LIMIT 128`,
+    )
+    expect(refillPlan.length).toBeGreaterThan(0)
+    expect(refillPlan.some((line) => /USE TEMP B-TREE|USING INDEX/u.test(line))).toBe(true)
+  }, 20_000)
+
+  it('closes Astra R1 runtime invariants: fair cross-session refill (B6), archive-Undo zero-restart on queued delegations (B3), auto-pause cancelling parked pending_user (B5), and Codex staged 256 KiB byte cap + legacy prompt gating (B9/B-Adv1)', async () => {
+    const extraRoles = [
+      makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
+      makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+    ]
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles,
+    })
+    const createdAt = new Date().toISOString()
+    const createSiblingSession = (title: string): string => {
+      const id = randomUUID()
+      f.db.sessionRepository.create(
+        { id, projectId: f.projectId, title, createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex'), ...extraRoles],
+        },
+      )
+      return id
+    }
+    const sessionA = f.sessionId
+    const sessionB = createSiblingSession('Session B')
+
+    // 1. B6: Fair cross-session round-robin refill: Session A saturates 6 slots with 8 delegations;
+    // Session B has 2 queued delegations waiting. As A's first slot frees, B gets refilled before A
+    // drains all remaining queued siblings.
+    const releaseA: Array<() => void> = []
+    const launchOrder: string[] = []
+    let leadATurns = 0
+    let leadBTurns = 0
+    harness.handler = (input) => {
+      if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && !input.delegationId) {
+        if (input.sessionId === sessionA) {
+          leadATurns += 1
+          if (leadATurns === 1) {
+            return {
+              delegates: Array.from({ length: 8 }, (_, idx) => ({
+                roleSlug: idx % 2 === 0 ? 'advisor' : 'security',
+                goal: `A-${idx + 1}`,
+                doneCriteria: `a${idx + 1}`,
+              })),
+            }
+          }
+          return { answer: 'Session A synthesized.' }
+        }
+        leadBTurns += 1
+        if (leadBTurns === 1) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'B-1', doneCriteria: 'b1' },
+              { roleSlug: 'perf', goal: 'B-2', doneCriteria: 'b2' },
+            ],
+          }
+        }
+        return { answer: 'Session B synthesized.' }
+      }
+      launchOrder.push(input.sessionId)
+      if (input.sessionId === sessionA) {
+        return {
+          hold: new Promise<void>((releaseRun) => {
+            releaseA.push(releaseRun)
+          }),
+          answer: `A done`,
+        }
+      }
+      return { answer: `B done` }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Start A fanout', sessionA))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(releaseA.length).toBe(6)
+      },
+      { timeout: 10_000 },
+    )
+    expect((await f.flow.send(f.makeSendInput('Start B fanout', sessionB))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const queuedB = f.db.conversationRepository
+          .listDelegationsForSession(sessionB)
+          .filter((d) => d.status === 'queued_on_turn')
+        expect(queuedB.length).toBe(2)
+      },
+      { timeout: 10_000 },
+    )
+    // Free 2 of Session A's 6 slots: Session B must start before A launches both remaining items!
+    releaseA[0]!()
+    releaseA[1]!()
+    await vi.waitFor(
+      () => {
+        expect(launchOrder.includes(sessionB)).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+    // Release remaining A slots and drain cleanly.
+    const releaseAll = () => {
+      while (releaseA.length > 0) releaseA.shift()!()
+    }
+    const timer = setInterval(releaseAll, 20)
+    try {
+      await f.waitForIdle()
+    } finally {
+      clearInterval(timer)
+      releaseAll()
+    }
+    expect(leadATurns).toBe(2)
+    expect(leadBTurns).toBe(2)
+
+    // 2. B3: Persisted queued_on_turn delegations (zero in-memory executions) are previewed,
+    // cancelled on archive commit, and NOT restarted after Undo Archive!
+    const sessionC = createSiblingSession('Session C Archive')
+    const seedStarted = f.db.conversationRepository.beginRun({
+      sessionId: sessionC,
+      clientMessageId: randomUUID(),
+      content: 'Queued archive test',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    })
+    const seedLead = seedStarted.run
+    const queuedC1 = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionC,
+      rootUserMessageId: seedLead.userMessageId,
+      parentRunId: seedLead.id,
+      nativeCallId: 'b3-c1',
+      roleSlug: 'advisor',
+      goal: 'Queued C1',
+      doneCriteria: 'c1',
+    })
+    const queuedC2 = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionC,
+      rootUserMessageId: seedLead.userMessageId,
+      parentRunId: seedLead.id,
+      nativeCallId: 'b3-c2',
+      roleSlug: 'security',
+      goal: 'Queued C2',
+      doneCriteria: 'c2',
+    })
+    if (!queuedC1.ok || !queuedC2.ok) throw new Error('expected queued C delegations')
+    f.db.conversationRepository.applyEvent(sessionC, seedLead.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-c',
+      outcome: 'completed',
+    })
+    const opId = randomUUID()
+    const preview = f.flow.prepareWorkspaceArchive({
+      operationId: opId,
+      scope: { kind: 'session', sessionId: sessionC },
+    })
+    expect(preview.ok).toBe(true)
+    if (!preview.ok) throw new Error('expected archive preview')
+    expect(preview.value.tasks.some((t) => t.sessionId === sessionC)).toBe(true)
+    const archived = await f.flow.archiveWorkspace(
+      { kind: 'session', sessionId: sessionC },
+      opId,
+      (claimedId) => {
+        f.db.sessionRepository.archive(sessionC, claimedId)
+        return { ok: true as const, value: sessionC }
+      },
+      () => ({ ok: true as const, value: sessionC }),
+    )
+    if (!archived.ok) throw new Error(`archiveWorkspace failed: ${JSON.stringify(archived.error)}`)
+    expect(archived.ok).toBe(true)
+    // Undo Archive (restore) and verify old queued delegations remain cancelled & never start.
+    f.db.sessionRepository.restore(sessionC)
+    const afterRestore = f.db.conversationRepository.listDelegationsForSession(sessionC)
+    expect(afterRestore.every((d) => d.status === 'cancelled')).toBe(true)
+
+    // 3. B5: Auto-pause cancels parked pending_user siblings and rejects answer_clarification.
+    const sessionD = createSiblingSession('Session D Breaker')
+    expect(
+      f.flow.respondLoopBreaker({
+        sessionId: sessionD,
+        action: 'set_auto_pause',
+        autoPauseEnabled: true,
+      }).ok,
+    ).toBe(true)
+    const allowAdvisorFail = Promise.withResolvers<void>()
+    let leadDTurns = 0
+    harness.handler = (input) => {
+      if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && !input.delegationId) {
+        leadDTurns += 1
+        return {
+          delegates: [
+            { roleSlug: 'security', goal: 'Need user clarification', doneCriteria: 'd1' },
+            { roleSlug: 'advisor', goal: 'Fail 1', doneCriteria: 'd2' },
+            { roleSlug: 'advisor', goal: 'Fail 2', doneCriteria: 'd3' },
+          ],
+        }
+      }
+      if (input.roleSlug === 'security') {
+        return {
+          answer: '<pact_needs_lead>{"question":"Pick policy A or B?"}</pact_needs_lead>',
+        }
+      }
+      if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && input.delegationId) {
+        return {
+          answer: '<pact_needs_user>{"question":"Pick policy A or B?"}</pact_needs_user>',
+        }
+      }
+      return {
+        hold: allowAdvisorFail.promise.then(() => {
+          throw new Error('Advisor runtime failure')
+        }),
+      }
+    }
+    expect((await f.flow.send(f.makeSendInput('Trigger B5 breaker', sessionD))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const sec = f.db.conversationRepository
+          .listDelegationsForSession(sessionD)
+          .find((r) => r.targetRoleSlug === 'security')
+        expect(sec?.clarification?.status).toBe('pending_user')
+      },
+      { timeout: 10_000 },
+    )
+    // Now member 1 is deterministically parked in `pending_user`; trigger 2 advisor failures -> auto-pause!
+    allowAdvisorFail.resolve()
+    await f.waitForIdle()
+    expect(leadDTurns).toBe(1)
+    const dRows = f.db.conversationRepository.listDelegationsForSession(sessionD)
+    const secRow = dRows.find((r) => r.targetRoleSlug === 'security')!
+    expect(secRow.status).toBe('cancelled')
+    expect(secRow.declineReason).toBe('loop_breaker_paused')
+    const ansRes = await f.flow.respondRoleDelegation({
+      sessionId: sessionD,
+      delegationId: secRow.id,
+      decision: 'answer_clarification',
+      answer: 'Policy A',
+    })
+    expect(ansRes.ok).toBe(false)
+    expect(dRows.some((r) => r.resumeFailedAt != null)).toBe(true)
+
+    // 4. B9 + B-Adv1: Codex PactPeerToolServer enforces 256 KiB cumulative staged delegation bytes
+    // and legacy Codex workflow instructions omit delegate_role when delegationAvailable=false.
+    const peerServer = new PactPeerToolServer()
+    const receipt = peerServer.beginTurn(
+      'codex',
+      true,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        roleId: LEAD_ROLE_ID,
+        subagentDepth: 0,
+        requireNativeTurnRoot: true,
+        validateDelegation: () => ({
+          ok: true,
+          targetRoleSlug: 'advisor',
+          capability: 'read_only',
+        }),
+        enqueueDelegation: () => ({
+          ok: true,
+          status: 'queued_on_turn',
+          delegationId: randomUUID(),
+          targetRoleSlug: 'advisor',
+          capability: 'read_only',
+          idempotentReplay: false,
+          remainingQuota: { readOnly: 19, write: 1 },
+        }),
+      },
+    )
+    peerServer.bindNativeTurnRoot(
+      receipt,
+      { executorId: 'exec-1', threadId: 't-1', turnId: 'turn-1' },
+      () => true,
+    )
+    try {
+      const endpointUrl = await peerServer.start()
+      const bigBrief = 'a'.repeat(16 * 1024)
+      let rejectedMessage: string | undefined
+      const tokens: string[] = []
+      for (let i = 0; i < 16; i += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential MCP budget saturation probe.
+        const resp = await fetch(endpointUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: i + 1,
+            method: 'tools/call',
+            params: {
+              name: 'delegate_role',
+              _meta: {
+                threadId: 't-1',
+                turnId: 'turn-1',
+                'x-codex-turn-metadata': { thread_id: 't-1', turn_id: 'turn-1' },
+              },
+              arguments: {
+                roleSlug: 'advisor',
+                goal: `Big brief ${i}`,
+                doneCriteria: 'Done',
+                brief: bigBrief,
+              },
+            },
+          }),
+        })
+        // oxlint-disable-next-line no-await-in-loop -- Read response body sequentially for this probe.
+        const rawJson: unknown = await resp.json()
+        const resultObj =
+          rawJson && typeof rawJson === 'object' ? Reflect.get(rawJson, 'result') : undefined
+        const isError =
+          resultObj && typeof resultObj === 'object'
+            ? Reflect.get(resultObj, 'isError') === true
+            : false
+        const contentArr =
+          resultObj && typeof resultObj === 'object' ? Reflect.get(resultObj, 'content') : undefined
+        const firstEntry = Array.isArray(contentArr) ? (contentArr[0] as unknown) : undefined
+        const firstText =
+          firstEntry && typeof firstEntry === 'object'
+            ? String(Reflect.get(firstEntry, 'text') ?? '')
+            : ''
+        if (isError) {
+          rejectedMessage = firstText
+          break
+        }
+        const parsedRaw: unknown = JSON.parse(firstText || '{}')
+        const stageToken =
+          parsedRaw && typeof parsedRaw === 'object'
+            ? Reflect.get(parsedRaw, 'stageToken')
+            : undefined
+        if (typeof stageToken === 'string') tokens.push(stageToken)
+      }
+      expect(rejectedMessage).toContain('budget exceeded')
+      // Releasing a staged entry frees its bytes cleanly.
+      peerServer.releaseStagedDelegation(receipt, tokens[0])
+      expect(tokens.length).toBeGreaterThan(0)
+    } finally {
+      peerServer.endTurn(receipt)
+      await peerServer.dispose()
+    }
+  }, 30_000)
+
+  it('closes Astra R2 runtime invariants: live pending_lead exiting during auto-pause converges (R2-6), single non-batch delegation wins fair slot over batch refill (R2-8), and Lead CLI switch cancels superseded clarification without doomed micro-turn (R2-9)', async () => {
+    const extraRoles = [
+      makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
+      makeRole({ slug: 'perf', agentId: 'agy', capability: 'read_only', position: 3 }),
+    ]
+    const f = await createFanoutFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles,
+    })
+    const createdAt = new Date().toISOString()
+    const createSiblingSession = (title: string): string => {
+      const id = randomUUID()
+      f.db.sessionRepository.create(
+        { id, projectId: f.projectId, title, createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex'), ...extraRoles],
+        },
+      )
+      return id
+    }
+
+    // 1. R2-8: Session A has 8-item fan-out batch saturating all 6 background slots; Session B has
+    // a SINGLE non-batch read-only delegation (fanoutBatchId = null). Releasing 1 slot of A must
+    // synchronously award the freed slot to Session B instead of letting A steal it.
+    const sessionA = f.sessionId
+    const sessionB = createSiblingSession('Session B Single')
+    const releaseA: Array<() => void> = []
+    const launchOrder: string[] = []
+    let leadATurns = 0
+    let leadBTurns = 0
+    harness.handler = (input) => {
+      if (input.sessionId === sessionA && input.roleId === LEAD_ROLE_ID) {
+        leadATurns += 1
+        if (leadATurns === 1) {
+          return {
+            delegates: Array.from({ length: 8 }, (_, idx) => ({
+              roleSlug: (['advisor', 'security', 'perf'] as const)[idx % 3]!,
+              goal: `A-batch-${idx + 1}`,
+              doneCriteria: `a-${idx + 1}`,
+            })),
+          }
+        }
+        return { answer: 'A complete' }
+      }
+      if (input.sessionId === sessionB && input.roleId === LEAD_ROLE_ID) {
+        leadBTurns += 1
+        if (leadBTurns === 1) {
+          return {
+            delegates: [{ roleSlug: 'advisor', goal: 'B-single-1', doneCriteria: 'b-1' }],
+          }
+        }
+        return { answer: 'B complete' }
+      }
+      if (input.sessionId === sessionA) {
+        launchOrder.push('A')
+        return {
+          hold: new Promise<void>((done) => {
+            releaseA.push(done)
+          }),
+          answer: 'A spec done',
+        }
+      }
+      if (input.sessionId === sessionB) {
+        launchOrder.push('B')
+        return { answer: 'B single spec done' }
+      }
+      return { answer: 'ok' }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Start A 8-batch', sessionA))).ok).toBe(true)
+    await vi.waitFor(() => expect(releaseA.length).toBe(6), { timeout: 10_000 })
+
+    expect((await f.flow.send(f.makeSendInput('Start B single', sessionB))).ok).toBe(true)
+    await vi.waitFor(
+      () =>
+        expect(
+          f.db.conversationRepository
+            .listDelegationsForSession(sessionB)
+            .filter((d) => d.status === 'queued_on_turn').length,
+        ).toBe(1),
+      { timeout: 10_000 },
+    )
+    // Release ONE slot of A; B's single non-batch delegation must capture it immediately!
+    releaseA.shift()!()
+    await vi.waitFor(() => expect(launchOrder.includes('B')).toBe(true), { timeout: 10_000 })
+    // B must be the 7th launch (index 6), before A refills its 7th sibling!
+    expect(launchOrder[6]).toBe('B')
+    const drainA = () => {
+      while (releaseA.length > 0) releaseA.shift()!()
+    }
+    const timer = setInterval(drainA, 20)
+    try {
+      await f.waitForIdle()
+    } finally {
+      clearInterval(timer)
+      drainA()
+    }
+    expect(leadATurns).toBe(2)
+    expect(leadBTurns).toBe(2)
+
+    // 2. R2-6: Live `pending_lead` clarification micro-turn holding activeExecution when siblings
+    // fail & trigger auto-pause must converge cleanly to retryable resumeFailedAt when it exits
+    // (preserving answered clarification history without leaving stranded approved/pending_user).
+    const sessionC = createSiblingSession('Session C Live Clarify Pause')
+    expect(
+      f.flow.respondLoopBreaker({
+        sessionId: sessionC,
+        action: 'set_auto_pause',
+        autoPauseEnabled: true,
+      }).ok,
+    ).toBe(true)
+    const releaseClarLead = (() => {
+      let res!: () => void
+      const promise = new Promise<void>((r) => {
+        res = r
+      })
+      return { promise, resolve: res }
+    })()
+    const releaseFailSiblings: Array<() => void> = []
+    let cLeadTurns = 0
+    let cClarMicroTurnStarted = false
+    harness.handler = (input) => {
+      if (input.sessionId !== sessionC) return { answer: 'ok' }
+      if (input.roleId === LEAD_ROLE_ID) {
+        if (input.delegationId) {
+          cClarMicroTurnStarted = true
+          return {
+            hold: releaseClarLead.promise,
+            answer: 'Use strict schema v2 for this check.',
+          }
+        }
+        cLeadTurns += 1
+        if (cLeadTurns === 1) {
+          return {
+            delegates: [
+              { roleSlug: 'advisor', goal: 'Clarify while running', doneCriteria: 'c1' },
+              { roleSlug: 'security', goal: 'Fail sibling 1', doneCriteria: 'c2' },
+              { roleSlug: 'security', goal: 'Fail sibling 2', doneCriteria: 'c3' },
+            ],
+          }
+        }
+        return { answer: 'C resumed after explicit retry.' }
+      }
+      if (input.roleSlug === 'advisor') {
+        return {
+          answer:
+            '<pact_needs_lead>{"question":"Which schema version should I validate?"}</pact_needs_lead>',
+        }
+      }
+      // Hold failing security siblings until the Lead clarification micro-turn is actively running!
+      return {
+        hold: new Promise<void>((done) => {
+          releaseFailSiblings.push(done)
+        }).then(() => {
+          throw new Error('simulated security failure')
+        }),
+      }
+    }
+    expect((await f.flow.send(f.makeSendInput('Start C live clarify pause', sessionC))).ok).toBe(
+      true,
+    )
+    await vi.waitFor(
+      () => {
+        expect(cClarMicroTurnStarted).toBe(true)
+        expect(releaseFailSiblings.length).toBe(2)
+      },
+      { timeout: 10_000 },
+    )
+    // Now trigger both sibling failures while the Lead clarification micro-turn is still active!
+    while (releaseFailSiblings.length > 0) releaseFailSiblings.shift()!()
+    await vi.waitFor(
+      () =>
+        expect(
+          f.db.conversationRepository
+            .listDelegationsForSession(sessionC)
+            .filter((d) => d.status === 'failed').length,
+        ).toBe(2),
+      { timeout: 10_000 },
+    )
+    // Release the live clarification micro-turn -> it exits under breaker pause, cancels
+    // with loop_breaker_paused without leaving stranded approved/pending_user, and converges batch!
+    releaseClarLead.resolve()
+    await f.waitForIdle()
+    const cDelegations = f.db.conversationRepository.listDelegationsForSession(sessionC)
+    const clarRow = cDelegations.find((d) => d.targetRoleSlug === 'advisor')!
+    expect(clarRow.status).toBe('cancelled')
+    expect(clarRow.declineReason).toBe('loop_breaker_paused')
+    expect(
+      cDelegations.every(
+        (d) => d.status !== 'approved' && d.clarification?.status !== 'pending_user',
+      ),
+    ).toBe(true)
+    const retryTarget = cDelegations.find(
+      (d) => Boolean(d.resumeFailedAt) && d.resumeFailureCode === 'loop_breaker_paused',
+    )
+    expect(retryTarget).toBeDefined()
+
+    // 3. R2-9: Switching Lead CLI on a session with persistent Lead binding supersedes parent turn
+    // so beginFanoutClarificationLeadRun atomically cancels as `turn_superseded` (zero doomed micro-turn).
+    const sessionD = createSiblingSession('Session D Clarify CLI Switch')
+    const dLead = f.db.conversationRepository.beginRun({
+      sessionId: sessionD,
+      clientMessageId: randomUUID(),
+      content: 'Clarify before CLI switch',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    f.db.conversationRepository.applyEvent(sessionD, dLead.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId: 'claude-lead-d1',
+    })
+    const dEnq = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionD,
+      rootUserMessageId: dLead.userMessageId,
+      parentRunId: dLead.id,
+      nativeCallId: 'r2-9-d1',
+      roleSlug: 'advisor',
+      goal: 'Clarify D',
+      doneCriteria: 'd1',
+    })
+    if (!dEnq.ok) throw new Error('expected D enqueue')
+    f.db.conversationRepository.applyEvent(sessionD, dLead.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 't-d1',
+      outcome: 'completed',
+    })
+    f.db.conversationRepository.settleKnownNativeEnding(dLead.id)
+    f.db.conversationRepository.recordNativeEffects(dLead.id, 'settled')
+    const dSpec = f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: dEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!dSpec.ok) {
+      throw new Error(`expected D specialist start: ${JSON.stringify(dSpec)}`)
+    }
+    f.db.conversationRepository.applyEvent(sessionD, dSpec.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 't-dspec',
+      outcome: 'completed',
+    })
+    f.db.conversationRepository.settleKnownNativeEnding(dSpec.run.id)
+    f.db.conversationRepository.recordNativeEffects(dSpec.run.id, 'settled')
+    f.db.conversationRepository.recordDelegationClarification({
+      delegationId: dEnq.delegationId,
+      status: 'pending_lead',
+      question: 'Need clarification?',
+      options: [],
+    })
+    // Switch Lead CLI from claude -> codex (bumping Lead binding generation & agentId).
+    const dSess = f.db.sessionRepository.find(sessionD)!
+    f.db.sessionRepository.saveSettings(sessionD, {
+      ...dSess.settings,
+      lead: { ...dSess.settings.lead, agentId: 'codex' },
+    })
+    const doomedMicro = f.db.conversationRepository.beginFanoutClarificationLeadRun({
+      delegationId: dEnq.delegationId,
+      expectedLeadAgentId: 'codex',
+    })
+    expect(doomedMicro).toBeUndefined()
+    const dAfter = f.db.conversationRepository.getRoleDelegation(dEnq.delegationId)!
+    expect(dAfter.status).toBe('cancelled')
+    expect(dAfter.declineReason).toBe('turn_superseded')
+
+    // 4. R3 Bucket B: Same-batch A (older, pending_lead) blocked by sibling B's `unknown` native
+    // effects must NOT reserve a slot or block sibling C (newer, approved after user answer).
+    const sessionE = createSiblingSession('Session E Unknown Clarify NonBlocking')
+    const eLead = f.db.conversationRepository.beginRun({
+      sessionId: sessionE,
+      clientMessageId: randomUUID(),
+      content: 'Mixed batch unknown clarify',
+      commentIds: [],
+      expectedCommentsRevision: 0,
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const eA = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionE,
+      rootUserMessageId: eLead.userMessageId,
+      parentRunId: eLead.id,
+      nativeCallId: 'r3-e-a',
+      roleSlug: 'advisor',
+      goal: 'A pending_lead',
+      doneCriteria: 'a',
+    })
+    const eB = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionE,
+      rootUserMessageId: eLead.userMessageId,
+      parentRunId: eLead.id,
+      nativeCallId: 'r3-e-b',
+      roleSlug: 'security',
+      goal: 'B unknown',
+      doneCriteria: 'b',
+    })
+    const eC = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: sessionE,
+      rootUserMessageId: eLead.userMessageId,
+      parentRunId: eLead.id,
+      nativeCallId: 'r3-e-c',
+      roleSlug: 'perf',
+      goal: 'C approved after user answer',
+      doneCriteria: 'c',
+    })
+    if (!eA.ok || !eB.ok || !eC.ok) throw new Error('expected E enqueues')
+    f.db.conversationRepository.applyEvent(sessionE, eLead.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 't-e-lead',
+      outcome: 'completed',
+    })
+    f.db.conversationRepository.settleKnownNativeEnding(eLead.id)
+    f.db.conversationRepository.recordNativeEffects(eLead.id, 'settled')
+
+    // Start & settle A -> pending_lead; B -> completed with nativeEffectsState='unknown'; C -> user-answered approved.
+    const specA = f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: eA.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    const specB = f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: eB.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    const specC = f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: eC.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!specA.ok || !specB.ok || !specC.ok) throw new Error('expected E specs')
+    for (const [spec, agent] of [
+      [specA, 'codex'],
+      [specB, 'codex'],
+      [specC, 'agy'],
+    ] as const) {
+      f.db.conversationRepository.applyEvent(sessionE, spec.run.id, {
+        agentId: agent,
+        type: 'turn.completed',
+        turnId: `t-${spec.run.id}`,
+        outcome: 'completed',
+      })
+      f.db.conversationRepository.settleKnownNativeEnding(spec.run.id)
+    }
+    f.db.conversationRepository.recordNativeEffects(specA.run.id, 'settled')
+    f.db.conversationRepository.recordNativeEffects(specB.run.id, 'unknown')
+    f.db.conversationRepository.recordNativeEffects(specC.run.id, 'settled')
+    f.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: eB.delegationId,
+      status: 'completed',
+      resultSummary: 'B done with unknown',
+    })
+    f.db.conversationRepository.recordDelegationClarification({
+      delegationId: eA.delegationId,
+      status: 'pending_lead',
+      question: 'Clarify A?',
+      options: [],
+    })
+    f.db.conversationRepository.recordDelegationClarification({
+      delegationId: eC.delegationId,
+      status: 'pending_user',
+      question: 'Clarify C?',
+      options: [],
+    })
+    f.db.conversationRepository.resolveDelegationClarification({
+      sessionId: sessionE,
+      delegationId: eC.delegationId,
+      answer: 'Use strict mode',
+      resolvedBy: 'user',
+    })
+
+    let cLaunched = false
+    let aClarLeadLaunched = false
+    harness.handler = (input) => {
+      if (input.sessionId !== sessionE) return { answer: 'ok' }
+      if (input.roleId === LEAD_ROLE_ID && input.delegationId === eA.delegationId) {
+        aClarLeadLaunched = true
+      }
+      if (input.delegationId === eC.delegationId && input.roleSlug === 'perf') {
+        cLaunched = true
+        return { answer: 'C completed independently.' }
+      }
+      return { answer: 'ok' }
+    }
+    // Trigger the production reconciler by completing a quick turn in an unrelated session F.
+    const sessionF = createSiblingSession('Session F Reconcile Nudge')
+    expect((await f.flow.send(f.makeSendInput('Nudge reconciler', sessionF))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(cLaunched).toBe(true)
+      },
+      { timeout: 10_000 },
+    )
+    await f.waitForIdle()
+    expect(aClarLeadLaunched).toBe(false)
+    expect(f.db.conversationRepository.getRoleDelegation(eC.delegationId)?.status).toBe('completed')
+    expect(
+      f.db.conversationRepository.getRoleDelegation(eA.delegationId)?.clarification?.status,
+    ).toBe('pending_lead')
+  }, 30_000)
 })

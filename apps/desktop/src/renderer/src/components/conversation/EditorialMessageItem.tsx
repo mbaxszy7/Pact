@@ -144,6 +144,7 @@ export interface EditorialMessageItemProps {
   liveStepByRunId?: ReadonlyMap<string, string> | undefined
   onSelectSpecialistRun?: ((runId: string) => void) | undefined
   onStopSpecialistRun?: ((runId: string) => Promise<boolean> | void) | undefined
+  onSkipQueuedDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   onFocusPendingForRun?: ((runId: string) => void) | undefined
   onRetryResumeDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   selectedLinkedActionId?: string | undefined
@@ -354,6 +355,7 @@ export function EditorialMessageItem({
   liveStepByRunId,
   onSelectSpecialistRun,
   onStopSpecialistRun,
+  onSkipQueuedDelegation,
   onFocusPendingForRun,
   onRetryResumeDelegation,
   selectedLinkedActionId,
@@ -438,6 +440,7 @@ export function EditorialMessageItem({
         disabled={disabled || recoveryLocked}
         onSelectSpecialist={onSelectSpecialistRun}
         onStopSpecialist={onStopSpecialistRun}
+        onSkipQueuedDelegation={onSkipQueuedDelegation}
         onFocusPendingForRun={onFocusPendingForRun}
         onRetryResume={onRetryResumeDelegation}
       />

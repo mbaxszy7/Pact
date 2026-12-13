@@ -249,10 +249,10 @@ const implementedRealTargets: Readonly<
       'real session permission executes its actual command and does not grant a new Session',
     ],
   ],
-  'real five active Sessions reject a sixth without accepting input': [
+  'real eight active Sessions reject a ninth without accepting input': [
     [
       'real-performance.spec.ts',
-      'real five active Sessions reject a sixth without accepting input',
+      'real eight active Sessions reject a ninth without accepting input',
     ],
   ],
   'real sequential Sessions bound Adapter retention': [
@@ -1063,6 +1063,68 @@ function journey(
           ],
         }
       : {}),
+    ...(file === 'agent-capacity.spec.ts' &&
+    title === 'five Sessions run while the sixth gets a warning and keeps its draft'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 76,
+              reason:
+                'High-concurrency 8/6/2 admission raises the global active Agent task cap from 5 to 8 while preserving strict rejection on the next request; assert 8 active executions.',
+              replacementAssertions: [
+                `expect.poll(async () => { const health = await window.evaluate(() => { const bridge: DesktopBridge = Reflect.get(globalThis, 'pact'); return bridge.getRuntimeHealth() }); return health.ok ? health.value.conversation?.activeExecutions : undefined }).toBe(8)`,
+              ],
+            },
+            {
+              originalLine: 90,
+              reason:
+                'High-concurrency 8/6/2 admission updates CAPACITY_NOTICE to "At most 8 Sessions can run Agents at once." while preserving the exact warning toast obligation on capacity rejection.',
+              replacementAssertions: [
+                `expect(window.locator('[data-pact-toast-tone="warning"]')).toContainText('At most 8 Sessions can run Agents at once.')`,
+              ],
+            },
+            {
+              originalLine: 93,
+              reason:
+                'The Composer uses contenteditable textContent and the rejected overflow request is now the ninth session; preserve exact unsent draft retention.',
+              replacementAssertions: [
+                `expect.poll(() => composer.textContent()).toBe('The ninth request stays here')`,
+              ],
+            },
+            {
+              originalLine: 102,
+              reason:
+                'High-concurrency 8/6/2 admission rejects the ninth session instead of the sixth; verify zero persisted messages on the rejected overflow session.',
+              replacementAssertions: [
+                `expect(ninthPage.ok && ninthPage.value.scope === 'messages' && ninthPage.value.messages.length).toBe(0)`,
+              ],
+            },
+            {
+              originalLine: 109,
+              reason:
+                'High-concurrency 8/6/2 admission holds 8 active executions and 8 adapter slots with 0 preparing after rejecting the ninth session.',
+              replacementAssertions: [
+                `expect(health.ok && health.value.conversation).toMatchObject({ activeExecutions: 8, preparingExecutions: 0, adapterSlots: 8 })`,
+              ],
+            },
+          ],
+        }
+      : {}),
+    ...(file === 'agent-capacity.spec.ts' &&
+    title === 'sequential Sessions keep at most five Adapter slots'
+      ? {
+          contractUpdates: [
+            {
+              originalLine: 156,
+              reason:
+                'High-concurrency 8/6/2 admission raises MAX_ADAPTER_SLOTS from 5 to 8; assert adapterSlots <= 8 across 12 sequential sessions so LRU eviction still runs.',
+              replacementAssertions: [
+                `expect(health.ok && (health.value.conversation?.adapterSlots ?? 0) <= 8).toBe(true)`,
+              ],
+            },
+          ],
+        }
+      : {}),
     classification,
     status: 'planned',
     targets,
@@ -1837,14 +1899,14 @@ export const e2eMigrationCases: readonly E2EMigrationCase[] = [
         54,
         119,
         'real',
-        'Five real tasks remain active; sixth warns, retains draft, persists no input and leaves active=5/preparing=0/slots=5.',
+        'Eight real tasks remain active; ninth warns, retains draft, persists no input and leaves active=8/preparing=0/slots=8. Revised from 5->8 in contractUpdates.',
       ],
     ],
     [
       'native',
-      'real five active Sessions reject a sixth without accepting input',
+      'real eight active Sessions reject a ninth without accepting input',
       [
-        'Hold five actual executions with an owned bounded transport/tool barrier; reject sixth before durable/native acceptance and release all resources.',
+        'Hold eight actual executions with an owned bounded transport/tool barrier; reject ninth before durable/native acceptance and release all resources.',
       ],
     ],
   ),
@@ -1857,14 +1919,14 @@ export const e2eMigrationCases: readonly E2EMigrationCase[] = [
         120,
         180,
         'real',
-        'Ten sequential actual tasks each settle to zero active executions and slots<=5 after every acquisition.',
+        'Twelve sequential actual tasks each settle to zero active executions and slots<=8 after every acquisition. Revised from 5->8 in contractUpdates.',
       ],
     ],
     [
       'native',
       'real sequential Sessions bound Adapter retention',
       [
-        'Run ten real Session contexts sequentially; measure slot high-water per acquisition and zero pending/active resources after settlement.',
+        'Run twelve real Session contexts sequentially; measure slot high-water (<=8) per acquisition and zero pending/active resources after settlement.',
       ],
     ],
   ),

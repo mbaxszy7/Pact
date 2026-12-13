@@ -5,7 +5,7 @@ export type NativeResultSchema<Value> = z.ZodType<Value>
 
 export const NATIVE_MENU_ITEMS = 5
 export const NATIVE_MENU_BYTES = 32 * 1024
-export const NATIVE_RECENT_CANDIDATES = 18
+export const NATIVE_RECENT_CANDIDATES = 21
 export const NATIVE_METADATA_TIMEOUT_MS = 5_000
 export const NATIVE_QUIT_PREPARATION_MS = 15_000
 

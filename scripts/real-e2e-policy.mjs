@@ -271,7 +271,7 @@ export const realCases = [
   },
   {
     path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real five active Sessions reject a sixth without accepting input',
+    title: 'real eight active Sessions reject a ninth without accepting input',
     tier: 'extended',
     scenario: 'performance',
   },

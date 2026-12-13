@@ -6,16 +6,19 @@ import {
   MessageSquare,
   RotateCcw,
   Square,
+  X,
 } from 'lucide-react'
 import { useEffect, useId, useState } from 'react'
 
 import {
   decodeDelegationResumeFailure,
   stripSpecialistOutcomeTag,
+  USER_SKIPPED_QUEUED_REASON,
   type AgentRun,
   type ConversationMessage,
   type DelegationOutcomeKind,
   type DelegationResumeFailureCode,
+  type FanoutMemberProjection,
   type RoleDelegationSummary,
   type RuntimeAgentId,
 } from '@pact/contracts'
@@ -25,9 +28,15 @@ import { agentName, speakerCrestClasses } from './conversation-view-helpers'
 import { formatCompactDuration } from './SessionUsageControl'
 
 export interface ParallelFanoutEntry {
-  readonly run: AgentRun
+  readonly key?: string | undefined
+  readonly run?: AgentRun | undefined
   readonly message?: ConversationMessage | undefined
   readonly delegation?: RoleDelegationSummary | undefined
+  readonly member?: FanoutMemberProjection | undefined
+}
+
+function resolveEntryKey(entry: ParallelFanoutEntry, fallbackIndex = 0): string {
+  return entry.key ?? entry.member?.delegationId ?? entry.run?.id ?? `entry-${fallbackIndex}`
 }
 
 export interface ParallelFanoutCardProps {
@@ -39,6 +48,7 @@ export interface ParallelFanoutCardProps {
   readonly disabled?: boolean | undefined
   readonly onSelectSpecialist?: ((runId: string) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
+  readonly onSkipQueuedDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   readonly onFocusPendingForRun?: ((runId: string) => void) | undefined
   readonly onRetryResume?: ((delegationId: string) => Promise<boolean> | void) | undefined
 }
@@ -198,27 +208,71 @@ export function DelegationResumeRecoveryBar({
 }
 
 function isEntryStoppable(entry: ParallelFanoutEntry): boolean {
-  return ACTIVE_RUN_STATUSES.has(entry.run.status)
+  return Boolean(entry.run && ACTIVE_RUN_STATUSES.has(entry.run.status))
+}
+
+function resolveClarificationStatus(
+  entry: ParallelFanoutEntry,
+): 'pending_lead' | 'pending_user' | 'answered' | undefined {
+  return entry.delegation?.clarification?.status ?? entry.member?.clarificationStatus
+}
+
+function isEntryRunning(entry: ParallelFanoutEntry): boolean {
+  if (entry.run && ACTIVE_RUN_STATUSES.has(entry.run.status)) return true
+  if (entry.member?.status === 'running' || entry.delegation?.status === 'running') return true
+  return resolveClarificationStatus(entry) === 'pending_lead'
+}
+
+function isEntryQueued(entry: ParallelFanoutEntry): boolean {
+  if (isEntryRunning(entry)) return false
+  if (entry.run) return false
+  const status = entry.member?.status ?? entry.delegation?.status
+  return status === 'queued_on_turn' || status === 'approved'
+}
+
+function isEntryAwaitingApproval(entry: ParallelFanoutEntry): boolean {
+  if (isEntryRunning(entry)) return false
+  const status = entry.member?.status ?? entry.delegation?.status
+  return status === 'awaiting_approval'
+}
+
+function isEntrySkipped(entry: ParallelFanoutEntry): boolean {
+  if (entry.member?.skipped) return true
+  return (
+    entry.delegation?.status === 'declined' &&
+    entry.delegation.declineReason === USER_SKIPPED_QUEUED_REASON
+  )
 }
 
 function isEntryActive(entry: ParallelFanoutEntry): boolean {
-  if (ACTIVE_RUN_STATUSES.has(entry.run.status)) return true
-  if (entry.delegation?.clarification?.status === 'pending_lead') return true
-  return entry.delegation?.status === 'approved' || entry.delegation?.status === 'queued_on_turn'
+  return (
+    isEntryRunning(entry) ||
+    isEntryQueued(entry) ||
+    isEntryAwaitingApproval(entry) ||
+    resolveClarificationStatus(entry) === 'pending_user'
+  )
 }
 
 function resolveRoleSlug(entry: ParallelFanoutEntry): string {
-  return entry.run.roleSlug ?? entry.delegation?.targetRoleSlug ?? entry.run.agentId
+  return (
+    entry.run?.roleSlug ??
+    entry.member?.roleSlug ??
+    entry.delegation?.targetRoleSlug ??
+    entry.run?.agentId ??
+    entry.member?.agentId ??
+    'specialist'
+  )
 }
 
 function resolveRoleLabel(entry: ParallelFanoutEntry): string {
-  const slug = entry.run.roleSlug ?? entry.delegation?.targetRoleSlug
+  const slug = entry.run?.roleSlug ?? entry.member?.roleSlug ?? entry.delegation?.targetRoleSlug
   if (slug) return `@${slug}`
-  return entry.run.roleDisplayName ?? agentName(entry.run.agentId)
+  if (entry.run?.roleDisplayName) return entry.run.roleDisplayName
+  return agentName(entry.run?.agentId ?? entry.member?.agentId ?? 'claude')
 }
 
 function resolveEntryGoal(entry: ParallelFanoutEntry, t: ReturnType<typeof useI18n>['t']): string {
-  const goal = entry.delegation?.goal?.trim()
+  const goal = entry.delegation?.goal?.trim() || entry.member?.goal?.trim()
   if (goal) return goal.length > 110 ? `${goal.slice(0, 109)}…` : goal
   return resolveEntryDetailLine(entry, undefined, t)
 }
@@ -232,8 +286,17 @@ function resolveEntryDetailLine(
     const q = entry.delegation.clarification.question.trim()
     return q.length > 110 ? `${q.slice(0, 109)}…` : q
   }
-  if (isEntryActive(entry)) {
-    const step = liveStep?.trim() || entry.run.steerSummary?.workLogSummary?.latestTitle?.trim()
+  if (isEntrySkipped(entry)) {
+    return t('conversation.fanout.default_skipped_summary')
+  }
+  if (isEntryQueued(entry)) {
+    return t('conversation.fanout.default_queued_summary')
+  }
+  if (isEntryAwaitingApproval(entry)) {
+    return t('conversation.fanout.status.needs_approval')
+  }
+  if (isEntryRunning(entry)) {
+    const step = liveStep?.trim() || entry.run?.steerSummary?.workLogSummary?.latestTitle?.trim()
     if (step) return step.length > 110 ? `${step.slice(0, 109)}…` : step
     return t('conversation.fanout.default_running_summary')
   }
@@ -248,21 +311,28 @@ function resolveEntryDetailLine(
       return firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine
     }
   }
-  if (entry.run.status === 'completed') return t('conversation.fanout.default_done_summary')
-  if (entry.run.status === 'interrupted' && entry.run.failureKind === 'user_stopped') {
+  if (entry.run?.status === 'completed' || entry.member?.status === 'completed') {
+    return t('conversation.fanout.default_done_summary')
+  }
+  if (
+    (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') ||
+    entry.member?.status === 'cancelled' ||
+    entry.member?.status === 'declined'
+  ) {
     return t('conversation.fanout.default_stopped_summary')
   }
-  return entry.run.failureMessage?.trim() || t('conversation.fanout.default_failed_summary')
+  return entry.run?.failureMessage?.trim() || t('conversation.fanout.default_failed_summary')
 }
 
 function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string {
+  if (!entry.run) return ''
   const recordedDuration = entry.run.usage?.durationMs
   if (typeof recordedDuration === 'number' && recordedDuration > 0) {
     return formatCompactDuration(recordedDuration) ?? ''
   }
   const createdMs = Date.parse(entry.run.createdAt)
   if (!Number.isFinite(createdMs)) return ''
-  const endMs = isEntryActive(entry) ? nowMs : Date.parse(entry.run.updatedAt)
+  const endMs = isEntryRunning(entry) ? nowMs : Date.parse(entry.run.updatedAt)
   const delta = Math.max(0, (Number.isFinite(endMs) ? endMs : nowMs) - createdMs)
   return formatCompactDuration(delta) ?? ''
 }
@@ -285,7 +355,7 @@ function statusBadgeMeta(
       actionable: 'approval',
     }
   }
-  if (entry.delegation?.clarification?.status === 'pending_user') {
+  if (resolveClarificationStatus(entry) === 'pending_user') {
     return {
       label: t('conversation.fanout.status.needs_decision'),
       className:
@@ -293,16 +363,39 @@ function statusBadgeMeta(
       actionable: 'decision',
     }
   }
-  if (isEntryActive(entry)) {
+  if (isEntryAwaitingApproval(entry)) {
+    return {
+      label: t('conversation.fanout.status.needs_approval'),
+      className:
+        'border border-status-warning/40 bg-status-warning-muted text-status-warning-foreground',
+    }
+  }
+  if (isEntryRunning(entry)) {
     return {
       label: t('conversation.fanout.status.running'),
       className: 'bg-status-info-muted text-status-info-foreground',
     }
   }
-  if (entry.run.status === 'completed') {
-    return outcomeBadgeMeta(entry.delegation?.outcomeKind, t)
+  if (isEntryQueued(entry)) {
+    return {
+      label: t('conversation.fanout.status.queued'),
+      className: 'bg-surface-muted text-secondary',
+    }
   }
-  if (entry.run.status === 'interrupted' && entry.run.failureKind === 'user_stopped') {
+  if (isEntrySkipped(entry)) {
+    return {
+      label: t('conversation.fanout.status.skipped'),
+      className: 'bg-surface-muted text-secondary',
+    }
+  }
+  if (entry.run?.status === 'completed' || entry.member?.status === 'completed') {
+    return outcomeBadgeMeta(entry.delegation?.outcomeKind ?? entry.member?.outcomeKind, t)
+  }
+  if (
+    (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') ||
+    entry.member?.status === 'cancelled' ||
+    entry.member?.status === 'declined'
+  ) {
     return {
       label: t('conversation.fanout.status.stopped'),
       className: 'bg-surface-muted text-secondary',
@@ -323,6 +416,7 @@ export function ParallelFanoutCard({
   disabled = false,
   onSelectSpecialist,
   onStopSpecialist,
+  onSkipQueuedDelegation,
   onFocusPendingForRun,
   onRetryResume,
 }: ParallelFanoutCardProps): React.JSX.Element {
@@ -331,13 +425,16 @@ export function ParallelFanoutCard({
   const qaId = useId()
 
   const totalCount = entries.length
-  const runningCount = entries.filter(isEntryActive).length
-  const settledCount = totalCount - runningCount
-  const allSettled = runningCount === 0
+  const runningCount = entries.filter(isEntryRunning).length
+  const queuedCount = entries.filter(isEntryQueued).length
+  const activeCount = entries.filter(isEntryActive).length
+  const settledCount = totalCount - activeCount
+  const allSettled = activeCount === 0
   const hasPendingAttention = entries.some(
     (entry) =>
-      pendingApprovalRunIds?.has(entry.run.id) ||
-      entry.delegation?.clarification?.status === 'pending_user',
+      (entry.run && pendingApprovalRunIds?.has(entry.run.id)) ||
+      isEntryAwaitingApproval(entry) ||
+      resolveClarificationStatus(entry) === 'pending_user',
   )
   const retryableDelegation = entries.find(
     (entry) => entry.delegation?.resumeFailedAt && !entry.delegation.resumeLeadRunId,
@@ -356,6 +453,7 @@ export function ParallelFanoutCard({
     userExpandedOverride ?? (!allSettled || hasPendingAttention || Boolean(retryableDelegation))
   const [qaExpanded, setQaExpanded] = useState(false)
   const [stoppingRunIds, setStoppingRunIds] = useState<ReadonlySet<string>>(new Set())
+  const [skippingDelegationIds, setSkippingDelegationIds] = useState<ReadonlySet<string>>(new Set())
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -400,6 +498,19 @@ export function ParallelFanoutCard({
     })
   }
 
+  const handleSkipQueued = (delegationId: string): void => {
+    if (!onSkipQueuedDelegation || disabled || skippingDelegationIds.has(delegationId)) return
+    setSkippingDelegationIds((prev) => new Set(prev).add(delegationId))
+    void Promise.resolve(onSkipQueuedDelegation(delegationId)).finally(() => {
+      setSkippingDelegationIds((prev) => {
+        if (!prev.has(delegationId)) return prev
+        const next = new Set(prev)
+        next.delete(delegationId)
+        return next
+      })
+    })
+  }
+
   return (
     <section
       aria-label={t('conversation.fanout.card_aria')}
@@ -432,6 +543,14 @@ export function ParallelFanoutCard({
               ? t('conversation.fanout.done_title', { total: totalCount })
               : t('conversation.fanout.running_title', { done: settledCount, total: totalCount })}
           </span>
+          {!allSettled && queuedCount > 0 ? (
+            <span className="hidden shrink-0 text-[11.5px] font-normal text-tertiary sm:inline tabular-nums">
+              {t('conversation.fanout.running_queued_meta', {
+                running: runningCount,
+                queued: queuedCount,
+              })}
+            </span>
+          ) : null}
           {!expanded ? (
             <span className="hidden truncate text-[11.5px] font-normal text-tertiary sm:inline">
               · {entries.map(resolveRoleLabel).join(' ')}
@@ -458,63 +577,99 @@ export function ParallelFanoutCard({
 
       {expanded ? (
         <div id={detailsId} className="border-t border-border/75">
-          <ul className="divide-y divide-border/60">
-            {entries.map((entry) => {
+          <ul
+            className={`divide-y divide-border/60 ${
+              entries.length > 6 ? 'max-h-[340px] overflow-y-auto' : ''
+            }`}
+          >
+            {entries.map((entry, entryIndex) => {
+              const entryKey = resolveEntryKey(entry, entryIndex)
+              const run = entry.run
               const stoppable = isEntryStoppable(entry)
+              const skippableDelegationId =
+                !run && entry.member?.canSkip ? entry.member.delegationId : undefined
+              const skipped = isEntrySkipped(entry)
               const slug = resolveRoleSlug(entry)
               const label = resolveRoleLabel(entry)
-              const hasPendingApproval = Boolean(pendingApprovalRunIds?.has(entry.run.id))
+              const hasPendingApproval = Boolean(run && pendingApprovalRunIds?.has(run.id))
               const goalLine = resolveEntryGoal(entry, t)
               const detailLine = resolveEntryDetailLine(
                 entry,
-                liveStepByRunId?.get(entry.run.id),
+                run ? liveStepByRunId?.get(run.id) : undefined,
                 t,
               )
               const showSecondLine = detailLine !== goalLine
               const duration = resolveDurationLabel(entry, nowMs)
               const badge = statusBadgeMeta(entry, hasPendingApproval, t)
-              const selected = selectedRunId === entry.run.id
-              const stoppingThis = stoppingRunIds.has(entry.run.id)
-              const agentId: RuntimeAgentId = entry.run.agentId
-              return (
-                <li
-                  key={entry.run.id}
-                  data-pact-fanout-row={entry.run.id}
-                  data-pact-fanout-role={slug}
-                  className={`flex items-center gap-2.5 px-3.5 py-2 transition-colors ${
-                    selected ? 'bg-accent-soft/45' : 'hover:bg-surface-muted/50'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectSpecialist?.(entry.run.id)}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-focus"
+              const selected = Boolean(run && selectedRunId === run.id)
+              const stoppingThis = Boolean(run && stoppingRunIds.has(run.id))
+              const skippingThis = Boolean(
+                skippableDelegationId && skippingDelegationIds.has(skippableDelegationId),
+              )
+              const agentId: RuntimeAgentId =
+                run?.agentId ?? entry.member?.agentId ?? entry.delegation?.targetAgentId ?? 'claude'
+              const rowContent = (
+                <>
+                  <span
+                    className={`inline-flex h-5 shrink-0 items-center gap-1.5 rounded-pill px-2 text-[11.5px] font-medium ${speakerCrestClasses(agentId)}`}
                   >
+                    <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                    <span>{label}</span>
+                  </span>
+                  <span className="min-w-0 flex-1">
                     <span
-                      className={`inline-flex h-5 shrink-0 items-center gap-1.5 rounded-pill px-2 text-[11.5px] font-medium ${speakerCrestClasses(agentId)}`}
+                      className={`block truncate text-caption ${
+                        skipped ? 'text-tertiary line-through' : 'text-primary'
+                      }`}
                     >
-                      <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-                      <span>{label}</span>
+                      {goalLine}
                     </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-caption text-primary">{goalLine}</span>
-                      {showSecondLine ? (
-                        <span className="mt-0.5 block truncate font-mono text-[11px] text-secondary">
-                          {detailLine}
-                        </span>
-                      ) : null}
-                    </span>
-                    {duration ? (
-                      <span className="shrink-0 font-mono text-[11.5px] text-tertiary tabular-nums">
-                        {duration}
+                    {showSecondLine ? (
+                      <span className="mt-0.5 block truncate font-mono text-[11px] text-secondary">
+                        {detailLine}
                       </span>
                     ) : null}
-                  </button>
-                  {badge.actionable && onFocusPendingForRun ? (
+                  </span>
+                  {duration ? (
+                    <span className="shrink-0 font-mono text-[11.5px] text-tertiary tabular-nums">
+                      {duration}
+                    </span>
+                  ) : null}
+                </>
+              )
+              return (
+                <li
+                  key={entryKey}
+                  data-pact-fanout-row={run?.id ?? entryKey}
+                  data-pact-fanout-role={slug}
+                  className={`flex items-center gap-2.5 px-3.5 py-2 transition-colors ${
+                    selected
+                      ? 'bg-accent-soft/45'
+                      : skipped
+                        ? 'opacity-70'
+                        : run
+                          ? 'hover:bg-surface-muted/50'
+                          : ''
+                  }`}
+                >
+                  {run ? (
                     <button
                       type="button"
-                      data-pact-fanout-pending-jump={entry.run.id}
-                      onClick={() => onFocusPendingForRun(entry.run.id)}
+                      onClick={() => onSelectSpecialist?.(run.id)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-focus"
+                    >
+                      {rowContent}
+                    </button>
+                  ) : (
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
+                      {rowContent}
+                    </div>
+                  )}
+                  {badge.actionable && run && onFocusPendingForRun ? (
+                    <button
+                      type="button"
+                      data-pact-fanout-pending-jump={run.id}
+                      onClick={() => onFocusPendingForRun(run.id)}
                       className={`pact-pressable inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus ${badge.className}`}
                     >
                       <span>{badge.label}</span>
@@ -535,17 +690,29 @@ export function ParallelFanoutCard({
                       <span>{badge.label}</span>
                     </span>
                   )}
-                  {stoppable && onStopSpecialist ? (
+                  {stoppable && run && onStopSpecialist ? (
                     <button
                       type="button"
-                      data-pact-fanout-stop={entry.run.id}
+                      data-pact-fanout-stop={run.id}
                       disabled={disabled || stoppingThis}
                       aria-label={t('conversation.fanout.stop_specialist_aria', { slug })}
                       title={t('conversation.fanout.stop_specialist_title', { slug })}
-                      onClick={() => handleStopSpecialist(entry.run.id)}
+                      onClick={() => handleStopSpecialist(run.id)}
                       className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control border border-border bg-surface text-secondary transition-colors hover:border-danger/50 hover:bg-status-danger-muted hover:text-status-danger-foreground focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
                     >
                       <Square aria-hidden="true" className="size-2.5 fill-current" />
+                    </button>
+                  ) : skippableDelegationId && onSkipQueuedDelegation ? (
+                    <button
+                      type="button"
+                      data-pact-fanout-skip={skippableDelegationId}
+                      disabled={disabled || skippingThis}
+                      aria-label={t('conversation.fanout.skip_queued_aria', { slug })}
+                      title={t('conversation.fanout.skip_queued_title', { slug })}
+                      onClick={() => handleSkipQueued(skippableDelegationId)}
+                      className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control border border-border bg-surface text-secondary transition-colors hover:border-border-strong hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                    >
+                      <X aria-hidden="true" className="size-3" strokeWidth={2} />
                     </button>
                   ) : null}
                 </li>
@@ -577,9 +744,9 @@ export function ParallelFanoutCard({
               </button>
               {qaExpanded ? (
                 <ul id={qaId} className="mt-2 space-y-2 text-caption">
-                  {silentClarifications.map(({ entry, clarification }) => (
+                  {silentClarifications.map(({ entry, clarification }, qaIndex) => (
                     <li
-                      key={`${entry.run.id}:qa`}
+                      key={`${resolveEntryKey(entry, qaIndex)}:qa`}
                       className="rounded-control border border-border/70 bg-surface px-2.5 py-2"
                     >
                       <div className="text-[11.5px] text-secondary">

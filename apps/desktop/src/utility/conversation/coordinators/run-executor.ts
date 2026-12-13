@@ -343,12 +343,11 @@ export class RunExecutor {
             if (this.core.activeExecutions.getByRunId(run.id) === execution) {
               this.core.activeExecutions.deleteByRunId(run.id)
             }
+            this.core.clearLoopBreakerRun(run.sessionId, run.id)
             this.core.recovery.scheduleDrainPendingSilentChecks()
           }
           if (run.fanoutBatchId) {
-            void this.core
-              .evictIdleAdaptersForSessions(new Set([run.sessionId]))
-              .catch(() => undefined)
+            void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
           }
           if (!this.core.disposed && finished) {
             const effectiveWorkspaceError =
@@ -989,6 +988,7 @@ export class RunExecutor {
       generation,
       sessionId: run.sessionId,
       adapter,
+      backgroundReadOnly: Boolean(run.delegationId && run.turnWriteAccess === 'read_only'),
       archiver,
       foregroundExited: false,
       observationController: new AbortController(),
@@ -1157,14 +1157,16 @@ export class RunExecutor {
       this.activeWriteCheckouts.delete(run.id)
       // When foreground execution is still active, trackExecution's finally owns workspace finalization.
       if (this.core.activeExecutions.getByRunId(run.id)) return
+      const cleanupDeferredRun = (): void => {
+        this.core.clearLoopBreakerRun(run.sessionId, run.id)
+        if (run.fanoutBatchId) {
+          void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
+        }
+      }
       void this.finalizeWorkspaceChanges(run.id).then(
         () => {
           if (this.core.disposed || this.core.activeExecutions.getByRunId(run.id)) return undefined
-          if (run.fanoutBatchId) {
-            void this.core
-              .evictIdleAdaptersForSessions(new Set([run.sessionId]))
-              .catch(() => undefined)
-          }
+          cleanupDeferredRun()
           const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
           const settledRun = this.core.conversations.findRun(run.id)
           if (settledRun) {
@@ -1185,6 +1187,7 @@ export class RunExecutor {
             activeExecution.deferredWorkspaceFinalizeError = error
             return undefined
           }
+          cleanupDeferredRun()
           const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
           const settledRun = this.core.conversations.findRun(run.id)
           if (

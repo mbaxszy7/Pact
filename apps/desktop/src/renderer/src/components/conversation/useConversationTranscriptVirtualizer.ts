@@ -295,19 +295,87 @@ export function useConversationTranscriptVirtualizer(
       )
 
     const fanoutGroups = new Map<string, AgentRun[]>()
+    const latestRunByDelegation = new Map<string, AgentRun>()
     for (const run of snapshot?.runs ?? []) {
-      if (!run.fanoutBatchId || (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
+      if ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
+      if (run.delegationId) {
+        const prior = latestRunByDelegation.get(run.delegationId)
+        if (
+          !prior ||
+          run.createdAt > prior.createdAt ||
+          (run.createdAt === prior.createdAt && run.id > prior.id)
+        ) {
+          latestRunByDelegation.set(run.delegationId, run)
+        }
+      }
+      if (!run.fanoutBatchId) continue
       const list = fanoutGroups.get(run.fanoutBatchId) ?? []
       list.push(run)
       fanoutGroups.set(run.fanoutBatchId, list)
     }
     const groupedFanoutBatches = new Map<
       string,
-      { readonly batchId: string; readonly entries: readonly ParallelFanoutEntry[] }
+      {
+        readonly batchId: string
+        readonly parentRunId?: string | undefined
+        readonly rootUserMessageId?: string | undefined
+        readonly entries: readonly ParallelFanoutEntry[]
+      }
     >()
     const groupedRunToBatch = new Map<string, string>()
+    const groupedDelegationIds = new Set<string>()
+    const delegationsById = new Map(
+      [...(snapshot?.terminalPreStartDelegations ?? []), ...(snapshot?.delegations ?? [])].map(
+        (item) => [item.id, item] as const,
+      ),
+    )
+
+    // 1. Delegated read-only batches driven by durable FanoutBatchProjection (shows running +
+    // queued + skipped + settled members in persisted ordinal order even when only a subset has
+    // spawned Runs).
+    for (const batch of snapshot?.fanoutBatches ?? []) {
+      if (batch.members.length < 2) continue
+      const entries: ParallelFanoutEntry[] = batch.members.map((member) => {
+        groupedDelegationIds.add(member.delegationId)
+        const specialistRun =
+          (member.specialistRunId ? runsById.get(member.specialistRunId) : undefined) ??
+          latestRunByDelegation.get(member.delegationId)
+        const validRun =
+          specialistRun && (specialistRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+            ? specialistRun
+            : undefined
+        if (validRun) groupedRunToBatch.set(validRun.id, batch.batchId)
+        const canonicalMsg = validRun
+          ? (snapshot?.messages ?? []).findLast(
+              (candidate) => candidate.role === 'assistant' && candidate.runId === validRun.id,
+            )
+          : undefined
+        const matchingDelegation = delegationsById.get(member.delegationId)
+        return {
+          key: member.delegationId,
+          run: validRun,
+          message: canonicalMsg,
+          delegation: matchingDelegation,
+          member,
+        }
+      })
+      // Also attach any other non-Lead runs belonging to this batchId (e.g. clarification retries)
+      // so none leak out as stray transcript bubbles.
+      for (const batchRun of fanoutGroups.get(batch.batchId) ?? []) {
+        groupedRunToBatch.set(batchRun.id, batch.batchId)
+      }
+      groupedFanoutBatches.set(batch.batchId, {
+        batchId: batch.batchId,
+        parentRunId: batch.parentRunId,
+        rootUserMessageId: batch.rootUserMessageId,
+        entries,
+      })
+    }
+
+    // 2. Direct multi-@role batches (and remote v1 fallback without FanoutBatchProjection) keep
+    // Run-based grouping intact.
     for (const [batchId, batchRuns] of fanoutGroups) {
-      if (batchRuns.length < 2) continue
+      if (groupedFanoutBatches.has(batchId) || batchRuns.length < 2) continue
       const ordered = batchRuns.toSorted((left, right) =>
         left.createdAt === right.createdAt
           ? left.id.localeCompare(right.id)
@@ -323,7 +391,9 @@ export function useConversationTranscriptVirtualizer(
             candidate.specialistRunId === run.id ||
             (run.delegationId !== undefined && candidate.id === run.delegationId),
         )
+        if (matchingDelegation) groupedDelegationIds.add(matchingDelegation.id)
         return {
+          key: run.id,
           run,
           message: canonicalMsg,
           delegation: matchingDelegation,
@@ -545,6 +615,7 @@ export function useConversationTranscriptVirtualizer(
       if (
         delegation.specialistRunId != null ||
         renderedDelegationIds.has(delegation.id) ||
+        groupedDelegationIds.has(delegation.id) ||
         !['failed', 'declined', 'cancelled'].includes(delegation.status)
       ) {
         continue
@@ -616,18 +687,47 @@ export function useConversationTranscriptVirtualizer(
     }
     for (const [batchId, group] of groupedFanoutBatches) {
       if (emittedBatches.has(batchId)) continue
-      const firstRun = group.entries[0]?.run
+      const firstRun = group.entries.find((entry) => entry.run)?.run
       const fanoutRow: ConversationTranscriptRow = {
         key: `fanout:${batchId}`,
         message: undefined,
         run: undefined,
-        fanout: group,
+        fanout: { batchId: group.batchId, entries: group.entries },
       }
-      const userIndex = firstRun
-        ? collapsed.findIndex((row) => row.message?.id === firstRun.userMessageId)
+      const parentMsgIndex = group.parentRunId
+        ? collapsed.findLastIndex(
+            (row) => row.message?.role === 'assistant' && row.message.runId === group.parentRunId,
+          )
         : -1
-      if (userIndex >= 0) {
-        collapsed.splice(userIndex + 1, 0, fanoutRow)
+      const parentTailIndex =
+        parentMsgIndex < 0 && group.parentRunId
+          ? collapsed.findIndex((row) => row.postSteerTailRun?.id === group.parentRunId)
+          : -1
+      const rootUserId = group.rootUserMessageId ?? firstRun?.userMessageId
+      const userIndex =
+        parentMsgIndex < 0 && parentTailIndex < 0 && rootUserId
+          ? collapsed.findIndex((row) => row.message?.id === rootUserId)
+          : -1
+      const anchorIndex =
+        parentMsgIndex >= 0 ? parentMsgIndex : parentTailIndex >= 0 ? parentTailIndex : userIndex
+      if (anchorIndex >= 0) {
+        let insertAt = anchorIndex + 1
+        while (insertAt < collapsed.length) {
+          const next = collapsed[insertAt]
+          if (
+            (group.parentRunId && next?.key === `changes:${group.parentRunId}`) ||
+            (parentMsgIndex < 0 &&
+              parentTailIndex < 0 &&
+              rootUserId &&
+              next?.fanout &&
+              next.key.startsWith('fanout:'))
+          ) {
+            insertAt += 1
+            continue
+          }
+          break
+        }
+        collapsed.splice(insertAt, 0, fanoutRow)
       } else {
         collapsed.push(fanoutRow)
       }
@@ -636,6 +736,7 @@ export function useConversationTranscriptVirtualizer(
   }, [
     snapshot?.messages,
     snapshot?.delegations,
+    snapshot?.fanoutBatches,
     snapshot?.terminalPreStartDelegations,
     history.window?.messageMeta,
     history.window?.sourceMessageId,

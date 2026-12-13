@@ -3,18 +3,20 @@ import type { AgentRun, RuntimeAgentId } from '@pact/contracts'
 import {
   decodeDelegationResumeFailure,
   isConfirmedUnstartedRunFields,
-  MAX_PARALLEL_READ_ONLY_FANOUT,
+  MAX_DELEGATED_READ_ONLY_CONCURRENCY,
 } from '@pact/contracts'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
-import { MAX_AGENT_OPERATIONS } from '../conversation-types'
+import { type AdmissionClass } from '../conversation-types'
 
 interface PrepSlotEntry {
   readonly controller: AbortController
   readonly identity: string
+  readonly delegationId?: string | undefined
   readonly fanoutBatchId?: string | null | undefined
   readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+  readonly admissionClass: AdmissionClass
   released: boolean
   timer?: ReturnType<typeof setTimeout> | undefined
 }
@@ -26,13 +28,14 @@ export interface PrepSlotHandle {
 }
 
 export interface PrepSlotAdmissionHost {
-  readonly globalOperationCount: () => number
+  readonly availableSlots: (admissionClass: AdmissionClass) => number
   readonly activeExecutionsForSession: (sessionId: string) => ReadonlyArray<{
     readonly run: {
       readonly fanoutBatchId?: string | null | undefined
       readonly turnWriteAccess?: 'read_only' | 'write' | undefined
     }
   }>
+  readonly onSlotReleased?: () => void
 }
 
 /**
@@ -51,6 +54,16 @@ export class DelegationPrepSlotPool {
     let count = 0
     for (const slots of this.preparingSlots.values()) {
       count += slots.size
+    }
+    return count
+  }
+
+  backgroundReadOnlyCount(): number {
+    let count = 0
+    for (const slots of this.preparingSlots.values()) {
+      for (const slot of slots) {
+        if (slot.admissionClass === 'background_read_only') count += 1
+      }
     }
     return count
   }
@@ -93,6 +106,17 @@ export class DelegationPrepSlotPool {
     }
   }
 
+  abortDelegation(sessionId: string, delegationId: string, reason: symbol): void {
+    const slots = this.preparingSlots.get(sessionId)
+    if (!slots) return
+    for (const slot of slots) {
+      if (slot.delegationId !== delegationId) continue
+      if (slot.timer) clearTimeout(slot.timer)
+      slot.timer = undefined
+      slot.controller.abort(reason)
+    }
+  }
+
   sessionOperationCount(sessionId: string): number {
     return (
       this.host.activeExecutionsForSession(sessionId).length +
@@ -105,18 +129,23 @@ export class DelegationPrepSlotPool {
     options?: {
       readonly fanoutBatchId?: string | null | undefined
       readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+      readonly admissionClass?: AdmissionClass | undefined
     },
     availableOverride?: number,
   ): boolean {
-    const available = availableOverride ?? MAX_AGENT_OPERATIONS - this.host.globalOperationCount()
+    const admissionClass: AdmissionClass =
+      options?.admissionClass ??
+      (options?.turnWriteAccess === 'read_only' && options?.fanoutBatchId
+        ? 'background_read_only'
+        : 'foreground')
+    const available = availableOverride ?? this.host.availableSlots(admissionClass)
     if (available <= 0) return false
     const activeExecs = this.host.activeExecutionsForSession(sessionId)
     const activePreps = this.preparingSlots.get(sessionId)
     const sessionOps = activeExecs.length + (activePreps?.size ?? 0)
     if (sessionOps > 0) {
       if (!options?.fanoutBatchId || options.turnWriteAccess !== 'read_only') return false
-      if (sessionOps >= MAX_PARALLEL_READ_ONLY_FANOUT) return false
-      if (available < 2) return false
+      if (sessionOps >= MAX_DELEGATED_READ_ONLY_CONCURRENCY) return false
       const execCompatible = activeExecs.every(
         (entry) =>
           entry.run.fanoutBatchId === options.fanoutBatchId &&
@@ -142,17 +171,26 @@ export class DelegationPrepSlotPool {
     timeoutMs: number,
     options?: {
       readonly identity?: string | undefined
+      readonly delegationId?: string | undefined
       readonly fanoutBatchId?: string | null | undefined
       readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+      readonly admissionClass?: AdmissionClass | undefined
     },
   ): PrepSlotHandle | undefined {
     if (!this.canAdmit(sessionId, options)) return undefined
+    const admissionClass: AdmissionClass =
+      options?.admissionClass ??
+      (options?.turnWriteAccess === 'read_only' && options?.fanoutBatchId
+        ? 'background_read_only'
+        : 'foreground')
     const controller = new AbortController()
     const entry: PrepSlotEntry = {
       controller,
       identity: options?.identity ?? `delegation:${sessionId}`,
+      ...(options?.delegationId ? { delegationId: options.delegationId } : {}),
       fanoutBatchId: options?.fanoutBatchId ?? null,
       turnWriteAccess: options?.turnWriteAccess,
+      admissionClass,
       released: false,
     }
     let slots = this.preparingSlots.get(sessionId)
@@ -174,9 +212,11 @@ export class DelegationPrepSlotPool {
         entry.timer = undefined
       }
       const current = this.preparingSlots.get(sessionId)
-      if (!current) return
-      current.delete(entry)
-      if (current.size === 0) this.preparingSlots.delete(sessionId)
+      if (current) {
+        current.delete(entry)
+        if (current.size === 0) this.preparingSlots.delete(sessionId)
+      }
+      this.host.onSlotReleased?.()
     }
     setTimeoutMs(timeoutMs)
     return { signal: controller.signal, setTimeoutMs, release }
@@ -187,8 +227,10 @@ export class DelegationPrepSlotPool {
     timeoutMs: number,
     options: {
       readonly identity?: string | undefined
+      readonly delegationId?: string | undefined
       readonly fanoutBatchId?: string | null | undefined
       readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+      readonly admissionClass?: AdmissionClass | undefined
       readonly inheritedSlot?: PrepSlotHandle | undefined
     },
     work: (signal: AbortSignal, releaseSlot: () => void) => Promise<T>,
@@ -209,13 +251,10 @@ export class DelegationPrepSlotPool {
   }
 
   dynamicFanoutSlotBudget(sessionId: string): number {
-    const available = Math.max(0, MAX_AGENT_OPERATIONS - this.host.globalOperationCount())
+    const bgAvailable = this.host.availableSlots('background_read_only')
     const sessionActive = this.sessionOperationCount(sessionId)
-    const roomInBatch = Math.max(0, MAX_PARALLEL_READ_ONLY_FANOUT - sessionActive)
-    if (roomInBatch === 0 || available === 0) return 0
-    const maxAdditional =
-      sessionActive === 0 ? Math.max(1, available - 1) : Math.max(0, available - 1)
-    return Math.min(roomInBatch, maxAdditional)
+    const roomInBatch = Math.max(0, MAX_DELEGATED_READ_ONLY_CONCURRENCY - sessionActive)
+    return Math.min(roomInBatch, bgAvailable)
   }
 
   canStartParallelFanoutSlot(
@@ -226,7 +265,7 @@ export class DelegationPrepSlotPool {
     const active = this.host.activeExecutionsForSession(sessionId)
     if (active.length === 0) return true
     if (!fanoutBatchId || turnWriteAccess !== 'read_only') return false
-    if (active.length >= MAX_PARALLEL_READ_ONLY_FANOUT) return false
+    if (active.length >= MAX_DELEGATED_READ_ONLY_CONCURRENCY) return false
     return active.every(
       (entry) =>
         entry.run.fanoutBatchId === fanoutBatchId && entry.run.turnWriteAccess === 'read_only',

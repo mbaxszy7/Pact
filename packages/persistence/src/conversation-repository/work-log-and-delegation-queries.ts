@@ -1,9 +1,16 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 
 import {
+  buildBoundedFanoutBatchProjection,
+  LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
+  MAX_PAGE_FANOUT_BATCHES,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  normalizeDelegationOutcomeKind,
+  USER_SKIPPED_QUEUED_REASON,
   writeApprovalGrantSchema,
   type ConversationSnapshot,
+  type FanoutBatchProjection,
   type RoleDelegationSummary,
   type WorkLogSegmentSummary,
   type WriteApprovalGrant,
@@ -15,10 +22,16 @@ import type { ConversationRepositoryHost } from './context.js'
 import {
   agentRunActivities,
   agentRuns,
+  conversationMessages,
   conversationOutputSnapshots,
   roleDelegations,
 } from '../schema/index.js'
-import { delegationSummaryColumns, toDelegationSummary } from './role-delegation-queries.js'
+import { collaboration } from './collaboration-document-queries.js'
+import {
+  delegationSummaryColumns,
+  isLeadRunSupersededTx,
+  toDelegationSummary,
+} from './role-delegation-queries.js'
 
 const ACTIVE_RUN_STATUSES = new Set(['starting', 'running', 'recovering'])
 
@@ -327,6 +340,69 @@ export function readTerminalPreStartDelegationsForCandidates(
     .map((row) => toDelegationSummary(row))
 }
 
+export function readPreStartDelegationContext(
+  database: PactDrizzleDatabase,
+  sessionId: string,
+  candidateRunIds: readonly string[],
+  candidateUserIds: readonly string[],
+): {
+  readonly delegations: RoleDelegationSummary[]
+  readonly parentRunsWithVisibleAssistant: Set<string>
+  readonly multiMemberBatchIds: Set<string>
+} {
+  const delegations = readTerminalPreStartDelegationsForCandidates(
+    database,
+    sessionId,
+    candidateRunIds,
+    candidateUserIds,
+  )
+  const parentRunIds = [...new Set(delegations.map((delegation) => delegation.parentRunId))]
+  const parentRunsWithVisibleAssistant = new Set(
+    parentRunIds.length > 0
+      ? database
+          .selectDistinct({ runId: conversationMessages.runId })
+          .from(conversationMessages)
+          .where(
+            and(
+              eq(conversationMessages.sessionId, sessionId),
+              eq(conversationMessages.role, 'assistant'),
+              eq(conversationMessages.isVisible, true),
+              inArray(conversationMessages.runId, parentRunIds),
+            ),
+          )
+          .all()
+          .map((row) => row.runId)
+          .filter((id): id is string => id !== null)
+      : [],
+  )
+  const fanoutBatchIds = [
+    ...new Set(
+      delegations
+        .map((delegation) => delegation.fanoutBatchId)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  ]
+  const multiMemberBatchIds = new Set(
+    fanoutBatchIds.length > 0
+      ? database
+          .select({ fanoutBatchId: roleDelegations.fanoutBatchId })
+          .from(roleDelegations)
+          .where(
+            and(
+              eq(roleDelegations.sessionId, sessionId),
+              inArray(roleDelegations.fanoutBatchId, fanoutBatchIds),
+            ),
+          )
+          .groupBy(roleDelegations.fanoutBatchId)
+          .having(sql`count(*) >= 2`)
+          .all()
+          .map((row) => row.fanoutBatchId)
+          .filter((id): id is string => id !== null)
+      : [],
+  )
+  return { delegations, parentRunsWithVisibleAssistant, multiMemberBatchIds }
+}
+
 /**
  * Loads bounded delegation summaries by ID for specialist runs admitted on a message page,
  * preserving historical `outcomeKind`, `hasBrief`, and `repoModifiedPaths` beyond the 4-item
@@ -396,11 +472,46 @@ export function projectSessionDelegationPolicy(session: {
   }
 }
 
+function delegationSummaryPriority(row: {
+  readonly status: string
+  readonly clarificationJson: string | null
+  readonly resumeFailedAt: string | null
+  readonly resumeLeadRunId: string | null
+}): number {
+  if (row.status === 'awaiting_approval') return 0
+  if (row.clarificationJson) {
+    try {
+      const parsed: unknown = JSON.parse(row.clarificationJson)
+      if (parsed && typeof parsed === 'object') {
+        const status = Reflect.get(parsed, 'status')
+        if (status === 'pending_user') return 0
+        if (status === 'pending_lead') return 2
+      }
+    } catch {
+      // Ignore malformed clarification JSON in priority sorting.
+    }
+  }
+  if (row.resumeFailedAt !== null && row.resumeLeadRunId === null) return 1
+  if (row.status === 'running') return 2
+  if (row.status === 'queued_on_turn' || row.status === 'approved') return 3
+  return 4
+}
+
 export function activeDelegationSummaries(
   repo: ConversationRepositoryHost,
   sessionId: string,
 ): RoleDelegationSummary[] {
-  // Query 1: active/unclaimed delegations (bounded <= 4).
+  // Query 1: active/unclaimed delegations ordered with actionable user prompts FIRST before SQL LIMIT
+  // so 16-member read-only batches or batch resume failures can never crowd out approval/clarification.
+  const unclaimedPriority = sql<number>`CASE
+    WHEN ${roleDelegations.status} = 'awaiting_approval' THEN 0
+    WHEN ${roleDelegations.clarificationJson} IS NOT NULL AND json_extract(${roleDelegations.clarificationJson}, '$.status') = 'pending_user' THEN 0
+    WHEN ${roleDelegations.resumeFailedAt} IS NOT NULL AND ${roleDelegations.resumeLeadRunId} IS NULL THEN 1
+    WHEN ${roleDelegations.clarificationJson} IS NOT NULL AND json_extract(${roleDelegations.clarificationJson}, '$.status') = 'pending_lead' THEN 2
+    WHEN ${roleDelegations.status} = 'running' THEN 2
+    WHEN ${roleDelegations.status} IN ('queued_on_turn', 'approved') THEN 3
+    ELSE 4
+  END`
   const unclaimedRows = repo.database
     .select(delegationSummaryColumns)
     .from(roleDelegations)
@@ -420,10 +531,11 @@ export function activeDelegationSummaries(
         ),
       ),
     )
-    .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
+    .orderBy(asc(unclaimedPriority), desc(roleDelegations.createdAt), desc(roleDelegations.id))
     .limit(MAX_DELEGATION_PATCH_ITEMS)
     .all()
   // Query 2: retryable Lead resume failures via partial index `role_delegations_session_resume_failed_idx`.
+  // Read enough rows to deduplicate a full 16-member batch down to one representative retry entry.
   const failedResumeRows = repo.database
     .select(delegationSummaryColumns)
     .from(roleDelegations)
@@ -436,18 +548,27 @@ export function activeDelegationSummaries(
       ),
     )
     .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))
-    .limit(MAX_DELEGATION_PATCH_ITEMS)
+    .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN + MAX_DELEGATION_PATCH_ITEMS)
     .all()
   const unsettledById = new Map<string, (typeof unclaimedRows)[number]>()
   for (const row of [...unclaimedRows, ...failedResumeRows]) {
     unsettledById.set(row.id, row)
   }
-  const unsettledRows = [...unsettledById.values()]
-    .toSorted(
-      (left, right) =>
-        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id),
-    )
-    .slice(0, MAX_DELEGATION_PATCH_ITEMS)
+  const seenResumeFailedBatches = new Set<string>()
+  const unsettledRows: Array<(typeof unclaimedRows)[number]> = []
+  for (const row of [...unsettledById.values()].toSorted(
+    (left, right) =>
+      delegationSummaryPriority(left) - delegationSummaryPriority(right) ||
+      right.createdAt.localeCompare(left.createdAt) ||
+      right.id.localeCompare(left.id),
+  )) {
+    if (delegationSummaryPriority(row) === 1 && row.fanoutBatchId) {
+      if (seenResumeFailedBatches.has(row.fanoutBatchId)) continue
+      seenResumeFailedBatches.add(row.fanoutBatchId)
+    }
+    unsettledRows.push(row)
+    if (unsettledRows.length >= MAX_DELEGATION_PATCH_ITEMS) break
+  }
   const remaining = MAX_DELEGATION_PATCH_ITEMS - unsettledRows.length
   // Query 3: recent settled summaries via partial index `role_delegations_session_settled_summary_idx`
   // ordered DESC by `(updated_at, id)` using the exact literal partial-index predicate for early-stop.
@@ -469,4 +590,192 @@ export function activeDelegationSummaries(
   return [...unsettledRows, ...settledClarificationRows].map((delegation) =>
     toDelegationSummary(delegation),
   )
+}
+
+function normalizeClarificationStatus(
+  raw: string | null | undefined,
+): 'pending_lead' | 'pending_user' | 'answered' | undefined {
+  if (raw === 'pending_lead' || raw === 'pending_user' || raw === 'answered') return raw
+  return undefined
+}
+
+export function projectFanoutBatchById(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+  options?: { readonly restartPaused?: boolean | undefined },
+): FanoutBatchProjection | undefined {
+  const rows = repo.database
+    .select({
+      id: roleDelegations.id,
+      parentRunId: roleDelegations.parentRunId,
+      rootUserMessageId: roleDelegations.rootUserMessageId,
+      nativeCallId: roleDelegations.nativeCallId,
+      turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
+      targetRoleSlug: roleDelegations.targetRoleSlug,
+      targetAgentId: roleDelegations.targetAgentId,
+      capability: roleDelegations.capability,
+      turnWriteAccess: roleDelegations.turnWriteAccess,
+      status: roleDelegations.status,
+      goal: roleDelegations.goal,
+      outcomeKind: roleDelegations.outcomeKind,
+      declineReason: roleDelegations.declineReason,
+      specialistRunId: roleDelegations.specialistRunId,
+      resumeClaimedAt: roleDelegations.resumeClaimedAt,
+      resumeLeadRunId: roleDelegations.resumeLeadRunId,
+      clarificationStatus: sql<
+        string | null
+      >`CASE WHEN ${roleDelegations.clarificationJson} IS NOT NULL THEN json_extract(${roleDelegations.clarificationJson}, '$.status') ELSE NULL END`,
+      hasHistoricalNonLeadRun: sql<number>`EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "role_delegations"."session_id" AND r.delegation_id = "role_delegations"."id" AND r.role_id <> ${LEAD_ROLE_ID})`,
+    })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.fanoutBatchId, fanoutBatchId),
+      ),
+    )
+    .orderBy(
+      asc(roleDelegations.turnSequenceOrdinal),
+      asc(roleDelegations.createdAt),
+      asc(roleDelegations.id),
+    )
+    .limit(MAX_READ_ONLY_DELEGATIONS_PER_TURN)
+    .all()
+  const first = rows[0]
+  if (!first) return undefined
+  const parentRun = repo.database
+    .select({
+      id: agentRuns.id,
+      sessionId: agentRuns.sessionId,
+      status: agentRuns.status,
+      userMessageId: agentRuns.userMessageId,
+      agentId: agentRuns.agentId,
+      bindingGeneration: agentRuns.bindingGeneration,
+      controlDisposition: agentRuns.controlDisposition,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, first.parentRunId))
+    .get()
+  const hasWakeDelegation = rows.some((row) => row.nativeCallId.startsWith('claude:wake:'))
+  const parentSettled =
+    parentRun !== undefined &&
+    parentRun.status === 'completed' &&
+    parentRun.controlDisposition !== 'abandoned' &&
+    parentRun.nativeEffectsState !== 'pending' &&
+    parentRun.nativeEffectsState !== 'unknown' &&
+    !isLeadRunSupersededTx(repo, repo.database, parentRun, {
+      checkPendingQueue: hasWakeDelegation,
+    })
+  const restartPaused =
+    options?.restartPaused ??
+    (() => {
+      const task = collaboration(repo, sessionId)
+      return Boolean(
+        task &&
+        !task.ending &&
+        task.status !== 'complete' &&
+        task.automation === 'paused' &&
+        task.pauseReason === 'restart',
+      )
+    })()
+
+  return buildBoundedFanoutBatchProjection({
+    batchId: fanoutBatchId,
+    parentRunId: first.parentRunId,
+    rootUserMessageId: first.rootUserMessageId,
+    members: rows.map((row) => {
+      const rawClarificationStatus = normalizeClarificationStatus(row.clarificationStatus)
+      const isTerminalStatus =
+        row.status === 'cancelled' ||
+        row.status === 'completed' ||
+        row.status === 'declined' ||
+        row.status === 'failed'
+      const clarificationStatus =
+        isTerminalStatus &&
+        (rawClarificationStatus === 'pending_lead' || rawClarificationStatus === 'pending_user')
+          ? undefined
+          : rawClarificationStatus
+      const outcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind)
+      const skipped = row.status === 'declined' && row.declineReason === USER_SKIPPED_QUEUED_REASON
+      const canSkip =
+        parentSettled &&
+        !restartPaused &&
+        row.capability === 'read_only' &&
+        row.turnWriteAccess === 'read_only' &&
+        (row.status === 'queued_on_turn' || row.status === 'approved') &&
+        row.specialistRunId === null &&
+        clarificationStatus === undefined &&
+        row.resumeClaimedAt === null &&
+        row.resumeLeadRunId === null &&
+        !row.hasHistoricalNonLeadRun
+      const member: Parameters<typeof buildBoundedFanoutBatchProjection>[0]['members'][number] & {
+        specialistRunId?: string
+        clarificationStatus?: 'pending_lead' | 'pending_user' | 'answered'
+        outcomeKind?: 'done' | 'partial' | 'blocked'
+        skipped?: boolean
+      } = {
+        delegationId: row.id,
+        ordinal: row.turnSequenceOrdinal,
+        roleSlug: row.targetRoleSlug,
+        agentId: row.targetAgentId,
+        status: row.status,
+        goal: row.goal,
+        canSkip,
+      }
+      if (row.specialistRunId) member.specialistRunId = row.specialistRunId
+      if (clarificationStatus) member.clarificationStatus = clarificationStatus
+      if (outcomeKind) member.outcomeKind = outcomeKind
+      if (skipped) member.skipped = true
+      return member
+    }),
+  })
+}
+
+export function activeFanoutBatchProjection(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  fallbackBatchId?: string,
+): FanoutBatchProjection | null {
+  const active = repo.database
+    .select({ fanoutBatchId: roleDelegations.fanoutBatchId })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        isNotNull(roleDelegations.fanoutBatchId),
+        isNull(roleDelegations.resumeClaimedAt),
+        ne(roleDelegations.status, 'cancelled'),
+      ),
+    )
+    .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
+    .limit(1)
+    .get()
+  const targetBatchId = active?.fanoutBatchId ?? fallbackBatchId
+  if (!targetBatchId) return null
+  return projectFanoutBatchById(repo, sessionId, targetBatchId) ?? null
+}
+
+export function projectFanoutBatchesForIds(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  batchIds: readonly string[],
+): FanoutBatchProjection[] {
+  const unique = [...new Set(batchIds)].slice(0, MAX_PAGE_FANOUT_BATCHES)
+  if (unique.length === 0) return []
+  const task = collaboration(repo, sessionId)
+  const restartPaused = Boolean(
+    task &&
+    !task.ending &&
+    task.status !== 'complete' &&
+    task.automation === 'paused' &&
+    task.pauseReason === 'restart',
+  )
+  const projected: FanoutBatchProjection[] = []
+  for (const batchId of unique) {
+    const item = projectFanoutBatchById(repo, sessionId, batchId, { restartPaused })
+    if (item) projected.push(item)
+  }
+  return projected
 }

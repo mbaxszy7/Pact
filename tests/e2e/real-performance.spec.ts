@@ -77,19 +77,19 @@ interface StreamObservation {
 }
 
 test(
-  'real five active Sessions reject a sixth without accepting input',
+  'real eight active Sessions reject a ninth without accepting input',
   { tag: ['@real', '@real-extended'] },
   async () => {
     test.setTimeout(caseDeadlineMs)
     const ctx = await launchRealWorkspace('real-capacity', { transportFault: 'pause-turn' })
     try {
       const activeIds = [ctx.sessionId]
-      for (let index = 1; index < 5; index += 1) {
+      for (let index = 1; index < 8; index += 1) {
         // oxlint-disable-next-line no-await-in-loop -- Create each owned Session before simultaneous real admission.
         activeIds.push(await addRealSession(ctx, `Capacity Session ${index}`))
       }
-      const sixthId = await addRealSession(ctx, 'Capacity Session 5')
-      await selectRealSession(ctx, sixthId)
+      const ninthId = await addRealSession(ctx, 'Capacity Session 8')
+      await selectRealSession(ctx, ninthId)
       const marker = `CAPACITY_${randomUUID()}`
       const accepted = await ctx.page.evaluate(
         async ({ sessionIds, requestMarker }) => {
@@ -109,7 +109,7 @@ test(
         },
         { sessionIds: activeIds, requestMarker: marker },
       )
-      expect(accepted).toHaveLength(5)
+      expect(accepted).toHaveLength(8)
       expect(accepted.every((result) => result.ok)).toBe(true)
       await expect
         .poll(
@@ -119,32 +119,32 @@ test(
             ).length,
           { timeout: 60_000 },
         )
-        .toBe(5)
+        .toBe(8)
       await expect
         .poll(() => health(ctx), { timeout: 60_000, intervals: [100, 250, 500] })
-        .toMatchObject({ activeExecutions: 5, preparingExecutions: 0, adapterSlots: 5 })
+        .toMatchObject({ activeExecutions: 8, preparingExecutions: 0, adapterSlots: 8 })
 
       const composer = ctx.page.getByRole('combobox', { name: 'Message' })
-      const draft = `The sixth request stays here ${randomUUID()}`
+      const draft = `The ninth request stays here ${randomUUID()}`
       await composer.fill(draft)
       await ctx.page.getByRole('button', { name: 'Send message', exact: true }).click()
       await expect(ctx.page.locator('[data-pact-toast-tone="warning"]')).toContainText(
-        'At most 5 Sessions can run Agents at once.',
+        'At most 8 Sessions can run Agents at once.',
       )
       await expect.poll(() => composer.textContent()).toBe(draft)
       await expect(ctx.page.locator('article[data-pact-speaker="user"]')).toHaveCount(0)
-      const rejected = await readRealConversation(ctx, sixthId)
+      const rejected = await readRealConversation(ctx, ninthId)
       expect(rejected.messages).toHaveLength(0)
       expect(rejected.runs).toHaveLength(0)
       expect(rejected.nativeContexts).toHaveLength(0)
       expect(await health(ctx)).toMatchObject({
-        activeExecutions: 5,
+        activeExecutions: 8,
         preparingExecutions: 0,
-        adapterSlots: 5,
+        adapterSlots: 8,
       })
 
       // Each saturated slot owns an actual CLI and a real request. Release all
-      // held bytes after rejection, then require five genuine model completions.
+      // held bytes after rejection, then require eight genuine model completions.
       await ctx.fixture.controlTransportFault('release')
       const completed = await Promise.all(activeIds.map((id) => waitForRealCompletion(ctx, 1, id)))
       const nativeIds = await Promise.all(
@@ -162,17 +162,17 @@ test(
           return snapshot.runs[0]!.nativeSessionId
         }),
       )
-      expect(new Set(nativeIds).size).toBe(5)
+      expect(new Set(nativeIds).size).toBe(8)
       expect(
         (await ctx.fixture.readTransportFacts()).reduce(
           (count, row) => count + row.forwardedTurns,
           0,
         ),
-      ).toBe(5)
+      ).toBe(8)
       await expect
         .poll(() => health(ctx), { timeout: 20_000 })
         .toMatchObject({ activeExecutions: 0, preparingExecutions: 0 })
-      expect((await health(ctx)).adapterSlots).toBeLessThanOrEqual(5)
+      expect((await health(ctx)).adapterSlots).toBeLessThanOrEqual(8)
       await expect.poll(() => composer.textContent()).toBe(draft)
     } finally {
       await closeRealWorkspace(ctx)
@@ -188,7 +188,7 @@ test(
     const ctx = await launchRealWorkspace('real-sequential-capacity')
     const observed: Array<{ sessionId: string; nativeSessionId: string; runId: string }> = []
     try {
-      for (let index = 0; index < 10; index += 1) {
+      for (let index = 0; index < 12; index += 1) {
         const sessionId =
           // oxlint-disable-next-line no-await-in-loop -- Each new context follows settlement of the preceding one.
           index === 0 ? ctx.sessionId : await addRealSession(ctx, `Sequential ${index}`)
@@ -234,7 +234,7 @@ test(
         // oxlint-disable-next-line no-await-in-loop -- No next Session is created until current resource counts are observed.
         const idle = await health(ctx)
         expect(typeof idle.adapterSlots).toBe('number')
-        expect(idle.adapterSlots).toBeLessThanOrEqual(5)
+        expect(idle.adapterSlots).toBeLessThanOrEqual(8)
         // oxlint-disable-next-line no-await-in-loop -- The actual selected Session must show exactly its own completed reply.
         await expect(ctx.page.locator('article[data-pact-speaker="codex"]')).toHaveCount(1)
       }

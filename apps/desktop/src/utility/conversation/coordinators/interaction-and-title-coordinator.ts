@@ -42,7 +42,8 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveNativeTitleSync, NativeInteractionOwner } from '../conversation-types'
 
 import { AgentExecutionError } from '../agent-execution-error'
-import { MAX_ADAPTER_SLOTS } from '../conversation-types'
+
+const MAX_NATIVE_TITLE_SYNCS = 5
 
 export class InteractionAndTitleCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
@@ -136,7 +137,7 @@ export class InteractionAndTitleCoordinator {
       }
       return
     }
-    if (this.core.nativeTitleSyncs.size >= MAX_ADAPTER_SLOTS) return
+    if (this.core.nativeTitleSyncs.size >= MAX_NATIVE_TITLE_SYNCS) return
     const owner: ActiveNativeTitleSync = {
       adapter: cached.adapter,
       executorId: cached.adapter.executorId,

@@ -58,7 +58,9 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
   const sheddableKeys = [
     'documentProjection',
     'comments',
+    'fanoutBatch',
     'delegations',
+    'terminalPreStartDelegations',
     'collaborationNotification',
     'queue',
     'rebuildInputRecovery',

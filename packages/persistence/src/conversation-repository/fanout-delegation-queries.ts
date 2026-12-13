@@ -32,13 +32,16 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import {
   delegationSummaryColumns,
   ensureRootUserBatchGrantTx,
   findRestartPausedWorkflowTaskForDelegation,
+  isLeadRunSupersededTx,
   mergeDelegationRepoModifiedPathsTx,
   mergeStoredRepoModifiedEvidence,
+  supersedeUnstartedDelegationsForParentRun,
   toDelegationRecord,
   toDelegationSummary,
   type StoredRoleDelegationRecord,
@@ -395,6 +398,9 @@ export function beginFanoutClarificationLeadRun(
   host: ConversationRepositoryHost,
   input: {
     readonly delegationId: string
+    readonly runId?: string | undefined
+    readonly expectedLeadAgentId?: 'claude' | 'codex' | 'agy' | undefined
+    readonly expectedSettingsRevision?: number | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
   },
 ):
@@ -420,6 +426,63 @@ export function beginFanoutClarificationLeadRun(
     const clarification = parseDelegationClarification(delegation.clarificationJson)
     if (!clarification || clarification.status !== 'pending_lead') return undefined
     if (findRestartPausedWorkflowTaskForDelegation(host, transaction, delegation)) {
+      return undefined
+    }
+
+    const parentRun = transaction
+      .select({
+        id: agentRuns.id,
+        sessionId: agentRuns.sessionId,
+        userMessageId: agentRuns.userMessageId,
+        agentId: agentRuns.agentId,
+        bindingGeneration: agentRuns.bindingGeneration,
+        status: agentRuns.status,
+        controlDisposition: agentRuns.controlDisposition,
+        nativeEffectsState: agentRuns.nativeEffectsState,
+      })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, delegation.parentRunId))
+      .get()
+    if (
+      !parentRun ||
+      parentRun.status === 'failed' ||
+      parentRun.status === 'interrupted' ||
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        checkPendingQueue: delegation.nativeCallId.startsWith('claude:wake:'),
+      })
+    ) {
+      const now = new Date().toISOString()
+      const currentTask = collaboration(host, delegation.sessionId)
+      const cleared = supersedeUnstartedDelegationsForParentRun(
+        host,
+        delegation.parentRunId,
+        currentTask,
+        'turn_superseded',
+      )
+      transaction
+        .update(roleDelegations)
+        .set({
+          status: 'cancelled',
+          clarificationJson: null,
+          declineReason: 'turn_superseded',
+          resumeClaimedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(roleDelegations.id, delegation.id),
+            ne(roleDelegations.status, 'cancelled'),
+            isNull(roleDelegations.resumeClaimedAt),
+          ),
+        )
+        .run()
+      if (currentTask && (cleared || currentTask.awaitingDelegationId === delegation.id)) {
+        if (currentTask.awaitingDelegationId === delegation.id) {
+          currentTask.awaitingDelegationId = undefined
+        }
+        currentTask.revision += 1
+        saveCollaboration(host, currentTask)
+      }
       return undefined
     }
 
@@ -450,6 +513,15 @@ export function beginFanoutClarificationLeadRun(
       )
       .get()
     if (!revRow) return undefined
+    if (input.expectedLeadAgentId && revRow.leadAgentId !== input.expectedLeadAgentId) {
+      return undefined
+    }
+    if (
+      input.expectedSettingsRevision !== undefined &&
+      session.settingsRevision !== input.expectedSettingsRevision
+    ) {
+      return undefined
+    }
 
     const existingLeadMicroTurn = transaction
       .select({ id: agentRuns.id })
@@ -504,7 +576,7 @@ export function beginFanoutClarificationLeadRun(
         .get(),
     )
     const now = new Date().toISOString()
-    const runId = randomUUID()
+    const runId = input.runId ?? randomUUID()
     transaction
       .insert(agentRuns)
       .values({

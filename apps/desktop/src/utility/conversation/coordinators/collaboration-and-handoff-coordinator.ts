@@ -871,31 +871,43 @@ export class CollaborationAndHandoffCoordinator {
         !this.core.conversations.hasCompleteResponse(anchor.id) &&
         !this.core.conversations.hasCompleteBackgroundReport(anchor.id)
       ) {
-        // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) when Lead delegated
-        // without preamble text so M2 checks the final Lead response instead of falsely pausing.
+        // G3b-6: Follow delegation chain (parentRunId -> resumeLeadRunId) across the full batch
+        // when Lead delegated without preamble text so M2 waits for every batch sibling before
+        // checking the final Lead response instead of falsely pausing on member [0].
         let cursorRunId = anchor.id
         for (let hop = 0; hop < 32; hop += 1) {
-          const delegation = this.core.conversations.listDelegationsForParentRun(cursorRunId)[0]
-          if (!delegation) break
+          const parentDelegations = this.core.conversations.listDelegationsForParentRun(cursorRunId)
+          if (parentDelegations.length === 0) break
           if (
-            delegation.status === 'queued_on_turn' ||
-            delegation.status === 'awaiting_approval' ||
-            delegation.status === 'approved' ||
-            delegation.status === 'running'
+            parentDelegations.some(
+              (delegation) =>
+                delegation.status === 'queued_on_turn' ||
+                delegation.status === 'awaiting_approval' ||
+                delegation.status === 'approved' ||
+                delegation.status === 'running' ||
+                delegation.clarification?.status === 'pending_lead' ||
+                delegation.clarification?.status === 'pending_user',
+            )
           ) {
             return
           }
-          if (!delegation.resumeLeadRunId) {
+          const resumeLeadRunId = parentDelegations.find(
+            (delegation) => delegation.resumeLeadRunId != null,
+          )?.resumeLeadRunId
+          if (!resumeLeadRunId) {
             if (
-              delegation.status === 'completed' ||
-              delegation.status === 'declined' ||
-              delegation.status === 'failed'
+              parentDelegations.some(
+                (delegation) =>
+                  delegation.status === 'completed' ||
+                  delegation.status === 'declined' ||
+                  delegation.status === 'failed',
+              )
             ) {
               return
             }
             break
           }
-          const nextLead = this.core.conversations.findRun(delegation.resumeLeadRunId)
+          const nextLead = this.core.conversations.findRun(resumeLeadRunId)
           if (!nextLead) break
           if (['starting', 'running', 'recovering'].includes(nextLead.status)) return
           effectiveAnchor = nextLead

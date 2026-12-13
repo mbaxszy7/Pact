@@ -37,6 +37,8 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
+  MAX_AGENT_OPERATIONS,
+  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   parseComposerCommandPrefix,
   resolveActiveRoles,
   resolveAdvisorRole,
@@ -51,13 +53,26 @@ import type { NativeMemoryReservation } from './native-working-memory'
 import type { RunOutputArchiver } from './run-output-archiver'
 
 export const DELIVERY_RECONCILIATION_TIMEOUT_MS = 10_000
-export const MAX_AGENT_OPERATIONS = 5
+export { MAX_AGENT_OPERATIONS, MAX_BACKGROUND_READ_ONLY_OPERATIONS }
 export const BACKGROUND_INPUT_REASON = 'Check the background work before sending another message.'
-export const MAX_ADAPTER_SLOTS = 5
+export const MAX_ADAPTER_SLOTS = MAX_AGENT_OPERATIONS
+
+export type AdmissionClass = 'foreground' | 'background_read_only'
 
 export interface AdapterSlotReservation {
   readonly token: symbol
+  readonly adapterKey: string
+  readonly admissionClass: AdmissionClass
   readonly release: () => void
+}
+
+export function runAdapterKey(
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  fanoutBatchId: string | null | undefined,
+  runId: string,
+): string {
+  return fanoutBatchId ? `${sessionId}:${agentId}:fanout:${runId}` : `${sessionId}:${agentId}`
 }
 export const PREPARATION_TIMEOUT_MS = 20_000
 export const AGY_PREPARATION_TIMEOUT_MS = 38_000
@@ -65,7 +80,7 @@ export const AGY_SKILL_DISCOVERY_OPERATION_MS = 36_000
 export const AGY_SKILL_DOCUMENT_OPERATION_MS = 38_000
 export const BACKGROUND_STOP_TIMEOUT_MS = 5_000
 export const CAPACITY_NOTICE =
-  'At most 5 Sessions can run Agents at once. Try again when one finishes.'
+  'At most 8 Sessions can run Agents at once. Try again when one finishes.'
 
 export interface ActiveExecution {
   adapter?: AgentAdapter | undefined
@@ -210,6 +225,7 @@ export interface NativeObservation {
   generation: string
   sessionId: string
   adapter: AgentAdapter
+  backgroundReadOnly?: boolean | undefined
   archiver: RunOutputArchiver
   foregroundExited: boolean
   observationController: AbortController

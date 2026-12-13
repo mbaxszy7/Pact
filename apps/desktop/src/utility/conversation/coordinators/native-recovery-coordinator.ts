@@ -759,11 +759,13 @@ export class NativeRecoveryCoordinator {
       this.core.nativeChecks.size >= MAX_PHYSICAL_NATIVE_CHECKS ||
       activeSilentCount >= MAX_CONCURRENT_SILENT_NATIVE_CHECKS ||
       this.core.gate.hasSessionOperation(sessionId, true, undefined, true) ||
-      this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS - 1
+      this.core.gate.availableSlots('background_read_only') <= 0
     ) {
       return { kind: 'denied' }
     }
-    const reservation = this.core.tryReserveAdapterSlot(adapterKey, MAX_ADAPTER_SLOTS - 1)
+    const reservation = this.core.tryReserveAdapterSlot(adapterKey, {
+      admissionClass: 'background_read_only',
+    })
     if (!reservation) return { kind: 'denied' }
     return { kind: 'admitted', reservation }
   }

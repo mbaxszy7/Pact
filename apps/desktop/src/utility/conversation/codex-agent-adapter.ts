@@ -329,6 +329,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                               input.turnWriteAccess === 'read_only' &&
                               (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
                               (input.subagentDepth ?? 0) === 0,
+                            delegationAvailable: this.runtime.nativeSourceContextSupported,
                           },
                         )
                       : frozenSourceInstructions,
@@ -340,7 +341,12 @@ export class CodexAgentAdapter implements AgentAdapter {
           ...(roleInstructions
             ? [{ type: 'text', text: `Role instructions:\n${roleInstructions}` }]
             : []),
-          ...codexPromptInput(input.promptEnvelope),
+          ...codexPromptInput(
+            input.promptEnvelope,
+            undefined,
+            undefined,
+            !this.runtime.nativeSourceContextSupported ? { omitCompactRoster: true } : undefined,
+          ),
         ],
         ...(input.model ? { model: input.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),
@@ -466,6 +472,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                                 owner.input.turnWriteAccess === 'read_only' &&
                                 (owner.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
                                 (owner.input.subagentDepth ?? 0) === 0,
+                              delegationAvailable: this.runtime.nativeSourceContextSupported,
                             },
                           )
                         : frozenSourceInstructions,
@@ -480,6 +487,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                 ? (target) => ownerSourceReader.navigation(target, owner.sourceReadForm ?? 'legacy')
                 : undefined,
               cutoffSourceNavigator(ownerSourceReader, owner.sourceReadForm ?? 'legacy'),
+              !this.runtime.nativeSourceContextSupported ? { omitCompactRoster: true } : undefined,
             ),
           ],
         },

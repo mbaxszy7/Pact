@@ -4,6 +4,8 @@ import { conversationStreamTraceSchema } from './conversation-stream-diagnostics
 import { errorMessageKeySchema, errorMessageParamsSchema } from './locale.js'
 
 export const CONVERSATION_INTEREST_ITEMS = 8
+export const MAX_AGENT_OPERATIONS = 8
+export const MAX_BACKGROUND_READ_ONLY_OPERATIONS = 6
 export const IPC_CHANNELS = {
   nativeSessionResolve: 'pact:native-session:resolve',
   nativeSessionOpened: 'pact:native-session:opened',
@@ -633,15 +635,18 @@ export const runtimeHealthSchema = z.object({
     .strictObject({
       interestedSessions: z.number().int().nonnegative().max(CONVERSATION_INTEREST_ITEMS),
       interestedSessionIds: z.array(z.string().uuid()).max(CONVERSATION_INTEREST_ITEMS).optional(),
-      streamTraces: z.array(conversationStreamTraceSchema).max(6).optional(),
+      streamTraces: z
+        .array(conversationStreamTraceSchema)
+        .max(MAX_AGENT_OPERATIONS + 1)
+        .optional(),
       suppressedProgress: z.number().int().nonnegative(),
       publishedProgress: z.number().int().nonnegative(),
       activeExecutions: z.number().int().nonnegative(),
       pendingStreamItems: z.number().int().nonnegative().optional(),
       preparingExecutions: z.number().int().nonnegative().optional(),
       nativeRebuilds: z.number().int().nonnegative().optional(),
-      nativeForks: z.number().int().nonnegative().max(5).optional(),
-      forkPreparations: z.number().int().nonnegative().max(5).optional(),
+      nativeForks: z.number().int().nonnegative().max(MAX_AGENT_OPERATIONS).optional(),
+      forkPreparations: z.number().int().nonnegative().max(MAX_AGENT_OPERATIONS).optional(),
       adapterSlots: z.number().int().nonnegative().optional(),
       completeReads: z.number().int().nonnegative(),
     })

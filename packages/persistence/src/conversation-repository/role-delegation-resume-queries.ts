@@ -1021,9 +1021,18 @@ export function beginDelegationResumeLeadRun(
     : undefined
   let patch: ConversationPatch
   try {
-    patch = host.runPatch(claimed.run.id)
+    patch = claimed.delegation.fanoutBatchId
+      ? host.createPatch(claimed.delegation.sessionId, {
+          runs: [claimed.run],
+          fanoutBatchId: claimed.delegation.fanoutBatchId,
+        })
+      : host.runPatch(claimed.run.id)
   } catch {
-    patch = host.metadataPatch(claimed.delegation.sessionId)
+    patch = claimed.delegation.fanoutBatchId
+      ? host.createPatch(claimed.delegation.sessionId, {
+          fanoutBatchId: claimed.delegation.fanoutBatchId,
+        })
+      : host.metadataPatch(claimed.delegation.sessionId)
   }
   return {
     run: claimed.run,
@@ -1591,7 +1600,7 @@ function cancelDelegationsWhere(
   sessionId: string,
   reason: string,
   runId?: string,
-): { readonly cancelledIds: string[] } {
+): { readonly cancelledIds: string[]; readonly affectedFanoutBatchIds: string[] } {
   return host.database.transaction((transaction) => {
     const now = new Date().toISOString()
     const stoppedRunDelegationId = runId
@@ -1783,6 +1792,13 @@ function cancelDelegationsWhere(
       .run()
     const affectedRows = [...cancelledRows, ...unclaimedResumes]
     const cancelledIds = affectedRows.map((r) => r.id)
+    const affectedFanoutBatchIds = [
+      ...new Set(
+        affectedRows
+          .map((r) => r.fanoutBatchId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    ]
     if (cancelledIds.length > 0) {
       if (runId) {
         repointOrClearAwaitingDelegationOnPlanTx(
@@ -1796,7 +1812,7 @@ function cancelDelegationsWhere(
         clearAwaitingDelegationOnPlanTx(host, sessionId, cancelledIds, 'stopped')
       }
     }
-    return { cancelledIds }
+    return { cancelledIds, affectedFanoutBatchIds }
   })
 }
 
@@ -1808,7 +1824,7 @@ export function cancelActiveDelegationsForStop(
   host: ConversationRepositoryHost,
   sessionId: string,
   reason = 'user_stopped',
-): { readonly cancelledIds: string[] } {
+): { readonly cancelledIds: string[]; readonly affectedFanoutBatchIds: string[] } {
   return cancelDelegationsWhere(host, sessionId, reason)
 }
 
@@ -1821,8 +1837,121 @@ export function cancelDelegationsForRunStop(
   sessionId: string,
   runId: string,
   reason = 'user_stopped',
-): { readonly cancelledIds: string[] } {
+): { readonly cancelledIds: string[]; readonly affectedFanoutBatchIds: string[] } {
   return cancelDelegationsWhere(host, sessionId, reason, runId)
+}
+
+export interface ExecutableDelegationCandidate {
+  readonly id: string
+  readonly sessionId: string
+  readonly parentRunId: string
+  readonly rootUserMessageId: string
+  readonly fanoutBatchId: string | null
+  readonly turnSequenceOrdinal: number
+  readonly targetRoleId: string
+  readonly targetRoleSlug: string
+  readonly targetAgentId: 'claude' | 'codex' | 'agy'
+  readonly capability: 'read_only' | 'write'
+  readonly turnWriteAccess: 'read_only' | 'write'
+  readonly status:
+    | 'queued_on_turn'
+    | 'awaiting_approval'
+    | 'approved'
+    | 'running'
+    | 'completed'
+    | 'declined'
+    | 'failed'
+    | 'cancelled'
+  readonly approvalKind: string | null
+  readonly specialistRunId: string | null
+  readonly resumeLeadRunId: string | null
+  readonly resumeClaimedAt: string | null
+  readonly resumeFailedAt: string | null
+  readonly clarificationJson: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface ExecutableDelegationCursor {
+  readonly createdAt: string
+  readonly id: string
+}
+
+/**
+ * Narrow keyset-paginated candidate scan for fair multi-session delegation refill without
+ * hydrating heavy `brief`, `context_refs_json`, or `result_summary` columns.
+ */
+export function listExecutableDelegationCandidates(
+  host: ConversationRepositoryHost,
+  options?: {
+    readonly limit?: number | undefined
+    readonly after?: ExecutableDelegationCursor | undefined
+  },
+): {
+  readonly items: ExecutableDelegationCandidate[]
+  readonly nextCursor?: ExecutableDelegationCursor | undefined
+} {
+  const safeLimit = Math.max(1, Math.min(256, Math.trunc(options?.limit ?? 128)))
+  const after = options?.after
+  const rows = host.database
+    .select({
+      id: roleDelegations.id,
+      sessionId: roleDelegations.sessionId,
+      parentRunId: roleDelegations.parentRunId,
+      rootUserMessageId: roleDelegations.rootUserMessageId,
+      fanoutBatchId: roleDelegations.fanoutBatchId,
+      turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
+      targetRoleId: roleDelegations.targetRoleId,
+      targetRoleSlug: roleDelegations.targetRoleSlug,
+      targetAgentId: roleDelegations.targetAgentId,
+      capability: roleDelegations.capability,
+      turnWriteAccess: roleDelegations.turnWriteAccess,
+      status: roleDelegations.status,
+      approvalKind: roleDelegations.approvalKind,
+      specialistRunId: roleDelegations.specialistRunId,
+      resumeLeadRunId: roleDelegations.resumeLeadRunId,
+      resumeClaimedAt: roleDelegations.resumeClaimedAt,
+      resumeFailedAt: roleDelegations.resumeFailedAt,
+      clarificationJson: roleDelegations.clarificationJson,
+      createdAt: roleDelegations.createdAt,
+      updatedAt: roleDelegations.updatedAt,
+    })
+    .from(roleDelegations)
+    .innerJoin(sessions, eq(sessions.id, roleDelegations.sessionId))
+    .where(
+      and(
+        ne(sessions.status, 'archived'),
+        isNull(sessions.archivedAt),
+        or(
+          inArray(roleDelegations.status, ['queued_on_turn', 'approved', 'running']),
+          and(
+            inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+            isNull(roleDelegations.resumeClaimedAt),
+          ),
+        ),
+        ...(after
+          ? [
+              or(
+                gt(roleDelegations.createdAt, after.createdAt),
+                and(
+                  eq(roleDelegations.createdAt, after.createdAt),
+                  gt(roleDelegations.id, after.id),
+                ),
+              ),
+            ]
+          : []),
+      ),
+    )
+    .orderBy(asc(roleDelegations.createdAt), asc(roleDelegations.id))
+    .limit(safeLimit + 1)
+    .all()
+  const hasMore = rows.length > safeLimit
+  const items = hasMore ? rows.slice(0, safeLimit) : rows
+  const tail = items.at(-1)
+  return {
+    items,
+    ...(hasMore && tail ? { nextCursor: { createdAt: tail.createdAt, id: tail.id } } : {}),
+  }
 }
 
 /**
@@ -2274,6 +2403,32 @@ export function listDelegationsForSession(
     .from(roleDelegations)
     .where(eq(roleDelegations.sessionId, sessionId))
     .orderBy(asc(roleDelegations.createdAt), asc(roleDelegations.turnSequenceOrdinal))
+    .limit(safeLimit)
+    .all()
+    .map(toDelegationSummary)
+}
+
+/**
+ * Lists currently active/unclaimed delegations for a session ordered newest-first so long
+ * sessions with >64 historical rows still discover their live fan-out batch on breaker pause.
+ */
+export function listActiveBatchDelegationsForSession(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  limit = 32,
+): RoleDelegationSummary[] {
+  const safeLimit = Math.max(1, Math.min(64, Math.trunc(limit)))
+  return host.database
+    .select(delegationSummaryColumns)
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        isNull(roleDelegations.resumeClaimedAt),
+        ne(roleDelegations.status, 'cancelled'),
+      ),
+    )
+    .orderBy(desc(roleDelegations.createdAt), desc(roleDelegations.id))
     .limit(safeLimit)
     .all()
     .map(toDelegationSummary)

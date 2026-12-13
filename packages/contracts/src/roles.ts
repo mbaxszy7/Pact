@@ -26,36 +26,48 @@ export const MAX_WRITE_SCOPE_CHARS = 240
 export const MAX_DELEGATION_SUMMARY_BYTES = 1_536
 export const MAX_DELEGATION_PATCH_ITEMS = 4
 export const MAX_NATIVE_CONTEXT_PATCH_ITEMS = 8
-export const DELEGATION_READ_ONLY_AUTO_LIMIT = 6
 export const DELEGATION_READ_ONLY_MAX_LIMIT = 20
+export const DELEGATION_READ_ONLY_AUTO_LIMIT = DELEGATION_READ_ONLY_MAX_LIMIT
 export const DELEGATION_WRITE_MAX_LIMIT = 6
+export const MAX_READ_ONLY_DELEGATIONS_PER_TURN = 16
+export const MAX_DELEGATED_READ_ONLY_CONCURRENCY = 6
+/** Direct multi-`@role` user mention fan-out cap (decoupled from Lead logical batches). */
 export const MAX_PARALLEL_READ_ONLY_FANOUT = 4
+export const MAX_FANOUT_BATCH_PROJECTION_BYTES = 8 * 1024
+export const MAX_PAGE_FANOUT_BATCHES = 4
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
+export const USER_SKIPPED_QUEUED_REASON = 'user_skipped_queued' as const
+
+export function requiredReadOnlyDelegationApproval(input: {
+  readonly readOnlyUsed: number
+  readonly limitDisabled: boolean
+}): 'limit_read_only' | undefined {
+  return !input.limitDisabled && input.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT
+    ? 'limit_read_only'
+    : undefined
+}
 
 export const COMPACT_ROSTER_PLANNING_RULES = [
   'Delegation guidelines:',
-  '1. Respect user-configured role ownership (specialty-first): whenever a task or subtask matches a configured role’s declared specialty — whether a read-only specialist (investigation, triage, review, analysis) or a write-capable specialist (edits within declared scope) — proactively delegate it via delegate_role instead of doing everything solo as Lead.',
-  `2. Parallel read-only fan-out & rich briefs: you may invoke delegate_role up to ${MAX_PARALLEL_READ_ONLY_FANOUT} times in one Lead turn for independent read-only roles (or 1 write-capable role per turn). Pass full multi-line context, logs, constraints, and questions directly in the optional brief field (up to 16 KiB) instead of writing temporary handoff files.`,
-  '3. Handle work directly as Lead when no configured role matches the specialty/scope, for trivial single-step lookups, or when the user explicitly asks Lead to handle it directly.',
-  '4. If the user skips/declines a delegation or a quota limit stops it, finish directly or ask the user instead of re-requesting the same role.',
-  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets for the same specialty into one delegate_role call instead of serial calls.',
+  '1. Specialty-first ownership: whenever subtasks match a configured role’s specialty, need cross-model review, or benefit from isolated clean context, proactively delegate via delegate_role instead of doing everything solo or bypassing roles with native subagents.',
+  `2. Batch independent read-only work: submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short Lead turn (the same read-only role may be called multiple times for distinct targets; or 1 exclusive write role per turn). Pass full context in brief (up to 16 KiB); Pact schedules concurrency automatically and resumes you once all siblings settle.`,
+  '3. Keep dependent tasks sequential; handle trivial lookups or unmatched work directly (using authorized native read-only subagents only when verified for your turn).',
+  '4. If the user skips/declines a role or a limit stops it, finish directly or ask instead of re-requesting.',
 ].join('\n')
 
 export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
   'Lead coordinator mode (Read-only):',
-  '1. You are in Read-only coordinator mode and cannot directly edit files or run write commands.',
-  `2. Specialty-first delegation: proactively delegate matching investigation, triage, or review work to read-only roles (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} in parallel per turn) and file edits to a write-capable role whose declared specialty and scope genuinely cover the target files; call Pact's delegate_role tool (not a native subagent) and pass full multi-line context directly in brief (up to 16 KiB).`,
-  '3. Never force mismatched edits onto an unrelated write role (e.g., do not send app code edits to a tests-only role). If no matching write role is configured, explain what is missing and guide the user to add a role or switch Lead to Can edit files in Session settings.',
-  '4. If the user skips/declines a delegation or a limit stops it, stop re-requesting that role and explain the next steps.',
-  '5. Delegated roles can use native read-only subagents in parallel; bundle related independent targets into one delegate_role call instead of serial calls.',
+  '1. You are in Read-only mode and cannot edit files or run mutating commands directly.',
+  `2. Specialty-first delegation: submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short turn (same role allowed for distinct targets; Pact schedules concurrency automatically), or 1 matching write role whose specialty and scope cover target files. Pass full context in brief (up to 16 KiB).`,
+  '3. Never force mismatched edits onto an unrelated write role; if no matching write role exists, guide the user to add one or switch Lead to Can edit files in Session settings.',
+  '4. For unmatched general read-only exploration, use verified native read-only subagents only when authorized for this turn; if a delegation is declined or capped, stop re-requesting it.',
 ].join('\n')
 
 export const COMPACT_ROSTER_PLANNING_STAGE_RULES = [
   'Planning stage delegation guidelines (read-only specialists only):',
-  `1. Proactively delegate independent read-only architecture, triage, or risk investigations via delegate_role (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only roles in parallel per turn) and pass full multi-line context in brief (up to 16 KiB).`,
-  '2. File-editing roles are disabled during planning; reserve implementation edits for after the plan is approved.',
-  '3. If the user skips/declines a delegation or a quota limit stops it, finish planning directly without re-requesting the same role.',
-  '4. Delegated roles can use native read-only subagents in parallel; bundle related targets for the same specialty into one delegate_role call.',
+  `1. Proactively submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short turn (same role allowed for distinct targets; Pact schedules concurrency and resumes you once settled). Pass full context in brief (up to 16 KiB).`,
+  '2. File-editing roles are disabled during planning; reserve edits for after approval.',
+  '3. If a delegation is skipped/declined or capped, finish planning directly without re-requesting.',
 ].join('\n')
 
 export function buildLeadCompactRosterPrompt(
@@ -75,8 +87,8 @@ export function buildLeadCompactRosterPrompt(
       ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
       : COMPACT_ROSTER_PLANNING_RULES
   const header = options?.readOnlyOnly
-    ? `Available read-only roles for planning (delegate_role: up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel; file-editing roles disabled until implementation):`
-    : `Available session roles (delegate_role: up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel, or 1 write per turn):`
+    ? `Available read-only roles for planning (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn; file-editing roles disabled until implementation):`
+    : `Available session roles (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn, or 1 write per turn):`
   const fullRoster = serializeCompactRoster(effectiveRoles, { includeMetadata: true })
   const fullPrompt = `${header}\n${fullRoster}\n\n${rules}`
   if (utf8ByteLength(fullPrompt) <= MAX_COMPACT_ROSTER_BYTES) {
@@ -94,10 +106,10 @@ export function buildLeadCompactRosterPrompt(
 export function buildDelegateRoleToolDescription(compactRoster?: string): string {
   const planningReadOnlyOnly = Boolean(compactRoster?.includes('file-editing roles disabled'))
   const base = planningReadOnlyOnly
-    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel; file-editing roles disabled during planning). ` +
-      'Provide roleSlug, goal, doneCriteria, and optional multi-line brief (up to 16 KiB) for full context, then end this short Lead turn so Pact runs the specialist(s) and resumes you with the result.'
-    : `Delegate a focused task to an active session role via Pact (up to ${MAX_PARALLEL_READ_ONLY_FANOUT} read-only in parallel, or 1 write per turn). ` +
-      'Use proactively whenever a subtask matches a role specialty. Provide roleSlug, goal, doneCriteria, and optional multi-line brief (up to 16 KiB) for full context, then end this short Lead turn so Pact can enforce policy/approval, run the specialist(s), and resume you with the result.'
+    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn; same role allowed for distinct targets; file-editing roles disabled during planning). ` +
+      'Provide roleSlug, goal, doneCriteria, and optional brief (up to 16 KiB). Submit all independent read-only delegations in this short Lead turn, then end the turn promptly without synthesizing early; Pact schedules concurrency and resumes you once the whole batch settles.'
+    : `Delegate a focused task to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn, or 1 exclusive write role per turn; same read-only role allowed for distinct targets). ` +
+      'Use proactively whenever subtasks match a role specialty. Provide roleSlug, goal, doneCriteria, and optional brief (up to 16 KiB). Submit all independent read-only delegations in this short Lead turn, then end the turn promptly without synthesizing early; Pact schedules concurrency and resumes you once settled.'
   if (!compactRoster) return base
   const roleBadges: string[] = []
   let badgeChars = 0
@@ -459,6 +471,7 @@ export function measureLeadCompactRosterBytes(roles: readonly CompactRosterEntry
   return Math.max(
     utf8ByteLength(buildLeadCompactRosterPrompt(roles)),
     utf8ByteLength(buildLeadCompactRosterPrompt(roles, { leadReadOnly: true })),
+    utf8ByteLength(buildLeadCompactRosterPrompt(roles, { readOnlyOnly: true })),
   )
 }
 
@@ -937,6 +950,106 @@ export const roleDelegationSummarySchema = z
     `Role delegation summary must not exceed ${MAX_DELEGATION_SUMMARY_BYTES} UTF-8 bytes.`,
   )
 export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
+
+export const MAX_FANOUT_MEMBER_GOAL_CHARS = 120
+const MAX_FANOUT_MEMBER_GOAL_JSON_BYTES = 160
+
+export const fanoutMemberProjectionSchema = z.strictObject({
+  delegationId: z.string().uuid(),
+  ordinal: z.number().int().positive(),
+  roleSlug: roleSlugSchema,
+  agentId: roleAgentSchema,
+  status: roleDelegationStatusSchema,
+  goal: z.string().min(1).max(MAX_FANOUT_MEMBER_GOAL_CHARS).optional(),
+  specialistRunId: z.string().uuid().optional(),
+  clarificationStatus: z.enum(['pending_lead', 'pending_user', 'answered']).optional(),
+  outcomeKind: wireDelegationOutcomeKindSchema.optional(),
+  canSkip: z.boolean(),
+  skipped: z.boolean().optional(),
+})
+export type FanoutMemberProjection = z.infer<typeof fanoutMemberProjectionSchema>
+
+export const fanoutBatchProjectionSchema = z
+  .strictObject({
+    batchId: z.string().uuid(),
+    parentRunId: z.string().uuid(),
+    rootUserMessageId: z.string().uuid(),
+    members: z.array(fanoutMemberProjectionSchema).min(1).max(MAX_READ_ONLY_DELEGATIONS_PER_TURN),
+  })
+  .superRefine((value, ctx) => {
+    const seen = new Set<string>()
+    for (let i = 0; i < value.members.length; i += 1) {
+      const member = value.members[i]!
+      if (seen.has(member.delegationId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['members', i, 'delegationId'],
+          message: 'Fan-out batch projection must not contain duplicate delegationId values.',
+        })
+      }
+      seen.add(member.delegationId)
+    }
+    if (utf8ByteLength(JSON.stringify(value)) > MAX_FANOUT_BATCH_PROJECTION_BYTES) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Fan-out batch projection must not exceed ${MAX_FANOUT_BATCH_PROJECTION_BYTES} UTF-8 bytes.`,
+      })
+    }
+  })
+export type FanoutBatchProjection = z.infer<typeof fanoutBatchProjectionSchema>
+
+export function buildBoundedFanoutBatchProjection(input: {
+  readonly batchId: string
+  readonly parentRunId: string
+  readonly rootUserMessageId: string
+  readonly members: readonly (Omit<FanoutMemberProjection, 'goal'> & {
+    readonly goal?: string | null | undefined
+  })[]
+}): FanoutBatchProjection | undefined {
+  if (input.members.length === 0) return undefined
+  const boundedMembers: FanoutMemberProjection[] = input.members
+    .slice(0, MAX_READ_ONLY_DELEGATIONS_PER_TURN)
+    .toSorted((a, b) => a.ordinal - b.ordinal || a.delegationId.localeCompare(b.delegationId))
+    .map((member) => {
+      const trimmedGoal = member.goal?.trim()
+      const boundedGoal = trimmedGoal
+        ? truncateStringToJsonBytes(
+            sliceCodePoints(trimmedGoal, MAX_FANOUT_MEMBER_GOAL_CHARS),
+            MAX_FANOUT_MEMBER_GOAL_JSON_BYTES,
+            '…',
+          )
+        : undefined
+      const item: FanoutMemberProjection = {
+        delegationId: member.delegationId,
+        ordinal: member.ordinal,
+        roleSlug: member.roleSlug,
+        agentId: member.agentId,
+        status: member.status,
+        canSkip: member.canSkip,
+      }
+      if (boundedGoal) item.goal = boundedGoal
+      if (member.specialistRunId) item.specialistRunId = member.specialistRunId
+      if (member.clarificationStatus) item.clarificationStatus = member.clarificationStatus
+      if (member.outcomeKind) item.outcomeKind = member.outcomeKind
+      if (member.skipped) item.skipped = true
+      return item
+    })
+  const candidate: FanoutBatchProjection = {
+    batchId: input.batchId,
+    parentRunId: input.parentRunId,
+    rootUserMessageId: input.rootUserMessageId,
+    members: boundedMembers,
+  }
+  if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_FANOUT_BATCH_PROJECTION_BYTES) {
+    return fanoutBatchProjectionSchema.parse(candidate)
+  }
+  // Deterministic fallback: drop optional goals if 16 full CJK entries ever approach 8 KiB.
+  const stripped: FanoutBatchProjection = {
+    ...candidate,
+    members: boundedMembers.map(({ goal: _goal, ...rest }) => rest),
+  }
+  return fanoutBatchProjectionSchema.parse(stripped)
+}
 
 export function defaultBuiltInAdvisorRole(
   agentId: RoleAgentId,
@@ -1532,6 +1645,7 @@ export const roleDelegationDecisionSchema = z.enum([
   'allow_session',
   'disable_limit_and_allow',
   'decline',
+  'skip_queued',
   'answer_clarification',
   'retry_resume',
 ])
@@ -1558,6 +1672,13 @@ export const roleDelegationRespondInputSchema = z
         code: 'custom',
         path: ['answer'],
         message: 'answer is only valid when decision is answer_clarification.',
+      })
+    }
+    if (value.decision === 'skip_queued' && value.expectedApprovalKind !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['expectedApprovalKind'],
+        message: 'expectedApprovalKind is not valid when decision is skip_queued.',
       })
     }
   })

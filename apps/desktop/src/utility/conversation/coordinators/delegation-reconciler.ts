@@ -1,0 +1,637 @@
+import { LEAD_ROLE_ID, type AgentRun, type RuntimeAgentId } from '@pact/contracts'
+
+import type { ConversationRuntimeCore } from '../conversation-runtime-core'
+import type { PrepSlotHandle } from './delegation-prep-slots'
+
+import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
+
+export type ExecutableDelegationCandidate = ReturnType<
+  ConversationRuntimeCore['conversations']['listExecutableDelegationCandidates']
+>['items'][number]
+
+function parseCandidateClarificationStatus(
+  clarificationJson: string | null,
+): 'pending_lead' | 'pending_user' | 'answered' | undefined {
+  if (!clarificationJson) return undefined
+  try {
+    const parsed: unknown = JSON.parse(clarificationJson)
+    if (parsed && typeof parsed === 'object') {
+      const status = Reflect.get(parsed, 'status')
+      if (status === 'pending_lead' || status === 'pending_user' || status === 'answered') {
+        return status
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+export function isDelegationEntryUnsettled(entry: {
+  readonly status: string
+  readonly clarification?: { readonly status: string } | null | undefined
+}): boolean {
+  if (entry.status === 'cancelled') return false
+  return (
+    entry.status === 'queued_on_turn' ||
+    entry.status === 'awaiting_approval' ||
+    entry.status === 'approved' ||
+    entry.status === 'running' ||
+    entry.clarification?.status === 'pending_lead' ||
+    entry.clarification?.status === 'pending_user'
+  )
+}
+
+function compareScanCursor(
+  left: { readonly createdAt: string; readonly id: string },
+  right: { readonly createdAt: string; readonly id: string },
+): number {
+  if (left.createdAt !== right.createdAt) return left.createdAt < right.createdAt ? -1 : 1
+  if (left.id !== right.id) return left.id < right.id ? -1 : 1
+  return 0
+}
+
+export interface DelegationReconcilerHost {
+  readonly core: ConversationRuntimeCore
+  readonly lastRefilledSessionId: string | undefined
+  setLastRefilledSessionId(sessionId: string): void
+  readonly scanCursor: { readonly createdAt: string; readonly id: string } | undefined
+  setScanCursor(cursor: { readonly createdAt: string; readonly id: string } | undefined): void
+  readonly scanCycleOrigin: { readonly createdAt: string; readonly id: string } | undefined
+  setScanCycleOrigin(cursor: { readonly createdAt: string; readonly id: string } | undefined): void
+  readonly scanCycleWrapped: boolean
+  setScanCycleWrapped(wrapped: boolean): void
+  verifyParentTurnForFanoutDispatch(
+    sessionId: string,
+    parentRunId: string,
+  ): 'ready' | 'wait' | 'superseded'
+  isAdvancingSession(sessionId: string): boolean
+  isAdvancingOrPreparing(sessionId: string): boolean
+  hasActivePreparationForDelegation(delegationId: string): boolean
+  hasActivePreparationForBatch(sessionId: string, fanoutBatchId: string): boolean
+  isDispatchingDelegation(delegationId: string): boolean
+  isDelegationBreakerPaused(delegation: {
+    readonly id: string
+    readonly sessionId: string
+    readonly fanoutBatchId?: string | null | undefined
+  }): boolean
+  hasBackgroundWorkBlockingDelegation(
+    sessionId: string,
+    ignoreFanoutBatchId?: string | null,
+  ): boolean
+  hasUnsettledBatchEffectsForClarification(delegation: {
+    readonly id: string
+    readonly sessionId: string
+    readonly fanoutBatchId?: string | null | undefined
+  }): boolean
+  hasOwnFanoutBatchDraining(sessionId: string, fanoutBatchId: string): boolean
+  canStartParallelFanoutSlot(
+    sessionId: string,
+    fanoutBatchId: string | null | undefined,
+    turnWriteAccess: 'read_only' | 'write',
+  ): boolean
+  tryAcquireReconcilerSlot(
+    sessionId: string,
+    candidate: ExecutableDelegationCandidate,
+    stage: 'clarify' | 'evaluate' | 'dispatch' | 'resume',
+    admissionClass: AdmissionClass,
+  ): PrepSlotHandle | undefined
+  getOrFreezeFanoutContextCutoff(sessionId: string, fanoutBatchId: string): unknown
+  delegationAdvanceIdentity(
+    delegation: { readonly id: string; readonly fanoutBatchId?: string | null | undefined },
+    stage: string,
+  ): string
+  enqueueSessionAdvance(
+    sessionId: string,
+    identity: string,
+    work: () => Promise<boolean | void>,
+    options?: { readonly inheritedSlot?: PrepSlotHandle | undefined },
+  ): void
+  launchDelegationPreparation(
+    delegation: {
+      readonly id: string
+      readonly sessionId: string
+      readonly parentRunId: string
+      readonly targetAgentId: RuntimeAgentId
+      readonly fanoutBatchId?: string | null | undefined
+      readonly turnWriteAccess: 'read_only' | 'write'
+    },
+    mode: 'evaluate' | 'dispatch',
+  ): boolean
+  evaluateAndAdvanceDelegation(
+    delegationId: string,
+    inheritedSlot?: PrepSlotHandle,
+  ): Promise<'progressed' | 'stopped' | 'deferred'>
+  advanceFanoutBatchAfterSettlement(
+    sessionId: string,
+    fanoutBatchId: string,
+    inheritedSlot?: PrepSlotHandle,
+  ): Promise<boolean>
+  handleSettledRun(run: AgentRun): Promise<boolean>
+  handleSettledClarificationLeadRun(
+    leadRun: AgentRun,
+    delegation: NonNullable<
+      ReturnType<ConversationRuntimeCore['conversations']['getRoleDelegation']>
+    >,
+  ): Promise<boolean>
+  recordResumeFailureAndPause(
+    delegation: {
+      readonly id: string
+      readonly sessionId: string
+      readonly parentRunId: string
+      readonly specialistRunId?: string | null | undefined
+      readonly targetAgentId: RuntimeAgentId
+      readonly fanoutBatchId?: string | null | undefined
+    },
+    reason: string,
+    diagnosticReason: 'background_work_unconfirmed',
+  ): void
+  runSilentLeadClarification(delegationId: string, inheritedSlot?: PrepSlotHandle): Promise<boolean>
+  dispatchApprovedSpecialist(
+    delegationId: string,
+    authorization: {
+      readonly mode: 'user_approved'
+      readonly inheritedSlot?: PrepSlotHandle | undefined
+    },
+  ): Promise<unknown>
+  resumeLeadAfterDelegation(delegationId: string, inheritedSlot?: PrepSlotHandle): Promise<boolean>
+}
+
+/**
+ * Bounded keyset-paginated scan + fair round-robin multi-session refill scheduler.
+ * Runs zero-slot local bookkeeping transitions first, then rotates eligible sessions
+ * launching at most one new preparation per session per pass under unified 8/6/2 admission.
+ */
+export function reconcilePendingDelegationSessions(host: DelegationReconcilerHost): void {
+  const { core } = host
+  if (core.disposed || core.gate.nativeQuitSealed()) return
+
+  const allCandidates: ExecutableDelegationCandidate[] = []
+  const seenCandidateIds = new Set<string>()
+  const cycleOrigin = host.scanCycleOrigin ?? host.scanCursor
+  let cursor = host.scanCursor
+  let wrappedInCycle = host.scanCycleWrapped
+  let reachedCycleOrigin = false
+  let hasMoreAfterWindow = false
+  const maxPages = 8
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const page = core.conversations.listExecutableDelegationCandidates({
+      limit: 128,
+      ...(cursor ? { after: cursor } : {}),
+    })
+    for (const item of page.items) {
+      if (!seenCandidateIds.has(item.id)) {
+        seenCandidateIds.add(item.id)
+        allCandidates.push(item)
+      }
+    }
+    if (page.nextCursor) {
+      cursor = page.nextCursor
+      if (wrappedInCycle && cycleOrigin && compareScanCursor(cursor, cycleOrigin) >= 0) {
+        reachedCycleOrigin = true
+        break
+      }
+      if (pageIndex === maxPages - 1) hasMoreAfterWindow = true
+      continue
+    }
+    // Reached end of table: wrap to head once if we started mid-table so head sessions aren't starved.
+    if (cycleOrigin && !wrappedInCycle) {
+      wrappedInCycle = true
+      cursor = undefined
+      continue
+    }
+    cursor = undefined
+    reachedCycleOrigin = true
+    break
+  }
+  host.setScanCursor(hasMoreAfterWindow && !reachedCycleOrigin ? cursor : undefined)
+  if (allCandidates.length === 0) {
+    host.setScanCycleOrigin(undefined)
+    host.setScanCycleWrapped(false)
+    return
+  }
+  core.recovery.preemptSilentNativeChecksForCapacity()
+
+  const bookkeepingSessions = new Set<string>()
+  const launchableBySession = new Map<string, ExecutableDelegationCandidate[]>()
+  const batchSettledCache = new Map<string, boolean>()
+  const parentTurnVerdicts = new Map<string, 'ready' | 'wait' | 'superseded'>()
+  const isBatchSettled = (sessionId: string, fanoutBatchId: string): boolean => {
+    const cacheKey = `${sessionId}:${fanoutBatchId}`
+    const cached = batchSettledCache.get(cacheKey)
+    if (cached !== undefined) return cached
+    const settled =
+      !core.conversations
+        .listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
+        .some(isDelegationEntryUnsettled) &&
+      !host.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)
+    batchSettledCache.set(cacheKey, settled)
+    return settled
+  }
+  const verifyParentTurn = (
+    sessionId: string,
+    parentRunId: string,
+  ): 'ready' | 'wait' | 'superseded' => {
+    const cached = parentTurnVerdicts.get(parentRunId)
+    if (cached !== undefined) return cached
+    const verdict = host.verifyParentTurnForFanoutDispatch(sessionId, parentRunId)
+    parentTurnVerdicts.set(parentRunId, verdict)
+    return verdict
+  }
+
+  // Pass 1: Zero-slot local bookkeeping transitions & collect launchable candidates per session.
+  for (const candidate of allCandidates) {
+    if (core.conversations.archives.blocksSession(candidate.sessionId)) continue
+    const clarificationStatus = parseCandidateClarificationStatus(candidate.clarificationJson)
+
+    if (
+      candidate.status === 'queued_on_turn' &&
+      !bookkeepingSessions.has(candidate.sessionId) &&
+      !host.isAdvancingOrPreparing(candidate.sessionId) &&
+      !core.executor.isFinalizingWorkspaceChanges(candidate.parentRunId)
+    ) {
+      const parentRun = core.conversations.findRun(candidate.parentRunId)
+      if (
+        parentRun &&
+        (parentRun.nativeEffectsState === 'unknown' ||
+          parentRun.controlDisposition === 'abandoned' ||
+          ['interrupted', 'failed'].includes(parentRun.status))
+      ) {
+        bookkeepingSessions.add(candidate.sessionId)
+        host.enqueueSessionAdvance(
+          candidate.sessionId,
+          host.delegationAdvanceIdentity(candidate, 'parent'),
+          () => host.handleSettledRun(parentRun),
+        )
+        continue
+      }
+    }
+
+    if (
+      clarificationStatus === 'pending_lead' &&
+      !bookkeepingSessions.has(candidate.sessionId) &&
+      !host.isAdvancingOrPreparing(candidate.sessionId)
+    ) {
+      const existingMicroTurn = core.conversations.findLatestFanoutClarificationLeadRun(
+        candidate.sessionId,
+        candidate.id,
+      )
+      if (existingMicroTurn) {
+        if (
+          !['starting', 'running', 'recovering'].includes(existingMicroTurn.status) &&
+          existingMicroTurn.nativeEffectsState !== 'pending' &&
+          !core.activeExecutions.getByRunId(existingMicroTurn.id) &&
+          !core.nativeObservations.has(existingMicroTurn.id) &&
+          !core.executor.isFinalizingWorkspaceChanges(existingMicroTurn.id)
+        ) {
+          const fullRecord = core.conversations.getRoleDelegation(candidate.id)
+          if (fullRecord) {
+            bookkeepingSessions.add(candidate.sessionId)
+            host.enqueueSessionAdvance(
+              candidate.sessionId,
+              host.delegationAdvanceIdentity(candidate, 'clarify'),
+              () => host.handleSettledClarificationLeadRun(existingMicroTurn, fullRecord),
+            )
+          }
+        }
+        continue
+      }
+    }
+
+    const restartPausedTask = core.conversations.collaboration(candidate.sessionId)
+    if (
+      restartPausedTask &&
+      !restartPausedTask.ending &&
+      restartPausedTask.status !== 'complete' &&
+      restartPausedTask.automation === 'paused' &&
+      restartPausedTask.pauseReason === 'restart' &&
+      (restartPausedTask.runId === candidate.parentRunId ||
+        restartPausedTask.awaitingDelegationId === candidate.id) &&
+      (candidate.status === 'queued_on_turn' ||
+        candidate.status === 'approved' ||
+        clarificationStatus === 'pending_lead')
+    ) {
+      continue
+    }
+
+    if (
+      candidate.status === 'running' &&
+      candidate.specialistRunId &&
+      clarificationStatus !== 'pending_lead' &&
+      clarificationStatus !== 'pending_user' &&
+      !bookkeepingSessions.has(candidate.sessionId) &&
+      !host.isAdvancingSession(candidate.sessionId) &&
+      !core.activeExecutions.getByRunId(candidate.specialistRunId) &&
+      !core.executor.isFinalizingWorkspaceChanges(candidate.specialistRunId)
+    ) {
+      const specialistRun = core.conversations.findRun(candidate.specialistRunId)
+      if (
+        specialistRun &&
+        !['starting', 'running', 'recovering'].includes(specialistRun.status) &&
+        specialistRun.nativeEffectsState !== 'pending'
+      ) {
+        bookkeepingSessions.add(candidate.sessionId)
+        host.enqueueSessionAdvance(
+          candidate.sessionId,
+          host.delegationAdvanceIdentity(candidate, 'settle'),
+          () => host.handleSettledRun(specialistRun),
+        )
+        continue
+      }
+    }
+
+    if (
+      (candidate.status === 'completed' ||
+        candidate.status === 'declined' ||
+        candidate.status === 'failed') &&
+      candidate.resumeClaimedAt === null &&
+      !bookkeepingSessions.has(candidate.sessionId) &&
+      !host.isAdvancingOrPreparing(candidate.sessionId) &&
+      !core.activeExecutions.has(candidate.sessionId)
+    ) {
+      const specialistRun = candidate.specialistRunId
+        ? core.conversations.findRun(candidate.specialistRunId)
+        : undefined
+      if (
+        specialistRun?.nativeEffectsState === 'unknown' &&
+        specialistRun.controlDisposition !== 'abandoned'
+      ) {
+        const batchSettled =
+          !candidate.fanoutBatchId || isBatchSettled(candidate.sessionId, candidate.fanoutBatchId)
+        if (batchSettled) {
+          bookkeepingSessions.add(candidate.sessionId)
+          host.recordResumeFailureAndPause(
+            candidate,
+            'background_work_unconfirmed',
+            'background_work_unconfirmed',
+          )
+          continue
+        }
+      }
+    }
+
+    if (clarificationStatus === 'pending_user') continue
+    if (candidate.status === 'running' && clarificationStatus !== 'pending_lead') continue
+    if (
+      host.hasActivePreparationForDelegation(candidate.id) ||
+      host.isDispatchingDelegation(candidate.id)
+    ) {
+      continue
+    }
+
+    const list = launchableBySession.get(candidate.sessionId)
+    if (list) list.push(candidate)
+    else launchableBySession.set(candidate.sessionId, [candidate])
+  }
+
+  if (launchableBySession.size === 0) {
+    if (
+      hasMoreAfterWindow &&
+      !reachedCycleOrigin &&
+      bookkeepingSessions.size === 0 &&
+      (core.gate.availableSlots('foreground') > 0 ||
+        core.gate.availableSlots('background_read_only') > 0)
+    ) {
+      host.setScanCycleOrigin(cycleOrigin)
+      host.setScanCycleWrapped(wrappedInCycle)
+      core.collaboration.schedulePendingRoutedContinuations()
+    } else {
+      host.setScanCycleOrigin(undefined)
+      host.setScanCycleWrapped(false)
+    }
+    return
+  }
+
+  // Pass 2: Fair round-robin refill across eligible sessions (1 launch per session per pass).
+  const sessionOrder = [...launchableBySession.keys()]
+  if (host.lastRefilledSessionId) {
+    const idx = sessionOrder.indexOf(host.lastRefilledSessionId)
+    if (idx >= 0 && sessionOrder.length > 1) {
+      sessionOrder.push(...sessionOrder.splice(0, idx + 1))
+    }
+  }
+
+  const sessionCursors = new Map<string, number>()
+  const exclusiveScheduledSessions = new Set<string>(bookkeepingSessions)
+  const maxRounds = MAX_AGENT_OPERATIONS * 2
+  let anyProgress = false
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    if (
+      core.gate.availableSlots('foreground') <= 0 &&
+      core.gate.availableSlots('background_read_only') <= 0
+    ) {
+      break
+    }
+    let roundProgress = false
+    for (const sessionId of sessionOrder) {
+      if (exclusiveScheduledSessions.has(sessionId) || host.isAdvancingSession(sessionId)) {
+        continue
+      }
+      const candidates = launchableBySession.get(sessionId)
+      if (!candidates) continue
+      let idx = sessionCursors.get(sessionId) ?? 0
+      while (idx < candidates.length) {
+        const candidate = candidates[idx]!
+        idx += 1
+        if (
+          host.hasActivePreparationForDelegation(candidate.id) ||
+          host.isDispatchingDelegation(candidate.id)
+        ) {
+          continue
+        }
+        const clarificationStatus = parseCandidateClarificationStatus(candidate.clarificationJson)
+        const activeInSession = core.activeExecutions.forSession(sessionId)
+        const pendingLeadCompatible =
+          clarificationStatus === 'pending_lead' &&
+          !activeInSession.some((entry) => (entry.run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) &&
+          (activeInSession.length === 0 ||
+            (Boolean(candidate.fanoutBatchId) &&
+              activeInSession.every(
+                (entry) =>
+                  entry.run.fanoutBatchId === candidate.fanoutBatchId &&
+                  entry.run.turnWriteAccess === 'read_only',
+              )))
+
+        if (clarificationStatus === 'pending_lead') {
+          if (!pendingLeadCompatible || host.isDelegationBreakerPaused(candidate)) continue
+          if (
+            host.hasBackgroundWorkBlockingDelegation(sessionId, candidate.fanoutBatchId) ||
+            host.isAdvancingOrPreparing(sessionId) ||
+            host.hasUnsettledBatchEffectsForClarification(candidate)
+          ) {
+            continue
+          }
+          if (candidate.specialistRunId) {
+            const specRun = core.conversations.findRun(candidate.specialistRunId)
+            if (
+              specRun?.nativeEffectsState === 'unknown' &&
+              specRun.controlDisposition !== 'abandoned'
+            ) {
+              continue
+            }
+          }
+          const slot = host.tryAcquireReconcilerSlot(
+            sessionId,
+            candidate,
+            'clarify',
+            'background_read_only',
+          )
+          if (!slot) continue
+          exclusiveScheduledSessions.add(sessionId)
+          host.enqueueSessionAdvance(
+            sessionId,
+            host.delegationAdvanceIdentity(candidate, 'clarify'),
+            () => host.runSilentLeadClarification(candidate.id, slot),
+            { inheritedSlot: slot },
+          )
+          host.setLastRefilledSessionId(sessionId)
+          roundProgress = true
+          break
+        }
+
+        if (candidate.status === 'queued_on_turn' || candidate.status === 'approved') {
+          if (host.isDelegationBreakerPaused(candidate)) continue
+          const isQueued = candidate.status === 'queued_on_turn'
+          if (isQueued) {
+            const parentVerdict = verifyParentTurn(sessionId, candidate.parentRunId)
+            if (parentVerdict !== 'ready') continue
+          } else {
+            if (core.executor.isFinalizingWorkspaceChanges(candidate.parentRunId)) continue
+            const parentRun = core.conversations.findRun(candidate.parentRunId)
+            if (parentRun?.nativeEffectsState === 'pending') continue
+          }
+          const isParallelReadOnly =
+            Boolean(candidate.fanoutBatchId) && candidate.turnWriteAccess === 'read_only'
+          if (
+            host.hasBackgroundWorkBlockingDelegation(
+              sessionId,
+              isParallelReadOnly ? candidate.fanoutBatchId : undefined,
+            )
+          ) {
+            continue
+          }
+          if (isParallelReadOnly && candidate.fanoutBatchId) {
+            if (
+              !host.canStartParallelFanoutSlot(
+                sessionId,
+                candidate.fanoutBatchId,
+                candidate.turnWriteAccess,
+              )
+            ) {
+              continue
+            }
+            host.getOrFreezeFanoutContextCutoff(sessionId, candidate.fanoutBatchId)
+            if (host.launchDelegationPreparation(candidate, isQueued ? 'evaluate' : 'dispatch')) {
+              host.setLastRefilledSessionId(sessionId)
+              roundProgress = true
+              break
+            }
+            continue
+          }
+          if (core.activeExecutions.has(sessionId) || host.isAdvancingOrPreparing(sessionId)) {
+            continue
+          }
+          const admissionClass: AdmissionClass =
+            candidate.turnWriteAccess === 'read_only' ? 'background_read_only' : 'foreground'
+          const slot = host.tryAcquireReconcilerSlot(
+            sessionId,
+            candidate,
+            isQueued ? 'evaluate' : 'dispatch',
+            admissionClass,
+          )
+          if (!slot) continue
+          exclusiveScheduledSessions.add(sessionId)
+          if (isQueued) {
+            host.enqueueSessionAdvance(
+              sessionId,
+              host.delegationAdvanceIdentity(candidate, 'evaluate'),
+              async () =>
+                (await host.evaluateAndAdvanceDelegation(candidate.id, slot)) !== 'deferred',
+              { inheritedSlot: slot },
+            )
+          } else {
+            host.enqueueSessionAdvance(
+              sessionId,
+              host.delegationAdvanceIdentity(candidate, 'dispatch'),
+              async () => {
+                const patch = await host.dispatchApprovedSpecialist(candidate.id, {
+                  mode: 'user_approved',
+                  inheritedSlot: slot,
+                })
+                return patch !== undefined
+              },
+              { inheritedSlot: slot },
+            )
+          }
+          host.setLastRefilledSessionId(sessionId)
+          roundProgress = true
+          break
+        }
+
+        if (
+          (candidate.status === 'completed' ||
+            candidate.status === 'declined' ||
+            candidate.status === 'failed') &&
+          candidate.resumeClaimedAt === null
+        ) {
+          if (
+            core.activeExecutions.has(sessionId) ||
+            host.isAdvancingOrPreparing(sessionId) ||
+            host.hasBackgroundWorkBlockingDelegation(sessionId)
+          ) {
+            continue
+          }
+          if (candidate.fanoutBatchId) {
+            if (host.hasActivePreparationForBatch(sessionId, candidate.fanoutBatchId)) {
+              continue
+            }
+            if (!isBatchSettled(sessionId, candidate.fanoutBatchId)) {
+              continue
+            }
+          }
+          if (candidate.specialistRunId) {
+            if (core.executor.isFinalizingWorkspaceChanges(candidate.specialistRunId)) {
+              continue
+            }
+            const specialistRun = core.conversations.findRun(candidate.specialistRunId)
+            if (specialistRun?.nativeEffectsState === 'pending') continue
+          }
+          const slot = host.tryAcquireReconcilerSlot(sessionId, candidate, 'resume', 'foreground')
+          if (!slot) continue
+          exclusiveScheduledSessions.add(sessionId)
+          host.enqueueSessionAdvance(
+            sessionId,
+            host.delegationAdvanceIdentity(candidate, 'resume'),
+            () =>
+              candidate.fanoutBatchId
+                ? host.advanceFanoutBatchAfterSettlement(sessionId, candidate.fanoutBatchId, slot)
+                : host.resumeLeadAfterDelegation(candidate.id, slot),
+            { inheritedSlot: slot },
+          )
+          host.setLastRefilledSessionId(sessionId)
+          roundProgress = true
+          break
+        }
+      }
+      sessionCursors.set(sessionId, idx)
+    }
+    if (roundProgress) anyProgress = true
+    else break
+  }
+  if (
+    hasMoreAfterWindow &&
+    !reachedCycleOrigin &&
+    !anyProgress &&
+    bookkeepingSessions.size === 0 &&
+    (core.gate.availableSlots('foreground') > 0 ||
+      core.gate.availableSlots('background_read_only') > 0)
+  ) {
+    host.setScanCycleOrigin(cycleOrigin)
+    host.setScanCycleWrapped(wrappedInCycle)
+    core.collaboration.schedulePendingRoutedContinuations()
+  } else {
+    host.setScanCycleOrigin(undefined)
+    host.setScanCycleWrapped(false)
+  }
+}

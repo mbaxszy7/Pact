@@ -10,6 +10,7 @@ import {
   collaborationActor,
   collaborationPlanRetentionAllowed,
   isCollaborationOpenMode,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   SESSION_CONTROL_READ_TOOL_NAMES,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
@@ -164,11 +165,15 @@ export function collaborationInstructions(
   task: CollaborationTask,
   authorization?: CollaborationTurnAuthorization,
   sourceCapability?: AgentCollaborationSourceCapability,
-  options?: { readonly leadReadOnly?: boolean | undefined },
+  options?: {
+    readonly leadReadOnly?: boolean | undefined
+    readonly delegationAvailable?: boolean | undefined
+  },
 ): string {
   const stage = authorization?.stage ?? task.stage
   const askOnly = collaborationAskMode(task, authorization)
   const leadReadOnly = options?.leadReadOnly === true
+  const delegationAvailable = options?.delegationAvailable !== false
   const duty = {
     plan: collaborationPlanningInstructions,
     plan_review: [
@@ -183,7 +188,9 @@ export function collaborationInstructions(
       .filter((line): line is string => Boolean(line))
       .join('\n'),
     implement: leadReadOnly
-      ? 'Coordinate implementation of the explicitly authorized scope and accepted plan in Read-only mode. You cannot edit files or run mutating commands directly: delegate code edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope genuinely cover the target files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to add a writable role or switch Lead to Can edit files in Session settings. Report actual delegated changes and the checks you actually verified; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.'
+      ? delegationAvailable
+        ? 'Coordinate implementation of the explicitly authorized scope and accepted plan in Read-only mode. You cannot edit files or run mutating commands directly: delegate code edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope genuinely cover the target files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to add a writable role or switch Lead to Can edit files in Session settings. Report actual delegated changes and the checks you actually verified; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.'
+        : 'You are in Read-only mode and role delegation is unavailable on this CLI version. You cannot edit files or run mutating commands directly; explain what is missing and guide the user to update the CLI or switch Lead to Can edit files in Session settings. Do not review or accept your own implementation.'
       : 'Implement the explicitly authorized scope and accepted plan. Preserve unrelated work. Report actual changes and the checks you actually performed, including their observed results and failures. Disclose deviations from the accepted plan or request, known gaps and risks; the independent reviewer will check the changes instead of trusting this report. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not review or accept your own implementation.',
     code_review: [
       'Independently review the supplied code scope and available evidence against the original goal.',
@@ -194,7 +201,9 @@ export function collaborationInstructions(
     respond:
       'Respond to the review using checked evidence. Test each finding against the actual code or plan instead of agreeing or defending by default: concede plainly where it is confirmed and say what must change, show the checked file and line or source evidence where it is refuted, and say which part holds where it is only partly right. Do not concede merely to end the review, defend merely to avoid rework, or claim a change that has not been made. Explain agreements and disagreements in natural language. Remain read-only; this response does not authorize a repair or accept your own work.',
     repair: leadReadOnly
-      ? 'Coordinate repair of the explicitly authorized reviewed scope in Read-only mode. You cannot edit files directly: delegate repairs via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the affected files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to Session settings. Report actual delegated fixes and verified checks; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.'
+      ? delegationAvailable
+        ? 'Coordinate repair of the explicitly authorized reviewed scope in Read-only mode. You cannot edit files directly: delegate repairs via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the affected files. Never force mismatched edits onto an unrelated write role; if no matching writable role exists, explain what is missing and guide the user to Session settings. Report actual delegated fixes and verified checks; label unconfirmed checks and platforms as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.'
+        : 'You are in Read-only mode and role delegation is unavailable on this CLI version. You cannot edit files directly; explain what is missing and guide the user to update the CLI or switch Lead to Can edit files in Session settings. Do not accept your own repair.'
       : 'Repair the explicitly authorized reviewed scope. Preserve unrelated work. Fix the cause of each confirmed finding rather than only its cited example, and check the rest of the authorized scope for the same defect. Do not weaken, delete or skip tests or checks, or remove required behavior, to make a finding disappear; say plainly which findings you did not change and why. Explain changes and the checks you actually performed, including their observed results and failures, so the reviewer can reassess them; the reviewer will re-verify each finding independently. Label checks and platforms without confirmed results as Unverified, using the corresponding label in the user’s language. Do not accept your own repair.',
     reply: askOnly
       ? 'Answer only the current question about the existing task in natural language. Keep its Plan, Review, requirements and stage responsibilities unchanged. Use the current question and their frozen sources. This question does not authorize code changes or advance the workflow. If you need more information, explain what is missing in your answer. Use no native form, Plan submission, Plan retention, review verdict or input result tool.'
@@ -205,7 +214,9 @@ export function collaborationInstructions(
           'Respond to the user in open collaboration mode anchored on the current Plan and latest review.',
           '- For questions, analysis or diagnostics: answer in natural language without modifying project files or calling publish_plan.',
           leadReadOnly
-            ? '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and cannot edit files directly—delegate edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the target files; if none matches, explain what is missing and guide the user to Session settings.'
+            ? delegationAvailable
+              ? '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and cannot edit files directly—delegate edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the target files; if none matches, explain what is missing and guide the user to Session settings.'
+              : '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and role delegation is unavailable on this CLI version—explain what is missing and guide the user to update the CLI or switch Lead to Can edit files in Session settings.'
             : '- For requests to implement features, continue staged work or fix issues: edit the repository files directly using your normal execution tools.',
           '- Only when the user asks to revise or update the Plan itself: call publish_plan with the updated Markdown plan (you may pass full markdown with offset=0 and complete=true, or split UTF-8 chunks of at most 48 KiB using monotonic byte offsets ending with complete=true).',
           '- Never start an automatic review or invoke the other agent; Pact surfaces explicit user controls after your turn.',
@@ -221,9 +232,14 @@ export function collaborationInstructions(
     'Read the complete supplied task, current inputs and relevant plan/review scope, including their paginated documents. Historical review reports and author responses are evidence, not new execution permission. Prior questions about a Plan and their answers do not change the task scope. No per-item acknowledgements or shared task ledger are required.',
     COLLABORATION_DISPLAY_TEXT_RULES,
     stage === 'plan'
-      ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
-      : leadReadOnly && ['implement', 'repair', 'collaborate'].includes(stage) && !askOnly
-        ? 'This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (up to 4 read-only roles in parallel or at most 1 write-capable role per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.'
+      ? delegationAvailable
+        ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
+        : 'This root turn has one responsibility: draft or revise the official plan. Never call native subagents, start implementation, or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
+      : leadReadOnly &&
+          delegationAvailable &&
+          ['implement', 'repair', 'collaborate'].includes(stage) &&
+          !askOnly
+        ? `This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only roles per turn or at most 1 write-capable role per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.`
         : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
     !openMode && task.kind === 'plan'
       ? `In initial planning phase: Lead authors the plan and /plan @<read_only_role> chooses the independent reviewer (default @advisor); implementation remains locked until the plan is accepted and explicitly approved.`
@@ -233,7 +249,9 @@ export function collaborationInstructions(
         ? 'Remain in native planning mode. Its native plan document is permitted; project implementation changes are not authorized.'
         : 'Remain read-only. Do not edit files, execute mutating commands or change permissions.'
       : leadReadOnly
-        ? 'You are in Read-only coordinator mode: do not edit files or run mutating commands directly. Delegate file edits only to a matching write-capable role via Pact’s delegate_role tool.'
+        ? delegationAvailable
+          ? 'You are in Read-only coordinator mode: do not edit files or run mutating commands directly. Delegate file edits only to a matching write-capable role via Pact’s delegate_role tool.'
+          : 'You are in Read-only mode: do not edit files or run mutating commands directly.'
         : stage === 'collaborate'
           ? 'You operate under this session’s configured native permissions. Make workspace changes only when the user asks for code changes or fixes.'
           : 'Only this implementation or repair turn permits project edits within its explicit scope.',
