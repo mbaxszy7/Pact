@@ -60,6 +60,7 @@ import {
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
+import { buildAgentDisabledError } from '../runtime-preparation/readiness-cache-store'
 import {
   SessionWorktreeError,
   type PreparedNewWorktree,
@@ -403,6 +404,12 @@ export class SessionWorkspace {
             input.projectId,
             worktreeRequest.worktreeId,
           )
+          const disabledBeforeCreate = this.defaultSettings.findDisabledAgentForSettings?.(
+            input.settings,
+          )
+          if (disabledBeforeCreate) {
+            return { ok: false, error: buildAgentDisabledError(disabledBeforeCreate, 'VALIDATION') }
+          }
           const created = this.sessions.create(
             {
               id: input.sessionId,
@@ -425,6 +432,14 @@ export class SessionWorkspace {
             baseRef: worktreeRequest.baseRef,
             branchName: worktreeRequest.branchName,
           })
+          const disabledBeforeCreate = this.defaultSettings.findDisabledAgentForSettings?.(
+            input.settings,
+          )
+          if (disabledBeforeCreate) {
+            await prepared.rollback()
+            prepared = undefined
+            return { ok: false, error: buildAgentDisabledError(disabledBeforeCreate, 'VALIDATION') }
+          }
           const created = this.sessions.create(
             {
               id: input.sessionId,
@@ -621,6 +636,7 @@ export class SessionWorkspace {
     const validation = await this.defaultSettings.validateSettings(
       input.settings,
       context.value.projectDirectory,
+      { existingRoles: context.value.session.settings.roles },
     )
     if (!validation.ok) return validation
     const resolvedCatalogs = validation.value.modelCatalogs
@@ -629,6 +645,13 @@ export class SessionWorkspace {
       const current = this.sessions.find(input.sessionId)
       if (!current || current.status === 'archived')
         throw new Error('This Session is no longer available.')
+      const disabledBeforeSave = this.defaultSettings.findDisabledAgentForSettings?.(
+        input.settings,
+        { existingRoles: current.settings.roles },
+      )
+      if (disabledBeforeSave) {
+        return { ok: false, error: buildAgentDisabledError(disabledBeforeSave, 'VALIDATION') }
+      }
       return {
         ok: true,
         value: {

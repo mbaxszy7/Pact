@@ -196,6 +196,12 @@ export function RoleEditorForm({
       setValidationError(t('role_editor.err.specialty_required'))
       return
     }
+    if (agentAvailability?.[agentId]?.disabled && agentId !== role?.agentId) {
+      setValidationError(
+        t('runtime.cli.error.agent_disabled', { agent: agentDisplayName(agentId) }),
+      )
+      return
+    }
     if (trimmedSpecialty.length > MAX_ROLE_SPECIALTY_CHARS) {
       setValidationError(t('role_editor.err.specialty_too_long', { max: MAX_ROLE_SPECIALTY_CHARS }))
       return
@@ -402,21 +408,22 @@ export function RoleEditorForm({
               }
             }}
           >
-            {AGENTS.filter((id) => !agentAvailability?.[id]?.disabled || id === agentId).map(
-              (id) => {
-                const availability = agentAvailability?.[id]
-                const unavailable = availability ? !availability.available : false
-                const suffix = unavailable
-                  ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
-                  : ''
-                return (
-                  <option key={id} value={id}>
-                    {agentDisplayName(id)}
-                    {suffix}
-                  </option>
-                )
-              },
-            )}
+            {AGENTS.filter(
+              (id) => !agentAvailability?.[id]?.disabled || id === role?.agentId || id === agentId,
+            ).map((id) => {
+              const availability = agentAvailability?.[id]
+              const isDisabledNewChoice = Boolean(availability?.disabled && id !== role?.agentId)
+              const unavailable = availability ? !availability.available : false
+              const suffix = unavailable
+                ? ` — ${availability?.reason ?? t('session_settings.not_ready')}`
+                : ''
+              return (
+                <option key={id} value={id} disabled={isDisabledNewChoice}>
+                  {agentDisplayName(id)}
+                  {suffix}
+                </option>
+              )
+            })}
           </SettingsSelect>
         </label>
 

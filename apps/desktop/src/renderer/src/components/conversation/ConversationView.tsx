@@ -29,6 +29,7 @@ import type { ConversationImage } from '@pact/contracts/images'
 
 import {
   collaborationActor,
+  isRuntimeAgentEnabled,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   resolveActiveRoles,
@@ -898,6 +899,15 @@ export function ConversationView({
       ? collaborationActor(unfinishedTask, 'reply')
       : session.settings.lead.agentId
   const primaryName = agentName(activePair[0])
+  const disabledAgentSet = useMemo(
+    () =>
+      new Set<RuntimeAgentId>(
+        runtimePreparation?.agents
+          .filter((agent) => !isRuntimeAgentEnabled(agent))
+          .map((agent) => agent.agentId) ?? [],
+      ),
+    [runtimePreparation],
+  )
   const availableMentionOptions = useMemo(
     () => buildMentionOptions(session.settings.roles, isSideChat, t),
     [session.settings.roles, isSideChat, t],
@@ -905,6 +915,10 @@ export function ConversationView({
   const filteredMentionOptions = availableMentionOptions.filter((option) => {
     const allowed = option.token === '@Main' ? effectiveMainSyncEnabled : agentActionsEnabled
     if (!allowed) return false
+    if (option.token === '@Main' && mainTargetAgentId && disabledAgentSet.has(mainTargetAgentId)) {
+      return false
+    }
+    if (option.agentId && disabledAgentSet.has(option.agentId)) return false
     const queryText = (mentionQuery?.query ?? '').toLowerCase()
     if (!queryText) return mentionQuery?.atLineStart || !composerMention
     return (
@@ -1209,6 +1223,8 @@ export function ConversationView({
     isSideChat,
     activePair,
     defaultRecipient,
+    disabledAgentSet,
+    mainTargetAgentId,
     unfinishedTask,
     composer,
     composerSkills,

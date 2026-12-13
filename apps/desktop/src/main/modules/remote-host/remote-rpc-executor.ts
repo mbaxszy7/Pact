@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import type { RpcResult, RuntimePreparation } from '@pact/contracts'
+import type { AgentModelCatalog, RpcResult, RuntimePreparation } from '@pact/contracts'
 
 import {
   auditRemoteRpcRequest,
@@ -187,6 +187,27 @@ export function sanitizeRuntimePreparationForRemote(prep: RuntimePreparation): R
   }
 }
 
+export function sanitizeModelCatalogsForRemote<
+  T extends { readonly modelCatalogs: Readonly<Record<string, AgentModelCatalog | undefined>> },
+>(value: T): T {
+  const sanitized: Record<string, AgentModelCatalog | undefined> = {}
+  for (const [key, catalog] of Object.entries(value.modelCatalogs)) {
+    if (!catalog) continue
+    const safeCliVersion = extractSafeRemoteSemver(catalog.cliVersion)
+    const safeDetail =
+      catalog.detail !== undefined && REMOTE_UNSAFE_PATH_PATTERN.test(catalog.detail)
+        ? 'Runtime verification could not be completed.'
+        : catalog.detail
+    const { cliVersion: _omittedCliVersion, detail: _omittedDetail, ...rest } = catalog
+    sanitized[key] = {
+      ...rest,
+      ...(safeCliVersion ? { cliVersion: safeCliVersion } : {}),
+      ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+    }
+  }
+  return { ...value, modelCatalogs: sanitized }
+}
+
 function invalid(message: string): RpcResult<never> {
   return { ok: false, error: { code: 'VALIDATION', message } }
 }
@@ -304,13 +325,16 @@ export class RemoteRpcExecutor {
             ? { success: true as const, data: undefined }
             : defaultSessionSettingsGetInputSchema.safeParse(payload.input)
         if (!parsed.success) return invalid('Invalid default session settings input.')
-        return this.utilityClient.getDefaultSessionSettingsEditorState(parsed.data?.requestedAgents)
+        const res = await this.utilityClient.getDefaultSessionSettingsEditorState(
+          parsed.data?.requestedAgents,
+        )
+        return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
       case 'project-session-defaults.get.request': {
         const parsed = projectSessionDefaultsGetInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getProjectSessionDefaultsEditorState(parsed.data)
-          : invalid('Invalid project defaults input.')
+        if (!parsed.success) return invalid('Invalid project defaults input.')
+        const res = await this.utilityClient.getProjectSessionDefaultsEditorState(parsed.data)
+        return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
       case 'project-catalog.get.request':
         return this.utilityClient.getProjectCatalog()
@@ -378,9 +402,9 @@ export class RemoteRpcExecutor {
       }
       case 'session-creation.prepare.request': {
         const parsed = sessionCreationPrepareInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.prepareSessionCreation(parsed.data)
-          : invalid('Invalid session creation prepare input.')
+        if (!parsed.success) return invalid('Invalid session creation prepare input.')
+        const res = await this.utilityClient.prepareSessionCreation(parsed.data)
+        return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
       case 'session-group.create.request': {
         const parsed = createSessionGroupInputSchema.safeParse(inputRaw)
@@ -456,15 +480,15 @@ export class RemoteRpcExecutor {
       }
       case 'session-settings.get.request': {
         const parsed = sessionSettingsInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.getSessionSettings(parsed.data)
-          : invalid('Invalid session settings input.')
+        if (!parsed.success) return invalid('Invalid session settings input.')
+        const res = await this.utilityClient.getSessionSettings(parsed.data)
+        return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
       case 'session-settings.save.request': {
         const parsed = sessionSettingsSaveInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.saveSessionSettings(parsed.data)
-          : invalid('Invalid save session settings input.')
+        if (!parsed.success) return invalid('Invalid save session settings input.')
+        const res = await this.utilityClient.saveSessionSettings(parsed.data)
+        return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
       case 'session-permission.save.request': {
         const parsed = sessionPermissionSaveInputSchema.safeParse(inputRaw)

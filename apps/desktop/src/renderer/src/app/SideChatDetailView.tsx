@@ -152,12 +152,11 @@ export function SideChatDetailView({
       .filter((agent) => !isRuntimeAgentEnabled(agent) || isConfirmedHardRuntimeFailure(agent))
       .map((agent) => agent.agentId),
   )
-  const sideChatDisabledAgents =
-    !isRemoteActive && preparation
-      ? preparation.agents.filter(
-          (agent) => !isRuntimeAgentEnabled(agent) && sideRequiredAgents.includes(agent.agentId),
-        )
-      : []
+  const sideChatDisabledAgents = preparation
+    ? preparation.agents.filter(
+        (agent) => !isRuntimeAgentEnabled(agent) && sideRequiredAgents.includes(agent.agentId),
+      )
+    : []
   const sideChatAgentActionsEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
@@ -261,13 +260,15 @@ export function SideChatDetailView({
             agentActionsEnabled={sideChatAgentActionsEnabled}
             runtimePreparation={preparation}
             runtimeRecoveryBar={
-              !isRemoteActive && preparation && onOpenSetup && sideChatDisabledAgents.length > 0 ? (
+              preparation &&
+              sideChatDisabledAgents.length > 0 &&
+              (isRemoteActive || onOpenSetup) ? (
                 <RuntimeInlineRecoveryBar
                   preparation={preparation}
                   relevantAgentIds={sideRequiredAgents}
                   includeHardFailed={false}
-                  onReview={onOpenSetup}
-                  onRetry={() => undefined}
+                  readOnlyRemote={isRemoteActive}
+                  onReview={isRemoteActive ? undefined : onOpenSetup}
                 />
               ) : undefined
             }

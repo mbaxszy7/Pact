@@ -251,7 +251,7 @@ export function ComposerRoleStrip({
                   })
                 : undefined
 
-            if (role.slug && canInsertRole && onInsertRoleMention) {
+            if (role.slug && canInsertRole && onInsertRoleMention && !isDisabledCli) {
               const slug = role.slug
               return (
                 <button

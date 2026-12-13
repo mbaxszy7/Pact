@@ -1,8 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 
-import type { DefaultSessionSettings, ProjectSessionDefaultsEditorState } from '@pact/contracts'
+import type {
+  AppError,
+  DefaultSessionSettings,
+  ProjectSessionDefaultsEditorState,
+} from '@pact/contracts'
 
+import { localizeAppError } from '../components/runtime-preparation/runtime-cli-format'
 import { useI18n } from '../i18n/LocaleProvider'
 import {
   projectCatalogQueryKeys,
@@ -40,13 +45,13 @@ export function useProjectDefaultsFlow({
 }: {
   onNotice?: (message: string) => void
 }): ProjectDefaultsFlow {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
   const [editingProjectId, setEditingProjectId] = useState<string | undefined>()
   const [returnToCreate, setReturnToCreate] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resetting, setResetting] = useState(false)
-  const [saveError, setSaveError] = useState<string | undefined>()
+  const [saveError, setSaveError] = useState<AppError | string | undefined>()
 
   const editorQuery = useQuery({
     queryKey: projectDefaultsQueryKeys.editor(editingProjectId ?? ''),
@@ -109,7 +114,7 @@ export function useProjectDefaultsFlow({
         ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
       })
       if (!result.ok) {
-        setSaveError(result.error.message)
+        setSaveError(result.error)
         return false
       }
       queryClient.setQueryData<ProjectSessionDefaultsEditorState>(
@@ -143,7 +148,7 @@ export function useProjectDefaultsFlow({
     try {
       const result = await window.pact.resetProjectSessionDefaults({ projectId })
       if (!result.ok) {
-        setSaveError(result.error.message)
+        setSaveError(result.error)
         return false
       }
       queryClient.setQueryData<ProjectSessionDefaultsEditorState>(
@@ -175,8 +180,8 @@ export function useProjectDefaultsFlow({
     loading: editorQuery.isFetching,
     saving,
     resetting,
-    loadError: editorQuery.error instanceof Error ? editorQuery.error.message : undefined,
-    saveError,
+    loadError: localizeAppError(editorQuery.error ?? undefined, tKey, t),
+    saveError: localizeAppError(saveError, tKey, t),
     open,
     close,
     clear,

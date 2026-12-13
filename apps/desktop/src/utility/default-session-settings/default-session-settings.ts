@@ -44,6 +44,7 @@ import {
   type AgyAcpRpcTransport,
   type UnconfirmedAgyProbeArtifact,
 } from '../runtime-preparation/agy-acp-probe'
+import { buildAgentDisabledError } from '../runtime-preparation/readiness-cache-store'
 import {
   type AgyReadinessSessionHook,
   runtimeAgentDisplayName,
@@ -325,6 +326,10 @@ export class DefaultSessionSettings {
         ...(options?.projectId ? { projectId: options.projectId } : {}),
       },
     )
+    const disabledAgent = DefaultSessionSettings.findDisabledAgentInSettings(settings, preparation)
+    if (disabledAgent) {
+      return { ok: false, error: buildAgentDisabledError(disabledAgent, 'VALIDATION') }
+    }
     const readinessCheck = RuntimePreparation.validateLeadReadiness(
       preparation,
       settings.lead.agentId,
@@ -345,6 +350,10 @@ export class DefaultSessionSettings {
     if (this.disposed) throw new Error('Settings are shutting down.')
     if (Date.now() >= deadlineAt) {
       throw new Error('Default session settings save deadline was reached.')
+    }
+    const liveDisabled = this.runtimePreparation.findDisabledAgent?.(configuredAgents)
+    if (liveDisabled) {
+      return { ok: false, error: buildAgentDisabledError(liveDisabled, 'VALIDATION') }
     }
     return { ok: true, value: { validated: true } }
   }
@@ -437,9 +446,48 @@ export class DefaultSessionSettings {
     }
   }
 
+  findDisabledAgentForSettings(
+    settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
+    options?: {
+      readonly existingRoles?: readonly { readonly id: string; readonly agentId: RuntimeAgentId }[]
+    },
+  ): RuntimeAgentId | undefined {
+    const existingByRoleId = options?.existingRoles
+      ? new Map(options.existingRoles.map((role) => [role.id, role.agentId]))
+      : undefined
+    const requiredAgents: RuntimeAgentId[] = [settings.lead.agentId]
+    for (const role of settings.roles) {
+      if (existingByRoleId && existingByRoleId.get(role.id) === role.agentId) continue
+      requiredAgents.push(role.agentId)
+    }
+    return this.runtimePreparation.findDisabledAgent?.(requiredAgents)
+  }
+
+  private static findDisabledAgentInSettings(
+    settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
+    preparation: RuntimePreparationSnapshot,
+    existingRoles?: readonly { readonly id: string; readonly agentId: RuntimeAgentId }[],
+  ): RuntimeAgentId | undefined {
+    const byId = new Map(preparation.agents.map((agent) => [agent.agentId, agent]))
+    if (byId.get(settings.lead.agentId)?.enabled === false) {
+      return settings.lead.agentId
+    }
+    const existingByRoleId = existingRoles
+      ? new Map(existingRoles.map((role) => [role.id, role.agentId]))
+      : undefined
+    for (const role of settings.roles) {
+      if (existingByRoleId && existingByRoleId.get(role.id) === role.agentId) continue
+      if (byId.get(role.agentId)?.enabled === false) return role.agentId
+    }
+    return undefined
+  }
+
   async validateSettings(
     settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
     workingDirectory: string,
+    options?: {
+      readonly existingRoles?: readonly { readonly id: string; readonly agentId: RuntimeAgentId }[]
+    },
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     try {
       const configuredAgents = resolveConfiguredAgents(settings)
@@ -448,6 +496,14 @@ export class DefaultSessionSettings {
         configuredAgents,
         { allowCache: false },
       )
+      const disabledAgent = DefaultSessionSettings.findDisabledAgentInSettings(
+        settings,
+        preparation,
+        options?.existingRoles,
+      )
+      if (disabledAgent) {
+        return { ok: false, error: buildAgentDisabledError(disabledAgent, 'VALIDATION') }
+      }
       const byId = new Map(preparation.agents.map((agent) => [agent.agentId, agent]))
       if (byId.get(settings.lead.agentId)?.state !== 'ready') {
         return {
@@ -463,9 +519,14 @@ export class DefaultSessionSettings {
         settings,
         editorState.modelCatalogs,
       )
-      return validationError
-        ? { ok: false, error: { code: 'VALIDATION', message: validationError } }
-        : { ok: true, value: editorState }
+      if (validationError) {
+        return { ok: false, error: { code: 'VALIDATION', message: validationError } }
+      }
+      const liveDisabled = this.findDisabledAgentForSettings(settings, options)
+      if (liveDisabled) {
+        return { ok: false, error: buildAgentDisabledError(liveDisabled, 'VALIDATION') }
+      }
+      return { ok: true, value: editorState }
     } catch {
       return {
         ok: false,

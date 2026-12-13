@@ -508,18 +508,26 @@ export async function verifyReadyCandidateOnDisk(input: {
   return { ok: true, currentFingerprint }
 }
 
+export function buildAgentDisabledError(
+  agentId: RuntimeAgentId,
+  code: 'VALIDATION' | 'RUNTIME_UNAVAILABLE' = 'RUNTIME_UNAVAILABLE',
+): AppError {
+  const name = runtimeAgentDisplayName(agentId)
+  return {
+    code,
+    message: `${name} is disabled in Settings → Agent CLIs.`,
+    messageKey: 'runtime.cli.error.agent_disabled',
+    messageParams: { agent: name },
+  }
+}
+
 export function buildUnavailableRequiredAgentError(
   agentId: RuntimeAgentId,
   agent: RuntimeAgentReadiness | undefined,
 ): AppError {
   const name = runtimeAgentDisplayName(agentId)
   if (agent?.enabled === false) {
-    return {
-      code: 'RUNTIME_UNAVAILABLE',
-      message: `${name} is disabled in Settings → Agent CLIs.`,
-      messageKey: 'runtime.cli.error.agent_disabled',
-      messageParams: { agent: name },
-    }
+    return buildAgentDisabledError(agentId, 'RUNTIME_UNAVAILABLE')
   }
   const detail = agent?.detail?.trim()
   return {
@@ -617,10 +625,6 @@ export class BackgroundReadinessVerifier {
   abortAllAndCollectTasks(): Promise<void>[] {
     this.servedSignatures.clear()
     this.servedChecking.clear()
-    for (const bg of this.active.values()) {
-      bg.controller.abort()
-    }
-    this.active.clear()
     const tasks: Promise<void>[] = []
     for (const bg of this.active.values()) {
       bg.controller.abort()

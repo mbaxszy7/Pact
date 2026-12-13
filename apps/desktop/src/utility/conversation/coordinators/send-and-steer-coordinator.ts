@@ -58,6 +58,7 @@ import type {
 } from '../conversation-types'
 import type { CollectedHandoff } from '../cross-agent-context-broker'
 
+import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
 import {
   BACKGROUND_INPUT_REASON,
   classifyWaitAnchorRun,
@@ -400,9 +401,10 @@ export class SendAndSteerCoordinator {
         if (!session || session.status === 'archived')
           throw new RunOperationConflictError('The Session is unavailable.')
         const queuedExplicitRole = resolveComposerRoleOrThrow(session.settings, prefix)
-        if (!task && !prefix.pact && prefix.roleSlugs && prefix.roleSlugs.length >= 2) {
-          resolveParallelReadOnlyRolesOrThrow(session.settings, prefix)
-        }
+        const queuedParallelRoles =
+          !task && !prefix.pact && prefix.roleSlugs && prefix.roleSlugs.length >= 2
+            ? resolveParallelReadOnlyRolesOrThrow(session.settings, prefix)
+            : []
         const [leadAgentId, advisorAgentId] = resolveSessionLeadAndAdvisor(session.settings)
         const requestedRoute = input.route ?? prefix.route
         const queuedActiveRoles = resolveActiveRoles(session.settings.roles)
@@ -434,6 +436,7 @@ export class SendAndSteerCoordinator {
             )
           }
         }
+        const queuedWorkflowAgents: RuntimeAgentId[] = []
         if (prefix.pact && !inTaskReview) {
           const explicitAgent =
             requestedRoute?.type === 'agent' ? requestedRoute.agentId : undefined
@@ -447,10 +450,11 @@ export class SendAndSteerCoordinator {
             prefix.pact === 'review'
               ? (queuedExplicitRole?.agentId ?? queuedAdvisorRole?.agentId ?? advisorAgentId)
               : prefix.pact === 'plan'
-                ? (queuedExplicitRole?.agentId ?? advisorAgentId)
+                ? (queuedExplicitRole?.agentId ?? queuedAdvisorRole?.agentId ?? advisorAgentId)
                 : owner === leadAgentId
                   ? advisorAgentId
                   : leadAgentId
+          queuedWorkflowAgents.push(owner, reviewer)
           actor = collaborationActor(
             {
               kind: prefix.pact,
@@ -469,6 +473,20 @@ export class SendAndSteerCoordinator {
         }
         if (this.core.sessionWorktrees) {
           await this.core.sessionWorktrees.assertSessionWorkspacePresent(input.sessionId)
+        }
+        const queuedRequiredAgents = new Set<RuntimeAgentId>([actor, ...queuedWorkflowAgents])
+        for (const parallelRole of queuedParallelRoles) {
+          queuedRequiredAgents.add(parallelRole.agentId)
+        }
+        if (requestedRoute?.type === 'all') {
+          queuedRequiredAgents.add(leadAgentId)
+          queuedRequiredAgents.add(advisorAgentId)
+        }
+        const disabledQueuedAgent = this.core.runtimePreparation.findDisabledAgent?.([
+          ...queuedRequiredAgents,
+        ])
+        if (disabledQueuedAgent) {
+          return { ok: false, error: buildAgentDisabledError(disabledQueuedAgent) }
         }
         const liveBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
           includeEndingForeground: true,
@@ -1302,18 +1320,38 @@ export class SendAndSteerCoordinator {
         const targetRole = resolveRoleBySlug(preActiveRoles, slug)
         if (targetRole) extraRequiredAgents.push(targetRole.agentId)
       }
+    } else if (prePrefix.pact === 'plan' && preSession) {
+      const preActiveRoles = resolveActiveRoles(preSession.settings.roles)
+      const explicitReviewer = prePrefix.roleSlug
+        ? resolveRoleBySlug(preActiveRoles, prePrefix.roleSlug)
+        : undefined
+      const planReviewerAgent =
+        explicitReviewer?.agentId ??
+        resolveAdvisorRole(preActiveRoles)?.agentId ??
+        resolveSessionLeadAndAdvisor(preSession.settings)[1]
+      const disabledPlanAgent = this.core.runtimePreparation.findDisabledAgent?.([
+        preSession.settings.lead.agentId,
+        planReviewerAgent,
+      ])
+      if (disabledPlanAgent) {
+        return { ok: false, error: buildAgentDisabledError(disabledPlanAgent) }
+      }
     } else if (prePrefix.roleSlug && preSession) {
       const targetRole = resolveRoleBySlug(
         resolveActiveRoles(preSession.settings.roles),
         prePrefix.roleSlug,
       )
-      if (targetRole && prePrefix.pact !== 'plan') {
+      if (targetRole) {
         extraRequiredAgents.push(targetRole.agentId)
       }
     } else if (explicitRoute?.type === 'agent') {
       extraRequiredAgents.push(explicitRoute.agentId)
     } else if (prePrefix.pact === 'review' && preSession) {
-      extraRequiredAgents.push(resolveSessionLeadAndAdvisor(preSession.settings)[1])
+      const preActiveRoles = resolveActiveRoles(preSession.settings.roles)
+      extraRequiredAgents.push(
+        resolveAdvisorRole(preActiveRoles)?.agentId ??
+          resolveSessionLeadAndAdvisor(preSession.settings)[1],
+      )
     } else if (input.returnedInputOperationId) {
       try {
         const returnedRoute = this.core.conversations.returnedInputRoute(

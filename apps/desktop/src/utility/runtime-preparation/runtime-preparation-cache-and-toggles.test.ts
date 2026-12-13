@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { defaultBuiltInAdvisorRole, type RuntimeAgentId } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
-import { sanitizeRuntimePreparationForRemote } from '../../main/modules/remote-host/remote-rpc-executor'
+import {
+  sanitizeModelCatalogsForRemote,
+  sanitizeRuntimePreparationForRemote,
+} from '../../main/modules/remote-host/remote-rpc-executor'
+import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
+import { BackgroundReadinessVerifier } from './readiness-cache-store'
 import { RuntimePreparation } from './runtime-preparation'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
@@ -141,7 +146,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ANTIGRAVITY_GEMINI_DIR: join(dir, '.gemini'),
-      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: `${binDir}${delimiter}/usr/bin${delimiter}/bin`,
     }
     const db = await openCompletedDb(dir, 'claude')
 
@@ -258,7 +263,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ANTIGRAVITY_GEMINI_DIR: join(dir, '.gemini'),
-      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: `${binDir}${delimiter}/usr/bin${delimiter}/bin`,
     }
     const db = await openCompletedDb(dir, 'claude')
     const prep = trackPrep(new RuntimePreparation(db.runtimePreparationRepository, { env }))
@@ -381,7 +386,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ANTIGRAVITY_GEMINI_DIR: join(dir, '.gemini'),
-      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: `${binDir}${delimiter}/usr/bin${delimiter}/bin`,
     }
     const db = await PactDatabase.open({
       filePath: join(dir, 'first-use.sqlite'),
@@ -501,7 +506,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ANTIGRAVITY_GEMINI_DIR: join(dir, '.gemini'),
-      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: `${binDir}${delimiter}/usr/bin${delimiter}/bin`,
     }
     const db = await openCompletedDb(dir, 'claude')
     const prep = trackPrep(new RuntimePreparation(db.runtimePreparationRepository, { env }))
@@ -603,4 +608,157 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     expect(r2).toBeUndefined()
     await expect(prep.dispose()).resolves.toBeUndefined()
   }, 12_000)
+
+  it('Astra regressions: blocks disabled non-Lead defaults, syncs SQLite cache revocation, sanitizes remote catalog versions, and collects active background tasks on dispose', async () => {
+    const dir = await createTempDir('pact-astra-regressions-')
+    const { mkdir } = await import('node:fs/promises')
+    const binDir = join(dir, 'bin')
+    await mkdir(binDir, { recursive: true })
+
+    const claudeCounter = join(dir, 'claude.count')
+    const codexCounter = join(dir, 'codex.count')
+    const agyCounter = join(dir, 'agy.count')
+
+    await createCountingCli(binDir, 'claude', {
+      versionText: '2.1.272 (Claude Code)',
+      counterFile: claudeCounter,
+    })
+    await createCountingCli(binDir, 'codex', {
+      versionText: 'codex-cli 0.159.2',
+      counterFile: codexCounter,
+    })
+    await createCountingCli(binDir, 'agy', {
+      versionText: '1.5.14',
+      counterFile: agyCounter,
+    })
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ANTIGRAVITY_GEMINI_DIR: join(dir, '.gemini'),
+      PATH: `${binDir}${delimiter}/usr/bin${delimiter}/bin`,
+    }
+    const db = await openCompletedDb(dir, 'claude')
+    const prep = trackPrep(new RuntimePreparation(db.runtimePreparationRepository, { env }))
+    const defaultSettings = new DefaultSessionSettings(prep, db.defaultSessionSettingsRepository)
+
+    // 1. Disable codex, then verify saveDefaults & validateSettings reject disabled @advisor role,
+    //    while preserving an existing historical disabled role on session edit.
+    expect((await prep.inspectReadiness()).ok).toBe(true)
+    expect((await prep.setAgentEnabled({ agentId: 'codex', enabled: false })).ok).toBe(true)
+    const disabledAdvisor = defaultBuiltInAdvisorRole('codex')
+    const saveRes = await defaultSettings.saveDefaults({
+      settings: {
+        lead: {
+          agentId: 'claude',
+          model: null,
+          effort: null,
+          speed: 'native',
+          capability: 'write',
+        },
+        roles: [disabledAdvisor],
+      },
+    })
+    expect(saveRes).toMatchObject({
+      ok: false,
+      error: { code: 'VALIDATION', messageKey: 'runtime.cli.error.agent_disabled' },
+    })
+    const createValidation = await defaultSettings.validateSettings(
+      {
+        lead: {
+          agentId: 'claude',
+          model: null,
+          effort: null,
+          speed: 'native',
+          capability: 'write',
+        },
+        roles: [disabledAdvisor],
+      },
+      dir,
+    )
+    expect(createValidation).toMatchObject({
+      ok: false,
+      error: { code: 'VALIDATION', messageKey: 'runtime.cli.error.agent_disabled' },
+    })
+    const historicalEditValidation = await defaultSettings.validateSettings(
+      {
+        lead: {
+          agentId: 'claude',
+          model: null,
+          effort: null,
+          speed: 'native',
+          capability: 'write',
+        },
+        roles: [disabledAdvisor],
+      },
+      dir,
+      { existingRoles: [{ id: disabledAdvisor.id, agentId: 'codex' }] },
+    )
+    expect(historicalEditValidation.ok).toBe(true)
+    await defaultSettings.dispose()
+
+    // 2. Revoking an in-memory Ready entry (e.g. executable deleted) also clears SQLite so
+    //    an immediate cachedOnly read does NOT resurrect Ready.
+    await rm(join(binDir, 'claude'), { force: true })
+    const usageAfterDelete = await prep.resolveExecutableForUsage('claude', undefined)
+    expect(usageAfterDelete).toMatchObject({ ok: true })
+    expect(usageAfterDelete.ok ? usageAfterDelete.executablePath : 'unexpected').toBeUndefined()
+    expect(db.runtimePreparationRepository.readCachedReadiness?.()?.claude).toBeUndefined()
+    const cachedAfterDelete = await prep.inspectReadiness(undefined, undefined, undefined, {
+      cachedOnly: true,
+    })
+    expect(cachedAfterDelete.ok).toBe(true)
+    if (!cachedAfterDelete.ok) throw new Error(cachedAfterDelete.error.message)
+    expect(cachedAfterDelete.value.agents.find((a) => a.agentId === 'claude')?.state).not.toBe(
+      'ready',
+    )
+
+    // 3. Remote modelCatalogs sanitization strips local executable paths from cliVersion & detail.
+    const sanitizedCatalogs = sanitizeModelCatalogsForRemote({
+      modelCatalogs: {
+        codex: {
+          agentId: 'codex',
+          status: 'unavailable',
+          cliVersion: '/Users/secret/bin/codex codex-cli 0.159.2',
+          models: [],
+          detail: 'Failed to launch /Users/secret/bin/codex',
+          checkedAt: '2026-12-13T08:00:00.000Z',
+        },
+        claude: {
+          agentId: 'claude',
+          status: 'unavailable',
+          cliVersion: '/Users/secret/bin/custom-without-semver',
+          models: [],
+          detail: 'Disabled in Agent CLIs settings.',
+          checkedAt: '2026-12-13T08:00:00.000Z',
+        },
+      },
+    })
+    expect(sanitizedCatalogs.modelCatalogs.codex?.cliVersion).toBe('0.159.2')
+    expect(sanitizedCatalogs.modelCatalogs.codex?.detail).not.toContain('/Users/secret')
+    expect(sanitizedCatalogs.modelCatalogs.claude?.cliVersion).toBeUndefined()
+    expect(sanitizedCatalogs.modelCatalogs.claude?.detail).toBe('Disabled in Agent CLIs settings.')
+
+    // 4. BackgroundReadinessVerifier.abortAllAndCollectTasks collects active promises before clear.
+    let releaseLookup!: () => void
+    const verifier = new BackgroundReadinessVerifier({
+      isDisposed: () => false,
+      isEnabled: () => true,
+      readSelectedPath: () => undefined,
+      readLiveObserved: () => undefined,
+      generationKey: (id) => `1:${id}@1`,
+      lookupReadyCache: () =>
+        new Promise<undefined>((resolveLookup) => {
+          releaseLookup = () => resolveLookup(undefined)
+        }),
+      prepareEnvironment: async () => undefined,
+      probeAgent: async () => undefined,
+      emitInvalidated: () => undefined,
+      budgetMs: 5_000,
+    })
+    verifier.schedule(['claude'])
+    const tasks = verifier.abortAllAndCollectTasks()
+    expect(tasks).toHaveLength(1)
+    releaseLookup()
+    await Promise.all(tasks)
+  }, 20_000)
 })

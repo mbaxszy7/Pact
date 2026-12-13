@@ -3,6 +3,8 @@ import type { I18nRuntime } from '@pact/i18n'
 
 import { isRuntimeAgentEnabled, RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
 
+import { RpcError } from '../../query-client'
+
 export const AGENT_CLI_META = {
   claude: {
     name: 'Claude Code',
@@ -30,13 +32,42 @@ export const AGENT_CLI_META = {
 export type RuntimeStatusTone = 'checking' | 'ready' | 'warning' | 'danger' | 'neutral'
 
 export function localizeAppError(
-  error: AppError | undefined,
+  error: AppError | Error | string | undefined,
   tKey: I18nRuntime['tKey'],
+  t?: I18nRuntime['t'],
 ): string | undefined {
-  if (!error) return undefined
-  if (error.messageKey) {
-    const translated = tKey(error.messageKey, error.messageParams)
+  if (error === undefined) return undefined
+  if (typeof error === 'string') return error
+  const messageKey =
+    error instanceof RpcError
+      ? error.messageKey
+      : 'messageKey' in error
+        ? error.messageKey
+        : undefined
+  const messageParams =
+    error instanceof RpcError
+      ? error.messageParams
+      : 'messageParams' in error
+        ? error.messageParams
+        : undefined
+  const code = error instanceof RpcError ? error.code : 'code' in error ? error.code : undefined
+  if (messageKey) {
+    const translated = tKey(messageKey, messageParams)
     if (translated !== undefined) return translated
+  }
+  if (t) {
+    const normalized = error.message.trim().toLowerCase()
+    if (
+      normalized === 'remote host is not connected.' ||
+      normalized.includes('remote host is not connected') ||
+      normalized.includes('host is offline') ||
+      normalized.includes('disconnected')
+    ) {
+      return t('agent_clis.err.remote_disconnected')
+    }
+    if (code === 'TIMEOUT') {
+      return t('agent_clis.err.timeout')
+    }
   }
   return error.message
 }

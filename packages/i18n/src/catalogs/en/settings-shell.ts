@@ -173,6 +173,7 @@ export const enSettingsShellCatalog = {
   'session_settings.saving_short': 'Saving',
   'session_settings.save_changes': 'Save changes',
   'session_settings.save_role': 'Save role',
+  'session_settings.back_to_runtime_setup': 'Back to Agent check',
 
   // Role editor form
   'role_editor.builtin_notice':
@@ -333,6 +334,15 @@ export const enSettingsShellCatalog = {
     one: '{names} is disabled. Enable it in Agent CLIs to continue this session.',
     other: '{names} are disabled. Enable them in Agent CLIs to continue this session.',
   },
+  'agent_clis.disabled_session_bar_remote': {
+    one: '{names} is disabled on the remote computer. Enable it in Agent CLIs on that computer to continue this session.',
+    other:
+      '{names} are disabled on the remote computer. Enable them in Agent CLIs on that computer to continue this session.',
+  },
+  'agent_clis.startup_load_error_title': 'Could not check Agent CLIs',
+  'agent_clis.err.remote_disconnected': 'Remote computer is disconnected. Reconnect and try again.',
+  'agent_clis.err.timeout': 'Request timed out. Try again.',
+  'agent_clis.err.action_failed': 'Could not update Agent CLI settings. Try again.',
   'agent_clis.open_settings': 'Open Agent CLIs',
   'agent_clis.roster_disabled_hint': 'Some roles use a disabled CLI.',
 
