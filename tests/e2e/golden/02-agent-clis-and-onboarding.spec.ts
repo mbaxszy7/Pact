@@ -98,7 +98,7 @@ test('Agent CLIs settings toggles CLIs, guards all-disabled fallback, and recove
 
     // Open Agent CLIs settings and verify enable/disable switch persistence & guardrail.
     await window.getByRole('button', { name: 'Open settings' }).click()
-    await window.getByRole('button', { name: 'Agent CLIs', exact: true }).click()
+    await window.getByRole('button', { name: /^Agent CLIs(?:\b|$)/u }).click()
     await expect(window.getByRole('heading', { name: 'Agent CLIs', exact: true })).toBeVisible()
 
     const claudeToggle = window.locator('[data-pact-cli-toggle="claude"]')
