@@ -523,6 +523,9 @@ void test('delivery and publication consume exact accepted IDs in separate non-e
   const delivery = ci.jobs.deliver_dev
   const publish = release.jobs.publish
   assert.deepEqual(delivery.needs, ['checks', 'ci_complete'])
+  assert.match(delivery.if, /!cancelled\(\)/u)
+  assert.match(delivery.if, /needs\.checks\.result == 'success'/u)
+  assert.match(delivery.if, /needs\.ci_complete\.result == 'success'/u)
   assert.match(delivery.if, /event_name == 'push'.*refs\/heads\/dev/u)
   assert.equal(downloads(delivery).length, 6)
   assert.equal(upload(delivery).length, 1)

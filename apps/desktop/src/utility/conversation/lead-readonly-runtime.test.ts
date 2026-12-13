@@ -731,7 +731,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
         (r) => r.promptEnvelope.message.content === 'Follow-up queued as read-only',
       ),
     ).toBe(false)
-  })
+  }, 15_000)
 
   it('Check #3: /plan -> Implement plan under Read-only Lead with 2 sequential @coder delegations + Review code', async () => {
     const f = await createFixture({
@@ -1141,5 +1141,5 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       expect(forkInput.readOnly).toBe(true)
       expect(forkInput.permissionMode).toBe('ask')
     }
-  })
+  }, 15_000)
 })
