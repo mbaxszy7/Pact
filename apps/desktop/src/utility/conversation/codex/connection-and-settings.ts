@@ -145,11 +145,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.terminalEvidence.clear()
     this.runtime.ephemeralTerminalRunIds.clear()
     this.runtime.evidenceCacheWork.release()
-    for (const receipt of this.runtime.nativeRebuildReceipts.values()) {
-      receipt.release?.()
-      receipt.observation?.abort()
-    }
-    this.runtime.nativeRebuildReceipts.clear()
     await attempt(() => this.runtime.nativeForkFiles.dispose())
     for (const owner of this.runtime.nativeForkOwners.values()) owner.release()
     this.runtime.nativeForkOwners.clear()
@@ -814,16 +809,6 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.loadedThreadConfigurations.clear()
     this.runtime.loadedThreadOwners.clear()
     this.runtime.loadedThreadOwnersEvicted = false
-    for (const receipt of this.runtime.nativeRebuildReceipts.values()) {
-      if (receipt.executorId !== connection.executorId) continue
-      // Actual transport release is not initialization completion evidence.
-      receipt.pending = false
-      receipt.release?.()
-      receipt.observation?.abort()
-      delete receipt.release
-      delete receipt.observation
-      delete receipt.interactions
-    }
     for (const background of this.runtime.nativeBackground) {
       if (background.connection !== connection) continue
       background.unknown = true
@@ -1453,7 +1438,15 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       }
       // oxlint-disable-next-line no-await-in-loop -- Re-check barrier map after awaiting so sequential updates stay serialized.
       await new Promise<void>((resolve, reject) => {
+        let settled = false
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', onAbort)
+        }
         const onAbort = (): void => {
+          if (settled) return
+          settled = true
+          cleanup()
           reject(
             new AgentExecutionError(
               'user_stopped',
@@ -1462,9 +1455,24 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             ),
           )
         }
+        const timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(
+            new AgentExecutionError(
+              'unknown_delivery',
+              'A previous native Thread update did not finish in time. No task was submitted.',
+              false,
+            ),
+          )
+        }, CODEX_THREAD_RPC_TIMEOUT_MS)
+        timer.unref?.()
         signal.addEventListener('abort', onAbort, { once: true })
         void barrier.done.finally(() => {
-          signal.removeEventListener('abort', onAbort)
+          if (settled) return
+          settled = true
+          cleanup()
           resolve()
         })
       })

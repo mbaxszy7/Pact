@@ -289,8 +289,6 @@ it('mounts the permission control after the Composer, outside its input surface'
       onSaveCommentDraft={complete}
       onRemoveCommentDraft={complete}
       onStop={complete}
-      onRebuildNativeContext={complete}
-      onCheckNativeContext={complete}
       onUndoWorkspaceChanges={complete}
       onRespondNativeInput={complete}
       nativeInputDrafts={{}}

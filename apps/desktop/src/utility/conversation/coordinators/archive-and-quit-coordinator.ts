@@ -35,6 +35,7 @@ import {
   WORKSPACE_ARCHIVE_TASK_LIMIT,
 } from '@pact/contracts'
 import {
+  SessionDeleteScopeChangedError,
   WorkspaceArchiveConflictError,
   type DeleteSessionPermanentlyResult,
 } from '@pact/persistence'
@@ -42,6 +43,7 @@ import {
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { NativeObservation } from '../conversation-types'
 
+import { canonicalizePathSync } from '../../session-workspace/session-workspace-root'
 import { AgyAgentAdapter } from '../agy-agent-adapter'
 import { disposeDefaultAgySkillProbes } from '../native-skill-catalog'
 
@@ -88,7 +90,13 @@ export class ArchiveAndQuitCoordinator {
     if (this.core.disposed) return
     this.core.nativeRevision += 1
     const version = this.nativePresenceVersion()
-    for (const listener of this.core.nativeListeners) listener(version)
+    for (const listener of this.core.nativeListeners) {
+      try {
+        listener(version)
+      } catch {
+        // Presence listener errors are non-authoritative and must never disrupt lifecycle cleanup.
+      }
+    }
   }
 
   nativePresenceVersion(): NativePresenceVersion {
@@ -123,8 +131,6 @@ export class ArchiveAndQuitCoordinator {
     const referenced = new Set<AgentAdapter>()
     for (const owner of this.core.activeExecutions.values())
       if (owner.adapter) referenced.add(owner.adapter)
-    for (const owner of this.core.nativeRebuilds.values())
-      if (owner.adapter) referenced.add(owner.adapter)
     for (const owner of this.core.nativeChecks.values())
       if (owner.adapter) referenced.add(owner.adapter)
     for (const owner of this.core.nativeForks.values())
@@ -135,7 +141,6 @@ export class ArchiveAndQuitCoordinator {
     for (const entry of this.core.adapters.values()) {
       if (!referenced.has(entry.adapter) && !entry.adapter.hasActiveBackgroundWork?.()) continue
       const recovering =
-        [...this.core.nativeRebuilds.values()].some((owner) => owner.adapter === entry.adapter) ||
         [...this.core.nativeChecks.values()].some((owner) => owner.adapter === entry.adapter) ||
         [...this.core.nativeForks.values()].some((owner) =>
           owner.activeAdapters?.has(entry.adapter),
@@ -322,10 +327,15 @@ export class ArchiveAndQuitCoordinator {
       const rows = this.liveNativeRows()
       const identities = new Set([...rows.running, ...rows.attention].map((row) => row.sessionId))
       for (const owner of this.core.preparingSends.values()) identities.add(owner.input.sessionId)
+      for (const owner of this.core.sendAndSteer.directFanoutSnapshots())
+        identities.add(owner.sessionId)
+      for (const owner of this.core.executor.finalizingAuditSnapshots())
+        identities.add(owner.sessionId)
+      for (const id of this.core.executor.failedWorkspaceFinalizationSessionIds())
+        identities.add(id)
       for (const owner of this.core.preparingContinuations.values()) identities.add(owner.sessionId)
       for (const id of this.core.delegations.activeSessionIds()) identities.add(id)
       for (const sessionId of this.core.routingOpenInputs.keys()) identities.add(sessionId)
-      for (const id of this.core.nativeRebuilds.keys()) identities.add(id)
       for (const key of this.core.nativeChecks.keys()) identities.add(key.split(':')[0]!)
       for (const id of this.core.forkPreparations.keys()) identities.add(id)
       for (const owner of this.core.nativeForks.values())
@@ -337,7 +347,7 @@ export class ArchiveAndQuitCoordinator {
       for (const owner of this.core.skillDiscoveries.values()) identities.add(owner.sessionId)
       for (const owner of this.core.conversations.pendingRoutedContinuations())
         identities.add(owner.sessionId)
-      for (const owner of this.core.conversations.pendingCollaborationInputs())
+      for (const owner of this.core.conversations.pendingCollaborationInputs(undefined, 64))
         identities.add(owner.sessionId)
       for (const entry of this.core.unrecordedArchiveFailures.values())
         identities.add(entry.sessionId)
@@ -407,6 +417,7 @@ export class ArchiveAndQuitCoordinator {
 
   async prepareWorkspaceArchiveWithWorktreeStatus(
     input: WorkspaceArchivePrepareInput,
+    options?: { readonly destructive?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceArchivePreview>> {
     if (this.core.disposed) return this.core.shuttingDown()
     let worktreeInfo: WorkspaceArchiveWorktreeInfo | undefined
@@ -415,20 +426,38 @@ export class ArchiveAndQuitCoordinator {
         input.scope.sessionId,
       )
     }
-    return this.prepareWorkspaceArchive(input, worktreeInfo)
+    return this.prepareWorkspaceArchive(input, worktreeInfo, options)
   }
 
   prepareWorkspaceArchive(
     input: WorkspaceArchivePrepareInput,
     inspectedWorktree?: WorkspaceArchiveWorktreeInfo,
+    options?: { readonly destructive?: boolean | undefined },
   ): RpcResult<WorkspaceArchivePreview> {
     if (this.core.disposed) return this.core.shuttingDown()
     try {
       // A fresh user request may inspect old receipts; it never repeats their Stop or commit.
       for (const operationId of this.core.conversations.archives.unresolvedOperations(input.scope))
         this.readWorkspaceArchive(operationId)
+      const remainingUnresolvedOps = this.core.conversations.archives.unresolvedOperations(
+        input.scope,
+      )
+      let unresolvedDestructive = false
+      const unresolvedStrictRunIds = new Set<string>()
+      for (const operationId of remainingUnresolvedOps) {
+        try {
+          const opScope = this.core.conversations.archives.readUnresolvedScopeOptions(operationId)
+          if (opScope.destructive) unresolvedDestructive = true
+          for (const runId of opScope.strictRunIds) unresolvedStrictRunIds.add(runId)
+        } catch {
+          unresolvedDestructive = true
+        }
+      }
       const context = this.core.conversations.archives.context(input.scope)
-      const work = this.archiveWork(input.scope)
+      const work = this.archiveWork(input.scope, {
+        destructive: Boolean(options?.destructive) || unresolvedDestructive,
+        ...(unresolvedStrictRunIds.size > 0 ? { strictRunIds: [...unresolvedStrictRunIds] } : {}),
+      })
       let worktree: WorkspaceArchiveWorktreeInfo | undefined = inspectedWorktree
       if (!worktree && input.scope.kind === 'session') {
         const targetSession = this.core.sessions.find(input.scope.sessionId)
@@ -464,6 +493,16 @@ export class ArchiveAndQuitCoordinator {
         ),
       }
     } catch (error) {
+      if (error instanceof SessionDeleteScopeChangedError) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: error.message,
+            messageKey: 'delete_session.error.scope_changed',
+          },
+        }
+      }
       return this.core.sendFailure(error)
     }
   }
@@ -482,10 +521,13 @@ export class ArchiveAndQuitCoordinator {
         },
       }
     }
-    const prepared = await this.prepareWorkspaceArchiveWithWorktreeStatus({
-      operationId: input.operationId,
-      scope: { kind: 'session', sessionId: input.sessionId },
-    })
+    const prepared = await this.prepareWorkspaceArchiveWithWorktreeStatus(
+      {
+        operationId: input.operationId,
+        scope: { kind: 'session', sessionId: input.sessionId },
+      },
+      { destructive: true },
+    )
     if (!prepared.ok) return prepared
     const activeFork =
       this.core.sessions.hasActiveForkOperation(input.sessionId) ||
@@ -511,15 +553,32 @@ export class ArchiveAndQuitCoordinator {
     const sideChatIds = this.core.sessions.listAllChildSideChatIds(input.sessionId)
     const liveWorktreeId =
       prepared.value.worktree?.id ?? this.core.sessions.find(input.sessionId)?.worktree?.id ?? null
-    if (!blockedReason) {
+    const existingScope = this.pendingDeleteScopes.get(prepared.value.operationId)
+    if (existingScope) {
+      const unchanged =
+        existingScope.sessionId === input.sessionId &&
+        existingScope.worktreeId === liveWorktreeId &&
+        existingScope.sideChatIds.length === sideChatIds.length &&
+        existingScope.sideChatIds.every((id, index) => id === sideChatIds[index])
+      if (!unchanged) {
+        this.pendingDeleteScopes.delete(prepared.value.operationId)
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message:
+              'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+            messageKey: 'delete_session.error.scope_changed',
+          },
+        }
+      }
+    } else if (!blockedReason) {
       this.rememberPendingDeleteScope(prepared.value.operationId, {
         sessionId: input.sessionId,
         worktreeId: liveWorktreeId,
         sideChatIds,
         expiresAt: Date.parse(prepared.value.expiresAt),
       })
-    } else {
-      this.pendingDeleteScopes.delete(prepared.value.operationId)
     }
     return {
       ok: true,
@@ -650,6 +709,21 @@ export class ArchiveAndQuitCoordinator {
         /* best-effort */
       }
     }
+    const assertDeleteScopeUnchanged = (): void => {
+      const latestTarget = this.core.sessions.find(input.sessionId)
+      const latestWorktreeId = latestTarget?.worktree?.id ?? null
+      const latestSideChatIds = this.core.sessions.listAllChildSideChatIds(input.sessionId)
+      const unchanged =
+        latestWorktreeId === pendingScope.worktreeId &&
+        latestSideChatIds.length === pendingScope.sideChatIds.length &&
+        latestSideChatIds.every((id, index) => id === pendingScope.sideChatIds[index])
+      if (!unchanged) {
+        this.pendingDeleteScopes.delete(input.operationId)
+        throw new SessionDeleteScopeChangedError(
+          'This Session’s side chats or worktree changed since the preview. Review the confirmation again.',
+        )
+      }
+    }
     const outcome = await this.archiveWorkspace<SessionDeleteReceipt>(
       { kind: 'session', sessionId: input.sessionId },
       input.operationId,
@@ -659,6 +733,8 @@ export class ArchiveAndQuitCoordinator {
           operationId: opId,
           removeWorktree,
           heldImageIds: this.core.images?.heldImageIds(),
+          expectedWorktreeId: pendingScope.worktreeId,
+          expectedSideChatIds: pendingScope.sideChatIds,
         })
         return { ok: true, value: deletedPayload.receipt }
       },
@@ -674,10 +750,17 @@ export class ArchiveAndQuitCoordinator {
       },
       {
         worktreeDisposition: input.worktreeDisposition,
+        destructive: true,
         onCommitted: publishCommittedDelete,
+        beforeClaim: assertDeleteScopeUnchanged,
       },
     )
-    if (!outcome.ok) return outcome
+    if (!outcome.ok) {
+      if (outcome.error.messageKey === 'delete_session.error.scope_changed') {
+        this.pendingDeleteScopes.delete(input.operationId)
+      }
+      return outcome
+    }
 
     publishCommittedDelete(outcome.value)
 
@@ -822,7 +905,9 @@ export class ArchiveAndQuitCoordinator {
       if (!receipt)
         throw new WorkspaceArchiveConflictError('This archive operation no longer exists.')
       if (receipt.state === 'unresolved') {
-        const work = this.archiveWork(receipt.preview.scope)
+        const scopeOptions =
+          this.core.conversations.archives.readUnresolvedScopeOptions(operationId)
+        const work = this.archiveWork(receipt.preview.scope, scopeOptions)
         if (
           !work.tasks.length &&
           !work.blockedReason &&
@@ -832,6 +917,16 @@ export class ArchiveAndQuitCoordinator {
       }
       return { ok: true, value: this.core.conversations.archives.read(operationId)! }
     } catch (error) {
+      if (error instanceof SessionDeleteScopeChangedError) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: error.message,
+            messageKey: 'delete_session.error.scope_changed',
+          },
+        }
+      }
       return this.core.sendFailure(error)
     }
   }
@@ -841,11 +936,43 @@ export class ArchiveAndQuitCoordinator {
     try {
       return { ok: true, value: this.core.conversations.archives.cancel(operationId) }
     } catch (error) {
+      if (error instanceof SessionDeleteScopeChangedError) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: error.message,
+            messageKey: 'delete_session.error.scope_changed',
+          },
+        }
+      }
       return this.core.sendFailure(error)
     }
   }
 
+  private scopeMatchesSession(scope: WorkspaceArchiveScope, sessionId: string): boolean {
+    if (scope.kind === 'session') {
+      return (
+        sessionId === scope.sessionId ||
+        this.core.sessions.find(sessionId)?.parentSessionId === scope.sessionId
+      )
+    }
+    return (
+      this.core.conversations.archives.sessionMetadata(sessionId)?.projectId === scope.projectId
+    )
+  }
+
   private scopeHasPendingWorkspaceFinalization(scope: WorkspaceArchiveScope): boolean {
+    if (
+      this.core.executor
+        .finalizingAuditSnapshots()
+        .some((entry) => this.scopeMatchesSession(scope, entry.sessionId)) ||
+      this.core.executor.firstFailedWorkspaceFinalization((sid) =>
+        this.scopeMatchesSession(scope, sid),
+      ) !== undefined
+    ) {
+      return true
+    }
     if (!this.core.workspaceChanges) return false
     if (this.core.workspaceChanges.hasPendingFinalization(scope)) return true
     if (scope.kind !== 'session') return false
@@ -855,22 +982,45 @@ export class ArchiveAndQuitCoordinator {
   }
 
   private async awaitScopeWorkspaceFinalization(scope: WorkspaceArchiveScope): Promise<void> {
-    if (!this.core.workspaceChanges) return
+    const tasks: Promise<void>[] = this.core.executor
+      .finalizingAuditSnapshots()
+      .filter((entry) => this.scopeMatchesSession(scope, entry.sessionId))
+      .map((entry) => entry.promise)
     if (scope.kind !== 'session') {
-      await this.core.workspaceChanges.awaitFinalization(scope)
+      const project = this.core.projects.find(scope.projectId)
+      if (this.core.workspaceChanges) {
+        tasks.push(this.core.workspaceChanges.awaitFinalization(scope))
+      }
+      if (project) {
+        tasks.push(
+          this.core.executor.awaitOverlappingReadOnlyAudits(
+            canonicalizePathSync(project.directoryPath),
+          ),
+        )
+      }
+      await Promise.all(tasks)
+      const failed = this.core.executor.firstFailedWorkspaceFinalization((sid) =>
+        this.scopeMatchesSession(scope, sid),
+      )
+      if (failed !== undefined) throw failed
       return
     }
     const targets = new Set<string>([
       scope.sessionId,
-      ...this.core.workspaceChanges
-        .pendingSessionIds()
-        .filter((id) => this.core.sessions.find(id)?.parentSessionId === scope.sessionId),
+      ...(this.core.workspaceChanges
+        ?.pendingSessionIds()
+        .filter((id) => this.core.sessions.find(id)?.parentSessionId === scope.sessionId) ?? []),
     ])
-    await Promise.all(
-      [...targets].map((sessionId) =>
-        this.core.workspaceChanges!.awaitFinalization({ kind: 'session', sessionId }),
-      ),
+    if (this.core.workspaceChanges) {
+      for (const sessionId of targets) {
+        tasks.push(this.core.workspaceChanges.awaitFinalization({ kind: 'session', sessionId }))
+      }
+    }
+    await Promise.all(tasks)
+    const failed = this.core.executor.firstFailedWorkspaceFinalization((sid) =>
+      this.scopeMatchesSession(scope, sid),
     )
+    if (failed !== undefined) throw failed
   }
 
   private scopeHasUnrecordedArchiveFailure(scope: WorkspaceArchiveScope): boolean {
@@ -900,10 +1050,18 @@ export class ArchiveAndQuitCoordinator {
     return false
   }
 
-  private archiveWork(scope: WorkspaceArchiveScope): {
+  private archiveWork(
+    scope: WorkspaceArchiveScope,
+    options?: {
+      readonly destructive?: boolean | undefined
+      readonly strictRunIds?: readonly string[] | undefined
+      readonly excludeFailedWorkspaceFinalization?: boolean | undefined
+    },
+  ): {
     tasks: WorkspaceArchiveTask[]
     blockedReason?: string
   } {
+    const destructive = options?.destructive ?? false
     const projectId = this.core.conversations.archives.context(scope).projectId
     const belongs = (sessionId: string): boolean => {
       if (scope.kind === 'session') {
@@ -932,6 +1090,8 @@ export class ArchiveAndQuitCoordinator {
     }
     for (const entry of this.core.preparingSends.values())
       add(entry.input.sessionId, `send:${entry.input.clientMessageId}`, 'preparing')
+    for (const entry of this.core.sendAndSteer.directFanoutSnapshots())
+      add(entry.sessionId, `fanout:${entry.batchId}`, 'continuing')
     for (const entry of this.core.preparingContinuations.values())
       add(entry.sessionId, `route:${entry.userMessageId}:${entry.protectedAgentId}`, 'continuing')
     for (const { sessionId, identity } of this.core.delegations.activeSessionIdentities())
@@ -960,7 +1120,6 @@ export class ArchiveAndQuitCoordinator {
       )
     const tasks = exceedsTaskLimit ? allTasks.slice(0, WORKSPACE_ARCHIVE_TASK_LIMIT) : allTasks
     const unsupported =
-      [...this.core.nativeRebuilds.keys()].some(belongs) ||
       [...this.core.forkPreparations.keys()].some(belongs) ||
       [...this.core.nativeForks.values()].some(
         (entry) =>
@@ -975,7 +1134,15 @@ export class ArchiveAndQuitCoordinator {
         )
       }) ||
       this.scopeHasUnrecordedArchiveFailure(scope) ||
-      this.core.conversations.archives.hasNativeWork(scope, runs)
+      this.core.executor
+        .finalizingAuditSnapshots()
+        .some((entry) => entry.readOnlyAudit && belongs(entry.sessionId)) ||
+      (!options?.excludeFailedWorkspaceFinalization &&
+        this.core.executor.firstFailedWorkspaceFinalization(belongs) !== undefined) ||
+      this.core.conversations.archives.hasNativeWork(scope, runs, {
+        destructive,
+        ...(options?.strictRunIds?.length ? { strictRunIds: options.strictRunIds } : {}),
+      })
     const worktreeBusy = Boolean(this.core.sessionWorktrees?.isArchiveScopeBusy(scope))
     const blockingTerminals =
       scope.kind === 'project'
@@ -1003,7 +1170,9 @@ export class ArchiveAndQuitCoordinator {
     readCommitted: () => RpcResult<T>,
     options?: {
       worktreeDisposition?: SessionWorktreeArchiveDisposition | undefined
+      destructive?: boolean | undefined
       onCommitted?: ((value: T) => void) | undefined
+      beforeClaim?: (() => void) | undefined
     },
   ): Promise<RpcResult<T>> {
     if (this.core.disposed) return this.core.shuttingDown()
@@ -1015,9 +1184,11 @@ export class ArchiveAndQuitCoordinator {
     const worktreeDisposition = options?.worktreeDisposition ?? 'keep'
     const targetSession =
       scope.kind === 'session' ? this.core.sessions.find(scope.sessionId) : undefined
-    const sessionWorktree =
+    let sessionWorktree =
       targetSession && !targetSession.parentSessionId ? targetSession.worktree : undefined
-    const removingWorktree = Boolean(sessionWorktree && worktreeDisposition === 'remove')
+    let removingWorktree = Boolean(sessionWorktree && worktreeDisposition === 'remove')
+    const destructive = (options?.destructive ?? false) || worktreeDisposition === 'remove'
+    const strictRunIds = new Set<string>()
     try {
       const previous = this.core.conversations.archives.read(id)
       if (previous && JSON.stringify(previous.preview.scope) !== JSON.stringify(scope))
@@ -1026,6 +1197,30 @@ export class ArchiveAndQuitCoordinator {
         if (JSON.stringify(previous.preview.scope) !== JSON.stringify(scope))
           throw new WorkspaceArchiveConflictError('This receipt belongs to another item.')
         return readCommitted()
+      }
+      const assertPreviewWorktreeUnchanged = (): void => {
+        if (scope.kind !== 'session' || !operationId) return
+        const expectedWorktreeId = previous?.preview.worktree?.id ?? null
+        const latestSession = this.core.sessions.find(scope.sessionId)
+        const latestWorktree =
+          latestSession && !latestSession.parentSessionId ? latestSession.worktree : undefined
+        const latestWorktreeId = latestWorktree?.id ?? null
+        if (
+          latestWorktreeId !== expectedWorktreeId ||
+          (worktreeDisposition === 'remove' && !expectedWorktreeId)
+        ) {
+          const message =
+            'This Session’s worktree changed since the preview. Review the confirmation again.'
+          if (options?.beforeClaim) {
+            throw new SessionDeleteScopeChangedError(message)
+          }
+          throw new WorkspaceArchiveConflictError(message)
+        }
+        sessionWorktree = latestWorktree
+        removingWorktree = Boolean(latestWorktree && worktreeDisposition === 'remove')
+      }
+      if (operationId && previous) {
+        assertPreviewWorktreeUnchanged()
       }
       if (scope.kind === 'project' && this.core.terminalCoordinator) {
         releaseTerminalLock = this.core.terminalCoordinator.acquireProjectArchiveLock(
@@ -1041,7 +1236,9 @@ export class ArchiveAndQuitCoordinator {
         )
       }
       if (!operationId) {
-        const preview = this.prepareWorkspaceArchive({ operationId: id, scope })
+        const preview = this.prepareWorkspaceArchive({ operationId: id, scope }, undefined, {
+          destructive,
+        })
         if (!preview.ok) return preview
         if (
           preview.value.tasks.length ||
@@ -1056,7 +1253,7 @@ export class ArchiveAndQuitCoordinator {
                 : 'Review the running tasks before archiving this item.'),
           )
       }
-      const work = this.archiveWork(scope)
+      const work = this.archiveWork(scope, { destructive })
       if (work.blockedReason) throw new WorkspaceArchiveConflictError(work.blockedReason)
       if (this.core.archiveOperations.size >= WORKSPACE_ARCHIVE_TASK_LIMIT)
         throw new WorkspaceArchiveConflictError(
@@ -1081,6 +1278,8 @@ export class ArchiveAndQuitCoordinator {
         work.tasks,
         ownedRunIds,
         () => {
+          assertPreviewWorktreeUnchanged()
+          options?.beforeClaim?.()
           for (const task of work.tasks) {
             this.core.conversations.setReceivedInputState(task.sessionId, 'cancelled')
             this.core.conversations.pauseCollaboration(task.sessionId, 'user')
@@ -1089,19 +1288,43 @@ export class ArchiveAndQuitCoordinator {
             )
           }
         },
+        { destructive },
       )
       if (JSON.stringify(receipt.preview.scope) !== JSON.stringify(scope))
         throw new WorkspaceArchiveConflictError('This confirmation belongs to another item.')
       claimed = true
       this.core.archiveOperations.add(id)
       confirmedTasks = receipt.preview.tasks
-      for (const task of confirmedTasks)
-        if (!work.tasks.some((current) => current.sessionId === task.sessionId))
-          outcomes.push({ sessionId: task.sessionId, outcome: 'finished' })
+      for (const runId of this.core.conversations.archives.resolvePreviewStrictRunIds(
+        scope,
+        confirmedTasks,
+        ownedRunIds,
+      )) {
+        strictRunIds.add(runId)
+      }
+      for (const task of confirmedTasks) {
+        if (!work.tasks.some((current) => current.sessionId === task.sessionId)) {
+          const taskStrictRunIds = this.core.conversations.archives.resolvePreviewStrictRunIds(
+            { kind: 'session', sessionId: task.sessionId },
+            [task],
+          )
+          for (const runId of taskStrictRunIds) strictRunIds.add(runId)
+          const disappearedUnresolved =
+            taskStrictRunIds.length > 0 &&
+            this.core.conversations.archives.hasNativeWork(
+              { kind: 'session', sessionId: task.sessionId },
+              [],
+              { destructive, strictRunIds: taskStrictRunIds },
+            )
+          outcomes.push({
+            sessionId: task.sessionId,
+            outcome: disappearedUnresolved ? 'unresolved' : 'finished',
+          })
+        }
+      }
       const deadline = performance.now() + WORKSPACE_ARCHIVE_STOP_MS
       const pending = new Set<string>()
       const failures = new Set<string>()
-      const runIds: string[] = []
       for (const patch of retiredPatches) {
         try {
           this.core.publish(patch)
@@ -1120,21 +1343,31 @@ export class ArchiveAndQuitCoordinator {
         )
           scopeSessionIds.add(entry.sessionId)
       }
+      for (const [obsRunId, owner] of this.core.nativeObservations.entries()) {
+        if (scopeSessionIds.has(owner.sessionId)) strictRunIds.add(obsRunId)
+      }
       for (const task of work.tasks) {
         const sessionId = task.sessionId
         const executions = this.core.activeExecutions.forSession(sessionId)
         const preparations = [...this.core.preparingSends.values()].filter(
           (entry) => entry.input.sessionId === sessionId,
         )
+        const fanouts = this.core.sendAndSteer
+          .directFanoutSnapshots()
+          .filter((owner) => owner.sessionId === sessionId)
         const continuation = this.core.preparingContinuations.get(sessionId)
         const promises = [
           ...executions.map((entry) => entry.completion),
+          ...fanouts.map((entry) => entry.completion),
           continuation?.completion,
           ...preparations.map((entry) => entry.task),
         ].filter((promise): promise is Promise<void> | Promise<RpcResult<ConversationPatch>> =>
           Boolean(promise),
         )
-        for (const execution of executions) runIds.push(execution.run.id)
+        for (const execution of executions) {
+          strictRunIds.add(execution.run.id)
+        }
+        this.core.sendAndSteer.cancelDirectFanout(sessionId)
         const stop = this.core.stopSession(sessionId)
         if (!stop.ok) failures.add(sessionId)
         pending.add(sessionId)
@@ -1162,6 +1395,7 @@ export class ArchiveAndQuitCoordinator {
         const current = [...scopeSessionIds].some(
           (sessionId) =>
             this.core.activeExecutions.has(sessionId) ||
+            this.core.sendAndSteer.hasDirectFanout(sessionId) ||
             this.core.preparingContinuations.has(sessionId) ||
             this.core.delegations.isAdvancingOrPreparing(sessionId) ||
             this.core.routingOpenInputs.has(sessionId) ||
@@ -1177,13 +1411,25 @@ export class ArchiveAndQuitCoordinator {
         // oxlint-disable-next-line no-await-in-loop -- One absolute 15-second settlement chain, at most one timer.
         await new Promise<void>((resolve) => setTimeout(resolve, 100))
       }
+      for (const runId of this.core.conversations.archives.resolvePreviewStrictRunIds(
+        scope,
+        confirmedTasks,
+        [...strictRunIds],
+      )) {
+        strictRunIds.add(runId)
+      }
+      const archiveStrictRunIds = [...strictRunIds]
       for (const task of work.tasks) {
         const unresolved =
           pending.has(task.sessionId) ||
-          this.core.conversations.archives.hasNativeWork({
-            kind: 'session',
-            sessionId: task.sessionId,
-          }) ||
+          this.core.conversations.archives.hasNativeWork(
+            {
+              kind: 'session',
+              sessionId: task.sessionId,
+            },
+            [],
+            { destructive, strictRunIds: archiveStrictRunIds },
+          ) ||
           this.core.activeExecutions.has(task.sessionId) ||
           [...this.core.adapters.values()].some(
             (entry) =>
@@ -1195,30 +1441,39 @@ export class ArchiveAndQuitCoordinator {
         })
       }
       const scopeArchiveFailure = this.scopeHasUnrecordedArchiveFailure(scope)
+      const remainingAfterStop = this.archiveWork(scope, {
+        destructive,
+        strictRunIds: archiveStrictRunIds,
+      })
       if (
         this.core.disposed ||
         performance.now() >= deadline ||
         failures.size ||
         scopeArchiveFailure ||
-        this.core.conversations.archives.hasNativeWork(scope) ||
-        this.archiveWork(scope).tasks.length
+        this.core.conversations.archives.hasNativeWork(scope, [], {
+          destructive,
+          strictRunIds: archiveStrictRunIds,
+        }) ||
+        remainingAfterStop.tasks.length > 0 ||
+        Boolean(remainingAfterStop.blockedReason)
       )
         throw new WorkspaceArchiveConflictError(
           'Not archived. Some tasks stopped, but active work couldn’t be confirmed finished. Stopped tasks will not restart automatically.',
         )
-      for (const runId of runIds) {
-        // Joining the existing owner also joins background-triggered finalization.
-        // oxlint-disable-next-line no-await-in-loop -- At most five captured Runs, under the same absolute deadline.
-        await ArchiveAndQuitCoordinator.awaitArchiveFinalization(
-          this.core.executor.finalizeWorkspaceChanges(runId),
-          deadline,
+      await ArchiveAndQuitCoordinator.awaitArchiveFinalization(
+        this.awaitScopeWorkspaceFinalization(scope),
+        deadline,
+      )
+      if (
+        this.scopeHasUnrecordedArchiveFailure(scope) ||
+        this.core.executor.firstFailedWorkspaceFinalization((sid) =>
+          this.scopeMatchesSession(scope, sid),
+        ) !== undefined
+      ) {
+        throw new WorkspaceArchiveConflictError(
+          'Saving workspace changes failed for a recent task. Nothing was archived.',
         )
       }
-      if (this.core.workspaceChanges)
-        await ArchiveAndQuitCoordinator.awaitArchiveFinalization(
-          this.awaitScopeWorkspaceFinalization(scope),
-          deadline,
-        )
       if (this.core.disposed || performance.now() >= deadline)
         throw new WorkspaceArchiveConflictError(
           'Pact closed or timed out before archiving finished. Nothing was archived.',
@@ -1256,11 +1511,16 @@ export class ArchiveAndQuitCoordinator {
       }
       let archivedResult: RpcResult<T>
       try {
-        archivedResult = this.core.conversations.archives.finish(id, outcomes, () => {
-          const result = commit(id)
-          if (!result.ok) throw new WorkspaceArchiveConflictError(result.error.message)
-          return result
-        })
+        archivedResult = this.core.conversations.archives.finish(
+          id,
+          outcomes,
+          () => {
+            const result = commit(id)
+            if (!result.ok) throw new WorkspaceArchiveConflictError(result.error.message)
+            return result
+          },
+          { destructive, strictRunIds: archiveStrictRunIds },
+        )
       } catch (finishError) {
         if (worktreeRemovedInFlight && sessionWorktree) {
           this.core.sessionWorktrees?.reconcileFailedArchiveRemoval(sessionWorktree.id)
@@ -1318,14 +1578,32 @@ export class ArchiveAndQuitCoordinator {
       return archivedResult
     } catch (error) {
       if (claimed) {
+        for (const runId of this.core.conversations.archives.resolvePreviewStrictRunIds(
+          scope,
+          confirmedTasks,
+          [...strictRunIds],
+        )) {
+          strictRunIds.add(runId)
+        }
+        const strictList = [...strictRunIds]
         for (const task of confirmedTasks)
           if (!outcomes.some((result) => result.sessionId === task.sessionId)) {
+            const taskStrictRunIds = this.core.conversations.archives.resolvePreviewStrictRunIds(
+              { kind: 'session', sessionId: task.sessionId },
+              [task],
+              strictList,
+            )
             const remaining =
-              this.core.conversations.archives.hasNativeWork({
-                kind: 'session',
-                sessionId: task.sessionId,
-              }) ||
+              this.core.conversations.archives.hasNativeWork(
+                {
+                  kind: 'session',
+                  sessionId: task.sessionId,
+                },
+                [],
+                { destructive, strictRunIds: taskStrictRunIds },
+              ) ||
               this.core.activeExecutions.has(task.sessionId) ||
+              this.core.sendAndSteer.hasDirectFanout(task.sessionId) ||
               [...this.core.preparingSends.values()].some(
                 (entry) => entry.input.sessionId === task.sessionId,
               ) ||
@@ -1342,17 +1620,25 @@ export class ArchiveAndQuitCoordinator {
             })
           }
         try {
-          const remaining = this.archiveWork(scope)
+          const remainingWithoutFailedFinalization = this.archiveWork(scope, {
+            destructive,
+            strictRunIds: strictList,
+            excludeFailedWorkspaceFinalization: true,
+          })
           const unresolved =
-            this.core.conversations.archives.hasNativeWork(scope) ||
-            remaining.tasks.length > 0 ||
-            Boolean(remaining.blockedReason) ||
+            this.core.conversations.archives.hasNativeWork(scope, [], {
+              destructive,
+              strictRunIds: strictList,
+            }) ||
+            remainingWithoutFailedFinalization.tasks.length > 0 ||
+            Boolean(remainingWithoutFailedFinalization.blockedReason) ||
             this.scopeHasPendingWorkspaceFinalization(scope)
           this.core.conversations.archives.fail(
             id,
             outcomes,
             error instanceof Error ? error.message : 'Nothing was archived.',
             unresolved,
+            { destructive, strictRunIds: strictList },
           )
         } catch {
           return {
@@ -1363,6 +1649,16 @@ export class ArchiveAndQuitCoordinator {
                 'The archive result could not be saved. Check this operation after restarting Pact; it will not automatically repeat.',
             },
           }
+        }
+      }
+      if (error instanceof SessionDeleteScopeChangedError) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: error.message,
+            messageKey: 'delete_session.error.scope_changed',
+          },
         }
       }
       return this.core.sendFailure(error)
@@ -1496,7 +1792,10 @@ export class ArchiveAndQuitCoordinator {
     const executions = [...this.core.activeExecutions.values()]
     const preparing = [...this.core.preparingSends.values()]
     const preparingContinuations = [...this.core.preparingContinuations.values()]
-    const nativeRebuilds = [...this.core.nativeRebuilds.values()]
+    const directFanoutOwners = this.core.sendAndSteer.directFanoutSnapshots()
+    const initialFinalizingAuditTasks = this.core.executor
+      .finalizingAuditSnapshots()
+      .map((entry) => entry.promise)
     const titleEnrichments = [...this.core.titleEnrichments.values()]
     const nativeTitleSyncs = [...this.core.nativeTitleSyncs.values()]
     for (const owner of nativeTitleSyncs) {
@@ -1604,7 +1903,6 @@ export class ArchiveAndQuitCoordinator {
     this.core.sendAndSteer.cancelDirectFanout()
     const delegationShutdownTasks = this.core.delegations.abortPreparationsForShutdown()
     for (const controller of this.core.routingOpenInputs.values()) controller.abort()
-    for (const rebuild of nativeRebuilds) rebuild.abortController.abort()
     for (const enrichment of titleEnrichments) enrichment.abortController.abort()
     // Actual App shutdown releases our waits. Abandon/Rebuild never enters
     // this path and never fabricates a user cancellation for old requests.
@@ -1616,9 +1914,15 @@ export class ArchiveAndQuitCoordinator {
     this.core.adapters.clear()
     const agyPoolEntries = [...this.core.agyConnectionPools.entries()]
     const agyForkFiles = this.core.agyForkFiles
-    // A-3: Sequentially drain already-queued root archive tails and background report tasks
-    // BEFORE aborting observation/archive controllers (both bounded shutdown and unbounded dispose).
-    const preAbortDrains: Promise<unknown>[] = []
+    // A-3: Sequentially drain already-queued root archive tails, background report tasks,
+    // and in-flight workspace/read-only audits BEFORE aborting observation/archive controllers.
+    const finalizingAuditTasks = [
+      ...new Set([
+        ...initialFinalizingAuditTasks,
+        ...this.core.executor.finalizingAuditSnapshots().map((entry) => entry.promise),
+      ]),
+    ]
+    const preAbortDrains: Promise<unknown>[] = [...finalizingAuditTasks]
     for (const owner of this.core.nativeObservations.values()) {
       if (owner.archiver.archiveTail) preAbortDrains.push(owner.archiver.archiveTail)
       if (owner.backgroundReportTasks) {
@@ -1626,6 +1930,7 @@ export class ArchiveAndQuitCoordinator {
       }
     }
     if (preAbortDrains.length > 0) {
+      let drainResults: PromiseSettledResult<unknown>[] | undefined
       if (flushDeadlineAt !== undefined) {
         const remainingMs = Math.max(0, flushDeadlineAt - Date.now())
         if (remainingMs <= 0) {
@@ -1634,12 +1939,12 @@ export class ArchiveAndQuitCoordinator {
           let reportTimer: ReturnType<typeof setTimeout> | undefined
           let timedOut = false
           try {
-            await Promise.race([
+            drainResults = await Promise.race([
               Promise.allSettled(preAbortDrains),
-              new Promise<void>((resolve) => {
+              new Promise<undefined>((resolve) => {
                 reportTimer = setTimeout(() => {
                   timedOut = true
-                  resolve()
+                  resolve(undefined)
                 }, remainingMs)
               }),
             ])
@@ -1649,7 +1954,16 @@ export class ArchiveAndQuitCoordinator {
           if (timedOut) flushed = false
         }
       } else {
-        await Promise.allSettled(preAbortDrains)
+        drainResults = await Promise.allSettled(preAbortDrains)
+      }
+      if (
+        drainResults &&
+        finalizingAuditTasks.length > 0 &&
+        drainResults
+          .slice(0, finalizingAuditTasks.length)
+          .some((result) => result.status === 'rejected')
+      ) {
+        flushed = false
       }
     }
     this.core.drainingForClose = false
@@ -1714,8 +2028,14 @@ export class ArchiveAndQuitCoordinator {
         })()
       : undefined
 
+    const remainingAuditTasks =
+      flushDeadlineAt === undefined
+        ? this.core.executor.finalizingAuditSnapshots().map((entry) => entry.promise)
+        : []
     const baseCleanupTasks: Promise<unknown>[] = [
       ...markdownCleanup,
+      ...directFanoutOwners.map((owner) => owner.completion),
+      ...remainingAuditTasks,
       ...[...this.core.collaborationActions.values()].map((owner) => owner.task),
       ...adapters.map(async ({ adapter, disposeExtra }) => {
         await Promise.all([
@@ -1736,7 +2056,6 @@ export class ArchiveAndQuitCoordinator {
         continuation.completion ? [continuation.completion] : [],
       ),
       ...delegationShutdownTasks,
-      ...nativeRebuilds.flatMap((rebuild) => (rebuild.completion ? [rebuild.completion] : [])),
     ]
     const retryablePhysicalTasks: Promise<unknown>[] = [
       ...agyPoolEntries.map(async ([poolKey, pool]) => {
@@ -1760,7 +2079,8 @@ export class ArchiveAndQuitCoordinator {
     // A-4: Re-check failures latched during `baseCleanupTasks` BEFORE clearing runtime maps.
     if (
       this.core.unrecordedArchiveFailures.size > 0 ||
-      this.core.unrecordedArchiveFailureOverflow
+      this.core.unrecordedArchiveFailureOverflow ||
+      this.core.executor.hasAnyFailedWorkspaceFinalization()
     ) {
       flushed = false
     }
@@ -1782,7 +2102,6 @@ export class ArchiveAndQuitCoordinator {
     this.core.preparingSends.clear()
     this.core.preparingContinuations.clear()
     this.core.routingOpenInputs.clear()
-    this.core.nativeRebuilds.clear()
     this.core.nativeForks.clear()
     this.core.forkPreparations.clear()
     this.core.listeners.clear()

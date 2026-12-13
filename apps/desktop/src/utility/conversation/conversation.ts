@@ -11,7 +11,7 @@ import type {
   ConversationQueueActionInput,
   ConversationQueueEnabledInput,
   ConversationQueueReturnInput,
-  ConversationRetryInput,
+  ConversationReturnedInputActionInput,
   ConversationSendInput,
   ConversationStopInput,
   CreateSideChatInput,
@@ -24,7 +24,6 @@ import type {
   LoopBreakerActionResult,
   NativeAttentionPage,
   NativeAttentionReadInput,
-  NativeContextRebuildInput,
   NativeInputRead,
   NativeInputRespond,
   NativeInteractionDetails,
@@ -526,12 +525,8 @@ export class Conversation {
     return this.recovery.stop(input)
   }
 
-  retry(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>> {
-    return this.recovery.retry(input)
-  }
-
-  rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>> {
-    return this.recovery.rebuildNativeContext(input)
+  resolveReturnedInput(input: ConversationReturnedInputActionInput): RpcResult<ConversationPatch> {
+    return this.recovery.resolveReturnedInput(input)
   }
 
   saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {

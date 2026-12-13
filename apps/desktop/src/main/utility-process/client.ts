@@ -33,7 +33,7 @@ import {
   type ConversationQueueActionInput,
   type ConversationQueueEnabledInput,
   type ConversationQueueReturnInput,
-  type ConversationRetryInput,
+  type ConversationReturnedInputActionInput,
   type ConversationSendInput,
   type ConversationStopInput,
   type CreateSessionGroupInput,
@@ -58,7 +58,6 @@ import {
   type MoveSessionGroupInput,
   type NativeAttentionPage,
   type NativeAttentionReadInput,
-  type NativeContextRebuildInput,
   type NativeInputRead,
   type NativeInputRespond,
   type NativeInteractionDetails,
@@ -489,8 +488,9 @@ export interface UtilityProcessClient {
     commentId: string,
     remoteRestricted?: boolean,
   ): Promise<RpcResult<CommentSourceResolution>>
-  retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>>
-  rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>>
+  resolveReturnedInput(
+    input: ConversationReturnedInputActionInput,
+  ): Promise<RpcResult<ConversationPatch>>
   setConversationInterests(
     sessionIds: string[],
     timeoutMs?: number,
@@ -1448,16 +1448,12 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
-  retryConversationRun(input: ConversationRetryInput): Promise<RpcResult<ConversationPatch>> {
+  resolveReturnedInput(
+    input: ConversationReturnedInputActionInput,
+  ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
-      { type: 'conversation.retry.request', input },
-      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
-    )
-  }
-  rebuildNativeContext(input: NativeContextRebuildInput): Promise<RpcResult<ConversationPatch>> {
-    return this.transport.callPatch(
-      { type: 'native-context.rebuild.request', input },
-      CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
+      { type: 'conversation.returned-input.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
   getSessionUsage(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>> {

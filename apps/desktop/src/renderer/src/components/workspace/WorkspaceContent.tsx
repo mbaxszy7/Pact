@@ -206,8 +206,7 @@ function WorkspaceContent({
                 onSelectSpecialistRun={onSelectSpecialistRun}
                 selectedLinkedActionId={selectedLinkedActionId}
                 onInspectLinkedWorktree={onInspectLinkedWorktree}
-                onRebuildNativeContext={props.onRebuildNativeContext}
-                onCheckNativeContext={props.onCheckNativeContext}
+                onOpenSetup={props.onOpenSetup}
                 onUndoWorkspaceChanges={onUndoWorkspaceChanges}
                 onUndoWorkspaceFile={onUndoWorkspaceFile}
                 onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}

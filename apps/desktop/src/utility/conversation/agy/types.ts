@@ -14,9 +14,7 @@ import type {
   AgentSteerInput,
 } from '@pact/agent-runtime'
 import type {
-  AgyRebuildInitializationWitness,
   NativeContextRebuildChunk,
-  NativeInitializationWitness,
   NativeProbeResult,
   NormalizedAgentEvent,
   SessionPermissionMode,
@@ -100,17 +98,6 @@ export const AGY_ROLE_READ_ONLY_INSTRUCTIONS = [
 export interface AgyRebuildSeedChunkRecord {
   chunk: NativeContextRebuildChunk
   resolvedImages?: ReadonlyMap<string, AgentPromptImage>
-}
-
-interface AgyRebuildSeedWriteResult {
-  seedHash: string
-  chunkCount: number
-  stepCount: number
-  verifiedPrefixBytes: number
-  verifiedPrefixSha256: string
-  pbSha256?: string | undefined
-  pbBytes?: number | undefined
-  initializationWitness?: NativeInitializationWitness | undefined
 }
 
 export interface AgySteerConsumptionReceipt {
@@ -204,43 +191,6 @@ export interface AgyNativeStorageClient {
     },
     signal: AbortSignal,
   ): Promise<AgySteerConsumptionReceipt>
-  writeRebuildSeed?(
-    input: {
-      appDataDir: string
-      cwd: string
-      candidateSessionId: string
-      sourceHash?: string | undefined
-      chunks: AsyncIterable<AgyRebuildSeedChunkRecord>
-    },
-    signal: AbortSignal,
-  ): Promise<AgyRebuildSeedWriteResult>
-  confirmRebuildColdLoad?(
-    input: {
-      cwd: string
-      appDataDir: string
-      nativeSessionId: string
-      sourceHash: string
-      pbSha256: string
-      pbBytes: number
-      stepCount: 2
-    },
-    signal: AbortSignal,
-  ): Promise<AgyRebuildInitializationWitness>
-  inspectRebuildSeed?(
-    input: {
-      appDataDir: string
-      cwd: string
-      nativeSessionId: string
-      sourceHash?: string | undefined
-      chunks: AsyncIterable<NativeContextRebuildChunk>
-    },
-    signal: AbortSignal,
-  ): Promise<{
-    verified: boolean
-    seedHash: string
-    stepCount: number
-    initializationWitness?: NativeInitializationWitness | undefined
-  }>
   prepareFork?(
     input: AgentNativeForkSourceInput & { appDataDir: string },
     signal: AbortSignal,

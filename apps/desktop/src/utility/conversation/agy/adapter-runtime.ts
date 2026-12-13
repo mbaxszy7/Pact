@@ -1,10 +1,5 @@
 import type { AgentRunInput } from '@pact/agent-runtime'
-import type {
-  NativeEvidenceIdentity,
-  NativeInitializationWitness,
-  NativeProbeResult,
-  SkillBinding,
-} from '@pact/contracts'
+import type { NativeEvidenceIdentity, NativeProbeResult, SkillBinding } from '@pact/contracts'
 
 import type { AgyAcpConnectionPool } from '../agy-acp-connection'
 import type { NativeCheckOperation } from '../native-check-operation'
@@ -24,15 +19,6 @@ export interface AgyOwnedRunHandle {
   readonly finalized: Promise<void>
 }
 
-export interface AgyRebuildReceipt {
-  nativeSessionId: string
-  sourceHash?: string | undefined
-  seedHash: string
-  cwd: string
-  executorId: string
-  initializationWitness?: NativeInitializationWitness | undefined
-}
-
 export type AgyRecordableEvidence =
   | Omit<Extract<NativeProbeResult, { kind: 'ended' }>, 'identity'>
   | Omit<Extract<NativeProbeResult, { kind: 'running' | 'waiting_user' }>, 'identity'>
@@ -50,7 +36,6 @@ export interface AgyAdapterRuntime {
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly nativeEvidence: Map<string, NativeProbeResult>
   readonly sessionModes: Map<string, SessionModeState>
-  readonly nativeRebuildReceipts: Map<string, AgyRebuildReceipt>
   readonly activeRuns: Map<string, ActiveAgyRun>
   readonly replayingSessions: Map<string, number>
   readonly ownedRunHandles: Set<AgyOwnedRunHandle>

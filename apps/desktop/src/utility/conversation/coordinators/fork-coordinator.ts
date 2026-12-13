@@ -104,6 +104,7 @@ export class ForkCoordinator {
         }
       }
     }
+    this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
       this.core.gate.hasSessionOperation(sourceSessionId, input.action !== 'check')
@@ -359,6 +360,7 @@ export class ForkCoordinator {
         }),
       }
     }
+    this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
       this.core.gate.hasSessionOperation(input.sessionId, true)
@@ -634,14 +636,17 @@ export class ForkCoordinator {
       forkSides.map(async (agentId) => {
         const run = selection.runs[agentId]
         if (!run) throw new Error('The selected Fork boundary is missing its native Agent run.')
+        let releaseAdapter: (() => void) | undefined
         const adapter = await this.core.adapterFor(
           sourceSessionId,
           agentId,
           prepared.executablePaths[agentId],
           owner.controller.signal,
           prepared.projectDirectory,
+          (acquired) => {
+            releaseAdapter = this.holdForkAdapter(owner, acquired)
+          },
         )
-        const releaseAdapter = this.holdForkAdapter(owner, adapter)
         try {
           if (!adapter.prepareNativeFork)
             throw new Error(`${agentId} does not support native forking.`)
@@ -661,7 +666,7 @@ export class ForkCoordinator {
             owner.controller.signal,
           )
         } finally {
-          releaseAdapter()
+          releaseAdapter?.()
         }
       }),
     )
@@ -699,21 +704,33 @@ export class ForkCoordinator {
   }
 
   private async forkAdapter(
-    owner: { sessionId?: string; controller: AbortController },
+    owner: {
+      sessionId?: string
+      controller: AbortController
+      activeAdapters?: Set<AgentAdapter>
+    },
     agentId: RuntimeAgentId,
   ) {
     const prepared = await this.core.prepareSession(owner.sessionId!, owner.controller.signal, [
       agentId,
     ])
     if (!prepared.ok) throw new Error(prepared.error.message)
+    let releaseAdapter: (() => void) | undefined
     const adapter = await this.core.adapterFor(
       owner.sessionId!,
       agentId,
       prepared.value.executablePaths[agentId],
       owner.controller.signal,
       prepared.value.projectDirectory,
+      (acquired) => {
+        releaseAdapter = this.holdForkAdapter(owner, acquired)
+      },
     )
-    return { adapter, prepared: prepared.value }
+    return {
+      adapter,
+      prepared: prepared.value,
+      releaseAdapter: releaseAdapter ?? (() => undefined),
+    }
   }
 
   private holdForkAdapter(
@@ -875,8 +892,7 @@ export class ForkCoordinator {
       )
       return
     }
-    const { adapter, prepared } = await this.forkAdapter(owner, agentId)
-    const releaseAdapter = this.holdForkAdapter(owner, adapter)
+    const { adapter, prepared, releaseAdapter } = await this.forkAdapter(owner, agentId)
     try {
       if (!adapter.inspectNativeFork)
         throw new Error('The native runtime does not support pure fork inspection.')
@@ -963,8 +979,12 @@ export class ForkCoordinator {
           reason: null,
         }),
       )
-      const { adapter, prepared } = await this.forkAdapter(owner, agentId)
-      releaseAdapter = this.holdForkAdapter(owner, adapter)
+      const {
+        adapter,
+        prepared,
+        releaseAdapter: holdRelease,
+      } = await this.forkAdapter(owner, agentId)
+      releaseAdapter = holdRelease
       if (!adapter.forkNativeContext || !adapter.initializeNativeFork || !adapter.inspectNativeFork)
         throw new Error(`${agentId} cannot perform and verify a true native fork.`)
       if (action === 'continue') {

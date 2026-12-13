@@ -61,7 +61,6 @@ function isEmptySessionOperationState(state: SessionOperationState): boolean {
     !state.sendingOperationId &&
     !state.stoppingOperationId &&
     !state.queueOperationId &&
-    !state.nativeCheck &&
     !state.error
   )
 }
@@ -72,8 +71,7 @@ function isDismissibleSessionOperationErrorOnly(state: SessionOperationState): b
     !state.choosingImages &&
     !state.sendingOperationId &&
     !state.stoppingOperationId &&
-    !state.queueOperationId &&
-    !state.nativeCheck
+    !state.queueOperationId
   )
 }
 

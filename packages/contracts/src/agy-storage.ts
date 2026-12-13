@@ -188,9 +188,6 @@ export const AGY_STORAGE_ACTIONS = [
   'read',
   'inspect',
   'fork',
-  'rebuild_seed',
-  'verify-agy-seed',
-  'confirm-agy-rebuild-cold-load',
 ] as const
 
 export const agyStorageActionSchema = z.enum(AGY_STORAGE_ACTIONS)
@@ -417,73 +414,6 @@ const agyStorageForkRequestSchema = z.strictObject({
   stagingLeafName: stagingLeafNameSchema.optional(),
 })
 
-const agyStorageRebuildSeedRequestSchema = z
-  .strictObject({
-    action: z.literal('rebuild_seed'),
-    cwd: pathString,
-    nativeSessionId: z.uuid(),
-    storageRoot: pathString.optional(),
-    rebuildId: z.uuid(),
-    sourceHash: sha256Hex.optional(),
-    rebuildChunks: z.array(agyStorageRebuildChunkSchema).max(AGY_STORAGE_MAX_REBUILD_CHUNKS),
-    rebuildImages: z
-      .array(agyStoragePromptImageSchema)
-      .max(AGY_STORAGE_MAX_REBUILD_CHUNKS)
-      .optional(),
-    tempStagingDir: pathString.optional(),
-    stagingLeafName: stagingLeafNameSchema.optional(),
-  })
-  .refine(
-    (value) => serializedByteLengthWithinLimit(value.rebuildChunks, AGY_STORAGE_TEXT_BYTES),
-    'Antigravity rebuild chunks exceed 8 MiB.',
-  )
-
-const agyStorageVerifySeedRequestSchema = z
-  .strictObject({
-    action: z.literal('verify-agy-seed'),
-    cwd: pathString,
-    nativeSessionId: nativeId,
-    storageRoot: pathString.optional(),
-    rebuildId: z.uuid(),
-    sourceHash: sha256Hex.optional(),
-    rebuildChunks: z.array(agyStorageRebuildChunkSchema).max(AGY_STORAGE_MAX_REBUILD_CHUNKS),
-    rebuildImages: z
-      .array(agyStoragePromptImageSchema)
-      .max(AGY_STORAGE_MAX_REBUILD_CHUNKS)
-      .optional(),
-    expectedSeedHash: sha256Hex.optional(),
-    expectedTrajectoryId: trajectoryIdSchema.optional(),
-    expectedPbSha256: sha256Hex.optional(),
-    expectedPbBytes: z.number().int().positive().max(AGY_STORAGE_MAX_PB_BYTES).optional(),
-    expectedVerifiedPrefixSha256: sha256Hex.optional(),
-    expectedVerifiedPrefixBytes: z
-      .number()
-      .int()
-      .positive()
-      .max(AGY_STORAGE_HISTORY_BYTES)
-      .optional(),
-    expectedRecordCount: z.number().int().positive().max(AGY_STORAGE_MAX_RECORDS).optional(),
-    rejectAdditionalWork: z.boolean().optional(),
-    tempStagingDir: pathString.optional(),
-  })
-  .refine(
-    (value) => serializedByteLengthWithinLimit(value.rebuildChunks, AGY_STORAGE_TEXT_BYTES),
-    'Antigravity rebuild chunks exceed 8 MiB.',
-  )
-
-const agyStorageConfirmColdLoadRequestSchema = z.strictObject({
-  action: z.literal('confirm-agy-rebuild-cold-load'),
-  cwd: pathString,
-  nativeSessionId: nativeId,
-  storageRoot: pathString.optional(),
-  appDataDir: pathString.optional(),
-  sourceHash: sha256Hex,
-  pbSha256: sha256Hex,
-  pbBytes: z.number().int().positive().max(AGY_STORAGE_MAX_PB_BYTES),
-  stepCount: z.literal(2),
-  tempStagingDir: pathString.optional(),
-})
-
 export const agyStorageRequestPayloadSchema = z.discriminatedUnion('action', [
   agyStorageReadIdentityRequestSchema,
   agyStorageInspectRunRequestSchema,
@@ -492,9 +422,6 @@ export const agyStorageRequestPayloadSchema = z.discriminatedUnion('action', [
   agyStorageReadRequestSchema,
   agyStorageInspectRequestSchema,
   agyStorageForkRequestSchema,
-  agyStorageRebuildSeedRequestSchema,
-  agyStorageVerifySeedRequestSchema,
-  agyStorageConfirmColdLoadRequestSchema,
 ])
 export type AgyStorageRequestPayload = z.infer<typeof agyStorageRequestPayloadSchema>
 
@@ -648,9 +575,6 @@ export const agyStorageResultSchemaByAction = {
   read: agyForkFileResultSchema,
   inspect: agyForkFileResultSchema,
   fork: agyForkFileResultSchema,
-  rebuild_seed: agyRebuildSeedResultSchema,
-  'verify-agy-seed': agyRebuildSeedResultSchema,
-  'confirm-agy-rebuild-cold-load': agyRebuildInitializationWitnessSchema,
 } as const satisfies Record<AgyStorageAction, z.ZodType>
 
 export type AgyStorageRequestByAction = {
@@ -718,24 +642,6 @@ export const agyStoragePortResultMessageSchema = z
       jobKey: agyStorageJobKeySchema,
       action: z.literal('fork'),
       result: agyForkFileResultSchema,
-    }),
-    z.strictObject({
-      type: z.literal('result'),
-      jobKey: agyStorageJobKeySchema,
-      action: z.literal('rebuild_seed'),
-      result: agyRebuildSeedResultSchema,
-    }),
-    z.strictObject({
-      type: z.literal('result'),
-      jobKey: agyStorageJobKeySchema,
-      action: z.literal('verify-agy-seed'),
-      result: agyRebuildSeedResultSchema,
-    }),
-    z.strictObject({
-      type: z.literal('result'),
-      jobKey: agyStorageJobKeySchema,
-      action: z.literal('confirm-agy-rebuild-cold-load'),
-      result: agyRebuildInitializationWitnessSchema,
     }),
   ])
   .refine(

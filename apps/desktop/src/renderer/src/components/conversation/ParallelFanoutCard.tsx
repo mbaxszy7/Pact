@@ -140,7 +140,9 @@ export function DelegationResumeRecoveryBar({
                 ? t('conversation.delegation.resume_reason_native_recovery')
                 : effectiveCode === 'background_work_active'
                   ? t('conversation.delegation.resume_reason_background_work')
-                  : undefined
+                  : effectiveCode === 'background_work_unconfirmed'
+                    ? t('conversation.delegation.resume_reason_background_unconfirmed')
+                    : undefined
   const diagnosticDetail = decoded.detail
   const reason =
     localizedCodeReason && diagnosticDetail

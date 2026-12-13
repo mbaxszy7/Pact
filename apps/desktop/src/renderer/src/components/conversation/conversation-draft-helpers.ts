@@ -3,7 +3,7 @@ import type {
   CollaborationDecisionQuestions,
   ConversationPatch,
   ConversationSendInput,
-  NativeContextRebuildInput,
+  ConversationStopInput,
   NativeInputValues,
   NativePermissionRequest,
   RevokeDelegationPolicyInput,
@@ -89,7 +89,6 @@ export interface ConversationHistoryControls {
     returnToComposer: () => Promise<boolean>
     restoreReturned: () => Promise<boolean>
     resume: () => Promise<boolean>
-    checkStatus: () => Promise<boolean>
     setEnabled: (enabled: boolean) => Promise<boolean>
   }
   admitComposerEdit?: ((nextChars: number) => boolean) | undefined
@@ -545,13 +544,11 @@ export interface ConversationFlow {
     draft: Pick<NativeInputDraft, 'values' | 'page'>,
     initializeOnly?: boolean,
   ): void
-  stop(background?: import('@pact/contracts').BackgroundStopTarget): Promise<boolean>
-  stopSpecialistRun?(runId: string): Promise<boolean>
-  checkNativeContext(agentId: RuntimeAgentId, runId?: string): Promise<boolean>
-  rebuildNativeContext(
-    agentId: RuntimeAgentId,
-    options?: Omit<NativeContextRebuildInput, 'sessionId' | 'agentId'>,
+  stop(
+    background?: import('@pact/contracts').BackgroundStopTarget,
+    dispatchQueuedInput?: ConversationStopInput['dispatchQueuedInput'],
   ): Promise<boolean>
+  stopSpecialistRun?(runId: string): Promise<boolean>
   history: ConversationHistoryControls
 }
 
@@ -680,6 +677,5 @@ export interface SessionOperationState {
   sendingOperationId?: string | undefined
   stoppingOperationId?: string | undefined
   queueOperationId?: string | undefined
-  nativeCheck?: { operationId: string; runId: string } | undefined
   error?: string | undefined
 }

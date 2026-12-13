@@ -2,58 +2,15 @@
 /* oxlint-disable vitest/no-conditional-expect -- Protocol responders assert each method's exact native request shape. */
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
-import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { writeFileSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import type { AgentNativeContextRebuildInput, AgentRunInput } from '@pact/agent-runtime'
-import type { NativeContextRebuildChunk, NormalizedAgentEvent } from '@pact/contracts'
-import type { NativeInitializationWitness } from '@pact/contracts'
+import type { AgentRunInput } from '@pact/agent-runtime'
+import type { NormalizedAgentEvent } from '@pact/contracts'
 
 import { CodexAgentAdapter } from './codex-agent-adapter'
 
-const nativeHomes: string[] = []
-afterEach(async () => {
-  await Promise.all(
-    nativeHomes.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
-  )
-})
-async function nativeHome() {
-  const storageRoot = await mkdtemp(join(tmpdir(), 'pact-codex-home-test-'))
-  nativeHomes.push(storageRoot)
-  return { storageRoot, path: join(storageRoot, 'native.jsonl') }
-}
-function saveRollout(
-  path: string,
-  nativeSessionId: string,
-  items: any[],
-): NativeInitializationWitness {
-  const records = [
-    { type: 'session_meta', payload: { id: nativeSessionId } },
-    ...items.map((item) => ({
-      type: 'response_item',
-      payload: {
-        ...item,
-        type: item.type === 'userMessage' ? 'message' : item.type,
-        ...(item.type === 'userMessage' ? { role: 'user' } : {}),
-      },
-    })),
-  ]
-  const text = records.map((record) => JSON.stringify(record) + '\n').join('')
-  writeFileSync(path, text)
-  return {
-    kind: 'codex_rollout_v1',
-    nativeSessionId,
-    verifiedPrefixBytes: Buffer.byteLength(text),
-    verifiedPrefixSha256: createHash('sha256').update(text).digest('hex'),
-    recordCount: records.length,
-  }
-}
 function forkingFactory(
   child: ChildProcessWithoutNullStreams,
 ): () => ChildProcessWithoutNullStreams {
@@ -105,28 +62,6 @@ function nativeProcess(
     }
   })
   return child
-}
-
-const rebuild: AgentNativeContextRebuildInput = {
-  rebuildId: 'rebuild-1',
-  sessionId: 'session-1',
-  cwd: '/project',
-  sourceHash: 'a'.repeat(64),
-  model: null,
-  effort: null,
-}
-async function* seed(): AsyncGenerator<NativeContextRebuildChunk> {
-  for (let index = 0; index < 30; index += 1)
-    yield {
-      kind: 'message',
-      messageId: `message-${index}`,
-      sequence: index,
-      speaker: 'user',
-      state: 'complete',
-      part: 0,
-      final: true,
-      content: `question-${index}`,
-    }
 }
 
 describe('Codex bounded native protocol', () => {
@@ -286,147 +221,6 @@ describe('Codex bounded native protocol', () => {
     },
   )
 
-  it.each([
-    'idle',
-    'notLoaded',
-    'missing',
-    'active',
-    'late-active',
-    'changed-seed',
-    'extra-user',
-    'extra-tool',
-    'missing-witness',
-  ])(
-    'checks a committed initialized binding cold without inventing a Model Turn: %s',
-    async (scenario) => {
-      const home = await nativeHome()
-      const items: object[] = []
-      let index = 0
-      for await (const chunk of seed()) {
-        items.push({
-          type: 'userMessage',
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                pactContext: true,
-                pactRebuildId: rebuild.rebuildId,
-                pactSourceHash: rebuild.sourceHash,
-                chunkIndex: index++,
-                ...chunk,
-              }),
-            },
-          ],
-        })
-      }
-      const witness = saveRollout(home.path, 'new-thread', items)
-      if (scenario === 'changed-seed') items.pop()
-      if (scenario === 'extra-user')
-        items.push({ type: 'userMessage', content: [{ type: 'text', text: 'A new native task' }] })
-      if (scenario === 'extra-tool')
-        items.push({ type: 'commandExecution', id: 'native-task', status: 'inProgress' })
-      saveRollout(home.path, 'new-thread', items)
-      const methods: string[] = []
-      let metadataReads = 0
-      const child = nativeProcess((request, send) => {
-        const { id, method, params } = request
-        methods.push(method)
-        if (method === 'initialize') send({ id, result: {} })
-        else if (method === 'thread/read') {
-          metadataReads += 1
-          expect(params.includeTurns).toBe(false)
-          if (scenario === 'missing')
-            send({
-              id,
-              error: { code: -32600, message: 'no rollout found for thread id new-thread' },
-            })
-          else
-            send({
-              id,
-              result: {
-                thread: {
-                  id: 'new-thread',
-                  path: home.path,
-                  status: {
-                    type:
-                      scenario === 'active' || (scenario === 'late-active' && metadataReads > 1)
-                        ? 'active'
-                        : scenario === 'idle'
-                          ? 'idle'
-                          : 'notLoaded',
-                  },
-                },
-              },
-            })
-        } else if (method === 'thread/items/list') {
-          const offset = Number(params.cursor ?? 0),
-            page = items.slice(offset, offset + 25)
-          send({
-            id,
-            result: {
-              data: page.map((item) => ({ item, turnId: null })),
-              nextCursor: offset + page.length < items.length ? String(offset + page.length) : null,
-            },
-          })
-        }
-      })
-      const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child), home)
-      try {
-        const checking = adapter.beginNativeStatusCheck(
-          {
-            target: 'initialized_binding',
-            sessionId: 'session-1',
-            agentId: 'codex',
-            requestId: 'check-1',
-            nativeSessionId: 'new-thread',
-            bindingGeneration: 2,
-            cwd: '/project',
-            model: null,
-            effort: null,
-            confirmedInitialization: {
-              rebuildId: rebuild.rebuildId,
-              sourceHash: rebuild.sourceHash!,
-              ...(scenario === 'missing-witness' ? {} : { witness }),
-            },
-            source: seed(),
-          },
-          new AbortController().signal,
-        )
-        const result = await checking.result
-        await checking.physicalCompletion
-        expect(result.kind).toBe(
-          ['idle', 'notLoaded'].includes(scenario)
-            ? 'binding_ready'
-            : scenario === 'missing'
-              ? 'missing'
-              : 'no_evidence',
-        )
-        expect(result.identity).toEqual({
-          sessionId: 'session-1',
-          agentId: 'codex',
-          requestId: 'check-1',
-          nativeSessionId: 'new-thread',
-          bindingGeneration: 2,
-        })
-        // A completed durable receipt is distinct from an unconfirmed creation.
-        await expect(
-          adapter.inspectNativeRebuild(
-            { ...rebuild, nativeSessionId: 'new-thread' },
-            seed(),
-            new AbortController().signal,
-          ),
-        ).resolves.toBeUndefined()
-        expect(
-          methods.filter((method) =>
-            ['thread/start', 'thread/resume', 'thread/inject_items', 'turn/start'].includes(method),
-          ),
-        ).toEqual([])
-      } finally {
-        await adapter.dispose()
-      }
-    },
-  )
-
   it('binds the real executor before startup callbacks and rejects zero-start failure without a phantom unknown owner', async () => {
     const order: string[] = [],
       phases: string[] = [],
@@ -476,125 +270,6 @@ describe('Codex bounded native protocol', () => {
       await adapter.dispose()
     }
   })
-
-  it.each(['valid', 'missing', 'duplicate', 'reordered', 'changed', 'source-hash', 'open-hook'])(
-    'requires complete persisted seed readback despite every append ACK: %s',
-    async (fault) => {
-      const home = await nativeHome()
-      const methods: string[] = []
-      const stored: any[] = []
-      let notify: Send | undefined
-      const child = nativeProcess((request, send) => {
-        const { id, method, params } = request
-        methods.push(method)
-        if (method === 'initialize') send({ id, result: {} })
-        else if (method === 'config/read') send({ id, result: { config: {} } })
-        else if (method === 'thread/start') {
-          notify = send
-          if (fault === 'open-hook')
-            send({
-              method: 'hook/started',
-              params: {
-                threadId: 'new-thread',
-                turnId: null,
-                run: { id: 'hook-1', status: 'running' },
-              },
-            })
-          send({
-            id,
-            result: {
-              thread: { id: 'new-thread' },
-              approvalPolicy: 'on-request',
-              approvalsReviewer: 'user',
-              sandbox: { type: 'readOnly' },
-            },
-          })
-        } else if (method === 'thread/inject_items') {
-          stored.push(...params.items)
-          let items = [...stored]
-          if (fault === 'missing') items.pop()
-          if (fault === 'duplicate') items.push(items[0])
-          if (fault === 'reordered') [items[0], items[1]] = [items[1], items[0]]
-          if (fault === 'changed' || fault === 'source-hash') {
-            items = structuredClone(items)
-            const marker = JSON.parse(items[0].content[0].text)
-            if (fault === 'changed') marker.content = 'different body'
-            else marker.pactSourceHash = 'b'.repeat(64)
-            items[0].content[0].text = JSON.stringify(marker)
-          }
-          saveRollout(home.path, 'new-thread', items)
-          send({ id, result: {} })
-        } else if (method === 'thread/read') {
-          expect(params.includeTurns).toBe(false)
-          send({
-            id,
-            result: { thread: { id: 'new-thread', path: home.path, status: { type: 'idle' } } },
-          })
-        } else if (method === 'thread/items/list') {
-          send({ id, result: { data: [], nextCursor: null } })
-        }
-      })
-      const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child), home)
-      try {
-        const created = adapter.rebuildNativeContext(rebuild, seed(), new AbortController().signal)
-        if (fault === 'valid')
-          await expect(created).resolves.toMatchObject({
-            nativeSessionId: 'new-thread',
-            initializationWitness: { kind: 'codex_rollout_v1' },
-          })
-        else await expect(created).rejects.toThrow(/native|frozen|initialization/iu)
-        const checking = adapter.beginNativeRebuildCheck(
-          { ...rebuild, nativeSessionId: 'new-thread' },
-          seed(),
-          new AbortController().signal,
-        )
-        const checked = await checking.result
-        await checking.physicalCompletion
-        expect(Boolean(checked?.initializationWitness)).toBe(fault === 'valid')
-        if (fault === 'open-hook') {
-          expect(adapter.hasActiveBackgroundWork(rebuild.rebuildId)).toBe(true)
-          notify!({
-            method: 'hook/completed',
-            params: {
-              threadId: 'new-thread',
-              turnId: 'other-turn',
-              run: { id: 'hook-1', status: 'completed' },
-            },
-          })
-          const wrongHookCheck = adapter.beginNativeRebuildCheck(
-            { ...rebuild, nativeSessionId: 'new-thread' },
-            seed(),
-            new AbortController().signal,
-          )
-          await expect(wrongHookCheck.result).resolves.toBeUndefined()
-          await wrongHookCheck.physicalCompletion
-          notify!({
-            method: 'hook/completed',
-            params: {
-              threadId: 'new-thread',
-              turnId: null,
-              run: { id: 'hook-1', status: 'completed' },
-            },
-          })
-          const completedHookCheck = adapter.beginNativeRebuildCheck(
-            { ...rebuild, nativeSessionId: 'new-thread' },
-            seed(),
-            new AbortController().signal,
-          )
-          await expect(completedHookCheck.result).resolves.toMatchObject({
-            initializationWitness: { kind: 'codex_rollout_v1' },
-          })
-          await completedHookCheck.physicalCompletion
-          expect(adapter.hasActiveBackgroundWork(rebuild.rebuildId)).toBe(false)
-        }
-        expect(methods.filter((method) => method === 'thread/start')).toHaveLength(1)
-        expect(methods).not.toContain('turn/start')
-        expect(methods.filter((method) => method === 'thread/items/list').length).toBe(0)
-      } finally {
-        await adapter.dispose()
-      }
-    },
-  )
 
   it('checks recent terminal metadata and recovers only its bounded body, without hydrating a long Thread', async () => {
     const methods: string[] = []

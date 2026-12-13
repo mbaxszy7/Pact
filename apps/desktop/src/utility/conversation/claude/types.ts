@@ -4,7 +4,6 @@ import {
   getSessionInfo,
   getSessionMessages,
   query,
-  type SDKMessage,
   type startup,
 } from '@anthropic-ai/claude-agent-sdk'
 
@@ -20,8 +19,28 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import type { NativeCheckOperation } from '../native-check-operation'
 import type { NativeForkFiles } from '../native-fork-files'
 import type { NativeMemoryReservation } from '../native-working-memory'
+import type { ClaudeLiveSession } from './live-session'
+import type { ClaudeTaskEntry } from './wake-lease'
+
+import { recordDiagnostic } from '../../../diagnostics/utility-log'
+
+export {
+  CLAUDE_WAKE_LEASE_MS,
+  ClaudeNativeWork,
+  readBoundedRunId,
+  type ClaudeNativeWorkObservation,
+  type ClaudeTaskEntry,
+} from './wake-lease'
 
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export type ClaudePostTerminalPhase =
+  | 'foreground'
+  | 'background_active'
+  | 'awaiting_wake'
+  | 'wake_running'
+  | 'draining'
+  | 'settled'
 
 export const CLAUDE_TITLE_TIMEOUT_MS = 2_000
 export const MAX_NATIVE_CLAUDE_QUERIES = 8
@@ -85,34 +104,21 @@ export interface ClaudeBackgroundRunOwner {
   stopWork?: (signal: AbortSignal) => Promise<void>
 }
 
-export interface ClaudeRebuildReceipt {
-  nativeSessionId: string
-  sourceHash?: string
-  seedHash: string
-  cwd: string
-  executorId: string
-}
-
 export type ClaudeRecordableEvidence =
   | Omit<Extract<NativeProbeResult, { kind: 'ended' }>, 'identity'>
   | Omit<Extract<NativeProbeResult, { kind: 'running' | 'waiting_user' }>, 'identity'>
   | Omit<Extract<NativeProbeResult, { kind: 'no_evidence' }>, 'identity'>
   | Omit<Extract<NativeProbeResult, { kind: 'missing' }>, 'identity'>
 
-/**
- * Adapter-owned runtime state shared strictly with `ClaudeTurnSession` and
- * `ClaudeLifecycleCoordinator`. Keeps adapter-level capacity, evidence cache,
- * and background drain registries under one authoritative owner.
- */
 export interface ClaudeAdapterRuntime {
   readonly id: 'claude'
   readonly executablePath: string
   readonly dependencies: ClaudeAgentDependencies
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly nativeEvidence: Map<string, NativeProbeResult>
-  readonly nativeRebuildReceipts: Map<string, ClaudeRebuildReceipt>
   readonly activeControllers: Set<AbortController>
   readonly activeSessions: Set<ReturnType<typeof query>>
+  readonly liveSessions: Map<string, ClaudeLiveSession>
   readonly backgroundDrains: Set<Promise<void>>
   readonly backgroundRuns: Map<string, ClaudeBackgroundRunOwner>
   readonly nativeForkFiles: NativeForkFiles
@@ -123,122 +129,275 @@ export interface ClaudeAdapterRuntime {
   hookOnFailureSupported: boolean | undefined
   skillCatalogChanged: (() => void) | undefined
   hasActiveBackgroundWork(runId?: string): boolean
+  hasLiveBackgroundWork(runId?: string): boolean
+  hasActiveResources(): boolean
   admitEvidenceCache(): void
+  evictOldestIdleLiveSession(): Promise<boolean>
   recordEvidence(
     input: AgentRunInput,
     nativeSessionId: string,
     fact: ClaudeRecordableEvidence,
+    options?: { readonly includeTurnId?: boolean | undefined },
   ): void
 }
 
+export function recordClaudeWakeDiagnostic(params: {
+  readonly sessionId: string
+  readonly runId: string
+  readonly executorId: string
+  readonly durationMs: number
+  readonly stage: NonNullable<DiagnosticEvent['claudeWake']>['stage']
+  readonly phase: ClaudePostTerminalPhase
+  readonly trigger?: NonNullable<DiagnosticEvent['claudeWake']>['trigger'] | undefined
+  readonly inputOpen: boolean
+  readonly stdinWritableEnded?: boolean | undefined
+  readonly activeTaskCount: number
+  readonly wakeRound: number
+}): void {
+  try {
+    recordDiagnostic({
+      operation: 'send',
+      phase:
+        params.stage === 'wake_timeout'
+          ? 'timeout'
+          : params.stage === 'wake_stop'
+            ? 'interrupted'
+            : 'ready',
+      level: 'debug',
+      scope: 'run',
+      sessionId: params.sessionId,
+      runId: params.runId,
+      executorId: params.executorId,
+      agentId: 'claude',
+      durationMs: Math.max(0, params.durationMs),
+      claudeWake: {
+        stage: params.stage,
+        phase: params.phase,
+        ...(params.trigger ? { trigger: params.trigger } : {}),
+        inputOpen: params.inputOpen,
+        ...(typeof params.stdinWritableEnded === 'boolean'
+          ? { stdinWritableEnded: params.stdinWritableEnded }
+          : {}),
+        activeTaskCount: params.activeTaskCount,
+        wakeRound: params.wakeRound,
+      },
+    })
+  } catch {
+    // Optional diagnostics must never interrupt native stream handling.
+  }
+}
+
+export function isExactClaudeMissingSessionError(
+  error: unknown,
+  expectedSessionId: string,
+): boolean {
+  if (!(error instanceof Error)) return false
+  const match =
+    /^No conversation found with session ID:\s*["']?([^\s"']+)["']?(?:\s|[.,;:]|$)/iu.exec(
+      error.message.trim(),
+    )
+  return match !== null && match[1] === expectedSessionId
+}
+
 /**
- * Per creating Query: bounded observed work, released with that native owner.
- * The SDK background level replaces task edges once available; Hooks remain paired.
- * Excludes ambient tasks from root settlement gating (L4).
+ * Snapshot-scoped background stop helper modeled on Orca `stopStructuredAgentSessionBackgroundWork`.
+ * Issues every captured stop/interrupt control request upfront under one shared deadline.
  */
-export class ClaudeNativeWork {
-  private readonly hooks = new Set<string>()
-  private readonly tasks = new Set<string>()
-  private readonly ambientTasks = new Set<string>()
-  private hasBackgroundLevel = false
-  private unconfirmed = false
-
-  get pending(): boolean {
-    return this.unconfirmed || this.active || this.ambientTasks.size > 0
-  }
-
-  get active(): boolean {
-    return this.hooks.size > 0 || this.tasks.size > 0
-  }
-
-  get stoppable(): boolean {
-    return this.active && !this.unconfirmed
-  }
-
-  get taskIds(): readonly string[] {
-    return [...this.tasks]
-  }
-
-  get hooksRunning(): boolean {
-    return this.hooks.size > 0
-  }
-
-  hasTask(id: string): boolean {
-    return this.tasks.has(id)
-  }
-
-  observe(message: SDKMessage): void {
-    if (message.type !== 'system') return
-    const add = (set: Set<string>, id: string): void => {
-      let bytes = 0
-      for (const value of this.hooks) bytes += Buffer.byteLength(value)
-      for (const value of this.tasks) bytes += Buffer.byteLength(value)
-      for (const value of this.ambientTasks) bytes += Buffer.byteLength(value)
-      if (
-        !id ||
-        id.length > 1024 ||
-        (!set.has(id) &&
-          (this.hooks.size + this.tasks.size + this.ambientTasks.size >= 64 ||
-            bytes + Buffer.byteLength(id) > 64 * 1024))
-      )
-        this.unconfirmed = true
-      else set.add(id)
+export async function issueClaudeBackgroundStopRequests(options: {
+  readonly shouldInterrupt: boolean
+  readonly stoppingWake: boolean
+  readonly tasks: readonly ClaudeTaskEntry[]
+  readonly hasTask: (taskId: string) => boolean
+  readonly interrupt: () => Promise<unknown>
+  readonly stopTask: (taskId: string) => Promise<unknown>
+  readonly onWakeInterruptConfirmed: () => void
+  readonly isWakeInterruptConfirmed: () => boolean
+  readonly awaitWithDeadline: (promise: Promise<unknown>) => Promise<unknown>
+}): Promise<{ readonly firstError: unknown; readonly interruptFailed: boolean }> {
+  let firstError: unknown
+  let interruptFailed = false
+  const issued: Array<{ readonly kind: 'interrupt' | 'task'; readonly promise: Promise<unknown> }> =
+    []
+  const issueTarget = (kind: 'interrupt' | 'task', invoke: () => Promise<unknown>): void => {
+    try {
+      const promise = Promise.resolve(invoke())
+      void promise.catch(() => undefined)
+      issued.push({ kind, promise })
+    } catch (error) {
+      firstError ??= error
+      if (kind === 'interrupt') interruptFailed = true
     }
-    if (message.subtype === 'hook_started') add(this.hooks, message.hook_id)
-    else if (message.subtype === 'hook_response') this.hooks.delete(message.hook_id)
-    else if (message.subtype === 'background_tasks_changed') {
-      // Level and edge ordering is unspecified. Once present, only the level
-      // owns task activity; a trailing task_started must not resurrect it.
-      this.hasBackgroundLevel = true
-      if (message.tasks.length > 64) {
-        this.unconfirmed = true
-        return
+  }
+  if (options.shouldInterrupt) issueTarget('interrupt', options.interrupt)
+  for (const task of options.tasks) {
+    if (!options.hasTask(task.taskId)) continue
+    issueTarget('task', () => options.stopTask(task.taskId))
+  }
+  const ackPromises = issued.map(async (target) => {
+    try {
+      await target.promise
+      if (target.kind === 'interrupt' && options.stoppingWake) {
+        options.onWakeInterruptConfirmed()
       }
-      let count = this.hooks.size,
-        bytes = 0
-      for (const id of this.hooks) bytes += Buffer.byteLength(id)
-      // Validate the replacement without retaining a second task set or losing
-      // previously observed identities when the new level cannot be admitted.
-      for (let index = 0; index < message.tasks.length; index++) {
-        const task = message.tasks[index]!
-        if (!task.task_id || task.task_id.length > 1024) {
-          this.unconfirmed = true
-          return
-        }
-        const duplicate = message.tasks.findIndex((other) => other.task_id === task.task_id)
-        if (duplicate < index) {
-          if ((message.tasks[duplicate]!.ambient === true) !== (task.ambient === true)) {
-            this.unconfirmed = true
-            return
-          }
-          continue
-        }
-        const taskBytes = Buffer.byteLength(task.task_id)
-        count++
-        bytes += taskBytes
-        if (count > 64 || bytes > 64 * 1024) {
-          this.unconfirmed = true
-          return
-        }
-      }
-      this.tasks.clear()
-      this.ambientTasks.clear()
-      for (const task of message.tasks)
-        (task.ambient === true ? this.ambientTasks : this.tasks).add(task.task_id)
-    } else if (!this.hasBackgroundLevel) {
-      if (message.subtype === 'task_started') {
-        const set = message.ambient === true ? this.ambientTasks : this.tasks
-        const other = message.ambient === true ? this.tasks : this.ambientTasks
-        if (other.has(message.task_id)) this.unconfirmed = true
-        else add(set, message.task_id)
-      } else if (
-        message.subtype === 'task_notification' ||
-        (message.subtype === 'task_updated' &&
-          ['completed', 'failed', 'killed'].includes(String(message.patch.status)))
-      ) {
-        this.tasks.delete(message.task_id)
-        this.ambientTasks.delete(message.task_id)
+    } catch (error) {
+      firstError ??= error
+      if (target.kind === 'interrupt') interruptFailed = true
+    }
+  })
+  if (ackPromises.length > 0) {
+    try {
+      await options.awaitWithDeadline(Promise.all(ackPromises))
+    } catch (error) {
+      firstError ??= error
+      if (options.shouldInterrupt && !options.isWakeInterruptConfirmed()) {
+        interruptFailed = true
       }
     }
   }
+  return { firstError, interruptFailed }
+}
+
+export function isClaudeInterruptedReaderClosed(state: {
+  readonly readingNative: boolean
+  readonly terminalOutcome: 'completed' | 'failed' | 'interrupted' | undefined
+  readonly interruptRequested: boolean
+  readonly interruptConfirmed: boolean
+  readonly wakeInterruptRequested: boolean
+  readonly wakeInterruptConfirmed: boolean
+  readonly postTerminalPhase: ClaudePostTerminalPhase
+  readonly actorExited: boolean
+  readonly actorExitSignal: NodeJS.Signals | null
+  readonly actorExitCode: number | null
+  readonly rootObservationUnknown: boolean
+  readonly wakeToolOverflow: boolean
+  readonly unfinishedSteering: boolean
+  readonly nativeWorkPending: boolean
+  readonly outstandingToolCount: number
+  readonly permissionWaiting: boolean
+}): boolean {
+  const validForegroundInterrupt =
+    state.terminalOutcome === 'interrupted' && state.interruptRequested && state.interruptConfirmed
+  const validWakeInterrupt =
+    state.terminalOutcome === 'completed' &&
+    state.wakeInterruptRequested &&
+    state.wakeInterruptConfirmed &&
+    state.postTerminalPhase === 'draining'
+  return (
+    state.readingNative &&
+    (validForegroundInterrupt || validWakeInterrupt) &&
+    (!state.actorExited ||
+      (state.actorExitSignal === null &&
+        (state.actorExitCode === 0 || state.actorExitCode === 1))) &&
+    !state.rootObservationUnknown &&
+    !state.wakeToolOverflow &&
+    !state.unfinishedSteering &&
+    !state.nativeWorkPending &&
+    state.outstandingToolCount === 0 &&
+    !state.permissionWaiting
+  )
+}
+
+export async function interruptClaudeQueryWithSteeringSweep(options: {
+  readonly activeSession: ReturnType<typeof import('@anthropic-ai/claude-agent-sdk').query>
+  readonly hasUnfinishedSteering: () => boolean
+  readonly steeredInputs: Iterable<ClaudeSteeringInput>
+  readonly onInterruptConfirmed: () => void
+  readonly onUnknown: () => void
+}): Promise<void> {
+  const interrupt = Reflect.get(options.activeSession, 'interrupt') as (args: {
+    cancelQueued: true
+  }) => Promise<{ still_queued?: unknown; cancelled?: unknown } | undefined>
+  const receipt = options.hasUnfinishedSteering()
+    ? await interrupt.call(options.activeSession, { cancelQueued: true })
+    : await options.activeSession.interrupt()
+  options.onInterruptConfirmed()
+  const cancelled = receipt?.cancelled
+  const queued = receipt?.still_queued
+  const cancel = Reflect.get(options.activeSession, 'cancelAsyncMessage')
+  for (const entry of options.steeredInputs) {
+    if (!entry.yielded || entry.finished) continue
+    let recalled = Array.isArray(cancelled) && cancelled.includes(entry.request.inputId)
+    if (
+      !recalled &&
+      Array.isArray(queued) &&
+      queued.includes(entry.request.inputId) &&
+      typeof cancel === 'function'
+    ) {
+      // oxlint-disable-next-line no-await-in-loop -- Exact queued UUIDs share one native writer and one interrupt deadline.
+      recalled = (await cancel.call(options.activeSession, entry.request.inputId)) === true
+    }
+    if (recalled) {
+      entry.cancelled = true
+      entry.finished = true
+      if (!entry.consumed) entry.request.recordDispatch('rejected')
+    }
+  }
+  if (options.hasUnfinishedSteering() && !Array.isArray(cancelled) && !Array.isArray(queued)) {
+    options.onUnknown()
+  }
+}
+
+export function waitForClaudeActorExit(options: {
+  readonly actorObserved: boolean
+  readonly isActorExited: () => boolean
+  readonly remainingMs: number
+  readonly waiters: Set<() => void>
+  readonly setTimeout: (label: string, callback: () => void, ms: number) => () => void
+}): Promise<boolean> {
+  if (!options.actorObserved || options.isActorExited()) return Promise.resolve(true)
+  if (options.remainingMs <= 0) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    let clearTimer: (() => void) | undefined
+    const done = (): void => {
+      clearTimer?.()
+      clearTimer = undefined
+      options.waiters.delete(done)
+      resolve(options.isActorExited())
+    }
+    clearTimer = options.setTimeout('actor_exit_wait', done, options.remainingMs)
+    options.waiters.add(done)
+    if (options.isActorExited()) done()
+  })
+}
+
+export function isClaudeWorkConfirmedOnExit(state: {
+  readonly terminalKnown: boolean
+  readonly permissionRefused: boolean
+  readonly nativeNotStarted: boolean
+  readonly terminalPlanProjectionFailed: boolean
+  readonly workflowProjectionFailed: boolean
+  readonly rootObservationUnknown: boolean
+  readonly wakeToolOverflow: boolean
+  readonly wakeUnfinished: boolean
+  readonly hasSession: boolean
+  readonly readerEof: boolean
+  readonly actorObserved: boolean
+  readonly actorExited: boolean
+  readonly interruptedReaderClosed: boolean
+  readonly actorExitSignal: NodeJS.Signals | null
+  readonly actorExitCode: number | null
+  readonly unfinishedSteering: boolean
+  readonly nativeWorkPending: boolean
+  readonly outstandingToolCount: number
+  readonly permissionWaiting: boolean
+}): boolean {
+  const validInterruptedExit =
+    state.actorObserved &&
+    state.actorExited &&
+    state.interruptedReaderClosed &&
+    state.actorExitSignal === null &&
+    (state.actorExitCode === 0 || state.actorExitCode === 1)
+  return (
+    (state.terminalKnown || state.permissionRefused || state.nativeNotStarted) &&
+    !state.terminalPlanProjectionFailed &&
+    !state.workflowProjectionFailed &&
+    !state.rootObservationUnknown &&
+    !state.wakeToolOverflow &&
+    !state.wakeUnfinished &&
+    (!state.hasSession || state.readerEof || validInterruptedExit) &&
+    !state.unfinishedSteering &&
+    !state.nativeWorkPending &&
+    state.outstandingToolCount === 0 &&
+    !state.permissionWaiting
+  )
 }

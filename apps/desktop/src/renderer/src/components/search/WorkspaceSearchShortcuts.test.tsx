@@ -218,8 +218,6 @@ function makeWorkspaceProps(): Props {
     onConversationComposerMentionChange: noop,
     onCreateFileComment: vi.fn<Props['onCreateFileComment']>(),
     onStopRun: succeeds,
-    onRebuildNativeContext: succeeds,
-    onCheckNativeContext: succeeds,
     onUndoWorkspaceChanges: succeeds,
     onRespondNativeInput: succeeds,
     onNativeInputDraftChange: noop,

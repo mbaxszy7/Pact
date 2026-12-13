@@ -332,6 +332,7 @@ function commitBackgroundReport(
     })
     if (!current || (!body && phase === 'pending')) return undefined
     transaction.update(sessions).set({ updatedAt: now }).where(eq(sessions.id, run.sessionId)).run()
+    refreshNativeSessionMetadata(transaction, run.sessionId)
     return repo.createPatch(run.sessionId, {
       messages: [repo.messageChange(id, 'replace')],
     })
@@ -913,6 +914,8 @@ function applyEventWithinTransaction(
         continuationState: 'responding',
         state: 'active',
         lastRunId: runId,
+        recoveryReason: null,
+        recoveryAction: null,
         recoveryFailureKind: null,
         recoveryFailureMessage: null,
         deliveredCutoffIdsJson: null,
@@ -929,6 +932,8 @@ function applyEventWithinTransaction(
           continuationState: 'responding',
           state: 'active',
           lastRunId: runId,
+          recoveryReason: null,
+          recoveryAction: null,
           recoveryFailureKind: null,
           recoveryFailureMessage: null,
           rebuildMessageCount: sameNativeContext ? priorContext.rebuildMessageCount : null,

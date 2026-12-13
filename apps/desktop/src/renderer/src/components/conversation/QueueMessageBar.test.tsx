@@ -260,7 +260,7 @@ describe('QueueMessageBar compact floating tray states', () => {
     expect(removeButton.hasAttribute('disabled')).toBe(false)
     expect(
       screen.getByText(
-        /^The original execution was rebuilt\. You can remove this item from the Pact queue/u,
+        /^The original execution ended with unconfirmed delivery\. You can remove this item from the queue\./u,
       ),
     ).toBeTruthy()
     fireEvent.click(removeButton)
@@ -342,15 +342,14 @@ describe('QueueMessageBar compact floating tray states', () => {
           onRemove={async () => true}
           onResume={async () => true}
           onSetEnabled={async () => true}
-          onCheckStatus={onCheckStatus}
         />
       </LocaleProvider>,
     )
 
     expect(screen.getByText('Delivery unconfirmed')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Remove queued message' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Queued message actions' })).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Check status' }))
-    expect(onCheckStatus).toHaveBeenCalledOnce()
+    expect(onCheckStatus).not.toHaveBeenCalled()
   })
 })

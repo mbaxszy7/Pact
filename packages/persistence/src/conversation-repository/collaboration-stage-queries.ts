@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull, max, ne } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, isNull, max, ne, sql } from 'drizzle-orm'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
@@ -28,6 +28,8 @@ import {
   collaborationTasks,
   conversationInputBatches,
   conversationInputBatchMembers,
+  conversationMessages,
+  nativeRebuildOperations,
   roleDelegations,
   workflowReviewFindings,
   workflowTurns,
@@ -109,25 +111,80 @@ function hasCompletedWriteDelegation(
   )
 }
 
-export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: string): void {
+export function consumeReturnedInputReceiptTx(
+  repo: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly operationId: string
+    readonly replacementMessageId: string
+    readonly explicitReturnOperation: boolean
+    readonly reason:
+      | 'returned_input_sent'
+      | 'new_input_sent'
+      | 'returned_input_queued'
+      | 'new_input_queued'
+  },
+): boolean {
+  const returned = repo.verifyReturnedInput(input.operationId, input.sessionId)
+  if (input.explicitReturnOperation && returned.record.state !== 'installed') {
+    throw new RunOperationConflictError('Restore this input before sending it.')
+  }
+  const shouldWithdrawBatch = Boolean(
+    returned.record.inputBatchRef?.id &&
+    (!input.explicitReturnOperation
+      ? returned.record.state === 'pending' || returned.record.state === 'installed'
+      : returned.record.state === 'installed'),
+  )
+  const withdrewTaskNow = shouldWithdrawBatch
+    ? withdrawInputBatch(repo, returned.record.inputBatchRef!.id)
+    : false
+  returned.record.state = 'consumed'
+  repo.database
+    .update(nativeRebuildOperations)
+    .set({ returnedInputJson: JSON.stringify(returned.record) })
+    .where(eq(nativeRebuildOperations.id, input.operationId))
+    .run()
+  repo.nativeFact(returned.record.runId, 'native.input_consumed', {
+    operationId: input.operationId,
+    messageId: returned.record.messageId,
+    replacementMessageId: input.replacementMessageId,
+    reason: input.reason,
+  })
+  return withdrewTaskNow
+}
+
+export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: string): boolean {
   const batch = repo.database
     .select()
     .from(conversationInputBatches)
     .where(eq(conversationInputBatches.id, batchId))
     .get()
-  if (!batch) return
-  const now = new Date().toISOString()
-  repo.database
-    .update(conversationInputBatchMembers)
-    .set({ state: 'withdrawn', updatedAt: now })
-    .where(eq(conversationInputBatchMembers.batchId, batchId))
-    .run()
-  repo.database
-    .update(conversationInputBatches)
-    .set({ bodyState: 'withdrawn', state: 'closed', closedAt: now })
-    .where(eq(conversationInputBatches.id, batchId))
-    .run()
+  if (!batch) return false
   const task = collaboration(repo, batch.sessionId)
+  const matchesBatchId = (id: string | undefined): boolean =>
+    Boolean(
+      id && (id === batch.clientMessageId || (batch.messageId !== null && id === batch.messageId)),
+    )
+  const taskReferencesBatch = Boolean(
+    task &&
+    (matchesBatchId(task.taskMessageId) ||
+      matchesBatchId(task.latestUserMessageId) ||
+      collaborationInputProcessing(task).pending?.inputId === batch.clientMessageId),
+  )
+  if (batch.bodyState === 'withdrawn' && !taskReferencesBatch) return false
+  const now = new Date().toISOString()
+  if (batch.bodyState !== 'withdrawn') {
+    repo.database
+      .update(conversationInputBatchMembers)
+      .set({ state: 'withdrawn', updatedAt: now })
+      .where(eq(conversationInputBatchMembers.batchId, batchId))
+      .run()
+    repo.database
+      .update(conversationInputBatches)
+      .set({ bodyState: 'withdrawn', state: 'closed', closedAt: now })
+      .where(eq(conversationInputBatches.id, batchId))
+      .run()
+  }
   if (
     task &&
     !batch.taskId &&
@@ -141,12 +198,34 @@ export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: st
     if (
       receipt?.sessionId === task.sessionId &&
       !receipt.taskId &&
-      storedReceivedMetadata(receipt.metadataJson).workflowCommand
+      (storedReceivedMetadata(receipt.metadataJson).workflowCommand ||
+        storedReceivedMetadata(receipt.metadataJson).originCrossSession)
     ) {
       task.inputProcessing = { ...collaborationInputProcessing(task), pending: undefined }
+      if (matchesBatchId(task.latestUserMessageId)) {
+        const latest = repo.database
+          .select({ messageId: conversationInputBatches.messageId })
+          .from(conversationInputBatches)
+          .innerJoin(
+            conversationMessages,
+            eq(conversationMessages.id, conversationInputBatches.messageId),
+          )
+          .where(
+            and(
+              eq(conversationInputBatches.taskId, task.id),
+              ne(conversationInputBatches.bodyState, 'withdrawn'),
+              isNotNull(conversationInputBatches.messageId),
+              eq(conversationMessages.isVisible, true),
+            ),
+          )
+          .orderBy(desc(conversationInputBatches.sequence))
+          .limit(1)
+          .get()
+        task.latestUserMessageId = latest?.messageId ?? undefined
+      }
       task.revision++
       saveCollaboration(repo, task)
-      return
+      return true
     }
     const intent = receipt ? storedReceivedMetadata(receipt.metadataJson) : undefined
     if (
@@ -169,19 +248,84 @@ export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: st
         )
         task.revision++
         saveCollaboration(repo, task)
+        return true
       }
-      return
+      return false
     }
   }
-  if (batch.taskId === task?.id && task.latestUserMessageId === batch.clientMessageId) {
+  if (batch.taskId === task?.id && !task.ending && matchesBatchId(task.taskMessageId)) {
+    const dispatchedTurn = repo.database
+      .select({ id: agentRuns.id })
+      .from(workflowTurns)
+      .innerJoin(agentRuns, eq(agentRuns.id, workflowTurns.runId))
+      .where(
+        and(
+          eq(workflowTurns.taskId, task.id),
+          sql`(${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') OR ${agentRuns.nativeTurnId} IS NOT NULL)`,
+        ),
+      )
+      .limit(1)
+      .get()
+    if (!dispatchedTurn) {
+      repo.database
+        .update(collaborationActionReceipts)
+        .set({ state: 'cancelled', active: false, updatedAt: now })
+        .where(
+          and(
+            eq(collaborationActionReceipts.taskId, task.id),
+            eq(collaborationActionReceipts.state, 'available'),
+            eq(collaborationActionReceipts.active, true),
+            isNull(collaborationActionReceipts.boundRunId),
+          ),
+        )
+        .run()
+      task.ending = {
+        clientMessageId: batch.clientMessageId,
+        taskRevision: task.revision,
+        endedAt: now,
+        reason: 'ended',
+        unreviewedChanges: false,
+      }
+      task.automation = 'paused'
+      task.nextStage = undefined
+      task.latestUserMessageId = undefined
+      task.inputProcessing = { ...collaborationInputProcessing(task), pending: undefined }
+      task.revision++
+      saveCollaboration(repo, task)
+      repo.database
+        .update(collaborationTasks)
+        .set({ active: false, updatedAt: now })
+        .where(eq(collaborationTasks.id, task.id))
+        .run()
+      appendAgentEvent(repo.database, {
+        sessionId: task.sessionId,
+        runId: task.runId,
+        eventType: 'collaboration.task_ended',
+        payload: JSON.stringify({
+          taskId: task.id,
+          reason: 'root_input_withdrawn',
+          batchId: batch.id,
+          clientMessageId: batch.clientMessageId,
+        }),
+        createdAt: now,
+      })
+      return true
+    }
+  }
+  if (batch.taskId === task?.id && matchesBatchId(task.latestUserMessageId)) {
     const latest = repo.database
       .select({ messageId: conversationInputBatches.messageId })
       .from(conversationInputBatches)
+      .innerJoin(
+        conversationMessages,
+        eq(conversationMessages.id, conversationInputBatches.messageId),
+      )
       .where(
         and(
           eq(conversationInputBatches.taskId, task.id),
           ne(conversationInputBatches.bodyState, 'withdrawn'),
           isNotNull(conversationInputBatches.messageId),
+          eq(conversationMessages.isVisible, true),
         ),
       )
       .orderBy(desc(conversationInputBatches.sequence))
@@ -257,7 +401,9 @@ export function withdrawInputBatch(repo: ConversationRepositoryHost, batchId: st
     }
     saveCollaboration(repo, task)
     if (previousRun?.dispatchPhase === 'ended') repo.recoverAppliedWorkflowResult(task.runId)
+    return true
   }
+  return false
 }
 
 export function saveCollaboration(repo: ConversationRepositoryHost, task: CollaborationTask): void {

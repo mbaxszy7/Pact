@@ -97,20 +97,6 @@ const harness = vi.hoisted(() => ({
   nextRunGenerator: undefined as
     | ((agentId: RuntimeAgentId, input: AgentRunInput) => AsyncGenerator<NormalizedAgentEvent>)
     | undefined,
-  rebuildHandler: undefined as
-    | ((
-        input: import('@pact/agent-runtime').AgentNativeContextRebuildInput,
-        source: AsyncIterable<import('@pact/contracts').NativeContextRebuildChunk>,
-        signal: AbortSignal,
-      ) => Promise<import('@pact/agent-runtime').AgentNativeContextRebuildResult>)
-    | undefined,
-  rebuildCheckHandler: undefined as
-    | ((
-        input: import('@pact/agent-runtime').AgentNativeContextRebuildInput,
-        source: AsyncIterable<import('@pact/contracts').NativeContextRebuildChunk>,
-        signal: AbortSignal,
-      ) => Promise<import('@pact/agent-runtime').AgentNativeContextRebuildResult | undefined>)
-    | undefined,
   statusCheckHandler: undefined as
     | ((
         input: import('@pact/agent-runtime').AgentNativeProbeInput,
@@ -154,36 +140,6 @@ function createMockAdapter(agentId: RuntimeAgentId) {
 
     async retireFullAccess(options?: { cwd?: string; sessionId?: string }): Promise<void> {
       harness.retiredFullAccess.push({ cwd: options?.cwd, sessionId: options?.sessionId })
-    }
-
-    async rebuildNativeContext(
-      input: import('@pact/agent-runtime').AgentNativeContextRebuildInput,
-      source: AsyncIterable<import('@pact/contracts').NativeContextRebuildChunk>,
-      signal: AbortSignal,
-    ) {
-      if (harness.rebuildHandler) {
-        return harness.rebuildHandler(input, source, signal)
-      }
-      throw new Error('Unexpected rebuildNativeContext call')
-    }
-
-    beginNativeRebuildCheck(
-      input: import('@pact/agent-runtime').AgentNativeContextRebuildInput,
-      source: AsyncIterable<import('@pact/contracts').NativeContextRebuildChunk>,
-      signal: AbortSignal,
-    ) {
-      const result = Promise.resolve().then(() =>
-        harness.rebuildCheckHandler
-          ? harness.rebuildCheckHandler(input, source, signal)
-          : Promise.resolve(undefined),
-      )
-      return {
-        result,
-        physicalCompletion: result.then(
-          () => undefined,
-          () => undefined,
-        ),
-      }
     }
 
     beginNativeStatusCheck(
@@ -295,8 +251,6 @@ afterEach(async () => {
   harness.releaseWait = undefined
   harness.nextRunBehavior = undefined
   harness.nextRunGenerator = undefined
-  harness.rebuildHandler = undefined
-  harness.rebuildCheckHandler = undefined
   harness.statusCheckHandler = undefined
   vi.restoreAllMocks()
 })
@@ -631,9 +585,6 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     const answerHash = createHash('sha256').update(answerText).digest('hex')
 
     let coldStatus: 'completed' | 'running' = 'completed'
-    let coldLoadConfirmedWitness:
-      | import('@pact/agent-runtime').AgyRebuildInitializationWitness
-      | undefined
     const mockForkFiles: Parameters<typeof createAgyNativeStorageClient>[0] = {
       async inspectAgyRun() {
         return {
@@ -661,43 +612,6 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
             responseHash: answerHash,
             plan: { nativeId: 'implementation_plan.md', text: '# Cold Plan\n' },
           },
-        }
-      },
-      async rebuildAgySeed(input) {
-        return {
-          nativeSessionId: input.nativeSessionId,
-          seedHash: 'c'.repeat(64),
-          chunkCount: input.chunks.length,
-          stepCount: 2,
-          pbSha256: 'd'.repeat(64),
-          pbBytes: 512,
-          verifiedPrefixBytes: 512,
-          verifiedPrefixSha256: 'd'.repeat(64),
-        }
-      },
-      async confirmAgyRebuildColdLoad(input) {
-        coldLoadConfirmedWitness = {
-          kind: 'agy_rebuild_v1',
-          nativeSessionId: input.nativeSessionId,
-          pbSha256: input.pbSha256,
-          pbBytes: input.pbBytes,
-          stepCount: input.stepCount,
-          sourceHash: input.sourceHash,
-          coldLoadVerifiedAt: '2026-11-19T12:00:00.000Z',
-        }
-        return coldLoadConfirmedWitness
-      },
-      async verifyAgySeed(input) {
-        return {
-          nativeSessionId: input.nativeSessionId,
-          seedHash: 'c'.repeat(64),
-          chunkCount: input.chunks.length,
-          stepCount: 2,
-          pbSha256: 'd'.repeat(64),
-          pbBytes: 512,
-          verifiedPrefixBytes: 512,
-          verifiedPrefixSha256: 'd'.repeat(64),
-          ...(coldLoadConfirmedWitness ? { initializationWitness: coldLoadConfirmedWitness } : {}),
         }
       },
       async execute(input) {
@@ -860,90 +774,6 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     })
     expect(coldRunningProbe).not.toHaveProperty('source', 'live_runtime')
 
-    const rebuildSourceHash = 'a'.repeat(64)
-    const seedRes = await client.writeRebuildSeed(
-      {
-        appDataDir: '/tmp/mock-app-data',
-        cwd: '/tmp/proj',
-        candidateSessionId: 'sid-rebuild-1',
-        sourceHash: rebuildSourceHash,
-        chunks: (async function* () {
-          yield {
-            chunk: {
-              kind: 'message' as const,
-              messageId: randomUUID(),
-              sequence: 1,
-              speaker: 'user' as const,
-              state: 'complete' as const,
-              part: 0,
-              final: true,
-              content: 'Seed text',
-            },
-          }
-        })(),
-      },
-      signal,
-    )
-    expect(seedRes).not.toHaveProperty('initializationWitness')
-    expect(seedRes).toMatchObject({
-      seedHash: 'c'.repeat(64),
-      pbSha256: 'd'.repeat(64),
-      pbBytes: 512,
-      stepCount: 2,
-    })
-
-    // Before cold load, inspectRebuildSeed MUST NOT synthesize a fallback agy_rebuild_v1 witness!
-    const preColdInspect = await client.inspectRebuildSeed(
-      {
-        appDataDir: '/tmp/mock-app-data',
-        cwd: '/tmp/proj',
-        nativeSessionId: 'sid-rebuild-1',
-        sourceHash: rebuildSourceHash,
-        chunks: (async function* () {})(),
-      },
-      signal,
-    )
-    expect(preColdInspect).toEqual({ verified: false, seedHash: '', stepCount: 0 })
-
-    // After confirmRebuildColdLoad, inspectRebuildSeed verifies cleanly with coldLoadVerifiedAt!
-    const coldWitness = await client.confirmRebuildColdLoad(
-      {
-        appDataDir: '/tmp/mock-app-data',
-        cwd: '/tmp/proj',
-        nativeSessionId: 'sid-rebuild-1',
-        sourceHash: rebuildSourceHash,
-        pbSha256: 'd'.repeat(64),
-        pbBytes: 512,
-        stepCount: 2,
-      },
-      signal,
-    )
-    expect(coldWitness).toEqual({
-      kind: 'agy_rebuild_v1',
-      nativeSessionId: 'sid-rebuild-1',
-      pbSha256: 'd'.repeat(64),
-      pbBytes: 512,
-      stepCount: 2,
-      sourceHash: rebuildSourceHash,
-      coldLoadVerifiedAt: '2026-11-19T12:00:00.000Z',
-    })
-    const postColdInspect = await client.inspectRebuildSeed(
-      {
-        appDataDir: '/tmp/mock-app-data',
-        cwd: '/tmp/proj',
-        nativeSessionId: 'sid-rebuild-1',
-        sourceHash: rebuildSourceHash,
-        chunks: (async function* () {})(),
-      },
-      signal,
-    )
-    expect(postColdInspect).toEqual({
-      verified: true,
-      seedHash: 'c'.repeat(64),
-      stepCount: 2,
-      initializationWitness: coldWitness,
-    })
-
     const boundary = await client.prepareFork!(
       {
         appDataDir: '/tmp/mock-app-data',
@@ -1055,125 +885,7 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
       const client = createAgyNativeStorageClient(forkFiles, join(tempDir, 'nonexistent-default'))
       const signal = new AbortController().signal
 
-      // 1. Real writeRebuildSeed -> pre-cold inspectRebuildSeed (unconfirmed) -> confirmRebuildColdLoad -> inspectRebuildSeed with 64-hex `sourceHash`!
-      const rebuildSid = randomUUID()
-      createZeroTurnShell(rebuildSid)
-      const sourceHash = createHash('sha256').update('frozen-rebuild-history-v1').digest('hex')
-      const msg1Id = randomUUID()
-      const msg2Id = randomUUID()
-      const rebuildChunks = [
-        {
-          kind: 'message' as const,
-          messageId: msg1Id,
-          sequence: 1,
-          speaker: 'user' as const,
-          state: 'complete' as const,
-          part: 0,
-          final: true,
-          content: 'Inspect ACP framing invariants.',
-        },
-        {
-          kind: 'message' as const,
-          messageId: msg2Id,
-          sequence: 2,
-          speaker: 'agy' as const,
-          state: 'complete' as const,
-          part: 0,
-          final: true,
-          content: 'Verified ACP framing invariants.',
-        },
-      ]
-
-      const writtenSeed = await client.writeRebuildSeed(
-        {
-          appDataDir: storageRoot,
-          cwd,
-          candidateSessionId: rebuildSid,
-          sourceHash,
-          chunks: (async function* () {
-            for (const chunk of rebuildChunks) yield { chunk }
-          })(),
-        },
-        signal,
-      )
-      expect(writtenSeed).not.toHaveProperty('initializationWitness')
-      expect(writtenSeed.stepCount).toBe(2)
-
-      // Seed written WITHOUT cold-load confirmation MUST return verified: false!
-      const unconfirmedSeed = await client.inspectRebuildSeed(
-        {
-          appDataDir: storageRoot,
-          cwd,
-          nativeSessionId: rebuildSid,
-          sourceHash,
-          chunks: (async function* () {
-            yield* rebuildChunks
-          })(),
-        },
-        signal,
-      )
-      expect(unconfirmedSeed).toEqual({
-        verified: false,
-        seedHash: '',
-        stepCount: 0,
-      })
-
-      const confirmedWitness = await client.confirmRebuildColdLoad(
-        {
-          appDataDir: storageRoot,
-          cwd,
-          nativeSessionId: rebuildSid,
-          sourceHash,
-          pbSha256: writtenSeed.pbSha256,
-          pbBytes: writtenSeed.pbBytes,
-          stepCount: 2,
-        },
-        signal,
-      )
-      expect(confirmedWitness).toMatchObject({
-        kind: 'agy_rebuild_v1',
-        nativeSessionId: rebuildSid,
-        sourceHash,
-        stepCount: 2,
-        coldLoadVerifiedAt: expect.any(String),
-      })
-
-      const verifiedSeed = await client.inspectRebuildSeed(
-        {
-          appDataDir: storageRoot,
-          cwd,
-          nativeSessionId: rebuildSid,
-          sourceHash,
-          chunks: (async function* () {
-            yield* rebuildChunks
-          })(),
-        },
-        signal,
-      )
-      expect(verifiedSeed.verified).toBe(true)
-      expect(verifiedSeed.seedHash).toBe(writtenSeed.seedHash)
-      expect(verifiedSeed.initializationWitness).toEqual(confirmedWitness)
-
-      // Mismatched `sourceHash` MUST return `{ verified: false }` cleanly instead of throwing!
-      const mismatchedSeed = await client.inspectRebuildSeed(
-        {
-          appDataDir: storageRoot,
-          cwd,
-          nativeSessionId: rebuildSid,
-          sourceHash: 'f'.repeat(64),
-          chunks: (async function* () {
-            yield* rebuildChunks
-          })(),
-        },
-        signal,
-      )
-      expect(mismatchedSeed).toEqual({
-        verified: false,
-        seedHash: '',
-        stepCount: 0,
-      })
-
-      // 2. Real source trajectory -> probeSessionStatus / probeInputReceipts (with `appDataDir`) -> prepareFork -> inspectFork / writeFork!
+      // Real source trajectory -> probeSessionStatus / probeInputReceipts (with `appDataDir`) -> prepareFork -> inspectFork / writeFork!
       const sourceSid = randomUUID()
       const candidateSid = randomUUID()
       const { dbPath: sourceDbPath, trajectoryId: sourceTrajId } = createZeroTurnShell(sourceSid)
@@ -1730,107 +1442,6 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     }
   })
 
-  it('gates Conversation.rebuildNativeContext completion on a cold-load-verified agy_rebuild_v1 witness', async () => {
-    const f = await createOrchestrationFixture({
-      primaryAgentId: 'agy',
-      secondaryAgentId: 'codex',
-    })
-
-    const initialSend = await f.sendMessage(f.sessionId, 'Establish initial agy binding')
-    expect(initialSend.ok).toBe(true)
-    await f.waitForIdle()
-
-    const originalContext = f.db.conversationRepository.nativeContext(f.sessionId, 'agy')!
-    expect(originalContext.continuationState).toBe('ready')
-    f.db.conversationRepository.markNativeContextsMissing(
-      f.sessionId,
-      ['agy'],
-      'Simulated missing native DB for rebuild test.',
-    )
-
-    // 1. Seed written WITHOUT coldLoadVerifiedAt -> executeNativeRebuild stays unconfirmed & preserves original binding!
-    const agyExecUuid = '00000000-0000-4000-8000-0000000000a1'
-    harness.rebuildHandler = async (input) => {
-      await input.onNativeCreationDispatched?.(agyExecUuid)
-      await input.onNativeSessionCreated?.('sid-rebuilt-candidate')
-      input.reportNativeWork?.({
-        executorId: agyExecUuid,
-        nativeSessionId: 'sid-rebuilt-candidate',
-        state: 'settled',
-      })
-      // Missing coldLoadVerifiedAt (unconfirmed seed)!
-      return {
-        nativeSessionId: 'sid-rebuilt-candidate',
-      }
-    }
-
-    const startedRebuild = await f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      intent: 'create',
-      clientOperationId: randomUUID(),
-      expectedNativeSessionId: originalContext.nativeSessionId,
-      expectedGeneration: originalContext.bindingGeneration,
-    })
-    expect(startedRebuild.ok).toBe(true)
-
-    await vi.waitFor(() => {
-      const op = f.db.conversationRepository.lastNativeRebuild(f.sessionId, 'agy')
-      expect(op?.stage).toBe('unconfirmed')
-    })
-    expect(f.db.conversationRepository.nativeContext(f.sessionId, 'agy')?.nativeSessionId).toBe(
-      originalContext.nativeSessionId,
-    )
-
-    // 2. Check WITHOUT cold-load witness keeps rebuild unconfirmed (NATIVE_CONTEXT_RECOVERY_REQUIRED)!
-    const opBeforeCheck = f.db.conversationRepository.lastNativeRebuild(f.sessionId, 'agy')!
-    harness.rebuildCheckHandler = async () => ({
-      nativeSessionId: 'sid-rebuilt-candidate',
-    })
-    const unconfirmedCheck = await f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      intent: 'inspect',
-      expectedRebuildId: opBeforeCheck.id,
-      expectedNativeSessionId: originalContext.nativeSessionId,
-      expectedGeneration: originalContext.bindingGeneration,
-    })
-    expect(unconfirmedCheck).toMatchObject({
-      ok: false,
-      error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-    })
-    expect(f.db.conversationRepository.nativeContext(f.sessionId, 'agy')?.nativeSessionId).toBe(
-      originalContext.nativeSessionId,
-    )
-
-    // 3. Check WITH cold-load-verified agy_rebuild_v1 witness completes cleanly and updates binding!
-    harness.rebuildCheckHandler = async (input) => ({
-      nativeSessionId: 'sid-rebuilt-candidate',
-      initializationWitness: {
-        kind: 'agy_rebuild_v1',
-        nativeSessionId: 'sid-rebuilt-candidate',
-        pbSha256: 'e'.repeat(64),
-        pbBytes: 1024,
-        stepCount: 2,
-        sourceHash: input.sourceHash ?? opBeforeCheck.sourceHash ?? 'f'.repeat(64),
-        coldLoadVerifiedAt: '2026-11-19T12:30:00.000Z',
-      },
-    })
-    const confirmedCheck = await f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      intent: 'inspect',
-      expectedRebuildId: opBeforeCheck.id,
-      expectedNativeSessionId: originalContext.nativeSessionId,
-      expectedGeneration: originalContext.bindingGeneration,
-    })
-    expect(confirmedCheck.ok).toBe(true)
-    const updatedContext = f.db.conversationRepository.nativeContext(f.sessionId, 'agy')
-    expect(updatedContext?.nativeSessionId).toBe('sid-rebuilt-candidate')
-    expect(updatedContext?.continuationState).toBe('ready')
-    expect(updatedContext?.bindingGeneration).toBe((originalContext.bindingGeneration ?? 1) + 1)
-  })
-
   it('shares one AgyAcpConnectionPool across Main Session + Side Chat, honors custom ANTIGRAVITY_GEMINI_DIR, and disposes pools on shutdown', async () => {
     const prevGeminiDir = process.env['ANTIGRAVITY_GEMINI_DIR']
     const customGeminiRoot = await mkdtemp(join(tmpdir(), 'pact-custom-gemini-dir-'))
@@ -2369,64 +1980,11 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     expect(admittedAgyRun.settingsRevision).toBe(afterModel.session.settingsRevision)
   })
 
-  it('persists lease-bound dispatchedExecutorId on rebuildNativeContext and never disposes a shared AgyAcpConnectionPool while referenced by cached adapters', async () => {
+  it('never disposes a shared AgyAcpConnectionPool while referenced by cached adapters', async () => {
     const f = await createOrchestrationFixture({
       primaryAgentId: 'agy',
       secondaryAgentId: 'codex',
     })
-
-    const initialSend = await f.sendMessage(f.sessionId, 'Initial agy turn')
-    expect(initialSend.ok).toBe(true)
-    await f.waitForIdle()
-    const originalContext = f.db.conversationRepository.nativeContext(f.sessionId, 'agy')!
-
-    f.db.conversationRepository.markNativeContextsMissing(
-      f.sessionId,
-      ['agy'],
-      'Missing native DB for lease-bound executorId test.',
-    )
-
-    const leaseSpecificExecutorUuid = '00000000-0000-4000-8000-0000000000b2'
-    harness.rebuildHandler = async (input) => {
-      await input.onNativeCreationDispatched?.(leaseSpecificExecutorUuid)
-      await input.onNativeSessionCreated?.('sid-lease-rebuilt')
-      input.reportNativeWork?.({
-        executorId: leaseSpecificExecutorUuid,
-        nativeSessionId: 'sid-lease-rebuilt',
-        state: 'settled',
-      })
-      return {
-        nativeSessionId: 'sid-lease-rebuilt',
-        initializationWitness: {
-          kind: 'agy_rebuild_v1',
-          nativeSessionId: 'sid-lease-rebuilt',
-          pbSha256: 'e'.repeat(64),
-          pbBytes: 512,
-          stepCount: 2,
-          sourceHash: input.sourceHash ?? 'f'.repeat(64),
-          coldLoadVerifiedAt: '2026-11-19T14:00:00.000Z',
-        },
-      }
-    }
-
-    const rebuildStarted = await f.flow.rebuildNativeContext({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      intent: 'create',
-      clientOperationId: randomUUID(),
-      expectedNativeSessionId: originalContext.nativeSessionId,
-      expectedGeneration: originalContext.bindingGeneration,
-    })
-    expect(rebuildStarted.ok).toBe(true)
-    await vi.waitFor(() => {
-      expect(f.db.conversationRepository.nativeContext(f.sessionId, 'agy')?.nativeSessionId).toBe(
-        'sid-lease-rebuilt',
-      )
-    })
-    // Must persist leaseSpecificExecutorUuid ('...00b2'), NOT adapter.executorId ('...00a1')!
-    expect(f.db.conversationRepository.nativeContext(f.sessionId, 'agy')?.executorId).toBe(
-      leaseSpecificExecutorUuid,
-    )
 
     // Verify 9 distinct ANTIGRAVITY_GEMINI_DIR pools evict referencing idle adapters BEFORE disposing the evicted pool!
     const prevGeminiDir = process.env['ANTIGRAVITY_GEMINI_DIR']
@@ -3538,13 +3096,12 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     )
   })
 
-  it('transitions checkNativeBinding response_too_large failures to recoveryAction rebuild instead of looping Check session', async () => {
+  it('projects response_too_large failures as a non-blocking warn notice without Rebuild or Check session', async () => {
     const { AgentExecutionError } = await import('./agent-execution-error.js')
     const f = await createOrchestrationFixture({
       primaryAgentId: 'agy',
       secondaryAgentId: 'codex',
     })
-    const repo = f.db.conversationRepository
     const nativeSessionId = randomUUID()
     const executorId = '00000000-0000-4000-8000-0000000000a1'
 
@@ -3564,60 +3121,20 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     expect(res.ok).toBe(true)
     await f.waitForIdle()
 
-    const run = harness.runs.at(-1)!
-    // Force initial recovery state (`retry` / `response_too_large`) and verify first `retry` check hitting
-    // `response_too_large` upgrades `recoveryAction` to `rebuild` and projects `action: 'rebuild'`.
-    repo.setContinuation(
-      f.sessionId,
-      'agy',
-      'recovery_required',
-      'Antigravity notification queue exceeded its 8 MiB / 4096-item capacity.',
-      1,
-      {
-        kind: 'response_too_large',
-        message: 'Antigravity notification queue exceeded its 8 MiB / 4096-item capacity.',
-        action: 'retry',
-      },
-    )
-
-    harness.statusCheckHandler = async () => {
-      throw new AgentExecutionError(
-        'response_too_large',
-        'Antigravity text/metadata exceeds the 8 MiB inspection budget.',
-        false,
-      )
-    }
-
-    const checkResult = await f.flow.retry({
-      sessionId: f.sessionId,
-      agentId: 'agy',
-      runId: run.input.runId,
-    })
-    expect(checkResult).toMatchObject({
-      ok: false,
-      error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-    })
-
-    const updatedContext = repo.nativeContext(f.sessionId, 'agy')
-    expect(updatedContext).toMatchObject({
-      continuationState: 'recovery_required',
-      recoveryFailureKind: 'response_too_large',
-      recoveryAction: 'rebuild',
-    })
-
     const loaded = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
     expect(loaded.ok).toBe(true)
     if (!loaded.ok || loaded.value.scope !== 'messages') {
       throw new Error('Expected messages page')
     }
+    expect(loaded.value.header.sessionIssues?.inputGate).toBe('open')
     expect(
       loaded.value.header.sessionIssues?.agents.find((issue) => issue.agentId === 'agy'),
     ).toMatchObject({
       agentId: 'agy',
-      phase: 'rebuild_offer',
-      action: 'rebuild',
-      title: 'Antigravity response too large',
-      reason: 'The response exceeds Pact’s size limit.',
+      phase: 'notice',
+      noticeTone: 'warn',
+      action: 'none',
+      titleKey: 'conversation.notice.response_too_large',
     })
   })
 })

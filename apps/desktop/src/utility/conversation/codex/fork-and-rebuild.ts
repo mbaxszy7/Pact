@@ -4,32 +4,23 @@ import { isDeepStrictEqual } from 'node:util'
 import type {
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
   AgentNativeForkBoundary,
   AgentNativeForkInput,
   AgentNativeForkInspection,
   AgentNativeForkResult,
   AgentNativeForkSourceInput,
   AgentNativeForkWitness,
-  AgentNativeInitializedBindingProbeInput,
   AgentNativeInputProbeInput,
   AgentNativeProbeInput,
   AgentTitleEnrichmentInput,
 } from '@pact/agent-runtime'
-import type {
-  NativeContextRebuildChunk,
-  NativeEvidenceIdentity,
-  NativeInitializationWitness,
-  NativeProbeResult,
-} from '@pact/contracts'
+import type { NativeProbeResult } from '@pact/contracts'
 
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   buildDelegateRoleToolDescription,
   nativeCodexSkillListSchema,
-  resolvePactMcpServerName,
 } from '@pact/contracts'
 
 import { CODEX_NON_STREAMING_OPT_OUT_NOTIFICATIONS } from '../../native-info-probe'
@@ -40,23 +31,17 @@ import {
   PermissionModeRejectedError,
 } from '../agent-execution-error'
 import { CodexAppServerConnection } from '../codex-app-server-connection'
-import { readCodexInitializationRollout } from '../codex-native-rollout'
 import { codexProcessEnvironment } from '../codex-process-environment'
 import { type NativeForkFileResult } from '../native-fork-files'
-import {
-  nativeImageBlock,
-  nativeImagePreparationBytes,
-  requireNativeImageReference,
-} from '../native-image-content'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import {
-  CODEX_INJECT_TARGET_BYTES,
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
   MAX_LOADED_THREADS,
-  confirmPermissionMode,
+  classifyCodexRpcError,
   historicalOutput,
+  isCodexMissingThreadRpcError,
   matchingTurn,
   observeThreadTitle,
   probeIdentity,
@@ -69,7 +54,6 @@ import {
   type CodexLifecycleCoordinatorPort,
   type CodexNativeForkOwner,
   type CodexRunConfiguration,
-  type NativeRebuildReceipt,
 } from './types'
 
 /**
@@ -440,11 +424,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     if (
       this.runtime.running ||
       this.runtime.nativeForkOwners.has(input.operationId) ||
-      this.runtime.nativeBackground.size +
-        [...this.runtime.nativeRebuildReceipts.values()].filter((receipt) => receipt.pending)
-          .length +
-        this.runtime.nativeForkOwners.size >=
-        MAX_LOADED_THREADS
+      this.runtime.nativeBackground.size + this.runtime.nativeForkOwners.size >= MAX_LOADED_THREADS
     )
       throw new NativeCapacityError(
         'Codex native context capacity is unavailable; no new Fork work was dispatched.',
@@ -876,7 +856,6 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     input: AgentNativeProbeInput,
     signal: AbortSignal,
   ): Promise<NativeProbeResult> {
-    if (input.target === 'initialized_binding') return this.probeInitializedBinding(input, signal)
     const identity = probeIdentity(input)
     const readCachedEphemeralTerminal = () =>
       this.runtime.ephemeralTerminalRunIds.has(input.requestId)
@@ -910,10 +889,9 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       if (error) {
         const latestEphemeral = readCachedEphemeralTerminal()
         if (latestEphemeral) return latestEphemeral
-        const detail = JSON.stringify(error)
-        if (/not found|does not exist|unknown thread|missing thread/iu.test(detail))
+        if (isCodexMissingThreadRpcError(error, input.nativeSessionId))
           return { kind: 'missing', identity, source: 'native_error' }
-        throw classifyAgentError(new Error(detail))
+        throw classifyCodexRpcError(error, 'Codex rejected thread/read.')
       }
       const result = Reflect.get(response, 'result')
       const thread =
@@ -1125,696 +1103,6 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     } finally {
       this.runtime.connections.scheduleIdleDisconnect()
     }
-  }
-
-  async rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult> {
-    if (this.runtime.running)
-      throw new AgentExecutionError('protocol_error', 'Codex already has an active Run.', false)
-    if (
-      this.runtime.nativeBackground.size +
-        this.runtime.nativeForkOwners.size +
-        [...this.runtime.nativeRebuildReceipts.values()].filter((receipt) => receipt.pending)
-          .length >=
-      8
-    )
-      throw new AgentExecutionError(
-        'runtime_incompatible',
-        'Codex has too many owned native contexts. No new bootstrap was created.',
-        false,
-      )
-    this.runtime.running = true
-    clearTimeout(this.runtime.idleTimer)
-    this.runtime.idleTimer = undefined
-    let threadId: string | undefined
-    let provisionalThreadId: string | undefined
-    let releaseNativeRequests: (() => void) | undefined
-    let releaseHookObservation: (() => void) | undefined
-    const observation = new AbortController()
-    let nativeCreationDispatched = false
-    let creationExecutorId: string | undefined
-    let creationNotStarted = false
-    const startupHooks = { pending: new Set<string>(), unconfirmed: false }
-    const interactions = new Set<Promise<void>>()
-    const handledRequests = new Set<string>()
-    const approvalItems = new Map<string, ApprovalItem>()
-    let permissionRejected = false
-    let inspectRejectedIdle: (() => Promise<void>) | undefined
-    try {
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
-      await this.runtime.connections.initializeConnection(connection, signal)
-      const isSideChat = input.isSideChat === true
-      const rebuildServerName = resolvePactMcpServerName({
-        roleId: input.roleId ?? LEAD_ROLE_ID,
-        subagentDepth: (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID ? 0 : 1,
-        hasReviewTool: false,
-      })
-      const peerToolUrl = await this.runtime.peerToolServer.start(rebuildServerName, {
-        sideChat: isSideChat,
-      })
-      const rebuildReadOnly = input.readOnly === true || isSideChat
-      const effectiveRebuildPermission = rebuildReadOnly ? 'ask' : input.permissionMode
-      const toolConfig = await this.runtime.connections.pactToolConfig(
-        connection,
-        peerToolUrl,
-        input.cwd,
-        signal,
-        effectiveRebuildPermission,
-        { serverName: rebuildServerName, readOnly: rebuildReadOnly },
-      )
-      let rejectionCheckPending = false
-      inspectRejectedIdle = async () => {
-        if (
-          !permissionRejected ||
-          !threadId ||
-          interactions.size ||
-          startupHooks.pending.size ||
-          startupHooks.unconfirmed ||
-          rejectionCheckPending ||
-          observation.signal.aborted
-        )
-          return
-        rejectionCheckPending = true
-        try {
-          const read = await connection.request(
-            'thread/read',
-            { threadId, includeTurns: false },
-            { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal: observation.signal },
-          )
-          const thread = Reflect.get(Reflect.get(read, 'result') ?? {}, 'thread')
-          if (
-            !Reflect.get(read, 'error') &&
-            thread?.id === threadId &&
-            thread.status?.type === 'idle' &&
-            interactions.size === 0 &&
-            !startupHooks.pending.size &&
-            !startupHooks.unconfirmed
-          ) {
-            input.reportNativeWork?.({
-              executorId: connection.executorId,
-              nativeSessionId: threadId,
-              state: 'settled',
-            })
-            this.settleNativeRebuild(input.rebuildId)
-          }
-        } catch {
-          /* No proof of idle: keep the actual native owner. */
-        } finally {
-          rejectionCheckPending = false
-        }
-      }
-      releaseHookObservation = connection.subscribeBackground((event) => {
-        const method = Reflect.get(event, 'method'),
-          params = Reflect.get(event, 'params')
-        if (
-          !nativeCreationDispatched ||
-          !['hook/started', 'hook/completed'].includes(String(method)) ||
-          !params ||
-          typeof params !== 'object'
-        )
-          return false
-        const nativeThread = Reflect.get(params, 'threadId'),
-          turn = Reflect.get(params, 'turnId')
-        if (
-          typeof nativeThread !== 'string' ||
-          !nativeThread ||
-          nativeThread.length > 1024 ||
-          ((threadId ?? provisionalThreadId) && nativeThread !== (threadId ?? provisionalThreadId))
-        )
-          return false
-        provisionalThreadId ??= nativeThread
-        const hook = Reflect.get(params, 'run'),
-          id = hook && typeof hook === 'object' ? Reflect.get(hook, 'id') : undefined
-        if (
-          typeof id !== 'string' ||
-          !id ||
-          id.length > 1024 ||
-          (turn != null && (typeof turn !== 'string' || turn.length > 1024))
-        )
-          startupHooks.unconfirmed = true
-        else {
-          const key = JSON.stringify([connection.executorId, nativeThread, turn ?? null, id])
-          if (method === 'hook/started') {
-            const bytes = [...startupHooks.pending].reduce(
-              (sum, value) => sum + Buffer.byteLength(value),
-              0,
-            )
-            if (
-              startupHooks.pending.has(key) ||
-              (startupHooks.pending.size < 64 && bytes + Buffer.byteLength(key) <= 64 * 1024)
-            )
-              startupHooks.pending.add(key)
-            else startupHooks.unconfirmed = true
-          } else if (
-            ['completed', 'failed', 'blocked', 'stopped'].includes(
-              String(Reflect.get(hook, 'status')),
-            )
-          )
-            startupHooks.pending.delete(key)
-        }
-        void inspectRejectedIdle?.()
-        return true
-      })
-      releaseNativeRequests = connection.subscribeServerRequests((request) => {
-        const method = Reflect.get(request, 'method'),
-          params = Reflect.get(request, 'params')
-        if (typeof method !== 'string' || !params || typeof params !== 'object') return false
-        if (method !== 'mcpServer/elicitation/request') return false
-        const nativeThread = Reflect.get(params, 'threadId')
-        if (typeof nativeThread !== 'string' || !nativeThread || nativeThread.length > 1024)
-          return false
-        if ((threadId ?? provisionalThreadId) && nativeThread !== (threadId ?? provisionalThreadId))
-          return false
-        // A startup MCP interaction can precede thread/start's ACK. Its sole
-        // foreground request owner is verified against that ACK below.
-        provisionalThreadId ??= nativeThread
-        const nativeTurn = Reflect.get(params, 'turnId')
-        if (interactions.size >= 8) {
-          const id = Reflect.get(request, 'id')
-          if (typeof id === 'string' || typeof id === 'number')
-            void connection
-              .respondError(
-                id,
-                'Pact cannot display another native initialization interaction within its bounded owner.',
-              )
-              .catch(() => undefined)
-          return true
-        }
-        const interaction = this.runtime.connections
-          .relayPermission(
-            connection,
-            request,
-            method,
-            params,
-            input,
-            nativeThread,
-            typeof nativeTurn === 'string' ? nativeTurn : undefined,
-            observation.signal,
-            handledRequests,
-            approvalItems,
-          )
-          .catch(() => undefined)
-        interactions.add(interaction)
-        void interaction.finally(() => {
-          interactions.delete(interaction)
-          void inspectRejectedIdle?.()
-        })
-        return true
-      })
-      const releaseRequests = releaseNativeRequests
-      releaseNativeRequests = () => {
-        releaseRequests()
-        releaseHookObservation?.()
-      }
-      this.rememberNativeRebuild(input.rebuildId, {
-        nativeSessionId: '',
-        ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
-        executorId: connection.executorId,
-        cwd: input.cwd,
-        allSeedAcknowledged: false,
-        pending: true,
-        observation,
-        release: releaseNativeRequests,
-        interactions,
-        startupHooks,
-      })
-      await input.onNativeCreationDispatched?.(connection.executorId)
-      creationExecutorId = connection.executorId
-
-      const started = await connection.request(
-        'thread/start',
-        {
-          cwd: input.cwd,
-          ephemeral: false,
-          allowProviderModelFallback: false,
-          config: toolConfig.config,
-          ...(rebuildReadOnly ||
-          (effectiveRebuildPermission && effectiveRebuildPermission !== 'native')
-            ? toolConfig.nativePolicy
-            : {}),
-          ...(input.model ? { model: input.model } : {}),
-        },
-        {
-          timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
-          signal,
-          onDispatch: () => {
-            nativeCreationDispatched = true
-          },
-        },
-      )
-      const startError = Reflect.get(started, 'error')
-      if (startError) {
-        // Only an exact invalid-params response proves routing rejected this
-        // creation before native startup. Other RPC failures may follow startup.
-        creationNotStarted =
-          typeof startError === 'object' &&
-          Reflect.get(startError, 'code') === -32602 &&
-          !provisionalThreadId &&
-          !interactions.size &&
-          !startupHooks.pending.size &&
-          !startupHooks.unconfirmed
-        throw classifyAgentError(new Error(JSON.stringify(startError)))
-      }
-      const result = Reflect.get(started, 'result')
-      const thread =
-        result && typeof result === 'object' ? Reflect.get(result, 'thread') : undefined
-      const resolvedId =
-        thread && typeof thread === 'object' ? Reflect.get(thread, 'id') : undefined
-      if (typeof resolvedId !== 'string')
-        throw new AgentExecutionError('protocol_error', 'Codex returned no Thread ID.', false)
-      if (provisionalThreadId && provisionalThreadId !== resolvedId)
-        throw new AgentExecutionError(
-          'protocol_error',
-          'Codex returned a Thread different from its startup interaction.',
-          false,
-        )
-      threadId = resolvedId
-      if (!this.runtime.loadedThreadOwners.has(threadId)) {
-        this.runtime.connections.rememberThreadOwner(threadId, {
-          sessionId: input.sessionId,
-          roleId: input.roleId ?? LEAD_ROLE_ID,
-          mcpServerName: rebuildServerName,
-          externalMcpDisabled: rebuildReadOnly,
-          loadedWithExternalMcpServers: !rebuildReadOnly && toolConfig.hasExternalMcpServers,
-          sideChat: isSideChat,
-          ...(rebuildServerName === PACT_MCP_SERVER_NAMES.lead && !isSideChat
-            ? { delegateRoleDescription: buildDelegateRoleToolDescription(undefined) }
-            : {}),
-        })
-      }
-      this.rememberNativeRebuild(input.rebuildId, {
-        nativeSessionId: threadId,
-        ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
-        executorId: connection.executorId,
-        cwd: input.cwd,
-        allSeedAcknowledged: false,
-        pending: true,
-      })
-      await input.onNativeSessionCreated?.(threadId)
-
-      try {
-        confirmPermissionMode(started, effectiveRebuildPermission, rebuildReadOnly)
-      } catch (error) {
-        permissionRejected = true
-        await inspectRejectedIdle()
-        throw error
-      }
-      const items: object[] = []
-      let bytes = 0
-      let chunkIndex = 0
-      const seedHash = createHash('sha256')
-      const expectedSeed: string[] = []
-      const flush = async (): Promise<void> => {
-        if (items.length === 0) return
-        const response = await connection.request(
-          'thread/inject_items',
-          { threadId, items: items.splice(0) },
-          { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal },
-        )
-        bytes = 0
-        const error = Reflect.get(response, 'error')
-        if (error) throw classifyAgentError(new Error(JSON.stringify(error)))
-        if (!Reflect.has(response, 'result'))
-          throw new AgentExecutionError(
-            'protocol_error',
-            'Codex did not acknowledge the transcript append.',
-            false,
-          )
-      }
-      for await (const text of this.nativeSeedTexts(input, source, signal)) {
-        chunkIndex += 1
-        seedHash.update(text)
-        expectedSeed.push(createHash('sha256').update(text).digest('hex'))
-        const marker: NativeContextRebuildChunk = JSON.parse(text)
-        if (marker.kind === 'image') {
-          await flush()
-          if (!input.resolveImage)
-            throw new AgentExecutionError(
-              'protocol_error',
-              'The Pact image source is unavailable.',
-              false,
-            )
-          const image = await input.resolveImage(marker.image.id, signal)
-          requireNativeImageReference(image, marker.image)
-          const reservation = connection.reserveWorkingMemory(nativeImagePreparationBytes([image]))
-          try {
-            const block = await nativeImageBlock(image, signal)
-            const response = await connection.request(
-              'thread/inject_items',
-              {
-                threadId,
-                items: [
-                  {
-                    type: 'message',
-                    role: 'user',
-                    content: [
-                      { type: 'input_text', text },
-                      {
-                        type: 'input_image',
-                        image_url: `data:${block.source.media_type};base64,${block.source.data}`,
-                      },
-                    ],
-                  },
-                ],
-              },
-              { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal },
-            )
-            if (Reflect.get(response, 'error'))
-              throw classifyAgentError(new Error(JSON.stringify(Reflect.get(response, 'error'))))
-            if (!Reflect.has(response, 'result'))
-              throw new AgentExecutionError(
-                'protocol_error',
-                'Codex did not acknowledge the image append.',
-                false,
-              )
-          } finally {
-            reservation.release()
-          }
-          continue
-        }
-        const item = {
-          type: 'message',
-          role: 'user',
-          content: [{ type: 'input_text', text }],
-        }
-        const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8')
-        if (items.length > 0 && bytes + itemBytes > CODEX_INJECT_TARGET_BYTES) await flush()
-        items.push(item)
-        bytes += itemBytes
-      }
-      const completeHash = seedHash.digest('hex')
-      this.rememberNativeRebuild(input.rebuildId, {
-        nativeSessionId: threadId,
-        ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
-        seedHash: completeHash,
-        chunkCount: chunkIndex,
-        executorId: connection.executorId,
-        cwd: input.cwd,
-        allSeedAcknowledged: false,
-        pending: true,
-      })
-      await flush()
-      this.rememberNativeRebuild(input.rebuildId, {
-        nativeSessionId: threadId,
-        ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
-        seedHash: completeHash,
-        chunkCount: chunkIndex,
-        executorId: connection.executorId,
-        cwd: input.cwd,
-        allSeedAcknowledged: true,
-        pending: true,
-      })
-      const initializationWitness = await this.verifyNativeSeed(
-        connection,
-        input,
-        threadId,
-        expectedSeed,
-        completeHash,
-        signal,
-      )
-      if (!initializationWitness)
-        throw new AgentExecutionError(
-          'runtime_incompatible',
-          'The rebuilt Codex context was not confirmed idle by its creating executor. Its native Thread was preserved.',
-          false,
-        )
-      input.reportNativeWork?.({
-        executorId: connection.executorId,
-        nativeSessionId: threadId,
-        state: 'settled',
-      })
-      const existingRebuildOwner = this.runtime.loadedThreadOwners.get(threadId)
-      this.runtime.connections.rememberThreadOwner(
-        threadId,
-        existingRebuildOwner ?? {
-          sessionId: input.sessionId,
-          roleId: input.roleId ?? LEAD_ROLE_ID,
-          mcpServerName: rebuildServerName,
-          externalMcpDisabled: rebuildReadOnly,
-          loadedWithExternalMcpServers: !rebuildReadOnly && toolConfig.hasExternalMcpServers,
-          sideChat: isSideChat,
-          ...(rebuildServerName === PACT_MCP_SERVER_NAMES.lead && !isSideChat
-            ? { delegateRoleDescription: buildDelegateRoleToolDescription(undefined) }
-            : {}),
-        },
-      )
-      this.settleNativeRebuild(input.rebuildId)
-      return { nativeSessionId: threadId, initializationWitness }
-    } finally {
-      if (
-        creationExecutorId &&
-        (!nativeCreationDispatched || creationNotStarted) &&
-        !provisionalThreadId &&
-        !interactions.size &&
-        !startupHooks.pending.size &&
-        !startupHooks.unconfirmed
-      ) {
-        input.reportNativeWork?.({ executorId: creationExecutorId, state: 'settled' })
-        this.settleNativeRebuild(input.rebuildId)
-      }
-      if (!threadId && !provisionalThreadId) {
-        // Durable unknown work still reserves its receipt. This ended owner
-        // has no identity with which to claim a later creation's events.
-        releaseNativeRequests?.()
-        releaseHookObservation?.()
-      }
-      if (!nativeCreationDispatched || creationNotStarted)
-        this.runtime.nativeRebuildReceipts.delete(input.rebuildId)
-      if (
-        !this.runtime.nativeRebuildReceipts.get(input.rebuildId)?.pending &&
-        !observation.signal.aborted
-      ) {
-        releaseNativeRequests?.()
-        releaseHookObservation?.()
-        observation.abort()
-      }
-      this.runtime.running = false
-      this.runtime.connections.scheduleIdleDisconnect()
-    }
-  }
-
-  inspectNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    return this.beginNativeRebuildCheck(input, source, signal).result
-  }
-
-  beginNativeRebuildCheck(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined> {
-    return this.runtime.beginNativeCheck(
-      signal,
-      (checkSignal) => this.readNativeRebuild(input, source, checkSignal),
-      context,
-    )
-  }
-
-  private async readNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    if (this.runtime.disposed || signal.aborted || !input.nativeSessionId) return undefined
-
-    const { expected, seedHash: expectedHash } = await this.nativeSeedExpectation(
-      input,
-      source,
-      signal,
-    )
-    clearTimeout(this.runtime.idleTimer)
-    this.runtime.idleTimer = undefined
-    try {
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
-      this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
-      await this.runtime.connections.initializeConnection(connection, signal)
-      const initializationWitness = await this.verifyNativeSeed(
-        connection,
-        input,
-        input.nativeSessionId,
-        expected,
-        expectedHash,
-        signal,
-      )
-      if (!initializationWitness) return undefined
-      this.settleNativeRebuild(input.rebuildId)
-      return { nativeSessionId: input.nativeSessionId, initializationWitness }
-    } catch {
-      return undefined
-    } finally {
-      this.runtime.connections.scheduleIdleDisconnect()
-    }
-  }
-
-  private async probeInitializedBinding(
-    input: AgentNativeInitializedBindingProbeInput,
-    signal: AbortSignal,
-  ): Promise<NativeProbeResult> {
-    const identity: NativeEvidenceIdentity = {
-      sessionId: input.sessionId,
-      agentId: input.agentId,
-      requestId: input.requestId,
-      nativeSessionId: input.nativeSessionId,
-      bindingGeneration: input.bindingGeneration,
-    }
-    const unavailable = (): NativeProbeResult => ({
-      kind: 'no_evidence',
-      identity,
-      reason: 'The completed native initialization could not be confirmed by full readback.',
-    })
-    const unsettledOwner = (): boolean =>
-      [...this.runtime.nativeBackground].some(
-        (owner) =>
-          !owner.closed &&
-          (owner.primaryThreadId === input.nativeSessionId ||
-            owner.threads.has(input.nativeSessionId)),
-      ) ||
-      [...this.runtime.nativeRebuildReceipts.values()].some(
-        (receipt) => receipt.pending && receipt.nativeSessionId === input.nativeSessionId,
-      )
-    if (
-      this.runtime.disposed ||
-      signal.aborted ||
-      input.agentId !== this.runtime.id ||
-      input.runId !== undefined ||
-      input.nativeTurnId !== undefined ||
-      input.executorId !== undefined ||
-      !input.confirmedInitialization.witness ||
-      unsettledOwner()
-    )
-      return unavailable()
-    clearTimeout(this.runtime.idleTimer)
-    this.runtime.idleTimer = undefined
-    try {
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
-      this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
-      await this.runtime.connections.initializeConnection(connection, signal)
-
-      const response = await connection.request(
-        'thread/read',
-        { threadId: input.nativeSessionId, includeTurns: false },
-        { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal },
-      )
-      const error = Reflect.get(response, 'error')
-      if (error) {
-        if (
-          /not found|does not exist|unknown thread|missing thread|no rollout found/iu.test(
-            JSON.stringify(error),
-          )
-        )
-          return { kind: 'missing', identity, source: 'native_error' }
-        return unavailable()
-      }
-      const result = Reflect.get(response, 'result')
-      const thread =
-        result && typeof result === 'object' ? Reflect.get(result, 'thread') : undefined
-      if (
-        !thread ||
-        typeof thread !== 'object' ||
-        Reflect.get(thread, 'id') !== input.nativeSessionId ||
-        !['idle', 'notLoaded'].includes(Reflect.get(thread, 'status')?.type)
-      )
-        return unavailable()
-      const { expected, seedHash } = await this.nativeSeedExpectation(
-        input.confirmedInitialization,
-        input.source,
-        signal,
-      )
-      if (
-        !(await this.readNativeSeed(
-          connection,
-          input.confirmedInitialization,
-          input.nativeSessionId,
-          expected,
-          seedHash,
-          signal,
-          input.confirmedInitialization.witness,
-        )) ||
-        unsettledOwner()
-      )
-        return unavailable()
-      observeThreadTitle(thread, input.observeNativeTitle)
-      return {
-        kind: 'binding_ready',
-        source: 'completed_initialization_readback',
-        identity,
-        ...input.confirmedInitialization,
-        witness: input.confirmedInitialization.witness,
-      }
-    } catch {
-      return unavailable()
-    } finally {
-      this.runtime.connections.scheduleIdleDisconnect()
-    }
-  }
-
-  private async nativeSeedExpectation(
-    input: Pick<AgentNativeContextRebuildInput, 'rebuildId' | 'sourceHash'>,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<{ expected: string[]; seedHash: string }> {
-    const expected: string[] = []
-    const digest = createHash('sha256')
-    for await (const text of this.nativeSeedTexts(input, source, signal)) {
-      digest.update(text)
-      expected.push(createHash('sha256').update(text).digest('hex'))
-    }
-    return { expected, seedHash: digest.digest('hex') }
-  }
-
-  /** Creation and cold verification must serialize exactly the same seed evidence. */
-  private async *nativeSeedTexts(
-    input: Pick<AgentNativeContextRebuildInput, 'rebuildId' | 'sourceHash'>,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): AsyncGenerator<string> {
-    let count = 0
-    let sourceBytes = 0
-    for await (const chunk of source) {
-      if (signal.aborted)
-        throw new AgentExecutionError(
-          'user_stopped',
-          'Native source inspection was cancelled.',
-          false,
-        )
-      sourceBytes += Buffer.byteLength(JSON.stringify(chunk), 'utf8')
-      if (count >= 4096 || sourceBytes > 8 * 1024 * 1024)
-        throw new AgentExecutionError(
-          'response_too_large',
-          'The complete native source exceeded its technical budget; it was not truncated.',
-          false,
-        )
-      yield JSON.stringify({
-        pactContext: true,
-        pactRebuildId: input.rebuildId,
-        pactSourceHash: input.sourceHash,
-        chunkIndex: count++,
-        ...(chunk.kind === 'image' ? { formatVersion: 'pact-native-context-v2' } : {}),
-        ...chunk,
-      })
-    }
-    if (signal.aborted)
-      throw new AgentExecutionError(
-        'user_stopped',
-        'Native source preparation was cancelled.',
-        false,
-      )
-    if (count === 0)
-      yield JSON.stringify({
-        pactContext: true,
-        pactRebuildId: input.rebuildId,
-        pactSourceHash: input.sourceHash,
-        chunkIndex: 0,
-        formatVersion: 'pact-native-context-v1',
-        chunks: [],
-      })
   }
 
   /** Cold native reads retain their complete-history work budget and never hydrate a full Thread. */
@@ -2238,94 +1526,6 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     }
   }
 
-  private async verifyNativeSeed(
-    connection: CodexAppServerConnection,
-    input: AgentNativeContextRebuildInput,
-    nativeSessionId: string,
-    expected: readonly string[],
-    seedHash: string,
-    signal: AbortSignal,
-  ): Promise<NativeInitializationWitness | undefined> {
-    const receipt = this.runtime.nativeRebuildReceipts.get(input.rebuildId)
-    if (
-      !receipt ||
-      receipt.executorId !== connection.executorId ||
-      receipt.nativeSessionId !== nativeSessionId ||
-      receipt.cwd !== input.cwd ||
-      receipt.sourceHash !== input.sourceHash ||
-      receipt.seedHash !== seedHash ||
-      receipt.chunkCount !== expected.length ||
-      !expected.length ||
-      receipt.interactions?.size ||
-      receipt.startupHooks?.pending.size ||
-      receipt.startupHooks?.unconfirmed
-    )
-      return undefined
-    const witness = await this.readNativeSeed(
-      connection,
-      input,
-      nativeSessionId,
-      expected,
-      seedHash,
-      signal,
-    )
-    return receipt.interactions?.size ||
-      receipt.startupHooks?.pending.size ||
-      receipt.startupHooks?.unconfirmed
-      ? undefined
-      : witness
-  }
-
-  /** Injected bootstrap seeds are response_items in the official rollout, not timeline Turns. */
-  private async readNativeSeed(
-    connection: CodexAppServerConnection,
-    input: Pick<AgentNativeContextRebuildInput, 'rebuildId' | 'sourceHash'>,
-    nativeSessionId: string,
-    expected: readonly string[],
-    seedHash: string,
-    signal: AbortSignal,
-    witness?: NativeInitializationWitness,
-  ): Promise<NativeInitializationWitness | undefined> {
-    const metadata = async (): Promise<object | undefined> => {
-      const response = await connection.request(
-        'thread/read',
-        { threadId: nativeSessionId, includeTurns: false },
-        { timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS, signal },
-      )
-      const result = Reflect.get(response, 'result')
-      const thread =
-        result && typeof result === 'object' ? Reflect.get(result, 'thread') : undefined
-      if (
-        Reflect.get(response, 'error') ||
-        !thread ||
-        typeof thread !== 'object' ||
-        Reflect.get(thread, 'id') !== nativeSessionId ||
-        !(witness ? ['idle', 'notLoaded'] : ['idle']).includes(Reflect.get(thread, 'status')?.type)
-      )
-        return undefined
-      return thread
-    }
-    const thread = await metadata()
-    const path = thread && Reflect.get(thread, 'path')
-    if (!thread || typeof path !== 'string' || !this.runtime.processStorageRoot) return undefined
-    const verified = await readCodexInitializationRollout(
-      {
-        storageRoot: this.runtime.processStorageRoot,
-        path,
-        nativeSessionId,
-        rebuildId: input.rebuildId,
-        ...(input.sourceHash ? { sourceHash: input.sourceHash } : {}),
-        expectedSeedHashes: expected,
-        seedHash,
-        ...(witness ? { witness } : {}),
-      },
-      signal,
-      (physicalCompletion) => this.runtime.nativeCheck.observeRequest(signal, physicalCompletion),
-    )
-    const after = await metadata()
-    return after && Reflect.get(after, 'path') === path ? verified : undefined
-  }
-
   async discoverSkills(
     cwd: string,
     signal: AbortSignal,
@@ -2458,38 +1658,5 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       }
       return 'unavailable'
     }
-  }
-
-  rememberNativeRebuild(id: string, value: NativeRebuildReceipt): void {
-    const previous = this.runtime.nativeRebuildReceipts.get(id)
-    this.runtime.nativeRebuildReceipts.delete(id)
-    this.runtime.nativeRebuildReceipts.set(id, { ...previous, ...value })
-    while (
-      this.runtime.nativeRebuildReceipts.size > 8 ||
-      Buffer.byteLength(JSON.stringify([...this.runtime.nativeRebuildReceipts]), 'utf8') > 64 * 1024
-    ) {
-      const oldest = [...this.runtime.nativeRebuildReceipts].find(
-        ([, receipt]) => !receipt.pending,
-      )?.[0]
-      if (!oldest)
-        throw new AgentExecutionError(
-          'runtime_incompatible',
-          'Native bootstrap metadata exceeded its bounded owner; live work was not terminated.',
-          false,
-        )
-      this.runtime.nativeRebuildReceipts.delete(oldest)
-    }
-  }
-
-  settleNativeRebuild(id: string): void {
-    const receipt = this.runtime.nativeRebuildReceipts.get(id)
-    if (!receipt) return
-    receipt.pending = false
-    receipt.release?.()
-    receipt.observation?.abort()
-    delete receipt.release
-    delete receipt.observation
-    delete receipt.interactions
-    delete receipt.startupHooks
   }
 }

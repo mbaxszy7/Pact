@@ -108,7 +108,6 @@ export interface CodexAdapterRuntime {
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
   readonly ephemeralTerminalRunIds: Set<string>
-  readonly nativeRebuildReceipts: Map<string, NativeRebuildReceipt>
   connection: CodexAppServerConnection | undefined
   connectionStarting: { key: string; task: Promise<CodexAppServerConnection> } | undefined
   featureProbe: { stop: () => void; task: Promise<string[]> } | undefined
@@ -281,7 +280,7 @@ export interface CodexConnectionManagerPort {
   ): Promise<object>
 }
 
-function extractCodexRpcErrorMessage(error: unknown): string | undefined {
+export function extractCodexRpcErrorMessage(error: unknown): string | undefined {
   if (typeof error === 'string') return error
   if (!error || typeof error !== 'object' || Array.isArray(error)) return undefined
   const message = Reflect.get(error, 'message')
@@ -342,8 +341,6 @@ export function classifyCodexRpcError(
 }
 
 export interface CodexLifecycleCoordinatorPort {
-  rememberNativeRebuild(id: string, value: NativeRebuildReceipt): void
-  settleNativeRebuild(id: string): void
   readWindowsDefaultPermissionSettings(
     live: CodexAppServerConnection,
     targetThreadId: string,
@@ -435,39 +432,43 @@ export function isCodexConnectionScopedNotification(method: unknown, params: obj
   return !hasThread && !hasTurn
 }
 
-const CODEX_MISSING_THREAD_STOPWORDS = new Set([
-  'id',
-  'is',
-  'was',
-  'not',
-  'does',
-  'could',
-  'cannot',
-  'cant',
-  'found',
-  'missing',
-  'unknown',
-  'for',
-  'in',
-  'on',
-  'at',
-  'to',
-  'of',
-  'the',
-  'a',
-  'an',
-  'file',
-  'path',
-  'rollout',
-  'thread',
-  'session',
-  'conversation',
-  'saved',
-  'native',
-])
+const CODEX_MISSING_SUBJECT =
+  '(?:the\\s+)?(?:saved\\s+)?(?:native\\s+)?(?:thread|rollout|session|conversation)'
+const CODEX_MISSING_PREDICATE =
+  '(?:was\\s+|has\\s+been\\s+|is\\s+)?(?:not\\s+found|does\\s+not\\s+exist|no\\s+longer\\s+exists|cannot\\s+be\\s+found)'
+const CODEX_MISSING_ID_TOKEN = '["\'`]?([A-Za-z0-9._:-]{1,128})["\'`]?'
+const CODEX_IDLESS_MISSING_PATTERNS = [
+  new RegExp(`^${CODEX_MISSING_SUBJECT}\\s+${CODEX_MISSING_PREDICATE}[.!]?$`, 'iu'),
+  new RegExp(
+    `^(?:no\\s+rollout\\s+found|unknown\\s+thread(?:\\s*:\\s*(?:(?:the\\s+)?(?:saved\\s+)?(?:native\\s+)?(?:thread|session|rollout)\\s+)?${CODEX_MISSING_PREDICATE})?)[.!]?$`,
+    'iu',
+  ),
+] as const
+const CODEX_ID_BEARING_MISSING_PATTERNS = [
+  new RegExp(
+    `^no\\s+rollout\\s+found\\s+(?:for\\s+(?:(?:thread|rollout|session|conversation)\\s+)?(?:id\\s*[:=]?\\s*)?|[:=]\\s*)${CODEX_MISSING_ID_TOKEN}[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^${CODEX_MISSING_SUBJECT}\\s+(?:id\\s*[:=]?\\s*)?${CODEX_MISSING_ID_TOKEN}\\s+${CODEX_MISSING_PREDICATE}[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^${CODEX_MISSING_SUBJECT}\\s+${CODEX_MISSING_PREDICATE}\\s*(?:[:=]\\s*(?:(?:thread|rollout|session|conversation)?\\s*id\\s*[:=]\\s*)?|for\\s+(?:(?:thread|rollout|session|conversation)\\s+)?(?:id\\s*[:=]?\\s*)?)${CODEX_MISSING_ID_TOKEN}[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^${CODEX_MISSING_SUBJECT}\\s+${CODEX_MISSING_PREDICATE}\\s*\\(\\s*(?:(?:thread|rollout|session|conversation)?\\s*id\\s*[:=]\\s*)?${CODEX_MISSING_ID_TOKEN}\\s*\\)[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^unknown\\s+thread(?:\\s+id)?(?:\\s*[:=]\\s*|\\s+)${CODEX_MISSING_ID_TOKEN}[.!]?$`,
+    'iu',
+  ),
+] as const
 
-/** Strict classifier for confirmed missing Codex thread/rollout on `thread/resume` (S3-F7 / A-F8). */
-function isCodexMissingThreadError(
+/** Strict classifier for confirmed missing Codex thread/rollout on `thread/resume` or `thread/read` (S3-F7 / A-F8). */
+export function isCodexMissingThreadError(
   rawMessage: string,
   rpcCode?: unknown,
   expectedThreadId?: string,
@@ -477,32 +478,96 @@ function isCodexMissingThreadError(
     rpcCode === -32_602 ||
     /\bmethod\s+not\s+found\b/iu.test(rawMessage) ||
     /\binvalid\s+params?\b/iu.test(rawMessage) ||
-    /\bmissing\s+(?:required\s+)?(?:param(?:eter)?|field|argument|threadid)\b|\bthreadid\b[^\n]*\b(?:missing|required)\b/iu.test(
+    /\b(?:missing|required)\b[^\n]*\b(?:param(?:eter)?|field|argument|(?:thread|rollout|session|conversation)[\s_-]*id|config(?:uration)?|credential|token|key|option|setting|model|env(?:ironment)?|tool|file|path|schema|provider)\b|\b(?:thread|rollout|session|conversation)[\s_-]*id\b[^\n]*\b(?:missing|required)\b/iu.test(
+      rawMessage,
+    ) ||
+    /\b(?:thread|rollout|session|conversation)\s+(?:file|path|dir(?:ectory)?|folder|config(?:uration)?|metadata|index)\b/iu.test(
       rawMessage,
     ) ||
     /\b(?:mcp|oauth|auth|http|cookie|login|browser)\b[^\n]*\bsession\b/iu.test(rawMessage)
   ) {
     return false
   }
+  const trimmed = rawMessage.trim()
+  if (!trimmed || /[\r\n]/u.test(trimmed)) return false
+  const body = trimmed
+    .replace(/^(?:thread\/(?:resume|read)\s*(?:failed|error)?\s*[:\-–—]\s*)+/iu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (!body) return false
+  if (CODEX_IDLESS_MISSING_PATTERNS.some((pattern) => pattern.test(body))) {
+    return true
+  }
+  if (!expectedThreadId) return false
+  for (const pattern of CODEX_ID_BEARING_MISSING_PATTERNS) {
+    const match = pattern.exec(body)
+    const rawCandidate = match?.[1]
+    if (!rawCandidate) continue
+    if (
+      rawCandidate === expectedThreadId ||
+      (rawCandidate.endsWith('.') &&
+        !expectedThreadId.endsWith('.') &&
+        rawCandidate.slice(0, -1) === expectedThreadId)
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+/** Convenience wrapper for JSON-RPC error objects returned by `thread/read` or `thread/resume`. */
+export function isCodexMissingThreadRpcError(
+  rpcError: unknown,
+  expectedThreadId?: string,
+): boolean {
+  const rawMessage = extractCodexRpcErrorMessage(rpcError) ?? ''
+  const rpcCode =
+    rpcError && typeof rpcError === 'object' && !Array.isArray(rpcError)
+      ? Reflect.get(rpcError, 'code')
+      : undefined
+  return isCodexMissingThreadError(rawMessage, rpcCode, expectedThreadId)
+}
+
+const CODEX_CLOSING_THREAD_STOPWORDS = new Set([
+  'id',
+  'is',
+  'currently',
+  'closing',
+  'unloading',
+  'shutting',
+  'down',
+  'thread',
+  'session',
+])
+
+/** Transient rejection when Codex is still unloading/closing a thread from an adjacent process or turn. */
+export function isCodexClosingThreadError(rpcError: unknown, expectedThreadId?: string): boolean {
+  const rawMessage = extractCodexRpcErrorMessage(rpcError) ?? ''
+  if (!rawMessage) return false
+  const rpcCode =
+    rpcError && typeof rpcError === 'object' && !Array.isArray(rpcError)
+      ? Reflect.get(rpcError, 'code')
+      : undefined
+  if (rpcCode === -32_601 || rpcCode === -32_602) return false
   if (
-    !/no rollout found|unknown thread|thread\b[^\n]*\b(?:not found|does not exist)|rollout\b[^\n]*\b(?:not found|does not exist)|saved native session[^\n]*not found|conversation\b[^\n]*\bnot found/iu.test(
+    !/\b(?:thread|session)\b[^\n]*\b(?:is\s+closing|currently\s+closing|closing|unloading|shutting\s+down)\b/iu.test(
       rawMessage,
     )
   ) {
     return false
   }
   if (expectedThreadId) {
-    const idPatterns = [
-      /(?:thread|rollout|session|conversation)(?:\s+(?:id|for|of|in))*\s*[:=]?\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/giu,
-      /\bfor\s+(?:(?:thread|rollout|session|conversation)\s+)?id\s*[:=]?\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/giu,
-      /(?:not found|does not exist)\s*[:=]\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/giu,
-    ]
-    for (const pattern of idPatterns) {
-      for (const match of rawMessage.matchAll(pattern)) {
-        const candidate = match[1]?.replace(/[.,;!?]+$/u, '')
-        if (!candidate || CODEX_MISSING_THREAD_STOPWORDS.has(candidate.toLowerCase())) continue
-        if (candidate !== expectedThreadId) return false
-      }
+    const match = rawMessage.match(
+      /(?:thread|session)(?:\s+id)?\s*[:=]?\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/iu,
+    )
+    const candidate = match?.[1]?.replace(/[.,;!?]+$/u, '')
+    if (
+      candidate &&
+      !CODEX_CLOSING_THREAD_STOPWORDS.has(candidate.toLowerCase()) &&
+      candidate !== expectedThreadId
+    ) {
+      return false
     }
   }
   return true
@@ -577,21 +642,6 @@ export interface CodexNativeForkOwner {
   release: () => void
   observation: AbortController
   settle: () => Promise<boolean>
-}
-
-export interface NativeRebuildReceipt {
-  nativeSessionId: string
-  sourceHash?: string
-  seedHash?: string
-  chunkCount?: number
-  executorId: string
-  cwd: string
-  allSeedAcknowledged: boolean
-  pending: boolean
-  observation?: AbortController
-  release?: () => void
-  interactions?: Set<Promise<void>>
-  startupHooks?: { pending: Set<string>; unconfirmed: boolean }
 }
 
 export function nativeProfileLines(value: unknown): string[] | undefined {
@@ -1549,6 +1599,16 @@ export function classifyCodexStartupRejection(
         `thread ${nativeSessionId} is archived`,
         'Codex thread/resume rejected: ',
       ),
+    )
+  if (isCodexClosingThreadError(rpcError, nativeSessionId))
+    return new AgentExecutionError(
+      'transient_transport',
+      formatCodexRpcErrorMessage(
+        rpcError,
+        `thread ${nativeSessionId} is closing; try again.`,
+        'Codex thread/resume rejected: ',
+      ),
+      true,
     )
   const rawRpcMessage = extractCodexRpcErrorMessage(rpcError) ?? ''
   if (

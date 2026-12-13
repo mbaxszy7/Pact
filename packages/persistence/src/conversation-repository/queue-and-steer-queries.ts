@@ -1,22 +1,9 @@
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  gte,
-  inArray,
-  isNotNull,
-  isNull,
-  lte,
-  max,
-  ne,
-  sql,
-} from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, max, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
+  activeQueuedStopTarget,
   BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
@@ -26,6 +13,8 @@ import {
   skillArguments,
   type AgentRun,
   type AnchoredComment,
+  type BackgroundStopTarget,
+  type CollaborationReceivedMetadata,
   type ConversationGetInput,
   type ConversationMessageRoute,
   type ConversationPage,
@@ -58,6 +47,7 @@ import {
   conversationQueueOperations,
   conversationRunSourceRefs,
   nativeRebuildOperations,
+  roleDelegations,
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
@@ -133,7 +123,7 @@ function queueRoute(
 export function queuedSteerDelivery(
   repo: ConversationRepositoryHost,
   row: typeof collaborationInputs.$inferSelect,
-): { run: AgentRun; operationId: string; rebuildId: string | undefined } | undefined {
+): { run: AgentRun; operationId: string; canReleaseSlot: boolean } | undefined {
   const op = repo.database
     .select()
     .from(conversationQueueOperations)
@@ -161,33 +151,8 @@ export function queuedSteerDelivery(
     (op.executorId && run.executorId !== op.executorId)
   )
     return undefined
-  const context = repo.nativeContext(row.sessionId, row.actor)
-  const rebuild =
-    run.controlDisposition === 'abandoned' &&
-    run.nativeSessionId &&
-    context?.nativeSessionId &&
-    context.nativeSessionId !== run.nativeSessionId &&
-    (context.bindingGeneration ?? 1) > (run.bindingGeneration ?? 1)
-      ? repo.database
-          .select({ id: nativeRebuildOperations.id })
-          .from(nativeRebuildOperations)
-          .where(
-            and(
-              eq(nativeRebuildOperations.sessionId, row.sessionId),
-              eq(nativeRebuildOperations.agentId, row.actor),
-              eq(nativeRebuildOperations.oldRunId, run.id),
-              eq(nativeRebuildOperations.oldGeneration, run.bindingGeneration ?? 1),
-              eq(nativeRebuildOperations.oldNativeSessionId, run.nativeSessionId),
-              eq(nativeRebuildOperations.abandon, true),
-              eq(nativeRebuildOperations.stage, 'completed'),
-              isNotNull(nativeRebuildOperations.provisionalNativeSessionId),
-              ne(nativeRebuildOperations.provisionalNativeSessionId, run.nativeSessionId),
-            ),
-          )
-          .limit(1)
-          .get()
-      : undefined
-  return { run, operationId: op.id, rebuildId: rebuild?.id }
+  const runEnded = !['starting', 'running', 'recovering'].includes(run.status)
+  return { run, operationId: op.id, canReleaseSlot: runEnded }
 }
 
 export function queueState(
@@ -260,13 +225,21 @@ export function queueState(
           workflowCommand: metadata?.workflowCommand ?? false,
           state,
           ...(delivery
-            ? { delivery: { runId: delivery.run.id, canRemove: Boolean(delivery.rebuildId) } }
+            ? { delivery: { runId: delivery.run.id, canRemove: delivery.canReleaseSlot } }
             : {}),
           ...(row.queueReason || session.reason
             ? { reason: row.queueReason ?? session.reason! }
             : {}),
+          ...(state === 'paused' && metadata?.pauseReasonKey
+            ? { reasonKey: metadata.pauseReasonKey }
+            : {}),
           ...(state === 'paused' && metadata?.pauseReasonCode
             ? { pauseReasonCode: metadata.pauseReasonCode }
+            : {}),
+          ...(row.anchorRunId ? { anchorRunId: row.anchorRunId } : {}),
+          ...(metadata?.allowBackgroundWait ? { waitingForBackground: true } : {}),
+          ...(metadata?.dispatchAfterStop
+            ? { dispatchAfterStopTarget: metadata.dispatchAfterStop }
             : {}),
           ...(metadata?.originCrossSession
             ? { originCrossSession: metadata.originCrossSession }
@@ -311,6 +284,8 @@ export function receiveQueuedInput(
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
+    initialQueueReasonKey?: string
+    allowBackgroundWait?: boolean
     syncMainOperationId?: string
     targetRoleId?: string
     targetRoleSlug?: string
@@ -380,7 +355,7 @@ function queueOperation(
     throw new RunOperationConflictError('This queued message is no longer available.')
   const locked = row && ['dispatching', 'unknown'].includes(row.queueState)
   const delivery = locked && kind === 'remove' ? queuedSteerDelivery(repo, row) : undefined
-  if (kind !== 'steer' && locked && !(kind === 'remove' && delivery?.rebuildId))
+  if (kind !== 'steer' && locked && !(kind === 'remove' && delivery?.canReleaseSlot))
     throw new RunOperationConflictError(
       'Delivery may have started. Resolve the original delivery before changing this message.',
     )
@@ -437,9 +412,157 @@ export function setConversationQueueEnabled(
       .set({ queueEnabled: input.enabled })
       .where(eq(sessions.id, input.sessionId))
       .run()
+    if (!input.enabled) {
+      const row = repo.receivedCollaborationInput(input.sessionId)
+      if (row && !['dispatching', 'unknown'].includes(row.queueState)) {
+        const existingMeta = storedReceivedMetadata(row.metadataJson)
+        const hadCompoundStop =
+          existingMeta.dispatchAfterStop !== undefined ||
+          existingMeta.dispatchAfterStopContent !== undefined
+        const disableWorkflowAutoDispatch =
+          row.taskId !== null && row.queueState === 'queued' && !existingMeta.disabledByQueueToggle
+        if (
+          existingMeta.allowBackgroundWait !== undefined ||
+          existingMeta.allowFinalizationWait !== undefined ||
+          existingMeta.manualResumePermit !== undefined ||
+          hadCompoundStop ||
+          disableWorkflowAutoDispatch
+        ) {
+          const {
+            allowBackgroundWait: _revokedWait,
+            allowFinalizationWait: _revokedFinalizationWait,
+            manualResumePermit: _revokedManualResume,
+            dispatchAfterStop: _revokedStop,
+            dispatchAfterStopContent: _revokedContent,
+            ...restMeta
+          } = existingMeta
+          const pauseMessage = 'Queue disabled before background stop completed. Resume when ready.'
+          const nextMeta = hadCompoundStop
+            ? {
+                ...restMeta,
+                pauseReasonKey: 'conversation.queue.paused_background_unconfirmed' as const,
+              }
+            : row.taskId !== null && row.queueState === 'queued'
+              ? {
+                  ...restMeta,
+                  disabledByQueueToggle: true as const,
+                }
+              : restMeta
+          repo.database
+            .update(collaborationInputs)
+            .set({
+              metadataJson: JSON.stringify(nextMeta),
+              ...(hadCompoundStop
+                ? {
+                    queueState: 'paused' as const,
+                    queueReason: pauseMessage,
+                  }
+                : {}),
+            })
+            .where(eq(collaborationInputs.id, row.id))
+            .run()
+          if (hadCompoundStop) {
+            repo.database
+              .update(sessions)
+              .set({ queuePauseReason: pauseMessage })
+              .where(eq(sessions.id, input.sessionId))
+              .run()
+          }
+        }
+      }
+    } else {
+      const row = repo.receivedCollaborationInput(input.sessionId)
+      if (row && !['dispatching', 'unknown'].includes(row.queueState)) {
+        const existingMeta = storedReceivedMetadata(row.metadataJson)
+        if (existingMeta.disabledByQueueToggle !== undefined) {
+          const { disabledByQueueToggle: _clearedDisable, ...restMeta } = existingMeta
+          repo.database
+            .update(collaborationInputs)
+            .set({ metadataJson: JSON.stringify(restMeta) })
+            .where(eq(collaborationInputs.id, row.id))
+            .run()
+        }
+      }
+    }
     advanceQueue(repo, input.sessionId)
     return repo.createPatch(input.sessionId)
   })
+}
+
+export function verifyQueuedStopTargetSettledTx(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  row: {
+    readonly id: string
+    readonly anchorRunId: string
+    readonly inputId: string
+    readonly digest: string
+  },
+  metadata: CollaborationReceivedMetadata | undefined,
+): { readonly hasTarget: boolean; readonly settled: boolean } {
+  const target = activeQueuedStopTarget(metadata, row.inputId, row.digest)
+  if (!target) return { hasTarget: false, settled: false }
+  const targetRun = repo.findRun(target.runId)
+  if (
+    !targetRun ||
+    targetRun.sessionId !== sessionId ||
+    targetRun.executorId !== target.executorId ||
+    targetRun.nativeSessionId !== target.nativeSessionId ||
+    (targetRun.bindingGeneration ?? 1) !== target.bindingGeneration
+  ) {
+    return { hasTarget: true, settled: false }
+  }
+  const isSelfAnchored = row.anchorRunId === row.id
+  if (!isSelfAnchored && targetRun.id !== row.anchorRunId) {
+    let effectiveAnchor = repo.findRun(row.anchorRunId)
+    const visited = new Set<string>(effectiveAnchor ? [effectiveAnchor.id] : [])
+    for (let hops = 0; hops < 32 && effectiveAnchor; hops += 1) {
+      if (
+        effectiveAnchor.status !== 'completed' ||
+        effectiveAnchor.nativeOutcome !== 'completed' ||
+        repo.hasCompleteResponse(effectiveAnchor.id) ||
+        effectiveAnchor.id === targetRun.id
+      ) {
+        break
+      }
+      const nextResumeId = repo.database
+        .select({ resumeLeadRunId: roleDelegations.resumeLeadRunId })
+        .from(roleDelegations)
+        .where(
+          and(
+            eq(roleDelegations.parentRunId, effectiveAnchor.id),
+            isNotNull(roleDelegations.resumeLeadRunId),
+          ),
+        )
+        .get()?.resumeLeadRunId
+      if (!nextResumeId || visited.has(nextResumeId)) break
+      visited.add(nextResumeId)
+      effectiveAnchor = repo.findRun(nextResumeId)
+    }
+    const matchesEffectiveAnchor = Boolean(
+      effectiveAnchor &&
+      effectiveAnchor.sessionId === sessionId &&
+      effectiveAnchor.id === targetRun.id,
+    )
+    const validFanoutSibling = Boolean(
+      effectiveAnchor &&
+      effectiveAnchor.sessionId === sessionId &&
+      effectiveAnchor.fanoutBatchId &&
+      targetRun.fanoutBatchId === effectiveAnchor.fanoutBatchId &&
+      effectiveAnchor.status === 'completed' &&
+      (effectiveAnchor.nativeEffectsState === 'settled' ||
+        effectiveAnchor.nativeEffectsState === 'not_dispatched'),
+    )
+    if (!matchesEffectiveAnchor && !validFanoutSibling) {
+      return { hasTarget: true, settled: false }
+    }
+  }
+  const settled =
+    !['starting', 'running', 'recovering'].includes(targetRun.status) &&
+    ['ended', 'not_sent', 'rejected'].includes(targetRun.dispatchPhase ?? 'not_sent') &&
+    (targetRun.nativeEffectsState === 'settled' ||
+      targetRun.nativeEffectsState === 'not_dispatched')
+  return { hasTarget: true, settled }
 }
 
 export function resumeConversationQueue(
@@ -449,6 +572,15 @@ export function resumeConversationQueue(
   return repo.database.transaction(() => {
     const check = queueOperation(repo, input, 'resume')
     if (check.old) return repo.createPatch(input.sessionId)
+    const existingMeta = check.row ? storedReceivedMetadata(check.row.metadataJson) : undefined
+    const stopCheck = check.row
+      ? verifyQueuedStopTargetSettledTx(repo, input.sessionId, check.row, existingMeta)
+      : { hasTarget: false, settled: false }
+    if (stopCheck.hasTarget && !stopCheck.settled) {
+      throw new RunOperationConflictError(
+        'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
+      )
+    }
     const isSelfAnchoredIdleQueue = Boolean(check.row && check.row.anchorRunId === check.row.id)
     if (isSelfAnchoredIdleQueue) {
       const unsettled = repo.database
@@ -457,12 +589,15 @@ export function resumeConversationQueue(
         .where(
           and(
             eq(agentRuns.sessionId, input.sessionId),
-            sql`((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown'))`,
+            sql`((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} = 'pending')`,
           ),
         )
         .limit(1)
         .get()
-      if (unsettled) {
+      if (
+        unsettled ||
+        repo.nativeRecoveryBlocksInput(input.sessionId, { allowUnconfirmedHistory: true })
+      ) {
         throw new RunOperationConflictError(
           'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
         )
@@ -480,13 +615,21 @@ export function resumeConversationQueue(
         )
     }
     saveQueueOperation(repo, input, 'resume')
-    let clearedMetadataJson: string | undefined
-    if (check.row) {
-      const existingMeta = storedReceivedMetadata(check.row.metadataJson)
-      if (existingMeta.pauseReasonCode) {
-        const { pauseReasonCode: _cleared, ...rest } = existingMeta
-        clearedMetadataJson = JSON.stringify(rest)
-      }
+    let updatedMetadataJson: string | undefined
+    if (check.row && existingMeta) {
+      const {
+        pauseReasonCode: _clearedCode,
+        pauseReasonKey: _clearedKey,
+        disabledByQueueToggle: _clearedDisable,
+        ...rest
+      } = existingMeta
+      updatedMetadataJson = JSON.stringify({
+        ...rest,
+        manualResumePermit: {
+          inputId: check.row.inputId,
+          digest: check.row.digest,
+        },
+      })
     }
     repo.database
       .update(collaborationInputs)
@@ -494,7 +637,7 @@ export function resumeConversationQueue(
         state: 'accepted',
         queueState: 'queued',
         queueReason: null,
-        ...(clearedMetadataJson !== undefined ? { metadataJson: clearedMetadataJson } : {}),
+        ...(updatedMetadataJson !== undefined ? { metadataJson: updatedMetadataJson } : {}),
         deadline: new Date(Date.now() + 10 * 60_000).toISOString(),
       })
       .where(eq(collaborationInputs.id, input.inputId))
@@ -509,21 +652,46 @@ export function pauseConversationQueue(
   sessionId: string,
   reason: string,
   reasonCode?: 'cross_session_permission',
+  reasonKey?: string,
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const row = repo.receivedCollaborationInput(sessionId)
     if (!row) return repo.createPatch(sessionId)
     if (!['dispatching', 'unknown'].includes(row.queueState)) {
       const existingMeta = storedReceivedMetadata(row.metadataJson)
-      let updatedMetadataJson: string | undefined
+      const nextMeta = { ...existingMeta }
+      let changed = false
       if (reasonCode) {
-        if (existingMeta.pauseReasonCode !== reasonCode) {
-          updatedMetadataJson = JSON.stringify({ ...existingMeta, pauseReasonCode: reasonCode })
+        if (nextMeta.pauseReasonCode !== reasonCode) {
+          nextMeta.pauseReasonCode = reasonCode
+          changed = true
         }
-      } else if (existingMeta.pauseReasonCode) {
-        const { pauseReasonCode: _cleared, ...rest } = existingMeta
-        updatedMetadataJson = JSON.stringify(rest)
+      } else if (nextMeta.pauseReasonCode !== undefined) {
+        delete nextMeta.pauseReasonCode
+        changed = true
       }
+      if (reasonKey) {
+        if (nextMeta.pauseReasonKey !== reasonKey) {
+          nextMeta.pauseReasonKey = reasonKey
+          changed = true
+        }
+      } else if (nextMeta.pauseReasonKey !== undefined) {
+        delete nextMeta.pauseReasonKey
+        changed = true
+      }
+      if (nextMeta.dispatchAfterStop !== undefined) {
+        delete nextMeta.dispatchAfterStop
+        changed = true
+      }
+      if (nextMeta.dispatchAfterStopContent !== undefined) {
+        delete nextMeta.dispatchAfterStopContent
+        changed = true
+      }
+      if (nextMeta.manualResumePermit !== undefined) {
+        delete nextMeta.manualResumePermit
+        changed = true
+      }
+      const updatedMetadataJson = changed ? JSON.stringify(nextMeta) : undefined
       repo.database
         .update(collaborationInputs)
         .set({
@@ -534,6 +702,129 @@ export function pauseConversationQueue(
         .where(eq(collaborationInputs.id, row.id))
         .run()
     }
+    advanceQueue(repo, sessionId, reason.slice(0, 512))
+    return repo.createPatch(sessionId)
+  })
+}
+
+export function armQueuedDispatchAfterStop(
+  repo: ConversationRepositoryHost,
+  input: ConversationQueueActionInput,
+  target: BackgroundStopTarget,
+): { readonly patch: ConversationPatch; readonly newlyArmedRevision?: number | undefined } {
+  return repo.database.transaction(() => {
+    assertSessionAvailable(repo.database, input.sessionId)
+    const session = repo.database
+      .select()
+      .from(sessions)
+      .where(eq(sessions.id, input.sessionId))
+      .get()
+    const row = repo.receivedCollaborationInput(input.sessionId)
+    if (!session || !row || row.id !== input.inputId) {
+      throw new RunOperationConflictError('This queued message is no longer available.')
+    }
+    const existingMeta = storedReceivedMetadata(row.metadataJson)
+    const contentBoundMatches =
+      existingMeta.dispatchAfterStopContent !== undefined &&
+      existingMeta.dispatchAfterStopContent.inputId === row.inputId &&
+      existingMeta.dispatchAfterStopContent.digest === row.digest &&
+      (session.queueRevision === input.expectedRevision ||
+        existingMeta.dispatchAfterStopContent.armedFromRevision === input.expectedRevision)
+    if (
+      existingMeta.dispatchAfterStop &&
+      isDeepStrictEqual(existingMeta.dispatchAfterStop, target) &&
+      row.queueState === 'queued' &&
+      contentBoundMatches
+    ) {
+      return { patch: repo.createPatch(input.sessionId), newlyArmedRevision: undefined }
+    }
+    if (session.queueRevision !== input.expectedRevision) {
+      throw new RunOperationConflictError('The queue changed. Refresh and try again.')
+    }
+    if (['dispatching', 'unknown'].includes(row.queueState)) {
+      throw new RunOperationConflictError(
+        'Delivery may have started. Resolve the original delivery before changing this message.',
+      )
+    }
+    const {
+      pauseReasonCode: _clearedCode,
+      pauseReasonKey: _clearedKey,
+      disabledByQueueToggle: _clearedDisable,
+      ...restMeta
+    } = existingMeta
+    const newlyArmedRevision = session.queueRevision + 1
+    const nextMetaJson = JSON.stringify({
+      ...restMeta,
+      allowBackgroundWait: true,
+      stopDependency: target,
+      stopDependencyContent: {
+        inputId: row.inputId,
+        digest: row.digest,
+      },
+      dispatchAfterStop: target,
+      dispatchAfterStopContent: {
+        inputId: row.inputId,
+        digest: row.digest,
+        queueRevision: newlyArmedRevision,
+        armedFromRevision: input.expectedRevision,
+      },
+    })
+    repo.database
+      .update(collaborationInputs)
+      .set({
+        state: 'accepted',
+        queueState: 'queued',
+        queueReason: null,
+        metadataJson: nextMetaJson,
+        deadline: new Date(Date.now() + 10 * 60_000).toISOString(),
+      })
+      .where(eq(collaborationInputs.id, row.id))
+      .run()
+    advanceQueue(repo, input.sessionId, null)
+    return { patch: repo.createPatch(input.sessionId), newlyArmedRevision }
+  })
+}
+
+export function revokeQueuedDispatchAfterStop(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  targetRunId: string,
+  reason: string,
+  reasonKey?: string,
+  expectedArmedRevision?: number,
+): ConversationPatch | undefined {
+  return repo.database.transaction(() => {
+    const row = repo.receivedCollaborationInput(sessionId)
+    if (!row) return undefined
+    const existingMeta = storedReceivedMetadata(row.metadataJson)
+    if (existingMeta.dispatchAfterStop?.runId !== targetRunId) return undefined
+    if (
+      expectedArmedRevision !== undefined &&
+      existingMeta.dispatchAfterStopContent?.queueRevision !== expectedArmedRevision
+    ) {
+      return undefined
+    }
+    if (['dispatching', 'unknown'].includes(row.queueState)) return undefined
+    const {
+      allowBackgroundWait: _revokedWait,
+      manualResumePermit: _revokedManualResume,
+      dispatchAfterStop: _revoked,
+      dispatchAfterStopContent: _revokedContent,
+      ...restMeta
+    } = existingMeta
+    const nextMetaJson = JSON.stringify({
+      ...restMeta,
+      ...(reasonKey ? { pauseReasonKey: reasonKey } : {}),
+    })
+    repo.database
+      .update(collaborationInputs)
+      .set({
+        queueState: 'paused',
+        queueReason: reason.slice(0, 512),
+        metadataJson: nextMetaJson,
+      })
+      .where(eq(collaborationInputs.id, row.id))
+      .run()
     advanceQueue(repo, sessionId, reason.slice(0, 512))
     return repo.createPatch(sessionId)
   })
@@ -552,20 +843,21 @@ export function removeQueuedConversationMessage(
       .from(conversationInputBatches)
       .where(eq(conversationInputBatches.clientMessageId, input.inputId))
       .get()
-    if (check.delivery?.rebuildId) {
-      const { run, operationId, rebuildId } = check.delivery
+    if (check.delivery?.canReleaseSlot) {
+      const { run, operationId } = check.delivery
       repo.database
         .update(conversationQueueOperations)
         .set({ targetRunId: run.id, bindingGeneration: run.bindingGeneration })
         .where(eq(conversationQueueOperations.id, input.operationId))
         .run()
+      // Explicitly release ONLY the queue slot without withdrawing possibly-delivered input facts.
       repo.nativeFact(run.id, 'conversation.queue_item_removed', {
         operationId: input.operationId,
         inputId: input.inputId,
         steerOperationId: operationId,
         bindingGeneration: run.bindingGeneration,
-        rebuildId,
         deliveryUnconfirmed: true,
+        slotReleasedOnly: true,
       })
     } else if (batch) repo.withdrawInputBatch(batch.id)
     repo.database
@@ -1269,8 +1561,26 @@ export function markQueuedSteerAccepted(
       throw new RunOperationConflictError(
         'The accepted input no longer matches the original execution. Its intent remains saved.',
       )
-    if (run.controlDisposition === 'abandoned') {
-      // Native acknowledgement is an archival fact, never authority over a replacement binding.
+    const isHistoricalRemoved =
+      row.queueState === 'removed' &&
+      Boolean(
+        repo.database
+          .select({ id: conversationQueueOperations.id })
+          .from(conversationQueueOperations)
+          .where(
+            and(
+              eq(conversationQueueOperations.sessionId, op.sessionId),
+              eq(conversationQueueOperations.inputId, row.id),
+              eq(conversationQueueOperations.kind, 'remove'),
+              eq(conversationQueueOperations.targetRunId, run.id),
+            ),
+          )
+          .limit(1)
+          .get(),
+      )
+    if (run.controlDisposition === 'abandoned' || isHistoricalRemoved) {
+      // Native acknowledgement is an archival fact, never authority over a replacement binding
+      // or an explicitly released queue slot.
       repo.database
         .update(conversationQueueOperations)
         .set({ state: 'accepted', updatedAt: new Date().toISOString() })

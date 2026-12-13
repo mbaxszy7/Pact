@@ -27,15 +27,19 @@ import {
   agentEventJournal,
   agentRuns,
   collaborationInputs,
+  nativeAgentContexts,
   roleDelegations,
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
   workflowTurns,
 } from '../schema/index.js'
+import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
+import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import {
   mergeDelegationRepoModifiedPathsTx,
   mergeStoredRepoModifiedEvidence,
@@ -792,6 +796,14 @@ export function beginDelegatedSpecialistRun(
       }
     }
     if (input.authorization.mode === 'auto') {
+      if (
+        delegation.turnWriteAccess === 'write' &&
+        hasUnsettledPersistentBindingWork(host, delegation.sessionId, delegation.targetRoleId)
+      ) {
+        throw new RunOperationConflictError(
+          'Wait for target role background work to settle before automatic write delegation.',
+        )
+      }
       const requiredApprovalKind = evaluateRequiredApprovalKindTx(
         transaction,
         session,
@@ -859,11 +871,63 @@ export function beginDelegatedSpecialistRun(
         : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
             delegated: true,
           })
-    const bindingGeneration =
+    const existingTargetContext =
       rolePersistence === 'ephemeral_cold'
-        ? 1
-        : (host.nativeContext(delegation.sessionId, activeRole.agentId, activeRole.id)
-            ?.bindingGeneration ?? 1)
+        ? undefined
+        : host.nativeContext(delegation.sessionId, activeRole.agentId, activeRole.id)
+    let bindingGeneration =
+      rolePersistence === 'ephemeral_cold' ? 1 : (existingTargetContext?.bindingGeneration ?? 1)
+    if (rolePersistence === 'persistent') {
+      supersedeUnconfirmedNativeRebuildsTx(transaction, delegation.sessionId, activeRole.id, now)
+    }
+    if (rolePersistence === 'persistent' && existingTargetContext) {
+      if (existingTargetContext.state === 'missing') {
+        const nextGen =
+          existingTargetContext.nativeSessionId !== undefined
+            ? bindingGeneration + 1
+            : bindingGeneration
+        bindingGeneration = nextGen
+        transaction
+          .update(nativeAgentContexts)
+          .set(
+            buildResetRoleNativeContextValues(activeRole.agentId, nextGen, now, {
+              state: 'superseded',
+            }),
+          )
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, delegation.sessionId),
+              eq(nativeAgentContexts.roleId, activeRole.id),
+            ),
+          )
+          .run()
+      } else if (
+        existingTargetContext.continuationState === 'recovery_required' ||
+        existingTargetContext.recoveryFailureKind !== undefined ||
+        existingTargetContext.recoveryReason !== undefined ||
+        existingTargetContext.recoveryAction !== undefined
+      ) {
+        transaction
+          .update(nativeAgentContexts)
+          .set({
+            ...(existingTargetContext.continuationState === 'recovery_required'
+              ? { continuationState: 'ready' as const }
+              : {}),
+            recoveryFailureKind: null,
+            recoveryFailureMessage: null,
+            recoveryReason: null,
+            recoveryAction: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(nativeAgentContexts.sessionId, delegation.sessionId),
+              eq(nativeAgentContexts.roleId, activeRole.id),
+            ),
+          )
+          .run()
+      }
+    }
 
     transaction
       .insert(agentRuns)

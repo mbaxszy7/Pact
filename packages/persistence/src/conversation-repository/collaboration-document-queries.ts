@@ -526,7 +526,23 @@ export function collaborationPromptState(
     .from(workflowTurns)
     .where(eq(workflowTurns.runId, task.runId))
     .get()
-  return turn ? decodedCollaboration(repo, turn.state) : storedCollaboration(repo, task)
+  if (turn) {
+    const snapshot = decodedCollaboration(repo, turn.state)
+    if (
+      snapshot.revision === task.revision &&
+      snapshot.latestUserMessageId === task.latestUserMessageId &&
+      snapshot.taskMessageId === task.taskMessageId
+    ) {
+      return snapshot
+    }
+    return collaborationTaskSchema.parse({
+      ...task,
+      ...(task.task.length > 1024 && !task.taskDocument && snapshot.taskDocument
+        ? { task: '', taskDocument: snapshot.taskDocument }
+        : {}),
+    })
+  }
+  return storedCollaboration(repo, task)
 }
 
 export function assertWorkflowDispatch(repo: ConversationRepositoryHost, runId: string): void {

@@ -46,6 +46,7 @@ import {
   type TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 
+import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
@@ -54,6 +55,7 @@ import {
   agentEventJournal,
   agentRuns,
   anchoredComments,
+  collaborationActionReceipts,
   conversationInputBatches,
   conversationInputBatchMembers,
   conversationMessages,
@@ -63,10 +65,12 @@ import {
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
+  workflowTurns,
 } from '../schema/index.js'
 import { deleteMessageSearchDocTx, syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { isRetiredAgentRecoverySettled } from '../session-issues.js'
 import { SessionRepository } from '../session-repository.js'
+import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import {
   allocateSessionMessageSequence,
   preserveMessagesBeforeCutoffMutation,
@@ -226,6 +230,33 @@ export function pendingNativeRebuild(
     .limit(1)
     .get()
   return row ? nativeRebuildOperation(repo, row.id) : undefined
+}
+
+/**
+ * Transitions legacy pre-upgrade `unconfirmed` rebuild candidates for a role to `superseded`
+ * when a fresh persistent Run is admitted, releasing execution control ownership while preserving
+ * `nativeWorkState`, candidate identity, and audit rows for destructive Archive/Delete/Undo guards.
+ */
+export function supersedeUnconfirmedNativeRebuildsTx(
+  transaction: PactDrizzleDatabase,
+  sessionId: string,
+  roleId: string,
+  now: string,
+): void {
+  transaction
+    .update(nativeRebuildOperations)
+    .set({
+      stage: 'superseded',
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(nativeRebuildOperations.sessionId, sessionId),
+        eq(nativeRebuildOperations.roleId, roleId),
+        eq(nativeRebuildOperations.stage, 'unconfirmed'),
+      ),
+    )
+    .run()
 }
 
 export function lastNativeRebuild(
@@ -587,9 +618,74 @@ function freezeReturnedInput(repo: ConversationRepositoryHost, run: AgentRun): s
     !message ||
     message.role !== 'user' ||
     message.content === null ||
+    message.originCrossSessionJson !== null ||
+    message.originSideChatJson !== null ||
+    message.sourceMessageId !== null ||
     !returnedInputWasNotSubmitted(repo, run)
   )
     return null
+  // Workflow action control prompts and automatic workflow handoffs (including automatic
+  // plan revisions after changes_requested) must stay on their native workflow retry/authority
+  // paths rather than returning as Composer drafts.
+  const actionReceipt = repo.database
+    .select({ id: collaborationActionReceipts.id })
+    .from(collaborationActionReceipts)
+    .where(eq(collaborationActionReceipts.boundRunId, run.id))
+    .limit(1)
+    .get()
+  if (actionReceipt) return null
+  if (
+    run.collaboration?.stage &&
+    ['plan_review', 'implement', 'code_review', 'repair', 'respond'].includes(
+      run.collaboration.stage,
+    )
+  ) {
+    return null
+  }
+  const userMessageOrigin = repo.database.get<{ hasReplyDecision: number; hasAskOnly: number }>(sql`
+    SELECT
+      (json_extract(payload, '$.replyToDecision') IS NOT NULL) AS hasReplyDecision,
+      (json_extract(payload, '$.askOnly') = 1) AS hasAskOnly
+    FROM agent_event_journal
+    WHERE run_id = ${run.id} AND event_type = 'user.message'
+    LIMIT 1
+  `)
+  if (userMessageOrigin?.hasReplyDecision || userMessageOrigin?.hasAskOnly) {
+    return null
+  }
+  const workflowTurn = repo.database
+    .select({
+      stage: workflowTurns.stage,
+      taskMessageId: sql<
+        string | null
+      >`json_extract(${workflowTurns.stateJson}, '$.taskMessageId')`,
+      hasUserAuthority: sql<number>`json_extract(${workflowTurns.authorizationJson}, '$.userAuthority') IS NOT NULL`,
+      replyIntentKind: sql<
+        string | null
+      >`json_extract(${workflowTurns.authorizationJson}, '$.replyIntentBasis.kind')`,
+    })
+    .from(workflowTurns)
+    .where(eq(workflowTurns.runId, run.id))
+    .limit(1)
+    .get()
+  if (workflowTurn) {
+    if (
+      ['plan_review', 'implement', 'code_review', 'repair', 'respond'].includes(
+        workflowTurn.stage,
+      ) ||
+      workflowTurn.replyIntentKind === 'ask_only'
+    ) {
+      return null
+    }
+    const isAutoWorkflowHandoff =
+      workflowTurn.taskMessageId !== message.id &&
+      !workflowTurn.hasUserAuthority &&
+      workflowTurn.stage !== 'reply' &&
+      workflowTurn.stage !== 'collaborate'
+    if (isAutoWorkflowHandoff) {
+      return null
+    }
+  }
   const later = repo.database
     .select({ id: conversationMessages.id })
     .from(conversationMessages)
@@ -723,10 +819,10 @@ export function rebuildInputRecovery(
   return {
     operationId: row.id,
     agentId: row.agentId,
+    ...(row.roleId ? { roleId: row.roleId } : {}),
     messageId: record.messageId,
     bindingGeneration:
-      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration ??
-      row.generation + 1,
+      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration ?? row.generation,
     route: record.route,
     state: record.state === 'pending' ? 'pending' : 'installed',
     commentIds: [],
@@ -751,6 +847,7 @@ export function verifyReturnedInput(
     stage: (typeof nativeRebuildOperations.$inferSelect)['stage']
     agentId: RuntimeAgentId
     roleId: string
+    oldGeneration: number
     returnedInputJson: string | null
   }
   record: RebuildReturnedInputRecord
@@ -764,6 +861,7 @@ export function verifyReturnedInput(
       stage: nativeRebuildOperations.stage,
       agentId: nativeRebuildOperations.agentId,
       roleId: nativeRebuildOperations.roleId,
+      oldGeneration: nativeRebuildOperations.oldGeneration,
       returnedInputJson: nativeRebuildOperations.returnedInputJson,
     })
     .from(nativeRebuildOperations)
@@ -993,10 +1091,10 @@ export function claimReturnedInput(
   let installed = false
   repo.database.transaction(() => {
     const { row, record, batch } = verifyReturnedInput(repo, operationId, sessionId)
-    if (
-      expectedGeneration !==
-      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration
-    )
+    const expectedEffectiveGeneration =
+      nativeContext(repo, sessionId, row.agentId, row.roleId)?.bindingGeneration ??
+      row.oldGeneration
+    if (expectedGeneration !== expectedEffectiveGeneration)
       throw new RunOperationConflictError('Input recovery generation changed.')
     const session = repo.database.select().from(sessions).where(eq(sessions.id, sessionId)).get()!
     if (session.commentsRevision !== expectedCommentsRevision)
@@ -1005,7 +1103,10 @@ export function claimReturnedInput(
       throw new RunOperationConflictError(
         'Keep your current Comment drafts before restoring this input.',
       )
-    if (record.state === 'installed') return
+    if (record.state === 'installed') {
+      repo.withdrawInputBatch(batch.id)
+      return
+    }
     let position =
       (repo.database
         .select({ value: max(anchoredComments.position) })
@@ -1048,16 +1149,7 @@ export function claimReturnedInput(
           .run()
       cursor = page.at(-1)!.member.ordinal
     }
-    repo.database
-      .update(conversationInputBatchMembers)
-      .set({ state: 'withdrawn', updatedAt: new Date().toISOString() })
-      .where(eq(conversationInputBatchMembers.batchId, batch.id))
-      .run()
-    repo.database
-      .update(conversationInputBatches)
-      .set({ bodyState: 'withdrawn', state: 'closed', closedAt: new Date().toISOString() })
-      .where(eq(conversationInputBatches.id, batch.id))
-      .run()
+    repo.withdrawInputBatch(batch.id)
     record.state = 'installed'
     repo.database
       .update(nativeRebuildOperations)
@@ -1454,18 +1546,7 @@ export function completeNativeRebuild(
             )
           )
             return null
-          returnedMessageId = returned.messageId
-          preserveMessagesBeforeCutoffMutation(repo.database, [returned.messageId])
-          repo.database
-            .update(conversationMessages)
-            .set({ isVisible: false })
-            .where(eq(conversationMessages.id, returned.messageId))
-            .run()
-          deleteMessageSearchDocTx(repo.database, returned.messageId)
-          nativeFact(repo, returned.runId, 'native.input_return_prepared', {
-            operationId: id,
-            messageId: returned.messageId,
-          })
+          returnedMessageId = hideAndWithdrawReturnedInputTx(repo, repo.database, id, returned)
           return JSON.stringify({ ...returned, state: 'pending' })
         })(),
         updatedAt: now,
@@ -1504,8 +1585,7 @@ export function completeNativeRebuild(
       createdAt: now,
     })
     const queued = repo.receivedCollaborationInput(row.sessionId)
-    if (queued && repo.queuedSteerDelivery(queued)?.rebuildId === id)
-      repo.advanceQueue(row.sessionId)
+    if (queued && repo.queuedSteerDelivery(queued)?.canReleaseSlot) repo.advanceQueue(row.sessionId)
   })
   const latestRunAfterRebuild = latestAgentRun(
     repo,
@@ -1732,9 +1812,17 @@ export function nativeContexts(
 export function nativeRecoveryBlocksInput(
   repo: ConversationRepositoryHost,
   sessionId: string,
-  options?: { readonly ignoreFanoutBatchId?: string | null | undefined },
+  options?: {
+    readonly ignoreFanoutBatchId?: string | null | undefined
+    readonly allowUnconfirmedHistory?: boolean | undefined
+    readonly allowLiveBackgroundQueue?: boolean | undefined
+    readonly allowPassiveRecovery?: boolean | undefined
+  },
 ): boolean {
   if (forkFacts.forkBlocksInput(repo.database, sessionId)) return true
+  const allowUnconfirmedHistory = options?.allowUnconfirmedHistory === true
+  const allowPassiveRecovery = allowUnconfirmedHistory || options?.allowPassiveRecovery === true
+  const allowLiveBackgroundQueue = options?.allowLiveBackgroundQueue === true
   const activeRoleRows = repo.database
     .select({ id: sessionRoles.id })
     .from(sessionRoles)
@@ -1744,6 +1832,7 @@ export function nativeRecoveryBlocksInput(
   const contexts = repo.database
     .select({
       roleId: nativeAgentContexts.roleId,
+      state: nativeAgentContexts.state,
       continuationState: nativeAgentContexts.continuationState,
       recoveryAction: nativeAgentContexts.recoveryAction,
       recoveryFailureKind: nativeAgentContexts.recoveryFailureKind,
@@ -1754,15 +1843,70 @@ export function nativeRecoveryBlocksInput(
     .all()
   for (const ctx of contexts) {
     if (activeRoleIds.has(ctx.roleId)) {
-      if (['recovery_required', 'checking', 'rebuilding'].includes(ctx.continuationState)) {
+      if (ctx.continuationState === 'checking' || ctx.continuationState === 'rebuilding') {
         return true
       }
+      if (ctx.continuationState === 'recovery_required') {
+        if (!allowPassiveRecovery) return true
+      }
+      continue
+    }
+    const hasPendingPermission =
+      ctx.permissionRequestsJson !== null && ctx.permissionRequestsJson !== '[]'
+    if (allowUnconfirmedHistory) {
+      if (
+        ctx.continuationState === 'checking' ||
+        ctx.continuationState === 'rebuilding' ||
+        ctx.continuationState === 'responding' ||
+        ctx.continuationState === 'waiting_user' ||
+        hasPendingPermission
+      ) {
+        return true
+      }
+      const hasLiveRetiredRebuild = Boolean(
+        repo.database
+          .select({ id: nativeRebuildOperations.id })
+          .from(nativeRebuildOperations)
+          .where(
+            and(
+              eq(nativeRebuildOperations.sessionId, sessionId),
+              eq(nativeRebuildOperations.roleId, ctx.roleId),
+              or(
+                inArray(nativeRebuildOperations.stage, ['preparing', 'creating', 'seeding']),
+                eq(nativeRebuildOperations.nativeWorkState, 'pending'),
+              ),
+            ),
+          )
+          .limit(1)
+          .get(),
+      )
+      if (hasLiveRetiredRebuild) return true
+      const hasLiveRetiredRun = Boolean(
+        repo.database
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.sessionId, sessionId),
+              eq(agentRuns.roleId, ctx.roleId),
+              isNull(agentRuns.forkSourceRunId),
+              or(
+                and(
+                  inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+                  ne(agentRuns.controlDisposition, 'abandoned'),
+                ),
+                eq(agentRuns.nativeEffectsState, 'pending'),
+              ),
+            ),
+          )
+          .limit(1)
+          .get(),
+      )
+      if (hasLiveRetiredRun) return true
       continue
     }
     const retiredGate = SessionRepository.replacementGateQueries(sessionId, [ctx.roleId])
       .retired[0]!
-    const hasPendingPermission =
-      ctx.permissionRequestsJson !== null && ctx.permissionRequestsJson !== '[]'
     const hasPendingRebuild = Boolean(
       repo.database.get(retiredGate.pendingRebuildStage) ||
       repo.database.get(retiredGate.pendingRebuildWork),
@@ -1780,6 +1924,13 @@ export function nativeRecoveryBlocksInput(
     ) {
       return true
     }
+  }
+  if (allowUnconfirmedHistory) {
+    if (allowLiveBackgroundQueue) return false
+    return (
+      unsettledColdNativeRun(repo, sessionId, undefined, options?.ignoreFanoutBatchId, false) !==
+      undefined
+    )
   }
   return (
     unacknowledgedNativeRun(repo, sessionId) !== undefined ||
@@ -1846,6 +1997,194 @@ export function markNativeContextsMissing(
   return repo.createPatch(sessionId, {
     messages: retired ? [repo.messageChange(retired, 'metadata')] : [],
   })
+}
+
+export function invalidateMissingNativeContext(
+  repo: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly agentId: RuntimeAgentId
+    readonly roleId?: string | undefined
+    readonly expectedGeneration: number
+    readonly expectedNativeSessionId: string
+    readonly failedRunId?: string | undefined
+    readonly reason?: string | undefined
+  },
+): ConversationPatch {
+  const now = new Date().toISOString()
+  let retired: string | undefined
+  let returnedMessageId: string | undefined
+  nativeMetadataTransaction(repo, input.sessionId, (transaction) => {
+    const targetRoleId =
+      resolvePersistentRoleId(transaction, input.sessionId, input.agentId, input.roleId) ??
+      input.roleId ??
+      LEAD_ROLE_ID
+    const existing = transaction
+      .select({
+        agentId: nativeAgentContexts.agentId,
+        nativeSessionId: nativeAgentContexts.nativeSessionId,
+        bindingGeneration: nativeAgentContexts.bindingGeneration,
+      })
+      .from(nativeAgentContexts)
+      .where(
+        and(
+          eq(nativeAgentContexts.sessionId, input.sessionId),
+          eq(nativeAgentContexts.roleId, targetRoleId),
+        ),
+      )
+      .get()
+    if (
+      !existing ||
+      existing.agentId !== input.agentId ||
+      existing.bindingGeneration !== input.expectedGeneration ||
+      existing.nativeSessionId !== input.expectedNativeSessionId
+    ) {
+      return
+    }
+    retired = repo.retirePendingRoute(input.sessionId, 'native_session_missing')
+    const failedRun = input.failedRunId ? repo.findRun(input.failedRunId) : undefined
+    const frozenJson =
+      failedRun &&
+      failedRun.sessionId === input.sessionId &&
+      failedRun.agentId === input.agentId &&
+      (failedRun.roleId ?? LEAD_ROLE_ID) === targetRoleId &&
+      failedRun.bindingGeneration === input.expectedGeneration &&
+      (failedRun.nativeSessionId == null ||
+        failedRun.nativeSessionId === input.expectedNativeSessionId)
+        ? freezeReturnedInput(repo, failedRun)
+        : null
+    const frozenRecord = parseReturnedInput(repo, frozenJson)
+    transaction
+      .update(nativeAgentContexts)
+      .set(
+        buildResetRoleNativeContextValues(input.agentId, existing.bindingGeneration + 1, now, {
+          state: 'missing',
+          recoveryReason: 'context_carryover_pending',
+          recoveryFailureKind: 'context_resume_failed',
+          recoveryFailureMessage: truncateUtf16Safe(
+            input.reason ?? 'The saved Native Session is unavailable.',
+            2048,
+          ),
+        }),
+      )
+      .where(
+        and(
+          eq(nativeAgentContexts.sessionId, input.sessionId),
+          eq(nativeAgentContexts.roleId, targetRoleId),
+          eq(nativeAgentContexts.bindingGeneration, input.expectedGeneration),
+        ),
+      )
+      .run()
+    if (frozenRecord && failedRun) {
+      returnedMessageId = persistReturnedInputReceiptTx(repo, transaction, {
+        sessionId: input.sessionId,
+        roleId: targetRoleId,
+        agentId: input.agentId,
+        oldGeneration: input.expectedGeneration,
+        oldNativeSessionId: input.expectedNativeSessionId,
+        run: failedRun,
+        frozenRecord,
+        now,
+      })
+    }
+    transaction
+      .update(sessions)
+      .set({ updatedAt: now })
+      .where(eq(sessions.id, input.sessionId))
+      .run()
+  })
+  return repo.createPatch(input.sessionId, {
+    ...(retired ? { messages: [repo.messageChange(retired, 'metadata')] } : {}),
+    ...(returnedMessageId ? { removedMessageIds: [returnedMessageId] } : {}),
+  })
+}
+
+export function returnUnsentRunInput(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  runId: string,
+): ConversationPatch | undefined {
+  const now = new Date().toISOString()
+  let returnedMessageId: string | undefined
+  nativeMetadataTransaction(repo, sessionId, (transaction) => {
+    const run = repo.findRun(runId)
+    if (!run || run.sessionId !== sessionId) return
+    const frozenJson = freezeReturnedInput(repo, run)
+    const frozenRecord = parseReturnedInput(repo, frozenJson)
+    if (!frozenRecord) return
+    returnedMessageId = persistReturnedInputReceiptTx(repo, transaction, {
+      sessionId,
+      roleId: run.roleId ?? LEAD_ROLE_ID,
+      agentId: run.agentId,
+      oldGeneration: run.bindingGeneration ?? 1,
+      oldNativeSessionId: run.nativeSessionId ?? null,
+      run,
+      frozenRecord,
+      now,
+    })
+    transaction.update(sessions).set({ updatedAt: now }).where(eq(sessions.id, sessionId)).run()
+  })
+  if (!returnedMessageId) return undefined
+  return repo.createPatch(sessionId, {
+    removedMessageIds: [returnedMessageId],
+  })
+}
+
+function hideAndWithdrawReturnedInputTx(
+  repo: ConversationRepositoryHost,
+  transaction: PactDrizzleDatabase,
+  operationId: string,
+  record: RebuildReturnedInputRecord,
+): string {
+  preserveMessagesBeforeCutoffMutation(transaction, [record.messageId])
+  transaction
+    .update(conversationMessages)
+    .set({ isVisible: false })
+    .where(eq(conversationMessages.id, record.messageId))
+    .run()
+  deleteMessageSearchDocTx(transaction, record.messageId)
+  if (record.inputBatchRef?.id) repo.withdrawInputBatch(record.inputBatchRef.id)
+  nativeFact(repo, record.runId, 'native.input_return_prepared', {
+    operationId,
+    messageId: record.messageId,
+  })
+  return record.messageId
+}
+
+function persistReturnedInputReceiptTx(
+  repo: ConversationRepositoryHost,
+  transaction: PactDrizzleDatabase,
+  input: {
+    sessionId: string
+    roleId: string
+    agentId: RuntimeAgentId
+    oldGeneration: number
+    oldNativeSessionId: string | null
+    run: AgentRun
+    frozenRecord: RebuildReturnedInputRecord
+    now: string
+  },
+): string {
+  const receiptId = randomUUID()
+  transaction
+    .insert(nativeRebuildOperations)
+    .values({
+      id: receiptId,
+      sessionId: input.sessionId,
+      roleId: input.roleId,
+      agentId: input.agentId,
+      oldGeneration: input.oldGeneration,
+      oldNativeSessionId: input.oldNativeSessionId,
+      oldRunId: input.run.id,
+      returnedInputJson: JSON.stringify({ ...input.frozenRecord, state: 'pending' }),
+      abandon: false,
+      stage: 'completed',
+      nativeWorkState: 'settled',
+      createdAt: input.now,
+      updatedAt: input.now,
+    })
+    .run()
+  return hideAndWithdrawReturnedInputTx(repo, transaction, receiptId, input.frozenRecord)
 }
 
 function formatRebuildTerminalAttachmentsSuffix(

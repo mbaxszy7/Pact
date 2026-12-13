@@ -330,8 +330,7 @@ export interface ComposerIslandProps {
   planPanelExpanded: boolean
   nativePresentationSuspended: boolean
   visibleSessionIssues?: ConversationViewProjection['sessionIssues']
-  queuedBackgroundAgent?: RuntimeAgentId | undefined
-  stoppingBackgroundAgent?: RuntimeAgentId | undefined
+  stoppingBackgroundRunId?: string | undefined
   stoppingBackgroundInQueue: boolean
   waitingBackgroundIssue?:
     | NonNullable<ConversationViewProjection['sessionIssues']>['agents'][number]
@@ -416,8 +415,10 @@ export interface ComposerIslandProps {
   sessionSettingsSaving?: boolean | undefined
   queueDockRef: React.RefObject<HTMLDivElement | null>
   composerRef: React.RefObject<ComposerEditorHandle | null>
-  onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
-  onCheckNativeContext: ConversationFlow['checkNativeContext']
+  onStopBackground?:
+    | ((target: import('@pact/contracts').BackgroundStopTarget) => Promise<boolean>)
+    | undefined
+  onOpenSetup?: (() => void) | undefined
   onReturnQueueMessageToComposer: (restore: boolean) => Promise<boolean>
   onRespondNativeInput: (input: NativeInputRespond) => Promise<boolean>
   onNativeInputDraftChange: ConversationFlow['setNativeInputDraft']
@@ -519,8 +520,7 @@ export function ComposerIsland({
   planPanelExpanded,
   nativePresentationSuspended,
   visibleSessionIssues,
-  queuedBackgroundAgent,
-  stoppingBackgroundAgent,
+  stoppingBackgroundRunId,
   stoppingBackgroundInQueue,
   waitingBackgroundIssue,
   activeRun,
@@ -596,8 +596,8 @@ export function ComposerIsland({
   sessionSettingsSaving,
   queueDockRef,
   composerRef,
-  onRebuildNativeContext,
-  onCheckNativeContext,
+  onStopBackground,
+  onOpenSetup,
   onReturnQueueMessageToComposer,
   onRespondNativeInput,
   onNativeInputDraftChange,
@@ -907,30 +907,9 @@ export function ComposerIsland({
           <SessionWarningCard
             value={visibleSessionIssues}
             enabled={agentActionsEnabled}
-            queuedBackgroundAgent={queuedBackgroundAgent}
-            stoppingAgent={stoppingBackgroundAgent}
-            onRetry={(issue) =>
-              issue.action === 'inspect_rebuild'
-                ? onRebuildNativeContext(issue.agentId, {
-                    intent: 'inspect',
-                    clientOperationId: issue.rebuildId,
-                    expectedGeneration: issue.generation,
-                  })
-                : onCheckNativeContext(issue.agentId, issue.runId)
-            }
-            onRebuild={(issue, operationId) =>
-              onRebuildNativeContext(issue.agentId, {
-                intent: 'create',
-                clientOperationId: operationId,
-                expectedGeneration: issue.generation,
-                ...(issue.nativeSessionId
-                  ? { expectedNativeSessionId: issue.nativeSessionId }
-                  : {}),
-                expectedRunId: issue.runId ?? null,
-                expectedRebuildId: issue.rebuildId ?? null,
-                abandon: issue.abandon,
-              })
-            }
+            stoppingBackgroundRunId={stoppingBackgroundRunId}
+            onStopBackground={onStopBackground}
+            onOpenSetup={onOpenSetup}
           />
         ) : null}
 
@@ -970,11 +949,6 @@ export function ComposerIsland({
               onEdit={inputTakeover ? undefined : () => onReturnQueueMessageToComposer(false)}
               onResume={queueActions.resume}
               onSetEnabled={queueActions.setEnabled}
-              onCheckStatus={
-                queuedInput?.state === 'unknown' && queuedInput.delivery
-                  ? queueActions.checkStatus
-                  : undefined
-              }
             />
           ) : null}
 
@@ -2172,94 +2146,152 @@ export function ComposerIsland({
                         )}
                       </button>
                     ) : null}
-                    {showSend ? (
-                      <button
-                        className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
-                          reviewRepairSelection && !isMainRoute
-                            ? 'inline-flex h-9 items-center gap-1.5 px-3 text-caption font-medium'
-                            : 'grid size-9 place-items-center'
-                        }`}
-                        type="button"
-                        aria-label={
-                          isMainRoute
-                            ? t('conversation.composer.send_to_main')
-                            : reviewRepairSelection
-                              ? t('conversation.composer.send_repair_with', {
-                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
-                                  role: resolveSessionRoleLabel(
-                                    session.settings,
-                                    { agentId: reviewRepairSelection.repairActor },
-                                    { t },
-                                  ),
-                                })
-                              : t('conversation.composer.send_message')
-                        }
-                        title={
-                          isMainRoute
-                            ? t('conversation.composer.send_to_main')
-                            : reviewRepairSelection
-                              ? t('conversation.composer.send_repair_with', {
-                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
-                                  role: resolveSessionRoleLabel(
-                                    session.settings,
-                                    { agentId: reviewRepairSelection.repairActor },
-                                    { t },
-                                  ),
-                                })
-                              : t('conversation.composer.send_message')
-                        }
-                        disabled={
-                          worktreeMissing ||
-                          switchingWorkspace ||
-                          recreatingWorktree ||
-                          fixSubmitting ||
-                          (reviewRepairSelection && !isMainRoute
-                            ? disabled || hasReplacement || responseInProgress
-                            : isBtwReady
-                              ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
-                              : isMainRoute
-                                ? mainSyncComposerBlocked || !onSyncToMain
-                                : disabled ||
-                                  !hasDraft ||
-                                  hasReplacement ||
-                                  (responseInProgress && !queueEnabled && !hasUnfinishedTask))
-                        }
-                        onClick={() => void onSubmit()}
-                      >
-                        {isMainRoute ? (
-                          <span
-                            key="send-main"
-                            className="pact-send-icon inline-flex items-center justify-center"
-                          >
-                            <CornerUpLeft aria-hidden="true" className="size-4" strokeWidth={1.9} />
-                          </span>
-                        ) : reviewRepairSelection ? (
-                          <>
-                            <span>
-                              {fixSubmitting
-                                ? t('conversation.composer.sending')
-                                : formatReviewRepairSendLabel(reviewRepairSelection, t)}
-                            </span>
-                            {fixSubmitting ? (
-                              <LoaderCircle
-                                aria-hidden="true"
-                                className="size-3.5 animate-spin"
-                                strokeWidth={2}
-                              />
-                            ) : (
-                              <ArrowUp aria-hidden="true" className="size-3.5" strokeWidth={2.1} />
-                            )}
-                          </>
-                        ) : (
-                          <span
-                            key="send-normal"
-                            className="pact-send-icon inline-flex items-center justify-center"
-                          >
-                            <ArrowUp aria-hidden="true" className="size-4" strokeWidth={1.9} />
-                          </span>
-                        )}
-                      </button>
-                    ) : null}
+                    {showSend
+                      ? (() => {
+                          const explicitMentionSlug =
+                            cleanBriefTargetRoleSlug ??
+                            /^[ \t]*@([a-z0-9][a-z0-9_-]*)(?=[ \t\r\n]|$)/iu
+                              .exec(composer)?.[1]
+                              ?.toLowerCase()
+                          const targetedRole = explicitMentionSlug
+                            ? session.settings.roles.find(
+                                (role) => !role.retiredAt && role.slug === explicitMentionSlug,
+                              )
+                            : undefined
+                          const targetRoleId = targetedRole ? targetedRole.id : LEAD_ROLE_ID
+                          const showSendAgainLabel = Boolean(
+                            !isMainRoute &&
+                            !reviewRepairSelection &&
+                            hasDraft &&
+                            visibleSessionIssues?.agents.some(
+                              (issue) =>
+                                issue.phase === 'notice' &&
+                                issue.titleKey ===
+                                  'conversation.notice.context_carryover_pending' &&
+                                (issue.roleId ?? LEAD_ROLE_ID) === targetRoleId,
+                            ),
+                          )
+                          return (
+                            <button
+                              className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
+                                (reviewRepairSelection && !isMainRoute) || showSendAgainLabel
+                                  ? 'inline-flex h-9 items-center gap-1.5 px-3 text-caption font-medium'
+                                  : 'grid size-9 place-items-center'
+                              }`}
+                              type="button"
+                              aria-label={
+                                isMainRoute
+                                  ? t('conversation.composer.send_to_main')
+                                  : reviewRepairSelection
+                                    ? t('conversation.composer.send_repair_with', {
+                                        action: formatReviewRepairSendLabel(
+                                          reviewRepairSelection,
+                                          t,
+                                        ),
+                                        role: resolveSessionRoleLabel(
+                                          session.settings,
+                                          { agentId: reviewRepairSelection.repairActor },
+                                          { t },
+                                        ),
+                                      })
+                                    : showSendAgainLabel
+                                      ? t('conversation.composer.send_again')
+                                      : t('conversation.composer.send_message')
+                              }
+                              title={
+                                isMainRoute
+                                  ? t('conversation.composer.send_to_main')
+                                  : reviewRepairSelection
+                                    ? t('conversation.composer.send_repair_with', {
+                                        action: formatReviewRepairSendLabel(
+                                          reviewRepairSelection,
+                                          t,
+                                        ),
+                                        role: resolveSessionRoleLabel(
+                                          session.settings,
+                                          { agentId: reviewRepairSelection.repairActor },
+                                          { t },
+                                        ),
+                                      })
+                                    : showSendAgainLabel
+                                      ? t('conversation.composer.send_again')
+                                      : t('conversation.composer.send_message')
+                              }
+                              disabled={
+                                worktreeMissing ||
+                                switchingWorkspace ||
+                                recreatingWorktree ||
+                                fixSubmitting ||
+                                (reviewRepairSelection && !isMainRoute
+                                  ? disabled || hasReplacement || responseInProgress
+                                  : isBtwReady
+                                    ? commonComposerBlocked || btwSubmitting || !onOpenBtwSideChat
+                                    : isMainRoute
+                                      ? mainSyncComposerBlocked || !onSyncToMain
+                                      : disabled ||
+                                        !hasDraft ||
+                                        hasReplacement ||
+                                        (responseInProgress && !queueEnabled && !hasUnfinishedTask))
+                              }
+                              onClick={() => void onSubmit()}
+                            >
+                              {isMainRoute ? (
+                                <span
+                                  key="send-main"
+                                  className="pact-send-icon inline-flex items-center justify-center"
+                                >
+                                  <CornerUpLeft
+                                    aria-hidden="true"
+                                    className="size-4"
+                                    strokeWidth={1.9}
+                                  />
+                                </span>
+                              ) : reviewRepairSelection ? (
+                                <>
+                                  <span>
+                                    {fixSubmitting
+                                      ? t('conversation.composer.sending')
+                                      : formatReviewRepairSendLabel(reviewRepairSelection, t)}
+                                  </span>
+                                  {fixSubmitting ? (
+                                    <LoaderCircle
+                                      aria-hidden="true"
+                                      className="size-3.5 animate-spin"
+                                      strokeWidth={2}
+                                    />
+                                  ) : (
+                                    <ArrowUp
+                                      aria-hidden="true"
+                                      className="size-3.5"
+                                      strokeWidth={2.1}
+                                    />
+                                  )}
+                                </>
+                              ) : showSendAgainLabel ? (
+                                <>
+                                  <span>{t('conversation.composer.send_again')}</span>
+                                  <ArrowUp
+                                    aria-hidden="true"
+                                    className="size-3.5"
+                                    strokeWidth={2.1}
+                                  />
+                                </>
+                              ) : (
+                                <span
+                                  key="send-normal"
+                                  className="pact-send-icon inline-flex items-center justify-center"
+                                >
+                                  <ArrowUp
+                                    aria-hidden="true"
+                                    className="size-4"
+                                    strokeWidth={1.9}
+                                  />
+                                </span>
+                              )}
+                            </button>
+                          )
+                        })()
+                      : null}
                   </div>
                 </div>
               </div>

@@ -10,6 +10,7 @@ import {
   buildDelegateRoleToolDescription,
   buildLeadCompactRosterPrompt,
   BUILTIN_ADVISOR_ROLE_ID,
+  classifyCollaborationNotice,
   classifySpecialistOutcome,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanMode,
@@ -1580,6 +1581,21 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(decodeDelegationResumeFailure('CLI offline before resume')).toEqual({
       detail: 'CLI offline before resume',
     })
+    // R7-A3 / R7-B2-6: classifyCollaborationNotice maps every structured delegation pause/failure
+    // code to a bundled i18n key while keeping external CLI/Git diagnostics verbatim (undefined).
+    for (const code of [
+      'background_work_unconfirmed',
+      'background_work_active',
+      'native_recovery_required',
+      'loop_breaker_paused',
+      'restart_interrupted',
+      'upgrade_backfill',
+      'workspace_record_failed',
+      'dispatch_not_started',
+    ] as const) {
+      expect(classifyCollaborationNotice(code)?.messageKey).toBeTruthy()
+    }
+    expect(classifyCollaborationNotice('fatal: git worktree locked by pid 1234')).toBeUndefined()
     const codeSummary = buildBoundedDelegationSummary({
       id: uuid(735),
       sessionId: uuid(736),

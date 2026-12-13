@@ -26,6 +26,7 @@ export async function createInputReturnFixture(
     comments?: string[]
     route?: ConversationMessageRoute
     filePath?: string
+    omitNativeContext?: boolean
     run?: Partial<typeof agentRuns.$inferInsert>
   } = {},
 ) {
@@ -133,22 +134,24 @@ export async function createInputReturnFixture(
       })
       .where(eq(agentRuns.id, runId))
       .run()
-    db.drizzle
-      .insert(nativeAgentContexts)
-      .values({
-        sessionId,
-        roleId: started.run.roleId ?? 'lead',
-        agentId,
-        nativeSessionId: nativeId,
-        bindingGeneration: 1,
-        lastRunId: runId,
-        state: 'active',
-        continuationState: 'recovery_required',
-        recoveryFailureKind: 'native_session_occupied',
-        recoveryAction: 'rebuild',
-        updatedAt: now,
-      })
-      .run()
+    if (!options.omitNativeContext) {
+      db.drizzle
+        .insert(nativeAgentContexts)
+        .values({
+          sessionId,
+          roleId: started.run.roleId ?? 'lead',
+          agentId,
+          nativeSessionId: nativeId,
+          bindingGeneration: 1,
+          lastRunId: runId,
+          state: 'active',
+          continuationState: 'recovery_required',
+          recoveryFailureKind: 'native_session_occupied',
+          recoveryAction: 'rebuild',
+          updatedAt: now,
+        })
+        .run()
+    }
     const sourceComments = db.drizzle
       .select()
       .from(anchoredComments)

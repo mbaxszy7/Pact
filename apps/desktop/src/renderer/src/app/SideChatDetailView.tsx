@@ -72,6 +72,7 @@ export interface SideChatDetailViewProps {
   onOpenProjectFile: (target: ProjectFileTarget, sideChatId: string) => void
   onOpenRichPreview?: ((payload: RichPreviewPayload, sideChatId: string) => void) | undefined
   onUndoWorkspaceChanges: (changeSetId: string, path?: string) => Promise<boolean>
+  onOpenSetup?: (() => void) | undefined
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined
@@ -107,6 +108,7 @@ export function SideChatDetailView({
   onOpenProjectFile,
   onOpenRichPreview,
   onUndoWorkspaceChanges,
+  onOpenSetup,
   onUndoWorkspaceFile,
   onRecreateWorktree,
   activeWorkspaceDiff,
@@ -262,13 +264,10 @@ export function SideChatDetailView({
             onRemoveCommentDraft={(commentId) => sideChatConversation.removeCommentDraft(commentId)}
             onOpenComment={onOpenComment}
             onNotice={onNotice}
-            onStop={(background) => sideChatConversation.stop(background)}
-            onRebuildNativeContext={(agentId, options) =>
-              sideChatConversation.rebuildNativeContext(agentId, options)
+            onStop={(background, dispatchQueuedInput) =>
+              sideChatConversation.stop(background, dispatchQueuedInput)
             }
-            onCheckNativeContext={(agentId, runId) =>
-              sideChatConversation.checkNativeContext(agentId, runId)
-            }
+            onOpenSetup={onOpenSetup}
             onUndoWorkspaceChanges={onUndoWorkspaceChanges}
             onUndoWorkspaceFile={onUndoWorkspaceFile}
             activeWorkspaceDiff={activeWorkspaceDiff}

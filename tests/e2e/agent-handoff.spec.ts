@@ -420,7 +420,6 @@ test(
     const fixture = await createRuntimeFixture({ codexAppServer: 'native_context_recovery' })
     const directory = await fixture.createProjectDirectory('native-context-recovery')
     const sessionId = randomUUID()
-    let originalRunId = ''
     const database = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
     try {
       const projectId = randomUUID()
@@ -453,7 +452,6 @@ test(
         model: null,
         effort: null,
       })
-      originalRunId = started.run.id
       for (const event of [
         { agentId: 'codex', type: 'session.started', nativeSessionId: 'missing-thread' },
         { agentId: 'codex', type: 'turn.started', turnId: 'original-turn' },
@@ -492,56 +490,39 @@ test(
       await window.getByRole('button', { name: 'Recovery Session', exact: true }).click()
       const composer = window.getByRole('combobox', { name: 'Message' })
       await composer.fill('Keep this unsent draft')
-      await window.evaluate(
-        async ({ sessionId: requestedSessionId, runId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          await bridge.retryConversationRun(runId, {
-            sessionId: requestedSessionId,
-            agentId: 'codex',
-            intent: 'inspect',
-          })
-        },
-        { sessionId, runId: originalRunId },
-      )
-      await expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible()
+      await expect(window.getByRole('button', { name: 'Rebuild…', exact: true })).toHaveCount(0)
       await expect(window.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0)
-      await expect(window.getByRole('region', { name: 'Session recovery' })).toBeVisible()
-      expect((await fixture.readCodexFacts()).threadStarts).toBe(0)
-      await expect.poll(() => composer.textContent()).toBe('Keep this unsent draft')
-      await expect(composer).toBeDisabled()
-
-      await window.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await expect(
-        window.getByRole('button', { name: 'Confirm rebuild', exact: true }),
-      ).toBeVisible()
-      expect((await fixture.readCodexFacts()).threadStarts).toBe(0)
-      await window.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(window.getByText('Codex native session rebuilt', { exact: true })).toBeVisible({
-        timeout: 10_000,
-      })
-      await expect(window.getByRole('region', { name: 'Session recovery' })).toHaveCount(0)
       await expect(composer).toBeEnabled()
       await expect.poll(() => composer.textContent()).toBe('Keep this unsent draft')
-      await expect(window.getByText('Codex native session rebuilt', { exact: true })).toHaveCount(1)
+      expect((await fixture.readCodexFacts()).threadStarts).toBe(0)
       expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(0)
+
+      await composer.press('Enter')
+      await expect(window.getByRole('region', { name: 'Session notice' })).toBeVisible({
+        timeout: 10_000,
+      })
+      await expect(window.getByRole('button', { name: 'Send again', exact: true })).toBeVisible()
+      await expect.poll(() => composer.textContent()).toBe('Keep this unsent draft')
+      await expect(composer).toBeEnabled()
+      expect((await fixture.readCodexFacts()).threadStarts).toBe(0)
+
+      await window.getByRole('button', { name: 'Send again', exact: true }).click()
+      await expect(window.locator('[data-pact-carryover-divider]')).toBeVisible({
+        timeout: 10_000,
+      })
+      await expect(window.locator('[data-pact-carryover-divider]')).toHaveCount(1)
+      await expect(window.getByRole('region', { name: 'Session notice' })).toHaveCount(0)
+      await expect(composer).toBeEnabled()
       expect((await fixture.readCodexFacts()).threadStarts).toBe(1)
+
       await quitPact(app)
       app = await fixture.launch()
       window = await app.firstWindow()
       await window.getByRole('button', { name: 'Recovery Session', exact: true }).click()
-      const checked = await window.evaluate(async (requestedSessionId) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        const result = await bridge.retryConversationRun(requestedSessionId, {
-          sessionId: requestedSessionId,
-          agentId: 'codex',
-          intent: 'inspect',
-        })
-        return result.ok
-      }, sessionId)
-      expect(checked).toBe(true)
-      await expect(window.getByText('Codex native session rebuilt', { exact: true })).toHaveCount(1)
+      await expect(window.locator('[data-pact-carryover-divider]')).toHaveCount(1)
+      await expect(window.getByRole('region', { name: 'Session notice' })).toHaveCount(0)
       await expect(window.getByRole('combobox', { name: 'Message' })).toBeEnabled()
-      expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(0)
+      expect((await fixture.readCodexFacts()).modelStarts).toHaveLength(1)
     } finally {
       await quitPact(app)
     }
@@ -550,15 +531,16 @@ test(
     try {
       const page = persisted.conversationRepository.readPage({ scope: 'messages', sessionId })
       if (page.scope !== 'messages') throw new Error('Missing message page')
-      expect(page.messages.filter((entry) => entry.message.role === 'user')).toHaveLength(1)
+      expect(page.messages.filter((entry) => entry.message.role === 'user')).toHaveLength(2)
+      expect(
+        page.messages.filter((entry) => entry.message.systemKind === 'context_carryover'),
+      ).toHaveLength(1)
       expect(page.header.nativeContexts).toMatchObject([
         {
           agentId: 'codex',
-          nativeSessionId: 'rebuilt-thread',
           state: 'active',
           continuationState: 'ready',
           bindingGeneration: 2,
-          rebuildMessageCount: 2,
         },
       ])
     } finally {

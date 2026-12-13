@@ -4077,4 +4077,581 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
         ?.workflowHandoff,
     ).toBeUndefined()
   })
+
+  it('R5-A3 & R5-A4: returned unstarted /plan ends cleanly, replacement /plan or /review keeps taskId null after withdrawing failed feedback, and disabling queue blocks queued workflow feedback until re-enabled', async () => {
+    // Part A1 (R7-A1): failed initial /plan returned via returnUnsentRunInput immediately ends
+    // the unstarted task (preserving audit rows) so a fresh /plan or /review starts without replaceTask.
+    await Promise.all(
+      ['/plan Fresh replacement plan', '/review Fresh review'].map(async (replacementCmd) => {
+        const f = await fixture(':memory:', undefined, { primary: 'codex' })
+        f.repo.failRun(f.first.run.id, 'authentication_required', 'Auth required', false)
+        f.repo.finishCollaboration(f.first.run.id, false, 'Auth required')
+        const returnedPatch = f.repo.returnUnsentRunInput(f.sessionId, f.first.run.id)
+        expect(returnedPatch).toBeDefined()
+        expect(f.repo.collaboration(f.sessionId)).toBeUndefined()
+
+        const { send, patch } = f.receive(f.input(replacementCmd), 'codex')
+        expect(patch.queue?.input?.id).toBe(send.clientMessageId)
+        expect(f.repo.readReceivedInput(f.sessionId)?.taskId).toBeNull()
+        const batchRow = f.db.drizzle.all<{ task_id: string | null }>(
+          sql`SELECT task_id FROM conversation_input_batches WHERE client_message_id = ${send.clientMessageId}`,
+        )
+        expect(batchRow).toEqual([{ task_id: null }])
+      }),
+    )
+
+    // Part A2 (R5-A3): established /plan with failed returned feedback followed by replacement
+    // /plan or /review with replaceTask keeps taskId=null on both queue row and frozen batch.
+    await Promise.all(
+      ['/plan Fresh replacement plan', '/review Fresh review'].map(async (replacementCmd) => {
+        const f = await fixture(':memory:', undefined, { primary: 'codex' })
+        f.finish(f.first.run.id, { plan: '# Plan v1\nInitial plan' })
+        const feedback = f.receive(f.input('Failed feedback A'), 'codex')
+        const feedbackRun = f.materialize().run
+        expect(feedbackRun.userMessageId).toBe(feedback.send.clientMessageId)
+        f.repo.failRun(feedbackRun.id, 'authentication_required', 'Auth required', false)
+        f.repo.finishCollaboration(feedbackRun.id, false, 'Auth required')
+        const returnedPatch = f.repo.returnUnsentRunInput(f.sessionId, feedbackRun.id)
+        expect(returnedPatch).toBeDefined()
+        const activeTask = f.repo.collaboration(f.sessionId)!
+        const seqBefore = activeTask.inputSequence
+
+        const sendInput = {
+          ...f.input(replacementCmd),
+          replaceTask: {
+            taskId: activeTask.id,
+            revision: activeTask.revision,
+          },
+        }
+        const { send, patch } = f.receive(sendInput, 'codex')
+        expect(patch.queue?.input?.id).toBe(send.clientMessageId)
+        expect(f.repo.readReceivedInput(f.sessionId)?.taskId).toBeNull()
+        expect(f.repo.collaboration(f.sessionId)?.inputSequence).toBe(seqBefore)
+        const batchRow = f.db.drizzle.all<{ task_id: string | null }>(
+          sql`SELECT task_id FROM conversation_input_batches WHERE client_message_id = ${send.clientMessageId}`,
+        )
+        expect(batchRow).toEqual([{ task_id: null }])
+      }),
+    )
+
+    // Part B (R5-A4 + R6-A1): queued workflow feedback + user disables queue -> sets disabledByQueueToggle
+    // and beginRun rejects auto-dispatch; explicit armQueuedDispatchAfterStop clears disabledByQueueToggle
+    // while keeping session queueEnabled=false and authorizes one-shot dispatch; disabling queue AFTER
+    // arming revokes authorization and pauses.
+    const fQueue = await fixture(':memory:', undefined, { primary: 'codex' })
+    const firstExecId = randomUUID()
+    fQueue.repo.recordDispatch(fQueue.first.run.id, 'accepted', 'fixture-codex', firstExecId)
+    const { send: wfSend } = fQueue.receive(fQueue.input('Adjust step 2 error handling'), 'codex')
+    const queuedBefore = fQueue.repo.readReceivedInput(fQueue.sessionId)!
+    expect(queuedBefore.taskId).toBe(fQueue.repo.collaboration(fQueue.sessionId)!.id)
+
+    const revBefore = fQueue.repo.queueState(fQueue.sessionId).revision
+    fQueue.repo.setConversationQueueEnabled({
+      operationId: randomUUID(),
+      sessionId: fQueue.sessionId,
+      enabled: false,
+      expectedRevision: revBefore,
+    })
+    expect(fQueue.repo.readReceivedInput(fQueue.sessionId)?.metadata.disabledByQueueToggle).toBe(
+      true,
+    )
+    fQueue.finish(fQueue.first.run.id, { plan: '# Plan v1\nStep 1' })
+    expect(() => fQueue.materialize()).toThrow(/no longer eligible/i)
+
+    // R6-A1: explicit composite Stop authorization clears prior disabledByQueueToggle while preserving queueEnabled=false.
+    const revWhileDisabled = fQueue.repo.queueState(fQueue.sessionId).revision
+    const settledFirst = fQueue.repo.findRun(fQueue.first.run.id)!
+    const stopTarget = {
+      runId: settledFirst.id,
+      executorId: settledFirst.executorId!,
+      nativeSessionId: settledFirst.nativeSessionId!,
+      bindingGeneration: settledFirst.bindingGeneration ?? 1,
+    }
+    fQueue.repo.armQueuedDispatchAfterStop(
+      {
+        sessionId: fQueue.sessionId,
+        inputId: wfSend.clientMessageId,
+        expectedRevision: revWhileDisabled,
+        operationId: randomUUID(),
+      },
+      stopTarget,
+    )
+    expect(fQueue.repo.queueState(fQueue.sessionId).enabled).toBe(false)
+    expect(
+      fQueue.repo.readReceivedInput(fQueue.sessionId)?.metadata.disabledByQueueToggle,
+    ).toBeUndefined()
+    expect(fQueue.repo.readReceivedInput(fQueue.sessionId)?.metadata.dispatchAfterStop?.runId).toBe(
+      fQueue.first.run.id,
+    )
+
+    const dispatched = fQueue.materialize()
+    expect(dispatched.run.id).toBeTruthy()
+    expect(fQueue.repo.queueState(fQueue.sessionId).enabled).toBe(false)
+
+    // Reverse order: arming composite Stop and THEN disabling queue revokes authorization and pauses.
+    const fReverse = await fixture(':memory:', undefined, { primary: 'codex' })
+    const { send: revSend } = fReverse.receive(fReverse.input('Reverse order check'), 'codex')
+    const rev1 = fReverse.repo.queueState(fReverse.sessionId).revision
+    fReverse.repo.armQueuedDispatchAfterStop(
+      {
+        sessionId: fReverse.sessionId,
+        inputId: revSend.clientMessageId,
+        expectedRevision: rev1,
+        operationId: randomUUID(),
+      },
+      {
+        runId: fReverse.first.run.id,
+        executorId: fReverse.first.run.executorId ?? 'exec-1',
+        nativeSessionId: fReverse.first.run.nativeSessionId ?? 'native-1',
+        bindingGeneration: fReverse.first.run.bindingGeneration ?? 1,
+      },
+    )
+    const revArmed = fReverse.repo.queueState(fReverse.sessionId).revision
+    fReverse.repo.setConversationQueueEnabled({
+      operationId: randomUUID(),
+      sessionId: fReverse.sessionId,
+      enabled: false,
+      expectedRevision: revArmed,
+    })
+    expect(fReverse.repo.queueState(fReverse.sessionId).input?.state).toBe('paused')
+    expect(
+      fReverse.repo.readReceivedInput(fReverse.sessionId)?.metadata.dispatchAfterStop,
+    ).toBeUndefined()
+    // Re-enabling queue after revoking a compound Stop keeps the message paused (no auto-dispatch).
+    fReverse.repo.setConversationQueueEnabled({
+      operationId: randomUUID(),
+      sessionId: fReverse.sessionId,
+      enabled: true,
+      expectedRevision: fReverse.repo.queueState(fReverse.sessionId).revision,
+    })
+    expect(fReverse.repo.queueState(fReverse.sessionId).input?.state).toBe('paused')
+    fReverse.finish(fReverse.first.run.id, { plan: '# Plan rev\nStep 1' })
+    expect(() => fReverse.materialize()).toThrow(/no longer eligible/i)
+  })
+
+  it('R7-A1 & R7-A2: withdrawn workflow feedback never re-enters collaborationPromptState/readCollaborationSource, explicit Resume grants one-shot permit with queueEnabled=false, and self-anchored cross-session Resume ignores unrelated dead unknown', async () => {
+    // Part 1 (R7-A1): established /plan -> feedback A fails before dispatch -> returnUnsentRunInput
+    // hides A, withdraws its batch, and rolls back latestUserMessageId.
+    // Neither restore+edit, discard+new feedback, nor direct new feedback can re-read A.
+    await Promise.all(
+      (['restore', 'discard', 'direct'] as const).map(async (mode) => {
+        const f = await fixture(':memory:', undefined, { primary: 'codex' })
+        f.finish(f.first.run.id, { plan: '# Plan v1\nStep 1' })
+        const fbA = f.receive(f.input('Secret withdrawn feedback A'), 'codex')
+        const runA = f.materialize().run
+        f.repo.failRun(runA.id, 'authentication_required', 'Auth required', false)
+        f.repo.finishCollaboration(runA.id, false, 'Auth required')
+        expect(f.repo.returnUnsentRunInput(f.sessionId, runA.id)).toBeDefined()
+
+        const recovery = f.repo.rebuildInputRecovery(f.sessionId)!
+        expect(recovery.messageId).toBe(fbA.send.clientMessageId)
+        if (mode === 'restore') {
+          f.repo.claimReturnedInput(
+            f.sessionId,
+            recovery.operationId,
+            runA.bindingGeneration ?? 1,
+            f.drafts().commentsRevision,
+          )
+        } else if (mode === 'discard') {
+          f.repo.discardReturnedInput(f.sessionId, recovery.operationId)
+        }
+
+        // readCollaborationSource MUST reject hidden/withdrawn message A.
+        await expect(
+          f.repo.readCollaborationSource(
+            f.sessionId,
+            fbA.send.clientMessageId,
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow(/unavailable/i)
+
+        // Next workflowReply MUST NOT resurrect A from runA's frozen workflowTurns snapshot.
+        const taskBeforeB = f.repo.collaboration(f.sessionId)!
+        expect(taskBeforeB.latestUserMessageId).not.toBe(fbA.send.clientMessageId)
+        const promptStateBeforeB = f.repo.collaborationPromptState(taskBeforeB)
+        expect(promptStateBeforeB.latestUserMessageId).not.toBe(fbA.send.clientMessageId)
+
+        const fbB = f.receive(
+          {
+            ...f.input('Replacement feedback B'),
+            ...(mode === 'restore' ? { returnedInputOperationId: recovery.operationId } : {}),
+          },
+          'codex',
+        )
+        const nextDraft = f.repo.workflowReply(f.repo.collaboration(f.sessionId)!, 'codex')
+        nextDraft.latestUserMessageId = fbB.send.clientMessageId
+        const preparedState = f.repo.collaborationPromptState(nextDraft)
+        expect(preparedState.latestUserMessageId).toBe(fbB.send.clientMessageId)
+        expect(preparedState.latestUserMessageId).not.toBe(fbA.send.clientMessageId)
+        const runB = f.materialize().run
+        const committedState = f.repo.collaborationPromptState(
+          f.repo.collaboration(f.sessionId, runB.id, false)!,
+        )
+        expect(committedState.latestUserMessageId).toBe(fbB.send.clientMessageId)
+        expect(committedState.latestUserMessageId).not.toBe(fbA.send.clientMessageId)
+      }),
+    )
+
+    // Part 2 (R7-A2a): queueEnabled=false + background-wait message + failed compound Stop ->
+    // background finishes naturally -> explicit resumeConversationQueue persists one-shot
+    // manualResumePermit so materialize/beginRun succeeds once while queueEnabled stays false.
+    const fResume = await fixture(':memory:', undefined, { primary: 'codex' })
+    fResume.finish(fResume.first.run.id, { plan: '# Plan v1\nDone' })
+    // End the plan task so we test an ordinary (non-workflow) message with queueEnabled=false.
+    fResume.db.drizzle
+      .update(collaborationTasks)
+      .set({ active: false })
+      .where(eq(collaborationTasks.sessionId, fResume.sessionId))
+      .run()
+    const rev0 = fResume.repo.queueState(fResume.sessionId).revision
+    fResume.repo.setConversationQueueEnabled({
+      operationId: randomUUID(),
+      sessionId: fResume.sessionId,
+      enabled: false,
+      expectedRevision: rev0,
+    })
+    const bgRun = fResume.repo.beginRun({
+      sessionId: fResume.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Background turn',
+      commentIds: [],
+      expectedCommentsRevision: fResume.drafts().commentsRevision,
+      agentId: 'codex',
+      settingsRevision: fResume.db.sessionRepository.find(fResume.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+    }).run
+    const bgExecutorId = randomUUID()
+    fResume.repo.recordDispatch(bgRun.id, 'accepted', 'native-bg-r7', bgExecutorId)
+    fResume.repo.applyEvent(fResume.sessionId, bgRun.id, {
+      type: 'turn.completed',
+      agentId: 'codex',
+      turnId: 'turn-bg-r7',
+      outcome: 'completed',
+    })
+    fResume.repo.recordNativeEffects(bgRun.id, 'pending')
+
+    const queuedSend = fResume.input('Follow-up queued during background')
+    const queuedOwner = randomUUID()
+    const queuedBody = fResume.repo.writeConversationInput(
+      { type: 'begin', sessionId: fResume.sessionId, clientMessageId: queuedSend.clientMessageId },
+      queuedOwner,
+    )
+    fResume.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: fResume.sessionId,
+        inputId: queuedBody.inputId,
+        offset: 0,
+        text: queuedSend.content,
+      },
+      queuedOwner,
+    )
+    fResume.repo.writeConversationInput(
+      { type: 'seal', sessionId: fResume.sessionId, inputId: queuedBody.inputId },
+      queuedOwner,
+    )
+    fResume.repo.receiveQueuedInput(
+      queuedSend,
+      queuedBody.inputId,
+      'codex',
+      queuedOwner,
+      bgRun.id,
+      true,
+      { allowBackgroundWait: true },
+    )
+    const armed = fResume.repo.armQueuedDispatchAfterStop(
+      {
+        sessionId: fResume.sessionId,
+        inputId: queuedSend.clientMessageId,
+        expectedRevision: fResume.repo.queueState(fResume.sessionId).revision,
+        operationId: randomUUID(),
+      },
+      {
+        runId: bgRun.id,
+        executorId: bgExecutorId,
+        nativeSessionId: 'native-bg-r7',
+        bindingGeneration: bgRun.bindingGeneration ?? 1,
+      },
+    )
+    expect(armed.newlyArmedRevision).toBeDefined()
+    // Revoke compound stop (strips allowBackgroundWait and pauses message).
+    fResume.repo.revokeQueuedDispatchAfterStop(
+      fResume.sessionId,
+      bgRun.id,
+      'Stop was not confirmed.',
+      'conversation.queue.paused_background_unconfirmed',
+    )
+    // Background finishes naturally; user clicks explicit Resume.
+    fResume.repo.recordNativeEffects(bgRun.id, 'settled')
+    fResume.repo.resumeConversationQueue({
+      sessionId: fResume.sessionId,
+      inputId: queuedSend.clientMessageId,
+      expectedRevision: fResume.repo.queueState(fResume.sessionId).revision,
+      operationId: randomUUID(),
+    })
+    const resumedRow = fResume.repo.readReceivedInput(fResume.sessionId)!
+    expect(resumedRow.metadata.manualResumePermit).toEqual({
+      inputId: resumedRow.inputId,
+      digest: resumedRow.digest,
+    })
+    expect(fResume.repo.queueState(fResume.sessionId).enabled).toBe(false)
+    const startedAfterResume = fResume.repo.beginRun({
+      sessionId: fResume.sessionId,
+      clientMessageId: resumedRow.id,
+      content: resumedRow.content,
+      commentIds: [],
+      expectedCommentsRevision: fResume.drafts().commentsRevision,
+      receivedInputId: resumedRow.id,
+      expectedReceivedQueueRevision: resumedRow.queueRevision,
+      expectedReceivedBodyInputId: resumedRow.inputId,
+      agentId: 'codex',
+      settingsRevision: fResume.db.sessionRepository.find(fResume.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+    })
+    expect(startedAfterResume.created).toBe(true)
+    expect(fResume.repo.queueState(fResume.sessionId).input).toBeNull()
+    expect(fResume.repo.queueState(fResume.sessionId).enabled).toBe(false)
+
+    // Part 3 (R7-A2b): self-anchored idle cross-session Resume succeeds despite unrelated dead unknown.
+    const fCross = await fixture(':memory:', undefined, { primary: 'codex' })
+    fCross.finish(fCross.first.run.id, { plan: '# Plan v1\nDone' })
+    fCross.db.drizzle
+      .update(collaborationTasks)
+      .set({ active: false })
+      .where(eq(collaborationTasks.sessionId, fCross.sessionId))
+      .run()
+    fCross.repo.recordNativeEffects(fCross.first.run.id, 'unknown', 'historical_unknown')
+    const crossInputId = randomUUID()
+    const crossSend = { ...fCross.input('Cross-session note'), clientMessageId: crossInputId }
+    const crossOwner = randomUUID()
+    const crossBody = fCross.repo.writeConversationInput(
+      { type: 'begin', sessionId: fCross.sessionId, clientMessageId: crossInputId },
+      crossOwner,
+    )
+    fCross.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: fCross.sessionId,
+        inputId: crossBody.inputId,
+        offset: 0,
+        text: crossSend.content,
+      },
+      crossOwner,
+    )
+    fCross.repo.writeConversationInput(
+      { type: 'seal', sessionId: fCross.sessionId, inputId: crossBody.inputId },
+      crossOwner,
+    )
+    fCross.repo.receiveQueuedInput(
+      crossSend,
+      crossBody.inputId,
+      'codex',
+      crossOwner,
+      undefined,
+      true,
+      {
+        originCrossSession: {
+          kind: 'sent',
+          sourceSessionId: randomUUID(),
+          sourceProjectId: fCross.projectId,
+          sourceProjectName: 'Collaboration',
+          sourceSessionTitle: 'Caller',
+          sourceRunId: null,
+          actionId: randomUUID(),
+          crossProject: false,
+          sourcePermissionMode: 'ask',
+          hopDepth: 1,
+        },
+        initialQueueState: 'paused',
+        initialQueueReason: 'Permission escalation requires confirmation.',
+        initialQueueReasonCode: 'cross_session_permission',
+      },
+    )
+    expect(() =>
+      fCross.repo.resumeConversationQueue({
+        sessionId: fCross.sessionId,
+        inputId: crossInputId,
+        expectedRevision: fCross.repo.queueState(fCross.sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).not.toThrow()
+    expect(fCross.repo.queueState(fCross.sessionId).input?.state).toBe('queued')
+  })
+
+  it('Astra R8-A1-1/2/3: durable stopDependency blocks manual resume while target is unknown, withdrawn input batch is unreadable via readFrozenInputBatch/sourceDocumentAuthorized, and cross-session queued input never mutates active /plan cursor', async () => {
+    // 1. R8-A1-1: durable stopDependency survives revokeQueuedDispatchAfterStop and blocks manual resume while target is unknown.
+    const fStop = await fixture(':memory:', undefined, { primary: 'codex' })
+    fStop.finish(fStop.first.run.id, { plan: '# Plan v1\nDone' })
+    fStop.db.drizzle
+      .update(collaborationTasks)
+      .set({ active: false })
+      .where(eq(collaborationTasks.sessionId, fStop.sessionId))
+      .run()
+    const runB = fStop.repo.beginRun({
+      sessionId: fStop.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Background B',
+      commentIds: [],
+      expectedCommentsRevision: fStop.drafts().commentsRevision,
+      agentId: 'codex',
+      settingsRevision: fStop.db.sessionRepository.find(fStop.sessionId)!.settingsRevision,
+      model: null,
+      effort: null,
+    }).run
+    const execB = randomUUID()
+    fStop.repo.recordDispatch(runB.id, 'accepted', 'native-b-r8', execB)
+    fStop.repo.applyEvent(fStop.sessionId, runB.id, {
+      type: 'turn.completed',
+      agentId: 'codex',
+      turnId: 'turn-b-r8',
+      outcome: 'completed',
+    })
+    fStop.repo.recordNativeEffects(runB.id, 'pending')
+
+    const qMsg = fStop.input('Wait for B stop')
+    const qOwner = randomUUID()
+    const qBody = fStop.repo.writeConversationInput(
+      { type: 'begin', sessionId: fStop.sessionId, clientMessageId: qMsg.clientMessageId },
+      qOwner,
+    )
+    fStop.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: fStop.sessionId,
+        inputId: qBody.inputId,
+        offset: 0,
+        text: qMsg.content,
+      },
+      qOwner,
+    )
+    fStop.repo.writeConversationInput(
+      { type: 'seal', sessionId: fStop.sessionId, inputId: qBody.inputId },
+      qOwner,
+    )
+    fStop.repo.receiveQueuedInput(qMsg, qBody.inputId, 'codex', qOwner, runB.id, true, {
+      allowBackgroundWait: true,
+    })
+    fStop.repo.armQueuedDispatchAfterStop(
+      {
+        sessionId: fStop.sessionId,
+        inputId: qMsg.clientMessageId,
+        expectedRevision: fStop.repo.queueState(fStop.sessionId).revision,
+        operationId: randomUUID(),
+      },
+      {
+        runId: runB.id,
+        executorId: execB,
+        nativeSessionId: 'native-b-r8',
+        bindingGeneration: runB.bindingGeneration ?? 1,
+      },
+    )
+    // Revoke compound stop while B is still unknown -> stopDependency MUST persist and block manual Resume!
+    fStop.repo.recordNativeEffects(runB.id, 'unknown', 'stop_unconfirmed')
+    fStop.repo.revokeQueuedDispatchAfterStop(
+      fStop.sessionId,
+      runB.id,
+      'Stop unconfirmed',
+      'conversation.queue.paused_background_unconfirmed',
+    )
+    expect(fStop.repo.readReceivedInput(fStop.sessionId)?.metadata.stopDependency?.runId).toBe(
+      runB.id,
+    )
+    expect(() =>
+      fStop.repo.resumeConversationQueue({
+        sessionId: fStop.sessionId,
+        inputId: qMsg.clientMessageId,
+        expectedRevision: fStop.repo.queueState(fStop.sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).toThrow(/still stopping|not settled|background/i)
+    // Once B settles cleanly, manual Resume succeeds.
+    fStop.repo.recordNativeEffects(runB.id, 'settled')
+    expect(() =>
+      fStop.repo.resumeConversationQueue({
+        sessionId: fStop.sessionId,
+        inputId: qMsg.clientMessageId,
+        expectedRevision: fStop.repo.queueState(fStop.sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).not.toThrow()
+
+    // 2. R8-A1-2: withdrawn feedback batch A is unreadable via readFrozenInputBatch & sourceDocumentAuthorized.
+    const fWithdrawn = await fixture(':memory:', undefined, { primary: 'codex' })
+    fWithdrawn.finish(fWithdrawn.first.run.id, { plan: '# Plan v1\nInitial scope.' })
+    fWithdrawn.receive(fWithdrawn.input('Withdrawn secret draft A'), 'codex')
+    const runA = fWithdrawn.materialize().run
+    const batchAId = fWithdrawn.repo.inputBatchForRun(runA.id)!.id
+    const batchABeforeWithdraw = fWithdrawn.repo.readFrozenInputBatch(runA.id, batchAId)
+    fWithdrawn.repo.failRun(runA.id, 'context_resume_failed', 'Context missing before dispatch')
+    fWithdrawn.repo.finishCollaboration(runA.id, false, 'Context missing before dispatch')
+    fWithdrawn.repo.recordNativeEffects(runA.id, 'not_dispatched')
+    expect(fWithdrawn.repo.returnUnsentRunInput(fWithdrawn.sessionId, runA.id)).toBeDefined()
+    const recoveryA = fWithdrawn.repo.rebuildInputRecovery(fWithdrawn.sessionId)!
+    fWithdrawn.repo.discardReturnedInput(fWithdrawn.sessionId, recoveryA.operationId)
+
+    fWithdrawn.receive(fWithdrawn.input('Visible replacement B'), 'codex')
+    const runB2 = fWithdrawn.materialize().run
+    const batchBId = fWithdrawn.repo.inputBatchForRun(runB2.id)!.id
+    const batchB = fWithdrawn.repo.readFrozenInputBatch(runB2.id, batchBId)
+    expect(() => fWithdrawn.repo.readFrozenInputBatch(runB2.id, batchAId)).toThrow(
+      /not found|unavailable|withdrawn|authoriz/i,
+    )
+    expect(fWithdrawn.repo.sourceDocumentAuthorized(runB2.id, batchABeforeWithdraw.body!)).toBe(
+      false,
+    )
+    expect(fWithdrawn.repo.sourceDocumentAuthorized(runB2.id, batchB.body!)).toBe(true)
+
+    // 3. R8-A1-3: cross-session queued input does NOT bump active /plan inputSequence.
+    const fPlan = await fixture(':memory:', undefined, { primary: 'codex' })
+    fPlan.finish(fPlan.first.run.id, { plan: '# Plan v1\nActive workflow.' })
+    const seqBeforeCross = fPlan.repo.collaboration(fPlan.sessionId)!.inputSequence
+    const crossId = randomUUID()
+    const crossOwner = randomUUID()
+    const crossBody = fPlan.repo.writeConversationInput(
+      { type: 'begin', sessionId: fPlan.sessionId, clientMessageId: crossId },
+      crossOwner,
+    )
+    fPlan.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: fPlan.sessionId,
+        inputId: crossBody.inputId,
+        offset: 0,
+        text: 'Cross-session ping during active plan',
+      },
+      crossOwner,
+    )
+    fPlan.repo.writeConversationInput(
+      { type: 'seal', sessionId: fPlan.sessionId, inputId: crossBody.inputId },
+      crossOwner,
+    )
+    fPlan.repo.receiveQueuedInput(
+      { ...fPlan.input('Cross-session ping during active plan'), clientMessageId: crossId },
+      crossBody.inputId,
+      'codex',
+      crossOwner,
+      undefined,
+      true,
+      {
+        originCrossSession: {
+          kind: 'sent',
+          sourceSessionId: randomUUID(),
+          sourceProjectId: fPlan.projectId,
+          sourceProjectName: 'Other',
+          sourceSessionTitle: 'Caller',
+          sourceRunId: null,
+          actionId: randomUUID(),
+          crossProject: false,
+          sourcePermissionMode: 'ask',
+          hopDepth: 1,
+        },
+        initialQueueState: 'paused',
+        initialQueueReason: 'Requires confirmation.',
+        initialQueueReasonCode: 'cross_session_permission',
+      },
+    )
+    expect(fPlan.repo.collaboration(fPlan.sessionId)!.inputSequence).toBe(seqBeforeCross)
+  })
 })

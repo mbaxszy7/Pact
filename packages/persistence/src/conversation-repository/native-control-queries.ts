@@ -19,7 +19,10 @@ import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import { hasCompletedRunOutput } from '../conversation-output-snapshots.js'
+import {
+  hasCompletedBackgroundReport,
+  hasCompletedRunOutput,
+} from '../conversation-output-snapshots.js'
 import {
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
@@ -160,7 +163,7 @@ export function nativeQuitUnsettled(
   repo: ConversationRepositoryHost,
   excludedIds: string[],
 ): { count: number; sessionIds: string[] } {
-  if (excludedIds.length > 64) throw new Error('Native quit owner metadata exceeds its bound.')
+  if (excludedIds.length > 128) throw new Error('Native quit owner metadata exceeds its bound.')
   const excluded = excludedIds.length
     ? sql`WHERE session_id NOT IN (${sql.join(
         excludedIds.map((id) => sql`${id}`),
@@ -168,10 +171,10 @@ export function nativeQuitUnsettled(
       )})`
     : sql``
   const work = sql`WITH work(session_id) AS (
-      SELECT session_id FROM agent_runs WHERE fork_source_run_id IS NULL AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned') OR native_effects_state IN ('pending', 'unknown') OR (dispatch_phase IN ('possibly_sent', 'accepted', 'ended') AND native_outcome IS NULL AND NOT (role_persistence = 'ephemeral_cold' AND control_disposition = 'abandoned')))
+      SELECT session_id FROM agent_runs WHERE fork_source_run_id IS NULL AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned') OR native_effects_state IN ('pending', 'unknown') OR (dispatch_phase IN ('possibly_sent', 'accepted', 'ended') AND native_outcome IS NULL)) AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned') OR native_effects_state = 'pending')
       UNION SELECT session_id FROM native_agent_contexts WHERE continuation_state IN ('responding', 'waiting_user')
-      UNION SELECT session_id FROM native_rebuild_operations WHERE native_work_state IN ('pending', 'unknown')
-      UNION SELECT coalesce(f.session_id, f.source_session_id) FROM native_fork_intents i JOIN session_fork_operations f ON f.id=i.operation_id WHERE i.native_work_state IN ('pending', 'unknown')
+      UNION SELECT session_id FROM native_rebuild_operations WHERE native_work_state IN ('pending', 'unknown') AND native_work_state = 'pending'
+      UNION SELECT coalesce(f.session_id, f.source_session_id) FROM native_fork_intents i JOIN session_fork_operations f ON f.id=i.operation_id WHERE i.native_work_state IN ('pending', 'unknown') AND i.native_work_state = 'pending'
       UNION SELECT d.session_id FROM role_delegations d JOIN sessions s ON s.id = d.session_id WHERE s.status <> 'archived' AND s.archived_at IS NULL AND (d.status IN ('queued_on_turn', 'approved', 'running') OR (d.status IN ('completed', 'declined', 'failed') AND d.resume_claimed_at IS NULL))
     )`
   const count =
@@ -951,6 +954,13 @@ export function hasCompleteResponse(repo: ConversationRepositoryHost, runId: str
   return hasCompletedRunOutput(repo.database, runId)
 }
 
+export function hasCompleteBackgroundReport(
+  repo: ConversationRepositoryHost,
+  runId: string,
+): boolean {
+  return hasCompletedBackgroundReport(repo.database, runId)
+}
+
 export function bindingHasUnsettledWork(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -972,6 +982,54 @@ export function bindingHasUnsettledWork(
         AND ${agentRuns.controlDisposition} <> 'abandoned'
         AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
           OR (${agentRuns.nativeOutcome} IS NULL AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')))
+      LIMIT 1
+    `),
+  )
+}
+
+export function hasUnsettledPersistentBindingWork(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  roleId?: string,
+): boolean {
+  const rows = repo.database
+    .select({
+      agentId: nativeAgentContexts.agentId,
+      roleId: nativeAgentContexts.roleId,
+      bindingGeneration: nativeAgentContexts.bindingGeneration,
+    })
+    .from(nativeAgentContexts)
+    .where(
+      roleId
+        ? and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId))
+        : eq(nativeAgentContexts.sessionId, sessionId),
+    )
+    .all()
+  if (
+    rows.some((row) =>
+      bindingHasUnsettledWork(repo, sessionId, row.agentId, row.bindingGeneration, row.roleId),
+    )
+  ) {
+    return true
+  }
+  const roleFilter = roleId ? sql`AND ${agentRuns.roleId} = ${roleId}` : sql``
+  return Boolean(
+    repo.database.get<{ id: string }>(sql`
+      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+      WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
+        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        AND ${agentRuns.rolePersistence} = 'persistent'
+        AND ${agentRuns.bindingGeneration} = 1
+        AND ${agentRuns.controlDisposition} <> 'abandoned'
+        ${roleFilter}
+        AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.nativeOutcome} IS NULL AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')))
+        AND NOT EXISTS (
+          SELECT 1 FROM ${nativeAgentContexts} c
+          WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
+        )
       LIMIT 1
     `),
   )
@@ -1030,10 +1088,11 @@ export function listSessionIdsWithNativeWork(
 
   const runRows = repo.database.all<{ sessionId: string }>(
     sql`SELECT DISTINCT ${agentRuns.sessionId} AS sessionId
-      FROM ${agentRuns} INDEXED BY agent_runs_session_unsettled_work_idx
+      FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
       WHERE ${agentRuns.forkSourceRunId} IS NULL
         AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown'))
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
       LIMIT ${fetchLimit}`,
   )
   if (runRows.length > safeLimit) truncated = true
@@ -1065,6 +1124,66 @@ export function listSessionIdsWithNativeWork(
   return { sessionIds: [...sessionIds], truncated }
 }
 
+/**
+ * Keyset-paginated indexed query over distinct Session IDs with unsettled native work.
+ * Lets workspace-overlap checks scan beyond 128 unrelated historical-unknown sessions
+ * using only the partial covering indexes, without triggering a global fail-closed cliff.
+ */
+export function listSessionIdsWithNativeWorkPage(
+  repo: ConversationRepositoryHost,
+  limit = 128,
+  afterSessionId?: string,
+): { sessionIds: string[]; nextCursor?: string } {
+  const safeLimit = Math.max(1, Math.min(limit, 256))
+  const fetchLimit = safeLimit + 1
+  const runRows = repo.database.all<{ sessionId: string }>(
+    sql`SELECT DISTINCT ${agentRuns.sessionId} AS sessionId
+      FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+      WHERE ${agentRuns.forkSourceRunId} IS NULL
+        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        ${afterSessionId ? sql`AND ${agentRuns.sessionId} > ${afterSessionId}` : sql``}
+      ORDER BY ${agentRuns.sessionId} ASC
+      LIMIT ${fetchLimit}`,
+  )
+  const rebuildRows = repo.database.all<{ sessionId: string }>(
+    sql`SELECT DISTINCT ${nativeRebuildOperations.sessionId} AS sessionId
+      FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
+      WHERE ${nativeRebuildOperations.nativeWorkState} IN ('pending', 'unknown')
+        ${afterSessionId ? sql`AND ${nativeRebuildOperations.sessionId} > ${afterSessionId}` : sql``}
+      ORDER BY ${nativeRebuildOperations.sessionId} ASC
+      LIMIT ${fetchLimit}`,
+  )
+  const forkRows = repo.database.all<{ sessionId: string | null }>(
+    sql`SELECT DISTINCT coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) AS sessionId
+      FROM ${nativeForkIntents} INDEXED BY native_fork_intents_work_idx
+      INNER JOIN ${sessionForkOperations}
+        ON ${sessionForkOperations.id} = ${nativeForkIntents.operationId}
+      WHERE ${nativeForkIntents.nativeWorkState} IN ('pending', 'unknown')
+        ${afterSessionId ? sql`AND coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) > ${afterSessionId}` : sql``}
+      ORDER BY coalesce(${sessionForkOperations.sessionId}, ${sessionForkOperations.sourceSessionId}) ASC
+      LIMIT ${fetchLimit}`,
+  )
+  const merged = [
+    ...new Set([
+      ...runRows.map((row) => row.sessionId),
+      ...rebuildRows.map((row) => row.sessionId),
+      ...forkRows
+        .map((row) => row.sessionId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ]),
+  ].toSorted()
+  const hasMore =
+    merged.length > safeLimit ||
+    runRows.length > safeLimit ||
+    rebuildRows.length > safeLimit ||
+    forkRows.length > safeLimit
+  const page = merged.slice(0, safeLimit)
+  const nextCursor = hasMore && page.length > 0 ? page.at(-1) : undefined
+  return nextCursor ? { sessionIds: page, nextCursor } : { sessionIds: page }
+}
+
 /** Indexed Project-wide facts, including old bindings whose native work is not settled. */
 export function projectHasNativeWork(repo: ConversationRepositoryHost, projectId: string): boolean {
   if (
@@ -1089,7 +1208,7 @@ export function projectHasNativeWork(repo: ConversationRepositoryHost, projectId
     .where(
       and(
         eq(sessions.projectId, projectId),
-        sql`EXISTS (SELECT 1 FROM ${agentRuns} INDEXED BY agent_runs_session_unsettled_work_idx WHERE ${agentRuns.sessionId} = ${sessions.id} AND ${agentRuns.forkSourceRunId} IS NULL AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')))`,
+        sql`EXISTS (SELECT 1 FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx WHERE ${agentRuns.sessionId} = ${sessions.id} AND ${agentRuns.forkSourceRunId} IS NULL AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned') OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown') OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL)))`,
       ),
     )
     .limit(1)
@@ -1148,6 +1267,7 @@ export function unsettledColdNativeRun(
   sessionId: string,
   agentId?: RuntimeAgentId,
   excludePendingFanoutBatchId?: string | null,
+  includeUnknown = true,
 ): AgentRun | undefined {
   const row = repo.database
     .select(publicRunColumns)
@@ -1160,7 +1280,9 @@ export function unsettledColdNativeRun(
         ne(agentRuns.controlDisposition, 'abandoned'),
         isNull(agentRuns.forkSourceRunId),
         inArray(agentRuns.status, ['completed', 'failed', 'interrupted', 'recovering']),
-        inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
+        includeUnknown
+          ? inArray(agentRuns.nativeEffectsState, ['pending', 'unknown'])
+          : eq(agentRuns.nativeEffectsState, 'pending'),
         ...(excludePendingFanoutBatchId
           ? [
               or(

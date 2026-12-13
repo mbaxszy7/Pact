@@ -4,7 +4,7 @@ import { LEAD_ROLE_ID } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { hasCompletedRunOutput } from './conversation-output-snapshots.js'
+import { hasCompleteOutputForSessionIssue } from './conversation-output-snapshots.js'
 import {
   agentRuns,
   nativeAgentContexts,
@@ -243,8 +243,14 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
         ]
       : []
   })
-  const incomplete = runs.flatMap((run) => {
-    if (run?.dispatchPhase !== 'ended') return []
+  const candidateRunsById = new Map<string, SessionIssueRun>()
+  for (const run of [...runs, ...cursors]) {
+    if (run && !candidateRunsById.has(run.id)) {
+      candidateRunsById.set(run.id, run)
+    }
+  }
+  const incomplete = [...candidateRunsById.values()].flatMap((run) => {
+    if (run.dispatchPhase !== 'ended') return []
     if (run.status === 'interrupted' && run.failureKind === 'user_stopped') {
       return database.get(sql`
         SELECT sequence FROM agent_event_journal WHERE run_id=${run.id} AND event_type='pact.output_unavailable' LIMIT 1
@@ -252,7 +258,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
         ? [run.id]
         : []
     }
-    return !hasCompletedRunOutput(database, run.id) ? [run.id] : []
+    return !hasCompleteOutputForSessionIssue(database, run.id) ? [run.id] : []
   })
   return {
     issues: projectSessionIssues(sessionId, contexts, runs, cursors, incomplete, operations, {

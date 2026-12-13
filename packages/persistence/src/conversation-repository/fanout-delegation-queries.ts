@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, max, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -19,6 +19,8 @@ import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
 import {
+  agentEventJournal,
+  agentRunActivities,
   agentRuns,
   conversationBodyInputs,
   conversationBodyParts,
@@ -542,14 +544,10 @@ export function beginFanoutClarificationLeadRun(
     host.freezeRunSources(runId, input.handoffSourceRefs ?? [], isWorkflowParent)
     const startedRun = host.findRun(runId)
     if (!startedRun) return undefined
-    return { run: startedRun, delegation }
+    const patch = host.runPatch(startedRun.id)
+    return { run: startedRun, delegation: toDelegationRecord(delegation), patch }
   })
-  if (!created) return undefined
-  return {
-    run: created.run,
-    delegation: toDelegationRecord(created.delegation),
-    patch: host.runPatch(created.run.id),
-  }
+  return created
 }
 
 /**
@@ -682,12 +680,12 @@ export function beginDirectFanoutSiblingRun(
     ensureRootUserBatchGrantTx(host, transaction, runId, input.sessionId, input.userMessageId)
     const run = host.findRun(runId)
     if (!run) throw new RunOperationConflictError('The fan-out Run could not be loaded.')
-    return run
+    return {
+      run,
+      patch: host.runPatch(run.id),
+    }
   })
-  return {
-    run: createdRun,
-    patch: host.runPatch(createdRun.id),
-  }
+  return createdRun
 }
 
 /**
@@ -789,4 +787,128 @@ export function latestActiveOrEligibleRun(
     .limit(1)
     .get()
   return activeRow ? host.toRun(activeRow) : eligibleFallback
+}
+
+export interface FanoutContextCutoff {
+  readonly messageThroughSequence: number
+  readonly activityThroughSequence: number
+}
+
+function parseFanoutCutoffPayload(raw: string): FanoutContextCutoff | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    const msg = Reflect.get(parsed, 'messageThroughSequence')
+    const act = Reflect.get(parsed, 'activityThroughSequence')
+    if (
+      typeof msg !== 'number' ||
+      !Number.isSafeInteger(msg) ||
+      msg < 0 ||
+      typeof act !== 'number' ||
+      !Number.isSafeInteger(act) ||
+      act < -1
+    ) {
+      return undefined
+    }
+    return { messageThroughSequence: msg, activityThroughSequence: act }
+  } catch {
+    return undefined
+  }
+}
+
+export function readFanoutContextCutoff(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  fanoutBatchId: string,
+): FanoutContextCutoff | undefined {
+  const row = host.database
+    .select({ payload: agentEventJournal.payload })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        eq(agentEventJournal.eventType, 'delegation.fanout_cutoff_frozen'),
+        sql`json_extract(${agentEventJournal.payload}, '$.fanoutBatchId') = ${fanoutBatchId}`,
+      ),
+    )
+    .orderBy(asc(agentEventJournal.sequence))
+    .limit(1)
+    .get()
+  return row ? parseFanoutCutoffPayload(row.payload) : undefined
+}
+
+export function saveFanoutContextCutoff(
+  host: ConversationRepositoryHost,
+  input: {
+    readonly sessionId: string
+    readonly fanoutBatchId: string
+    readonly parentRunId?: string | undefined
+    readonly messageThroughSequence: number
+    readonly activityThroughSequence: number
+  },
+): FanoutContextCutoff {
+  return host.database.transaction((tx) => {
+    const existing = tx
+      .select({ payload: agentEventJournal.payload })
+      .from(agentEventJournal)
+      .where(
+        and(
+          eq(agentEventJournal.sessionId, input.sessionId),
+          eq(agentEventJournal.eventType, 'delegation.fanout_cutoff_frozen'),
+          sql`json_extract(${agentEventJournal.payload}, '$.fanoutBatchId') = ${input.fanoutBatchId}`,
+        ),
+      )
+      .orderBy(asc(agentEventJournal.sequence))
+      .limit(1)
+      .get()
+    const parsedExisting = existing ? parseFanoutCutoffPayload(existing.payload) : undefined
+    if (parsedExisting) return parsedExisting
+    const cutoff: FanoutContextCutoff = {
+      messageThroughSequence: Math.max(0, Math.trunc(input.messageThroughSequence)),
+      activityThroughSequence: Math.max(-1, Math.trunc(input.activityThroughSequence)),
+    }
+    appendAgentEvent(tx, {
+      sessionId: input.sessionId,
+      runId: input.parentRunId ?? input.fanoutBatchId,
+      eventType: 'delegation.fanout_cutoff_frozen',
+      payload: JSON.stringify({
+        fanoutBatchId: input.fanoutBatchId,
+        ...cutoff,
+      }),
+      createdAt: new Date().toISOString(),
+    })
+    return cutoff
+  })
+}
+
+export function readConservativeParentRunCutoff(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string | undefined,
+): FanoutContextCutoff {
+  if (!parentRunId) return { messageThroughSequence: 0, activityThroughSequence: -1 }
+  const parentRun = host.findRun(parentRunId)
+  const msgConditions = [eq(conversationMessages.runId, parentRunId)]
+  if (parentRun?.userMessageId) {
+    msgConditions.push(eq(conversationMessages.id, parentRun.userMessageId))
+  }
+  if (parentRun?.responseMessageId) {
+    msgConditions.push(eq(conversationMessages.id, parentRun.responseMessageId))
+  }
+  const msgRow = host.database
+    .select({ value: max(conversationMessages.sequence) })
+    .from(conversationMessages)
+    .where(and(eq(conversationMessages.sessionId, sessionId), or(...msgConditions)))
+    .get()
+  const actRow = host.database
+    .select({ value: max(agentRunActivities.sequence) })
+    .from(agentRunActivities)
+    .where(
+      and(eq(agentRunActivities.sessionId, sessionId), eq(agentRunActivities.runId, parentRunId)),
+    )
+    .get()
+  return {
+    messageThroughSequence: msgRow?.value ?? 0,
+    activityThroughSequence: actRow?.value ?? -1,
+  }
 }

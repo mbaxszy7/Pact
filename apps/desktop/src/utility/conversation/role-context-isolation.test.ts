@@ -413,15 +413,12 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
     )
     expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
 
-    const result = await f.conversation.rebuildNativeContext({
+    f.db.conversationRepository.abandonColdUnacknowledgedRun({
       sessionId: f.sessionId,
+      runId: cold.run.id,
       agentId: 'claude',
-      intent: 'create',
-      clientOperationId: randomUUID(),
-      expectedRunId: cold.run.id,
       abandon: true,
     })
-    expect(result.ok).toBe(true)
     expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
     const contexts = f.db.conversationRepository.nativeContexts(f.sessionId)
     expect(contexts).toHaveLength(1)

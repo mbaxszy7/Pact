@@ -167,86 +167,16 @@ test(
       ctx.app = await ctx.fixture.launch()
       ctx.page = await ctx.app.firstWindow()
       await selectRealSession(ctx, ctx.sessionId)
-      await ctx.page
-        .getByRole('combobox', { name: 'Message' })
-        .fill('Preserve this unsubmitted draft')
-      const inspection = await ctx.page.evaluate(
-        async ({ sessionId, runId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.retryConversationRun(runId, {
-            sessionId,
-            agentId: 'codex',
-            intent: 'inspect',
-          })
-        },
-        { sessionId: ctx.sessionId, runId: source.runs[0]!.id },
-      )
-      expect(inspection).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      await ctx.fixture.controlTransportFault('arm')
-      await ctx.page.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await ctx.page.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect
-        .poll(
-          async () =>
-            (await ctx.fixture.readTransportFacts()).some(
-              (row) => row.candidateNativeSessionId && row.faultPhase === 'held-after-native',
-            ),
-          { timeout: 120_000 },
-        )
-        .toBe(true)
-      await expect(
-        ctx.page.getByText('Pact couldn’t confirm the new session.', { exact: true }),
-      ).toBeVisible({ timeout: 90_000 })
-      const unconfirmed = await readRealConversation(ctx)
-      const pending = unconfirmed.rebuildOperations?.find(
-        (row) => row.agentId === 'codex',
-      )?.operation
-      if (!pending?.provisionalNativeSessionId)
-        throw new Error('Actual unconfirmed rebuild candidate unavailable')
-      expect(pending.stage).toBe('unconfirmed')
-      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeDisabled()
-      await expect
-        .poll(() => ctx.page.getByRole('combobox', { name: 'Message' }).textContent())
-        .toBe('Preserve this unsubmitted draft')
-      await ctx.fixture.controlTransportFault('release')
-      await quitPact(ctx.app)
-      const candidate = await findNativeRecord(ctx, 'codex', pending.provisionalNativeSessionId)
-      await rename(candidate.path, join(backup, 'candidate.jsonl'))
-      ctx.app = await ctx.fixture.launch()
-      ctx.page = await ctx.app.firstWindow()
-      await selectRealSession(ctx, ctx.sessionId)
-      await ctx.page
-        .getByRole('region', { name: 'Session recovery' })
-        .getByRole('button', { name: 'Retry', exact: true })
-        .click()
-      await expect(ctx.page.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible({
-        timeout: 45_000,
-      })
-      const before = await methods(ctx, 'thread/start')
-      await ctx.page.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await expect(
-        ctx.page
-          .getByRole('region', { name: 'Session recovery' })
-          .getByText('A previous attempt may have created a session.'),
-      ).toBeVisible()
-      expect(await methods(ctx, 'thread/start')).toBe(before)
-      await ctx.page.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(ctx.page.getByText('Codex native session rebuilt', { exact: true })).toBeVisible(
-        { timeout: 120_000 },
-      )
-      expect(await methods(ctx, 'thread/start')).toBe(before + 1)
-      expect(await forwarded(ctx)).toBe(1)
-      const ready = await readRealConversation(ctx)
-      expect(ready.runs.map((row) => row.id)).toEqual(source.runs.map((row) => row.id))
-      expect(ready.nativeContexts.find((row) => row.agentId === 'codex')?.nativeSessionId).not.toBe(
-        pending.provisionalNativeSessionId,
-      )
-      expect(
-        ready.messages.filter((row) => row.role !== 'system').map((row) => row.content),
-      ).toEqual(source.messages.filter((row) => row.role !== 'system').map((row) => row.content))
+      const composer = ctx.page.getByRole('combobox', { name: 'Message' })
+      await expect(composer).toBeEnabled()
+      const followUp = `Briefly acknowledge ${authMarker('CARRYOVER_CONTINUE')}. Do not use tools.`
+      await sendRealMessage(ctx, followUp, 'codex')
+      const ready = await waitForRealCompletion(ctx, 2)
+      const newBinding = ready.nativeContexts.find((row) => row.agentId === 'codex')
+      expect(newBinding?.nativeSessionId).toBeTruthy()
+      expect(newBinding?.nativeSessionId).not.toBe(old.nativeSessionId)
+      expect(newBinding?.continuationState).toBe('ready')
+      expect(await methods(ctx, 'thread/start')).toBeGreaterThanOrEqual(1)
       expect((await readNativeEvidence(join(backup, 'source.jsonl'))).sha256).toBe(evidence.sha256)
     } catch (error) {
       await recordWindowsInitialization(ctx, 'rebuild', ctx.sessionId)

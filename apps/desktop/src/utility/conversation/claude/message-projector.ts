@@ -18,7 +18,13 @@ import {
 import type { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import type { NativeMemoryReservation, NativeWorkingMemory } from '../native-working-memory'
 import type { TurnResourceScope } from '../turn-resource-scope'
-import type { ClaudeAdapterRuntime, ClaudeNativeWork, ClaudeSteeringInput } from './types'
+import type {
+  ClaudeAdapterRuntime,
+  ClaudeNativeWork,
+  ClaudeNativeWorkObservation,
+  ClaudeRecordableEvidence,
+  ClaudeSteeringInput,
+} from './types'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
@@ -27,6 +33,7 @@ import { nativeEffectsUncertain } from '../native-file-changes'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
 import { extractClaudeAssistantUsage, extractClaudeResultUsage } from '../usage-metrics-normalizer'
 import {
+  clampActivityText,
   completedText,
   describeTool,
   fastModeDisabledDetail,
@@ -36,6 +43,7 @@ import {
   digestDelegateRoleInput,
   type ClaudePlanCaptureCoordinator,
 } from './plan-capture-coordinator'
+import { readBoundedRunId } from './types'
 
 export interface ClaudeMessageProjectorHost {
   readonly runtime: ClaudeAdapterRuntime
@@ -71,15 +79,34 @@ export interface ClaudeMessageProjectorHost {
   readonly setCurrentRequestMatched: (matched: boolean) => void
   readonly isForegroundReleased: () => boolean
   readonly isInterruptRequested: () => boolean
+  readonly isWakeInterruptRequested: () => boolean
   readonly getProjectionFailure: () => AgentExecutionError | undefined
   readonly getSpeedDetail: () => string | undefined
   readonly backgroundWork: () => 'working' | 'stoppable' | undefined
   readonly unfinishedSteering: () => boolean
-  readonly closeInput: () => void
   readonly recordEnding: (outcome: 'completed' | 'failed' | 'interrupted') => void
   readonly failProjection: (error: unknown, deferForegroundFailure?: boolean) => void
   readonly onObservedBackgroundActivity: () => void
+  readonly onNativeWorkObserved: (
+    observation: ClaudeNativeWorkObservation,
+    message: SDKMessage,
+  ) => void
+  readonly onPostTerminalWakeSignal: (
+    trigger:
+      | 'session_state'
+      | 'stream_event'
+      | 'assistant_text'
+      | 'assistant_tool'
+      | 'assistant_other',
+  ) => void
+  readonly onPostTerminalSessionIdle: () => void
+  readonly onPostTerminalWakeResult: (result: {
+    readonly emptyLifecycle: boolean
+    readonly originRunId?: string | undefined
+  }) => void
+  readonly onPostTerminalToolOverflow: () => void
   readonly onWakeAttributionContradicted?: (() => void) | undefined
+  readonly recordEvidence?: ((fact: ClaudeRecordableEvidence) => void) | undefined
   readonly onNativeQueueCancellationSupported: (supported: boolean) => void
   readonly onSkillCatalogChanged: () => void
   readonly onSteeredInputConsumed: (entry: ClaudeSteeringInput) => void
@@ -271,28 +298,128 @@ export class ClaudeMessageProjector {
     )
   }
 
-  private observePostTerminalRequestAttribution(message: SDKMessage): boolean {
-    // A native synthetic background update has no client request echo. Any explicit request echo
-    // on a post-terminal frame is checked BEFORE task discovery or report sink availability so
-    // an early foreign echo permanently revokes wake attribution, while a verified own-turn or
-    // completed-steer echo does NOT falsely wipe legitimately admitted wake delegations.
+  hasForeignBackgroundInput(): boolean {
+    return this.foreignBackgroundInput || this.nativeMessageIdentityUnconfirmed
+  }
+
+  private *projectPostTerminalToolUses(
+    message: Extract<SDKMessage, { type: 'assistant' }>,
+  ): Generator<NormalizedAgentEvent> {
+    if (this.host.getProjectionFailure() || !this.observedReportableTask) return
+    for (const block of message.message.content) {
+      if (block.type !== 'tool_use') continue
+      if (
+        block.name === this.host.titleToolName ||
+        block.name === this.host.reviewToolName ||
+        block.name === this.host.inputResultToolName ||
+        block.name === this.host.retentionToolName ||
+        block.name === this.host.publishPlanToolName ||
+        block.name === this.host.delegateRoleToolName ||
+        block.name === 'ExitPlanMode' ||
+        block.name === 'TodoWrite' ||
+        block.name === 'TaskCreate' ||
+        block.name === 'TaskUpdate' ||
+        block.name === 'TaskGet' ||
+        block.name === 'TaskList'
+      ) {
+        continue
+      }
+      if (!block.id || block.id.length > 1024) continue
+      if (!this.tools.has(block.id) && this.tools.size >= 64) {
+        this.host.onPostTerminalToolOverflow()
+        break
+      }
+      const activity = describeTool(block.name, block.input, this.host.input.cwd)
+      this.tools.set(block.id, { toolName: block.name, ...activity })
+      yield {
+        agentId: 'claude',
+        type: 'tool.started',
+        turnId: this.host.input.runId,
+        toolCallId: block.id,
+        toolName: block.name,
+        title: activity.title,
+        ...(activity.detail ? { detail: activity.detail } : {}),
+        ...(block.input !== undefined
+          ? { argSignature: canonicalToolKey(block.name, block.input) }
+          : {}),
+      }
+    }
+  }
+
+  private recordEvidence(fact: ClaudeRecordableEvidence): void {
+    if (this.host.recordEvidence) {
+      this.host.recordEvidence(fact)
+      return
+    }
+    this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, fact, {
+      includeTurnId: fact.kind === 'missing' ? false : this.host.isTurnStarted(),
+    })
+  }
+
+  private inspectPostTerminalAttribution(
+    message: SDKMessage,
+  ):
+    | { readonly kind: 'own_echo' }
+    | { readonly kind: 'foreign_input' }
+    | { readonly kind: 'wake_compatible'; readonly originRunId?: string | undefined } {
     const echoed: unknown = Reflect.get(message, 'user_message_uuid')
     const echoes: unknown = Reflect.get(message, 'user_message_uuids')
-    if (echoed === undefined && echoes === undefined) return false
-    const ownsInput = (id: unknown): boolean =>
-      typeof id === 'string' &&
-      (id === this.host.input.runId || this.host.steeredInputs.get(id)?.finished === true)
-    const isForeignOrMalformed =
-      (echoed !== undefined && !ownsInput(echoed)) ||
-      (echoes !== undefined &&
-        (!Array.isArray(echoes) ||
-          echoes.length > 64 ||
-          echoes.some((id: unknown) => !ownsInput(id))))
-    if (isForeignOrMalformed) {
+    if (echoed !== undefined || echoes !== undefined) {
+      const ownsInput = (id: unknown): boolean =>
+        typeof id === 'string' &&
+        (id === this.host.input.runId || this.host.steeredInputs.get(id)?.finished === true)
+      const isForeignOrMalformed =
+        (echoed !== undefined && !ownsInput(echoed)) ||
+        (echoes !== undefined &&
+          (!Array.isArray(echoes) ||
+            echoes.length > 64 ||
+            echoes.some((id: unknown) => !ownsInput(id))))
+      return isForeignOrMalformed ? { kind: 'foreign_input' } : { kind: 'own_echo' }
+    }
+    const origin: unknown = Reflect.get(message, 'origin')
+    if (origin === undefined) {
+      return { kind: 'wake_compatible' }
+    }
+    if (origin === null || typeof origin !== 'object') {
+      return { kind: 'foreign_input' }
+    }
+    if (Reflect.get(origin, 'kind') !== 'task-notification') {
+      return { kind: 'foreign_input' }
+    }
+    if (Reflect.get(origin, 'subkind') !== undefined) {
+      return { kind: 'foreign_input' }
+    }
+    const rawRunId: unknown = Reflect.get(origin, 'runId')
+    if (rawRunId !== undefined) {
+      if (typeof rawRunId !== 'string' || rawRunId.length === 0 || rawRunId.length > 256) {
+        return { kind: 'foreign_input' }
+      }
+      return { kind: 'wake_compatible', originRunId: rawRunId }
+    }
+    return { kind: 'wake_compatible' }
+  }
+
+  private observePostTerminalRequestAttribution(message: SDKMessage): boolean {
+    // A native synthetic background update has no client request echo and carries either no origin
+    // or a task-notification origin for an observed background task instance. Any explicit foreign
+    // request echo or non-task-notification origin permanently revokes wake attribution, while a
+    // verified own-turn/completed-steer echo skips background reporting without poisoning wakes.
+    const attribution = this.inspectPostTerminalAttribution(message)
+    if (attribution.kind === 'foreign_input') {
       this.foreignBackgroundInput = true
       this.host.onWakeAttributionContradicted?.()
+      return true
     }
-    return true
+    if (attribution.kind === 'own_echo') {
+      return true
+    }
+    if (
+      attribution.originRunId !== undefined &&
+      !this.host.nativeWork.hasObservedRunId(attribution.originRunId)
+    ) {
+      return true
+    }
+    return false
   }
 
   async backgroundReport(message: SDKMessage): Promise<void> {
@@ -394,23 +521,15 @@ export class ClaudeMessageProjector {
         false,
       )
     }
-    const previousWork = this.host.backgroundWork()
     if (this.host.isTerminalKnown()) {
       this.observePostTerminalRequestAttribution(message)
     }
-    this.host.nativeWork.observe(message)
-    if (providerSessionId === this.host.resolvedSessionId && message.type === 'system') {
-      if (message.subtype === 'background_tasks_changed' && message.tasks.length <= 64)
-        this.observedReportableTask ||= message.tasks.some(
-          (task) => task.ambient !== true && this.host.nativeWork.hasTask(task.task_id),
-        )
-      else if (
-        message.subtype === 'task_started' &&
-        message.ambient !== true &&
-        message.is_backgrounded !== false &&
-        this.host.nativeWork.hasTask(message.task_id)
-      )
-        this.observedReportableTask = true
+    const workObservation = this.host.nativeWork.observe(message)
+    if (
+      providerSessionId === this.host.resolvedSessionId &&
+      workObservation.reportableBackgroundObserved
+    ) {
+      this.observedReportableTask = true
     }
     if (!this.observedBackgroundActivity && this.host.nativeWork.pending) {
       this.observedBackgroundActivity = true
@@ -420,10 +539,8 @@ export class ClaudeMessageProjector {
         'Native hooks or background work may modify files beyond the available operation evidence.',
       )
     }
+    this.host.onNativeWorkObserved(workObservation, message)
     if (this.host.isTerminalKnown()) {
-      if (!this.host.nativeWork.active) this.host.closeInput()
-      if (previousWork !== this.host.backgroundWork())
-        this.host.input.host?.effects?.backgroundWorkChanged?.()
       if (
         this.observedReportableTask &&
         providerSessionId === this.host.resolvedSessionId &&
@@ -434,16 +551,25 @@ export class ClaudeMessageProjector {
         message.task_id &&
         message.task_id.length <= 1024 &&
         ['completed', 'failed', 'stopped'].includes(message.status)
-      )
+      ) {
+        const parsedRun = readBoundedRunId(message)
         yield {
           agentId: 'claude',
           type: 'tool.completed',
           turnId: this.host.input.runId,
-          toolCallId: `background-task:${message.task_id}`,
-          toolName: 'Background task',
-          title: `Background task ${message.status}`,
-          outcome: message.status === 'completed' ? 'completed' : 'failed',
+          toolCallId: parsedRun.value
+            ? `background-task:${message.task_id}:${parsedRun.value}`
+            : `background-task:${message.task_id}`,
+          toolName: 'background_task',
+          title: 'background_task',
+          outcome:
+            message.status === 'completed'
+              ? 'completed'
+              : message.status === 'stopped'
+                ? 'interrupted'
+                : 'failed',
         }
+      }
     }
     if (message.type === 'system' && message.subtype === 'init')
       this.host.onNativeQueueCancellationSupported(
@@ -476,11 +602,107 @@ export class ClaudeMessageProjector {
         }
       }
     }
-    if (
-      this.host.isTerminalKnown() &&
-      ['assistant', 'stream_event', 'result'].includes(message.type)
-    )
-      return
+    if (this.host.isTerminalKnown()) {
+      if (
+        message.type === 'system' &&
+        message.subtype === 'session_state_changed' &&
+        providerSessionId === this.host.resolvedSessionId &&
+        !this.foreignBackgroundInput &&
+        !this.nativeMessageIdentityUnconfirmed
+      ) {
+        if (message.state === 'running' || message.state === 'requires_action') {
+          this.host.onPostTerminalWakeSignal('session_state')
+        } else if (message.state === 'idle') {
+          this.host.onPostTerminalSessionIdle()
+        }
+      }
+      if (message.type === 'stream_event') {
+        if (
+          providerSessionId === this.host.resolvedSessionId &&
+          message.parent_tool_use_id === null &&
+          !this.foreignBackgroundInput &&
+          !this.nativeMessageIdentityUnconfirmed
+        ) {
+          this.host.onPostTerminalWakeSignal('stream_event')
+        }
+        return
+      }
+      if (message.type === 'assistant') {
+        if (
+          providerSessionId === this.host.resolvedSessionId &&
+          message.parent_tool_use_id === null &&
+          !message.resume_reason &&
+          !message.aborted &&
+          !message.error &&
+          !this.foreignBackgroundInput &&
+          !this.nativeMessageIdentityUnconfirmed &&
+          !this.host.answer.hasNativeMessage(message.message.id)
+        ) {
+          const attribution = this.inspectPostTerminalAttribution(message)
+          if (attribution.kind === 'foreign_input') {
+            this.foreignBackgroundInput = true
+            this.host.onWakeAttributionContradicted?.()
+            return
+          }
+          if (
+            attribution.kind === 'own_echo' ||
+            (attribution.originRunId !== undefined &&
+              !this.host.nativeWork.hasObservedRunId(attribution.originRunId))
+          ) {
+            return
+          }
+          const contentBlocks = Array.isArray(message.message.content)
+            ? message.message.content
+            : []
+          const hasToolUse = contentBlocks.some(
+            (block) =>
+              block !== null &&
+              typeof block === 'object' &&
+              Reflect.get(block, 'type') === 'tool_use',
+          )
+          const hasVisibleText = contentBlocks.some((block) => {
+            if (block === null || typeof block !== 'object') return false
+            if (Reflect.get(block, 'type') !== 'text') return false
+            const text = Reflect.get(block, 'text')
+            return typeof text === 'string' && text.trim().length > 0
+          })
+          this.host.onPostTerminalWakeSignal(
+            hasToolUse ? 'assistant_tool' : hasVisibleText ? 'assistant_text' : 'assistant_other',
+          )
+          yield* this.projectPostTerminalToolUses(message)
+        }
+        return
+      }
+      if (message.type === 'result') {
+        if (
+          (providerSessionId && providerSessionId !== this.host.resolvedSessionId) ||
+          this.foreignBackgroundInput ||
+          this.nativeMessageIdentityUnconfirmed
+        ) {
+          return
+        }
+        const attribution = this.inspectPostTerminalAttribution(message)
+        if (attribution.kind === 'foreign_input') {
+          this.foreignBackgroundInput = true
+          this.host.onWakeAttributionContradicted?.()
+          return
+        }
+        if (attribution.kind === 'own_echo') {
+          return
+        }
+        if (
+          attribution.originRunId !== undefined &&
+          !this.host.nativeWork.hasObservedRunId(attribution.originRunId)
+        ) {
+          return
+        }
+        this.host.onPostTerminalWakeResult({
+          emptyLifecycle: isEmptyTaskNotificationLifecycleResult(message),
+          originRunId: attribution.originRunId,
+        })
+        return
+      }
+    }
     const echoed = Reflect.get(message, 'user_message_uuid')
     const echoes = Reflect.get(message, 'user_message_uuids')
     const explicit = typeof echoed === 'string' || Array.isArray(echoes)
@@ -504,7 +726,7 @@ export class ClaudeMessageProjector {
       )
     if (explicit && !this.host.isTerminalKnown()) {
       if (this.host.isCurrentRequestMatched() && !matched)
-        this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+        this.recordEvidence({
           kind: 'no_evidence',
           reason:
             'The live native stream changed request identity without a matching terminal receipt.',
@@ -518,12 +740,12 @@ export class ClaudeMessageProjector {
       !this.host.isTerminalKnown()
     ) {
       if (message.state === 'requires_action')
-        this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+        this.recordEvidence({
           kind: 'waiting_user',
           source: 'live_runtime',
         })
       else if (message.state === 'running')
-        this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+        this.recordEvidence({
           kind: 'running',
           source: 'live_runtime',
         })
@@ -1256,11 +1478,16 @@ export class ClaudeMessageProjector {
         toolName: activity.toolName,
         title:
           activity.toolName === 'Skill'
-            ? `${activity.title} · ${block.is_error ? 'Invocation failed' : 'Loaded'}`
-            : activity.title,
+            ? clampActivityText(
+                `${activity.title} · ${block.is_error ? 'Invocation failed' : 'Loaded'}`,
+                160,
+              )
+            : clampActivityText(activity.title, 160),
         ...(activity.detail ? { detail: activity.detail } : {}),
         outcome: block.is_error
-          ? this.host.isInterruptRequested() || this.host.signal.aborted
+          ? this.host.isInterruptRequested() ||
+            this.host.isWakeInterruptRequested() ||
+            this.host.signal.aborted
             ? 'interrupted'
             : 'failed'
           : 'completed',
@@ -1274,7 +1501,7 @@ export class ClaudeMessageProjector {
   ): Generator<NormalizedAgentEvent> {
     const planCapture = this.host.planCapture
     if (!matched) {
-      this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+      this.recordEvidence({
         kind: 'no_evidence',
         reason: 'A native result did not identify this exact user request.',
       })
@@ -1365,7 +1592,6 @@ export class ClaudeMessageProjector {
     this.deferredResult = undefined
     this.deferredEnding = undefined
     this.deferredResultMemory.resize(0)
-    if (!this.host.nativeWork.active) this.host.closeInput()
     this.host.recordEnding(outcome)
     const projectionFailure = this.host.getProjectionFailure()
     if (projectionFailure) {
@@ -1390,7 +1616,7 @@ export class ClaudeMessageProjector {
       }
     }
     if (message.subtype !== 'success' || message.is_error) {
-      this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+      this.recordEvidence({
         kind: 'ended',
         source: 'live_terminal',
         outcome,
@@ -1442,7 +1668,7 @@ export class ClaudeMessageProjector {
       this.host.failProjection(error)
       return
     }
-    this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+    this.recordEvidence({
       kind: 'ended',
       source: 'live_terminal',
       outcome,
@@ -1550,4 +1776,21 @@ function extractClaudeCreatedTaskId(message: unknown, content: unknown): string 
   }
   const match = /\bTask\s*#([A-Za-z0-9_-]{1,64})\b/iu.exec(trimmed)
   return match?.[1]
+}
+
+function isEmptyTaskNotificationLifecycleResult(
+  message: Extract<SDKMessage, { type: 'result' }>,
+): boolean {
+  const origin: unknown = Reflect.get(message, 'origin')
+  const originKind =
+    origin !== null && typeof origin === 'object' ? Reflect.get(origin, 'kind') : undefined
+  const numTurns: unknown = Reflect.get(message, 'num_turns')
+  const resultText: unknown = Reflect.get(message, 'result')
+  return (
+    (originKind === 'task-notification' || originKind === undefined) &&
+    message.subtype === 'success' &&
+    numTurns === 0 &&
+    !message.is_error &&
+    (resultText === undefined || resultText === '')
+  )
 }

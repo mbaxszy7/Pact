@@ -537,8 +537,6 @@ it('keeps the actual recovered conversation Composer read-only until both native
     onSaveCommentDraft: complete,
     onRemoveCommentDraft: complete,
     onStop: complete,
-    onRebuildNativeContext: complete,
-    onCheckNativeContext: complete,
     onUndoWorkspaceChanges: complete,
     onRespondNativeInput: complete,
     nativeInputDrafts: {},

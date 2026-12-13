@@ -4,7 +4,6 @@ import {
   containsPactPromptEnvelopeMarker,
   createUnavailableAgentAdapter,
   serializeAgentPromptEnvelope,
-  type AgentNativeContextRebuildResult,
   type AgentNativeForkBoundary,
   type AgentNativeForkWitness,
 } from './index.js'
@@ -21,7 +20,7 @@ describe('agent adapter seam', () => {
     await expect(adapter.dispose()).resolves.toBeUndefined()
   })
 
-  it('supports agy fork boundaries, B2 separate nativeInputIds, and rebuild initialization witnesses', () => {
+  it('supports agy fork boundaries and B2 separate nativeInputIds', () => {
     const boundary: AgentNativeForkBoundary = {
       provider: 'agy',
       nativeSessionId: 'agy-parent-uuid',
@@ -62,23 +61,10 @@ describe('agent adapter seam', () => {
       initializedPrefixBytes: 512,
       initializedPrefixRecords: 8,
     }
-    const rebuild: AgentNativeContextRebuildResult = {
-      nativeSessionId: 'agy-rebuilt-uuid',
-      initializationWitness: {
-        kind: 'agy_rebuild_v1',
-        nativeSessionId: 'agy-rebuilt-uuid',
-        pbSha256: 'd'.repeat(64),
-        pbBytes: 1024,
-        stepCount: 2,
-        sourceHash: 'e'.repeat(64),
-        coldLoadVerifiedAt: '2026-11-19T00:00:00.000Z',
-      },
-    }
 
     expect(boundary.nativeTurnId).toBe('turn-2')
     expect(boundary.nativeInputIds).toEqual(['input-2a', 'input-2b'])
     expect(witness.provider).toBe('agy')
-    expect(rebuild.initializationWitness?.kind).toBe('agy_rebuild_v1')
   })
 })
 

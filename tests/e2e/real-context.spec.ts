@@ -134,54 +134,16 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeDisabled()
 
       // SIGKILL does not prove a Native Turn ending. Preserve the actual Native
-      // file, close every owned executor, then let real Retry establish that the
-      // old identity is unavailable before an explicit confirmed Rebuild.
+      // file, close every owned executor, then send an explicit new Claude request
+      // which self-heals via context carryover without ever rerunning Codex.
       await quitPact(ctx.app)
       const preserved = await preserveOwnedClaudeHistory(ctx, peer.nativeSessionId)
       ctx.app = await ctx.fixture.launch()
       ctx.page = await ctx.app.firstWindow()
       await selectRealSession(ctx, ctx.sessionId)
-      const inspected = await ctx.page.evaluate(
-        async ({ sessionId, runId }) => {
-          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-          return bridge.retryConversationRun(runId, {
-            sessionId,
-            agentId: 'claude',
-            intent: 'inspect',
-          })
-        },
-        { sessionId: ctx.sessionId, runId: peer.id },
-      )
-      expect(inspected).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      const recovery = ctx.page.getByRole('region', { name: 'Session recovery' })
-      await expect(recovery.getByRole('button', { name: 'Rebuild…', exact: true })).toBeVisible({
+      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled({
         timeout: 30_000,
       })
-      await recovery.getByRole('button', { name: 'Rebuild…', exact: true }).click()
-      await expect(recovery).toContainText(
-        'Chat history and drafts stay saved; the earlier task won’t run again.',
-      )
-      await recovery.getByRole('button', { name: 'Confirm rebuild', exact: true }).click()
-      await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled({
-        timeout: 120_000,
-      })
-      const rebuilt = await readRealConversation(ctx)
-      expect(rebuilt.runs.map((run) => run.id)).toEqual(failed.runs.map((run) => run.id))
-      expect(rebuilt.runs.find((run) => run.id === peer.id)?.failureKind).toBe(
-        'transient_transport',
-      )
-      expect(
-        rebuilt.nativeContexts.find((binding) => binding.agentId === 'codex')?.nativeSessionId,
-      ).toBe(primary.nativeSessionId)
-      const newClaude = rebuilt.nativeContexts.find((binding) => binding.agentId === 'claude')
-      expect(newClaude?.continuationState).toBe('ready')
-      expect(newClaude?.nativeSessionId).not.toBe(peer.nativeSessionId)
-      if (!newClaude?.nativeSessionId)
-        throw new Error('Confirmed real Claude rebuild identity is missing')
-      const beforeNewTask = await findNativeRecord(ctx, 'claude', newClaude.nativeSessionId)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
       )
@@ -201,16 +163,14 @@ test.describe('real evidence', { tag: ['@real', '@real-extended'] }, () => {
       const actualNew = claudeRuns.find((run) => run.id !== peer.id)
       expect(actualNew).toMatchObject({
         status: 'completed',
-        nativeSessionId: newClaude.nativeSessionId,
       })
+      expect(actualNew?.nativeSessionId).toBeTruthy()
+      expect(actualNew?.nativeSessionId).not.toBe(peer.nativeSessionId)
       expect(answerFor(completed, actualNew?.id)).toContain(newMarker)
       expect(completed.messages.filter((message) => message.role === 'user')).toHaveLength(3)
       expect((await findNativeRecord(ctx, 'codex', primary.nativeSessionId)).codexModelStarts).toBe(
         1,
       )
-      expect(
-        (await findNativeRecord(ctx, 'claude', newClaude.nativeSessionId)).claudeUserInputs,
-      ).toBe(beforeNewTask.claudeUserInputs + 1)
       expect(await fileHash(preserved.path)).toBe(preserved.hash)
       await expect(ctx.page.getByRole('combobox', { name: 'Message' })).toBeEnabled()
     } finally {

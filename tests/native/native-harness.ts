@@ -29,15 +29,10 @@ import { promisify } from 'node:util'
 
 import type {
   AgentAdapter,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
   AgentNativeProbeInput,
   AgentNativeTitleInput,
 } from '../../packages/agent-runtime/src/index.js'
-import type {
-  NativeContextRebuildChunk,
-  NativeProbeResult,
-} from '../../packages/contracts/src/index.js'
+import type { NativeProbeResult } from '../../packages/contracts/src/index.js'
 
 import {
   OwnedProcessGroup,
@@ -769,11 +764,6 @@ export interface NativeAdapter {
     input: AgentNativeTitleInput,
     signal: AbortSignal,
   ): Promise<'synchronized' | 'unavailable' | 'unknown_delivery'>
-  rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult>
   probeNativeStatus(input: AgentNativeProbeInput, signal: AbortSignal): Promise<NativeProbeResult>
   prepareNativeFork(
     input: {
@@ -821,13 +811,7 @@ export interface AdapterBundle {
       | undefined,
     readOptions: { storageRoot: string },
   ) => NativeAdapter
-  AgyAgentAdapter: new (options: Record<string, unknown>) => NativeAdapter & {
-    inspectNativeRebuild(
-      input: AgentNativeContextRebuildInput,
-      source: AsyncIterable<NativeContextRebuildChunk>,
-      signal: AbortSignal,
-    ): Promise<AgentNativeContextRebuildResult | undefined>
-  }
+  AgyAgentAdapter: new (options: Record<string, unknown>) => NativeAdapter
   AgyAcpConnection: new (
     child: ChildProcessWithoutNullStreams,
     canonicalCwd: string,
@@ -875,52 +859,6 @@ export interface AdapterBundle {
     forkFiles: object,
     defaultAppDataDir?: string,
   ) => {
-    writeRebuildSeed: (
-      input: {
-        appDataDir: string
-        cwd: string
-        candidateSessionId: string
-        sourceHash?: string
-        chunks: AsyncIterable<{ chunk: NativeContextRebuildChunk }>
-      },
-      signal: AbortSignal,
-    ) => Promise<{
-      seedHash: string
-      chunkCount: number
-      stepCount: number
-      verifiedPrefixBytes: number
-      verifiedPrefixSha256: string
-      pbSha256?: string
-      pbBytes?: number
-      initializationWitness?: Record<string, unknown>
-    }>
-    confirmRebuildColdLoad?: (
-      input: {
-        cwd: string
-        appDataDir: string
-        nativeSessionId: string
-        sourceHash: string
-        pbSha256: string
-        pbBytes: number
-        stepCount: 2
-      },
-      signal: AbortSignal,
-    ) => Promise<Record<string, unknown>>
-    inspectRebuildSeed: (
-      input: {
-        appDataDir: string
-        cwd: string
-        nativeSessionId: string
-        sourceHash?: string
-        chunks: AsyncIterable<NativeContextRebuildChunk>
-      },
-      signal: AbortSignal,
-    ) => Promise<{
-      verified: boolean
-      seedHash: string
-      stepCount: number
-      initializationWitness?: Record<string, unknown>
-    }>
     [key: string]: unknown
   }
   agyNativeStorage: Record<string, unknown>

@@ -3,7 +3,6 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 /* oxlint-disable typescript/no-unsafe-type-assertion -- The fake process is a deliberately minimal protocol boundary stub. */
 import { EventEmitter } from 'node:events'
-import { writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
@@ -74,7 +73,6 @@ import type {
 
 import {
   createRunStopAbortReason,
-  type AgentNativeContextRebuildInput,
   type AgentNativeInputProbeInput,
   type AgentRunInput,
   type AgentSteerInput,
@@ -2247,50 +2245,17 @@ describe('Codex Agent lifecycle', () => {
     }
   })
 
-  it('checks and rebuilds a missing Native Session without starting a model Turn', async () => {
+  it('checks a missing Native Session without starting a model Turn', async () => {
     const storageRoot = await mkdtemp(join(tmpdir(), 'pact-codex-legacy-home-'))
     nativeHomes.push(storageRoot)
-    const nativePath = join(storageRoot, 'one.jsonl')
     const methods: string[] = []
-    const injected: unknown[] = []
     const child = fakeCodexProcess((request, respond) => {
       const id = Reflect.get(request, 'id')
       const method = Reflect.get(request, 'method') as string
       methods.push(method)
       if (method === 'initialize') respond({ id, result: {} })
       else if (method === 'thread/read') {
-        const threadId = Reflect.get(Reflect.get(request, 'params') as object, 'threadId')
-        respond(
-          threadId === 'missing-thread'
-            ? { id, error: { code: -32_001, message: 'Unknown thread: not found' } }
-            : {
-                id,
-                result: {
-                  thread: { id: 'rebuilt-thread', path: nativePath, status: { type: 'idle' } },
-                },
-              },
-        )
-      } else if (method === 'thread/start') {
-        respond({ id, result: { thread: { id: 'rebuilt-thread' } } })
-      } else if (method === 'thread/inject_items') {
-        injected.push(
-          ...(Reflect.get(Reflect.get(request, 'params') as object, 'items') as unknown[]),
-        )
-        writeFileSync(
-          nativePath,
-          [
-            { type: 'session_meta', payload: { id: 'rebuilt-thread' } },
-            ...injected.map((item) => ({ type: 'response_item', payload: item })),
-          ]
-            .map((record) => JSON.stringify(record) + '\n')
-            .join(''),
-        )
-        respond({ id, result: {} })
-      } else if (method === 'thread/items/list') {
-        respond({
-          id,
-          result: { data: [], nextCursor: null },
-        })
+        respond({ id, error: { code: -32_001, message: 'Unknown thread: not found' } })
       }
     })
     const adapter = new CodexAgentAdapter('/fake/codex', () => child, { storageRoot })
@@ -2311,86 +2276,12 @@ describe('Codex Agent lifecycle', () => {
           new AbortController().signal,
         ),
       ).resolves.toMatchObject({ kind: 'missing', source: 'native_error' })
-      await expect(
-        adapter.rebuildNativeContext(
-          {
-            rebuildId: 'rebuild-1',
-            sessionId: 'session-1',
-            cwd: '/project',
-            model: null,
-            effort: null,
-          },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).resolves.toMatchObject({
-        nativeSessionId: 'rebuilt-thread',
-        initializationWitness: { kind: 'codex_rollout_v1' },
-      })
       expect(methods).toContain('thread/read')
-      expect(methods).toContain('thread/inject_items')
       expect(methods).not.toContain('turn/start')
-      expect(injected).toHaveLength(2)
     } finally {
       await adapter.dispose()
     }
   })
-
-  it.each(['invalid-params', 'before-dispatch', 'disconnect', 'internal-error'] as const)(
-    'settles creation only when native startup is definitely absent: %s',
-    async (fault) => {
-      const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-      const controller = new AbortController()
-      const child = fakeCodexProcess((request, respond) => {
-        const id = Reflect.get(request, 'id'),
-          method = Reflect.get(request, 'method')
-        if (method === 'initialize') respond({ id, result: {} })
-        else if (method === 'thread/start') {
-          if (fault === 'disconnect')
-            queueMicrotask(() => {
-              Object.assign(child, { exitCode: 1 })
-              child.emit('exit', 1, null)
-              child.emit('close', 1, null)
-            })
-          else
-            respond({
-              id,
-              error: {
-                code: fault === 'invalid-params' ? -32602 : -32603,
-                message: 'Creation rejected',
-              },
-            })
-        }
-      })
-      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-      try {
-        await expect(
-          adapter.rebuildNativeContext(
-            {
-              rebuildId: 'refused-creation',
-              sessionId: 'session-1',
-              cwd: '/project',
-              model: null,
-              effort: null,
-              reportNativeWork: report,
-              onNativeCreationDispatched: async () => {
-                if (fault === 'before-dispatch') controller.abort()
-              },
-            },
-            codexRebuildSource(),
-            controller.signal,
-          ),
-        ).rejects.toThrow(/rejected|interrupted|exited/iu)
-        const absent = fault === 'invalid-params' || fault === 'before-dispatch'
-        expect(report.mock.calls.map(([value]) => value.state)).toEqual(absent ? ['settled'] : [])
-        // A dead transport releases memory, while the absent settled report keeps
-        // persistent creation work unknown when Conversation records failure.
-        expect(adapter.hasActiveBackgroundWork()).toBe(!absent && fault !== 'disconnect')
-      } finally {
-        await adapter.dispose()
-      }
-    },
-  )
 
   it('keeps an observed Hook owned across a terminal and settles only its matching completion', async () => {
     const report =
@@ -2558,151 +2449,6 @@ describe('Codex Agent lifecycle', () => {
       expect(reports[0]).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' }))
       expect(reports[1]).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' }))
     } finally {
-      await adapter.dispose()
-    }
-  })
-
-  it('does not let an unidentified old creation consume the next creation Hook', async () => {
-    const oldReport = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    const newReport = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    let starts = 0
-    let notify: ((value: object) => void) | undefined
-    const child = fakeCodexProcess((request, respond, send) => {
-      const id = Reflect.get(request, 'id'),
-        method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        starts += 1
-        if (starts === 1) respond({ id, error: { code: -32603, message: 'Creation unconfirmed' } })
-        else {
-          notify = send
-          send({
-            method: 'hook/started',
-            params: {
-              threadId: 'new-thread',
-              turnId: null,
-              run: { id: 'new-hook', status: 'running' },
-            },
-          })
-          respond({ id, result: { thread: { id: 'new-thread' } } })
-        }
-      } else if (method === 'thread/read')
-        respond({ id, result: { thread: { id: 'new-thread', status: { type: 'idle' } } } })
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-    const base = { sessionId: 'session-1', cwd: '/project', model: null, effort: null }
-    try {
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'old', reportNativeWork: oldReport },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow('Creation unconfirmed')
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'new', permissionMode: 'full', reportNativeWork: newReport },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow(/native.*permission|permission.*mode/iu)
-      expect(newReport).not.toHaveBeenCalled()
-      notify!({
-        method: 'hook/completed',
-        params: {
-          threadId: 'new-thread',
-          turnId: null,
-          run: { id: 'new-hook', status: 'completed' },
-        },
-      })
-      await vi.waitFor(() =>
-        expect(newReport).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' })),
-      )
-      expect(oldReport).not.toHaveBeenCalled()
-      expect(adapter.hasActiveBackgroundWork('old')).toBe(true)
-      expect(adapter.hasActiveBackgroundWork('new')).toBe(false)
-    } finally {
-      await adapter.dispose()
-    }
-  })
-
-  it('routes startup MCP input to the current creator while an unidentified old creation remains unknown', async () => {
-    const oldInput = vi.fn<
-      NonNullable<
-        NonNullable<NonNullable<AgentRunInput['host']>['interactions']>['requestUserInput']
-      >
-    >(async () => ({
-      action: 'decline',
-    }))
-    let answer: ((value: { action: 'decline' }) => void) | undefined
-    const newInput = vi.fn<
-      NonNullable<
-        NonNullable<NonNullable<AgentRunInput['host']>['interactions']>['requestUserInput']
-      >
-    >(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve
-        }),
-    )
-    const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    let starts = 0
-    const child = fakeCodexProcess((request, respond, send) => {
-      const id = Reflect.get(request, 'id'),
-        method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        starts += 1
-        if (starts === 1) respond({ id, error: { code: -32603, message: 'Creation unconfirmed' } })
-        else {
-          send({
-            id: 'new-input',
-            method: 'mcpServer/elicitation/request',
-            params: {
-              threadId: 'new-thread',
-              mode: 'form',
-              requestedSchema: { type: 'object', properties: { choice: { type: 'string' } } },
-            },
-          })
-          respond({ id, result: { thread: { id: 'new-thread' } } })
-        }
-      } else if (method === 'thread/read')
-        respond({ id, result: { thread: { id: 'new-thread', status: { type: 'idle' } } } })
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-    const base = { sessionId: 'session-1', cwd: '/project', model: null, effort: null }
-    try {
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'old', requestUserInput: oldInput },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow('Creation unconfirmed')
-      await expect(
-        adapter.rebuildNativeContext(
-          {
-            ...base,
-            rebuildId: 'new',
-            permissionMode: 'full',
-            reportNativeWork: report,
-            requestUserInput: newInput,
-          },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow(/native.*permission|permission.*mode/iu)
-      expect(oldInput).not.toHaveBeenCalled()
-      expect(newInput).toHaveBeenCalledOnce()
-      expect(newInput.mock.calls[0]![0].nativeSessionId).toBe('new-thread')
-      expect(report).not.toHaveBeenCalled()
-      answer!({ action: 'decline' })
-      await vi.waitFor(() =>
-        expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' })),
-      )
-      expect(adapter.hasActiveBackgroundWork('old')).toBe(true)
-    } finally {
-      answer?.({ action: 'decline' })
       await adapter.dispose()
     }
   })
@@ -5308,29 +5054,6 @@ function forkingFactory(
       return child
     }
     return Reflect.get(child, 'spawnReader')()
-  }
-}
-
-async function* codexRebuildSource() {
-  yield {
-    kind: 'message' as const,
-    messageId: 'message-1',
-    sequence: 0,
-    speaker: 'user' as const,
-    state: 'complete' as const,
-    part: 0,
-    final: true,
-    content: 'Original question',
-  }
-  yield {
-    kind: 'message' as const,
-    messageId: 'message-2',
-    sequence: 1,
-    speaker: 'codex' as const,
-    state: 'incomplete' as const,
-    part: 0,
-    final: true,
-    content: 'Partial answer',
   }
 }
 

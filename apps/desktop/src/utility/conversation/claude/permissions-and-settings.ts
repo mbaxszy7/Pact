@@ -14,18 +14,51 @@ import { basename, isAbsolute, relative, resolve as resolvePath } from 'node:pat
 import { StringDecoder } from 'node:string_decoder'
 
 import type {
+  AgentPromptEnvelope,
   AgentRunInput,
+  AgentSteerResult,
   NativePermissionRequester,
   NativeUserInputRequester,
 } from '@pact/agent-runtime'
-import type { NativePermissionRequest, SessionPermissionMode } from '@pact/contracts'
+import type {
+  CollaborationTask,
+  CollaborationTurnAuthorization,
+  NativePermissionRequest,
+  PactMcpServerName,
+  RunEffectiveExecutionSettings,
+  SessionPermissionMode,
+} from '@pact/contracts'
 
 import { agentPromptImageGroups, resolveReadOnlyModeFlags } from '@pact/agent-runtime'
-import { NATIVE_PERMISSION_REQUESTS, nativePermissionRequestSchema } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  NATIVE_PERMISSION_REQUESTS,
+  PACT_MCP_SERVER_NAMES,
+  SESSION_CONTROL_READ_TOOL_NAMES,
+  collaborationAskMode,
+  collaborationOpenPlanPublishAllowed,
+  collaborationPlanRetentionAllowed,
+  nativePermissionRequestSchema,
+  resolvePactMcpServerName,
+} from '@pact/contracts'
+
+import type { TurnResourceScope } from '../turn-resource-scope'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
 import {
+  CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
+  CLAUDE_READ_ONLY_TOOLS,
+  CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
+  CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+  buildClaudeReadOnlySubagentDefinitions,
+  collaborationInputResultAllowed,
+  collaborationInstructions,
+  collaborationPlanMode,
+  collaborationPlanningInstructions,
+  collaborationReadOnly,
+  collaborationReviewMode,
+  frozenSourceInstructions,
   isClaudeReadOnlyTool,
   isClaudeRoleReadOnlyDisallowedTool,
   validateReadOnlyClaudeAgentInput,
@@ -39,12 +72,14 @@ import {
   NativePermissionWait,
   safeNativePermissionText,
 } from '../native-permission-wait'
+import { nativeSkillCatalog } from '../native-skill-catalog'
 import { claudeQuestions, nativeElicitation } from '../native-user-input'
 import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
 import {
   FAST_MODE_CHECK_TIMEOUT_MS,
   PERMISSION_MODE_TIMEOUT_MS,
   type ClaudeEffort,
+  type ClaudeSteeringInput,
   type PlanSubmissionRejection,
 } from './types'
 
@@ -252,6 +287,44 @@ export async function configureFastMode(
     // Retire read-only control listeners even if the SDK's own pending ACK
     // arrives late. Unknown flag application leaves the prompt gate closed.
     controller.abort()
+  }
+}
+
+export async function readClaudeAppliedSettings(params: {
+  readonly session: ReturnType<typeof query>
+  readonly actor: ChildProcess | undefined
+  readonly input: Pick<AgentRunInput, 'speed' | 'permissionMode'>
+  readonly signal: AbortSignal
+  readonly memory: NativeWorkingMemory
+}): Promise<RunEffectiveExecutionSettings | undefined> {
+  const initialization = await params.session.initializationResult()
+  const actual = await readRunSettings(params.actor, params.signal, params.memory)
+  const permission = Reflect.get(initialization, 'current_permission_mode')
+  const speed =
+    actual.fastMode === true
+      ? 'fast'
+      : actual.fastMode === false || (params.input.speed === 'standard' && actual.fastModeDisabled)
+        ? 'standard'
+        : undefined
+  if (
+    !speed ||
+    !actual.configurationSha256 ||
+    typeof permission !== 'string' ||
+    !['default', 'auto', 'plan', 'bypassPermissions', 'acceptEdits', 'dontAsk'].includes(permission)
+  ) {
+    return undefined
+  }
+  return {
+    version: 1,
+    provider: 'claude',
+    model: actual.model,
+    effort: { known: true, value: actual.effort },
+    speed,
+    permissionMode: params.input.permissionMode ?? 'native',
+    configurationSha256: createHash('sha256')
+      .update(JSON.stringify({ settings: actual.configurationSha256, permission, speed }))
+      .digest('hex'),
+    provenance: 'claude_applied_settings',
   }
 }
 
@@ -1069,6 +1142,16 @@ export function isClaudeHookOnFailureUnsupportedError(error: unknown): boolean {
   return error instanceof Error && /does not honor onFailure on hook matchers/iu.test(error.message)
 }
 
+const MAX_ACTIVITY_TITLE_CHARS = 160
+const MAX_SKILL_BASE_TITLE_CHARS = 140
+const MAX_ACTIVITY_DETAIL_CHARS = 500
+
+export function clampActivityText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value
+  const codePoints = Array.from(value)
+  return codePoints.length <= maxChars ? value : codePoints.slice(0, maxChars).join('')
+}
+
 export function describeTool(
   toolName: string,
   input: unknown,
@@ -1083,31 +1166,39 @@ export function describeTool(
   const pattern =
     typeof patternValue === 'string' ? AgentActivityDetail.redact(patternValue) : undefined
 
+  let title: string
+  let detail: string | undefined
   switch (toolName) {
     case 'Skill': {
       const name = values ? Reflect.get(values, 'skill') : undefined
-      return {
-        title:
-          typeof name === 'string' ? `Skill /${name.slice(0, 160)}` : 'Native Skill invocation',
-      }
+      // Reserve 20 chars so appending ` · Invocation failed` on tool.completed stays <= 160 chars.
+      title =
+        typeof name === 'string'
+          ? clampActivityText(`Skill /${name}`, MAX_SKILL_BASE_TITLE_CHARS)
+          : 'Native Skill invocation'
+      break
     }
     case 'Read':
-      return {
-        title: path ? `Reading ${basename(path)}` : 'Reading a file',
-        ...(path ? { detail: path } : {}),
-      }
+      title = path ? `Reading ${basename(path)}` : 'Reading a file'
+      detail = path || undefined
+      break
     case 'Grep':
-      return {
-        title: 'Searching the project',
-        ...(pattern || path ? { detail: [pattern, path].filter(Boolean).join(' · ') } : {}),
-      }
+      title = 'Searching the project'
+      detail = pattern || path ? [pattern, path].filter(Boolean).join(' · ') : undefined
+      break
     case 'Glob':
-      return {
-        title: 'Finding files',
-        ...(pattern ? { detail: pattern } : {}),
-      }
+      title = 'Finding files'
+      detail = pattern || undefined
+      break
     default:
-      return { title: `Using ${humanizeToolName(toolName)}` }
+      title = `Using ${humanizeToolName(toolName)}`
+      break
+  }
+  const boundedTitle = clampActivityText(title, MAX_ACTIVITY_TITLE_CHARS)
+  const boundedDetail = detail ? clampActivityText(detail, MAX_ACTIVITY_DETAIL_CHARS) : undefined
+  return {
+    title: boundedTitle,
+    ...(boundedDetail ? { detail: boundedDetail } : {}),
   }
 }
 
@@ -1117,4 +1208,446 @@ function humanizeToolName(value: string): string {
     .replace(/[_-]+/gu, ' ')
     .trim()
     .toLowerCase()
+}
+
+export function assertClaudeWorkflowAuthorization(input: AgentRunInput, runtimeId: string): void {
+  const workflow = input.promptEnvelope.collaboration
+  const authorization = input.promptEnvelope.collaborationAuthorization
+  if (
+    workflow &&
+    (!authorization ||
+      authorization.runId !== input.runId ||
+      authorization.taskId !== workflow.id ||
+      authorization.taskRevision !== workflow.revision ||
+      authorization.stage !== workflow.stage ||
+      authorization.inputSequence !== workflow.inputSequence ||
+      workflow.sessionId !== input.sessionId ||
+      input.promptEnvelope.sessionId !== input.sessionId ||
+      authorization.actor !== runtimeId ||
+      workflow.actor !== runtimeId)
+  ) {
+    throw new AgentExecutionError(
+      'protocol_error',
+      'The frozen Pact duty authorization is missing or inconsistent. Nothing was sent.',
+      false,
+    )
+  }
+}
+
+export function buildClaudeSystemPromptOption(input: {
+  readonly workflow: Parameters<typeof collaborationInstructions>[0] | undefined
+  readonly authorization: Parameters<typeof collaborationInstructions>[1]
+  readonly leadReadOnly: boolean
+  readonly hasSourceReader: boolean
+  readonly roleInstructions: string | undefined
+  readonly compactRoster: string | undefined
+}) {
+  const appendParts: string[] = []
+  if (input.workflow) {
+    appendParts.push(
+      collaborationInstructions(input.workflow, input.authorization, undefined, {
+        leadReadOnly: input.leadReadOnly,
+      }),
+    )
+  } else if (input.hasSourceReader) {
+    appendParts.push(frozenSourceInstructions)
+  }
+  const roleInstructions = input.roleInstructions?.trim()
+  if (roleInstructions) appendParts.push(`Role instructions:\n${roleInstructions}`)
+  const compactRoster = input.compactRoster?.trim()
+  if (compactRoster) appendParts.push(compactRoster)
+  const append = appendParts.join('\n\n')
+  return {
+    type: 'preset' as const,
+    preset: 'claude_code' as const,
+    ...(append ? { append } : {}),
+  }
+}
+
+export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
+  readonly requestSessionTitle: boolean
+  readonly subagentDepth: number
+  readonly hasWorkflow: boolean
+  readonly hasSourceReader: boolean
+  readonly delegateRoleAllowed: boolean
+  readonly sessionControlReadAllowed: boolean
+  readonly sessionControlCreateOrMessageAllowed: boolean
+  readonly sessionControlOrganizeAllowed: boolean
+  readonly sessionControlProposeLeadHandoffAllowed: boolean
+  readonly mcpServerName: string
+  readonly peerServer: TMcpServer
+  readonly leadServerName: string
+  readonly specialistReviewServerName: string
+  readonly nativeReview: boolean
+  readonly nativeInputResult: boolean
+  readonly nativeRetention: boolean
+  readonly nativeOpenPlanPublish: boolean
+  readonly titleToolName: string
+  readonly reviewToolName: string
+  readonly inputResultToolName: string
+  readonly retentionToolName: string
+  readonly publishPlanToolName: string
+  readonly delegateRoleToolName: string
+  readonly sessionControlReadToolNames: readonly string[]
+  readonly sessionControlCreateOrMessageToolNames: readonly string[]
+  readonly sessionControlOrganizeToolName: string
+  readonly sessionControlProposeLeadHandoffToolName: string
+}): { readonly allowedTools?: string[]; readonly mcpServers?: Record<string, TMcpServer> } {
+  if (
+    !input.requestSessionTitle &&
+    !input.hasWorkflow &&
+    !input.hasSourceReader &&
+    !input.delegateRoleAllowed &&
+    !input.sessionControlReadAllowed &&
+    !input.sessionControlCreateOrMessageAllowed &&
+    !input.sessionControlOrganizeAllowed &&
+    !input.sessionControlProposeLeadHandoffAllowed
+  ) {
+    return {}
+  }
+  return {
+    allowedTools: [
+      ...(input.requestSessionTitle && input.subagentDepth === 0 ? [input.titleToolName] : []),
+      ...(input.nativeReview ? [input.reviewToolName] : []),
+      ...(input.nativeInputResult &&
+      (input.mcpServerName === input.leadServerName ||
+        input.mcpServerName === input.specialistReviewServerName)
+        ? [input.inputResultToolName]
+        : []),
+      ...(input.nativeRetention && input.mcpServerName === input.leadServerName
+        ? [input.retentionToolName]
+        : []),
+      ...(input.nativeOpenPlanPublish && input.mcpServerName === input.leadServerName
+        ? [input.publishPlanToolName]
+        : []),
+      ...(input.delegateRoleAllowed ? [input.delegateRoleToolName] : []),
+      ...(input.sessionControlReadAllowed ? input.sessionControlReadToolNames : []),
+      ...(input.sessionControlCreateOrMessageAllowed
+        ? input.sessionControlCreateOrMessageToolNames
+        : []),
+      ...(input.sessionControlOrganizeAllowed ? [input.sessionControlOrganizeToolName] : []),
+      ...(input.sessionControlProposeLeadHandoffAllowed
+        ? [input.sessionControlProposeLeadHandoffToolName]
+        : []),
+      ...(input.hasSourceReader ? [`mcp__${input.mcpServerName}__read_collaboration_source`] : []),
+    ],
+    mcpServers: { [input.mcpServerName]: input.peerServer },
+  }
+}
+
+export function buildClaudeToolPermissionOptions(params: {
+  readonly nativePlanning: boolean
+  readonly strictFrozenReadOnly: boolean
+  readonly roleReadOnly: boolean
+  readonly allowLeadInteractiveQuestions: boolean
+  readonly allowReadOnlySubagents: boolean
+  readonly hasDeferredMcpTools: boolean
+  readonly effectivePermissionMode: SessionPermissionMode | undefined
+  readonly inputPermissionMode: SessionPermissionMode | undefined
+}) {
+  if (params.nativePlanning) {
+    return {
+      permissionMode: 'plan' as const,
+      planModeInstructions: collaborationPlanningInstructions,
+      tools: [
+        ...CLAUDE_WORKFLOW_READ_ONLY_TOOLS,
+        'Write',
+        'Edit',
+        'ExitPlanMode',
+        ...(params.hasDeferredMcpTools ? ['ToolSearch'] : []),
+      ],
+      disallowedTools: ['Agent'],
+      strictMcpConfig: true,
+    }
+  }
+  if (params.strictFrozenReadOnly) {
+    return {
+      permissionMode: 'default' as const,
+      tools: [
+        ...(params.allowLeadInteractiveQuestions
+          ? CLAUDE_WORKFLOW_READ_ONLY_TOOLS
+          : CLAUDE_READ_ONLY_TOOLS),
+        ...(params.allowReadOnlySubagents ? ['Agent'] : []),
+        ...(params.hasDeferredMcpTools ? ['ToolSearch'] : []),
+      ],
+      disallowedTools: params.allowReadOnlySubagents
+        ? [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS]
+        : [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+      ...(params.allowReadOnlySubagents
+        ? { agents: buildClaudeReadOnlySubagentDefinitions() }
+        : {}),
+      strictMcpConfig: true,
+    }
+  }
+  if (params.roleReadOnly) {
+    return {
+      ...permissionOptions(params.effectivePermissionMode),
+      disallowedTools: params.allowReadOnlySubagents
+        ? [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS]
+        : [...CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS, 'Agent'],
+      ...(params.allowReadOnlySubagents
+        ? { agents: buildClaudeReadOnlySubagentDefinitions() }
+        : {}),
+    }
+  }
+  return permissionOptions(params.inputPermissionMode)
+}
+
+export async function verifyClaudeSteeringSkills(params: {
+  readonly skillCatalogChangedDuringRun: boolean
+  readonly session: ReturnType<typeof query> | undefined
+  readonly cwd: string
+  readonly executablePath: string
+  readonly bindings: NonNullable<AgentRunInput['promptEnvelope']['skillInvocation']>['bindings']
+  readonly signal: AbortSignal
+}): Promise<void> {
+  if (params.skillCatalogChangedDuringRun || !params.session)
+    throw new Error('The native Skill catalog changed during this execution.')
+  const commands = await withDeadline(params.session.supportedCommands(), 10_000, params.signal)
+  const selected = params.bindings.filter((binding) => binding.agentId === 'claude')
+  const current = nativeSkillCatalog(
+    'claude',
+    params.cwd,
+    params.executablePath,
+    commands.filter((command) => selected.some((binding) => binding.name === command.name)),
+  )
+  if (selected.some((binding) => !current.some((candidate) => candidate.id === binding.id)))
+    throw new Error('The steering Skill binding no longer matches the native catalog.')
+}
+
+export function bindClaudeSteeringReservation(
+  sessionScope: TurnResourceScope,
+  entry: ClaudeSteeringInput,
+  reservation: NativeMemoryReservation,
+): void {
+  let released = false
+  let unregister: (() => void) | undefined
+  const release = (): void => {
+    if (released) return
+    released = true
+    try {
+      reservation.release()
+    } finally {
+      entry.reservation = undefined
+      entry.releaseReservation = undefined
+      unregister?.()
+    }
+  }
+  unregister = sessionScope.add(`steer_input_mem:${entry.request.inputId}`, release)
+  entry.reservation = reservation
+  entry.releaseReservation = release
+}
+
+export function settleClaudeSteeringFailure(entry: ClaudeSteeringInput): void {
+  if (entry.yielded) {
+    entry.result.reject(
+      new AgentExecutionError('unknown_delivery', 'Steering input delivery is unconfirmed.', false),
+    )
+  } else {
+    entry.result.resolve({
+      status: 'rejected',
+      reason: 'The steering input could not be prepared.',
+    })
+  }
+}
+
+export function validateClaudeSteeringAdmission(options: {
+  readonly nativeQueueCancellationSupported: boolean
+  readonly session: object
+  readonly hasPendingInput: boolean
+  readonly steeredInputsCount: number
+  readonly maxSteeringInputs: number
+  readonly alreadyTracked: boolean
+  readonly inputId: string
+  readonly duty: AgentPromptEnvelope['collaboration']
+  readonly scope: AgentPromptEnvelope['collaborationAuthorization']
+  readonly workflowId: string | undefined
+  readonly runtimeId: string
+  readonly runId: string
+}): AgentSteerResult | undefined {
+  if (
+    !options.nativeQueueCancellationSupported ||
+    typeof Reflect.get(options.session, 'cancelAsyncMessage') !== 'function'
+  ) {
+    return {
+      status: 'unsupported',
+      reason:
+        'This Claude runtime cannot confirm safe cancellation of queued steering messages on Stop.',
+    }
+  }
+  if (
+    options.hasPendingInput ||
+    options.steeredInputsCount >= options.maxSteeringInputs ||
+    options.alreadyTracked
+  ) {
+    return {
+      status: 'rejected',
+      reason: 'This execution has no available steering input capacity.',
+    }
+  }
+  if (!isRequestUuid(options.inputId)) {
+    return {
+      status: 'rejected',
+      reason: 'The steering message has an invalid native input identity.',
+    }
+  }
+  if (
+    Boolean(options.duty) !== Boolean(options.workflowId) ||
+    (options.duty &&
+      (!options.scope ||
+        options.duty.id !== options.workflowId ||
+        options.duty.actor !== options.runtimeId ||
+        options.scope.taskId !== options.duty.id ||
+        options.scope.runId !== options.runId ||
+        options.scope.actor !== options.runtimeId))
+  ) {
+    return {
+      status: 'rejected',
+      reason: 'The steering input does not belong to this execution duty.',
+    }
+  }
+  return undefined
+}
+
+export interface ClaudeTurnPolicy {
+  readonly workflow: CollaborationTask | undefined
+  readonly authorization: CollaborationTurnAuthorization | undefined
+  readonly persistentEligible: boolean
+  readonly isLeadRoot: boolean
+  readonly showReasoningSummaries: boolean
+  readonly nativePlanning: boolean
+  readonly nativeRetention: boolean
+  readonly nativeOpenPlanPublish: boolean
+  readonly nativeReview: boolean
+  readonly nativeInputResult: boolean
+  readonly readOnlyStage: boolean
+  readonly strictFrozenReadOnly: boolean
+  readonly roleReadOnly: boolean
+  readonly effectiveReadOnly: boolean
+  readonly allowLeadInteractiveQuestions: boolean
+  readonly allowReadOnlySubagents: boolean
+  readonly effectivePermissionMode: SessionPermissionMode | undefined
+  readonly mcpServerName: PactMcpServerName
+  readonly delegateRoleAllowed: boolean
+  readonly sessionControlReadAllowed: boolean
+  readonly sessionControlCreateOrMessageAllowed: boolean
+  readonly sessionControlOrganizeAllowed: boolean
+  readonly sessionControlProposeLeadHandoffAllowed: boolean
+  readonly hasDeferredMcpTools: boolean
+  readonly titleToolName: string
+  readonly reviewToolName: string
+  readonly inputResultToolName: string
+  readonly retentionToolName: string
+  readonly publishPlanToolName: string
+  readonly delegateRoleToolName: string
+  readonly sessionControlReadToolNames: readonly string[]
+  readonly sessionControlCreateOrMessageToolNames: readonly string[]
+  readonly sessionControlOrganizeToolName: string
+  readonly sessionControlProposeLeadHandoffToolName: string
+}
+
+export function resolveClaudeTurnPolicy(
+  input: AgentRunInput,
+  _hasSourceReader: boolean,
+): ClaudeTurnPolicy {
+  const workflow = input.promptEnvelope.collaboration
+  const authorization = input.promptEnvelope.collaborationAuthorization
+  const isLeadRoot =
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
+  const nativePlanning = isLeadRoot && collaborationPlanMode(workflow, authorization)
+  const nativeRetention = isLeadRoot && collaborationPlanRetentionAllowed(workflow, authorization)
+  const nativeOpenPlanPublish =
+    isLeadRoot && collaborationOpenPlanPublishAllowed(workflow, authorization)
+  const nativeReview = collaborationReviewMode(workflow, authorization)
+  const nativeInputResult = collaborationInputResultAllowed(workflow, authorization)
+  const readOnlyStage = collaborationReadOnly(workflow, authorization)
+  const roFlags = resolveReadOnlyModeFlags({
+    strictFrozenReadOnly: input.strictFrozenReadOnly,
+    readOnlyStage,
+    isSideChat: input.isSideChat,
+    turnWriteAccess: input.turnWriteAccess,
+    roleCapability: input.roleCapability,
+  })
+  const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
+  const allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !nativeReview
+  const allowReadOnlySubagents = !workflow && roFlags.effectiveReadOnly
+  const effectivePermissionMode = roFlags.strictFrozenReadOnly ? 'ask' : input.permissionMode
+  const mcpServerName = resolvePactMcpServerName({
+    roleId: input.roleId,
+    subagentDepth: input.subagentDepth,
+    hasReviewTool: nativeReview || nativeInputResult,
+    isSideChat: input.isSideChat,
+    delegationId: input.delegationId,
+  })
+  const rootNoSideOrDelegation =
+    !input.isSideChat && !input.delegationId && (input.subagentDepth ?? 0) === 0
+  const isLeadServer =
+    mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+    rootNoSideOrDelegation &&
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+  const delegateRoleAllowed =
+    isLeadServer &&
+    typeof input.host?.workflow?.validateDelegation === 'function' &&
+    typeof input.host?.workflow?.enqueueDelegation === 'function'
+  const sessionControlReadAllowed =
+    rootNoSideOrDelegation &&
+    (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+    Boolean(input.host?.sessionControl)
+  const sessionControlCreateOrMessageAllowed =
+    isLeadServer && input.host?.sessionControl?.canCreateOrMessage === true
+  const sessionControlOrganizeAllowed =
+    isLeadServer && input.host?.sessionControl?.canOrganize === true
+  const sessionControlProposeLeadHandoffAllowed =
+    mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect &&
+    rootNoSideOrDelegation &&
+    (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+    input.host?.sessionControl?.canProposeLeadHandoff === true
+
+  return {
+    workflow,
+    authorization,
+    persistentEligible:
+      input.rolePersistence !== 'ephemeral_cold' && !workflow && !input.host?.recovery?.expected,
+    isLeadRoot,
+    showReasoningSummaries: supportsReasoningSummaries(input.model),
+    nativePlanning,
+    nativeRetention,
+    nativeOpenPlanPublish,
+    nativeReview,
+    nativeInputResult,
+    readOnlyStage,
+    strictFrozenReadOnly: roFlags.strictFrozenReadOnly,
+    roleReadOnly: roFlags.roleReadOnly,
+    effectiveReadOnly: roFlags.effectiveReadOnly,
+    allowLeadInteractiveQuestions,
+    allowReadOnlySubagents,
+    effectivePermissionMode,
+    mcpServerName,
+    delegateRoleAllowed,
+    sessionControlReadAllowed,
+    sessionControlCreateOrMessageAllowed,
+    sessionControlOrganizeAllowed,
+    sessionControlProposeLeadHandoffAllowed,
+    hasDeferredMcpTools:
+      sessionControlReadAllowed ||
+      sessionControlCreateOrMessageAllowed ||
+      sessionControlOrganizeAllowed ||
+      sessionControlProposeLeadHandoffAllowed,
+    titleToolName: `mcp__${mcpServerName}__publish_session_title`,
+    reviewToolName: `mcp__${mcpServerName}__submit_review`,
+    inputResultToolName: `mcp__${mcpServerName}__submit_input_result`,
+    retentionToolName: `mcp__${mcpServerName}__retain_current_plan`,
+    publishPlanToolName: `mcp__${mcpServerName}__publish_plan`,
+    delegateRoleToolName: `mcp__${mcpServerName}__delegate_role`,
+    sessionControlReadToolNames: SESSION_CONTROL_READ_TOOL_NAMES.map(
+      (name) => `mcp__${mcpServerName}__${name}`,
+    ),
+    sessionControlCreateOrMessageToolNames: [
+      `mcp__${mcpServerName}__create_session`,
+      `mcp__${mcpServerName}__send_session_message`,
+    ],
+    sessionControlOrganizeToolName: `mcp__${mcpServerName}__organize_session`,
+    sessionControlProposeLeadHandoffToolName: `mcp__${mcpServerName}__propose_lead_session_action`,
+  }
 }

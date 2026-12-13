@@ -1355,6 +1355,7 @@ function App(): React.JSX.Element {
                     onOpenProjectFile={panels.openSideChatProjectFile}
                     onOpenRichPreview={panels.openSideChatRichPreview}
                     onUndoWorkspaceChanges={undoSideChatWorkspaceChanges}
+                    onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
                     onUndoWorkspaceFile={(changeSetId, path) =>
                       undoSideChatWorkspaceChanges(changeSetId, path)
                     }
@@ -1497,14 +1498,13 @@ function App(): React.JSX.Element {
           }}
           onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
           onCreateFileComment={panels.createFileComment}
-          onStopRun={(background) => conversation.stop(background)}
+          onStopRun={(background, dispatchQueuedInput) =>
+            conversation.stop(background, dispatchQueuedInput)
+          }
           onStopSpecialistRun={(runId) =>
             conversation.stopSpecialistRun?.(runId) ?? Promise.resolve(false)
           }
-          onRebuildNativeContext={(agentId, options) =>
-            conversation.rebuildNativeContext(agentId, options)
-          }
-          onCheckNativeContext={(agentId, runId) => conversation.checkNativeContext(agentId, runId)}
+          onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
           onRespondNativePermission={(operationId, permissionId, decision) =>
             conversation.respondNativePermission(operationId, permissionId, decision)
           }

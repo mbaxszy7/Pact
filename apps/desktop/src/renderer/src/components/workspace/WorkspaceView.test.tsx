@@ -235,8 +235,6 @@ function fixture(): Props {
     onConversationComposerMentionChange: noop,
     onCreateFileComment: succeeds,
     onStopRun: succeeds,
-    onRebuildNativeContext: succeeds,
-    onCheckNativeContext: succeeds,
     onUndoWorkspaceChanges: succeeds,
     onRespondNativeInput: succeeds,
     onNativeInputDraftChange: noop,

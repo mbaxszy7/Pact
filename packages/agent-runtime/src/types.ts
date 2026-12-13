@@ -14,9 +14,7 @@ import type {
   ListTerminalsToolResult,
   NativeBackgroundReport,
   NativeBackgroundReportIdentity,
-  NativeContextRebuildChunk,
   NativeEvidenceIdentity,
-  NativeInitializationWitness,
   NativeLoopDeltaObservation,
   NativePermissionDecision,
   NativePermissionRequest,
@@ -80,10 +78,28 @@ export interface AgentAdapter {
   readonly id: AgentId
   readonly executorId?: string
   hasActiveBackgroundWork?(runId?: string): boolean
+  /** True only while a physically unexited background run owner still exists. */
+  hasLiveBackgroundWork?(runId?: string): boolean
+  /** True while this adapter still holds any active run, check, fork, or settings resource. */
+  hasActiveResources?(): boolean
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
   /** Send native cancellation to that owner. The observation still proves settlement. */
   stopBackgroundWork?(runId: string, executorId: string, signal: AbortSignal): Promise<void>
+  /**
+   * Returns true when a live persistent session can immediately accept a new foreground Turn
+   * in the same process while keeping existing background tasks alive untouched.
+   */
+  canAcceptTurnWithLiveBackground?(input: {
+    readonly sessionId: string
+    readonly roleId?: string | undefined
+    readonly cwd: string
+    readonly nativeSessionId?: string | undefined
+    readonly model?: string | undefined
+    readonly effort?: string | undefined
+    readonly permissionMode?: SessionPermissionMode | undefined
+    readonly speed?: 'standard' | 'fast' | 'native' | undefined
+  }): boolean
   probe(signal?: AbortSignal): Promise<AgentProbeResult>
   discoverSkills?(cwd: string, signal: AbortSignal): Promise<SkillBinding[]>
   setSkillCatalogListener?(listener: (() => void) | undefined): void
@@ -96,23 +112,6 @@ export interface AgentAdapter {
     signal: AbortSignal,
     context?: AgentNativeCheckContext,
   ): AgentNativeCheckOperation<NativeProbeResult>
-  rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult>
-  /** Pure candidate inspection: never initializes/resumes/creates/seeds native work. */
-  inspectNativeRebuild?(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined>
-  beginNativeRebuildCheck?(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined>
   /** Read-only exact native-prefix preparation; never forks, resumes or submits a prompt. */
   prepareNativeFork?(
     input: AgentNativeForkSourceInput,
@@ -251,63 +250,12 @@ export interface ClaudePlanCheckpointSource {
   read(signal: AbortSignal): Promise<string>
 }
 
-export interface AgentNativeInitializedBindingProbeInput extends NativeEvidenceIdentity {
-  target: 'initialized_binding'
-  runId?: never
-  nativeTurnId?: never
-  executorId?: never
-  cwd: string
-  model: string | null
-  effort: string | null
-  observeNativeTitle?: NativeTitleObserver
-  confirmedInitialization: {
-    rebuildId: string
-    sourceHash: string
-    witness?: NativeInitializationWitness
-  }
-  source: AsyncIterable<NativeContextRebuildChunk>
-  resolveImage?: (id: string, signal: AbortSignal) => Promise<AgentPromptImage>
-}
-
-export type AgentNativeProbeInput =
-  | AgentNativeRunProbeInput
-  | AgentNativeInitializedBindingProbeInput
+export type AgentNativeProbeInput = AgentNativeRunProbeInput
 
 export interface AgentNativeInputProbeInput extends AgentNativeRunProbeInput {
   /** At most 64 unresolved candidates; these are not the consumed native input history. */
   unresolvedInputIds: readonly string[]
   recordConsumption: (inputId: string) => void
-}
-
-export interface AgentNativeContextRebuildInput {
-  rebuildId: string
-  sessionId: string
-  roleId?: string | undefined
-  isSideChat?: boolean | undefined
-  cwd: string
-  model: string | null
-  effort: string | null
-  nativeSessionId?: string
-  sourceHash?: string
-  requestPermission?: NativePermissionRequester
-  requestUserInput?: NativeUserInputRequester
-  /** Utility resolves immutable Pact content; paths never enter public history chunks. */
-  resolveImage?: (id: string, signal: AbortSignal) => Promise<AgentPromptImage>
-  permissionMode?: SessionPermissionMode | undefined
-  readOnly?: boolean | undefined
-  onNativeCreationDispatched?: (executorId: string) => Promise<void>
-  onNativeSessionCreated?: (nativeSessionId: string) => Promise<void>
-  reportNativeWork?: (report: {
-    executorId: string
-    nativeSessionId?: string
-    state: 'unknown' | 'settled'
-  }) => void
-}
-
-export interface AgentNativeContextRebuildResult {
-  nativeSessionId: string
-  initializationWitness?: NativeInitializationWitness
-  acknowledgement?: string | undefined
 }
 
 export interface AgentTitleEnrichmentInput {
@@ -609,9 +557,6 @@ export function createUnavailableAgentAdapter(id: AgentId, reason: string): Agen
       identity,
       reason: 'Native runtime unavailable.',
     }),
-    rebuildNativeContext: async () => {
-      throw new Error(reason)
-    },
     run: async function* () {
       yield* [] as NormalizedAgentEvent[]
       throw new Error(reason)

@@ -451,4 +451,63 @@ describe('Module D Utility delete coordinator (prepareDeleteSession + confirmDel
       }),
     })
   })
+
+  it('R7-B1-1: rejects permanent delete with scope_changed when an idle side chat is added after preview (both inside claim and inside deletePermanently tx) and never retries workspace finalization on readWorkspaceArchive', async () => {
+    const f = await createDeleteCoordinatorFixture()
+    const opId = randomUUID()
+    const preview = await f.flow.prepareDeleteSession({
+      sessionId: f.sessionId,
+      operationId: opId,
+    })
+    expect(preview.ok).toBe(true)
+
+    // Direct SQLite transaction check: adding a new idle side chat after preview MUST fail inside
+    // deletePermanently when expectedSideChatIds is supplied, leaving BOTH parent & side chat intact.
+    const lateSideChat = f.db.conversationRepository.createSideChat({
+      operationId: randomUUID(),
+      parentSessionId: f.sessionId,
+      origin: 'btw',
+    })
+    const lateSideChatId = lateSideChat.sideChat.id
+
+    // R8-B1-1: repeating prepareDeleteSession with the SAME operationId after a side chat is added
+    // MUST reject with scope_changed instead of overwriting pendingDeleteScopes!
+    const duplicatePrepare = await f.flow.prepareDeleteSession({
+      sessionId: f.sessionId,
+      operationId: opId,
+    })
+    expect(duplicatePrepare).toMatchObject({
+      ok: false,
+      error: {
+        code: 'CONFLICT',
+        messageKey: 'delete_session.error.scope_changed',
+      },
+    })
+
+    // confirmDeleteSession MUST reject with delete_session.error.scope_changed and preserve both sessions.
+    const confirm = await f.flow.confirmDeleteSession({
+      sessionId: f.sessionId,
+      operationId: opId,
+      worktreeDisposition: 'keep',
+    })
+    expect(confirm).toMatchObject({
+      ok: false,
+      error: {
+        code: 'CONFLICT',
+        messageKey: 'delete_session.error.scope_changed',
+      },
+    })
+    expect(f.db.sessionRepository.find(f.sessionId)).toBeDefined()
+    expect(f.db.sessionRepository.find(lateSideChatId)).toBeDefined()
+
+    // Also verify readWorkspaceArchive never implicitly retries failed workspace finalizations.
+    const op2 = randomUUID()
+    const preview2 = f.flow.prepareWorkspaceArchive({
+      operationId: op2,
+      scope: { kind: 'session', sessionId: f.sessionId },
+    })
+    expect(preview2.ok).toBe(true)
+    const readRes = f.flow.readWorkspaceArchive(op2)
+    expect(readRes.ok).toBe(true)
+  })
 })

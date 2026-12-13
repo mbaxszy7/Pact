@@ -722,9 +722,7 @@ const bridge: DesktopBridge = {
   removeCommentDraft: (input) => invoke(IPC_CHANNELS.commentDraftRemove, input),
   resolveCommentSource: (sessionId, commentId) =>
     invoke(IPC_CHANNELS.commentSourceResolve, sessionId, commentId),
-  retryConversationRun: (runId, options) =>
-    invoke(IPC_CHANNELS.conversationRetry, { runId, ...options }),
-  rebuildNativeContext: (input) => invoke(IPC_CHANNELS.nativeContextRebuild, input),
+  resolveReturnedInput: (input) => invoke(IPC_CHANNELS.conversationReturnedInput, input),
   readProjectFile: (input) => invoke(IPC_CHANNELS.projectFileRead, input),
   readProjectImage: async (input) =>
     rpcResultSchema(projectImageSchema).parse(

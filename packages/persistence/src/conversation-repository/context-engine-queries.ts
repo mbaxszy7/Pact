@@ -114,9 +114,10 @@ export function handoffRange(
     targetAgentId,
     targetRoleId,
   )
-  const context = resolvedRoleId
+  const rawContext = resolvedRoleId
     ? repo.database
         .select({
+          state: nativeAgentContexts.state,
           nativeSessionId: nativeAgentContexts.nativeSessionId,
           bindingGeneration: nativeAgentContexts.bindingGeneration,
           sequence: nativeAgentContexts.rebuiltThroughSequence,
@@ -131,6 +132,9 @@ export function handoffRange(
         )
         .get()
     : undefined
+  // A missing binding (including pre-upgrade legacy rows with a stale nativeSessionId)
+  // must not truncate handoff history before beginRun clears it for automatic carryover.
+  const context = rawContext?.state === 'missing' ? undefined : rawContext
   const lastAccepted =
     context && context.nativeSessionId && resolvedRoleId
       ? repo.database
@@ -469,6 +473,18 @@ export function readInitialUserRequestAnchor(
   }
 }
 
+export function latestActivitySequence(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+): number {
+  const row = repo.database
+    .select({ value: max(agentRunActivities.sequence) })
+    .from(agentRunActivities)
+    .where(eq(agentRunActivities.sessionId, sessionId))
+    .get()
+  return row?.value ?? -1
+}
+
 /**
  * Summarizes recent tool/command failures and key tool steps in `agent_run_activities`
  * strictly within `<= 2 KiB` UTF-8 so cross-agent handoffs see recent command/error state.
@@ -478,8 +494,10 @@ export function readRecentActivityErrorSummary(
   sessionId: string,
   options?: {
     readonly maxBytes?: number | undefined
+    readonly throughSequence?: number | undefined
   },
 ): RecentActivitySummaryItem[] {
+  if (options?.throughSequence !== undefined && options.throughSequence < 0) return []
   const maxBytes = Math.min(
     RECENT_ACTIVITY_SUMMARY_MAX_BYTES,
     Math.max(256, options?.maxBytes ?? RECENT_ACTIVITY_SUMMARY_MAX_BYTES),
@@ -502,6 +520,9 @@ export function readRecentActivityErrorSummary(
         ne(agentRunActivities.status, 'running'),
         ne(agentRuns.controlDisposition, 'abandoned'),
         isNull(agentRuns.forkSourceRunId),
+        ...(options?.throughSequence !== undefined
+          ? [lte(agentRunActivities.sequence, options.throughSequence)]
+          : []),
       ),
     )
     .orderBy(desc(agentRunActivities.sequence))

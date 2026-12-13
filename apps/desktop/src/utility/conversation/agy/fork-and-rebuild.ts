@@ -3,24 +3,16 @@ import { randomUUID } from 'node:crypto'
 import type {
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
-  AgentNativeContextRebuildInput,
-  AgentNativeContextRebuildResult,
   AgentNativeForkBoundary,
   AgentNativeForkInput,
   AgentNativeForkInspection,
   AgentNativeForkResult,
   AgentNativeForkSourceInput,
-  AgentNativeInitializedBindingProbeInput,
   AgentNativeInputProbeInput,
   AgentNativeProbeInput,
   AgentProbeResult,
-  AgentPromptImage,
 } from '@pact/agent-runtime'
-import type {
-  NativeContextRebuildChunk,
-  NativeInitializationWitness,
-  NativeProbeResult,
-} from '@pact/contracts'
+import type { NativeProbeResult } from '@pact/contracts'
 
 import { RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
 
@@ -28,14 +20,11 @@ import type { AgyAdapterRuntime } from './adapter-runtime'
 
 import { OwnedProcessGroup } from '../../owned-process-group'
 import { AgentExecutionError } from '../agent-execution-error'
-import { requireNativeImageReference } from '../native-image-content'
 import { safeNativePermissionText } from '../native-permission-wait'
 import {
   AGY_PROBE_MAX_BYTES,
   AGY_PROBE_TIMEOUT_MS,
-  AGY_REBUILD_RECEIPT_LIMIT,
   compareSemver,
-  type AgyRebuildSeedChunkRecord,
   type OwnedAgyProbeProcess,
 } from './types'
 
@@ -173,9 +162,6 @@ export class AgyLifecycleCoordinator {
     signal: AbortSignal,
   ): Promise<NativeProbeResult> {
     signal.throwIfAborted()
-    if (input.target === 'initialized_binding') {
-      return this.probeInitializedBinding(input, signal)
-    }
 
     const identity = this.runtime.toEvidenceIdentity(input)
     if (input.runId) {
@@ -266,64 +252,6 @@ export class AgyLifecycleCoordinator {
     }
   }
 
-  private async probeInitializedBinding(
-    input: AgentNativeInitializedBindingProbeInput,
-    signal: AbortSignal,
-  ): Promise<NativeProbeResult> {
-    const identity = this.runtime.toEvidenceIdentity(input)
-    if (this.runtime.options.storageClient?.inspectRebuildSeed) {
-      const inspected = await this.runtime.options.storageClient.inspectRebuildSeed(
-        {
-          appDataDir: this.runtime.primaryAppDataDir,
-          cwd: input.cwd,
-          nativeSessionId: input.nativeSessionId,
-          sourceHash: input.confirmedInitialization.sourceHash,
-          chunks: input.source,
-        },
-        signal,
-      )
-      if (inspected.verified && inspected.initializationWitness) {
-        return {
-          kind: 'binding_ready',
-          identity,
-          source: 'completed_initialization_readback',
-          rebuildId: input.confirmedInitialization.rebuildId,
-          sourceHash: input.confirmedInitialization.sourceHash,
-          witness: inspected.initializationWitness,
-        }
-      }
-      this.runtime.nativeRebuildReceipts.delete(input.confirmedInitialization.rebuildId)
-      return {
-        kind: 'no_evidence',
-        identity,
-        reason: 'Antigravity rebuild binding could not be verified from cold readback.',
-      }
-    }
-
-    const receipt = this.runtime.nativeRebuildReceipts.get(input.confirmedInitialization.rebuildId)
-    if (
-      receipt &&
-      receipt.nativeSessionId === input.nativeSessionId &&
-      Boolean(receipt.initializationWitness) &&
-      (!receipt.sourceHash || receipt.sourceHash === input.confirmedInitialization.sourceHash)
-    ) {
-      return {
-        kind: 'binding_ready',
-        identity,
-        source: 'completed_initialization_readback',
-        rebuildId: input.confirmedInitialization.rebuildId,
-        sourceHash: input.confirmedInitialization.sourceHash,
-        witness: receipt.initializationWitness!,
-      }
-    }
-
-    return {
-      kind: 'no_evidence',
-      identity,
-      reason: 'Antigravity rebuild binding could not be verified from cold readback.',
-    }
-  }
-
   beginNativeInputsCheck(
     input: AgentNativeInputProbeInput,
     signal: AbortSignal,
@@ -370,251 +298,6 @@ export class AgyLifecycleCoordinator {
       for (const id of consumed) {
         if (allowed.has(id)) input.recordConsumption(id)
       }
-    }
-  }
-
-  beginNativeRebuildCheck(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-    context?: AgentNativeCheckContext,
-  ): AgentNativeCheckOperation<AgentNativeContextRebuildResult | undefined> {
-    return this.runtime.nativeChecks.begin(
-      signal,
-      (checkSignal) => this.inspectNativeRebuild(input, source, checkSignal),
-      context,
-    )
-  }
-
-  async inspectNativeRebuild(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult | undefined> {
-    signal.throwIfAborted()
-    const receipt = this.runtime.nativeRebuildReceipts.get(input.rebuildId)
-    const targetSessionId = input.nativeSessionId ?? receipt?.nativeSessionId
-    if (targetSessionId && this.runtime.options.storageClient?.inspectRebuildSeed) {
-      const inspected = await this.runtime.options.storageClient.inspectRebuildSeed(
-        {
-          appDataDir: this.runtime.primaryAppDataDir,
-          cwd: input.cwd,
-          nativeSessionId: targetSessionId,
-          sourceHash: input.sourceHash,
-          chunks: source,
-        },
-        signal,
-      )
-      if (inspected.verified && (!input.sourceHash || Boolean(inspected.initializationWitness))) {
-        return {
-          nativeSessionId: targetSessionId,
-          ...(inspected.initializationWitness
-            ? { initializationWitness: inspected.initializationWitness }
-            : {}),
-        }
-      }
-      this.runtime.nativeRebuildReceipts.delete(input.rebuildId)
-      return undefined
-    }
-    if (
-      receipt &&
-      (!input.nativeSessionId || receipt.nativeSessionId === input.nativeSessionId) &&
-      (!input.sourceHash ||
-        (receipt.sourceHash === input.sourceHash && Boolean(receipt.initializationWitness)))
-    ) {
-      return {
-        nativeSessionId: receipt.nativeSessionId,
-        ...(receipt.initializationWitness
-          ? { initializationWitness: receipt.initializationWitness }
-          : {}),
-      }
-    }
-    return undefined
-  }
-
-  async rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-    signal: AbortSignal,
-  ): Promise<AgentNativeContextRebuildResult> {
-    signal.throwIfAborted()
-    if (!this.runtime.options.storageClient?.writeRebuildSeed) {
-      throw new AgentExecutionError(
-        'runtime_incompatible',
-        'Antigravity zero-Turn Rebuild storage writer is not configured.',
-        false,
-      )
-    }
-
-    const lease = await this.runtime.pool.acquire({
-      cwd: input.cwd,
-      permissionScope: 'standard',
-      permissionMode: input.permissionMode ?? 'ask',
-      readOnly: true,
-      sessionId: input.sessionId,
-      signal,
-    })
-    const executorId = lease.connection.executorId
-    let candidateSessionId = input.nativeSessionId
-    let creationPossiblyDelivered = Boolean(candidateSessionId)
-    let controlOwner:
-      | ReturnType<typeof this.runtime.bootstrap.registerControlOperationServerRequests>
-      | undefined
-    try {
-      await lease.ensureInitialized(signal)
-      controlOwner = this.runtime.bootstrap.registerControlOperationServerRequests({
-        connection: lease.connection,
-        ownerId: `rebuild:${input.rebuildId}:${randomUUID()}`,
-        initialSessionId: candidateSessionId,
-        cwd: lease.canonicalCwd,
-        permissionMode: input.permissionMode ?? 'ask',
-        requestPermission: input.requestPermission,
-        requestUserInput: input.requestUserInput,
-        signal,
-      })
-      if (!candidateSessionId) {
-        await input.onNativeCreationDispatched?.(executorId)
-        candidateSessionId = await this.runtime.bootstrap.allocateZeroTurnSessionShell(
-          lease,
-          signal,
-          {
-            onCreationDispatched: () => {
-              creationPossiblyDelivered = true
-            },
-            onCreationRejectedByServer: () => {
-              creationPossiblyDelivered = false
-            },
-            onSessionAllocated: async (allocatedId) => {
-              candidateSessionId = allocatedId
-              controlOwner?.updateSessionId(allocatedId)
-              await input.onNativeSessionCreated?.(allocatedId)
-            },
-          },
-        )
-      }
-
-      const resolveImage = input.resolveImage
-      const bufferedChunks: NativeContextRebuildChunk[] = []
-      const resolvedRecords: AgyRebuildSeedChunkRecord[] = []
-      for await (const chunk of source) {
-        signal.throwIfAborted()
-        bufferedChunks.push(chunk)
-        const resolvedImages = new Map<string, AgentPromptImage>()
-        if (resolveImage && chunk.kind === 'image') {
-          const resolved = await resolveImage(chunk.image.id, signal)
-          requireNativeImageReference(resolved, chunk.image)
-          resolvedImages.set(chunk.image.id, resolved)
-        }
-        resolvedRecords.push({ chunk, resolvedImages })
-      }
-
-      const written = await this.runtime.options.storageClient.writeRebuildSeed(
-        {
-          appDataDir: this.runtime.primaryAppDataDir,
-          cwd: lease.canonicalCwd,
-          candidateSessionId,
-          ...(input.sourceHash !== undefined ? { sourceHash: input.sourceHash } : {}),
-          chunks: (async function* () {
-            yield* resolvedRecords
-          })(),
-        },
-        signal,
-      )
-
-      // Cold `session/load` + `session/close` verification (0 model invocations!).
-      await this.runtime.bootstrap.verifyZeroTurnSessionLoad(lease, candidateSessionId, signal, {
-        expectReplaySteps: written.stepCount > 0,
-        forbidToolUpdates: true,
-        onServerRequest: (req) => {
-          controlOwner?.handleServerRequest(req.message)
-        },
-      })
-      controlOwner.dispose()
-      await lease.disposeIfIdle()
-
-      // Seal cold-load verification receipt ONLY AFTER zero-Turn `session/load` + `session/close` succeeds!
-      let finalWitness: NativeInitializationWitness | undefined
-      if (this.runtime.options.storageClient.confirmRebuildColdLoad) {
-        if (!input.sourceHash) {
-          throw new AgentExecutionError(
-            'protocol_error',
-            'Antigravity zero-Turn Rebuild cold-load confirmation requires a sourceHash.',
-            false,
-          )
-        }
-        const pbSha256 = written.pbSha256 ?? written.verifiedPrefixSha256
-        const pbBytes = written.pbBytes ?? written.verifiedPrefixBytes
-        if (written.stepCount !== 2 || !pbSha256 || pbBytes <= 0) {
-          throw new AgentExecutionError(
-            'context_resume_failed',
-            'Antigravity zero-Turn Rebuild seed did not produce a valid 2-step payload.',
-            false,
-          )
-        }
-        finalWitness = await this.runtime.options.storageClient.confirmRebuildColdLoad(
-          {
-            cwd: lease.canonicalCwd,
-            appDataDir: this.runtime.primaryAppDataDir,
-            nativeSessionId: candidateSessionId,
-            sourceHash: input.sourceHash,
-            pbSha256,
-            pbBytes,
-            stepCount: 2,
-          },
-          signal,
-        )
-      }
-
-      if (this.runtime.options.storageClient.inspectRebuildSeed) {
-        const postLoad = await this.runtime.options.storageClient.inspectRebuildSeed(
-          {
-            appDataDir: this.runtime.primaryAppDataDir,
-            cwd: lease.canonicalCwd,
-            nativeSessionId: candidateSessionId,
-            sourceHash: input.sourceHash,
-            chunks: (async function* () {
-              yield* bufferedChunks
-            })(),
-          },
-          signal,
-        )
-        if (!postLoad.verified) {
-          throw new AgentExecutionError(
-            'context_resume_failed',
-            'Antigravity rebuild seed failed post-load cold verification.',
-            false,
-          )
-        }
-        finalWitness = postLoad.initializationWitness ?? finalWitness
-      }
-
-      this.rememberRebuildReceipt(input.rebuildId, {
-        nativeSessionId: candidateSessionId,
-        sourceHash: input.sourceHash,
-        seedHash: written.seedHash,
-        cwd: lease.canonicalCwd,
-        executorId,
-        initializationWitness: finalWitness,
-      })
-      input.reportNativeWork?.({
-        executorId,
-        nativeSessionId: candidateSessionId,
-        state: 'settled',
-      })
-      return {
-        nativeSessionId: candidateSessionId,
-        ...(finalWitness ? { initializationWitness: finalWitness } : {}),
-      }
-    } catch (error) {
-      input.reportNativeWork?.({
-        executorId,
-        ...(candidateSessionId ? { nativeSessionId: candidateSessionId } : {}),
-        state: candidateSessionId || creationPossiblyDelivered ? 'unknown' : 'settled',
-      })
-      throw error
-    } finally {
-      controlOwner?.dispose()
-      lease.release()
     }
   }
 
@@ -823,24 +506,5 @@ export class AgyLifecycleCoordinator {
       controlOwner?.dispose()
       lease.release()
     }
-  }
-
-  rememberRebuildReceipt(
-    rebuildId: string,
-    receipt: {
-      nativeSessionId: string
-      sourceHash?: string | undefined
-      seedHash: string
-      cwd: string
-      executorId: string
-      initializationWitness?: NativeInitializationWitness | undefined
-    },
-  ): void {
-    this.runtime.nativeRebuildReceipts.delete(rebuildId)
-    if (this.runtime.nativeRebuildReceipts.size >= AGY_REBUILD_RECEIPT_LIMIT) {
-      const oldest = this.runtime.nativeRebuildReceipts.keys().next().value
-      if (oldest !== undefined) this.runtime.nativeRebuildReceipts.delete(oldest)
-    }
-    this.runtime.nativeRebuildReceipts.set(rebuildId, receipt)
   }
 }

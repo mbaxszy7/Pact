@@ -14,6 +14,7 @@ import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
 
 import type { AgyIngress } from '../agy-acp-connection'
 
+import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
 import { isValidAgyTrajectoryId } from '../agy-native-storage'
 import { isAgyBrainArtifactPath, workspaceRelativePath } from '../native-file-changes'
 import { safeNativePermissionText } from '../native-permission-wait'
@@ -577,10 +578,13 @@ const STEP_INDEX_KEYS = ['stepIdx', 'step_idx'] as const
 const SESSION_IDENTITY_KEYS = [
   'sessionId',
   'session_id',
-  'antigravity.google/conversation_id',
+  'conversationId',
   'conversation_id',
-  'antigravity.google/root_conversation_id',
+  'antigravity.google/conversation_id',
   'root_conversation_id',
+  'antigravity.google/root_conversation_id',
+  'cascadeId',
+  'cascade_id',
 ] as const
 
 const EXECUTION_IDENTITY_KEYS = ['executionId', 'execution_id'] as const
@@ -1009,6 +1013,180 @@ export function formatAgyRpcErrorMessage(rpcError: unknown, fallback: string): s
   return sanitized || fallback
 }
 
+const AGY_MISSING_SUBJECT =
+  '(?:the\\s+)?(?:saved\\s+)?(?:native\\s+)?(?:session|conversation|trajectory|cascade)(?!\\/)'
+const AGY_MISSING_PREDICATE =
+  '(?:was\\s+|has\\s+been\\s+|is\\s+)?(?:not\\s+found|does\\s+not\\s+exist|no\\s+longer\\s+exists|cannot\\s+be\\s+found|deleted|removed)'
+const AGY_MISSING_ID_TOKEN = '["\'`]?([A-Za-z0-9._:-]{1,128})["\'`]?'
+const AGY_IDLESS_MISSING_PATTERNS = [
+  new RegExp(`^${AGY_MISSING_SUBJECT}\\s+${AGY_MISSING_PREDICATE}[.!]?$`, 'iu'),
+  new RegExp(
+    `^(?:unknown\\s+${AGY_MISSING_SUBJECT}|no\\s+${AGY_MISSING_SUBJECT}\\s+found)[.!]?$`,
+    'iu',
+  ),
+] as const
+const AGY_ID_BEARING_MISSING_PATTERNS = [
+  new RegExp(
+    `^${AGY_MISSING_SUBJECT}\\s+(?:id\\s*[:=]?\\s*)?${AGY_MISSING_ID_TOKEN}\\s+${AGY_MISSING_PREDICATE}[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^${AGY_MISSING_SUBJECT}\\s+${AGY_MISSING_PREDICATE}\\s*(?:[:=]\\s*(?:(?:session|conversation|trajectory|cascade)?\\s*id\\s*[:=]\\s*)?|for\\s+(?:(?:session|conversation|trajectory|cascade)\\s+)?(?:id\\s*[:=]?\\s*)?)${AGY_MISSING_ID_TOKEN}[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^${AGY_MISSING_SUBJECT}\\s+${AGY_MISSING_PREDICATE}\\s*\\(\\s*(?:(?:session|conversation|trajectory|cascade)?\\s*id\\s*[:=]\\s*)?${AGY_MISSING_ID_TOKEN}\\s*\\)[.!]?$`,
+    'iu',
+  ),
+  new RegExp(
+    `^(?:unknown\\s+${AGY_MISSING_SUBJECT}(?:\\s+id)?(?:\\s*[:=]\\s*|\\s+)|no\\s+${AGY_MISSING_SUBJECT}\\s+found\\s*(?:for\\s+(?:(?:session|conversation|trajectory|cascade)\\s+)?(?:id\\s*[:=]?\\s*)?|[:=]\\s*))${AGY_MISSING_ID_TOKEN}[.!]?$`,
+    'iu',
+  ),
+] as const
+
+/** Strict classifier confirming `session/load` rejected because the saved AGY session is genuinely missing. */
+export function isAgyMissingSessionLoadError(
+  rawMessage: string,
+  rpcCode?: unknown,
+  expectedSessionId?: string,
+): boolean {
+  if (
+    rpcCode === -32_601 ||
+    rpcCode === -32_602 ||
+    /\bmethod\s+not\s+found\b/iu.test(rawMessage) ||
+    /\binvalid\s+params?\b/iu.test(rawMessage) ||
+    /\b(?:missing|required)\b[^\n]*\b(?:param(?:eter)?|field|argument|(?:session|conversation|trajectory|cascade)[\s_-]*id|config(?:uration)?|credential|token|key|option|setting|model|env(?:ironment)?|tool|file|path|schema|provider)\b|\b(?:session|conversation|trajectory|cascade)[\s_-]*id\b[^\n]*\b(?:missing|required)\b/iu.test(
+      rawMessage,
+    ) ||
+    /\b(?:session|conversation|trajectory|cascade)\s+(?:file|path|dir(?:ectory)?|folder|config(?:uration)?|metadata|index)\b/iu.test(
+      rawMessage,
+    ) ||
+    /\b(?:mcp|oauth|auth|http|cookie|login|browser)\b[^\n]*\bsession\b/iu.test(rawMessage)
+  ) {
+    return false
+  }
+  // Strip leading RPC method prefixes (e.g. `session/load failed: ...`) and require a full-statement
+  // positive match so missing parameters, file errors, or unconsumed foreign-ID suffixes never match.
+  const trimmed = rawMessage.trim()
+  if (!trimmed || /[\r\n]/u.test(trimmed)) return false
+  const body = trimmed
+    .replace(/^(?:session\/load\s*(?:failed|error)?\s*[:\-–—]\s*)+/iu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (!body) return false
+  if (AGY_IDLESS_MISSING_PATTERNS.some((pattern) => pattern.test(body))) {
+    return true
+  }
+  if (!expectedSessionId) return false
+  for (const pattern of AGY_ID_BEARING_MISSING_PATTERNS) {
+    const match = pattern.exec(body)
+    const rawCandidate = match?.[1]
+    if (!rawCandidate) continue
+    if (
+      rawCandidate === expectedSessionId ||
+      (rawCandidate.endsWith('.') &&
+        !expectedSessionId.endsWith('.') &&
+        rawCandidate.slice(0, -1) === expectedSessionId)
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+/**
+ * Classifies an Antigravity ACP `session/load` error without conflating auth, quota,
+ * permission, transport, or protocol failures with a deleted/missing native session.
+ */
+export function classifyAgySessionLoadError(
+  loadError: unknown,
+  expectedSessionId: string,
+): AgentExecutionError {
+  if (!loadError) {
+    return new AgentExecutionError(
+      'protocol_error',
+      'Antigravity returned an invalid session/load response.',
+      false,
+    )
+  }
+  const formatted = formatAgyRpcErrorMessage(
+    loadError,
+    'Antigravity could not load the saved native session.',
+  )
+  const rawMessage =
+    typeof loadError === 'string'
+      ? loadError
+      : isPlainObject(loadError)
+        ? (asString(loadError.message)?.trim() ?? formatted)
+        : formatted
+  const rpcCode = isPlainObject(loadError) ? loadError.code : undefined
+  if (
+    rpcCode === -32_601 ||
+    rpcCode === -32_602 ||
+    /\bmethod\s+not\s+found\b|\binvalid\s+params?\b/iu.test(rawMessage)
+  ) {
+    return new AgentExecutionError('protocol_error', formatted, false)
+  }
+  const classified = classifyAgentError(new Error(rawMessage))
+  if (
+    classified.kind === 'authentication_required' ||
+    classified.kind === 'quota_or_rate_limit' ||
+    classified.kind === 'permission_blocked' ||
+    classified.kind === 'transient_transport' ||
+    classified.kind === 'context_limit'
+  ) {
+    return new AgentExecutionError(classified.kind, formatted, classified.retryable)
+  }
+  if (isAgyMissingSessionLoadError(rawMessage, rpcCode, expectedSessionId)) {
+    return new AgentExecutionError('context_resume_failed', formatted, false)
+  }
+  return new AgentExecutionError('protocol_error', formatted, false)
+}
+
+export function validateAgyResponseSessionIdentity(
+  rpcResult: Record<string, unknown>,
+  expectedSessionId: string | undefined,
+  methodLabel: string,
+):
+  | { readonly ok: true; readonly sessionId?: string }
+  | { readonly ok: false; readonly reason: string; readonly message: string } {
+  const rawMeta: unknown = Object.hasOwn(rpcResult, '_meta')
+    ? Reflect.get(rpcResult, '_meta')
+    : undefined
+  if (rawMeta !== undefined && !isPlainObject(rawMeta)) {
+    const message = `Antigravity returned a ${methodLabel} result with malformed _meta.`
+    return { ok: false, reason: message, message }
+  }
+  const containers: Array<Record<string, unknown> | undefined> = [
+    rpcResult,
+    isPlainObject(rawMeta) ? rawMeta : undefined,
+  ]
+  let seenSessionId: string | undefined
+  for (const container of containers) {
+    if (!container) continue
+    for (const key of SESSION_IDENTITY_KEYS) {
+      if (!Object.hasOwn(container, key)) continue
+      const raw = container[key]
+      if (raw === undefined) continue
+      if (typeof raw !== 'string' || raw.trim().length === 0) {
+        const message = `Antigravity returned a ${methodLabel} result with invalid session identity.`
+        return { ok: false, reason: message, message }
+      }
+      if (expectedSessionId !== undefined && raw !== expectedSessionId) {
+        const message = `Antigravity returned a ${methodLabel} result for a different native session identity.`
+        return { ok: false, reason: message, message }
+      }
+      if (seenSessionId !== undefined && seenSessionId !== raw) {
+        const message = `Antigravity returned a ${methodLabel} result with conflicting session aliases.`
+        return { ok: false, reason: message, message }
+      }
+      seenSessionId = raw
+    }
+  }
+  return { ok: true, ...(seenSessionId ? { sessionId: seenSessionId } : {}) }
+}
+
 export function parseAgyPromptTerminalReply(
   res: object | undefined,
   expectedSessionId: string | undefined,
@@ -1034,53 +1212,19 @@ export function parseAgyPromptTerminalReply(
         : 'Antigravity returned a session/prompt result without a stopReason.',
     }
   }
+  const identityCheck = validateAgyResponseSessionIdentity(
+    rpcResult,
+    expectedSessionId,
+    'session/prompt',
+  )
+  if (!identityCheck.ok) return identityCheck
   const rawMeta: unknown = Object.hasOwn(rpcResult, '_meta')
     ? Reflect.get(rpcResult, '_meta')
     : undefined
-  if (rawMeta !== undefined && !isPlainObject(rawMeta)) {
-    return {
-      ok: false,
-      reason: 'Antigravity returned a session/prompt result with malformed _meta.',
-      message: 'Antigravity returned a session/prompt result with malformed _meta.',
-    }
-  }
   const containers: Array<Record<string, unknown> | undefined> = [
     rpcResult,
     isPlainObject(rawMeta) ? rawMeta : undefined,
   ]
-  let seenSessionId: string | undefined
-  for (const container of containers) {
-    if (!container) continue
-    for (const key of SESSION_IDENTITY_KEYS) {
-      if (!Object.hasOwn(container, key)) continue
-      const raw = container[key]
-      if (raw === undefined) continue
-      if (typeof raw !== 'string' || raw.trim().length === 0) {
-        return {
-          ok: false,
-          reason: 'Antigravity returned a session/prompt result with invalid session identity.',
-          message: 'Antigravity returned a session/prompt result with invalid session identity.',
-        }
-      }
-      if (expectedSessionId !== undefined && raw !== expectedSessionId) {
-        return {
-          ok: false,
-          reason:
-            'Antigravity returned a session/prompt result for a different native session identity.',
-          message:
-            'Antigravity returned a session/prompt result for a different native session identity.',
-        }
-      }
-      if (seenSessionId !== undefined && seenSessionId !== raw) {
-        return {
-          ok: false,
-          reason: 'Antigravity returned a session/prompt result with conflicting session aliases.',
-          message: 'Antigravity returned a session/prompt result with conflicting session aliases.',
-        }
-      }
-      seenSessionId = raw
-    }
-  }
   let executionId: string | undefined
   for (const container of containers) {
     if (!container) continue

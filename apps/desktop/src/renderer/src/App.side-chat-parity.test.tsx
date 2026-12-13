@@ -111,8 +111,6 @@ vi.mock('./components/conversation/useConversation', () => ({
       saveCommentDraft: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       removeCommentDraft: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       stop: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
-      rebuildNativeContext: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
-      checkNativeContext: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       acceptPeerProposal: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       dismissPeerProposal: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
       undoWorkspaceChanges: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
@@ -419,14 +417,13 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
         {
           agentId: 'agy',
           generation: 1,
-          phase: 'warning',
-          title: 'Antigravity quota exhausted',
-          reason: 'Quota reached.',
+          phase: 'notice',
+          noticeTone: 'warn',
+          title: 'Antigravity usage limit reached.',
+          reason: '',
           inputDisposition: 'submitted',
           resultDisposition: 'unavailable',
-          action: 'retry_check',
-          abandon: false,
-          previousCreationUnconfirmed: false,
+          action: 'none',
         },
       ],
     }
@@ -434,19 +431,17 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
 
     const withBlockingRetiredIssue: SessionIssues = {
       sessionId: session.id,
-      inputGate: 'read_only',
+      inputGate: 'open',
       agents: [
         {
           agentId: 'agy',
           generation: 1,
-          phase: 'rebuild_offer',
-          title: 'Antigravity session not confirmed',
-          reason: 'Rebuild required.',
-          inputDisposition: 'possibly_submitted',
-          resultDisposition: 'unavailable',
-          action: 'rebuild',
-          abandon: false,
-          previousCreationUnconfirmed: false,
+          phase: 'background_working',
+          title: 'Working in background',
+          reason: '',
+          inputDisposition: 'submitted',
+          resultDisposition: 'complete',
+          action: 'none',
         },
       ],
     }
@@ -790,7 +785,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       updatedAt: timestamp,
     }
 
-    // Settled warning (abandon: false) on retired agy is excluded, whereas abandon: true (unknown effects) is included!
+    // Settled notice on retired agy is excluded, whereas active background_check is included!
     expect(
       requiredAgentsForSession(baseSession, {
         sessionId: baseSession.id,
@@ -799,14 +794,13 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
           {
             agentId: 'agy',
             generation: 1,
-            phase: 'warning',
+            phase: 'notice',
+            noticeTone: 'warn',
             title: 'Quota exceeded',
-            reason: 'Settled quota warning',
+            reason: '',
             inputDisposition: 'not_submitted',
             resultDisposition: 'unavailable',
             action: 'none',
-            abandon: false,
-            previousCreationUnconfirmed: false,
           },
         ],
       }),
@@ -820,14 +814,12 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
           {
             agentId: 'agy',
             generation: 1,
-            phase: 'warning',
+            phase: 'background_check',
             title: 'Unsettled effects',
             reason: 'Retired member still has unknown workspace effects',
             inputDisposition: 'submitted',
             resultDisposition: 'complete',
             action: 'none',
-            abandon: true,
-            previousCreationUnconfirmed: false,
           },
         ],
       }),

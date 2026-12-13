@@ -205,8 +205,7 @@ export interface ConversationViewProps {
   onInspectLinkedWorktree?:
     | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
     | undefined
-  onRebuildNativeContext: ConversationFlow['rebuildNativeContext']
-  onCheckNativeContext: ConversationFlow['checkNativeContext']
+  onOpenSetup?: (() => void) | undefined
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   onRequestRestoreCheckpoint?:
@@ -339,8 +338,7 @@ export function ConversationView({
   onSelectSpecialistRun,
   selectedLinkedActionId,
   onInspectLinkedWorktree,
-  onRebuildNativeContext,
-  onCheckNativeContext,
+  onOpenSetup,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
   onRequestRestoreCheckpoint,
@@ -647,7 +645,6 @@ export function ConversationView({
     (message) => message.role === 'user' && message.pendingAgentId,
   )
   const pendingRoutedAgentId = pendingRoutedMessage?.pendingAgentId
-  const foregroundStopping = Boolean(sessionIssues?.stoppingAgentId)
   const respondingAgentId =
     (snapshot?.nativeContexts ?? []).find(
       (context) =>
@@ -656,6 +653,8 @@ export function ConversationView({
     activeRun?.agentId ??
     sessionIssues?.stoppingAgentId ??
     (!recoveryLocked ? pendingRoutedAgentId : undefined)
+  const foregroundStopping =
+    Boolean(sessionIssues?.stoppingAgentId) || (stopRequested && Boolean(respondingAgentId))
   const backgroundIssues = visibleSessionIssues?.agents ?? []
   const backgroundWorking = backgroundIssues.some((issue) => issue.phase === 'background_working')
   const backgroundStopping = backgroundIssues.some((issue) => issue.phase === 'background_stopping')
@@ -663,23 +662,30 @@ export function ConversationView({
     (issue) => issue.phase === 'background_check' || issue.phase === 'background_checking',
   )
   const backgroundStopIssue = backgroundIssues.find((issue) => issue.backgroundStop)
-  const backgroundStop = backgroundStopIssue?.backgroundStop
-  const stopping = stopRequested || backgroundStopping || foregroundStopping
-  const responseInProgress = Boolean(respondingAgentId) || stopping
-  const showStop = stopping || (!recoveryLocked && Boolean(respondingAgentId || backgroundStop))
+  const stopping = foregroundStopping
+  const responseInProgress = Boolean(respondingAgentId) || foregroundStopping
+  const showStop = foregroundStopping || (!recoveryLocked && Boolean(respondingAgentId))
   const respondingRoleLabel = activeRun
     ? resolveSessionRoleLabel(session.settings, activeRun, { t })
     : respondingAgentId
       ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId }, { t })
       : undefined
-  const stopLabel = stopping
+  const stopLabel = foregroundStopping
     ? t('conversation.stop.stopping')
     : respondingRoleLabel
       ? t('conversation.stop.role', { role: respondingRoleLabel })
       : t('conversation.stop.background')
-  const requestStop = (): Promise<boolean> => onStop(respondingAgentId ? undefined : backgroundStop)
+  const requestStop = (): Promise<boolean> => onStop()
+  const requestStopBackground = (
+    target: import('@pact/contracts').BackgroundStopTarget,
+    dispatchQueuedInput?: import('@pact/contracts').ConversationStopInput['dispatchQueuedInput'],
+  ): Promise<boolean> => onStop(target, dispatchQueuedInput)
   const continuationBlocked =
-    inputGate !== 'open' || backgroundWorking || backgroundCheckNeeded || stopping
+    inputGate !== 'open' ||
+    backgroundWorking ||
+    backgroundStopping ||
+    backgroundCheckNeeded ||
+    stopping
   const activeRunHasMessage = Boolean(
     activeRun &&
     snapshot?.messages.some((message) => {
@@ -815,27 +821,49 @@ export function ConversationView({
     composerImages.length > 0 ||
     composerTerminals.length > 0
   const workingIssues = backgroundIssues.filter((issue) => issue.phase === 'background_working')
-  const waitingBackgroundIssue =
-    queueEnabled &&
-    queuedInput?.state === 'queued' &&
-    workingIssues.length === 1 &&
-    workingIssues[0]?.action === 'none'
+  const stoppingBgIssues = backgroundIssues.filter((issue) => issue.phase === 'background_stopping')
+  const waitingBackgroundIssue = (() => {
+    if (
+      queuedInput?.state !== 'queued' ||
+      (!queuedInput.waitingForBackground && workingIssues.length === 0)
+    ) {
+      return undefined
+    }
+    if (queuedInput.dispatchAfterStopTarget) {
+      return workingIssues.find(
+        (issue) =>
+          issue.backgroundStop?.runId === queuedInput.dispatchAfterStopTarget?.runId &&
+          issue.backgroundStop?.executorId === queuedInput.dispatchAfterStopTarget?.executorId &&
+          issue.backgroundStop?.bindingGeneration ===
+            queuedInput.dispatchAfterStopTarget?.bindingGeneration,
+      )
+    }
+    if (queuedInput.anchorRunId) {
+      const anchorIssue = backgroundIssues.find((issue) => issue.runId === queuedInput.anchorRunId)
+      if (anchorIssue) {
+        return anchorIssue.phase === 'background_working' ? anchorIssue : undefined
+      }
+      return workingIssues.length === 1
+        ? workingIssues[0]
+        : workingIssues.find((issue) => Boolean(issue.backgroundStop))
+    }
+    return workingIssues.length === 1
       ? workingIssues[0]
-      : undefined
-  const stoppingBackgroundAgent =
-    !respondingAgentId && stopping
-      ? (backgroundIssues.find((issue) => issue.phase === 'background_stopping')?.agentId ??
-        backgroundStopIssue?.agentId)
-      : undefined
+      : workingIssues.find(
+          (issue) =>
+            issue.agentId === queuedInput.recipient &&
+            (issue.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID,
+        )
+  })()
+  const stoppingBackgroundRunId =
+    stoppingBgIssues[0]?.runId ??
+    (stopRequested && !respondingAgentId ? backgroundStopIssue?.runId : undefined)
   const stoppingBackgroundInQueue = Boolean(
     queuedInput &&
     queuedInput.state !== 'unknown' &&
     queuedInput.state !== 'dispatching' &&
-    stoppingBackgroundAgent,
+    stoppingBgIssues.length > 0,
   )
-  const queuedBackgroundAgent = stoppingBackgroundInQueue
-    ? stoppingBackgroundAgent
-    : waitingBackgroundIssue?.agentId
   const {
     commentEditor,
     setCommentEditor,
@@ -1198,6 +1226,7 @@ export function ConversationView({
     mainSyncComposerBlocked,
     sending,
     responseInProgress,
+    backgroundWorking,
     queueEnabled,
     inputTakeover,
     decisionKey,
@@ -1952,8 +1981,7 @@ export function ConversationView({
           planPanelExpanded={planPanelExpanded}
           nativePresentationSuspended={nativePresentationSuspended}
           visibleSessionIssues={visibleSessionIssues}
-          queuedBackgroundAgent={queuedBackgroundAgent}
-          stoppingBackgroundAgent={stoppingBackgroundAgent}
+          stoppingBackgroundRunId={stoppingBackgroundRunId}
           stoppingBackgroundInQueue={stoppingBackgroundInQueue}
           waitingBackgroundIssue={waitingBackgroundIssue}
           activeRun={activeRun}
@@ -2036,8 +2064,8 @@ export function ConversationView({
           sessionSettingsSaving={sessionSettingsSaving}
           queueDockRef={queueDockRef}
           composerRef={composerRef}
-          onRebuildNativeContext={onRebuildNativeContext}
-          onCheckNativeContext={onCheckNativeContext}
+          onStopBackground={(target) => requestStopBackground(target)}
+          onOpenSetup={onOpenSetup}
           onReturnQueueMessageToComposer={returnQueueMessageToComposer}
           onRespondNativeInput={onRespondNativeInput}
           onNativeInputDraftChange={onNativeInputDraftChange}

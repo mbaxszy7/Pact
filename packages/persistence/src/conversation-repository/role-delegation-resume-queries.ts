@@ -49,6 +49,7 @@ import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import { parseDelegationClarification } from './fanout-delegation-queries.js'
+import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
 import {
   clearAwaitingDelegationOnPlanTx,
   delegationSummaryColumns,
@@ -107,12 +108,64 @@ function isDelegationUnsettled(row: typeof roleDelegations.$inferSelect): boolea
  * Reuses `root_user_message_id` with ZERO pseudo user messages and seamlessly resumes
  * Phase 1 `/plan` drafting when `task.awaitingDelegationId === delegation.id`.
  */
+/**
+ * Returns ALL non-abandoned, non-fork `agent_runs` belonging to a delegation or fan-out batch
+ * whose `nativeEffectsState` is `pending` or `unknown` — including earlier specialist attempts
+ * that were superseded by clarification/re-dispatch after `specialist_run_id` was cleared.
+ */
+export function listUnsettledRunsForDelegationBatch(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  scope: {
+    readonly fanoutBatchId?: string | null | undefined
+    readonly delegationIds?: readonly string[] | undefined
+    readonly runIds?: readonly string[] | undefined
+  },
+): ReadonlyArray<{
+  readonly id: string
+  readonly nativeEffectsState: 'pending' | 'unknown'
+}> {
+  const predicates = [
+    ...(scope.fanoutBatchId ? [eq(agentRuns.fanoutBatchId, scope.fanoutBatchId)] : []),
+    ...(scope.delegationIds?.length
+      ? [inArray(agentRuns.delegationId, [...scope.delegationIds])]
+      : []),
+    ...(scope.runIds?.length ? [inArray(agentRuns.id, [...scope.runIds])] : []),
+  ]
+  if (predicates.length === 0) return []
+  const rows = host.database
+    .select({
+      id: agentRuns.id,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+    })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, sessionId),
+        isNull(agentRuns.forkSourceRunId),
+        ne(agentRuns.controlDisposition, 'abandoned'),
+        inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
+        or(...predicates),
+      ),
+    )
+    .all()
+  return rows.filter(
+    (
+      row,
+    ): row is {
+      readonly id: string
+      readonly nativeEffectsState: 'pending' | 'unknown'
+    } => row.nativeEffectsState === 'pending' || row.nativeEffectsState === 'unknown',
+  )
+}
+
 export function beginDelegationResumeLeadRun(
   host: ConversationRepositoryHost,
   input: {
     readonly delegationId: string
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
     readonly yieldOnly?: boolean | undefined
+    readonly allowUnconfirmedHistory?: boolean | undefined
   },
 ):
   | {
@@ -283,6 +336,29 @@ export function beginDelegationResumeLeadRun(
         return undefined
       }
 
+      // Verify ALL materialized specialist runs across this batch (including earlier superseded
+      // attempts from clarification re-dispatch) BEFORE claiming resumeClaimedAt.
+      const batchSpecialistRunIds = siblings
+        .map((row) => row.specialistRunId)
+        .filter((id): id is string => Boolean(id))
+      const unsettledBatchRuns = listUnsettledRunsForDelegationBatch(host, candidate.sessionId, {
+        fanoutBatchId: candidate.fanoutBatchId,
+        delegationIds: siblings.map((row) => row.id),
+        runIds: batchSpecialistRunIds,
+      })
+      if (unsettledBatchRuns.some((runRow) => runRow.nativeEffectsState === 'pending')) {
+        return undefined
+      }
+      if (
+        !input.yieldOnly &&
+        !input.allowUnconfirmedHistory &&
+        unsettledBatchRuns.some((runRow) => runRow.nativeEffectsState === 'unknown')
+      ) {
+        throw new RunOperationConflictError(
+          'Background work in this delegation batch could not be confirmed before resuming Lead.',
+        )
+      }
+
       const claimedSiblings = transaction
         .update(roleDelegations)
         .set({ resumeClaimedAt: now, updatedAt: now })
@@ -308,6 +384,26 @@ export function beginDelegationResumeLeadRun(
       const clar = parseDelegationClarification(candidate.clarificationJson)
       if (clar?.status === 'pending_lead' || clar?.status === 'pending_user') {
         return undefined
+      }
+      const unsettledDelegationRuns = listUnsettledRunsForDelegationBatch(
+        host,
+        candidate.sessionId,
+        {
+          delegationIds: [candidate.id],
+          ...(candidate.specialistRunId ? { runIds: [candidate.specialistRunId] } : {}),
+        },
+      )
+      if (unsettledDelegationRuns.some((runRow) => runRow.nativeEffectsState === 'pending')) {
+        return undefined
+      }
+      if (
+        !input.yieldOnly &&
+        !input.allowUnconfirmedHistory &&
+        unsettledDelegationRuns.some((runRow) => runRow.nativeEffectsState === 'unknown')
+      ) {
+        throw new RunOperationConflictError(
+          'Background work in this delegation could not be confirmed before resuming Lead.',
+        )
       }
       delegation = transaction
         .update(roleDelegations)
@@ -535,6 +631,15 @@ export function beginDelegationResumeLeadRun(
     const leadBindingGeneration =
       host.nativeContext(delegation.sessionId, revRow.leadAgentId, LEAD_ROLE_ID)
         ?.bindingGeneration ?? 1
+    if (
+      !forceReadOnly &&
+      !input.allowUnconfirmedHistory &&
+      hasUnsettledPersistentBindingWork(host, delegation.sessionId, LEAD_ROLE_ID)
+    ) {
+      throw new RunOperationConflictError(
+        'Background work for Lead could not be confirmed before resuming Lead.',
+      )
+    }
 
     const nextTask: CollaborationTask | undefined =
       resumingPlanDraft && currentTask

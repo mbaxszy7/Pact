@@ -1310,12 +1310,6 @@ function fixture(): ComponentProps<typeof ConversationView> {
       .fn<ComponentProps<typeof ConversationView>['onRemoveCommentDraft']>()
       .mockResolvedValue(true),
     onStop: vi.fn<ComponentProps<typeof ConversationView>['onStop']>().mockResolvedValue(true),
-    onRebuildNativeContext: vi
-      .fn<ComponentProps<typeof ConversationView>['onRebuildNativeContext']>()
-      .mockResolvedValue(false),
-    onCheckNativeContext: vi
-      .fn<ComponentProps<typeof ConversationView>['onCheckNativeContext']>()
-      .mockResolvedValue(false),
     onUndoWorkspaceChanges: vi
       .fn<ComponentProps<typeof ConversationView>['onUndoWorkspaceChanges']>()
       .mockResolvedValue(true),
@@ -1683,101 +1677,6 @@ it('ignores an old in-flight file-list response after the recorded revision adva
   expect(readWorkspaceChanges).toHaveBeenLastCalledWith({ changeSetId: changeSet.id })
 })
 
-it('checks the candidate named by the backend and requires a fresh confirmation before another creation', async () => {
-  const props = fixture()
-  const operation = {
-    id: crypto.randomUUID(),
-    oldGeneration: 1,
-    stage: 'unconfirmed' as const,
-    provisionalNativeSessionId: 'candidate',
-  }
-  const issue = {
-    agentId: 'claude' as const,
-    generation: 1,
-    rebuildId: operation.id,
-    phase: 'unconfirmed' as const,
-    title: 'Claude Code session not confirmed',
-    reason: 'Pact couldn’t confirm the new session.',
-    inputDisposition: 'not_submitted' as const,
-    resultDisposition: 'pending' as const,
-    action: 'inspect_rebuild' as const,
-    abandon: false,
-    previousCreationUnconfirmed: true,
-  }
-  props.snapshot!.rebuildOperations = [{ agentId: 'claude', operation }]
-  props.snapshot!.sessionIssues = {
-    sessionId: props.session.id,
-    inputGate: 'read_only',
-    agents: [issue],
-  }
-  const rendered = render(<ConversationView {...props} />)
-  expect(screen.getAllByRole('region', { name: 'Session recovery' })).toHaveLength(1)
-  expect(screen.queryByRole('button', { name: 'Rebuild…' })).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-  await waitFor(() =>
-    expect(props.onRebuildNativeContext).toHaveBeenCalledWith('claude', {
-      intent: 'inspect',
-      clientOperationId: operation.id,
-      expectedGeneration: 1,
-    }),
-  )
-  await waitFor(() =>
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' }).disabled).toBe(false),
-  )
-  // The Renderer cannot invent a different recovery action from a failed callback.
-  expect(screen.queryByRole('button', { name: 'Rebuild…' })).toBeNull()
-  props.snapshot = {
-    ...props.snapshot!,
-    sessionIssues: {
-      sessionId: props.session.id,
-      inputGate: 'read_only',
-      agents: [{ ...issue, action: 'rebuild' }],
-    },
-  }
-  rendered.rerender(<ConversationView {...props} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Rebuild…' }))
-  expect(screen.queryByText(issue.reason)).toBeNull()
-  expect(screen.getByText(/A previous attempt may have created a session\./u)).toBeDefined()
-  let resolve!: (accepted: boolean) => void
-  props.onRebuildNativeContext = vi.fn<
-    ComponentProps<typeof ConversationView>['onRebuildNativeContext']
-  >(
-    () =>
-      new Promise<boolean>((done) => {
-        resolve = done
-      }),
-  )
-  rendered.rerender(<ConversationView {...props} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm rebuild' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Rebuilding…' }))
-  expect(props.onRebuildNativeContext).toHaveBeenCalledTimes(1)
-  const create = vi.mocked(props.onRebuildNativeContext).mock.calls[0]![1]!
-  expect(create).toMatchObject({
-    intent: 'create',
-    expectedGeneration: 1,
-    expectedRunId: null,
-    expectedRebuildId: operation.id,
-    abandon: false,
-  })
-  await act(async () => resolve(false))
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm rebuild' }))
-  expect(vi.mocked(props.onRebuildNativeContext).mock.calls[1]![1]?.clientOperationId).toBe(
-    create.clientOperationId,
-  )
-  await act(async () => resolve(false))
-  props.snapshot = {
-    ...props.snapshot,
-    sessionIssues: {
-      sessionId: props.session.id,
-      inputGate: 'read_only',
-      agents: [{ ...issue, generation: 2, rebuildId: crypto.randomUUID(), action: 'rebuild' }],
-    },
-  }
-  rendered.rerender(<ConversationView {...props} />)
-  expect(screen.queryByRole('button', { name: 'Confirm rebuild' })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Rebuild…' })).toBeDefined()
-})
-
 it.each(['read_only', 'send_blocked', 'open'] as const)(
   'honors the %s input gate without offering session reexecution',
   (inputGate) => {
@@ -1818,8 +1717,6 @@ it.each(['button', 'enter'] as const)(
           inputDisposition: 'submitted',
           resultDisposition: 'complete',
           action: 'none',
-          abandon: true,
-          previousCreationUnconfirmed: false,
           backgroundStop: {
             runId,
             executorId: 'owned-background-executor',
@@ -1832,7 +1729,7 @@ it.each(['button', 'enter'] as const)(
     render(<ConversationView {...props} />)
     const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' })
     expect(send.disabled).toBe(false)
-    expect(screen.getByRole('button', { name: 'Stop background work' })).toBeDefined()
+    expect(screen.getByRole('button', { name: 'Stop background' })).toBeDefined()
     if (action === 'button') fireEvent.click(send)
     else fireEvent.keyDown(screen.getByRole('combobox', { name: 'Message' }), { key: 'Enter' })
     await waitFor(() => expect(props.onSend).toHaveBeenCalledTimes(1))

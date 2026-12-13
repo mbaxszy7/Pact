@@ -14,7 +14,7 @@ import {
   conversationQueueActionInputSchema,
   conversationQueueEnabledInputSchema,
   conversationQueueReturnInputSchema,
-  conversationRetryInputSchema,
+  conversationReturnedInputActionSchema,
   conversationSendInputSchema,
   conversationStopInputSchema,
   createSideChatInputSchema,
@@ -28,7 +28,6 @@ import {
   locateSessionNavigationInputSchema,
   loopBreakerActionInputSchema,
   moveSessionGroupInputSchema,
-  nativeContextRebuildInputSchema,
   nativeInputReadSchema,
   nativeInputRespondSchema,
   nativePermissionRespondInputSchema,
@@ -590,11 +589,11 @@ export class RemoteRpcExecutor {
           ? this.utilityClient.stopConversation(parsed.data)
           : invalid('Invalid conversation stop input.')
       }
-      case 'conversation.retry.request': {
-        const parsed = conversationRetryInputSchema.safeParse(inputRaw)
+      case 'conversation.returned-input.request': {
+        const parsed = conversationReturnedInputActionSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.retryConversationRun(parsed.data)
-          : invalid('Invalid conversation retry input.')
+          ? this.utilityClient.resolveReturnedInput(parsed.data)
+          : invalid('Invalid returned input action.')
       }
       case 'conversation.usage.get.request': {
         const parsed = sessionUsageGetInputSchema.safeParse(inputRaw)
@@ -689,12 +688,6 @@ export class RemoteRpcExecutor {
         return parsed.success
           ? this.utilityClient.confirmNativeInputURL(parsed.data)
           : invalid('Invalid native input opened.')
-      }
-      case 'native-context.rebuild.request': {
-        const parsed = nativeContextRebuildInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.rebuildNativeContext(parsed.data)
-          : invalid('Invalid native context rebuild.')
       }
       case 'comment-draft.save.request': {
         const parsed = commentDraftSaveInputSchema.safeParse(inputRaw)

@@ -7,7 +7,6 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
-  AgentNativeContextRebuildInput,
   AgentNativeForkInput,
   AgentNativeForkSourceInput,
   AgentRunInput,
@@ -57,7 +56,6 @@ interface TurnDirective {
 const harness = vi.hoisted(() => ({
   runs: [] as AgentRunInput[],
   forkInputs: [] as AgentNativeForkInput[],
-  rebuildInputs: [] as AgentNativeContextRebuildInput[],
   retireFullAccessCalls: [] as Array<{ sessionId: string; nativeSessionId?: string }>,
   queue: [] as TurnDirective[],
   handler: undefined as ((input: AgentRunInput) => TurnDirective | undefined) | undefined,
@@ -122,12 +120,6 @@ function createMockAdapterClass(agentId: RuntimeAgentId) {
       harness.forkInputs.push(input)
       const witness = makeForkWitness(input, agentId)
       return { nativeSessionId: witness.nativeSessionId, witness }
-    }
-    async rebuildNativeContext(input: AgentNativeContextRebuildInput) {
-      harness.rebuildInputs.push(input)
-      return {
-        nativeSessionId: `rebuilt-${agentId}-${randomUUID().slice(0, 8)}`,
-      }
     }
     retireFullAccess(args: { cwd?: string; sessionId: string }) {
       harness.retireFullAccessCalls.push({ sessionId: args.sessionId })
@@ -248,7 +240,6 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   harness.runs.length = 0
   harness.forkInputs.length = 0
-  harness.rebuildInputs.length = 0
   harness.retireFullAccessCalls.length = 0
   harness.queue.length = 0
   harness.handler = undefined

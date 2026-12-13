@@ -209,6 +209,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '请先处理待定的原生会话恢复，再重试继续主 Agent。',
   'conversation.delegation.resume_reason_background_work':
     '仍有后台任务正在运行，暂缓了主 Agent 自动续跑。完成后可重试继续。',
+  'conversation.delegation.resume_reason_background_unconfirmed':
+    '先前的后台任务状态未能确认，已暂缓主 Agent 自动续跑。请确认后重试继续。',
   'conversation.delegation.retry_resume': '重试继续',
   'conversation.delegation.retrying_resume': '正在恢复…',
   'conversation.dock.pending_aria': '待处理的审批与决策',
@@ -585,7 +587,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.queue.waiting_actor': '正在等待 {actor} 完成当前回复。',
   'conversation.queue.then_replace': '随后将启动此任务，不再继续 /{kind}。',
   'conversation.queue.rebuilt_unconfirmed':
-    ' · 原执行会话已重建。你可以从 Pact 队列中移除此项，其送达状态仍未确认。',
+    ' · 原执行已结束但送达状态未确认，你可以从队列中移除此项。',
   'conversation.queue.paused_cross_session_permission':
     '来自低权限会话的消息，确认后点击恢复即可执行。',
   'conversation.queue.resume': '恢复队列',
@@ -966,16 +968,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   // SessionWarningCard
   'conversation.warning.request_failed': '无法发送该请求，请重试。',
   'conversation.warning.background_aria': '后台任务',
-  'conversation.warning.recovery_aria': '会话恢复',
-  'conversation.warning.rebuild_title': '重建 {agent} 会话？',
-  'conversation.warning.rebuild_desc':
-    '将启动一个新的 Agent 会话。聊天记录和草稿会保留，之前的任务不会再次运行。',
-  'conversation.warning.rebuild_abandon': ' 之前的任务可能仍在修改文件。',
-  'conversation.warning.rebuild_prev_unconfirmed': ' 此前的一次尝试可能已创建了会话。',
-  'conversation.warning.rebuilding': '重建中…',
-  'conversation.warning.confirm_rebuild': '确认重建',
-  'conversation.warning.rebuild_ellipsis': '重建…',
-  'conversation.warning.check_session': '检查会话',
+  'conversation.warning.recovery_aria': '会话提示',
 
   // TaskReplacementConfirmation
   'conversation.replacement.start_failed': '无法启动新任务，已保留你的草稿。',
@@ -1060,8 +1053,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.actions.native_response_failed': '原生回复未能送达。',
   'conversation.actions.delegation_failed': '委派决定未能送达，请重试。',
   'conversation.actions.policy_update_failed': '会话策略未能更新，请重试。',
-  'conversation.actions.delivery_unconfirmed': '原消息送达状态仍未确认，未重新发送。',
-  'conversation.actions.delivery_check_failed': '无法检查原消息送达状态。',
   'conversation.actions.restore_receipt_unavailable': '原恢复凭证不可用，已保留你的当前草稿。',
   'conversation.actions.recovery_still_available': '输入恢复仍然可用。',
   'conversation.actions.sync_already_sent':
@@ -1078,7 +1069,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.actions.comment_refresh_failed_short': '评论刷新失败。',
   'conversation.actions.comment_save_failed': '无法保存评论草稿。',
   'conversation.actions.comment_remove_failed': '无法移除评论草稿。',
-  'conversation.actions.rebuild_not_delivered': '原生会话重建请求未能送达，当前绑定已保留。',
   'conversation.actions.queue_action_unconfirmed_check': '队列操作未能确认。请先检查状态再重试。',
   'conversation.actions.queue_action_unconfirmed': '队列操作未能确认。',
   'conversation.actions.return_cancelled_timeout': '退回消息已取消或超时，该消息仍可恢复。',
@@ -1283,4 +1273,55 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.progress.incomplete': '部分步骤未完成',
   'conversation.progress.toggle_aria': '展开或收起执行进度清单',
   'conversation.progress.log_summary': '执行步骤 · {completed}/{total}',
+
+  // Background work, single-writer queue & self-healing notices
+  'conversation.issue.background_working.title': '后台任务运行中',
+  'conversation.issue.background_working_incomplete.title': '回复未完整 · 后台任务仍在运行',
+  'conversation.issue.background_working_unstoppable.reason':
+    '当前 CLI 未提供此后台任务的停止入口。',
+  'conversation.issue.background_stopping.title': '正在停止后台任务…',
+  'conversation.issue.background_checking.title': '正在检查…',
+  'conversation.issue.background_stop_unconfirmed.title': '未能确认停止',
+  'conversation.issue.background_stop_unconfirmed_active.reason':
+    '未能确认停止，后台任务仍在运行。',
+  'conversation.issue.background_stop_unconfirmed.reason': 'Pact 未能确认后台任务是否已结束。',
+  'conversation.issue.background_unknown.title': '后台任务状态未确认',
+  'conversation.issue.background_unknown_incomplete.title': '后台任务状态未确认 · 回复未完整',
+  'conversation.issue.background_unknown_restarted.reason':
+    'Pact 重启前未能确认先前的后台任务是否已完成。',
+  'conversation.issue.background_unknown.reason': 'Pact 未能确认先前的后台任务是否已完成。',
+  'conversation.issue.session_checking.title': '正在检查 {agent} 会话',
+  'conversation.issue.task_stopped.title': '{agent} 任务已停止',
+  'conversation.issue.task_stopped.reason': '当前任务已停止，你可以直接继续输入。',
+  'conversation.notice.interrupted_network':
+    '连接中断，未能收到完整回复。原会话上下文已保留，可直接继续发送。',
+  'conversation.notice.interrupted_unconfirmed':
+    '上次中断前未确认是否已完成，不会自动重发；可直接继续输入。',
+  'conversation.notice.session_occupied':
+    '{agent} 正在另一个窗口或终端中打开此会话，关闭后直接再次发送即可。',
+  'conversation.notice.session_archived':
+    '此 {agent} 会话已处于归档状态，请更新 {agent} 或先在其中取消归档，再重新发送。',
+  'conversation.notice.auth_expired': '{agent} 登录已失效，重新登录后可直接继续当前会话。',
+  'conversation.notice.quota_limit': '{agent} 额度已达上限，恢复后可直接继续当前会话。',
+  'conversation.notice.permission_blocked': '{agent} 请求已被拦截。',
+  'conversation.notice.response_too_large': '{agent} 回复内容过大，无法完整展示。',
+  'conversation.notice.context_carryover_pending':
+    '先前的对话记录已不在本地，再次发送将自动携带前文上下文继续。',
+  'conversation.notice.check_setup': '检查设置',
+  'conversation.notice.dismiss_aria': '关闭提示',
+  'conversation.system.context_carryover': '原会话已失效，已自动携带前文上下文继续',
+  'conversation.background.strip_hint': '完成后会自动汇总结果，你现在仍可直接发消息',
+  'conversation.background.stop_button': '停止后台',
+  'conversation.composer.send_again': '再次发送',
+  'conversation.queue.paused_background_unconfirmed':
+    '未能确认后台任务是否已结束。确认后可继续发送，或编辑/移除此消息。',
+  'conversation.queue.paused_background_stopped':
+    '后台任务已停止。准备好后可继续发送，或编辑/移除此消息。',
+  'conversation.queue.paused_execution_incomplete':
+    '上一轮未正常完成，确认后可恢复发送，或编辑/移除该消息。',
+  'conversation.queue.waiting_after_background': '待发送 · 将在后台任务结束后自动发出',
+  'conversation.queue.stopping_background_to_send': '正在停止后台任务…',
+  'conversation.activity.background_task.completed': '后台任务已完成',
+  'conversation.activity.background_task.failed': '后台任务失败',
+  'conversation.activity.background_task.stopped': '后台任务已停止',
 }

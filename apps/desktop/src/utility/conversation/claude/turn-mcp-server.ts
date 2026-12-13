@@ -60,11 +60,17 @@ interface ClaudeOpenPlanPublishState {
 export interface ClaudeTurnMcpServerParams {
   readonly serverName: PactMcpServerName
   readonly input: AgentRunInput
+  readonly getInput?: (() => AgentRunInput) | undefined
   readonly workflow: CollaborationTask | undefined
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly hasSourceReader: boolean
   readonly sourceReader: AgentCollaborationSourceReader | undefined
   readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
+  readonly getSourceReader?: (() => AgentCollaborationSourceReader | undefined) | undefined
+  readonly getSourceGrant?:
+    | (() => { runId: string; grant: string; active: boolean } | undefined)
+    | undefined
+  readonly queueDisposeSignal?: AbortSignal | undefined
   readonly nativeInputResult: boolean
   readonly nativeReview: boolean
   readonly nativeOpenPlanPublish: boolean
@@ -79,8 +85,10 @@ export interface ClaudeTurnMcpServerParams {
     | ((toolUseId: string | undefined, toolName: string, rawInput: unknown) => string | undefined)
     | undefined
   readonly sessionControlSignal?: AbortSignal | undefined
+  readonly getSessionControlSignal?: (() => AbortSignal | undefined) | undefined
   readonly openPlanPublish: ClaudeOpenPlanPublishState
   readonly permissionWait: NativePermissionWait
+  readonly isPermissionWaiting?: (() => boolean) | undefined
   readonly isRetired: () => boolean
   readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
   readonly consumeAdmittedWakeDelegationCall?:
@@ -156,6 +164,9 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     hasSourceReader,
     sourceReader,
     sourceGrant,
+    getSourceReader,
+    getSourceGrant,
+    queueDisposeSignal,
     nativeInputResult,
     nativeReview,
     nativeOpenPlanPublish,
@@ -168,8 +179,11 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     sessionControlProposeLeadHandoffAllowed,
     consumeAdmittedSessionControlCall,
     sessionControlSignal,
+    getSessionControlSignal,
+    getInput,
     openPlanPublish,
     permissionWait,
+    isPermissionWaiting,
     isRetired,
     isPostTerminalWakeDelegationAllowed,
     consumeAdmittedWakeDelegationCall,
@@ -180,12 +194,15 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     recordValidatedInputResult,
     stageOpenPlanChunk,
   } = params
+  const currentInput = (): AgentRunInput => getInput?.() ?? input
+  const isWaitingPermission = (): boolean => isPermissionWaiting?.() ?? permissionWait.waiting
   const mergeSessionControlSignal = (extra: unknown): AbortSignal | undefined => {
     const toolSignal = extractClaudeToolSignal(extra)
-    if (toolSignal && sessionControlSignal) {
-      return AbortSignal.any([toolSignal, sessionControlSignal])
+    const activeControlSignal = getSessionControlSignal?.() ?? sessionControlSignal
+    if (toolSignal && activeControlSignal) {
+      return AbortSignal.any([toolSignal, activeControlSignal])
     }
-    return toolSignal ?? sessionControlSignal
+    return toolSignal ?? activeControlSignal
   }
 
   const isLeadRoot =
@@ -460,11 +477,11 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               delegateRoleInputShape,
               async (raw, extra) => {
                 if (isRetired()) {
-                  const wakeEnqueue = input.host?.workflow?.enqueueWakeDelegation
+                  const wakeEnqueue = currentInput().host?.workflow?.enqueueWakeDelegation
                   if (
                     isMainLeadRoot &&
                     delegateRoleAllowed &&
-                    !permissionWait.waiting &&
+                    !isWaitingPermission() &&
                     isPostTerminalWakeDelegationAllowed?.() === true &&
                     typeof wakeEnqueue === 'function' &&
                     typeof consumeAdmittedWakeDelegationCall === 'function'
@@ -545,11 +562,12 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     true,
                   )
                 }
+                const activeWorkflow = currentInput().host?.workflow
                 if (
                   !isLeadRoot ||
-                  permissionWait.waiting ||
-                  typeof input.host?.workflow?.validateDelegation !== 'function' ||
-                  typeof input.host?.workflow?.enqueueDelegation !== 'function' ||
+                  isWaitingPermission() ||
+                  typeof activeWorkflow?.validateDelegation !== 'function' ||
+                  typeof activeWorkflow?.enqueueDelegation !== 'function' ||
                   typeof recordValidatedDelegation !== 'function'
                 ) {
                   return delegationToolResult(
@@ -595,7 +613,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
                 // R6-F2: Validate read-only during MCP execution and stage; only commit to SQLite
                 // once Claude emits the matching non-error root `tool_result` frame.
-                const precheck = input.host.workflow.validateDelegation({
+                const precheck = activeWorkflow.validateDelegation({
                   roleSlug: parsed.data.roleSlug,
                   goal: parsed.data.goal,
                   doneCriteria: parsed.data.doneCriteria,
@@ -669,7 +687,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
               listSessionsToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (
                   isRetired() ||
@@ -727,7 +745,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
               readSessionToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (
                   isRetired() ||
@@ -785,7 +803,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
               readPactLogsToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (
                   isRetired() ||
@@ -843,7 +861,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
               listTerminalsToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (
                   isRetired() ||
@@ -901,7 +919,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
               readTerminalToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (
                   isRetired() ||
@@ -963,7 +981,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Create a new Pact root session in the background (create-only, does not steal focus). Optionally specify projectId, initialPrompt, useWorktree/branchName/baseRef, groupId, or replyToCaller (send a read-only completion receipt back when finished). Main Lead only (<= 1/turn).',
               createSessionToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 const admittedCallId = consumeAdmittedSessionControlCall?.(
                   toolUseId,
@@ -1010,7 +1028,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" for non-workflow turns and replyToCaller for read-only completion receipt). Main Lead only (<= 3/turn, max hop depth 2).',
               sendSessionMessageToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 const admittedCallId = consumeAdmittedSessionControlCall?.(
                   toolUseId,
@@ -1061,7 +1079,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Organize a Pact root session by renaming it, pinning/unpinning it, or moving it to/from an existing project group (defaults to current session when sessionId is omitted). Main Lead only (<= 3/turn).',
               organizeSessionToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 const admittedCallId = consumeAdmittedSessionControlCall?.(
                   toolUseId,
@@ -1112,7 +1130,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. User-direct non-Lead roles only (max 1/turn, <= 4 KiB).',
               proposeLeadSessionActionToolInputShape,
               async (raw, extra) => {
-                const port = input.host?.sessionControl
+                const port = currentInput().host?.sessionControl
                 const toolUseId = extractClaudeToolUseId(extra)
                 const admittedCallId = consumeAdmittedSessionControlCall?.(
                   toolUseId,
@@ -1223,11 +1241,12 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
 
   if (hasSourceReader) {
     const sourceReadQueue = new BoundedSourceReadQueue()
-    if (sessionControlSignal) {
-      if (sessionControlSignal.aborted) {
+    const disposeSignal = queueDisposeSignal ?? sessionControlSignal
+    if (disposeSignal) {
+      if (disposeSignal.aborted) {
         sourceReadQueue.dispose()
       } else {
-        sessionControlSignal.addEventListener('abort', () => sourceReadQueue.dispose(), {
+        disposeSignal.addEventListener('abort', () => sourceReadQueue.dispose(), {
           once: true,
         })
       }
@@ -1246,12 +1265,16 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         _meta: { 'anthropic/alwaysLoad': true },
       },
       async (raw: unknown, extra?: { signal?: AbortSignal }) => {
-        if (isRetired() || sourceGrant?.active !== true)
+        const activeGrant = getSourceGrant ? getSourceGrant() : sourceGrant
+        const activeReader = getSourceReader ? getSourceReader() : sourceReader
+        if (isRetired() || activeGrant?.active !== true || !activeReader)
           throw new Error('This source reader belongs to a retired root Turn.')
         return await sourceReadQueue.run(() => {
-          if (isRetired() || !sourceGrant.active)
+          const currentGrant = getSourceGrant ? getSourceGrant() : sourceGrant
+          const currentReader = getSourceReader ? getSourceReader() : sourceReader
+          if (isRetired() || currentGrant?.active !== true || !currentReader)
             throw new Error('This source reader belongs to a retired root Turn.')
-          const page = readFrozenSourceTool(sourceGrant, raw, sourceReader, undefined)
+          const page = readFrozenSourceTool(currentGrant, raw, currentReader, undefined)
           return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] }
         }, mergeSessionControlSignal(extra))
       },

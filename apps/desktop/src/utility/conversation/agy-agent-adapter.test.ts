@@ -1552,11 +1552,10 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
     await adapter.dispose()
   })
 
-  it('integrates cleanly with AgyNativeStorageClient for zero-Turn Rebuild and Fork flows, enforcing replay and post-load witness hashes', async () => {
+  it('integrates cleanly with AgyNativeStorageClient for zero-Turn Fork flows, enforcing replay and post-load witness hashes', async () => {
     const { cwd, appDataDir } = await createEnv()
     const allRequests: Array<Record<string, unknown>> = []
     let allocatedCounter = 0
-    let omitReplayChunks = false
 
     const makeVerificationHarness = () => {
       const h = createAcpHarness()
@@ -1577,30 +1576,28 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
         }
         if (frame.method === 'session/load') {
           const p = frame.params as { sessionId: string }
-          if (!omitReplayChunks) {
-            h.sendToClient({
-              jsonrpc: '2.0',
-              method: 'session/update',
-              params: {
-                sessionId: p.sessionId,
-                update: {
-                  sessionUpdate: 'user_message_chunk',
-                  content: { type: 'text', text: 'Remember ORBITAL_7319' },
-                },
+          h.sendToClient({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: p.sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: 'Remember ORBITAL_7319' },
               },
-            })
-            h.sendToClient({
-              jsonrpc: '2.0',
-              method: 'session/update',
-              params: {
-                sessionId: p.sessionId,
-                update: {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: 'Stored ORBITAL_7319.' },
-                },
+            },
+          })
+          h.sendToClient({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: p.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'Stored ORBITAL_7319.' },
               },
-            })
-          }
+            },
+          })
           h.sendToClient({
             jsonrpc: '2.0',
             id: frame.id,
@@ -1614,12 +1611,6 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
       })
       return h.child
     }
-
-    const imgBytes = Buffer.from('rebuild-png')
-    const imgPath = join(cwd, 'img.png')
-    await writeFile(imgPath, imgBytes)
-    const imgSha = createHash('sha256').update(imgBytes).digest('hex')
-    const imgId = randomUUID()
 
     const boundary: AgentNativeForkBoundary = {
       nativeSessionId: 'sid-source',
@@ -1637,65 +1628,7 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
     const postLoadRawBytes = 16_384
     const postLoadRawRecords = 6
 
-    let observedResolvedImagePath: string | undefined
-    let postLoadSeedVerified = false
-    let confirmColdLoadCalls = 0
     const storageClient: AgyNativeStorageClient = {
-      async writeRebuildSeed({ candidateSessionId, chunks }) {
-        let count = 0
-        for await (const entry of chunks) {
-          count += 1
-          if (entry.chunk.kind === 'image') {
-            observedResolvedImagePath = entry.resolvedImages?.get(imgId)?.path
-          }
-        }
-        expect(['sid-shell-1', 'sid-shell-2']).toContain(candidateSessionId)
-        return {
-          seedHash: 'c'.repeat(64),
-          chunkCount: count,
-          stepCount: 2,
-          verifiedPrefixBytes: 512,
-          verifiedPrefixSha256: 'c'.repeat(64),
-          pbSha256: 'c'.repeat(64),
-          pbBytes: 512,
-        }
-      },
-      async confirmRebuildColdLoad({ nativeSessionId, sourceHash, pbSha256, pbBytes, stepCount }) {
-        confirmColdLoadCalls += 1
-        expect(stepCount).toBe(2)
-        expect(pbSha256).toBe('c'.repeat(64))
-        expect(pbBytes).toBe(512)
-        return {
-          kind: 'agy_rebuild_v1',
-          nativeSessionId,
-          sourceHash,
-          pbSha256: 'a'.repeat(64),
-          pbBytes: 1024,
-          stepCount: 2,
-          coldLoadVerifiedAt: '2026-11-19T12:00:00.000Z',
-        }
-      },
-      async inspectRebuildSeed({ nativeSessionId, sourceHash }) {
-        postLoadSeedVerified = true
-        return {
-          verified: confirmColdLoadCalls > 0,
-          seedHash: 'c'.repeat(64),
-          stepCount: 2,
-          ...(confirmColdLoadCalls > 0 && sourceHash
-            ? {
-                initializationWitness: {
-                  kind: 'agy_rebuild_v1',
-                  nativeSessionId,
-                  sourceHash,
-                  pbSha256: 'a'.repeat(64),
-                  pbBytes: 1024,
-                  stepCount: 2,
-                  coldLoadVerifiedAt: '2026-11-19T12:00:00.000Z',
-                },
-              }
-            : {}),
-        }
-      },
       async prepareFork() {
         return boundary
       },
@@ -1744,120 +1677,7 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
     })
 
     const signal = new AbortController().signal
-    const rebuildId = randomUUID()
     const sessionId = randomUUID()
-    const makeSourceChunks = async function* () {
-      yield {
-        kind: 'image' as const,
-        messageId: randomUUID(),
-        sequence: 1,
-        image: {
-          id: imgId,
-          name: 'img.png',
-          mediaType: 'image/png' as const,
-          bytes: imgBytes.byteLength,
-          width: 10,
-          height: 10,
-          sha256: imgSha,
-        },
-      }
-      yield {
-        kind: 'message' as const,
-        messageId: randomUUID(),
-        sequence: 1,
-        speaker: 'user' as const,
-        state: 'complete' as const,
-        part: 0,
-        final: true,
-        content: 'Remember ORBITAL_7319',
-      }
-    }
-
-    // 1. Missing replay chunks during cold `session/load` MUST fail closed!
-    omitReplayChunks = true
-    await expect(
-      adapter.rebuildNativeContext(
-        {
-          rebuildId: randomUUID(),
-          sessionId,
-          cwd,
-          model: 'gemini-4-carbon',
-          effort: 'high',
-          sourceHash: 'e'.repeat(64),
-          async resolveImage(id) {
-            return {
-              id,
-              name: 'img.png',
-              mediaType: 'image/png',
-              bytes: imgBytes.byteLength,
-              width: 10,
-              height: 10,
-              sha256: imgSha,
-              path: imgPath,
-            }
-          },
-        },
-        makeSourceChunks(),
-        signal,
-      ),
-    ).rejects.toThrow(/did not replay the expected user and assistant chunks/u)
-    // Cold-load verification receipt MUST NOT be sealed when `session/load` fails!
-    expect(confirmColdLoadCalls).toBe(0)
-    await expect(
-      adapter.inspectNativeRebuild(
-        {
-          rebuildId: randomUUID(),
-          sessionId,
-          cwd,
-          nativeSessionId: 'sid-shell-1',
-          model: 'gemini-4-carbon',
-          effort: 'high',
-          sourceHash: 'e'.repeat(64),
-        },
-        makeSourceChunks(),
-        signal,
-      ),
-    ).resolves.toBeUndefined()
-
-    // 2. Valid replay + post-load verification seals receipt ONLY AFTER `session/load` + `session/close`!
-    omitReplayChunks = false
-    const rebuildRes = await adapter.rebuildNativeContext(
-      {
-        rebuildId,
-        sessionId,
-        cwd,
-        model: 'gemini-4-carbon',
-        effort: 'high',
-        sourceHash: 'e'.repeat(64),
-        async resolveImage(id) {
-          return {
-            id,
-            name: 'img.png',
-            mediaType: 'image/png',
-            bytes: imgBytes.byteLength,
-            width: 10,
-            height: 10,
-            sha256: imgSha,
-            path: imgPath,
-          }
-        },
-      },
-      makeSourceChunks(),
-      signal,
-    )
-    expect(rebuildRes.nativeSessionId).toBe('sid-shell-2')
-    expect(confirmColdLoadCalls).toBe(1)
-    expect(postLoadSeedVerified).toBe(true)
-    expect(rebuildRes.initializationWitness).toMatchObject({
-      kind: 'agy_rebuild_v1',
-      sourceHash: 'e'.repeat(64),
-      pbSha256: 'a'.repeat(64),
-      pbBytes: 1024,
-      stepCount: 2,
-      coldLoadVerifiedAt: '2026-11-19T12:00:00.000Z',
-    })
-    expect(observedResolvedImagePath).toBe(imgPath)
-    expect(allRequests.some((r) => r.method === 'session/prompt')).toBe(false)
 
     const prepared = await adapter.prepareNativeFork(
       {
@@ -1892,7 +1712,8 @@ describe('AgyAgentAdapter B5 Elicitation, S5 Title/Peer MCP, B8 Steer & Backgrou
       },
       signal,
     )
-    expect(forked.nativeSessionId).toBe('sid-shell-3')
+    expect(forked.nativeSessionId).toBe('sid-shell-1')
+    expect(allRequests.some((r) => r.method === 'session/prompt')).toBe(false)
     expect(forked.witness.initializedAt).toBeDefined()
     expect(forked.witness.initializedPrefixHash).toBe(postLoadRawHash)
     expect(forked.witness.initializedPrefixBytes).toBe(postLoadRawBytes)
@@ -4267,46 +4088,11 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     }
 
     rebuildTestMode = true
-    let rebuildPermForwarded = 0
-    let rebuildElicitForwarded = 0
-    const controlStorage: AgyNativeStorageClient = {
-      async writeRebuildSeed() {
-        return {
-          seedHash: 'a'.repeat(64),
-          chunkCount: 0,
-          stepCount: 0,
-          verifiedPrefixBytes: 12,
-          verifiedPrefixSha256: 'b'.repeat(64),
-        }
-      },
-    }
     const controlAdapter = new AgyAgentAdapter({
       appDataDir,
       connectionPool: sharedPool,
-      storageClient: controlStorage,
+      storageClient: {},
     })
-
-    await controlAdapter.rebuildNativeContext(
-      {
-        rebuildId: randomUUID(),
-        sessionId: randomUUID(),
-        cwd,
-        model: null,
-        effort: null,
-        requestPermission: async (req) => {
-          rebuildPermForwarded += 1
-          return req.actions?.[0]?.id ?? 'agy-cancel'
-        },
-        requestUserInput: async () => {
-          rebuildElicitForwarded += 1
-          return { action: 'accept' }
-        },
-      },
-      (async function* () {})(),
-      new AbortController().signal,
-    )
-    expect(rebuildPermForwarded).toBe(1)
-    expect(rebuildElicitForwarded).toBe(1)
 
     let forkInitElicitForwarded = 0
     const forkBoundary: AgentNativeForkBoundary = {
@@ -5077,41 +4863,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     }
     wireR2Harness(harness)
 
-    let diskReceiptPresent = true
-    let inspectCalls = 0
-    const storageClient: AgyNativeStorageClient = {
-      async writeRebuildSeed() {
-        return {
-          seedHash: '1'.repeat(64),
-          chunkCount: 0,
-          stepCount: 0,
-          verifiedPrefixBytes: 16,
-          verifiedPrefixSha256: '2'.repeat(64),
-          pbSha256: '2'.repeat(64),
-          pbBytes: 16,
-        }
-      },
-      async inspectRebuildSeed(input) {
-        inspectCalls += 1
-        if (!diskReceiptPresent) {
-          return { verified: false, seedHash: '', stepCount: 0 }
-        }
-        return {
-          verified: true,
-          seedHash: '1'.repeat(64),
-          stepCount: 2,
-          initializationWitness: {
-            kind: 'agy_rebuild_v1',
-            nativeSessionId: input.nativeSessionId,
-            sourceHash: input.sourceHash ?? '3'.repeat(64),
-            pbSha256: '2'.repeat(64),
-            pbBytes: 16,
-            stepCount: 2,
-            coldLoadVerifiedAt: new Date().toISOString(),
-          },
-        }
-      },
-    }
+    const storageClient: AgyNativeStorageClient = {}
 
     const adapter = new AgyAgentAdapter({
       appDataDir,
@@ -5201,62 +4953,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     // metadata stays tiny (< 64 KiB, never accumulating 9 MiB of raw token strings).
     expect(maxOversizedPtDelta).toBeGreaterThan(0)
     expect(maxOversizedPtDelta).toBeLessThan(64 * 1024)
-
-    mode = 'rebuild_op'
-    const rebuildId = randomUUID()
-    const sourceHash = '4'.repeat(64)
-    const rebuilt = await adapter.rebuildNativeContext(
-      {
-        rebuildId,
-        sessionId: randomUUID(),
-        cwd,
-        model: null,
-        effort: null,
-        sourceHash,
-      },
-      (async function* () {})(),
-      new AbortController().signal,
-    )
-    expect(rebuilt.initializationWitness).toBeDefined()
-    const callsBeforeDelete = inspectCalls
-    diskReceiptPresent = false
-
-    const reInspected = await adapter.inspectNativeRebuild(
-      {
-        rebuildId,
-        sessionId: randomUUID(),
-        cwd,
-        model: null,
-        effort: null,
-        nativeSessionId: rebuilt.nativeSessionId,
-        sourceHash,
-      },
-      (async function* () {})(),
-      new AbortController().signal,
-    )
-    expect(inspectCalls).toBeGreaterThan(callsBeforeDelete)
-    expect(reInspected).toBeUndefined()
-
-    const probedBinding = await adapter.probeNativeStatus(
-      {
-        target: 'initialized_binding',
-        sessionId: randomUUID(),
-        agentId: 'agy',
-        requestId: randomUUID(),
-        nativeSessionId: rebuilt.nativeSessionId,
-        bindingGeneration: 1,
-        cwd,
-        model: null,
-        effort: null,
-        confirmedInitialization: {
-          rebuildId,
-          sourceHash,
-        },
-        source: (async function* () {})(),
-      },
-      new AbortController().signal,
-    )
-    expect(probedBinding.kind).toBe('no_evidence')
 
     mode = 'post_reply_config'
     const postReplySettings: unknown[] = []
@@ -12698,82 +12394,7 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     }
   })
 
-  it('R2-W2 Check #7 (S1-#8, #19, #20): persists candidateSessionId & reports unknown on unconfirmed Fork/Rebuild close, closes after failed cold replay, and bounds fresh cleanup close during sibling permission wait', async () => {
-    // Part A: S1-#8 Rebuild unconfirmed close -> persists candidateSessionId via onNativeSessionCreated and reports 'unknown'!
-    {
-      const { cwd, appDataDir } = await createEnv()
-      const allocatedSid = `sid-rebuild-unconfirmed-${randomUUID()}`
-      let writeSeedCalls = 0
-      const createdIds: string[] = []
-      const workReports: unknown[] = []
-      const h = createAcpHarness()
-      h.onClientFrame((frame) => {
-        if (frame.method === 'initialize') {
-          h.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-        } else if (frame.method === 'session/new') {
-          h.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: defaultSessionNewResult(allocatedSid),
-          })
-        } else if (frame.method === 'session/close') {
-          h.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            error: { code: -32_000, message: 'close rejected' },
-          })
-        }
-      })
-      const adapter = new AgyAgentAdapter({
-        appDataDir,
-        processFactory: () => h.child,
-        storageClient: {
-          writeRebuildSeed: async () => {
-            writeSeedCalls += 1
-            return {
-              seedHash: 'a'.repeat(64),
-              chunkCount: 0,
-              stepCount: 2,
-              verifiedPrefixBytes: 10,
-              verifiedPrefixSha256: 'b'.repeat(64),
-            }
-          },
-        },
-      })
-      try {
-        await expect(
-          adapter.rebuildNativeContext(
-            {
-              rebuildId: randomUUID(),
-              sessionId: randomUUID(),
-              cwd,
-              model: null,
-              effort: null,
-              sourceHash: '1'.repeat(64),
-              onNativeSessionCreated: async (id) => {
-                createdIds.push(id)
-              },
-              reportNativeWork: (report) => {
-                workReports.push(report)
-              },
-            },
-            (async function* () {})(),
-            new AbortController().signal,
-          ),
-        ).rejects.toThrow(/failed to close the zero-Turn session shell cleanly/iu)
-        expect(createdIds).toEqual([allocatedSid])
-        expect(writeSeedCalls).toBe(0)
-        expect(workReports).toEqual([
-          expect.objectContaining({
-            nativeSessionId: allocatedSid,
-            state: 'unknown',
-          }),
-        ])
-      } finally {
-        await adapter.dispose()
-      }
-    }
-
+  it('R2-W2 Check #7 (S1-#8, #20): persists candidateSessionId & reports unknown on unconfirmed Fork close, and bounds fresh cleanup close during sibling permission wait', async () => {
     // Part B: S1-#8 Fork unconfirmed close -> persists candidateSessionId via onCandidate and reports 'unknown'!
     {
       const { cwd, appDataDir } = await createEnv()
@@ -12845,80 +12466,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         expect(candidates).toEqual([allocatedSid])
         expect(writeForkCalls).toBe(0)
         expect(workReports).toEqual([expect.objectContaining({ state: 'unknown' })])
-      } finally {
-        await adapter.dispose()
-      }
-    }
-
-    // Part C: S1-#19 Cold session/load replay validation failure STILL calls session/close exactly once!
-    for (const failMode of ['missing_chunks', 'forbidden_tool'] as const) {
-      const { cwd, appDataDir } = await createEnv()
-      const candidateSid = `sid-cold-replay-${failMode}`
-      let closeCalls = 0
-      const h = createAcpHarness()
-      h.onClientFrame((frame) => {
-        if (frame.method === 'initialize') {
-          h.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
-        } else if (frame.method === 'session/load') {
-          if (failMode === 'forbidden_tool') {
-            h.sendToClient({
-              jsonrpc: '2.0',
-              method: 'session/update',
-              params: {
-                sessionId: candidateSid,
-                update: {
-                  sessionUpdate: 'tool_call',
-                  toolCallId: 'tc-live-bad',
-                  name: 'run_command',
-                  status: 'in_progress',
-                },
-              },
-            })
-          }
-          h.sendToClient({
-            jsonrpc: '2.0',
-            id: frame.id,
-            result: defaultSessionNewResult(candidateSid),
-          })
-        } else if (frame.method === 'session/close') {
-          closeCalls += 1
-          h.sendToClient({ jsonrpc: '2.0', id: frame.id, result: {} })
-        }
-      })
-      const adapter = new AgyAgentAdapter({
-        appDataDir,
-        processFactory: () => h.child,
-        storageClient: {
-          writeRebuildSeed: async () => ({
-            seedHash: 'a'.repeat(64),
-            chunkCount: 1,
-            stepCount: 2,
-            verifiedPrefixBytes: 64,
-            verifiedPrefixSha256: 'b'.repeat(64),
-          }),
-        },
-      })
-      try {
-        await expect(
-          adapter.rebuildNativeContext(
-            {
-              rebuildId: randomUUID(),
-              sessionId: randomUUID(),
-              nativeSessionId: candidateSid,
-              cwd,
-              model: null,
-              effort: null,
-              sourceHash: '2'.repeat(64),
-            },
-            (async function* () {})(),
-            new AbortController().signal,
-          ),
-        ).rejects.toThrow(
-          failMode === 'forbidden_tool'
-            ? /unexpectedly emitted live tool execution updates/iu
-            : /did not replay the expected user and assistant chunks/iu,
-        )
-        expect(closeCalls).toBe(1)
       } finally {
         await adapter.dispose()
       }
@@ -14603,9 +14150,21 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
     }
   })
 
-  it('R3-Check #5 (S1-#7, S1-#13): reports unknown when Fork/Rebuild session/new drops after transport dispatch vs settled on positive non-delivery, and closes shell when candidate persistence throws', async () => {
-    // Subcase A (S1-#7): Rebuild & Fork `session/new` enters transport then connection crashes/aborts with NO reply -> MUST report 'unknown'!
-    for (const opKind of ['rebuild', 'fork'] as const) {
+  it('R3-Check #5 (S1-#7, S1-#13): reports unknown when Fork session/new drops after transport dispatch vs settled on positive non-delivery, and closes shell when candidate persistence throws', async () => {
+    const forkSource: AgentNativeForkBoundary = {
+      nativeSessionId: randomUUID(),
+      nativeCutId: 'cut-r3-a',
+      nativeTurnId: 'exec-r3-a',
+      bindingGeneration: 1,
+      throughSequence: 2,
+      deliveryCursor: 0,
+      prefixHash: 'a'.repeat(64),
+      prefixBytes: 128,
+      prefixRecords: 1,
+    }
+
+    // Subcase A (S1-#7): Fork `session/new` enters transport then connection crashes/aborts with NO reply -> MUST report 'unknown'!
+    {
       const { cwd, appDataDir } = await createEnv()
       const workReports: Array<{ state: string; nativeSessionId?: string }> = []
       const abort = new AbortController()
@@ -14614,7 +14173,6 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         if (frame.method === 'initialize') {
           h.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
         } else if (frame.method === 'session/new') {
-          // Frame was physically delivered to native process (`onDispatch` fired), now abort before reply arrives!
           abort.abort()
         }
       })
@@ -14622,61 +14180,29 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         appDataDir,
         processFactory: () => h.child,
         storageClient: {
-          writeRebuildSeed: async () => {
-            throw new Error('Should not reach writeRebuildSeed')
-          },
           writeFork: async () => {
             throw new Error('Should not reach writeFork')
           },
         },
       })
       try {
-        const opPromise =
-          opKind === 'rebuild'
-            ? adapter.rebuildNativeContext(
-                {
-                  sessionId: randomUUID(),
-                  rebuildId: randomUUID(),
-                  cwd,
-                  model: null,
-                  effort: null,
-                  permissionMode: 'ask',
-                  onNativeCreationDispatched: async () => undefined,
-                  reportNativeWork: (r) => workReports.push(r),
-                },
-                (async function* () {
-                  // empty
-                })(),
-                abort.signal,
-              )
-            : adapter.forkNativeContext(
-                {
-                  operationId: randomUUID(),
-                  sessionId: randomUUID(),
-                  cwd,
-                  model: null,
-                  effort: null,
-                  permissionMode: 'ask',
-                  source: {
-                    nativeSessionId: randomUUID(),
-                    nativeCutId: 'cut-r3-a',
-                    nativeTurnId: 'exec-r3-a',
-                    bindingGeneration: 1,
-                    throughSequence: 2,
-                    deliveryCursor: 0,
-                    prefixHash: 'a'.repeat(64),
-                    prefixBytes: 128,
-                    prefixRecords: 1,
-                  },
-                  onDispatched: async () => undefined,
-                  onCandidate: async () => undefined,
-                  reportNativeWork: (r) => workReports.push(r),
-                },
-                abort.signal,
-              )
-        await expect(opPromise).rejects.toThrow(
-          /abort|cancel|closed|shutting down|interrupted|failed/iu,
-        )
+        await expect(
+          adapter.forkNativeContext(
+            {
+              operationId: randomUUID(),
+              sessionId: randomUUID(),
+              cwd,
+              model: null,
+              effort: null,
+              permissionMode: 'ask',
+              source: { ...forkSource, nativeSessionId: randomUUID() },
+              onDispatched: async () => undefined,
+              onCandidate: async () => undefined,
+              reportNativeWork: (r) => workReports.push(r),
+            },
+            abort.signal,
+          ),
+        ).rejects.toThrow(/abort|cancel|closed|shutting down|interrupted|failed/iu)
         expect(workReports).toHaveLength(1)
         expect(workReports[0]?.state).toBe('unknown')
         expect(workReports[0]?.nativeSessionId).toBeUndefined()
@@ -14705,27 +14231,26 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
         appDataDir,
         processFactory: () => h.child,
         storageClient: {
-          writeRebuildSeed: async () => {
-            throw new Error('Should not reach writeRebuildSeed')
+          writeFork: async () => {
+            throw new Error('Should not reach writeFork')
           },
         },
       })
       try {
         await expect(
-          adapter.rebuildNativeContext(
+          adapter.forkNativeContext(
             {
+              operationId: randomUUID(),
               sessionId: randomUUID(),
-              rebuildId: randomUUID(),
               cwd,
               model: null,
               effort: null,
               permissionMode: 'ask',
-              onNativeCreationDispatched: async () => undefined,
+              source: { ...forkSource, nativeSessionId: randomUUID() },
+              onDispatched: async () => undefined,
+              onCandidate: async () => undefined,
               reportNativeWork: (r) => workReports.push(r),
             },
-            (async function* () {
-              // empty
-            })(),
             new AbortController().signal,
           ),
         ).rejects.toThrow(/rejected session\/new|failed to allocate|rejected/iu)
@@ -17300,32 +16825,23 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
     }
   })
 
-  it('High #10 & Med #13: distinguishes valid JSON-RPC rejection from malformed/mixed session/new replies and sends one bounded session/close independent of caller abort on fork/rebuild cancellation', async () => {
-    const seedContent = 'Seed message for rebuild check'
-    async function* makeRebuildChunks() {
-      yield {
-        kind: 'message' as const,
-        messageId: randomUUID(),
-        sequence: 1,
-        speaker: 'user' as const,
-        state: 'complete' as const,
-        part: 0,
-        final: true,
-        content: seedContent,
-      }
+  it('High #10 & Med #13: distinguishes valid JSON-RPC rejection from malformed/mixed session/new replies and sends one bounded session/close independent of caller abort on fork cancellation', async () => {
+    const forkSource: AgentNativeForkBoundary = {
+      nativeSessionId: randomUUID(),
+      nativeCutId: 'cut-high-10',
+      nativeTurnId: 'exec-high-10',
+      bindingGeneration: 1,
+      throughSequence: 2,
+      deliveryCursor: 0,
+      prefixHash: 'a'.repeat(64),
+      prefixBytes: 128,
+      prefixRecords: 1,
     }
-    const stubRebuildStorage: AgyNativeStorageClient = {
+    const stubForkStorage: AgyNativeStorageClient = {
       readTrajectoryIdentity: async () => ({ status: 'no_storage_root' }),
-      writeRebuildSeed: async () => ({
-        status: 'ok',
-        pbSha256: 'e'.repeat(64),
-        pbBytes: 128,
-        stepCount: 2,
-        seedHash: 'f'.repeat(64),
-        chunkCount: 1,
-        verifiedPrefixBytes: 128,
-        verifiedPrefixSha256: 'e'.repeat(64),
-      }),
+      writeFork: async () => {
+        throw new Error('Should not reach writeFork')
+      },
     }
     const runShellRejectionCheck = async (
       newReply: object,
@@ -17344,22 +16860,23 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
       const adapter = new AgyAgentAdapter({
         appDataDir,
         processFactory: () => harness.child,
-        storageClient: stubRebuildStorage,
+        storageClient: stubForkStorage,
       })
       try {
         await expect(
-          adapter.rebuildNativeContext(
+          adapter.forkNativeContext(
             {
-              rebuildId: randomUUID(),
+              operationId: randomUUID(),
               sessionId: randomUUID(),
               cwd,
               model: null,
               effort: null,
               permissionMode: 'ask',
-              sourceHash: 'a'.repeat(64),
+              source: { ...forkSource, nativeSessionId: randomUUID() },
+              onDispatched: async () => undefined,
+              onCandidate: async () => undefined,
               reportNativeWork: (r) => reports.push({ state: r.state }),
             },
-            makeRebuildChunks(),
             new AbortController().signal,
           ),
         ).rejects.toThrow(/zero-Turn session shell|protocol|rejected|JSON-RPC (?:error|response)/iu)
@@ -17382,7 +16899,7 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
       'unknown',
     )
 
-    // Med #13: cancellation during onNativeSessionCreated in allocateZeroTurnSessionShell sends 1 bounded session/close independent of caller abort and preserves abort error
+    // Med #13: cancellation during onCandidate in allocateZeroTurnSessionShell sends 1 bounded session/close independent of caller abort and preserves abort error
     {
       const { cwd, appDataDir } = await createEnv()
       const closeSessionIds: string[] = []
@@ -17405,27 +16922,28 @@ describe('AgyAgentAdapter Round-4 final review regressions', () => {
       const adapter = new AgyAgentAdapter({
         appDataDir,
         processFactory: () => harness.child,
-        storageClient: stubRebuildStorage,
+        storageClient: stubForkStorage,
       })
       try {
         await expect(
-          adapter.rebuildNativeContext(
+          adapter.forkNativeContext(
             {
-              rebuildId: randomUUID(),
+              operationId: randomUUID(),
               sessionId: randomUUID(),
               cwd,
               model: null,
               effort: null,
               permissionMode: 'ask',
-              sourceHash: 'b'.repeat(64),
-              onNativeSessionCreated: async () => {
-                abortController.abort(new Error('caller cancelled during onNativeSessionCreated'))
+              source: { ...forkSource, nativeSessionId: randomUUID() },
+              onDispatched: async () => undefined,
+              onCandidate: async () => {
+                abortController.abort(new Error('caller cancelled during onCandidate'))
               },
+              reportNativeWork: () => undefined,
             },
-            makeRebuildChunks(),
             abortController.signal,
           ),
-        ).rejects.toThrow(/caller cancelled during onNativeSessionCreated/u)
+        ).rejects.toThrow(/caller cancelled during onCandidate/u)
         expect(closeSessionIds).toEqual(['sid-abort-cleanup'])
       } finally {
         await adapter.dispose()

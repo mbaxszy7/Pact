@@ -39,6 +39,7 @@ import type { NativePermissionWait } from '../native-permission-wait'
 import type { NativeWorkingMemory, NativeMemoryReservation } from '../native-working-memory'
 import type {
   ClaudeAdapterRuntime,
+  ClaudeRecordableEvidence,
   PlanCaptureFailure,
   PlanCaptureFailureCode,
   PlanSubmissionRejection,
@@ -102,9 +103,11 @@ export interface ClaudePlanCaptureHost {
   readonly observationSignal: AbortSignal
   readonly isTerminalOrReleased: () => boolean
   readonly isPostTerminalWakeDelegationAllowed?: (() => boolean) | undefined
+  readonly onPostTerminalControlCallback?: (() => void) | undefined
   readonly getProjectionFailure: () => AgentExecutionError | undefined
   readonly setProjectionFailure: (failure: AgentExecutionError) => void
   readonly failProjection: (error: unknown, deferForegroundFailure?: boolean) => void
+  readonly recordEvidence?: ((fact: ClaudeRecordableEvidence) => void) | undefined
 }
 
 export interface ClaudeRetentionCallState {
@@ -1685,6 +1688,13 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook, _toolUseId, hookOptions) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
+              if (
+                !hook.agent_id &&
+                hook.session_id === resolvedSessionId &&
+                this.host.isTerminalOrReleased()
+              ) {
+                this.host.onPostTerminalControlCallback?.()
+              }
               try {
                 // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
                 const isDelegateRoleTool =
@@ -2214,7 +2224,7 @@ export class ClaudePlanCaptureCoordinator {
       this.refreshCachedPlan()
       const known = this.host.runtime.nativeEvidence.get(this.host.input.runId)
       if (known?.kind === 'ended' && known.outcome === 'completed') {
-        this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, {
+        const fact = {
           ...known,
           output: this.planPublication.project(
             known.output ?? {
@@ -2223,7 +2233,14 @@ export class ClaudePlanCaptureCoordinator {
               completeness: 'complete' as const,
             },
           ),
-        })
+        }
+        if (this.host.recordEvidence) {
+          this.host.recordEvidence(fact)
+        } else {
+          this.host.runtime.recordEvidence(this.host.input, this.host.resolvedSessionId, fact, {
+            includeTurnId: true,
+          })
+        }
       }
     }
     const calls = [...this.retentionCalls]
