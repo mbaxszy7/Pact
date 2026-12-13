@@ -88,7 +88,6 @@ import {
   type WorktreeDeliveryController,
 } from '../project-file/WorktreeDeliveryModals'
 import { WorkspaceSearchModal } from '../search/WorkspaceSearchModal'
-import { AddRemoteDeviceModal } from '../settings/remote-control/PairingModals'
 import { SessionSettingsPanel } from '../settings/session/SessionSettingsPanel'
 import {
   ProjectScriptsModal,
@@ -400,7 +399,6 @@ function SpecialistInspectorPane({
 
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
-  const [sidebarAddRemoteOpen, setSidebarAddRemoteOpen] = useState(false)
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
   const remoteSessions = props.remoteControl?.remoteCatalog?.sessions ?? []
   const remoteProjects = props.remoteControl?.remoteCatalog?.projects ?? []
@@ -1617,7 +1615,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               onArchiveSession={props.onArchiveSession}
               onDeleteSession={props.onDeleteSession}
               remoteControl={props.remoteControl}
-              onOpenAddRemoteDevice={() => setSidebarAddRemoteOpen(true)}
               onSelectRemoteSession={props.onSelectRemoteSession}
               onStartRemoteSession={props.onStartRemoteSession}
             />
@@ -2002,19 +1999,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         onClose={() => setSearchOpen(false)}
         onSelectHit={handleSelectSearchHit}
       />
-      {sidebarAddRemoteOpen && props.remoteControl ? (
-        <AddRemoteDeviceModal
-          clientPairing={props.remoteControl.status?.clientPairing}
-          actionError={props.remoteControl.actionError}
-          busy={props.remoteControl.busy}
-          onSubmitCode={(code) => void props.remoteControl!.pairWithHost(code)}
-          onClose={() => {
-            setSidebarAddRemoteOpen(false)
-            props.remoteControl!.clearActionError()
-            void props.remoteControl!.cancelClientPairing()
-          }}
-        />
-      ) : null}
       {manageScriptsOpen && activeProject ? (
         <ProjectScriptsModal
           key={activeProject.id}

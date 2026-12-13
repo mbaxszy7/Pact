@@ -1041,7 +1041,7 @@ function App(): React.JSX.Element {
               <h1 className="text-subtitle font-medium text-primary">
                 {t('agent_clis.startup_load_error_title')}
               </h1>
-              <p className="text-caption leading-relaxed text-secondary">
+              <p className="max-h-48 overflow-auto break-words text-caption leading-relaxed text-secondary">
                 {hostStatusFailed
                   ? (remoteControl.loadError ?? t('agent_clis.local_load_error'))
                   : (localizeAppError(runtime.actionError, tKey, t) ??

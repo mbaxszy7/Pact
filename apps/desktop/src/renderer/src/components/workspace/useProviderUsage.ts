@@ -23,6 +23,14 @@ function createIdleSnapshot(provider: ProviderUsageProvider): ProviderUsageSnaps
   }
 }
 
+function createIdleSnapshots(): Record<ProviderUsageProvider, ProviderUsageSnapshot> {
+  return {
+    codex: createIdleSnapshot('codex'),
+    claude: createIdleSnapshot('claude'),
+    agy: createIdleSnapshot('agy'),
+  }
+}
+
 export function isUsageSnapshotStale(snapshot: ProviderUsageSnapshot, nowMs: number): boolean {
   if (snapshot.status === 'stale') return true
   if (snapshot.status !== 'ready' && snapshot.status !== 'partial') return false
@@ -47,14 +55,13 @@ export interface ProviderUsageViewState {
   sync: (provider: ProviderUsageProvider) => void
 }
 
-export function useProviderUsage(visible: boolean): ProviderUsageViewState {
-  const [snapshots, setSnapshots] = useState<Record<ProviderUsageProvider, ProviderUsageSnapshot>>(
-    () => ({
-      codex: createIdleSnapshot('codex'),
-      claude: createIdleSnapshot('claude'),
-      agy: createIdleSnapshot('agy'),
-    }),
-  )
+export function useProviderUsage(
+  visible: boolean,
+  hostKey = 'local',
+  hostOnline = true,
+): ProviderUsageViewState {
+  const [snapshots, setSnapshots] =
+    useState<Record<ProviderUsageProvider, ProviderUsageSnapshot>>(createIdleSnapshots)
   const [refreshing, setRefreshing] = useState<Record<ProviderUsageProvider, boolean>>(() => ({
     codex: false,
     claude: false,
@@ -76,6 +83,9 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
   const closeUnconfirmedAttemptsRef = useRef<Partial<Record<ProviderUsageProvider, number>>>({})
   const syncFnRef = useRef<(provider: ProviderUsageProvider) => void>(() => undefined)
   const mountedRef = useRef(true)
+  const hostKeyRef = useRef(hostKey)
+  const prevHostKeyRef = useRef(hostKey)
+  const prevHostOnlineRef = useRef(hostOnline)
 
   const clearSyncTimer = useCallback((provider: ProviderUsageProvider): void => {
     const existing = syncTimersRef.current[provider]
@@ -133,8 +143,22 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
     }
   }, [clearSyncTimers])
 
+  const resetForHostSwitch = useCallback((): void => {
+    clearSyncTimers()
+    for (const provider of PROVIDERS) {
+      syncGenerationRef.current[provider] += 1
+    }
+    syncInFlightRef.current = {}
+    inFlightRef.current = {}
+    closeUnconfirmedAttemptsRef.current = {}
+    if (mountedRef.current) {
+      setRefreshing({ codex: false, claude: false, agy: false })
+      setSnapshots(createIdleSnapshots())
+    }
+  }, [clearSyncTimers])
+
   const scheduleSync = useEffectEvent((provider: ProviderUsageProvider, delayMs: number): void => {
-    if (!mountedRef.current || !effectiveVisible) return
+    if (!mountedRef.current || !effectiveVisible || !hostOnline) return
     clearSyncTimer(provider)
     syncTimersRef.current[provider] = window.setTimeout(() => {
       delete syncTimersRef.current[provider]
@@ -144,10 +168,12 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
 
   const startRefresh = useEffectEvent(
     (provider: ProviderUsageProvider, hintSnapshot?: ProviderUsageSnapshot): void => {
-      if (!mountedRef.current || !effectiveVisible) return
+      if (!mountedRef.current || !effectiveVisible || !hostOnline) return
       if (typeof window.pact?.refreshProviderUsage !== 'function') return
       if (inFlightRef.current[provider]) return
 
+      const requestHostKey = hostKey
+      hostKeyRef.current = hostKey
       clearSyncTimer(provider)
       syncGenerationRef.current[provider] += 1
       delete syncInFlightRef.current[provider]
@@ -179,7 +205,13 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
       void window.pact
         .refreshProviderUsage({ provider, requestId })
         .then((result) => {
-          if (!mountedRef.current || inFlightRef.current[provider] !== requestId) return undefined
+          if (
+            !mountedRef.current ||
+            hostKeyRef.current !== requestHostKey ||
+            inFlightRef.current[provider] !== requestId
+          ) {
+            return undefined
+          }
           delete inFlightRef.current[provider]
           setRefreshing((current) => ({ ...current, [provider]: false }))
           setNowMs(Date.now())
@@ -213,7 +245,13 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
           return undefined
         })
         .catch(() => {
-          if (!mountedRef.current || inFlightRef.current[provider] !== requestId) return undefined
+          if (
+            !mountedRef.current ||
+            hostKeyRef.current !== requestHostKey ||
+            inFlightRef.current[provider] !== requestId
+          ) {
+            return undefined
+          }
           delete inFlightRef.current[provider]
           setRefreshing((current) => ({ ...current, [provider]: false }))
           setNowMs(Date.now())
@@ -238,20 +276,25 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
 
   const syncProvider = useEffectEvent((provider: ProviderUsageProvider): void => {
     clearSyncTimer(provider)
-    if (!mountedRef.current || !effectiveVisible || inFlightRef.current[provider]) return
+    if (!mountedRef.current || !effectiveVisible || !hostOnline || inFlightRef.current[provider]) {
+      return
+    }
     if (syncInFlightRef.current[provider] !== undefined) return
     if (typeof window.pact?.getProviderUsage !== 'function') return
+    const requestHostKey = hostKey
+    hostKeyRef.current = hostKey
     const token = (syncGenerationRef.current[provider] += 1)
     syncInFlightRef.current[provider] = token
     void window.pact
       .getProviderUsage({ provider })
       .then((result) => {
-        if (syncInFlightRef.current[provider] === token) {
+        if (hostKeyRef.current === requestHostKey && syncInFlightRef.current[provider] === token) {
           delete syncInFlightRef.current[provider]
         }
         if (
           !mountedRef.current ||
           !effectiveVisible ||
+          hostKeyRef.current !== requestHostKey ||
           inFlightRef.current[provider] ||
           syncGenerationRef.current[provider] !== token
         ) {
@@ -283,7 +326,7 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
         return undefined
       })
       .catch(() => {
-        if (syncInFlightRef.current[provider] === token) {
+        if (hostKeyRef.current === requestHostKey && syncInFlightRef.current[provider] === token) {
           delete syncInFlightRef.current[provider]
         }
         return undefined
@@ -313,6 +356,28 @@ export function useProviderUsage(visible: boolean): ProviderUsageViewState {
       cancelAllInFlight()
     }
   }, [cancelAllInFlight, effectiveVisible])
+
+  useEffect(() => {
+    const hostChanged = prevHostKeyRef.current !== hostKey
+    const reconnected = !prevHostOnlineRef.current && hostOnline
+    hostKeyRef.current = hostKey
+    prevHostKeyRef.current = hostKey
+    prevHostOnlineRef.current = hostOnline
+    if (hostChanged) {
+      resetForHostSwitch()
+      if (effectiveVisible && hostOnline) {
+        for (const provider of PROVIDERS) {
+          syncProvider(provider)
+        }
+      }
+      return
+    }
+    if (reconnected && effectiveVisible) {
+      for (const provider of PROVIDERS) {
+        syncProvider(provider)
+      }
+    }
+  }, [effectiveVisible, hostKey, hostOnline, resetForHostSwitch])
 
   useEffect(() => {
     if (!effectiveVisible) return undefined

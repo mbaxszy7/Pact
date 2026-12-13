@@ -1,4 +1,4 @@
-import { Gauge, RefreshCw } from 'lucide-react'
+import { Gauge, Laptop, Monitor, RefreshCw } from 'lucide-react'
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -7,6 +7,7 @@ import type {
   ProviderUsageSnapshot,
   ProviderUsageStatus,
   ProviderUsageWindow,
+  RemoteActiveHostContext,
   SupportedUiLocale,
 } from '@pact/contracts'
 
@@ -251,6 +252,7 @@ function ProviderUsageSection({
   snapshot,
   isRefreshing,
   detailed,
+  hostOnline,
   nowMs,
   onRefresh,
 }: {
@@ -258,6 +260,7 @@ function ProviderUsageSection({
   snapshot: ProviderUsageSnapshot
   isRefreshing: boolean
   detailed: boolean
+  hostOnline: boolean
   nowMs: number
   onRefresh: () => void
 }): React.JSX.Element {
@@ -265,15 +268,17 @@ function ProviderUsageSection({
   const status = effectiveStatus(snapshot, nowMs)
   const stale = status === 'stale'
   const showWindows = shouldShowWindows(snapshot, status)
-  const silentLoading = isSilentLoading(snapshot, status)
+  const silentLoading = hostOnline && isSilentLoading(snapshot, status)
 
   const cooldownMs = snapshot.cooldownUntil ? Date.parse(snapshot.cooldownUntil) : 0
   const remainingCooldownSeconds =
     Number.isFinite(cooldownMs) && cooldownMs > nowMs ? Math.ceil((cooldownMs - nowMs) / 1000) : 0
 
   const spinning =
-    isRefreshing || status === 'loading' || status === 'busy' || status === 'cancelling'
-  const refreshBlocked = spinning || status === 'close_unconfirmed' || remainingCooldownSeconds > 0
+    hostOnline &&
+    (isRefreshing || status === 'loading' || status === 'busy' || status === 'cancelling')
+  const refreshBlocked =
+    !hostOnline || spinning || status === 'close_unconfirmed' || remainingCooldownSeconds > 0
 
   return (
     <div data-provider-usage={snapshot.provider}>
@@ -382,13 +387,35 @@ function ProviderUsageSection({
 
 export function ProviderUsagePanel({
   visible,
+  activeHost,
   onInteract,
 }: {
   visible: boolean
+  activeHost?: RemoteActiveHostContext | undefined
   onInteract?: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const { snapshots, refreshing, nowMs, refresh, sync } = useProviderUsage(visible)
+  const isRemoteHost = activeHost?.kind === 'remote'
+  const hostKey = isRemoteHost ? activeHost.hostKey : 'local'
+  const remoteConnectionState = isRemoteHost ? activeHost.connectionState : 'connected'
+  const isRemoteReconnecting =
+    isRemoteHost &&
+    (remoteConnectionState === 'reconnecting' || remoteConnectionState === 'connecting')
+  const isRemoteDisconnected =
+    isRemoteHost && !isRemoteReconnecting && remoteConnectionState !== 'connected'
+  const hostOnline = !isRemoteHost || remoteConnectionState === 'connected'
+  const resolvedRemoteName = isRemoteHost ? activeHost.hostName?.trim() || undefined : undefined
+  const hostLabel = isRemoteHost
+    ? resolvedRemoteName
+      ? t('usage.host.remote', { name: resolvedRemoteName })
+      : t('usage.host.remote_fallback')
+    : t('usage.host.local')
+
+  const { snapshots, refreshing, nowMs, refresh, sync } = useProviderUsage(
+    visible,
+    hostKey,
+    hostOnline,
+  )
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focusPreview, setFocusPreview] = useState(false)
@@ -447,7 +474,7 @@ export function ProviderUsagePanel({
     const updatePosition = (): void => {
       const rect = triggerRef.current?.getBoundingClientRect()
       if (!rect) return
-      const width = mode === 'detailed' ? 260 : 212
+      const width = mode === 'detailed' ? 260 : 224
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
       setAnchorStyle({
         width,
@@ -493,6 +520,7 @@ export function ProviderUsagePanel({
   }, [isOpen, pinned])
 
   const refreshIfNeeded = useEffectEvent((includeUnavailable: boolean): void => {
+    if (!hostOnline) return
     const now = Date.now()
     for (const { id } of PROVIDERS) {
       const snapshot = snapshots[id]
@@ -511,6 +539,15 @@ export function ProviderUsagePanel({
     }
   })
 
+  const prevHostOnlineRef = useRef(hostOnline)
+  useEffect(() => {
+    const recoveredOnline = !prevHostOnlineRef.current && hostOnline
+    prevHostOnlineRef.current = hostOnline
+    if (recoveredOnline && isOpen) {
+      refreshIfNeeded(mode === 'detailed')
+    }
+  }, [hostOnline, isOpen, mode])
+
   useEffect(() => {
     const prev = prevStatusesRef.current
     const now = Date.now()
@@ -519,7 +556,7 @@ export function ProviderUsagePanel({
       const snapshot = snapshots[id]
       const nextStatus = snapshot.status
       prev[id] = nextStatus
-      if (!isOpen) continue
+      if (!isOpen || !hostOnline) continue
       const recoveredToIdle =
         nextStatus === 'idle' &&
         (prevStatus === 'close_unconfirmed' || prevStatus === 'busy' || prevStatus === 'cancelling')
@@ -530,7 +567,7 @@ export function ProviderUsagePanel({
         refresh(id)
       }
     }
-  }, [isOpen, refresh, snapshots])
+  }, [hostOnline, isOpen, refresh, snapshots])
 
   const handlePointerEnter = useEffectEvent((): void => {
     if (!visible) return
@@ -651,6 +688,48 @@ export function ProviderUsagePanel({
                   mode === 'detailed' ? 'space-y-2.5 p-3' : 'space-y-2 p-2.5'
                 }`}
               >
+                <div
+                  data-provider-usage-host={hostKey}
+                  className="flex min-w-0 items-center justify-between gap-2 border-b border-border/70 pb-2"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5" title={hostLabel}>
+                    {isRemoteHost ? (
+                      <Monitor
+                        aria-hidden="true"
+                        className={`size-3.5 shrink-0 ${
+                          isRemoteReconnecting
+                            ? 'text-focus pact-globe-breathe'
+                            : isRemoteDisconnected
+                              ? 'text-tertiary opacity-65'
+                              : 'text-secondary'
+                        }`}
+                        strokeWidth={1.75}
+                      />
+                    ) : (
+                      <Laptop
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-tertiary"
+                        strokeWidth={1.75}
+                      />
+                    )}
+                    <span
+                      className={`truncate text-caption font-medium ${
+                        isRemoteDisconnected ? 'text-tertiary' : 'text-secondary'
+                      }`}
+                    >
+                      {hostLabel}
+                    </span>
+                  </div>
+                  {isRemoteReconnecting ? (
+                    <span className="shrink-0 text-caption text-focus">
+                      {t('usage.host.reconnecting')}
+                    </span>
+                  ) : isRemoteDisconnected ? (
+                    <span className="shrink-0 text-caption text-tertiary">
+                      {t('usage.host.offline')}
+                    </span>
+                  ) : null}
+                </div>
                 {PROVIDERS.map(({ id, label }, index) => (
                   <div
                     key={id}
@@ -661,6 +740,7 @@ export function ProviderUsagePanel({
                       snapshot={snapshots[id]}
                       isRefreshing={refreshing[id]}
                       detailed={mode === 'detailed'}
+                      hostOnline={hostOnline}
                       nowMs={nowMs}
                       onRefresh={() => refresh(id)}
                     />

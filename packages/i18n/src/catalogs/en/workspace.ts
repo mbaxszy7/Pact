@@ -322,6 +322,11 @@ export const enWorkspaceCatalog = {
 
   // ProviderUsagePanel
   'usage.trigger': 'Usage',
+  'usage.host.local': 'Local',
+  'usage.host.remote': 'Remote · {name}',
+  'usage.host.remote_fallback': 'Remote',
+  'usage.host.offline': 'Offline',
+  'usage.host.reconnecting': 'Reconnecting',
   'usage.outdated': 'Outdated',
   'usage.refresh_aria': 'Refresh {provider}',
   'usage.refresh_cooldown': 'Refresh available in {seconds}s',
