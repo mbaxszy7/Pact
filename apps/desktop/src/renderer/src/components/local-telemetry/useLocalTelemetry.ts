@@ -3,11 +3,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   LOCAL_TELEMETRY_MAX_EXTRA_IMAGES,
   LOCAL_TELEMETRY_MAX_IMAGE_BYTES,
+  type LocalTelemetryAnalysisEntry,
   type LocalTelemetryAnalysisErrorCode,
   type LocalTelemetryAnalysisEvent,
   type LocalTelemetryCapturePrompt,
   type LocalTelemetryCategory,
   type LocalTelemetryExtraImageInput,
+  type LocalTelemetryStateSnapshot,
   type LocalTelemetryStatus,
 } from '@pact/contracts'
 
@@ -21,6 +23,7 @@ export interface LocalTelemetryToastState {
   readonly kind:
     | 'saved'
     | 'analyzing'
+    | 'queued'
     | 'analysis_busy'
     | 'analysis_done'
     | 'analysis_failed'
@@ -33,6 +36,8 @@ export interface LocalTelemetryToastState {
   readonly errorCode?: LocalTelemetryAnalysisErrorCode | undefined
   readonly errorMessage?: string | undefined
 }
+
+export type LocalTelemetrySavingMode = 'save_only' | 'analyze' | null
 
 export type LocalTelemetryErrorCode =
   | 'invalid_image'
@@ -69,18 +74,85 @@ const AUTO_DISMISS_MS = 10_000
 const MAX_TRACKED_ANALYSIS_SNAPSHOTS = 64
 
 function analysisStatusRank(status: LocalTelemetryAnalysisEvent['status']): number {
-  return status === 'started' ? 1 : 2
+  if (status === 'queued') return 1
+  if (status === 'started') return 2
+  return 3
+}
+
+function mapEventStatusToEntryStatus(
+  status: LocalTelemetryAnalysisEvent['status'],
+): LocalTelemetryAnalysisEntry['status'] {
+  if (status === 'queued') return 'queued'
+  if (status === 'started') return 'running'
+  if (status === 'completed') return 'completed'
+  if (status === 'timeout') return 'timeout'
+  return 'failed'
+}
+
+function applyAnalysisEventToState(
+  current: LocalTelemetryStateSnapshot | null,
+  event: LocalTelemetryAnalysisEvent,
+  fallbackStatus: LocalTelemetryStatus | null,
+): LocalTelemetryStateSnapshot | null {
+  const base: LocalTelemetryStateSnapshot | null =
+    current ??
+    (fallbackStatus?.enabled
+      ? {
+          enabled: true,
+          analysisEnabled: fallbackStatus.analysisEnabled,
+          ...(fallbackStatus.shortcut ? { shortcut: fallbackStatus.shortcut } : {}),
+          ...(fallbackStatus.analysisModel ? { analysisModel: fallbackStatus.analysisModel } : {}),
+          ...(fallbackStatus.analysisRepoDir
+            ? { analysisRepoDir: fallbackStatus.analysisRepoDir }
+            : {}),
+          activeCount: 0,
+          queuedCount: 0,
+          entries: [],
+        }
+      : null)
+  if (!base) return current
+  const nextStatus = mapEventStatusToEntryStatus(event.status)
+  const existing = base.entries.find((item) => item.snapshotId === event.snapshotId)
+  const updatedEntry: LocalTelemetryAnalysisEntry = {
+    snapshotId: event.snapshotId,
+    snapshotDir: event.snapshotDir,
+    capturedAt: event.capturedAt ?? existing?.capturedAt ?? new Date().toISOString(),
+    status: nextStatus,
+    category: event.category !== undefined ? event.category : (existing?.category ?? null),
+    ...((event.model ?? existing?.model) ? { model: event.model ?? existing?.model } : {}),
+    ...((event.startedAt ?? existing?.startedAt)
+      ? { startedAt: event.startedAt ?? existing?.startedAt }
+      : {}),
+    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    ...(event.analysisFile ? { analysisFile: event.analysisFile } : {}),
+    ...((event.conversationId ?? existing?.conversationId)
+      ? { conversationId: event.conversationId ?? existing?.conversationId }
+      : {}),
+    ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+    ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
+  }
+  const rest = base.entries.filter((item) => item.snapshotId !== event.snapshotId)
+  const nextEntries = [updatedEntry, ...rest].slice(0, 32)
+  const activeCount = nextEntries.filter((item) => item.status === 'running').length
+  const queuedCount = nextEntries.filter((item) => item.status === 'queued').length
+  return {
+    ...base,
+    activeCount,
+    queuedCount,
+    entries: nextEntries,
+  }
 }
 
 export function useLocalTelemetry(sessionId: string | null) {
   const [status, setStatus] = useState<LocalTelemetryStatus | null>(null)
+  const [stateSnapshot, setStateSnapshot] = useState<LocalTelemetryStateSnapshot | null>(null)
   const [prompt, setPrompt] = useState<LocalTelemetryCapturePrompt | null>(null)
   const [frozenSessionId, setFrozenSessionId] = useState<string | null>(null)
   const [includeWindowScreenshot, setIncludeWindowScreenshot] = useState(true)
   const [category, setCategory] = useState<LocalTelemetryCategory | null>(null)
   const [note, setNote] = useState('')
   const [extraImages, setExtraImages] = useState<LocalTelemetryExtraImageItem[]>([])
-  const [saving, setSaving] = useState(false)
+  const [savingMode, setSavingMode] = useState<LocalTelemetrySavingMode>(null)
   const [errorCode, setErrorCode] = useState<LocalTelemetryErrorCode | null>(null)
   const [toast, setToast] = useState<LocalTelemetryToastState | null>(null)
 
@@ -93,7 +165,12 @@ export function useLocalTelemetry(sessionId: string | null) {
   const observedAnalysisStatusRef = useRef<Map<string, LocalTelemetryAnalysisEvent['status']>>(
     new Map(),
   )
+  const backgroundToastsRef = useRef<Map<string, LocalTelemetryToastState>>(new Map())
+  const dismissedBackgroundIdsRef = useRef<Set<string>>(new Set())
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const stateReqSeqRef = useRef(0)
+  const appliedSeqRef = useRef(0)
+  const prepareCapturePromiseRef = useRef<Promise<unknown> | null>(null)
 
   const recordObservedAnalysisStatus = useCallback(
     (snapshotId: string, nextStatus: LocalTelemetryAnalysisEvent['status']): boolean => {
@@ -119,23 +196,56 @@ export function useLocalTelemetry(sessionId: string | null) {
     }
   }, [])
 
+  const pickUndismissedBackgroundToast = useCallback((): LocalTelemetryToastState | null => {
+    let queuedCandidate: LocalTelemetryToastState | null = null
+    for (const candidate of backgroundToastsRef.current.values()) {
+      if (dismissedBackgroundIdsRef.current.has(candidate.snapshotId)) continue
+      if (candidate.kind === 'analyzing') return candidate
+      if (!queuedCandidate) queuedCandidate = candidate
+    }
+    return queuedCandidate
+  }, [])
+
   const showToast = useCallback(
     (next: LocalTelemetryToastState, autoDismiss: boolean) => {
       clearToastTimer()
       setToast(next)
       if (autoDismiss) {
         toastTimerRef.current = setTimeout(() => {
-          setToast((current) => (current?.id === next.id ? null : current))
+          setToast((current) => {
+            if (current?.id !== next.id) return current
+            return pickUndismissedBackgroundToast()
+          })
         }, AUTO_DISMISS_MS)
       }
     },
-    [clearToastTimer],
+    [clearToastTimer, pickUndismissedBackgroundToast],
   )
 
   const dismissToast = useCallback(() => {
     clearToastTimer()
-    setToast(null)
-  }, [clearToastTimer])
+    setToast((current) => {
+      if (current && (current.kind === 'analyzing' || current.kind === 'queued')) {
+        dismissedBackgroundIdsRef.current.add(current.snapshotId)
+      }
+      return pickUndismissedBackgroundToast()
+    })
+  }, [clearToastTimer, pickUndismissedBackgroundToast])
+
+  const refreshState = useCallback(async () => {
+    const api = window.pact?.localTelemetry
+    if (!api?.getState) return
+    const reqSeq = ++stateReqSeqRef.current
+    try {
+      const result = await api.getState()
+      if (result.ok && result.value.enabled && reqSeq >= appliedSeqRef.current) {
+        appliedSeqRef.current = reqSeq
+        setStateSnapshot(result.value)
+      }
+    } catch {
+      /* Best-effort Settings state refresh. */
+    }
+  }, [])
 
   // Single lightweight control-lane status check on mount; when unconfigured, zero listeners are installed.
   useEffect(() => {
@@ -156,6 +266,28 @@ export function useLocalTelemetry(sessionId: string | null) {
     }
   }, [])
 
+  // Hydrate full snapshot/analysis state ONLY when explicitly enabled by local config.
+  useEffect(() => {
+    if (!status?.enabled) return undefined
+    const api = window.pact?.localTelemetry
+    if (!api?.getState) return undefined
+    let cancelled = false
+    const reqSeq = ++stateReqSeqRef.current
+    void api
+      .getState()
+      .then((result) => {
+        if (!cancelled && result.ok && result.value.enabled && reqSeq >= appliedSeqRef.current) {
+          appliedSeqRef.current = reqSeq
+          setStateSnapshot(result.value)
+        }
+        return undefined
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [status?.enabled])
+
   // Subscribe to Main capture & analysis events ONLY when explicitly enabled by local config.
   useEffect(() => {
     if (!status?.enabled) return undefined
@@ -164,34 +296,63 @@ export function useLocalTelemetry(sessionId: string | null) {
 
     const unsubCapture = api.onCapturePrompt((nextPrompt) => {
       activeCaptureIdRef.current = nextPrompt.captureId
-      // Freeze the local session identity at capture time so later navigation never mismatches screenshot & state.
-      setFrozenSessionId(sessionIdRef.current)
+      const currentSessionId = sessionIdRef.current
+      // Freeze the local session identity and trigger immediate DB state snapshot at capture instant.
+      setFrozenSessionId(currentSessionId)
+      prepareCapturePromiseRef.current = api.prepareCapture
+        ? api
+            .prepareCapture({ captureId: nextPrompt.captureId, sessionId: currentSessionId })
+            .catch(() => undefined)
+        : null
       setPrompt(nextPrompt)
       setIncludeWindowScreenshot(Boolean(nextPrompt.previewDataUrl))
       setCategory(null)
       setNote('')
       setExtraImages([])
-      setSaving(false)
+      setSavingMode(null)
       setErrorCode(null)
     })
 
     const unsubAnalysis = api.onAnalysisEvent((event: LocalTelemetryAnalysisEvent) => {
+      appliedSeqRef.current = ++stateReqSeqRef.current
+      setStateSnapshot((current) => applyAnalysisEventToState(current, event, status))
+      void refreshState()
+
       if (!recordObservedAnalysisStatus(event.snapshotId, event.status)) {
         return
       }
 
-      if (event.status === 'started') {
-        showToast(
-          {
-            id: `analysis:${event.snapshotId}:started`,
-            kind: 'analyzing',
-            snapshotId: event.snapshotId,
-            snapshotDir: event.snapshotDir,
-          },
-          false,
-        )
+      if (event.status === 'queued') {
+        const nextToast: LocalTelemetryToastState = {
+          id: `analysis:${event.snapshotId}:queued`,
+          kind: 'queued',
+          snapshotId: event.snapshotId,
+          snapshotDir: event.snapshotDir,
+        }
+        backgroundToastsRef.current.set(event.snapshotId, nextToast)
+        if (!dismissedBackgroundIdsRef.current.has(event.snapshotId)) {
+          showToast(nextToast, false)
+        }
         return
       }
+
+      if (event.status === 'started') {
+        const nextToast: LocalTelemetryToastState = {
+          id: `analysis:${event.snapshotId}:started`,
+          kind: 'analyzing',
+          snapshotId: event.snapshotId,
+          snapshotDir: event.snapshotDir,
+        }
+        backgroundToastsRef.current.set(event.snapshotId, nextToast)
+        if (!dismissedBackgroundIdsRef.current.has(event.snapshotId)) {
+          showToast(nextToast, false)
+        }
+        return
+      }
+
+      dismissedBackgroundIdsRef.current.delete(event.snapshotId)
+      backgroundToastsRef.current.delete(event.snapshotId)
+
       if (event.status === 'completed') {
         showToast(
           {
@@ -206,6 +367,7 @@ export function useLocalTelemetry(sessionId: string | null) {
         )
         return
       }
+
       showToast(
         {
           id: `analysis:${event.snapshotId}:${event.status}`,
@@ -225,7 +387,7 @@ export function useLocalTelemetry(sessionId: string | null) {
       unsubAnalysis()
       clearToastTimer()
     }
-  }, [status?.enabled, showToast, clearToastTimer, recordObservedAnalysisStatus])
+  }, [status, showToast, clearToastTimer, recordObservedAnalysisStatus, refreshState])
 
   const addExtraFiles = useCallback(
     async (files: readonly File[]) => {
@@ -301,24 +463,27 @@ export function useLocalTelemetry(sessionId: string | null) {
   }, [])
 
   const cancel = useCallback(() => {
-    if (!prompt || saving) return
+    if (!prompt || savingMode !== null) return
     const captureId = prompt.captureId
     activeCaptureIdRef.current = null
     setPrompt(null)
     setErrorCode(null)
     void window.pact?.localTelemetry?.cancelCapture({ captureId }).catch(() => undefined)
-  }, [prompt, saving])
+  }, [prompt, savingMode])
 
   const submit = useCallback(
     async (runAnalysis: boolean) => {
-      if (!prompt || saving) return
+      if (!prompt || savingMode !== null) return
       const api = window.pact?.localTelemetry
       if (!api) return
       const targetCaptureId = prompt.captureId
-      setSaving(true)
+      setSavingMode(runAnalysis ? 'analyze' : 'save_only')
       setErrorCode(null)
 
       try {
+        if (prepareCapturePromiseRef.current) {
+          await prepareCapturePromiseRef.current
+        }
         const result = await api.saveSnapshot({
           captureId: targetCaptureId,
           sessionId: frozenSessionId,
@@ -339,7 +504,7 @@ export function useLocalTelemetry(sessionId: string | null) {
         }
 
         if (!result.ok) {
-          setSaving(false)
+          setSavingMode(null)
           if (result.error.code === 'CONFLICT') setErrorCode('expired')
           else if (result.error.code === 'CONTEXT_TOO_LARGE') setErrorCode('quota_exceeded')
           else if (result.error.code === 'VALIDATION') setErrorCode('invalid_image')
@@ -350,23 +515,34 @@ export function useLocalTelemetry(sessionId: string | null) {
         const saved = result.value
         activeCaptureIdRef.current = null
         setPrompt(null)
-        setSaving(false)
+        setSavingMode(null)
+        void refreshState()
 
         if (runAnalysis && saved.analysisStarted) {
-          // Monotonic guard: never overwrite an analysis event (e.g. fast failed/completed) that
-          // already arrived for this snapshotId before saveSnapshot() resolved.
-          if (recordObservedAnalysisStatus(saved.snapshotId, 'started')) {
-            showToast(
-              {
-                id: `analysis:${saved.snapshotId}:started`,
-                kind: 'analyzing',
-                snapshotId: saved.snapshotId,
-                snapshotDir: saved.snapshotDir,
-                screenshotCount: saved.screenshotCount,
-              },
-              false,
-            )
+          const initialStatus = saved.analysisQueued ? 'queued' : 'started'
+          if (recordObservedAnalysisStatus(saved.snapshotId, initialStatus)) {
+            const nextToast: LocalTelemetryToastState = {
+              id: `analysis:${saved.snapshotId}:${initialStatus}`,
+              kind: saved.analysisQueued ? 'queued' : 'analyzing',
+              snapshotId: saved.snapshotId,
+              snapshotDir: saved.snapshotDir,
+              screenshotCount: saved.screenshotCount,
+            }
+            backgroundToastsRef.current.set(saved.snapshotId, nextToast)
+            showToast(nextToast, false)
           }
+        } else if (runAnalysis && saved.analysisSkippedReason === 'queue_full') {
+          showToast(
+            {
+              id: `saved:${saved.snapshotId}:queue_full`,
+              kind: 'analysis_failed',
+              snapshotId: saved.snapshotId,
+              snapshotDir: saved.snapshotDir,
+              screenshotCount: saved.screenshotCount,
+              errorCode: 'queue_full',
+            },
+            false,
+          )
         } else if (runAnalysis && saved.analysisSkippedReason === 'busy') {
           showToast(
             {
@@ -392,14 +568,14 @@ export function useLocalTelemetry(sessionId: string | null) {
         }
       } catch {
         if (activeCaptureIdRef.current === targetCaptureId) {
-          setSaving(false)
+          setSavingMode(null)
           setErrorCode('save_failed')
         }
       }
     },
     [
       prompt,
-      saving,
+      savingMode,
       frozenSessionId,
       includeWindowScreenshot,
       category,
@@ -407,6 +583,7 @@ export function useLocalTelemetry(sessionId: string | null) {
       extraImages,
       showToast,
       recordObservedAnalysisStatus,
+      refreshState,
     ],
   )
 
@@ -414,8 +591,23 @@ export function useLocalTelemetry(sessionId: string | null) {
     void window.pact?.localTelemetry?.revealPath({ path, mode }).catch(() => undefined)
   }, [])
 
+  const triggerCapture = useCallback(() => {
+    void window.pact?.localTelemetry?.triggerCapture?.().catch(() => undefined)
+  }, [])
+
+  const openSnapshotsFolder = useCallback(() => {
+    void window.pact?.localTelemetry?.openSnapshotsFolder?.().catch(() => undefined)
+  }, [])
+
+  const activeCount = stateSnapshot?.activeCount ?? 0
+  const queuedCount = stateSnapshot?.queuedCount ?? 0
+
   return {
     enabled: Boolean(status?.enabled),
+    status,
+    stateSnapshot,
+    activeCount,
+    queuedCount,
     prompt,
     includeWindowScreenshot,
     category,
@@ -423,7 +615,8 @@ export function useLocalTelemetry(sessionId: string | null) {
     note,
     setNote,
     extraImages,
-    saving,
+    saving: savingMode !== null,
+    savingMode,
     errorCode,
     toast,
     addExtraFiles,
@@ -433,5 +626,10 @@ export function useLocalTelemetry(sessionId: string | null) {
     submit,
     dismissToast,
     revealPath,
+    triggerCapture,
+    openSnapshotsFolder,
+    refreshState,
   }
 }
+
+export type LocalTelemetryFlow = ReturnType<typeof useLocalTelemetry>

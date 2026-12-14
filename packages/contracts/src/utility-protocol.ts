@@ -148,9 +148,11 @@ import {
   type LocalTelemetryAnalysisEvent,
   type LocalTelemetryCancelInput,
   type LocalTelemetryCapturePrompt,
+  type LocalTelemetryPrepareCaptureInput,
   type LocalTelemetryRevealInput,
   type LocalTelemetrySaveInput,
   type LocalTelemetrySaveResult,
+  type LocalTelemetryStateSnapshot,
   type LocalTelemetryStatus,
 } from './local-telemetry.js'
 import {
@@ -2146,8 +2148,14 @@ export interface DesktopBridge {
   ): Promise<RpcResult<RemoteHostCatalogSnapshot>>
   localTelemetry?: {
     getStatus(): Promise<RpcResult<LocalTelemetryStatus>>
+    getState?(): Promise<RpcResult<LocalTelemetryStateSnapshot>>
     onCapturePrompt(listener: (prompt: LocalTelemetryCapturePrompt) => void): () => void
     onAnalysisEvent(listener: (event: LocalTelemetryAnalysisEvent) => void): () => void
+    prepareCapture?(
+      input: LocalTelemetryPrepareCaptureInput,
+    ): Promise<RpcResult<{ prepared: boolean }>>
+    triggerCapture?(): Promise<RpcResult<{ triggered: boolean }>>
+    openSnapshotsFolder?(): Promise<RpcResult<{ opened: boolean }>>
     saveSnapshot(input: LocalTelemetrySaveInput): Promise<RpcResult<LocalTelemetrySaveResult>>
     cancelCapture(input: LocalTelemetryCancelInput): Promise<RpcResult<{ cancelled: true }>>
     revealPath(input: LocalTelemetryRevealInput): Promise<RpcResult<{ revealed: true }>>

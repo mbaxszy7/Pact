@@ -1027,10 +1027,7 @@ export class RoleDelegationCoordinator {
     }
   }
 
-  private emitLocalTelemetryForSettledBatches(
-    sessionId: string,
-    fanoutBatchIds: readonly string[],
-  ): void {
+  emitLocalTelemetryForSettledBatches(sessionId: string, fanoutBatchIds: readonly string[]): void {
     observeLocalTelemetrySettledFanoutBatches({
       sessionId,
       fanoutBatchIds,
@@ -1049,9 +1046,7 @@ export class RoleDelegationCoordinator {
     const retryControllers = this.retryDelayControllers.get(sessionId)
     if (retryControllers) {
       this.retryDelayControllers.delete(sessionId)
-      for (const controller of retryControllers) {
-        controller.abort(DELEGATION_USER_STOP_REASON)
-      }
+      for (const controller of retryControllers) controller.abort(DELEGATION_USER_STOP_REASON)
     }
     const { cancelledIds, affectedFanoutBatchIds } =
       this.core.conversations.cancelActiveDelegationsForStop(sessionId, 'user_stopped')
@@ -1161,6 +1156,8 @@ export class RoleDelegationCoordinator {
             },
           )
         }
+      } else if (run.fanoutBatchId) {
+        this.emitLocalTelemetryForSettledBatches(run.sessionId, [run.fanoutBatchId])
       }
       return
     }
@@ -1219,9 +1216,8 @@ export class RoleDelegationCoordinator {
   ): Promise<RpcResult<ConversationPatch>> {
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-    if (this.core.conversations.archives.blocksSession(input.sessionId)) {
+    if (this.core.conversations.archives.blocksSession(input.sessionId))
       return this.core.archiveBusy()
-    }
     if (input.decision === 'answer_clarification') {
       try {
         const targetDelegation = this.core.conversations.getRoleDelegation(input.delegationId)
@@ -1289,9 +1285,8 @@ export class RoleDelegationCoordinator {
         }
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-        if (this.core.conversations.archives.blocksSession(input.sessionId)) {
+        if (this.core.conversations.archives.blocksSession(input.sessionId))
           return this.core.archiveBusy()
-        }
       }
       if (this.hasBackgroundWorkBlockingDelegation(input.sessionId)) {
         return this.core.sendFailure(
@@ -1442,9 +1437,8 @@ export class RoleDelegationCoordinator {
         }
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-        if (this.core.conversations.archives.blocksSession(input.sessionId)) {
+        if (this.core.conversations.archives.blocksSession(input.sessionId))
           return this.core.archiveBusy()
-        }
       }
       if (this.hasBackgroundWorkBlockingDelegation(input.sessionId, existing?.fanoutBatchId)) {
         return this.core.sendFailure(
@@ -2074,7 +2068,10 @@ export class RoleDelegationCoordinator {
     inheritedSlot?: PrepSlotHandle,
   ): Promise<boolean> {
     if (this.core.disposed || this.core.gate.nativeQuitSealed()) return false
-    if (this.core.conversations.archives.blocksSession(sessionId)) return false
+    if (this.core.conversations.archives.blocksSession(sessionId)) {
+      this.emitLocalTelemetryForSettledBatches(sessionId, [fanoutBatchId])
+      return false
+    }
     let siblings = this.core.conversations.listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
     if (siblings.length === 0) return false
 

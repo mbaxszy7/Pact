@@ -149,6 +149,8 @@ export interface WorkspaceViewProps {
   updateAvailable?: boolean
   agentClisAttention?: boolean
   remoteControlActive?: boolean
+  localTelemetryEnabled?: boolean
+  localTelemetryAnalyzingCount?: number
   remoteControl?: RemoteControlFlow | undefined
   onSelectRemoteSession?:
     | ((hostId: string, projectId: string, sessionId: string) => void)
@@ -1571,6 +1573,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               updateAvailable={props.updateAvailable ?? false}
               agentClisAttention={props.agentClisAttention ?? false}
               remoteControlActive={props.remoteControlActive ?? false}
+              localTelemetryEnabled={props.localTelemetryEnabled ?? false}
+              localTelemetryAnalyzingCount={props.localTelemetryAnalyzingCount ?? 0}
               settingsPage={props.settingsPage}
               onBackToApp={props.onBackToApp}
               onOpenSettings={props.onOpenSettings}

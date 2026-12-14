@@ -15,7 +15,13 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { agentRuns, nativeAgentContexts, roleDelegations, sessions } from './schema/index.js'
+import {
+  agentRuns,
+  collaborationInputs,
+  nativeAgentContexts,
+  roleDelegations,
+  sessions,
+} from './schema/index.js'
 
 const DELEGATION_STATUSES = [
   'queued_on_turn',
@@ -32,6 +38,63 @@ function clampString(value: string | null | undefined, maxChars: number): string
   if (typeof value !== 'string' || value.length === 0) return null
   return value.length <= maxChars ? value : value.slice(0, maxChars)
 }
+
+const PAUSE_REASON_KEY_MAP: Readonly<Record<string, LocalTelemetryReasonCode>> = {
+  'conversation.queue.paused_background_unconfirmed': 'paused_background_unconfirmed',
+  'conversation.queue.paused_background_stopped': 'paused_background_stopped',
+  'conversation.queue.paused_execution_incomplete': 'paused_execution_incomplete',
+  'conversation.queue.paused_cross_session_permission': 'cross_session_permission',
+}
+
+const STATIC_QUEUE_PAUSE_REASON_MAP: Readonly<Record<string, LocalTelemetryReasonCode>> = {
+  'Application restarted. Resume the queue when ready.': 'application_restarted',
+  'The execution was stopped. Resume the queued message when ready.': 'execution_stopped',
+  'Automatic delivery could not be prepared. Resume when ready.': 'automatic_delivery_prep_failed',
+  'Workspace changes or read-only audit could not be recorded. Resume when ready.':
+    'workspace_record_failed',
+  'Queue disabled before background stop completed. Resume when ready.':
+    'paused_background_unconfirmed',
+  'Background work could not be confirmed. Resume when ready, or edit or remove this message.':
+    'paused_background_unconfirmed',
+  'Background work could not be confirmed. Check its state before resuming, or edit or remove the queued message.':
+    'paused_background_unconfirmed',
+  'Stop was not confirmed. Resume when ready, or edit or remove the queued message.':
+    'paused_background_unconfirmed',
+  'The background task changed before stopping. Resume when ready, or edit or remove the queued message.':
+    'paused_background_unconfirmed',
+  'The execution did not complete normally. Resume the queued message when ready.':
+    'paused_execution_incomplete',
+  'Received from a lower-permission session. Resume in this session when ready.':
+    'cross_session_permission',
+  'This session has an active planning or review workflow. Finish or cancel it before resuming this cross-session message.':
+    'active_workflow_blocked',
+  '/btw opens a side chat instead of sending a regular message.': 'queued_command_mismatch',
+  'Side chats cannot run /plan or /review commands.': 'queued_command_mismatch',
+  'The queued message no longer matches its frozen task. Edit it before sending.':
+    'queued_command_mismatch',
+  'This command no longer matches the current task. Edit it to confirm the current task, or remove it.':
+    'queued_command_mismatch',
+  'The queued message needs its original execution to be checked.': 'anchor_check_required',
+  'The task checkpoint changed. Return your question to the composer.': 'task_checkpoint_changed',
+  'The target role for this queued message is no longer active in this Session. Edit or remove the queued message.':
+    'target_role_changed',
+  'Lead was upgraded to file-editing after this message was queued. Edit or re-send to confirm.':
+    'target_role_changed',
+  'The selected plan reviewer changed or was retired after this /plan was queued. Edit or remove the queued message.':
+    'plan_reviewer_changed',
+  '/build has been retired; historical /build tasks are read-only. Edit or remove this queued message.':
+    'retired_build_task',
+  'Ask-only questions require a read-only reply stage.': 'ask_only_stage_mismatch',
+}
+
+const TARGET_ROLE_CHANGED_RE =
+  /^@[a-z0-9][a-z0-9-]{0,31} (?:now refers to a different role than when this message was queued\. Edit or remove the queued message\.|was upgraded to file-editing after this message was queued\. Edit or re-send to confirm\.|is no longer an active role in this Session\. Edit the queued message before sending\.)$/u
+
+const PLAN_REVIEWER_CHANGED_RE =
+  /^Plan reviewer @[a-z0-9][a-z0-9-]{0,31} must be a read-only role\. Edit the queued message before sending\.$/u
+
+const WINDOWS_CODEX_SANDBOX_RE =
+  /(?:error(?:\s+code)?\s*1260|blocked by group policy|createappcontainerprofile)/iu
 
 /**
  * Strictly allows ONLY known finite canonical Pact business reason codes.
@@ -124,6 +187,67 @@ function projectTelemetryRunRow(row: TelemetryRunRow): LocalTelemetryRunMetadata
   }
 }
 
+function resolveQueuePauseReasonCode(
+  rawQueuePauseReason: string | null | undefined,
+  pendingInput?: { readonly queueState: string; readonly metadataJson: string },
+): LocalTelemetryReasonCode | null {
+  const trimmed = typeof rawQueuePauseReason === 'string' ? rawQueuePauseReason.trim() : ''
+  if (trimmed.length > 0) {
+    if (Object.hasOwn(STATIC_QUEUE_PAUSE_REASON_MAP, trimmed)) {
+      return STATIC_QUEUE_PAUSE_REASON_MAP[trimmed]!
+    }
+    if (TARGET_ROLE_CHANGED_RE.test(trimmed)) return 'target_role_changed'
+    if (PLAN_REVIEWER_CHANGED_RE.test(trimmed)) return 'plan_reviewer_changed'
+    const exact = localTelemetryReasonCodeSchema.safeParse(trimmed)
+    if (exact.success) return exact.data
+  }
+
+  if (pendingInput?.queueState === 'paused') {
+    try {
+      const parsedMeta: unknown = JSON.parse(pendingInput.metadataJson)
+      if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+        const pauseReasonCode = Reflect.get(parsedMeta, 'pauseReasonCode')
+        if (pauseReasonCode === 'cross_session_permission') return 'cross_session_permission'
+        const pauseReasonKey = Reflect.get(parsedMeta, 'pauseReasonKey')
+        if (
+          typeof pauseReasonKey === 'string' &&
+          Object.hasOwn(PAUSE_REASON_KEY_MAP, pauseReasonKey)
+        ) {
+          return PAUSE_REASON_KEY_MAP[pauseReasonKey]!
+        }
+      }
+    } catch {
+      /* Ignore malformed metadataJson and fall through to redaction. */
+    }
+  }
+
+  return trimmed.length > 0 ? 'dynamic_error_redacted' : null
+}
+
+function sanitizeDeclineReason(value: string | null | undefined): LocalTelemetryReasonCode | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return null
+  const exact = localTelemetryReasonCodeSchema.safeParse(trimmed)
+  if (exact.success) return exact.data
+  if (trimmed.startsWith('role_cli_unavailable:')) return 'role_cli_unavailable'
+  if (trimmed.startsWith('prep_timeout:') || trimmed === 'prep_timeout') return 'prep_timeout'
+  if (trimmed.startsWith('handoff_failed:') || trimmed === 'handoff_failed') return 'handoff_failed'
+  if (trimmed === 'Stopped by user') return 'user_stopped'
+  if (
+    trimmed.includes('Windows blocked Codex read-only sandbox setup') ||
+    (trimmed.toLowerCase().includes('codex') && WINDOWS_CODEX_SANDBOX_RE.test(trimmed))
+  ) {
+    return 'windows_codex_sandbox_blocked'
+  }
+  const decoded = decodeDelegationResumeFailure(trimmed).code
+  if (decoded) {
+    const parsedDecoded = localTelemetryReasonCodeSchema.safeParse(decoded)
+    if (parsedDecoded.success) return parsedDecoded.data
+  }
+  return 'dynamic_error_redacted'
+}
+
 /**
  * Strictly read-only, metadata-only snapshot for local diagnostic capture.
  * Uses indexed queries (partial index for active runs, session+created index for runs,
@@ -187,6 +311,16 @@ export function readLocalTelemetrySessionState(
       recentDelegations: [],
     })
   }
+
+  // Uses unique partial index `collaboration_inputs_pending_session (session_id)` for O(1) lookup.
+  const pendingInputRow = database.get<{ queueState: string; metadataJson: string }>(sql`
+    SELECT ${collaborationInputs.queueState} AS queueState,
+           ${collaborationInputs.metadataJson} AS metadataJson
+    FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
+    WHERE ${collaborationInputs.sessionId} = ${sessionId}
+      AND ${collaborationInputs.state} IN ('accepted', 'blocked')
+    LIMIT 1
+  `)
 
   // Uses `agent_runs_session_created_idx (session_id, created_at)` in reverse index order.
   const runRows: TelemetryRunRow[] = database
@@ -355,7 +489,7 @@ export function readLocalTelemetrySessionState(
       worktreeId: sessionRow.worktreeId,
       needsAttention: sessionRow.needsAttention,
       queueEnabled: sessionRow.queueEnabled,
-      queuePauseReason: sanitizeReasonCode(sessionRow.queuePauseReason),
+      queuePauseReason: resolveQueuePauseReasonCode(sessionRow.queuePauseReason, pendingInputRow),
       updatedAt: sessionRow.updatedAt,
     },
     recentRuns: runRows.map(projectTelemetryRunRow),
@@ -388,7 +522,7 @@ export function readLocalTelemetrySessionState(
       approvalKind: row.approvalKind,
       specialistRunId: row.specialistRunId,
       resumeLeadRunId: row.resumeLeadRunId,
-      declineReason: sanitizeReasonCode(row.declineReason),
+      declineReason: sanitizeDeclineReason(row.declineReason),
       resumeFailureReason: sanitizeReasonCode(row.resumeFailureReason, {
         decodeLegacyResume: true,
       }),

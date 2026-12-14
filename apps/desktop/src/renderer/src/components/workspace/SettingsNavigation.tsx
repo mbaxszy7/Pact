@@ -1,4 +1,13 @@
-import { ArrowLeft, Globe, Info, Palette, SlidersHorizontal, Terminal } from 'lucide-react'
+import {
+  ArrowLeft,
+  Camera,
+  Globe,
+  Info,
+  LoaderCircle,
+  Palette,
+  SlidersHorizontal,
+  Terminal,
+} from 'lucide-react'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 
@@ -7,6 +16,7 @@ export type SettingsPage =
   | 'agent-clis'
   | 'appearance'
   | 'remote-control'
+  | 'local-telemetry'
   | 'updates'
   | null
 
@@ -14,6 +24,8 @@ interface SettingsNavigationProps {
   updateAvailable?: boolean
   agentClisAttention?: boolean
   remoteControlActive?: boolean
+  localTelemetryEnabled?: boolean
+  localTelemetryAnalyzingCount?: number
   settingsPage: Exclude<SettingsPage, null>
   onBackToApp: () => void
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
@@ -24,6 +36,8 @@ export function SettingsNavigation({
   updateAvailable,
   agentClisAttention,
   remoteControlActive,
+  localTelemetryEnabled = false,
+  localTelemetryAnalyzingCount = 0,
   onBackToApp,
   onOpenSettings,
 }: SettingsNavigationProps): React.JSX.Element {
@@ -123,6 +137,35 @@ export function SettingsNavigation({
               />
             ) : null}
           </button>
+          {localTelemetryEnabled ? (
+            <button
+              className={navItemClass}
+              data-active={settingsPage === 'local-telemetry'}
+              data-pact-settings-nav="local-telemetry"
+              aria-current={settingsPage === 'local-telemetry' ? 'page' : undefined}
+              type="button"
+              onClick={() => onOpenSettings('local-telemetry')}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Camera
+                  aria-hidden="true"
+                  className="size-[15px] shrink-0 text-tertiary group-data-[active=true]:text-focus"
+                  strokeWidth={1.75}
+                />
+                <span className="truncate">{t('settings.nav.local_telemetry')}</span>
+              </span>
+              {localTelemetryAnalyzingCount > 0 ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-status-info-muted px-2 py-0.5 text-[11px] font-medium leading-none text-status-info-foreground">
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3 animate-spin"
+                    strokeWidth={2}
+                  />
+                  <span>{t('settings.nav.local_telemetry_analyzing')}</span>
+                </span>
+              ) : null}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => onOpenSettings('updates')}

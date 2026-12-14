@@ -108,6 +108,10 @@ export const enFoundationCatalog = {
   'local_telemetry.toast.saved': 'Snapshot saved ({count} screenshot(s)).',
   'local_telemetry.toast.analyzing':
     'Snapshot saved. Antigravity is analyzing logs and repository in the background…',
+  'local_telemetry.toast.analyzing_hint':
+    'Closing this notice keeps analysis running in the background. View progress anytime in Settings → Local telemetry.',
+  'local_telemetry.toast.queued': 'Snapshot saved and queued for background Antigravity analysis…',
+  'local_telemetry.toast.close_keep_background': 'Close & keep analyzing',
   'local_telemetry.toast.analysis_busy':
     'Snapshot saved. Another background analysis is already running.',
   'local_telemetry.toast.analysis_done': 'Antigravity analysis report is ready ({seconds}s).',
@@ -135,10 +139,34 @@ export const enFoundationCatalog = {
   'local_telemetry.analysis_error.invalid_output':
     'Antigravity CLI returned an unrecognized or incomplete response.',
   'local_telemetry.analysis_error.spawn_failed': 'Could not start Antigravity CLI.',
+  'local_telemetry.analysis_error.cli_execution_failed': 'Antigravity CLI exited with an error.',
+  'local_telemetry.analysis_error.queue_full':
+    'Background analysis queue is full (up to 8 queued). Base snapshot was kept.',
   'local_telemetry.analysis_error.write_failed': 'Could not write analysis files to disk.',
   'local_telemetry.analysis_error.cancelled':
     'Background analysis was cancelled before completing.',
-  'local_telemetry.analysis_error.timeout': 'Background analysis exceeded its time limit.',
+  'local_telemetry.analysis_error.timeout':
+    'Background analysis stopped producing progress and timed out.',
+  'local_telemetry.settings.title': 'Local telemetry',
+  'local_telemetry.settings.subtitle':
+    'Snapshots and diagnostic reports stay on your machine. Active background analyses keep running until completion without fixed wall-clock truncation.',
+  'local_telemetry.settings.capture_button': 'Capture snapshot',
+  'local_telemetry.settings.open_folder_button': 'Open snapshots folder',
+  'local_telemetry.settings.section_tasks': 'Background analyses & recent snapshots',
+  'local_telemetry.settings.empty': 'No incident snapshots captured yet.',
+  'local_telemetry.settings.status.running': 'Analyzing…',
+  'local_telemetry.settings.status.queued': 'Queued',
+  'local_telemetry.settings.status.completed': 'Completed',
+  'local_telemetry.settings.status.saved': 'Snapshot saved',
+  'local_telemetry.settings.status.failed': 'Failed',
+  'local_telemetry.settings.status.timeout': 'Timed out',
+  'local_telemetry.settings.meta_running': 'Model {model} · Elapsed {seconds}s',
+  'local_telemetry.settings.meta_running_unknown_model': 'Elapsed {seconds}s',
+  'local_telemetry.settings.meta_queued': 'Queued behind active analysis · Model {model}',
+  'local_telemetry.settings.meta_queued_unknown_model': 'Queued behind active analysis',
+  'local_telemetry.settings.meta_completed': 'Completed in {seconds}s',
+  'local_telemetry.settings.meta_completed_ready': 'Analysis report ready',
+  'local_telemetry.settings.meta_saved': 'Snapshot only (no analysis report)',
 } as const
 
 export type FoundationCatalog = typeof enFoundationCatalog

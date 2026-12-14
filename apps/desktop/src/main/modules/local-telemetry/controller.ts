@@ -1,22 +1,27 @@
 import { BrowserWindow, MenuItem, shell } from 'electron'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { isAbsolute, join, relative, win32 as win32Path } from 'node:path'
 
 import {
   IPC_CHANNELS,
+  LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS,
   LOCAL_TELEMETRY_MAX_IMAGE_BYTES,
   LOCAL_TELEMETRY_MAX_WINDOW_CAPTURE_BYTES,
   LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS,
   localTelemetryCapturePromptSchema,
   localTelemetrySaveResultSchema,
+  localTelemetryStateSnapshotSchema,
   type DiagnosticEvent,
+  type LocalTelemetryAnalysisEntry,
   type LocalTelemetryAnalysisEvent,
   type LocalTelemetryExtraImageInput,
+  type LocalTelemetryPrepareCaptureInput,
   type LocalTelemetryRevealInput,
   type LocalTelemetrySaveInput,
   type LocalTelemetrySaveResult,
   type LocalTelemetrySessionState,
+  type LocalTelemetryStateSnapshot,
   type LocalTelemetryStatus,
   type RpcResult,
   type SupportedUiLocale,
@@ -31,8 +36,10 @@ import {
 } from './config'
 
 const PENDING_CAPTURE_TTL_MS = 10 * 60 * 1000
-const OWNED_SNAPSHOT_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[a-f0-9]{8}$/u
+const OWNED_SNAPSHOT_DIR_PATTERN =
+  /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{3}_[a-f0-9]{4})?_[a-f0-9]{8}$/u
 const PRUNE_CONCURRENCY = 4
+let snapshotOrderCounter = 0
 
 interface PendingCapture {
   readonly captureId: string
@@ -41,6 +48,16 @@ interface PendingCapture {
   readonly width: number
   readonly height: number
   readonly timer: ReturnType<typeof setTimeout>
+  readonly targetWindow: CaptureTargetWindow
+  readonly cleanupWindowListeners?: (() => void) | undefined
+  windowInvalidated: boolean
+  preparedRequested: boolean
+  sessionStateCapture?:
+    | {
+        readonly sessionId: string | null
+        readonly promise: Promise<RpcResult<LocalTelemetrySessionState>>
+      }
+    | undefined
 }
 
 export interface CaptureTargetWindow {
@@ -76,9 +93,124 @@ function padTwoDigits(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-function formatSnapshotDirName(date: Date): string {
-  const stamp = `${date.getUTCFullYear()}-${padTwoDigits(date.getUTCMonth() + 1)}-${padTwoDigits(date.getUTCDate())}_${padTwoDigits(date.getUTCHours())}-${padTwoDigits(date.getUTCMinutes())}-${padTwoDigits(date.getUTCSeconds())}`
-  return `${stamp}_${randomBytes(4).toString('hex')}`
+export function isPathInsideSnapshotRoot(
+  candidate: string,
+  root: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === 'win32') {
+    const rel = win32Path.relative(root.toLowerCase(), candidate.toLowerCase())
+    return (
+      rel === '' ||
+      (rel !== '..' &&
+        !rel.startsWith('..\\') &&
+        !rel.startsWith('../') &&
+        !win32Path.isAbsolute(rel))
+    )
+  }
+  const rel = relative(root, candidate)
+  return (
+    rel === '' ||
+    (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel))
+  )
+}
+
+function parseSnapshotCapturedAtFromName(name: string): string {
+  const match =
+    /^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})(?:-(\d{3})_[a-f0-9]{4})?_[a-f0-9]{8}$/u.exec(name)
+  if (!match) return ''
+  return `${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5] ?? '000'}Z`
+}
+
+function parseSnapshotSortKey(name: string): {
+  readonly sec: string
+  readonly ms: number
+  readonly seq: number
+} {
+  const match =
+    /^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:-(\d{3})_([a-f0-9]{4}))?_[a-f0-9]{8}$/u.exec(name)
+  return {
+    sec: match?.[1] ?? name.slice(0, 19),
+    ms: match?.[2] ? Number.parseInt(match[2], 10) : -1,
+    seq: match?.[3] ? Number.parseInt(match[3], 16) : -1,
+  }
+}
+
+export function compareSnapshotIdsChronological(a: string, b: string): number {
+  const ka = parseSnapshotSortKey(a)
+  const kb = parseSnapshotSortKey(b)
+  return ka.sec.localeCompare(kb.sec) || ka.ms - kb.ms || ka.seq - kb.seq || a.localeCompare(b)
+}
+
+const COMPACT_SESSION_ARRAY_KEYS = new Set([
+  'recentRuns',
+  'unsettledRuns',
+  'nativeBindings',
+  'recentDelegations',
+])
+
+/**
+ * Formats `session-state.json` as valid JSON with each run/binding/delegation item on a single line
+ * so up to 20 runs + 20 unsettled + 16 bindings + 32 delegations stay readable in one `read_file` call.
+ */
+export function formatCompactSessionStateJson(payload: unknown): string {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return `${JSON.stringify(payload, null, 2)}\n`
+  }
+  if (![...COMPACT_SESSION_ARRAY_KEYS].some((k) => Array.isArray(Reflect.get(payload, k)))) {
+    return `${JSON.stringify(payload, null, 2)}\n`
+  }
+  const lines: string[] = ['{']
+  const entries = Object.entries(payload)
+  for (let i = 0; i < entries.length; i += 1) {
+    const [key, value] = entries[i]!
+    const trailingComma = i < entries.length - 1 ? ',' : ''
+    if (COMPACT_SESSION_ARRAY_KEYS.has(key) && Array.isArray(value)) {
+      if (value.length === 0) {
+        lines.push(`  ${JSON.stringify(key)}: []${trailingComma}`)
+      } else {
+        lines.push(`  ${JSON.stringify(key)}: [`)
+        for (let j = 0; j < value.length; j += 1) {
+          const itemComma = j < value.length - 1 ? ',' : ''
+          lines.push(`    ${JSON.stringify(value[j])}${itemComma}`)
+        }
+        lines.push(`  ]${trailingComma}`)
+      }
+    } else {
+      lines.push(`  ${JSON.stringify(key)}: ${JSON.stringify(value)}${trailingComma}`)
+    }
+  }
+  lines.push('}')
+  return `${lines.join('\n')}\n`
+}
+
+function buildSessionStateDigest(state: LocalTelemetrySessionState): string {
+  const lines = [`- Active runs across Pact: ${state.activeRunsCount}`]
+  if (state.session) {
+    lines.push(
+      `- Session: status=${state.session.status}, needsAttention=${state.session.needsAttention}, queueEnabled=${state.session.queueEnabled}${state.session.queuePauseReason ? `, queuePauseReason=${state.session.queuePauseReason}` : ''}`,
+    )
+  }
+  lines.push(
+    `- Recent runs: ${state.recentRuns.length}, Recent delegations: ${state.recentDelegations.length}`,
+  )
+  for (const run of state.recentRuns.slice(0, 3)) {
+    lines.push(
+      `  - Run ${run.id.slice(0, 8)}: agent=${run.agentId}, role=${run.roleSlug ?? run.roleId}, status=${run.status}${run.failureKind ? `, failure=${run.failureKind}` : ''}${run.durationMs != null ? `, durationMs=${run.durationMs}` : ''}`,
+    )
+  }
+  for (const del of state.recentDelegations.slice(0, 3)) {
+    lines.push(
+      `  - Delegation ${del.id.slice(0, 8)}: @${del.targetRoleSlug} (${del.targetAgentId}), status=${del.status}${del.declineReason ? `, decline=${del.declineReason}` : ''}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+function formatSnapshotDirName(date: Date, seq?: number): string {
+  const stamp = `${date.getUTCFullYear()}-${padTwoDigits(date.getUTCMonth() + 1)}-${padTwoDigits(date.getUTCDate())}_${padTwoDigits(date.getUTCHours())}-${padTwoDigits(date.getUTCMinutes())}-${padTwoDigits(date.getUTCSeconds())}-${String(date.getUTCMilliseconds()).padStart(3, '0')}`
+  const orderHex = ((seq ?? snapshotOrderCounter++) & 0xffff).toString(16).padStart(4, '0')
+  return `${stamp}_${orderHex}_${randomBytes(4).toString('hex')}`
 }
 
 function matchesImageMagicBytes(
@@ -140,7 +272,6 @@ function createConcurrencyLimiter(limit: number): <T>(task: () => Promise<T>) =>
 interface OwnedSnapshotDirInfo {
   readonly name: string
   readonly fullPath: string
-  readonly mtimeMs: number
   readonly bytes: number
 }
 
@@ -175,6 +306,7 @@ async function inspectOwnedSnapshotDirectories(outputDir: string): Promise<Owned
       const sizes = await Promise.all(
         entries.map((entry) =>
           limit(async () => {
+            if (entry.startsWith('.')) return 0
             try {
               const stats = await lstat(join(fullPath, entry))
               return stats.isFile() ? stats.size : 0
@@ -185,19 +317,22 @@ async function inspectOwnedSnapshotDirectories(outputDir: string): Promise<Owned
         ),
       )
       const bytes = sizes.reduce((sum, size) => sum + size, 0)
-      return { name, fullPath, mtimeMs: dirStats.mtimeMs, bytes }
+      return { name, fullPath, bytes }
     }),
   )
 
   const owned = inspected.filter((item): item is OwnedSnapshotDirInfo => item !== undefined)
-  owned.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name))
+  // Sort strictly by immutable UTC timestamp (second + ms + monotonic capture sequence) in directory name
+  // so delayed analysis writes or cleanups never invert capture chronological order.
+  owned.sort((a, b) => compareSnapshotIdsChronological(a.name, b.name))
   return owned
 }
 
 /**
  * Prunes ONLY Pact-owned timestamped snapshot subdirectories under `outputDir` to enforce
  * bounded report count (`maxReports`) and total disk footprint (`maxTotalMb`), while strictly
- * protecting all in-flight writes and active background analyses (`protectedDirNames`).
+ * protecting all in-flight writes, active/queued analyses (`protectedDirNames`), and the newest
+ * `maxReports` capture window.
  * Only decrements remaining count/bytes after a removal actually succeeds.
  */
 export async function pruneOwnedSnapshotDirectories(
@@ -206,37 +341,49 @@ export async function pruneOwnedSnapshotDirectories(
   maxTotalMb: number,
   protectedDirNames: ReadonlySet<string> = new Set(),
   extraReservedBytes = 0,
-): Promise<{ readonly remainingCount: number; readonly totalBytes: number }> {
+): Promise<{
+  readonly remainingCount: number
+  readonly totalBytes: number
+  readonly deletedNames: readonly string[]
+}> {
   const owned = await inspectOwnedSnapshotDirectories(outputDir)
   const maxBytes = maxTotalMb * 1024 * 1024
   let totalBytes = owned.reduce((sum, item) => sum + item.bytes, 0)
   let remainingCount = owned.length
+  const deletedNames: string[] = []
+  const countKeepNames = new Set(
+    owned.slice(Math.max(0, owned.length - maxReports)).map((item) => item.name),
+  )
 
-  // Feasibility pre-check: if protected dirs + new analysis bytes already exceed maxTotalMb,
-  // reject without needlessly deleting older snapshots that could otherwise stay intact.
-  if (extraReservedBytes > 0) {
-    const protectedBytes = owned
-      .filter((item) => protectedDirNames.has(item.name))
-      .reduce((sum, item) => sum + item.bytes, 0)
-    if (protectedBytes + extraReservedBytes > maxBytes) {
-      return { remainingCount, totalBytes }
-    }
+  // Feasibility pre-check & dynamic lower-bound guard: once protected dirs + confirmed unreclaimable
+  // dirs (e.g. locked deletions) + extraReservedBytes exceed maxTotalMb, stop pruning immediately
+  // so subsequent deletions do not needlessly destroy newer snapshots before save rollback.
+  let unreclaimableBytes = owned
+    .filter((item) => protectedDirNames.has(item.name))
+    .reduce((sum, item) => sum + item.bytes, 0)
+  if (unreclaimableBytes + extraReservedBytes > maxBytes) {
+    return { remainingCount, totalBytes, deletedNames }
   }
 
   for (const item of owned) {
-    if (remainingCount <= maxReports && totalBytes + extraReservedBytes <= maxBytes) break
+    const exceedsCount = remainingCount > maxReports && !countKeepNames.has(item.name)
+    const exceedsBytes = totalBytes + extraReservedBytes > maxBytes
+    if (!exceedsCount && !exceedsBytes) break
     if (protectedDirNames.has(item.name)) continue
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Confirm removal before crediting freed budget.
       await rm(item.fullPath, { recursive: true, force: true })
       remainingCount -= 1
       totalBytes -= item.bytes
+      deletedNames.push(item.name)
     } catch {
-      /* Removal failed (e.g. locked file); do not credit freed capacity and continue. */
+      /* Removal failed (e.g. locked file); mark bytes unreclaimable and stop if budget can no longer be met. */
+      unreclaimableBytes += item.bytes
+      if (unreclaimableBytes + extraReservedBytes > maxBytes) break
     }
   }
 
-  return { remainingCount, totalBytes }
+  return { remainingCount, totalBytes, deletedNames }
 }
 
 function buildContextMarkdown(input: {
@@ -252,6 +399,7 @@ function buildContextMarkdown(input: {
   readonly logsDir: string
   readonly databaseFile: string
   readonly sessionStateIncluded: boolean
+  readonly sessionStateCapturedAt?: string | undefined
 }): string {
   return [
     `# Pact Incident Snapshot (${input.snapshotId})`,
@@ -263,7 +411,7 @@ function buildContextMarkdown(input: {
     `- **Category**: ${input.category ?? 'unspecified'}`,
     `- **Live Logs Directory**: \`${input.logsDir}\``,
     `- **Database File (read-only reference)**: \`${input.databaseFile}\``,
-    `- **Session State Included**: ${input.sessionStateIncluded ? 'yes (`session-state.json`)' : 'no (unavailable or timed out)'}`,
+    `- **Session State Included**: ${input.sessionStateIncluded ? (input.sessionStateCapturedAt ? `yes (\`session-state.json\`, captured ${input.sessionStateCapturedAt})` : 'yes (`session-state.json`)') : 'no (unavailable or timed out)'}`,
     '',
     '## Screenshots',
     ...(input.screenshotFiles.length > 0
@@ -280,7 +428,9 @@ export class LocalTelemetryController {
   private readonly analyzer: LocalTelemetryAnalyzer
   private readonly inFlightSnapshotDirs = new Set<string>()
   private readonly savingCaptureIds = new Set<string>()
+  private readonly recentEntries = new Map<string, LocalTelemetryAnalysisEntry>()
   private storageQueue: Promise<void> = Promise.resolve()
+  private reservedAnalysisBytes = 0
   private inFlightCapture: Promise<boolean> | undefined
   private pendingCapture: PendingCapture | undefined
   private captureSeq = 0
@@ -292,9 +442,11 @@ export class LocalTelemetryController {
       options.analyzer ??
       new LocalTelemetryAnalyzer({
         resolveAgyExecutable: options.resolveAgyExecutable,
-        canCommitBytes: (snapshotId, additionalBytes) =>
-          this.canCommitAnalysisBytes(snapshotId, additionalBytes),
+        reserveCommitBytes: (snapshotId, additionalBytes) =>
+          this.reserveAnalysisBytes(snapshotId, additionalBytes),
         onEvent: (event: LocalTelemetryAnalysisEvent) => {
+          this.recordAnalysisEntryFromEvent(event)
+          this.recordAnalysisDiagnostic(event)
           this.options.broadcastToWindows(IPC_CHANNELS.localTelemetryAnalysisEvent, event)
         },
         onSettled: () => {
@@ -307,19 +459,124 @@ export class LocalTelemetryController {
     return toLocalTelemetryStatus(this.options.config)
   }
 
+  getState(): Promise<LocalTelemetryStateSnapshot> {
+    return this.enqueueStorageOp(async () => {
+      const merged = new Map<string, LocalTelemetryAnalysisEntry>()
+      let diskNames: Set<string> | undefined
+
+      const safeOutputDir = await resolveSafeOutputDirectoryAsync(this.options.config.outputDir)
+      if (safeOutputDir) {
+        try {
+          const names = await readdir(safeOutputDir)
+          const allOwnedNames = names.filter((name) => OWNED_SNAPSHOT_DIR_PATTERN.test(name))
+          diskNames = new Set(allOwnedNames)
+          const ownedNames = allOwnedNames
+            .toSorted((a, b) => compareSnapshotIdsChronological(b, a))
+            .slice(0, 20)
+          await Promise.all(
+            ownedNames.map(async (name) => {
+              const snapshotDir = join(safeOutputDir, name)
+              const analysisFile = join(snapshotDir, 'analysis.md')
+              let hasAnalysis = false
+              try {
+                const stats = await lstat(analysisFile)
+                hasAnalysis = stats.isFile() && !stats.isSymbolicLink() && stats.size > 0
+              } catch {
+                hasAnalysis = false
+              }
+              merged.set(name, {
+                snapshotId: name,
+                snapshotDir,
+                capturedAt: parseSnapshotCapturedAtFromName(name) || new Date().toISOString(),
+                status: hasAnalysis ? 'completed' : 'saved',
+                ...(hasAnalysis ? { analysisFile } : {}),
+              })
+            }),
+          )
+        } catch {
+          /* Best-effort snapshot directory listing for Settings view. */
+        }
+      }
+
+      const protectedIds = new Set<string>([
+        ...this.inFlightSnapshotDirs,
+        ...this.analyzer.protectedSnapshotIds(),
+      ])
+      for (const [id, entry] of this.recentEntries) {
+        const isActiveEntry = entry.status === 'running' || entry.status === 'queued'
+        if (isActiveEntry || protectedIds.has(id) || diskNames === undefined || diskNames.has(id)) {
+          merged.set(id, entry)
+        }
+      }
+
+      const statusOrder: Record<LocalTelemetryAnalysisEntry['status'], number> = {
+        running: 0,
+        queued: 1,
+        completed: 2,
+        failed: 3,
+        timeout: 4,
+        saved: 5,
+      }
+      const entries = [...merged.values()]
+        .toSorted((a, b) => {
+          const activeA =
+            a.status === 'running' || a.status === 'queued' ? statusOrder[a.status] : 2
+          const activeB =
+            b.status === 'running' || b.status === 'queued' ? statusOrder[b.status] : 2
+          if (activeA !== activeB) return activeA - activeB
+          return compareSnapshotIdsChronological(b.snapshotId, a.snapshotId)
+        })
+        .slice(0, LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS)
+
+      const { activeCount, queuedCount } = this.analyzer.getCounts()
+
+      return localTelemetryStateSnapshotSchema.parse({
+        enabled: true,
+        analysisEnabled: this.options.config.analysis.enabled,
+        shortcut: this.options.config.shortcut,
+        outputDir: this.options.config.outputDir,
+        ...(this.options.config.analysis.enabled
+          ? {
+              analysisModel: this.options.config.analysis.model,
+              analysisRepoDir: this.options.config.analysis.repoDir,
+            }
+          : {}),
+        activeCount,
+        queuedCount,
+        entries,
+      })
+    })
+  }
+
   createMenuItems(locale: SupportedUiLocale): MenuItem[] {
     const { t } = createNativeTranslator(locale)
-    return [
-      new MenuItem({ type: 'separator' }),
-      new MenuItem({
+    const captureClick = (_item: MenuItem, browserWindow?: Electron.BaseWindow): void => {
+      const target =
+        browserWindow instanceof BrowserWindow ? browserWindow : this.options.getTargetWindow()
+      void this.triggerCapture(target)
+    }
+    let captureItem: MenuItem
+    try {
+      captureItem = new MenuItem({
         label: t('native.menu.capture_snapshot'),
         accelerator: this.options.config.shortcut,
-        click: (_item, browserWindow) => {
-          const target =
-            browserWindow instanceof BrowserWindow ? browserWindow : this.options.getTargetWindow()
-          void this.triggerCapture(target)
-        },
-      }),
+        click: captureClick,
+      })
+    } catch {
+      this.options.recordDiagnostic?.({
+        operation: 'debug',
+        phase: 'failed',
+        level: 'warn',
+        code: 'VALIDATION',
+      })
+      captureItem = new MenuItem({
+        label: t('native.menu.capture_snapshot'),
+        click: captureClick,
+      })
+    }
+    return [
+      new MenuItem({ type: 'separator' }),
+      captureItem,
       new MenuItem({
         label: t('native.menu.open_snapshots_folder'),
         click: () => {
@@ -330,7 +587,22 @@ export class LocalTelemetryController {
   }
 
   triggerCapture(windowOverride?: CaptureTargetWindow): Promise<boolean> {
-    if (this.disposed || this.shuttingDown) return Promise.resolve(false)
+    if (this.disposed || this.shuttingDown || this.savingCaptureIds.size > 0) {
+      return Promise.resolve(false)
+    }
+    if (this.pendingCapture) {
+      const ownerWindow = this.pendingCapture.targetWindow
+      const ownerGone =
+        this.pendingCapture.windowInvalidated ||
+        ownerWindow.isDestroyed() ||
+        ownerWindow.webContents.isDestroyed()
+      if (ownerGone) {
+        this.clearPendingCapture()
+      } else {
+        // Ignore duplicate trigger while modal is open so we never screenshot the modal itself.
+        return Promise.resolve(false)
+      }
+    }
     // Coalesce rapid duplicate capture triggers instead of running redundant capturePage() encodes.
     if (this.inFlightCapture) return this.inFlightCapture
     const run = this.performCapture(windowOverride).finally(() => {
@@ -340,6 +612,25 @@ export class LocalTelemetryController {
     })
     this.inFlightCapture = run
     return run
+  }
+
+  prepareCapture(input: LocalTelemetryPrepareCaptureInput): RpcResult<{ prepared: boolean }> {
+    if (this.disposed || this.shuttingDown) {
+      return { ok: true, value: { prepared: false } }
+    }
+    const pending =
+      this.pendingCapture?.captureId === input.captureId ? this.pendingCapture : undefined
+    if (!pending) {
+      return { ok: true, value: { prepared: false } }
+    }
+    pending.preparedRequested = true
+    if (!pending.sessionStateCapture) {
+      pending.sessionStateCapture = {
+        sessionId: input.sessionId,
+        promise: this.fetchSessionStateBounded(input.sessionId),
+      }
+    }
+    return { ok: true, value: { prepared: true } }
   }
 
   cancelCapture(captureId: string): RpcResult<{ cancelled: true }> {
@@ -421,9 +712,24 @@ export class LocalTelemetryController {
 
     this.savingCaptureIds.add(input.captureId)
     try {
-      // Fetch session state outside the serialized storage queue so slow DB probes never stall retention.
+      // Reuse session state frozen at capture instant; if prepareCapture ran and failed/mismatched,
+      // do not spoof a later DB snapshot. Direct callers without prepareCapture retain bounded fetch.
       const sessionId = input.sessionId ?? null
-      const sessionStateResult = await this.fetchSessionStateBounded(sessionId)
+      let sessionStateResult: RpcResult<LocalTelemetrySessionState>
+      if (pending.preparedRequested) {
+        sessionStateResult =
+          pending.sessionStateCapture && pending.sessionStateCapture.sessionId === sessionId
+            ? await pending.sessionStateCapture.promise
+            : {
+                ok: false,
+                error: {
+                  code: 'CONFLICT',
+                  message: 'Frozen capture session state is unavailable.',
+                },
+              }
+      } else {
+        sessionStateResult = await this.fetchSessionStateBounded(sessionId)
+      }
 
       return await this.enqueueStorageOp(async (): Promise<RpcResult<LocalTelemetrySaveResult>> => {
         if (this.disposed || this.shuttingDown) {
@@ -467,7 +773,10 @@ export class LocalTelemetryController {
                 sessionId,
                 reason: sessionStateResult.error.code,
               }
-          const sessionStateJson = JSON.stringify(sessionStatePayload, null, 2)
+          const sessionStateJson = formatCompactSessionStateJson(sessionStatePayload)
+          const sessionStateDigest = sessionStateResult.ok
+            ? buildSessionStateDigest(sessionStateResult.value)
+            : undefined
           const contextMd = buildContextMarkdown({
             snapshotId,
             capturedAt: pending.capturedAt,
@@ -481,15 +790,23 @@ export class LocalTelemetryController {
             logsDir: this.options.logsDir,
             databaseFile: this.options.databaseFile,
             sessionStateIncluded,
+            ...(sessionStateResult.ok
+              ? { sessionStateCapturedAt: sessionStateResult.value.capturedAt }
+              : {}),
           })
 
-          // Verify exact actual base snapshot size fits within maxTotalMb before creating directory.
+          // Verify exact actual base snapshot size + protected dirs fit within maxTotalMb before creating directory.
           const actualBaseBytes =
             (includeWindowPng && pending.pngBuffer ? pending.pngBuffer.length : 0) +
             decodedExtras.reduce((sum, item) => sum + item.buffer.length, 0) +
             Buffer.byteLength(sessionStateJson, 'utf8') +
             Buffer.byteLength(contextMd, 'utf8')
-          if (actualBaseBytes > maxBudgetBytes) {
+          const existingOwned = await inspectOwnedSnapshotDirectories(safeOutputDir)
+          const protectedDirs = this.collectProtectedDirNames()
+          const protectedBytes = existingOwned
+            .filter((item) => protectedDirs.has(item.name))
+            .reduce((sum, item) => sum + item.bytes, 0)
+          if (protectedBytes + this.reservedAnalysisBytes + actualBaseBytes > maxBudgetBytes) {
             return {
               ok: false,
               error: {
@@ -537,22 +854,35 @@ export class LocalTelemetryController {
             }
           }
 
-          // Commit: consume pendingCapture only after every artifact landed cleanly on disk.
+          // Reconcile retention BEFORE committing pendingCapture so locked-delete over-budget rejections
+          // cleanly roll back the directory and keep pendingCapture available for user retry.
+          const pruneResult = await pruneOwnedSnapshotDirectories(
+            safeOutputDir,
+            this.options.config.maxReports,
+            this.options.config.maxTotalMb,
+            this.collectProtectedDirNames(snapshotId),
+            this.reservedAnalysisBytes,
+          )
+          for (const deletedName of pruneResult.deletedNames) {
+            this.recentEntries.delete(deletedName)
+          }
+          if (pruneResult.totalBytes + this.reservedAnalysisBytes > maxBudgetBytes) {
+            return {
+              ok: false,
+              error: {
+                code: 'CONTEXT_TOO_LARGE',
+                message: 'Snapshot exceeds the configured maxTotalMb storage budget.',
+              },
+            }
+          }
+
           committed = true
           if (this.pendingCapture?.captureId === input.captureId) {
             this.clearPendingCapture()
           }
 
-          // Reconcile retention BEFORE starting background analysis so fast analysis events
-          // never race behind prune I/O, and concurrent saves converge strictly to maxReports/maxTotalMb.
-          await pruneOwnedSnapshotDirectories(
-            safeOutputDir,
-            this.options.config.maxReports,
-            this.options.config.maxTotalMb,
-            this.collectProtectedDirNames(snapshotId),
-          )
-
           let analysisStarted = false
+          let analysisQueued = false
           let analysisSkippedReason: LocalTelemetrySaveResult['analysisSkippedReason']
           if (input.runAnalysis) {
             const started = this.analyzer.start({
@@ -569,13 +899,25 @@ export class LocalTelemetryController {
               note: input.note,
               screenshotFiles,
               sessionStateIncluded,
+              ...(sessionStateDigest ? { sessionStateDigest } : {}),
               analysis: this.options.config.analysis,
             })
             if (started.started) {
               analysisStarted = true
+              analysisQueued = Boolean(started.queued)
             } else {
               analysisSkippedReason = started.reason
             }
+          }
+
+          if (!analysisStarted) {
+            this.recordRecentEntry({
+              snapshotId,
+              snapshotDir,
+              capturedAt: pending.capturedAt,
+              status: 'saved',
+              category: input.category ?? null,
+            })
           }
 
           this.options.recordDiagnostic?.({
@@ -593,6 +935,7 @@ export class LocalTelemetryController {
               screenshotCount: screenshotFiles.length,
               sessionStateIncluded,
               analysisStarted,
+              ...(analysisQueued ? { analysisQueued: true } : {}),
               ...(analysisSkippedReason ? { analysisSkippedReason } : {}),
             }),
           }
@@ -605,6 +948,16 @@ export class LocalTelemetryController {
       })
     } finally {
       this.savingCaptureIds.delete(input.captureId)
+      if (this.pendingCapture?.captureId === input.captureId) {
+        const ownerWindow = this.pendingCapture.targetWindow
+        const ownerGone =
+          this.pendingCapture.windowInvalidated ||
+          ownerWindow.isDestroyed() ||
+          ownerWindow.webContents.isDestroyed()
+        if (ownerGone) {
+          this.clearPendingCapture()
+        }
+      }
     }
   }
 
@@ -629,7 +982,7 @@ export class LocalTelemetryController {
       }
     }
 
-    const inside = realTarget === realOutputDir || realTarget.startsWith(`${realOutputDir}${sep}`)
+    const inside = isPathInsideSnapshotRoot(realTarget, realOutputDir)
     if (!inside) {
       return {
         ok: false,
@@ -712,24 +1065,47 @@ export class LocalTelemetryController {
   }
 
   /**
-   * Serialized budget gate for analysis outputs (`analysis-prompt.md` and `analysis.md`).
-   * Prunes older unprotected snapshots first to make room; returns `false` if committing
-   * `additionalBytes` would still exceed `maxTotalMb`, so the confirmed base snapshot is never
-   * deleted by post-analysis retention.
+   * Serialized byte reservation gate for analysis outputs (`analysis-prompt.md`, `analysis-partial.md`,
+   * and `analysis.md`). Prunes older unprotected snapshots first to make room, accounts for
+   * in-flight reservations across queued writes, and returns an idempotent release callback once committed.
    */
-  private canCommitAnalysisBytes(snapshotId: string, additionalBytes: number): Promise<boolean> {
+  private reserveAnalysisBytes(
+    snapshotId: string,
+    additionalBytes: number,
+  ): Promise<(() => void) | null> {
     return this.enqueueStorageOp(async () => {
-      if (this.disposed || this.shuttingDown) return false
+      if (this.disposed || this.shuttingDown) return null
       const safeOutputDir = await this.ensureSafeOutputDir()
-      if (!safeOutputDir) return false
-      const { totalBytes } = await pruneOwnedSnapshotDirectories(
+      if (!safeOutputDir) return null
+      const protectedDirs = this.collectProtectedDirNames(snapshotId)
+      const preOwned = await inspectOwnedSnapshotDirectories(safeOutputDir)
+      for (const item of preOwned) {
+        if (compareSnapshotIdsChronological(item.name, snapshotId) > 0) {
+          protectedDirs.add(item.name)
+        }
+      }
+      const totalNeed = this.reservedAnalysisBytes + additionalBytes
+      const { totalBytes, deletedNames } = await pruneOwnedSnapshotDirectories(
         safeOutputDir,
         this.options.config.maxReports,
         this.options.config.maxTotalMb,
-        this.collectProtectedDirNames(snapshotId),
-        additionalBytes,
+        protectedDirs,
+        totalNeed,
       )
-      return totalBytes + additionalBytes <= this.options.config.maxTotalMb * 1024 * 1024
+      for (const deletedName of deletedNames) {
+        this.recentEntries.delete(deletedName)
+      }
+      const maxBytes = this.options.config.maxTotalMb * 1024 * 1024
+      if (totalBytes + totalNeed > maxBytes) {
+        return null
+      }
+      this.reservedAnalysisBytes += additionalBytes
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        this.reservedAnalysisBytes = Math.max(0, this.reservedAnalysisBytes - additionalBytes)
+      }
     })
   }
 
@@ -739,6 +1115,7 @@ export class LocalTelemetryController {
     if (!targetWindow || targetWindow.isDestroyed()) return false
 
     const seq = ++this.captureSeq
+    const capturedAt = new Date().toISOString()
 
     let pngBuffer: Buffer | null = null
     let width = 0
@@ -760,20 +1137,41 @@ export class LocalTelemetryController {
       this.disposed ||
       this.shuttingDown ||
       seq !== this.captureSeq ||
-      targetWindow.isDestroyed()
+      targetWindow.isDestroyed() ||
+      targetWindow.webContents.isDestroyed()
     ) {
       return false
     }
 
     this.clearPendingCapture()
     const captureId = randomUUID()
-    const capturedAt = new Date().toISOString()
     const timer = setTimeout(() => {
       if (this.pendingCapture?.captureId === captureId) {
-        this.pendingCapture = undefined
+        this.clearPendingCapture()
       }
     }, PENDING_CAPTURE_TTL_MS)
     timer.unref()
+
+    let cleanupWindowListeners: (() => void) | undefined
+    const onFn: unknown = Reflect.get(targetWindow.webContents, 'on')
+    const offFn: unknown = Reflect.get(targetWindow.webContents, 'removeListener')
+    if (typeof onFn === 'function' && typeof offFn === 'function') {
+      const onInvalidate = (): void => {
+        if (this.pendingCapture?.captureId !== captureId) return
+        if (this.savingCaptureIds.has(captureId)) {
+          this.pendingCapture.windowInvalidated = true
+          this.pendingCapture.cleanupWindowListeners?.()
+          return
+        }
+        this.clearPendingCapture()
+      }
+      Reflect.apply(onFn, targetWindow.webContents, ['destroyed', onInvalidate])
+      Reflect.apply(onFn, targetWindow.webContents, ['did-navigate', onInvalidate])
+      cleanupWindowListeners = () => {
+        Reflect.apply(offFn, targetWindow.webContents, ['destroyed', onInvalidate])
+        Reflect.apply(offFn, targetWindow.webContents, ['did-navigate', onInvalidate])
+      }
+    }
 
     this.pendingCapture = {
       captureId,
@@ -782,6 +1180,10 @@ export class LocalTelemetryController {
       width,
       height,
       timer,
+      targetWindow,
+      cleanupWindowListeners,
+      windowInvalidated: false,
+      preparedRequested: false,
     }
 
     const prompt = localTelemetryCapturePromptSchema.parse({
@@ -802,10 +1204,84 @@ export class LocalTelemetryController {
 
   private collectProtectedDirNames(extraName?: string): Set<string> {
     const protectedDirs = new Set<string>(this.inFlightSnapshotDirs)
-    const activeAnalysisDir = this.analyzer.activeSnapshotId()
-    if (activeAnalysisDir) protectedDirs.add(activeAnalysisDir)
+    for (const activeOrQueued of this.analyzer.protectedSnapshotIds()) {
+      protectedDirs.add(activeOrQueued)
+    }
     if (extraName) protectedDirs.add(extraName)
     return protectedDirs
+  }
+
+  private recordRecentEntry(entry: LocalTelemetryAnalysisEntry): void {
+    if (
+      this.recentEntries.size >= LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS &&
+      !this.recentEntries.has(entry.snapshotId)
+    ) {
+      let evictKey: string | undefined
+      for (const [key, existing] of this.recentEntries) {
+        if (existing.status !== 'running' && existing.status !== 'queued') {
+          evictKey = key
+          break
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = this.recentEntries.keys().next().value
+      }
+      if (evictKey !== undefined) this.recentEntries.delete(evictKey)
+    }
+    this.recentEntries.set(entry.snapshotId, entry)
+  }
+
+  private recordAnalysisEntryFromEvent(event: LocalTelemetryAnalysisEvent): void {
+    const existing = this.recentEntries.get(event.snapshotId)
+    const statusMap: Record<
+      LocalTelemetryAnalysisEvent['status'],
+      LocalTelemetryAnalysisEntry['status']
+    > = {
+      queued: 'queued',
+      started: 'running',
+      completed: 'completed',
+      failed: 'failed',
+      timeout: 'timeout',
+    }
+    this.recordRecentEntry({
+      snapshotId: event.snapshotId,
+      snapshotDir: event.snapshotDir,
+      capturedAt:
+        event.capturedAt ??
+        existing?.capturedAt ??
+        (parseSnapshotCapturedAtFromName(event.snapshotId) || new Date().toISOString()),
+      status: statusMap[event.status],
+      category: event.category !== undefined ? event.category : (existing?.category ?? null),
+      ...((event.model ?? existing?.model) ? { model: event.model ?? existing?.model } : {}),
+      ...((event.startedAt ?? existing?.startedAt)
+        ? { startedAt: event.startedAt ?? existing?.startedAt }
+        : {}),
+      ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+      ...(event.analysisFile ? { analysisFile: event.analysisFile } : {}),
+      ...((event.conversationId ?? existing?.conversationId)
+        ? { conversationId: event.conversationId ?? existing?.conversationId }
+        : {}),
+      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+      ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
+    })
+  }
+
+  private recordAnalysisDiagnostic(event: LocalTelemetryAnalysisEvent): void {
+    if (event.status === 'queued') return
+    const phase =
+      event.status === 'started'
+        ? 'started'
+        : event.status === 'completed'
+          ? 'completed'
+          : event.status === 'timeout'
+            ? 'timeout'
+            : 'failed'
+    this.options.recordDiagnostic?.({
+      operation: 'debug',
+      phase,
+      level: phase === 'failed' || phase === 'timeout' ? 'warn' : 'info',
+      ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    })
   }
 
   private reconcileRetention(): Promise<void> {
@@ -813,18 +1289,23 @@ export class LocalTelemetryController {
       if (this.disposed || this.shuttingDown) return
       const safeOutputDir = await this.ensureSafeOutputDir()
       if (!safeOutputDir) return
-      await pruneOwnedSnapshotDirectories(
+      const pruneResult = await pruneOwnedSnapshotDirectories(
         safeOutputDir,
         this.options.config.maxReports,
         this.options.config.maxTotalMb,
         this.collectProtectedDirNames(),
+        this.reservedAnalysisBytes,
       )
+      for (const deletedName of pruneResult.deletedNames) {
+        this.recentEntries.delete(deletedName)
+      }
     })
   }
 
   private clearPendingCapture(): void {
     if (this.pendingCapture) {
       clearTimeout(this.pendingCapture.timer)
+      this.pendingCapture.cleanupWindowListeners?.()
       this.pendingCapture = undefined
     }
   }
