@@ -50,22 +50,22 @@ export function requiredReadOnlyDelegationApproval(input: {
 export const COMPACT_ROSTER_PLANNING_RULES = [
   'Delegation guidelines:',
   '1. Specialty-first ownership: whenever subtasks match a configured role’s specialty, need cross-model review, or benefit from isolated clean context, proactively delegate via delegate_role instead of doing everything solo or bypassing roles with native subagents.',
-  `2. Batch independent read-only work: submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short Lead turn (the same read-only role may be called multiple times for distinct targets; or 1 exclusive write role per turn). Pass full context in brief (up to 16 KiB); Pact schedules concurrency automatically and resumes you once all siblings settle.`,
-  '3. Keep dependent tasks sequential; handle trivial lookups or unmatched work directly (using authorized native read-only subagents only when verified for your turn).',
+  `2. Parallelize independent read-only work: emit all independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; or 1 exclusive write role per turn). Give each call one narrow, self-contained scope instead of bundling unrelated targets into an oversized task. Read-only calls default to clean_brief (no chat history): keep brief concise and reference workspace or temp files via suggestedPaths rather than repeating large shared context across calls.`,
+  '3. Keep dependent tasks sequential; handle trivial lookups, immediate critical-path blockers, or unmatched work directly (using authorized native read-only subagents only when verified for your turn).',
   '4. If the user skips/declines a role or a limit stops it, finish directly or ask instead of re-requesting.',
 ].join('\n')
 
 export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
   'Lead coordinator mode (Read-only):',
   '1. You are in Read-only mode and cannot edit files or run mutating commands directly.',
-  `2. Specialty-first delegation: submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short turn (same role allowed for distinct targets; Pact schedules concurrency automatically), or 1 matching write role whose specialty and scope cover target files. Pass full context in brief (up to 16 KiB).`,
+  `2. Specialty-first delegation: emit independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes), or 1 matching write role whose specialty and scope cover target files. Give each call one narrow, self-contained scope; read-only calls default to clean_brief, so keep brief concise and reference workspace or temp files via suggestedPaths instead of repeating large shared context.`,
   '3. Never force mismatched edits onto an unrelated write role; if no matching write role exists, guide the user to add one or switch Lead to Can edit files in Session settings.',
   '4. For unmatched general read-only exploration, use verified native read-only subagents only when authorized for this turn; if a delegation is declined or capped, stop re-requesting it.',
 ].join('\n')
 
 export const COMPACT_ROSTER_PLANNING_STAGE_RULES = [
   'Planning stage delegation guidelines (read-only specialists only):',
-  `1. Proactively submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only delegate_role calls in one short turn (same role allowed for distinct targets; Pact schedules concurrency and resumes you once settled). Pass full context in brief (up to 16 KiB).`,
+  `1. Proactively emit independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; Pact resumes you once all settle). Give each call one narrow, self-contained scope; keep brief concise and reference workspace or temp files via suggestedPaths instead of repeating large shared context.`,
   '2. File-editing roles are disabled during planning; reserve edits for after approval.',
   '3. If a delegation is skipped/declined or capped, finish planning directly without re-requesting.',
 ].join('\n')
@@ -106,10 +106,10 @@ export function buildLeadCompactRosterPrompt(
 export function buildDelegateRoleToolDescription(compactRoster?: string): string {
   const planningReadOnlyOnly = Boolean(compactRoster?.includes('file-editing roles disabled'))
   const base = planningReadOnlyOnly
-    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn; same role allowed for distinct targets; file-editing roles disabled during planning). ` +
-      'Provide roleSlug, goal, doneCriteria, and optional brief (up to 16 KiB). Submit all independent read-only delegations in this short Lead turn, then end the turn promptly without synthesizing early; Pact schedules concurrency and resumes you once the whole batch settles.'
-    : `Delegate a focused task to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn, or 1 exclusive write role per turn; same read-only role allowed for distinct targets). ` +
-      'Use proactively whenever subtasks match a role specialty. Provide roleSlug, goal, doneCriteria, and optional brief (up to 16 KiB). Submit all independent read-only delegations in this short Lead turn, then end the turn promptly without synthesizing early; Pact schedules concurrency and resumes you once settled.'
+    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; file-editing roles disabled during planning). ` +
+      'Give each call one narrow, self-contained scope rather than bundling unrelated targets. Read-only calls default to clean_brief (no parent chat history): keep brief concise (up to 16 KiB) and reference workspace or temp files via suggestedPaths instead of repeating large shared context across parallel calls. Submit all independent calls in this short turn, then end promptly; Pact resumes you once the whole batch settles.'
+    : `Delegate a focused task to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically—or 1 exclusive write role per turn; same read-only role allowed for distinct scopes). ` +
+      'Use proactively whenever subtasks match a role specialty, giving each call one narrow, self-contained scope rather than bundling unrelated targets. Read-only calls default to clean_brief (no parent chat history): keep brief concise (up to 16 KiB) and reference workspace or temp files via suggestedPaths instead of repeating large shared context across parallel calls. Submit all independent read-only calls in this short turn, then end promptly; Pact resumes you once settled.'
   if (!compactRoster) return base
   const roleBadges: string[] = []
   let badgeChars = 0

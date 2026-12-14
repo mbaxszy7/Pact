@@ -904,7 +904,12 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ]
     const renderedPrompt = buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('codex')])
     expect(renderedPrompt).toContain('Specialty-first ownership')
-    expect(renderedPrompt).toContain('up to 16 independent read-only delegate_role calls')
+    expect(renderedPrompt).toContain(
+      'up to 16 per turn—6 run concurrently and extra calls queue automatically',
+    )
+    expect(renderedPrompt).toContain('one narrow, self-contained scope')
+    expect(renderedPrompt).toContain('clean_brief')
+    expect(renderedPrompt).toContain('suggestedPaths')
     expect(renderedPrompt).not.toContain('bundle related independent targets')
     expect(renderedPrompt).not.toContain('only when an isolated submodule')
     const renderedReadOnlyLeadPrompt = buildLeadCompactRosterPrompt(
@@ -913,8 +918,9 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     )
     expect(renderedReadOnlyLeadPrompt).toContain('Lead coordinator mode (Read-only):')
     expect(renderedReadOnlyLeadPrompt).toContain(
-      'up to 16 independent read-only delegate_role calls',
+      'up to 16 per turn—6 run concurrently and extra calls queue automatically',
     )
+    expect(renderedReadOnlyLeadPrompt).toContain('suggestedPaths')
 
     const renderedBytes = utf8ByteLength(buildLeadCompactRosterPrompt(rolesNearLimit))
     expect(renderedBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)

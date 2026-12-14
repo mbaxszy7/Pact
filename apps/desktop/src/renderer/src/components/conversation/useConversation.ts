@@ -18,7 +18,7 @@ import type {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { conversationQueryKeys } from '../../query-client'
-import { formatLocalizedError } from '../../rpc-result'
+import { formatLocalizedError, RpcError } from '../../rpc-result'
 import { acceptSessionCatalogChange, patchCatalogSession } from '../workspace/session-catalog-cache'
 import { ComposerResidencyStore } from './composer-residency-store'
 import {
@@ -227,7 +227,14 @@ export function useConversation(
     queryKey: conversationQueryKeys.session(sessionId ?? 'none'),
     queryFn: ({ signal }) => projection.executeInitialRead(signal),
     enabled: Boolean(sessionId && isProjectionActive),
-    retry: 0,
+    retry: (failureCount, error) =>
+      failureCount < 1 &&
+      error instanceof RpcError &&
+      error.code === 'TIMEOUT' &&
+      !projection.getSnapshot().readingPositionLost &&
+      (Boolean(sessionId && projection.getSnapshot().window?.view.sessionId === sessionId) ||
+        error.messageKey !== 'conversation.error.read_timeout'),
+    retryDelay: 1_500,
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 0,
   })
