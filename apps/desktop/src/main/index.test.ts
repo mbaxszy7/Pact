@@ -59,6 +59,13 @@ const harness = vi.hoisted(() => {
     startOptions: undefined as StartCallbacks | undefined,
     databaseFile: ':memory:',
     diagnosticOptions: undefined as { exclusiveDirectory?: boolean } | undefined,
+    localTelemetryEnabled: false,
+  }
+  const localTelemetry = {
+    createMenuItems: vi.fn<() => unknown[]>(() => []),
+    beginShutdown: vi.fn<() => void>(),
+    waitForShutdown: vi.fn<() => Promise<void>>(async () => undefined),
+    dispose: vi.fn<() => void>(),
   }
   const client = {
     start: vi.fn<(options: StartCallbacks) => void>((options) => {
@@ -84,6 +91,7 @@ const harness = vi.hoisted(() => {
     recoverStartup: vi.fn<() => Promise<boolean>>(async () => true),
   }
   const diagnostics = {
+    identity: { appVersion: '0.1.0' },
     record: vi.fn<(event: unknown) => void>(),
     attachUtility: vi.fn<(child: unknown) => void>(),
     acceptUtility: vi.fn<() => boolean>(() => false),
@@ -131,7 +139,19 @@ const harness = vi.hoisted(() => {
     subscribe: vi.fn<() => () => void>(() => () => undefined),
     dispose: vi.fn<() => void>(),
   }
-  return { app, dialog, state, client, presence, diagnostics, updates, menu, appearance, locale }
+  return {
+    app,
+    dialog,
+    state,
+    client,
+    presence,
+    diagnostics,
+    updates,
+    menu,
+    appearance,
+    locale,
+    localTelemetry,
+  }
 })
 
 vi.mock('electron', () => ({
@@ -190,6 +210,15 @@ vi.mock('./modules/diagnostics', () => ({
     return harness.diagnostics
   },
 }))
+vi.mock('./modules/local-telemetry/config', () => ({
+  loadLocalTelemetryConfig: () =>
+    harness.state.localTelemetryEnabled ? { enabled: true } : undefined,
+}))
+vi.mock('./modules/local-telemetry/controller', () => ({
+  LocalTelemetryController: function () {
+    return harness.localTelemetry
+  },
+}))
 vi.mock('./modules/native-presence', () => ({
   developmentNativeInvocation: () => 'none',
   nativeLaunchData: () => undefined,
@@ -240,6 +269,7 @@ beforeEach(() => {
   harness.state.startOptions = undefined
   harness.state.databaseFile = ':memory:'
   harness.state.diagnosticOptions = undefined
+  harness.state.localTelemetryEnabled = false
 })
 
 afterEach(() => {
@@ -366,9 +396,10 @@ describe('Main quit composition', () => {
     expect(app.quit).toHaveBeenCalledOnce()
   })
 
-  it('runs no shutdown when the quit request is not accepted', async () => {
+  it('runs no shutdown when the quit request is not accepted, and stops local telemetry immediately once quit is accepted', async () => {
+    harness.state.localTelemetryEnabled = true
     await boot()
-    const { app, client, presence, diagnostics, state } = harness
+    const { app, client, presence, diagnostics, localTelemetry, state } = harness
     const event = { preventDefault: vi.fn<() => void>() }
     app.emit('before-quit', event)
     expect(event.preventDefault).toHaveBeenCalledOnce()
@@ -376,9 +407,23 @@ describe('Main quit composition', () => {
     await flush()
     await flush()
     expect(client.shutdown).not.toHaveBeenCalled()
+    expect(localTelemetry.beginShutdown).not.toHaveBeenCalled()
     expect(presence.shutdownUnconfirmed).not.toHaveBeenCalled()
     expect(diagnostics.close).not.toHaveBeenCalled()
     expect(app.quit).not.toHaveBeenCalled()
+
+    // Now accept quit and confirm beginShutdown fires immediately even if Utility shutdown stays unconfirmed.
+    state.requestQuit = Promise.withResolvers<boolean>()
+    app.emit('before-quit', { preventDefault: vi.fn<() => void>() })
+    state.requestQuit.resolve(true)
+    await vi.waitFor(() => expect(localTelemetry.beginShutdown).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(client.shutdown).toHaveBeenCalledOnce())
+    state.running = true
+    state.shutdown.resolve({
+      ok: false,
+      error: { code: 'UNCERTAIN', message: 'Utility exit unconfirmed.' },
+    })
+    await vi.waitFor(() => expect(presence.shutdownUnconfirmed).toHaveBeenCalledOnce())
   })
 })
 
