@@ -800,7 +800,7 @@ function NativeMessageSelectionSurface({
     // oxlint-disable-next-line jsx-a11y/no-static-element-interactions
     <div
       ref={hostRef}
-      className="relative min-w-0 break-words text-body leading-relaxed text-primary"
+      className="relative min-w-0 break-words text-body leading-[1.64] tracking-[-0.005em] text-primary dark:leading-[1.68] dark:tracking-normal"
       onMouseDown={(event) => beginSelectionCapture(event.target, event.button)}
       onKeyUp={captureSelection}
     >

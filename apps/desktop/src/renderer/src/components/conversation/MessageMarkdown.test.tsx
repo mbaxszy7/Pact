@@ -275,9 +275,11 @@ describe('MessageMarkdown code surfaces and typography', () => {
     )
 
     const paragraph = container.querySelector('p')
-    expect(paragraph?.className).toContain('leading-[1.65]')
+    expect(paragraph?.className).toContain('leading-[1.64]')
+    expect(paragraph?.className).toContain('dark:leading-[1.68]')
     const listItem = container.querySelector('li')
-    expect(listItem?.className).toContain('leading-[1.65]')
+    expect(listItem?.className).toContain('leading-[1.64]')
+    expect(listItem?.className).toContain('dark:leading-[1.68]')
 
     const inlineCode = Array.from(container.querySelectorAll('code')).find(
       (node) => !node.closest('pre') && node.textContent === 'alphaToken',

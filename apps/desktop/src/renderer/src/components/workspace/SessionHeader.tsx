@@ -242,12 +242,12 @@ export function SessionHeader({
         {remoteCrumbLabel ? (
           <>
             <span
-              className="max-w-52 shrink-0 truncate text-body text-secondary"
+              className="max-w-52 shrink-0 truncate text-ui text-secondary"
               title={remoteCrumbLabel}
             >
               {remoteCrumbLabel}
             </span>
-            <span aria-hidden="true" className="shrink-0 text-body text-tertiary select-none">
+            <span aria-hidden="true" className="shrink-0 text-ui text-tertiary select-none">
               /
             </span>
           </>
@@ -521,7 +521,7 @@ function EditableSessionTitle({
         data-titlebar-interactive
         className="group/title flex min-w-0 max-w-full items-center gap-1.5"
       >
-        <h1 className="truncate text-body font-medium text-primary" title={displayTitle}>
+        <h1 className="truncate text-ui font-medium text-primary" title={displayTitle}>
           {displayTitle}
         </h1>
         <button
@@ -550,7 +550,7 @@ function EditableSessionTitle({
       <div className="flex min-w-0 items-center gap-1">
         <input
           ref={inputRef}
-          className="h-8 min-w-0 flex-1 rounded-control border border-focus bg-surface-raised px-2.5 text-body font-medium text-primary outline-none ring-2 ring-focus/20"
+          className="h-8 min-w-0 flex-1 rounded-control border border-focus bg-surface-raised px-2.5 text-ui font-medium text-primary outline-none ring-2 ring-focus/20"
           aria-label={t('session_header.title_aria')}
           maxLength={120}
           value={draft}

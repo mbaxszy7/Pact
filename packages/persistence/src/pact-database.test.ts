@@ -162,7 +162,7 @@ describe('Pact database migrations', () => {
       .get('status')
     const appearance = upgraded
       .prepare(
-        'SELECT theme, window_material AS windowMaterial, material_opacity AS materialOpacity, revision FROM appearance_settings WHERE id = 1',
+        'SELECT theme, window_material AS windowMaterial, material_opacity AS materialOpacity, text_size AS textSize, conversation_width AS conversationWidth, revision FROM appearance_settings WHERE id = 1',
       )
       .get()
     upgraded.close()
@@ -201,6 +201,8 @@ describe('Pact database migrations', () => {
         expectedRevision: 0,
         theme: 'dark',
         materialOpacity: 92,
+        textSize: 'large',
+        conversationWidth: 'wide',
       }),
     ).toEqual({
       status: 'updated',
@@ -208,6 +210,8 @@ describe('Pact database migrations', () => {
         theme: 'dark',
         windowMaterial: 'system',
         materialOpacity: 92,
+        textSize: 'large',
+        conversationWidth: 'wide',
         revision: 1,
       },
     })

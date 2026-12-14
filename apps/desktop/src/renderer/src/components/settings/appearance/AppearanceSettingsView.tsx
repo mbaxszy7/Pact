@@ -2,8 +2,10 @@ import { Check, ChevronDown, Info, TriangleAlert } from 'lucide-react'
 import { useRef } from 'react'
 
 import type {
+  AppearanceConversationWidth,
   AppearanceEffectiveSettings,
   AppearanceSettings,
+  AppearanceTextSize,
   AppearanceTheme,
   AppInfo,
   SupportedLocalePreference,
@@ -16,6 +18,7 @@ import {
   UI_LANGUAGE_NATIVE_LABELS,
 } from '@pact/contracts'
 
+import { APPEARANCE_TEXT_SIZE_METRICS } from '../../../app/useAppearanceSettings'
 import { useI18n } from '../../../i18n/LocaleProvider'
 
 interface AppearanceSettingsViewProps {
@@ -26,6 +29,8 @@ interface AppearanceSettingsViewProps {
   loadError?: string | undefined
   saveError?: string | undefined
   onThemeChange: (theme: AppearanceTheme) => void
+  onTextSizeChange: (textSize: AppearanceTextSize) => void
+  onConversationWidthChange: (conversationWidth: AppearanceConversationWidth) => void
   onMaterialChange: (material: WindowMaterial) => void
   onMaterialOpacityPreview: (opacity: number) => void
   onMaterialOpacityCommit: (opacity: number) => void
@@ -125,6 +130,8 @@ export function AppearanceSettingsView({
   loadError,
   saveError,
   onThemeChange,
+  onTextSizeChange,
+  onConversationWidthChange,
   onMaterialChange,
   onMaterialOpacityPreview,
   onMaterialOpacityCommit,
@@ -146,6 +153,30 @@ export function AppearanceSettingsView({
     { value: 'system', label: t('appearance.theme.system') },
     { value: 'light', label: t('appearance.theme.light') },
     { value: 'dark', label: t('appearance.theme.dark') },
+  ]
+
+  const textSizeOptions: ReadonlyArray<{ value: AppearanceTextSize; label: string }> = [
+    { value: 'small', label: t('appearance.text_size.small') },
+    { value: 'default', label: t('appearance.text_size.default') },
+    { value: 'large', label: t('appearance.text_size.large') },
+    { value: 'xl', label: t('appearance.text_size.xl') },
+  ]
+
+  const conversationWidthOptions: ReadonlyArray<{
+    value: AppearanceConversationWidth
+    label: string
+    description: string
+  }> = [
+    {
+      value: 'standard',
+      label: t('appearance.width.standard'),
+      description: t('appearance.width.standard_desc'),
+    },
+    {
+      value: 'wide',
+      label: t('appearance.width.wide'),
+      description: t('appearance.width.wide_desc'),
+    },
   ]
 
   const materialOptions: ReadonlyArray<{
@@ -192,7 +223,13 @@ export function AppearanceSettingsView({
   const defaultValues =
     settings?.theme === 'system' &&
     settings.windowMaterial === 'system' &&
-    settings.materialOpacity === 85
+    settings.materialOpacity === 85 &&
+    settings.textSize === 'default' &&
+    settings.conversationWidth === 'standard'
+  const activeTextSizeMetrics = APPEARANCE_TEXT_SIZE_METRICS[settings?.textSize ?? 'default']
+  const activeWidthDesc =
+    conversationWidthOptions.find((option) => option.value === settings?.conversationWidth)
+      ?.description ?? t('appearance.width.standard_desc')
   const backgroundEffectActive = effective?.windowMaterial === 'translucent'
   const effectStrength = settings ? toEffectStrength(settings.materialOpacity) : 50
   const fallbackMessage =
@@ -367,7 +404,134 @@ export function AppearanceSettingsView({
               </div>
             </section>
 
-            {/* Card 3: Window Background + Transparency Strength */}
+            {/* Card 3: Text & Reading (Text size + Live preview + Conversation width) */}
+            <section
+              className="flex flex-col gap-4 rounded-card border border-border bg-surface-raised p-5"
+              aria-labelledby="appearance-text-size-heading"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-group">
+                <div className="min-w-0 flex-1">
+                  <h2
+                    id="appearance-text-size-heading"
+                    className="text-body font-medium tracking-[-0.01em] text-primary"
+                  >
+                    {t('appearance.text_size.heading')}
+                  </h2>
+                  <p className="mt-0.5 text-caption text-secondary tabular-nums">
+                    {t('appearance.text_size.summary', {
+                      prose: activeTextSizeMetrics.prose,
+                      code: activeTextSizeMetrics.code,
+                      ui: activeTextSizeMetrics.ui,
+                    })}
+                  </p>
+                </div>
+                <div
+                  className="inline-flex shrink-0 rounded-control border border-border-strong bg-surface-muted p-0.5"
+                  role="radiogroup"
+                  aria-labelledby="appearance-text-size-heading"
+                >
+                  {textSizeOptions.map((option) => {
+                    const selected = settings.textSize === option.value
+                    return (
+                      <label
+                        key={option.value}
+                        className={`cursor-pointer rounded-md px-3 py-1 text-caption font-medium transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-1 has-[:focus-visible]:outline-focus has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50 ${
+                          selected
+                            ? 'bg-surface-raised text-primary shadow-xs'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        <input
+                          className="sr-only"
+                          type="radio"
+                          name="appearance-text-size"
+                          value={option.value}
+                          aria-label={option.label}
+                          checked={selected}
+                          disabled={saving}
+                          onChange={() => onTextSizeChange(option.value)}
+                        />
+                        <span>{option.label}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div
+                aria-hidden="true"
+                className="flex flex-col gap-2 rounded-[10px] border border-border bg-surface px-4 py-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-caption font-medium text-secondary">
+                    <span className="size-1.5 rounded-pill bg-speaker-claude-foreground" />
+                    {t('appearance.text_size.preview_label')}
+                  </span>
+                  <span className="font-mono text-caption tabular-nums text-tertiary">
+                    {activeTextSizeMetrics.prose}px / {activeTextSizeMetrics.code}px
+                  </span>
+                </div>
+                <p className="text-body leading-[1.64] text-pretty text-primary dark:leading-[1.68]">
+                  {t('appearance.text_size.preview_prose_prefix')}
+                  <code className="rounded-[5px] border border-code-border bg-code-surface px-1.5 py-[0.1em] font-mono text-[0.88em] text-code-foreground">
+                    src/theme.ts
+                  </code>
+                  {t('appearance.text_size.preview_prose_middle')}
+                  <code className="rounded-[5px] border border-code-border bg-code-surface px-1.5 py-[0.1em] font-mono text-[0.88em] text-code-foreground">
+                    src/layout.css
+                  </code>
+                  {t('appearance.text_size.preview_prose_suffix')}
+                </p>
+                <pre className="m-0 overflow-x-auto rounded-control border border-code-border bg-code-block-surface px-3 py-2 font-mono text-code text-code-foreground">
+                  <code>git diff --stat &amp;&amp; pnpm test --run</code>
+                </pre>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-group border-t border-border pt-4">
+                <div className="min-w-0 flex-1">
+                  <h2
+                    id="appearance-width-heading"
+                    className="text-body font-medium tracking-[-0.01em] text-primary"
+                  >
+                    {t('appearance.width.heading')}
+                  </h2>
+                  <p className="mt-0.5 text-caption text-secondary">{activeWidthDesc}</p>
+                </div>
+                <div
+                  className="inline-flex shrink-0 rounded-control border border-border-strong bg-surface-muted p-0.5"
+                  role="radiogroup"
+                  aria-labelledby="appearance-width-heading"
+                >
+                  {conversationWidthOptions.map((option) => {
+                    const selected = settings.conversationWidth === option.value
+                    return (
+                      <label
+                        key={option.value}
+                        className={`cursor-pointer rounded-md px-3 py-1 text-caption font-medium transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-1 has-[:focus-visible]:outline-focus has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50 ${
+                          selected
+                            ? 'bg-surface-raised text-primary shadow-xs'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        <input
+                          className="sr-only"
+                          type="radio"
+                          name="appearance-conversation-width"
+                          value={option.value}
+                          aria-label={option.label}
+                          checked={selected}
+                          disabled={saving}
+                          onChange={() => onConversationWidthChange(option.value)}
+                        />
+                        <span>{option.label}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+            </section>
+
+            {/* Card 4: Window Background + Transparency Strength */}
             <section
               className="flex flex-col gap-4 rounded-card border border-border bg-surface-raised p-5"
               aria-labelledby="appearance-material-heading"

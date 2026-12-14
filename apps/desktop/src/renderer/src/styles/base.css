@@ -12,7 +12,9 @@
     background: var(--pact-canvas);
     color: var(--pact-text-primary);
     font-family: var(--pact-font-sans);
-    font-synthesis: none;
+    font-optical-sizing: auto;
+    font-synthesis: style;
+    -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     caret-color: var(--pact-focus);
   }
@@ -126,14 +128,18 @@
   .pact-plan-document h3 {
     margin-top: 1.75em;
     margin-bottom: 0.65em;
-    font-weight: 500;
-    line-height: 1.5;
+    font-weight: 600;
+    line-height: 1.4;
+    text-wrap: balance;
   }
   .pact-plan-document h1 {
-    font-size: 1.125rem;
+    font-size: var(--text-subtitle);
   }
   .pact-plan-document h2 {
-    font-size: 1rem;
+    font-size: var(--text-heading);
+  }
+  .pact-plan-document h3 {
+    font-size: var(--text-body);
   }
   .pact-plan-document li + li {
     margin-top: 0.75em;
@@ -655,7 +661,7 @@
     padding-inline: 1rem;
     color: var(--pact-text-inverse);
     cursor: pointer;
-    font-size: 0.875rem;
+    font-size: var(--text-ui);
     font-weight: 500;
     transition:
       opacity 140ms var(--ease-silk-out),

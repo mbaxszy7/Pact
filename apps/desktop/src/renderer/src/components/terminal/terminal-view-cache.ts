@@ -8,6 +8,8 @@ import {
   type TerminalSummary,
 } from '@pact/contracts'
 
+import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
+
 interface TerminalViewCallbacks {
   onInputReady?: (() => void) | undefined
   onInputError?: ((message: string | undefined) => void) | undefined
@@ -157,11 +159,19 @@ export function syncAllTerminalThemes(): void {
   const style = getComputedStyle(document.documentElement)
   const fontFamily =
     style.getPropertyValue('--pact-font-mono').trim() ||
-    "'JetBrains Mono Variable', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
+    "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
+  const { fontSize } = readActiveCodeFontMetrics()
 
   for (const view of views.values()) {
+    const fontSizeChanged = view.term.options.fontSize !== fontSize
     view.term.options.theme = theme
     view.term.options.fontFamily = fontFamily
+    if (fontSizeChanged) {
+      view.term.options.fontSize = fontSize
+      if (view.attached && view.hostElement.isConnected) {
+        fitAndResizeTerminalView(view.terminalId)
+      }
+    }
   }
 }
 
@@ -172,7 +182,7 @@ function ensureThemeWatcher(): void {
   })
   observer.observe(document.documentElement, {
     attributes: true,
-    attributeFilter: ['data-theme', 'data-material', 'style'],
+    attributeFilter: ['data-theme', 'data-material', 'data-text-size', 'style'],
   })
   const media = window.matchMedia?.('(prefers-color-scheme: dark)')
   media?.addEventListener?.('change', () => syncAllTerminalThemes())
@@ -747,7 +757,7 @@ async function createAndAttachView(
     const style = getComputedStyle(document.documentElement)
     const fontFamily =
       style.getPropertyValue('--pact-font-mono').trim() ||
-      "'JetBrains Mono Variable', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
+      "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
 
     const term = new XtermCtor({
       allowProposedApi: true,
@@ -757,7 +767,7 @@ async function createAndAttachView(
       cursorWidth: 2,
       cursorInactiveStyle: 'bar',
       fontFamily,
-      fontSize: 13,
+      fontSize: readActiveCodeFontMetrics().fontSize,
       lineHeight: 1.42,
       scrollback: 2000,
       cols: summary.cols,

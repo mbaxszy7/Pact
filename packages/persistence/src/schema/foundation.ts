@@ -11,6 +11,12 @@ export const appearanceSettings = sqliteTable('appearance_settings', {
   theme: text('theme', { enum: ['system', 'light', 'dark'] }).notNull(),
   windowMaterial: text('window_material', { enum: ['system', 'solid', 'translucent'] }).notNull(),
   materialOpacity: integer('material_opacity').notNull(),
+  textSize: text('text_size', { enum: ['small', 'default', 'large', 'xl'] })
+    .notNull()
+    .default('default'),
+  conversationWidth: text('conversation_width', { enum: ['standard', 'wide'] })
+    .notNull()
+    .default('standard'),
   revision: integer('revision').notNull(),
   updatedAt: text('updated_at').notNull(),
 })

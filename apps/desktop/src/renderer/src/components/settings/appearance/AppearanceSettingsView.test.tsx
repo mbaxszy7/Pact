@@ -4,8 +4,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
+  AppearanceConversationWidth,
   AppearanceEffectiveSettings,
   AppearanceSettings,
+  AppearanceTextSize,
   DesktopBridge,
 } from '@pact/contracts'
 
@@ -23,6 +25,8 @@ const settings: AppearanceSettings = {
   theme: 'dark',
   windowMaterial: 'translucent',
   materialOpacity: 85,
+  textSize: 'default',
+  conversationWidth: 'standard',
   revision: 1,
 }
 
@@ -36,8 +40,11 @@ function renderSettings(
   options: {
     settings?: AppearanceSettings
     effective?: AppearanceEffectiveSettings
+    onTextSizeChange?: (textSize: AppearanceTextSize) => void
+    onConversationWidthChange?: (width: AppearanceConversationWidth) => void
     onPreview?: (opacity: number) => void
     onCommit?: (opacity: number) => void
+    onReset?: () => void
     platform?: 'win32' | 'darwin'
   } = {},
 ): void {
@@ -48,10 +55,12 @@ function renderSettings(
       loading={false}
       saving={false}
       onThemeChange={() => undefined}
+      onTextSizeChange={options.onTextSizeChange ?? (() => undefined)}
+      onConversationWidthChange={options.onConversationWidthChange ?? (() => undefined)}
       onMaterialChange={() => undefined}
       onMaterialOpacityPreview={options.onPreview ?? (() => undefined)}
       onMaterialOpacityCommit={options.onCommit ?? (() => undefined)}
-      onReset={() => undefined}
+      onReset={options.onReset ?? (() => undefined)}
       onRetry={() => undefined}
       platform={options.platform ?? 'darwin'}
     />,
@@ -156,6 +165,8 @@ describe('Appearance transparency control', () => {
           loading={false}
           saving={false}
           onThemeChange={() => undefined}
+          onTextSizeChange={() => undefined}
+          onConversationWidthChange={() => undefined}
           onMaterialChange={() => undefined}
           onMaterialOpacityPreview={() => undefined}
           onMaterialOpacityCommit={() => undefined}
@@ -179,5 +190,34 @@ describe('Appearance transparency control', () => {
     fireEvent.click(screen.getByRole('button', { name: '恢复默认' }))
     expect(onReset).toHaveBeenCalledOnce()
     expect(updateLocaleSettings).toHaveBeenCalledOnce()
+  })
+
+  it('switches text size and conversation width immediately and enables Restore defaults for reading overrides', () => {
+    const onTextSizeChange = vi.fn<(textSize: AppearanceTextSize) => void>()
+    const onConversationWidthChange = vi.fn<(width: AppearanceConversationWidth) => void>()
+    renderSettings({
+      settings: {
+        theme: 'system',
+        windowMaterial: 'system',
+        materialOpacity: 85,
+        textSize: 'large',
+        conversationWidth: 'standard',
+        revision: 2,
+      },
+      onTextSizeChange,
+      onConversationWidthChange,
+    })
+
+    expect(screen.getByText('Prose 16px · Code & terminal 14px · UI 14px')).toBeTruthy()
+    expect(screen.getByRole<HTMLInputElement>('radio', { name: 'Large' }).checked).toBe(true)
+    expect(
+      screen.getByRole<HTMLButtonElement>('button', { name: 'Restore defaults' }).disabled,
+    ).toBe(false)
+
+    fireEvent.click(screen.getByRole('radio', { name: 'XL' }))
+    expect(onTextSizeChange).toHaveBeenCalledExactlyOnceWith('xl')
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Wide' }))
+    expect(onConversationWidthChange).toHaveBeenCalledExactlyOnceWith('wide')
   })
 })

@@ -308,7 +308,14 @@ describe('Utility startup readiness and quit delivery', () => {
       requestId: postedRequest(child).requestId,
       result: {
         ok: true,
-        value: { theme: 'dark', windowMaterial: 'translucent', materialOpacity: 97, revision: 4 },
+        value: {
+          theme: 'dark',
+          windowMaterial: 'translucent',
+          materialOpacity: 97,
+          textSize: 'default',
+          conversationWidth: 'standard',
+          revision: 4,
+        },
       },
     })
     await expect(loaded).resolves.toMatchObject({
@@ -488,7 +495,14 @@ describe('Utility transport logical IPC observation', () => {
         requestId: postedRequest(child).requestId,
         result: {
           ok: true,
-          value: { theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 },
+          value: {
+            theme: 'system',
+            windowMaterial: 'system',
+            materialOpacity: 85,
+            textSize: 'default',
+            conversationWidth: 'standard',
+            revision: 0,
+          },
         },
       }
       child.emit('message', structuredClone(response))
@@ -533,7 +547,14 @@ describe('Utility transport logical IPC observation', () => {
         requestId: postedRequest(child).requestId,
         result: {
           ok: true,
-          value: { theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 },
+          value: {
+            theme: 'system',
+            windowMaterial: 'system',
+            materialOpacity: 85,
+            textSize: 'default',
+            conversationWidth: 'standard',
+            revision: 0,
+          },
         },
         extra: new Date(0),
       }
@@ -919,7 +940,14 @@ describe('UtilityProcessClient', () => {
       requestId: healthRequest.requestId,
       result: {
         ok: true,
-        value: { theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 },
+        value: {
+          theme: 'system',
+          windowMaterial: 'system',
+          materialOpacity: 85,
+          textSize: 'default',
+          conversationWidth: 'standard',
+          revision: 0,
+        },
       },
     })
     child.emit('message', {
@@ -927,7 +955,14 @@ describe('UtilityProcessClient', () => {
       requestId: appearanceRequest.requestId,
       result: {
         ok: true,
-        value: { theme: 'dark', windowMaterial: 'solid', materialOpacity: 85, revision: 1 },
+        value: {
+          theme: 'dark',
+          windowMaterial: 'solid',
+          materialOpacity: 85,
+          textSize: 'default',
+          conversationWidth: 'standard',
+          revision: 1,
+        },
       },
     })
     child.emit('message', {
