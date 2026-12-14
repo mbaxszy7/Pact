@@ -187,6 +187,8 @@ export class RoleDelegationCoordinator {
       settlePreLaunchFailure: (input) => this.settlePreLaunchFailure(input),
       tryRevertUnstartedResumeLeadRun: (input) => this.tryRevertUnstartedResumeLeadRun(input),
       waitForResumeRetryDelay: (sessionId) => this.waitForResumeRetryDelay(sessionId),
+      cancelSiblingPreparation: (sessionId, delegationId) =>
+        this.prepSlots.abortDelegation(sessionId, delegationId, DELEGATION_USER_STOP_REASON),
       withPrepSlot: (sessionId, timeoutMs, slotOptions, work) =>
         this.withPrepSlot(sessionId, timeoutMs, slotOptions, work),
     })
@@ -1915,32 +1917,30 @@ export class RoleDelegationCoordinator {
             expectedSpecialistRunId: freshRun.id,
             ...repoEvidenceFields,
           })
+          if (settled.updated)
+            this.execution.failUnstartedFanoutSiblingsForSandboxPolicy(delegation, freshRun)
           if (settled.autoPaused) {
             await this.handleAutoPausedSettlement(delegation)
             return true
           }
         }
       }
-
       const afterBookkeeping = this.core.conversations.getRoleDelegation(delegation.id)
       if (!afterBookkeeping) return false
-      if (afterBookkeeping.fanoutBatchId) {
+      if (afterBookkeeping.fanoutBatchId)
         return await this.advanceFanoutBatchAfterSettlement(
           afterBookkeeping.sessionId,
           afterBookkeeping.fanoutBatchId,
         )
-      }
-      if (afterBookkeeping.resumeClaimedAt !== null || afterBookkeeping.status === 'cancelled') {
+      if (afterBookkeeping.resumeClaimedAt !== null || afterBookkeeping.status === 'cancelled')
         return false
-      }
       if (ownRunBackgroundPending) return false
       if (otherOrUncertainBackgroundBlocked) {
-        const unconfirmed = freshRun.nativeEffectsState === 'unknown'
-        this.recordResumeFailureAndPause(
-          afterBookkeeping,
-          unconfirmed ? 'background_work_unconfirmed' : 'background_work_active',
-          unconfirmed ? 'background_work_unconfirmed' : 'background_work_active',
-        )
+        const reason =
+          freshRun.nativeEffectsState === 'unknown'
+            ? 'background_work_unconfirmed'
+            : 'background_work_active'
+        this.recordResumeFailureAndPause(afterBookkeeping, reason, reason)
         return true
       }
       return await this.resumeLeadAfterDelegation(afterBookkeeping.id)

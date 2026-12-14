@@ -196,9 +196,17 @@ test('active foreground turn queues a follow-up durably, while active background
       timeout: 30_000,
     })
 
-    // Background indicator & independent Stop background button appear while Composer remains enabled.
+    // Background indicator, Sidebar spinner, SessionHeader Working pill, and independent Stop background appear while Composer remains enabled.
     await expect(page.getByText('Working in background', { exact: true })).toBeVisible({
       timeout: 15_000,
+    })
+    const bgSessionRow = page.locator(`[data-session-menu="${bgSessionId}"]`)
+    await page.mouse.move(700, 300)
+    await expect(bgSessionRow.locator('.animate-spin').first()).toBeVisible({ timeout: 10_000 })
+    await expect(
+      page.locator('header, [data-session-header]').getByText('Working').first(),
+    ).toBeVisible({
+      timeout: 10_000,
     })
     const stopBgBtn = page.getByRole('button', { name: 'Stop background', exact: true })
     await expect(stopBgBtn).toBeVisible()
@@ -215,6 +223,13 @@ test('active foreground turn queues a follow-up durably, while active background
     await expect(stopBgBtn).toBeVisible()
     await stopBgBtn.click()
     await expect(stopBgBtn).toHaveCount(0, { timeout: 20_000 })
+    await expect(page.locator('header, [data-session-header]').getByText('Working')).toHaveCount(
+      0,
+      {
+        timeout: 10_000,
+      },
+    )
+    await expect(bgSessionRow.locator('.animate-spin')).toHaveCount(0, { timeout: 10_000 })
     await expect(page.getByRole('region', { name: 'Background work', exact: true })).toHaveCount(
       0,
       {

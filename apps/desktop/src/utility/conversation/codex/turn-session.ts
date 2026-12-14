@@ -10,8 +10,8 @@ import type {
 import { canonicalToolKey, resolveReadOnlyModeFlags, type AgentRunInput } from '@pact/agent-runtime'
 import {
   awaitWithinStopBudget,
+  createRunStopAbortReason,
   readRunStopAbortReason,
-  remainingStopBudgetMs,
   RunLifecycleKernel,
   sanitizeNativeTerminalFailure,
   validateSourceGrant,
@@ -91,6 +91,7 @@ import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
   CodexReasoningSummaryTracker,
+  WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
   acceptsCodexReroute,
   buildCodexRecoveryConfiguration,
   buildCodexRecoverySettings,
@@ -100,6 +101,7 @@ import {
   cleanTitle,
   confirmPermissionMode,
   describeTool,
+  isWindowsCodexSandboxPolicyError,
   observeThreadTitle,
   permissionReadback,
   reasoningSummary,
@@ -231,6 +233,16 @@ export class CodexTurnSession {
     let lastProgressStepsJson: string | undefined
     let peerReceipt: string | undefined
     let retryNotifications = 0
+    let successfulCommands = 0
+    let sandboxPolicyBlockedCommands = 0
+    let lastSandboxPolicyCommandId: string | undefined
+    const seenSandboxPolicyCommandIds = new Set<string>()
+    let sandboxPolicyAbortTriggered = false
+    const sandboxPolicyAbortController = new AbortController()
+    const foregroundNotificationSignal = AbortSignal.any([
+      signal,
+      sandboxPolicyAbortController.signal,
+    ])
     let foreignErrorNotifications = 0
     const background: NativeBackground = {
       input,
@@ -288,9 +300,9 @@ export class CodexTurnSession {
     const foregroundScope = new TurnResourceScope()
     const releaseScope = new TurnResourceScope()
     signal.addEventListener('abort', freezeForegroundCommands, { once: true })
-    foregroundScope.add('codex_abort_listener', () =>
-      signal.removeEventListener('abort', freezeForegroundCommands),
-    )
+    foregroundScope.add('codex_abort_listener', () => {
+      signal.removeEventListener('abort', freezeForegroundCommands)
+    })
     let provisionalThreadId: string | undefined
     let threadStartupDispatched = false
     let threadStartupCompleted = false
@@ -1362,7 +1374,7 @@ export class CodexTurnSession {
         finishForegroundNotification()
         // The Adapter consumes only provider notifications; RPC responses are routed independently.
         // oxlint-disable-next-line no-await-in-loop
-        const message = await connection.nextNotification(undefined, signal)
+        const message = await connection.nextNotification(undefined, foregroundNotificationSignal)
         lastForegroundMessage = message
         const method = Reflect.get(message, 'method')
         const params = Reflect.get(message, 'params')
@@ -1712,6 +1724,51 @@ export class CodexTurnSession {
                   : 'completed',
               }
             }
+            if (Reflect.get(item, 'type') === 'commandExecution') {
+              if (!toolFailed(item)) {
+                successfulCommands += 1
+                sandboxPolicyBlockedCommands = 0
+                lastSandboxPolicyCommandId = undefined
+              } else if (
+                effectiveReadOnly &&
+                successfulCommands === 0 &&
+                !background.rootTerminal &&
+                !background.stopRequested &&
+                !signal.aborted &&
+                !sandboxPolicyAbortTriggered
+              ) {
+                if (isWindowsCodexSandboxPolicyError(item)) {
+                  const rawId = Reflect.get(item, 'id')
+                  const cmdId = typeof rawId === 'string' && rawId.length > 0 ? rawId : undefined
+                  if (
+                    cmdId &&
+                    cmdId !== lastSandboxPolicyCommandId &&
+                    !seenSandboxPolicyCommandIds.has(cmdId) &&
+                    seenSandboxPolicyCommandIds.size < 8
+                  ) {
+                    lastSandboxPolicyCommandId = cmdId
+                    seenSandboxPolicyCommandIds.add(cmdId)
+                    sandboxPolicyBlockedCommands += 1
+                  }
+                  if (sandboxPolicyBlockedCommands >= 2) {
+                    sandboxPolicyAbortTriggered = true
+                    background.stopRequested = true
+                    if (!stoppedCommands) {
+                      stoppedCommands = background.rootTerminal
+                        ? new Map()
+                        : background.foregroundCommands
+                      background.foregroundCommands = new Map()
+                      background.foregroundCommandBytes = 0
+                    }
+                    background.cancellationPending = true
+                    sandboxPolicyAbortController.abort()
+                  }
+                } else {
+                  sandboxPolicyBlockedCommands = 0
+                  lastSandboxPolicyCommandId = undefined
+                }
+              }
+            }
           }
         } else if (method === 'turn/completed') {
           const completedTurn = Reflect.get(params, 'turn')
@@ -1721,6 +1778,13 @@ export class CodexTurnSession {
           if (!['completed', 'failed', 'interrupted'].includes(String(status))) continue
           delivery.phase = 'terminal'
           if (projectionFailure) throw projectionFailure
+          if (sandboxPolicyAbortTriggered && status !== 'completed') {
+            throw new AgentExecutionError(
+              'runtime_incompatible',
+              WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+              false,
+            )
+          }
           if (status === 'failed') {
             const error = Reflect.get(completedTurn, 'error')
             throw classifyCodexRpcError(error, 'Codex Run failed.')
@@ -1865,9 +1929,121 @@ export class CodexTurnSession {
       }
       const stopAbort = readRunStopAbortReason(signal)
       const isUserStopCancelError = isUserStopCancellationError(error, signal)
+      const drainBoundedRootStop = async (
+        deadlineAt: number,
+        exitEarlyOnRefusedInterrupt: boolean,
+      ): Promise<boolean> => {
+        if (!connection?.isOpen || background.closed || this.runtime.disposed) return false
+        const remainingMs = (): number => Math.max(0, Math.ceil(deadlineAt - performance.now()))
+        handoffForegroundStream()
+        const interruptTask = observer.maybeInterruptRoot(stoppedCommands, false, true, deadlineAt)
+        let interruptRefused = false
+        if (exitEarlyOnRefusedInterrupt && interruptTask) {
+          void (async () => {
+            const confirmed = await interruptTask
+            if (!confirmed && !background.rootTerminal) {
+              interruptRefused = true
+              wakeStopWaiter?.()
+            }
+          })()
+        }
+        const waitUntil = async (
+          predicate: () => boolean,
+          remainingMsFn: () => number,
+        ): Promise<void> => {
+          while (!predicate()) {
+            const left = remainingMsFn()
+            if (left <= 0) return
+            // oxlint-disable-next-line no-await-in-loop -- Event-driven wait bounded by monotonic stop deadline.
+            await new Promise<void>((resolve) => {
+              const done = (): void => {
+                clearTimeout(timer)
+                background.observation.signal.removeEventListener('abort', done)
+                if (wakeStopWaiter === done) wakeStopWaiter = undefined
+                resolve()
+              }
+              const timer = setTimeout(done, left)
+              wakeStopWaiter = done
+              background.observation.signal.addEventListener('abort', done, { once: true })
+              if (predicate()) done()
+            })
+          }
+        }
+        const stopTerminalReady = (): boolean =>
+          !connection?.isOpen ||
+          this.runtime.disposed ||
+          background.closed ||
+          background.rootNotStarted ||
+          (background.rootTerminal && !observer.hasRootOperations() && !background.early.length)
+        await waitUntil(
+          () =>
+            stopTerminalReady() ||
+            (exitEarlyOnRefusedInterrupt && interruptRefused) ||
+            (background.rootTerminal &&
+              !background.early.length &&
+              observer.hasStillOpenStoppedCommands()),
+          remainingMs,
+        )
+        const activeInterrupt = observer.getRootInterruptState().promise
+        if (activeInterrupt) {
+          await awaitWithinStopBudget(
+            activeInterrupt,
+            createRunStopAbortReason('user_stop', deadlineAt),
+          )
+        }
+        if (
+          background.rootTerminal &&
+          observer.hasStillOpenStoppedCommands() &&
+          connection.isOpen &&
+          !background.closed
+        ) {
+          const c2GraceEnd = performance.now() + Math.min(remainingMs(), 250)
+          await waitUntil(stopTerminalReady, () =>
+            Math.max(0, Math.ceil(c2GraceEnd - performance.now())),
+          )
+          observer.clearConfirmedStoppedRootCommands()
+        }
+        if (!stopTerminalReady() && !interruptRefused && remainingMs() > 0) {
+          await waitUntil(stopTerminalReady, remainingMs)
+        }
+        return stopTerminalReady()
+      }
       if (
-        stopAbort?.reason === 'user_stop' &&
-        isUserStopCancelError &&
+        sandboxPolicyAbortTriggered &&
+        sandboxPolicyAbortController.signal.aborted &&
+        !signal.aborted &&
+        !inputWithheldError &&
+        !projectionFailure
+      ) {
+        await drainBoundedRootStop(performance.now() + 2_500, true)
+        if (signal.aborted && readRunStopAbortReason(signal)?.reason === 'user_stop') {
+          // Concurrent User Stop arrived during policy drain; continue into User Stop handling.
+        } else if (background.rootTerminal) {
+          if (observer.getRootTerminalOutcome() === 'completed') {
+            return
+          }
+          throw new AgentExecutionError(
+            'runtime_incompatible',
+            WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+            false,
+          )
+        } else {
+          observer.reportUnknown(
+            'Codex read-only sandbox abort could not be confirmed. Native observation remains active.',
+            'unlisted',
+            'awaiting_terminal',
+          )
+          throw new AgentExecutionError(
+            'unknown_delivery',
+            'Codex read-only sandbox abort could not be confirmed. Native observation remains active.',
+            false,
+          )
+        }
+      }
+      const effectiveStopAbort = readRunStopAbortReason(signal) ?? stopAbort
+      if (
+        effectiveStopAbort?.reason === 'user_stop' &&
+        (isUserStopCancelError || sandboxPolicyAbortTriggered) &&
         !inputWithheldError &&
         !projectionFailure
       ) {
@@ -1878,69 +2054,10 @@ export class CodexTurnSession {
           return
         }
         if (connection?.isOpen && !background.closed && !this.runtime.disposed) {
-          // Hand off queued notifications and observed steer receipts BEFORE awaiting physical root Stop drain.
-          handoffForegroundStream()
-          void observer.maybeInterruptRoot(stoppedCommands, false, true, stopAbort?.deadlineAt)
-          const waitUntil = async (
-            predicate: () => boolean,
-            remainingMsFn: () => number,
-          ): Promise<void> => {
-            while (!predicate()) {
-              const remainingMs = remainingMsFn()
-              if (remainingMs <= 0) return
-              // oxlint-disable-next-line no-await-in-loop -- Event-driven wait bounded by monotonic user Stop deadline.
-              await new Promise<void>((resolve) => {
-                const done = (): void => {
-                  clearTimeout(timer)
-                  background.observation.signal.removeEventListener('abort', done)
-                  if (wakeStopWaiter === done) wakeStopWaiter = undefined
-                  resolve()
-                }
-                const timer = setTimeout(done, remainingMs)
-                wakeStopWaiter = done
-                background.observation.signal.addEventListener('abort', done, { once: true })
-                if (predicate()) done()
-              })
-            }
-          }
-          const stopTerminalReady = (): boolean =>
-            !connection?.isOpen ||
-            this.runtime.disposed ||
-            background.closed ||
-            background.rootNotStarted ||
-            (background.rootTerminal && !observer.hasRootOperations() && !background.early.length)
-          // Wait up to the 10s monotonic deadline for rootTerminal + root operations drain.
-          // If rootTerminal arrives while only confirmed-stopped root commands remain open (C2),
-          // allow a short 250ms grace window for late item/completed before closing only those commands.
-          await waitUntil(
-            () =>
-              stopTerminalReady() ||
-              (background.rootTerminal &&
-                !background.early.length &&
-                observer.hasStillOpenStoppedCommands()),
-            () => remainingStopBudgetMs(stopAbort),
+          const terminalReady = await drainBoundedRootStop(
+            effectiveStopAbort.deadlineAt ?? performance.now() + 10_000,
+            false,
           )
-          const activeInterrupt = observer.getRootInterruptState().promise
-          if (activeInterrupt) {
-            await awaitWithinStopBudget(activeInterrupt, stopAbort)
-          }
-          if (
-            background.rootTerminal &&
-            observer.hasStillOpenStoppedCommands() &&
-            connection.isOpen &&
-            !background.closed
-          ) {
-            const c2GraceEnd = performance.now() + Math.min(remainingStopBudgetMs(stopAbort), 250)
-            await waitUntil(stopTerminalReady, () =>
-              Math.max(0, Math.ceil(c2GraceEnd - performance.now())),
-            )
-            observer.clearConfirmedStoppedRootCommands()
-          }
-          // Re-check ALL root operations (including unconfirmed commands, fileChange, MCP)
-          // and recordings within the same single monotonic deadline before settling.
-          if (!stopTerminalReady() && remainingStopBudgetMs(stopAbort) > 0) {
-            await waitUntil(stopTerminalReady, () => remainingStopBudgetMs(stopAbort))
-          }
           if (lateStartupRejection) {
             throw lateStartupRejection
           }
@@ -1957,14 +2074,12 @@ export class CodexTurnSession {
               'Codex interruption could not be confirmed before the Stop deadline.',
             )
           }
-          if (
-            stopTerminalReady() &&
-            connection.isOpen &&
-            !background.closed &&
-            !this.runtime.disposed
-          ) {
+          if (terminalReady && connection.isOpen && !background.closed && !this.runtime.disposed) {
             return
           }
+        }
+        if (sandboxPolicyAbortTriggered && signal.aborted) {
+          throw new AgentExecutionError('user_stopped', 'Stopped by the user.', false)
         }
       }
       if (!background.rootTerminal && !background.rootNotStarted && threadId)

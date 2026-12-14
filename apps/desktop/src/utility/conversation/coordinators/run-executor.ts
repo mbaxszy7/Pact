@@ -2317,6 +2317,7 @@ export class RunExecutor {
                   archiver.outputFailure ?? failure,
                 ),
         )
+        this.core.gate.recordSettledBatchSandboxFailure(run.id)
         const completedReceipt = archiver.completedNativeReceipt
         if (completedReceipt && !execution.cancelledByUser) {
           this.reconcileOwnedCompletedCollaboration(run.id, completedReceipt)
@@ -2335,6 +2336,7 @@ export class RunExecutor {
         this.core.publish(
           this.core.conversations.failRun(run.id, failure.kind, failure.message, false),
         )
+        this.core.gate.recordSettledBatchSandboxFailure(run.id)
         const provenUnsentWithheld =
           error instanceof NativeInputWithheldError &&
           (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&

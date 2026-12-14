@@ -303,6 +303,7 @@ async function bootstrap(
     () => conversation?.nativeMetadataChanged(),
     resolveSessionWorkspaceRoot,
     sessionWorktrees,
+    (sessionId) => conversation?.liveBackgroundAgentForSession(sessionId),
   )
   const images = new ConversationImages(
     openedDatabase.conversationRepository,

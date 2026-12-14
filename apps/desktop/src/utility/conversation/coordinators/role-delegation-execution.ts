@@ -13,6 +13,7 @@ import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import { WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE } from '../codex/types'
 import {
   MAX_AGENT_OPERATIONS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
@@ -168,6 +169,7 @@ export interface RoleDelegationExecutionHost {
     readonly reason: string
     readonly requireTerminal?: boolean | undefined
   }): boolean
+  cancelSiblingPreparation(sessionId: string, delegationId: string): void
   waitForResumeRetryDelay(sessionId: string): Promise<boolean>
   withPrepSlot<T>(
     sessionId: string,
@@ -426,6 +428,7 @@ export class RoleDelegationExecution {
                 ? ('superseded' as const)
                 : ('cli_switched' as const)
             }
+
             const preallocatedRunId = randomUUID()
             const adapterKey = runAdapterKey(
               freshDelegation.sessionId,
@@ -970,6 +973,21 @@ export class RoleDelegationExecution {
               ? { mode: 'auto' as const, isGitRepo: finalIsGitRepo }
               : { mode: 'user_approved' as const, isGitRepo: finalIsGitRepo }
 
+          if (latest.capability === 'read_only' && latest.fanoutBatchId) {
+            const batchSandboxError = this.host.core.gate.batchSandboxPolicyFailure(
+              latest.sessionId,
+              latest.fanoutBatchId,
+              latest.targetAgentId,
+            )
+            if (batchSandboxError) {
+              return {
+                kind: 'dispatch_error' as const,
+                delegation: latest,
+                reason: batchSandboxError,
+              }
+            }
+          }
+
           const preallocatedRunId = randomUUID()
           const adapterKey = runAdapterKey(
             latest.sessionId,
@@ -1220,6 +1238,51 @@ export class RoleDelegationExecution {
       }
     }
     return 'clear'
+  }
+
+  failUnstartedFanoutSiblingsForSandboxPolicy(
+    delegation: {
+      readonly id: string
+      readonly sessionId: string
+      readonly fanoutBatchId?: string | null | undefined
+      readonly targetAgentId: RuntimeAgentId
+    },
+    run: Pick<AgentRun, 'failureKind' | 'failureMessage'>,
+  ): void {
+    if (
+      !this.host.core.gate.recordBatchSandboxPolicyFailure(
+        delegation.sessionId,
+        delegation.fanoutBatchId,
+        delegation.targetAgentId,
+        run.failureKind,
+        run.failureMessage,
+      )
+    ) {
+      return
+    }
+    const siblings = this.host.core.conversations.listDelegationsForFanoutBatch(
+      delegation.sessionId,
+      delegation.fanoutBatchId!,
+    )
+    for (const sibling of siblings) {
+      if (
+        sibling.id === delegation.id ||
+        sibling.targetAgentId !== delegation.targetAgentId ||
+        sibling.capability !== 'read_only' ||
+        (sibling.status !== 'queued_on_turn' &&
+          sibling.status !== 'approved' &&
+          sibling.status !== 'awaiting_approval')
+      ) {
+        continue
+      }
+      this.host.cancelSiblingPreparation(delegation.sessionId, sibling.id)
+      const settled = this.host.core.conversations.settleDelegatedSpecialistRun({
+        delegationId: sibling.id,
+        status: 'failed',
+        declineReason: WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+      })
+      if (settled.patch && !this.host.core.disposed) this.host.core.publish(settled.patch)
+    }
   }
 
   async resumeLeadAfterDelegation(

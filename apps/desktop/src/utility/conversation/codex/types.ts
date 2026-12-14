@@ -391,8 +391,8 @@ export const CODEX_FEATURE_PROBE_RETRY_DELAY_MS = 250
 export const CODEX_FEATURE_PROBE_CACHE_TTL_MS = 10 * 60 * 1000
 export const CODEX_FEATURE_PROBE_CACHE_MAX_ENTRIES = 16
 export const CODEX_FEATURE_PROBE_EXIT_MS = 1_000
-export const CODEX_FEATURE_PROBE_BYTES = 64 * 1024
-const CODEX_FEATURE_PROBE_LINES = 256
+export const CODEX_FEATURE_PROBE_BYTES = 256 * 1024
+const CODEX_FEATURE_PROBE_LINES = 2048
 export const CODEX_STOP_TIMEOUT_MS = 5_000
 export const CODEX_STOP_COMMANDS = 64
 export const CODEX_STOP_IDENTITY_BYTES = 64 * 1024
@@ -408,6 +408,35 @@ export function codexCapabilityError(message: string): AgentExecutionError {
 
 export function codexCapabilityTimeoutError(message: string): AgentExecutionError {
   return new AgentExecutionError('transient_transport', message, true)
+}
+
+export const WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE =
+  'Windows blocked Codex read-only sandbox (error 1260). Set [windows] sandbox = "unelevated" in ~/.codex/config.toml or use Claude/Agy.'
+
+const WINDOWS_CODEX_SANDBOX_POLICY_RE =
+  /CreateProcessWithLogonW[\s\S]{0,120}(?:\b1260\b|blocked by group policy)|codex-command-runner[^\r\n]{0,120}\b1260\b/iu
+
+export function isWindowsCodexSandboxPolicyMessage(message: string | undefined): boolean {
+  return Boolean(
+    message &&
+    (message.startsWith(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE) ||
+      WINDOWS_CODEX_SANDBOX_POLICY_RE.test(message)),
+  )
+}
+
+export function isWindowsCodexSandboxPolicyError(item: object): boolean {
+  if (Reflect.get(item, 'type') !== 'commandExecution' || !toolFailed(item)) return false
+  const rawError = Reflect.get(item, 'error')
+  const candidates = [
+    Reflect.get(item, 'aggregatedOutput'),
+    Reflect.get(item, 'output'),
+    Reflect.get(item, 'stderr'),
+    rawError,
+    rawError && typeof rawError === 'object' ? Reflect.get(rawError, 'message') : undefined,
+  ]
+  return candidates.some(
+    (value) => typeof value === 'string' && WINDOWS_CODEX_SANDBOX_POLICY_RE.test(value),
+  )
 }
 
 export interface CodexRunConfiguration {

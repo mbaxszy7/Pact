@@ -93,6 +93,13 @@ function readHexColorVar(style: CSSStyleDeclaration, name: string, fallback: str
   return /^#[\da-f]{6}$/i.test(raw) ? raw : fallback
 }
 
+export const XTERM_LIGHT_MIN_CONTRAST = 4.5
+export const XTERM_DARK_MIN_CONTRAST = 3
+
+export function readComputedXtermMinimumContrastRatio(): number {
+  return isDarkThemeActive() ? XTERM_DARK_MIN_CONTRAST : XTERM_LIGHT_MIN_CONTRAST
+}
+
 export function readComputedXtermTheme(): ITheme {
   const style = getComputedStyle(document.documentElement)
   const dark = isDarkThemeActive()
@@ -133,6 +140,7 @@ export function readComputedXtermTheme(): ITheme {
     cursor: '#2c3a4b',
     cursorAccent: '#f3f7fb',
     selectionBackground: 'rgba(0, 105, 224, 0.22)',
+    selectionForeground: foreground,
     selectionInactiveBackground: 'rgba(15, 23, 42, 0.11)',
     black: '#1e293b',
     red: '#b42318',
@@ -141,7 +149,9 @@ export function readComputedXtermTheme(): ITheme {
     blue: '#0069e0',
     magenta: '#7c3aed',
     cyan: '#0e7490',
-    white: '#e2e8f0',
+    // PowerShell PSReadLine and CLI syntax highlighters emit ANSI white / brightWhite for
+    // types, members, and punctuation; keep both high-contrast on the light canvas.
+    white: '#475569',
     brightBlack: '#64748b',
     brightRed: '#d92d20',
     brightGreen: '#16883f',
@@ -149,13 +159,14 @@ export function readComputedXtermTheme(): ITheme {
     brightBlue: '#1d4ed8',
     brightMagenta: '#9333ea',
     brightCyan: '#0891b2',
-    brightWhite: '#ffffff',
+    brightWhite: '#1e293b',
   }
 }
 
 export function syncAllTerminalThemes(): void {
   if (views.size === 0) return
   const theme = readComputedXtermTheme()
+  const minimumContrastRatio = readComputedXtermMinimumContrastRatio()
   const style = getComputedStyle(document.documentElement)
   const fontFamily =
     style.getPropertyValue('--pact-font-mono').trim() ||
@@ -165,6 +176,7 @@ export function syncAllTerminalThemes(): void {
   for (const view of views.values()) {
     const fontSizeChanged = view.term.options.fontSize !== fontSize
     view.term.options.theme = theme
+    view.term.options.minimumContrastRatio = minimumContrastRatio
     view.term.options.fontFamily = fontFamily
     if (fontSizeChanged) {
       view.term.options.fontSize = fontSize
@@ -772,6 +784,7 @@ async function createAndAttachView(
       scrollback: 2000,
       cols: summary.cols,
       rows: summary.rows,
+      minimumContrastRatio: readComputedXtermMinimumContrastRatio(),
       theme: readComputedXtermTheme(),
     })
     const fitAddon = new FitAddonCtor()

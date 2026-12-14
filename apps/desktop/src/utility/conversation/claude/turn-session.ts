@@ -41,7 +41,9 @@ import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-wor
 import { TurnResourceScope } from '../turn-resource-scope'
 import {
   acquireClaudeLiveSession,
+  awaitDrainOrAbort,
   ClaudeLiveSession,
+  waitForDrainFrameOrWake,
   wrapClaudeLiveSessionHooks,
   type ClaudeBackgroundHandoff,
   type ClaudeLiveSessionOwner,
@@ -118,6 +120,7 @@ export class ClaudeTurnSession {
   private readonly resolvedSessionId: string
   private readonly policy: ClaudeTurnPolicy
   private liveSession: ClaudeLiveSession | undefined
+  private chromeProcessEnv: NodeJS.ProcessEnv | undefined
   private sdkHooksCache: Partial<Record<HookEvent, HookCallbackMatcher[]>> | undefined
   private readonly sourceReader: NonNullable<
     NonNullable<AgentRunInput['host']>['workflow']
@@ -144,6 +147,7 @@ export class ClaudeTurnSession {
   private drainTask: Promise<void> | undefined
   private parkIdleRequested = false
   private handoffRequested = false
+  private handoffCallerSignal: AbortSignal | undefined
   private handoffResult: ClaudeBackgroundHandoff | undefined
   private drainWakeCallback: (() => void) | undefined
   private liveExitUnsubscribe: (() => void) | undefined
@@ -213,50 +217,39 @@ export class ClaudeTurnSession {
     private readonly input: AgentRunInput,
     private readonly signal: AbortSignal,
   ) {
-    if (runtime.disposed) {
+    if (runtime.disposed)
       throw new AgentExecutionError('agent_process_crash', 'Claude Code is shutting down.', false)
-    }
-    if (signal.aborted) {
+    if (signal.aborted)
       throw new AgentExecutionError('agent_process_crash', 'Claude Code was interrupted.', false)
-    }
-
     this.sourceReader = input.host?.workflow?.sourceReader
     this.hasSourceReader = Boolean(this.sourceReader)
     this.sourceGrant = input.promptEnvelope.sourceGrant
       ? { ...input.promptEnvelope.sourceGrant, active: true }
       : undefined
-
     const grantCheck = validateSourceGrant({
       runId: input.runId,
       nativeGeneration: input.nativeGeneration,
       hasSourceReader: this.hasSourceReader,
       sourceGrant: input.promptEnvelope.sourceGrant,
     })
-    if (!grantCheck.ok) {
+    if (!grantCheck.ok)
       throw new AgentExecutionError(
         'protocol_error',
         grantCheck.reason ?? 'The source reader has no exact root owner.',
         false,
       )
-    }
-
-    // An exited transport with a missing Native ending remains unresolved and
-    // still occupies one of the shared eight Native context slots.
-    if (runtime.backgroundRuns.size + runtime.forkInitializing.size >= MAX_NATIVE_CLAUDE_QUERIES) {
+    if (runtime.backgroundRuns.size + runtime.forkInitializing.size >= MAX_NATIVE_CLAUDE_QUERIES)
       throw new NativeCapacityError(
         'Claude Code has too many owned native queries. Wait for background work to finish; no new task was submitted.',
       )
-    }
-
     if (
       input.host?.recovery?.expected &&
       (input.host.recovery.expected.executorId !== this.nativeExecutorId ||
         input.host.recovery.expected.nativeSessionId !== input.nativeSessionId)
-    ) {
+    )
       throw new NativeInputWithheldError(
         'The original native executor or Session changed. The replacement input was withheld.',
       )
-    }
 
     assertClaudeWorkflowAuthorization(input, runtime.id)
     this.resolvedSessionId = input.nativeSessionId ?? randomUUID()
@@ -558,7 +551,9 @@ export class ClaudeTurnSession {
 
   private notifyBackgroundWorkIfChanged(): void {
     const next = this.backgroundWork()
-    const key = `${next ?? ''}:${next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)}`
+    const key = next
+      ? `${next}:${next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)}`
+      : undefined
     if (key === this.lastNotifiedBackgroundState) return
     this.lastNotifiedBackgroundState = key
     try {
@@ -631,15 +626,26 @@ export class ClaudeTurnSession {
     const live = this.liveSession
     if (!live || live.isClosed || this.transportReleased) return
     live.backgroundHandoffHandler = this.canHandOffBackground()
-      ? () => this.handOffBackgroundToNextTurn()
+      ? (callerSignal?: AbortSignal) => this.handOffBackgroundToNextTurn(callerSignal)
       : undefined
   }
 
-  private async handOffBackgroundToNextTurn(): Promise<ClaudeBackgroundHandoff | undefined> {
-    if (!this.canHandOffBackground() || !this.drainTask) return undefined
+  private canCommitHandoff(): boolean {
+    if (this.handoffRequested && this.handoffCallerSignal?.aborted) {
+      this.handoffRequested = false
+      this.handoffCallerSignal = undefined
+    }
+    return this.handoffRequested && this.canHandOffBackground()
+  }
+
+  private async handOffBackgroundToNextTurn(
+    callerSignal?: AbortSignal,
+  ): Promise<ClaudeBackgroundHandoff | undefined> {
+    if (callerSignal?.aborted || !this.canHandOffBackground() || !this.drainTask) return undefined
+    this.handoffCallerSignal = callerSignal
     this.handoffRequested = true
     this.wakeDrainLoop()
-    await this.drainTask
+    await awaitDrainOrAbort(this.drainTask, callerSignal)
     return this.handoffResult
   }
 
@@ -650,9 +656,7 @@ export class ClaudeTurnSession {
   }
 
   private shouldKeepInputOpenPostTerminal(): boolean {
-    if (this.liveSession && !this.liveSession.isClosed && this.canParkLiveSessionIdle()) {
-      return true
-    }
+    if (this.liveSession && !this.liveSession.isClosed && this.canParkLiveSessionIdle()) return true
     return (
       this.terminalKnown &&
       !this.iteratorDone &&
@@ -863,7 +867,10 @@ export class ClaudeTurnSession {
     if (this.nativeWork.active) {
       this.postTerminalPhase = 'background_active'
       this.notifyBackgroundWorkIfChanged()
-    } else if (this.shouldAwaitWake()) {
+    } else if (
+      this.shouldAwaitWake() &&
+      !this.planCapture.hasPendingOrCommittedForegroundDelegations()
+    ) {
       this.enterAwaitingWake('result')
     } else if (!this.canParkLiveSessionIdle()) {
       this.enterDraining('result')
@@ -1446,29 +1453,6 @@ export class ClaudeTurnSession {
     await Promise.allSettled([this.interruptTask, this.backgroundStopTask])
   }
 
-  private async raceDrainNext(
-    next: Promise<IteratorResult<SDKMessage>>,
-  ): Promise<
-    | { readonly kind: 'frame'; readonly value: IteratorResult<SDKMessage> }
-    | { readonly kind: 'wake' }
-  > {
-    return await new Promise((resolve, reject) => {
-      let settled = false
-      const settle = (fn: () => void): void => {
-        if (settled) return
-        settled = true
-        if (this.drainWakeCallback === onWake) this.drainWakeCallback = undefined
-        fn()
-      }
-      const onWake = (): void => settle(() => resolve({ kind: 'wake' }))
-      this.drainWakeCallback = onWake
-      void next.then(
-        (value) => settle(() => resolve({ kind: 'frame', value })),
-        (error) => settle(() => reject(error)),
-      )
-    })
-  }
-
   private startDrain(ownedIterator: AsyncIterator<SDKMessage>): Promise<void> {
     if (this.drainTask) return this.drainTask
     this.notifyBackgroundWorkIfChanged()
@@ -1479,7 +1463,7 @@ export class ClaudeTurnSession {
       try {
         while (true) {
           this.notifyBackgroundWorkIfChanged()
-          if (this.handoffRequested && this.canHandOffBackground()) break
+          if (this.canCommitHandoff()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           if (this.terminalKnown && !rootOutputTransferred) {
             // oxlint-disable-next-line no-await-in-loop -- One-time barrier precedes the first post-terminal SDK read.
@@ -1487,7 +1471,7 @@ export class ClaudeTurnSession {
             this.answer.discardProjection()
             rootOutputTransferred = true
             this.notifyBackgroundWorkIfChanged()
-            if (this.handoffRequested && this.canHandOffBackground()) break
+            if (this.canCommitHandoff()) break
             if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           }
           readingNative = true
@@ -1495,18 +1479,25 @@ export class ClaudeTurnSession {
           this.pendingRead = next
           let result: IteratorResult<SDKMessage>
           if (this.liveSession && !this.liveSession.isClosed) {
-            // oxlint-disable-next-line no-await-in-loop -- O(1) per-frame replaceable wake callback avoids Promise.race handler buildup.
-            const race = await this.raceDrainNext(next)
-            if (race.kind === 'wake') {
+            // oxlint-disable-next-line no-await-in-loop -- Single-listener re-armable wake wait per SDK read.
+            const race = await waitForDrainFrameOrWake({
+              next,
+              shouldBreak: () =>
+                this.canCommitHandoff() ||
+                (this.parkIdleRequested && this.canParkLiveSessionIdle()),
+              isLiveOpen: () => Boolean(this.liveSession && !this.liveSession.isClosed),
+              setWakeCallback: (cb) => {
+                this.drainWakeCallback = cb
+              },
+              clearWakeCallback: (cb) => {
+                if (this.drainWakeCallback === cb) this.drainWakeCallback = undefined
+              },
+            })
+            if (race.kind === 'break') {
               readingNative = false
-              if (this.handoffRequested && this.canHandOffBackground()) break
-              if (this.canParkLiveSessionIdle()) break
-              // Condition changed before parking/handoff; finish awaiting the in-flight frame.
-              // oxlint-disable-next-line no-await-in-loop
-              result = await next
-            } else {
-              result = race.value
+              break
             }
+            result = race.value
           } else {
             // oxlint-disable-next-line no-await-in-loop -- The native stream remains owned until actual EOF.
             result = await next
@@ -1537,7 +1528,7 @@ export class ClaudeTurnSession {
             await this.projector.backgroundReport(result.value)
           }
           this.notifyBackgroundWorkIfChanged()
-          if (this.handoffRequested && this.canHandOffBackground()) break
+          if (this.canCommitHandoff()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
         }
       } catch {
@@ -1576,7 +1567,7 @@ export class ClaudeTurnSession {
         }
       } finally {
         this.drainWakeCallback = undefined
-        if (this.handoffRequested && this.canHandOffBackground() && !this.iteratorDone) {
+        if (this.canCommitHandoff() && !this.iteratorDone) {
           await this.settlePersistentTurnForHandoff()
         } else if (this.parkIdleRequested && this.canParkLiveSessionIdle() && !this.iteratorDone) {
           await this.settlePersistentTurnToIdle()
@@ -2145,6 +2136,7 @@ export class ClaudeTurnSession {
         options: {
           abortController: live ? live.abortController : attemptAbort,
           cwd: this.input.cwd,
+          ...(this.chromeProcessEnv ? { env: this.chromeProcessEnv } : {}),
           pathToClaudeCodeExecutable: this.runtime.executablePath,
           spawnClaudeCodeProcess: (options) => {
             const child = (this.runtime.dependencies.spawn ?? spawn)(
@@ -2336,7 +2328,9 @@ export class ClaudeTurnSession {
         resolvedSessionId: this.resolvedSessionId,
         startupDeadline: this.startupDeadline,
         signal: this.signal,
+        isDisposed: () => this.runtime.disposed,
       })
+      this.chromeProcessEnv = selection.chromeProcessEnv
       const { reuseLive, reuseModelUpdate, persistentSignature, handoff } = selection
       if (!reuseLive && (this.signal.aborted || this.runtime.disposed))
         throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
@@ -2355,16 +2349,14 @@ export class ClaudeTurnSession {
           nativeSessionId: this.resolvedSessionId,
         }
       }
-      if (reuseLive && persistentSignature) {
+      if (reuseLive && persistentSignature)
         yield* this.runReusedLiveSession(reuseLive, persistentSignature, reuseModelUpdate)
-      } else if (yield* this.runSessionAttempt(0, persistentSignature)) {
+      else if (yield* this.runSessionAttempt(0, persistentSignature))
         yield* this.runSessionAttempt(1, persistentSignature)
-      }
       if (this.terminalKnown) {
         const stopAbort = readRunStopAbortReason(this.signal)
-        if (stopAbort?.reason === 'user_stop' && this.deliveryAttempted) {
+        if (stopAbort?.reason === 'user_stop' && this.deliveryAttempted)
           await this.awaitUserStopSettlement(stopAbort)
-        }
         return
       }
       throw new AgentExecutionError(

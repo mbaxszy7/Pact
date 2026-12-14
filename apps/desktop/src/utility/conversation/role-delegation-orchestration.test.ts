@@ -55,6 +55,7 @@ interface TurnDirective {
   readonly inputResultBeforeDelegate?: boolean
   readonly answer?: string
   readonly hold?: Promise<void>
+  readonly throwError?: Error
   readonly deferNativeEffects?: (settle: () => void, input: AgentRunInput) => void
   readonly onRun?: (input: AgentRunInput) => void
 }
@@ -137,6 +138,24 @@ async function* runMockAgent(
   }
   if (signal.aborted) {
     throw Object.assign(new Error('Stopped by the user.'), { kind: 'user_stopped' })
+  }
+  if (directive?.throwError) {
+    input.host?.lifecycle?.recordNativeEvidence?.({
+      kind: 'ended',
+      source: 'live_terminal',
+      outcome: 'interrupted',
+      identity: {
+        agentId,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        requestId: input.runId,
+        nativeSessionId,
+        nativeTurnId: input.runId,
+        executorId,
+        bindingGeneration: input.bindingGeneration ?? 1,
+      },
+    })
+    throw directive.throwError
   }
 
   const submitPlanIfRequested = () => {
@@ -2955,5 +2974,285 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     })
     expect(f4.db.conversationRepository.hasPendingDelegationForSession(f4.sessionId)).toBe(false)
     harness.activeBgRuns.delete(restartInput!.runId)
+  })
+
+  it('fails unstarted same-batch read-only Codex siblings (including suspended prep-slot waiters) on Windows 1260 while preserving other agents', async () => {
+    const { AgentExecutionError } = await import('./agent-execution-error')
+    const { WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE } = await import('./codex/types')
+    const aide2RoleId = randomUUID()
+    const agyRoRoleId = randomUUID()
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      readyAgents: ['claude', 'codex', 'agy'],
+      extraRoles: [
+        {
+          id: aide2RoleId,
+          slug: 'aide2',
+          isBuiltin: false,
+          displayName: 'Aide 2',
+          specialty: 'Code reading',
+          capability: 'read_only',
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          instructions: 'Inspect files.',
+          position: 1,
+        },
+        {
+          id: agyRoRoleId,
+          slug: 'agyro',
+          isBuiltin: false,
+          displayName: 'Agy Reader',
+          specialty: 'Cross check',
+          capability: 'read_only',
+          agentId: 'agy',
+          model: null,
+          effort: null,
+          instructions: 'Inspect files.',
+          position: 2,
+        },
+      ],
+    })
+
+    const persistedSession = f.db.sessionRepository.find(f.sessionId)!
+    const persistedAide2RoleId = persistedSession.settings.roles.find((r) => r.slug === 'aide2')!.id
+    const persistedAgyRoRoleId = persistedSession.settings.roles.find((r) => r.slug === 'agyro')!.id
+
+    // Fill all 6 background_read_only slots with @advisor (codex) + 4 held @agyro (agy) runs +
+    // #6 (@aide2, codex) actively holding an activePreparations slot inside collectHandoff,
+    // leaving #7 (@aide2, codex) queued_on_turn. When @advisor fails with Windows 1260,
+    // BOTH the in-flight preparation (#6, whose AbortSignal cancels) and queued sibling (#7)
+    // fail immediately with the exact <=140-char hint while all 4 @agyro finish cleanly.
+    const holdAdvisor = Promise.withResolvers<void>()
+    const holdAgy = Promise.withResolvers<void>()
+    let aide2PrepEntered = false
+    let aide2PrepAborted = false
+    let leadDelegated = false
+    let agyStartedCount = 0
+    let advisorStarted = false
+    // oxlint-disable-next-line typescript/unbound-method -- Bound back via `.call(this, req)` inside prototype spy.
+    const originalCollectHandoff = CrossAgentContextBroker.prototype.collectHandoff
+    const collectSpy = vi
+      .spyOn(CrossAgentContextBroker.prototype, 'collectHandoff')
+      .mockImplementation(async function (this: CrossAgentContextBroker, req) {
+        if (req.targetRoleId === persistedAide2RoleId) {
+          aide2PrepEntered = true
+          await new Promise<void>((_, reject) => {
+            const onAbort = () => {
+              aide2PrepAborted = true
+              reject(new Error('Preparation aborted by batch 1260 failure'))
+            }
+            if (req.signal.aborted) {
+              onAbort()
+              return
+            }
+            req.signal.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        return await originalCollectHandoff.call(this, req)
+      })
+    const codex1260Error = new AgentExecutionError(
+      'runtime_incompatible',
+      WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+      false,
+    )
+    harness.handler = (input) => {
+      if ((input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && !leadDelegated) {
+        leadDelegated = true
+        return {
+          onRun: (runIn) => {
+            void runIn.host?.workflow?.enqueueDelegation?.({
+              nativeCallId: 'del-codex-1',
+              roleSlug: 'advisor',
+              goal: 'Read auth module',
+              doneCriteria: 'Report findings',
+            })
+            for (let i = 1; i <= 4; i += 1) {
+              void runIn.host?.workflow?.enqueueDelegation?.({
+                nativeCallId: `del-agy-${i}`,
+                roleSlug: 'agyro',
+                goal: `Read UI module ${i}`,
+                doneCriteria: 'Report findings',
+              })
+            }
+            void runIn.host?.workflow?.enqueueDelegation?.({
+              nativeCallId: 'del-codex-2-prep',
+              roleSlug: 'aide2',
+              goal: 'Read config module',
+              doneCriteria: 'Report findings',
+            })
+            void runIn.host?.workflow?.enqueueDelegation?.({
+              nativeCallId: 'del-codex-3-queued',
+              roleSlug: 'aide2',
+              goal: 'Read router module',
+              doneCriteria: 'Report findings',
+            })
+          },
+          answer: 'Delegated seven read-only checks.',
+        }
+      }
+      if (input.roleId === BUILTIN_ADVISOR_ROLE_ID) {
+        advisorStarted = true
+        return { hold: holdAdvisor.promise, throwError: codex1260Error }
+      }
+      if (input.roleId === persistedAgyRoRoleId) {
+        agyStartedCount += 1
+        return { hold: holdAgy.promise, answer: 'Agy finished cleanly.' }
+      }
+      return { answer: 'Lead resumed after batch.' }
+    }
+
+    try {
+      expect((await f.flow.send(f.makeSendInput('Run parallel read-only checks'))).ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(advisorStarted).toBe(true)
+        expect(agyStartedCount).toBe(4)
+        expect(aide2PrepEntered).toBe(true)
+      })
+      const aide2Before = f.db.conversationRepository
+        .listDelegationsForSession(f.sessionId)
+        .filter((d) => d.targetRoleSlug === 'aide2')
+      expect(aide2Before).toHaveLength(2)
+      expect(aide2Before.some((d) => d.status === 'queued_on_turn')).toBe(true)
+      expect(aide2PrepAborted).toBe(false)
+      holdAdvisor.resolve()
+      await vi.waitFor(() => {
+        const dels = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+        const advisor = dels.find((d) => d.targetRoleSlug === 'advisor')
+        expect(advisor?.status).toBe('failed')
+        const advisorRun = advisor?.specialistRunId
+          ? f.db.conversationRepository.findRun(advisor.specialistRunId)
+          : undefined
+        expect(advisorRun?.failureKind).toBe('runtime_incompatible')
+        expect(advisorRun?.fanoutBatchId).toBeTruthy()
+        expect(advisorRun?.turnWriteAccess).toBe('read_only')
+        const aide2Dels = dels.filter((d) => d.targetRoleSlug === 'aide2')
+        expect(aide2Dels).toHaveLength(2)
+        for (const aide2 of aide2Dels) {
+          expect(aide2.fanoutBatchId).toBe(advisor?.fanoutBatchId)
+          expect(aide2.status).toBe('failed')
+          expect(aide2.declineReason).toBe(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE)
+          expect(aide2.declineReason).toContain('unelevated')
+        }
+        expect(aide2PrepAborted).toBe(true)
+      })
+      // All 4 @agyro siblings (different agent) were NOT cancelled/failed by Codex 1260!
+      holdAgy.resolve()
+      await f.waitForIdle()
+      const dels = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+      const agyDels = dels.filter((d) => d.targetRoleSlug === 'agyro')
+      expect(agyDels).toHaveLength(4)
+      expect(agyDels.every((d) => d.status === 'completed')).toBe(true)
+      expect(harness.runs.some((r) => r.roleId === persistedAide2RoleId)).toBe(false)
+
+      // R3-1: Direct multi-@ fanout Codex read-only run settled with native interrupted +
+      // runtime_incompatible (1260) MUST record the batch; user_stopped MUST NOT.
+      const coreObj: unknown = Reflect.get(f.flow, 'core')
+      const gateObj: unknown =
+        coreObj && typeof coreObj === 'object' ? Reflect.get(coreObj, 'gate') : undefined
+      const recordSettled = (runId: string): boolean => {
+        const fn: unknown =
+          gateObj && typeof gateObj === 'object'
+            ? Reflect.get(gateObj, 'recordSettledBatchSandboxFailure')
+            : undefined
+        if (typeof fn !== 'function') throw new Error('Missing recordSettledBatchSandboxFailure')
+        return Boolean(Reflect.apply(fn, gateObj, [runId]))
+      }
+      const lookupBatchFailure = (
+        sessionId: string,
+        fanoutBatchId: string,
+        agentId: 'codex',
+      ): unknown => {
+        const fn: unknown =
+          gateObj && typeof gateObj === 'object'
+            ? Reflect.get(gateObj, 'batchSandboxPolicyFailure')
+            : undefined
+        if (typeof fn !== 'function') throw new Error('Missing batchSandboxPolicyFailure')
+        return Reflect.apply(fn, gateObj, [sessionId, fanoutBatchId, agentId])
+      }
+      const rootUserMessageId = f.db.conversationRepository.read(f.sessionId).messages[0]!.id
+      const directBatchId = randomUUID()
+      const directRun = f.db.conversationRepository.beginDirectFanoutSiblingRun({
+        sessionId: f.sessionId,
+        userMessageId: rootUserMessageId,
+        fanoutBatchId: directBatchId,
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleDisplayName: 'Advisor',
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        speed: 'native',
+        settingsRevision: persistedSession.settingsRevision,
+        contextMode: 'incremental_handoff',
+        handoffSourceRefs: [],
+      }).run
+      f.db.conversationRepository.applyEvent(f.sessionId, directRun.id, {
+        agentId: 'codex',
+        type: 'turn.completed',
+        turnId: `t-${directRun.id}`,
+        outcome: 'interrupted',
+      })
+      f.db.conversationRepository.settleKnownNativeEnding(directRun.id, {
+        kind: 'runtime_incompatible',
+        message: WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+      })
+      expect(f.db.conversationRepository.findRun(directRun.id)?.status).toBe('interrupted')
+      expect(recordSettled(directRun.id)).toBe(true)
+      expect(lookupBatchFailure(f.sessionId, directBatchId, 'codex')).toBe(
+        WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+      )
+
+      const userStoppedBatchId = randomUUID()
+      const stoppedRun = f.db.conversationRepository.beginDirectFanoutSiblingRun({
+        sessionId: f.sessionId,
+        userMessageId: rootUserMessageId,
+        fanoutBatchId: userStoppedBatchId,
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleDisplayName: 'Advisor',
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        speed: 'native',
+        settingsRevision: persistedSession.settingsRevision,
+        contextMode: 'incremental_handoff',
+        handoffSourceRefs: [],
+      }).run
+      f.db.conversationRepository.failRun(
+        stoppedRun.id,
+        'user_stopped',
+        'Stopped by the user.',
+        true,
+        { userStopped: true },
+      )
+      f.db.conversationRepository.recordNativeEvidence({
+        kind: 'ended',
+        outcome: 'interrupted',
+        source: 'live_terminal',
+        identity: {
+          sessionId: f.sessionId,
+          agentId: 'codex',
+          runId: stoppedRun.id,
+          requestId: stoppedRun.id,
+          nativeSessionId: 'th-user-stop-1260',
+          nativeTurnId: `t-${stoppedRun.id}`,
+          bindingGeneration: 1,
+        },
+      })
+      f.db.conversationRepository.settleKnownNativeEnding(stoppedRun.id, {
+        kind: 'runtime_incompatible',
+        message: WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+      })
+      expect(f.db.conversationRepository.hasCommittedUserStop(stoppedRun.id)).toBe(true)
+      expect(recordSettled(stoppedRun.id)).toBe(false)
+      expect(lookupBatchFailure(f.sessionId, userStoppedBatchId, 'codex')).toBeUndefined()
+    } finally {
+      collectSpy.mockRestore()
+      holdAdvisor.resolve()
+      holdAgy.resolve()
+      harness.handler = undefined
+    }
   })
 })
