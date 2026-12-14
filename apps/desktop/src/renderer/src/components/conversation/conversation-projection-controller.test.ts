@@ -12,7 +12,7 @@ import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 import { createI18n } from '@pact/i18n'
 
 import { formatLocalizedError } from '../../rpc-result'
-import { uploadLargeConversationInput } from './conversation-draft-helpers'
+import { INITIAL_SYNC_TIMEOUT_MS, uploadLargeConversationInput } from './conversation-draft-helpers'
 import {
   ConversationProjectionController,
   type ConversationReadTransport,
@@ -1123,7 +1123,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     controller.dispose()
   })
 
-  it('expires early-patch buffer after 15s on applyInitialPage, prevents 4th gap attempt across Steer view cut, avoids duplicate catalog replay, and auto-selects latest merged run', async () => {
+  it('expires early-patch buffer after INITIAL_SYNC_TIMEOUT_MS on applyInitialPage, prevents 4th gap attempt across Steer view cut, avoids duplicate catalog replay, and auto-selects latest merged run', async () => {
     const sessionId = crypto.randomUUID()
     const incarnation = crypto.randomUUID()
     const runAId = crypto.randomUUID()
@@ -1331,7 +1331,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     )
     expect(messageReads).toBe(3)
 
-    // Part C: delaying applyInitialPage beyond 15s discards expired early buffer and triggers resync.
+    // Part C: delaying applyInitialPage beyond INITIAL_SYNC_TIMEOUT_MS discards expired early buffer and triggers resync.
     const session2 = crypto.randomUUID()
     const inc2 = crypto.randomUUID()
     controller.selectSession(session2)
@@ -1367,7 +1367,7 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
       activities: [],
       activityStates: [],
     })
-    clock += 16_000
+    clock += INITIAL_SYNC_TIMEOUT_MS + 1_000
     controller.applyInitialPage(latePage, clock)
     expect(controller.getSnapshot().gapRecoveryPending).toBe(true)
     expect(controller.getSnapshot().window?.view.messages.some((m) => m.id === bufferedMsgId)).toBe(

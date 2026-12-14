@@ -246,6 +246,8 @@ const DEFAULT_SESSION_SETTINGS_TIMEOUT_MS = 45_000
 const PROVIDER_USAGE_REFRESH_TIMEOUT_MS = 40_000
 const SKILL_OPERATION_TIMEOUT_MS = 40_000
 const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
+// Strict inner < middle < outer read timeout hierarchy (12s Utility IPC < 18s Remote Relay < 20s Renderer initial sync).
+const CONVERSATION_READ_IPC_TIMEOUT_MS = 12_000
 const WORKSPACE_IPC_READ_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 5_000
 const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 10_000
 const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 45_000
@@ -1342,7 +1344,7 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     return this.transport.callResult(
       { type: 'conversation.get.request', input },
       'conversation.page.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
+      CONVERSATION_READ_IPC_TIMEOUT_MS,
       'Unexpected Conversation page response.',
     )
   }

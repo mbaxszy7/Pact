@@ -20,6 +20,7 @@ import type { SessionWorkspaceFlow } from '../workspace/useSessionWorkspace'
 import { useSideChatFlow } from '../../app/useSideChatFlow'
 import { conversationQueryKeys } from '../../query-client'
 import { useActiveSessionInterest } from '../workspace/useSideChats'
+import { INITIAL_SYNC_TIMEOUT_MS } from './conversation-draft-helpers'
 import { useConversation } from './useConversation'
 
 const randomUUID = (): string => crypto.randomUUID()
@@ -169,7 +170,7 @@ describe('Selected Session synchronization', () => {
         await Promise.resolve()
       })
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(15_000)
+        await vi.advanceTimersByTimeAsync(INITIAL_SYNC_TIMEOUT_MS)
         await vi.advanceTimersByTimeAsync(1)
       })
       expect(hook.result.current.history.readError).toMatch(/timed out/)
@@ -240,6 +241,60 @@ describe('Selected Session synchronization', () => {
     expect(hook.result.current.history.readError).toBeUndefined()
     expect(f.send).not.toHaveBeenCalled()
     expect(f.notice).not.toHaveBeenCalled()
+  })
+  it('silently retries a single transient upstream TIMEOUT on messages read without latching readError, then surfaces persistent TIMEOUT', async () => {
+    const f = fixture(),
+      id = randomUUID(),
+      runId = randomUUID(),
+      messageId = randomUUID()
+    const original = f.get.getMockImplementation()
+    if (!original) throw new Error('Reader missing')
+    let messageReadCount = 0
+    let alwaysTimeout = false
+    f.get.mockImplementation(async (input) => {
+      if (input.scope !== 'messages') return original(input)
+      messageReadCount += 1
+      if (alwaysTimeout || messageReadCount === 1) {
+        return {
+          ok: false,
+          error: {
+            code: 'TIMEOUT',
+            message: 'Pact background service request timed out.',
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: replyPage(id, runId, messageId, 'Recovered remote transcript'),
+      }
+    })
+    const hook = renderHook(({ visible }) => useConversation(id, f.notice, visible), {
+      initialProps: { visible: true },
+      wrapper: f.wrapper,
+    })
+    await waitFor(
+      () =>
+        expect(hook.result.current.snapshot?.messages[0]?.content).toBe(
+          'Recovered remote transcript',
+        ),
+      { timeout: 5_000 },
+    )
+    expect(messageReadCount).toBe(2)
+    expect(hook.result.current.history.readError).toBeUndefined()
+    expect(f.send).not.toHaveBeenCalled()
+
+    // Two consecutive TIMEOUTs surface readError honestly on a warm window refresh.
+    alwaysTimeout = true
+    hook.rerender({ visible: false })
+    hook.rerender({ visible: true })
+    await waitFor(
+      () =>
+        expect(hook.result.current.history.readError).toBe(
+          'Reading messages timed out. Try again.',
+        ),
+      { timeout: 5_000 },
+    )
+    expect(messageReadCount).toBe(4)
   })
   it('installs a new incarnation and reloads same-revision drafts after resume', async () => {
     const f = fixture(),

@@ -30,7 +30,7 @@ export const REMOTE_HOST_AUTH_MAX_SKEW_MS = 120_000
 export const REMOTE_DEFAULT_MONTHLY_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 
 export const REMOTE_RPC_TIMEOUT_MS = {
-  read: 15_000,
+  read: 18_000,
   media: 35_000,
   send: 65_000,
 } as const
