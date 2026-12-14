@@ -24,6 +24,7 @@ import {
   hasCompletedRunOutput,
 } from '../conversation-output-snapshots.js'
 import {
+  isPersistentTurnNotSupersededSql,
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
 } from '../native-presence-metadata.js'
@@ -982,6 +983,7 @@ export function bindingHasUnsettledWork(
         AND ${agentRuns.controlDisposition} <> 'abandoned'
         AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
           OR (${agentRuns.nativeOutcome} IS NULL AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')))
+        AND ${isPersistentTurnNotSupersededSql()}
       LIMIT 1
     `),
   )
@@ -1030,6 +1032,7 @@ export function hasUnsettledPersistentBindingWork(
           SELECT 1 FROM ${nativeAgentContexts} c
           WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
         )
+        AND ${isPersistentTurnNotSupersededSql()}
       LIMIT 1
     `),
   )

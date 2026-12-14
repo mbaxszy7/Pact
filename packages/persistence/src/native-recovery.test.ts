@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings, NativeProbeResult, RuntimeAgentId } from '@pact/contracts'
 
-import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+import { defaultBuiltInAdvisorRole, LEAD_ROLE_ID } from '@pact/contracts'
 
 import { freezeOutputAtSteer } from './conversation-output-snapshots.js'
 import { ConversationRepository } from './conversation-repository.js'
@@ -26,6 +26,7 @@ import {
   sessions,
 } from './schema/index.js'
 import { projectSessionIssues } from './session-issues.js'
+import { SessionSettingsConflictError } from './session-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
@@ -1966,6 +1967,232 @@ describe('clean user stop persistence and issue projection', () => {
         status: 'waiting_for_user',
         archivedAt: '2026-12-06T06:10:00.000Z',
       })
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('supersedes historical terminal unknown runs only after a same-generation settled turn of at-least-equal write privilege while preserving destructive native-work facts', async () => {
+    const f = await fixture()
+    try {
+      // 1. Seed a persistent write Lead run interrupted across restart -> unknown + retained.
+      const interrupted = start(f, 'codex').run
+      f.repo.applyEvent(f.sessionId, interrupted.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-gen1-sid',
+      })
+      f.repo.recordDispatch(interrupted.id, 'accepted', 'codex-gen1-sid', randomUUID())
+      f.repo.recordNativeEffects(interrupted.id, 'pending')
+      f.repo.recoverInterruptedRuns()
+
+      expect(f.repo.findRun(interrupted.id)).toMatchObject({
+        status: 'interrupted',
+        nativeEffectsState: 'unknown',
+        nativeEffectsReason: 'pact_restarted',
+        controlDisposition: 'retained',
+      })
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(true)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(true)
+
+      const currentSession = f.db.sessionRepository.find(f.sessionId)!
+      const switchLeadToClaude = () =>
+        f.db.sessionRepository.saveSettings(
+          f.sessionId,
+          {
+            ...currentSession.settings,
+            lead: { ...currentSession.settings.lead, agentId: 'claude' },
+          },
+          f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+        )
+      // Before any confirmed continuation, Lead CLI replacement and non-abandon rebuild stay blocked.
+      expect(switchLeadToClaude).toThrow(SessionSettingsConflictError)
+
+      // 2. A refused/unsent attempt does NOT supersede the earlier unknown write run.
+      const refused = start(f, 'codex').run
+      f.repo.recordDispatch(refused.id, 'rejected', 'codex-gen1-sid', randomUUID())
+      f.repo.failRun(refused.id, 'transient_transport', 'Rejected before dispatch', false)
+      f.repo.recordNativeEffects(refused.id, 'not_dispatched')
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(true)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(true)
+
+      // 3. A read-only persistent turn on the same generation MUST NOT launder a prior write unknown run (Invariant I3).
+      const readOnlyLead = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Read-only check after restart',
+        commentIds: [],
+        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      f.repo.applyEvent(f.sessionId, readOnlyLead.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-gen1-sid',
+      })
+      f.repo.applyEvent(f.sessionId, readOnlyLead.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'ro-turn-1',
+      })
+      f.repo.applyEvent(f.sessionId, readOnlyLead.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'ro-turn-1',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(readOnlyLead.id, 'settled', 'native_work_drained')
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(true)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(true)
+
+      // 4. A cleanly completed + settled write persistent turn on the same generation supersedes the historical unknown.
+      const confirmedWrite = start(f, 'codex').run
+      f.repo.applyEvent(f.sessionId, confirmedWrite.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-gen1-sid',
+      })
+      f.repo.applyEvent(f.sessionId, confirmedWrite.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'write-turn-1',
+      })
+      f.repo.applyEvent(f.sessionId, confirmedWrite.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'write-turn-1',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(confirmedWrite.id, 'settled', 'native_observation_released')
+
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(false)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
+      // Historical physical facts remain completely untouched for destructive checkout guards!
+      expect(f.repo.findRun(interrupted.id)).toMatchObject({
+        nativeEffectsState: 'unknown',
+        controlDisposition: 'retained',
+      })
+      expect(f.repo.sessionHasNativeWork(f.sessionId)).toBe(true)
+
+      // 5. A new completed + unknown (or live pending) run AFTER the settled write turn immediately blocks again.
+      const laterCompletedUnknown = start(f, 'codex').run
+      f.repo.applyEvent(f.sessionId, laterCompletedUnknown.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-gen1-sid',
+      })
+      f.repo.applyEvent(f.sessionId, laterCompletedUnknown.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'write-turn-2',
+      })
+      f.repo.applyEvent(f.sessionId, laterCompletedUnknown.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'write-turn-2',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(laterCompletedUnknown.id, 'pending')
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(true)
+      f.repo.recoverInterruptedRuns()
+      expect(f.repo.findRun(laterCompletedUnknown.id)).toMatchObject({
+        status: 'completed',
+        nativeEffectsState: 'unknown',
+        nativeEffectsReason: 'pact_restarted',
+      })
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(true)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(true)
+
+      // 6. Another settled write turn supersedes the completed+unknown row as well, unblocking clean Lead CLI switch.
+      const confirmedWrite2 = start(f, 'codex').run
+      f.repo.applyEvent(f.sessionId, confirmedWrite2.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'codex-gen1-sid',
+      })
+      f.repo.applyEvent(f.sessionId, confirmedWrite2.id, {
+        type: 'turn.started',
+        agentId: 'codex',
+        turnId: 'write-turn-3',
+      })
+      f.repo.applyEvent(f.sessionId, confirmedWrite2.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'write-turn-3',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(confirmedWrite2.id, 'settled', 'native_observation_released')
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'codex', 1, LEAD_ROLE_ID)).toBe(false)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
+      expect(switchLeadToClaude).not.toThrow()
+
+      // 7. Read-only persistent unknown run on the new Lead generation IS superseded by a later settled read-only turn.
+      const roUnknown = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Read-only run interrupted',
+        commentIds: [],
+        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+        model: null,
+        effort: null,
+      }).run
+      f.repo.applyEvent(f.sessionId, roUnknown.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'claude-gen2-sid',
+      })
+      f.repo.recordDispatch(roUnknown.id, 'accepted', 'claude-gen2-sid', randomUUID())
+      f.repo.recordNativeEffects(roUnknown.id, 'pending')
+      f.repo.recoverInterruptedRuns()
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'claude', 2, LEAD_ROLE_ID)).toBe(true)
+
+      const roSettled = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Read-only run settled',
+        commentIds: [],
+        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+        model: null,
+        effort: null,
+      }).run
+      f.repo.applyEvent(f.sessionId, roSettled.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'claude-gen2-sid',
+      })
+      f.repo.applyEvent(f.sessionId, roSettled.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: 'ro-turn-2',
+      })
+      f.repo.applyEvent(f.sessionId, roSettled.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'ro-turn-2',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(roSettled.id, 'settled', 'native_work_drained')
+      expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'claude', 2, LEAD_ROLE_ID)).toBe(false)
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
     } finally {
       f.db.close()
     }

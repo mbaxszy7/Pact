@@ -14,7 +14,10 @@ import {
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
-import { refreshNativeSessionMetadata } from '../native-presence-metadata.js'
+import {
+  isPersistentTurnNotSupersededSql,
+  refreshNativeSessionMetadata,
+} from '../native-presence-metadata.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -129,10 +132,31 @@ export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: r
             OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
             OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
           AND ${agentRuns.roleId} = ${retiredRoleId}
-          AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-            OR (${agentRuns.controlDisposition} <> 'abandoned'
-              AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
-              AND ${agentRuns.nativeOutcome} IS NULL))
+          AND (
+            ${agentRuns.nativeEffectsState} = 'pending'
+            OR (
+              ${agentRuns.controlDisposition} <> 'abandoned'
+              AND (
+                ${agentRuns.nativeEffectsState} = 'unknown'
+                OR (
+                  ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
+                  AND ${agentRuns.nativeOutcome} IS NULL
+                )
+              )
+              AND (
+                ${agentRuns.rolePersistence} <> 'persistent'
+                OR (
+                  NOT EXISTS (
+                    SELECT 1 FROM ${nativeAgentContexts} AS c
+                    WHERE c.session_id = ${agentRuns.sessionId}
+                      AND c.role_id = ${agentRuns.roleId}
+                      AND c.binding_generation > ${agentRuns.bindingGeneration}
+                  )
+                  AND ${isPersistentTurnNotSupersededSql()}
+                )
+              )
+            )
+          )
         LIMIT 1
       `,
       pendingRebuildStage: sql`
