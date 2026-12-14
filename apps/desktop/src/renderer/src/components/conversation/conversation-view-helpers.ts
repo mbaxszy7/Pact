@@ -53,7 +53,7 @@ export const EMPTY_COMMENTS: AnchoredComment[] = []
 export const ignoreSkillChanges = (_value: SkillSelection[]): void => undefined
 
 export const TRANSCRIPT_OVERSCAN = 4
-export const CONVERSATION_WIDTH = 'w-full max-w-[clamp(44rem,82cqw,52rem)]'
+export const CONVERSATION_WIDTH = 'w-full max-w-[var(--pact-conversation-max-width)]'
 export const OLDER_HISTORY_SCROLL_THRESHOLD = 160
 const WORKSPACE_FILES_LRU_LIMIT = 8
 const MAX_CONCURRENT_WORKSPACE_FILE_LOADS = 2

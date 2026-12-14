@@ -173,7 +173,7 @@ export function CommentEditorCard({
       <div className="mt-2 flex items-end gap-2 rounded-xl bg-surface-muted p-2 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus">
         <textarea
           ref={textareaRef}
-          className="field-sizing-content min-h-12 max-h-40 min-w-0 flex-1 resize-none bg-transparent px-1 py-1 text-body leading-relaxed text-primary outline-none placeholder:text-tertiary"
+          className="field-sizing-content min-h-12 max-h-40 min-w-0 flex-1 resize-none bg-transparent px-1 py-1 text-composer leading-[1.58] text-primary outline-none placeholder:text-tertiary"
           value={editor.body}
           placeholder={t('file.comment.placeholder')}
           aria-label={t('conversation.comment_editor.comment_aria')}

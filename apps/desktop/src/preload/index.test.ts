@@ -236,7 +236,14 @@ describe('Preload logical IPC observation at named bridge seams', () => {
     const appearance = vi.fn<() => void>()
     bridge.onAppearanceSettingsChanged(appearance)
     emit(IPC_CHANNELS.appearanceChanged, {
-      requested: { theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 },
+      requested: {
+        theme: 'system',
+        windowMaterial: 'system',
+        materialOpacity: 85,
+        textSize: 'default',
+        conversationWidth: 'standard',
+        revision: 0,
+      },
       effective: { theme: 'light', windowMaterial: 'solid', revision: 0 },
       projectionVersion: 0,
       extra: new Date(0),

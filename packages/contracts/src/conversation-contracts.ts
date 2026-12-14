@@ -2173,10 +2173,18 @@ export const materialOpacitySchema = z
   .min(MATERIAL_OPACITY_MIN)
   .max(MATERIAL_OPACITY_MAX)
 
+export const appearanceTextSizeSchema = z.enum(['small', 'default', 'large', 'xl'])
+export type AppearanceTextSize = z.infer<typeof appearanceTextSizeSchema>
+
+export const appearanceConversationWidthSchema = z.enum(['standard', 'wide'])
+export type AppearanceConversationWidth = z.infer<typeof appearanceConversationWidthSchema>
+
 export const appearanceSettingsSchema = z.object({
   theme: appearanceThemeSchema,
   windowMaterial: windowMaterialSchema,
   materialOpacity: materialOpacitySchema,
+  textSize: appearanceTextSizeSchema,
+  conversationWidth: appearanceConversationWidthSchema,
   revision: z.number().int().nonnegative(),
 })
 export type AppearanceSettings = z.infer<typeof appearanceSettingsSchema>
@@ -2187,12 +2195,16 @@ export const appearanceSettingsUpdateSchema = z
     theme: appearanceThemeSchema.optional(),
     windowMaterial: windowMaterialSchema.optional(),
     materialOpacity: materialOpacitySchema.optional(),
+    textSize: appearanceTextSizeSchema.optional(),
+    conversationWidth: appearanceConversationWidthSchema.optional(),
   })
   .superRefine((value, context) => {
     if (
       value.theme === undefined &&
       value.windowMaterial === undefined &&
-      value.materialOpacity === undefined
+      value.materialOpacity === undefined &&
+      value.textSize === undefined &&
+      value.conversationWidth === undefined
     ) {
       context.addIssue({
         code: 'custom',

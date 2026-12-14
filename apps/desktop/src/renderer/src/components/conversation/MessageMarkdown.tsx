@@ -605,17 +605,31 @@ function createMarkdownComponents(
       )
     },
     img: ({ src, alt }) => <WorkspaceImageEmbed src={src} alt={alt} />,
-    h1: ({ children }) => <h1 className="mb-2 mt-4 text-subtitle font-medium">{children}</h1>,
-    h2: ({ children }) => <h2 className="mb-2 mt-4 text-body font-medium">{children}</h2>,
-    h3: ({ children }) => <h3 className="mb-1 mt-3 text-body font-medium">{children}</h3>,
-    p: ({ children }) => <p className="my-2 leading-[1.65] first:mt-0 last:mb-0">{children}</p>,
+    h1: ({ children }) => (
+      <h1 className="mb-2 mt-4 text-subtitle font-semibold tracking-[-0.015em] text-balance">
+        {children}
+      </h1>
+    ),
+    h2: ({ children }) => (
+      <h2 className="mb-2 mt-4 text-heading font-semibold tracking-[-0.01em] text-balance">
+        {children}
+      </h2>
+    ),
+    h3: ({ children }) => (
+      <h3 className="mb-1 mt-3 text-body font-semibold leading-[1.42]">{children}</h3>
+    ),
+    p: ({ children }) => (
+      <p className="my-2 leading-[1.64] text-pretty first:mt-0 last:mb-0 dark:leading-[1.68]">
+        {children}
+      </p>
+    ),
     ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
     ol: ({ children, start }) => (
       <ol start={start} className="my-2 list-decimal space-y-1 pl-5">
         {children}
       </ol>
     ),
-    li: ({ children }) => <li className="pl-0.5 leading-[1.65]">{children}</li>,
+    li: ({ children }) => <li className="pl-0.5 leading-[1.64] dark:leading-[1.68]">{children}</li>,
     blockquote: ({ node, children, ...props }) => {
       const alertAttr = (props as Record<string, unknown>)['data-pact-alert']
       const alertKind =
@@ -645,7 +659,7 @@ function createMarkdownComponents(
     },
     code: ({ className, children }) => (
       <code
-        className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[1px] font-mono text-[0.875em] text-code-foreground ring-1 ring-inset ring-code-border ${className ?? ''}`.trim()}
+        className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[1px] font-mono text-[0.88em] text-code-foreground ring-1 ring-inset ring-code-border ${className ?? ''}`.trim()}
       >
         {children}
       </code>

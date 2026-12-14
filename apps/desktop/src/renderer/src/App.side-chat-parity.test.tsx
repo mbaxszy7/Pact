@@ -339,7 +339,14 @@ function setupAppFixture(options: {
     getAppearanceSettings: vi.fn<DesktopBridge['getAppearanceSettings']>(async () => ({
       ok: true,
       value: {
-        requested: { theme: 'light', windowMaterial: 'solid', materialOpacity: 85, revision: 1 },
+        requested: {
+          theme: 'light',
+          windowMaterial: 'solid',
+          materialOpacity: 85,
+          textSize: 'default',
+          conversationWidth: 'standard',
+          revision: 1,
+        },
         effective: { theme: 'light', windowMaterial: 'solid', revision: 1 },
         projectionVersion: 1,
       },

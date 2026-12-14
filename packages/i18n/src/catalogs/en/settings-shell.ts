@@ -14,8 +14,9 @@ export const enSettingsShellCatalog = {
   // Appearance + Language row
   'appearance.title': 'Appearance',
   'appearance.subtitle_win':
-    'Language and theme update immediately. Changing the window background requires restarting Pact.',
-  'appearance.subtitle_mac': 'Language, theme, and transparency apply immediately.',
+    'Language, theme, and reading preferences update immediately. Changing the window background requires restarting Pact.',
+  'appearance.subtitle_mac':
+    'Language, theme, reading preferences, and transparency apply immediately.',
   'appearance.loading': 'Loading appearance settings…',
   'appearance.load_error': 'Couldn’t load appearance.',
   'appearance.language.label': 'Language',
@@ -29,6 +30,21 @@ export const enSettingsShellCatalog = {
   'appearance.theme.system': 'Follow system',
   'appearance.theme.light': 'Light',
   'appearance.theme.dark': 'Dark',
+  'appearance.text_size.heading': 'Text size',
+  'appearance.text_size.small': 'Small',
+  'appearance.text_size.default': 'Default',
+  'appearance.text_size.large': 'Large',
+  'appearance.text_size.xl': 'XL',
+  'appearance.text_size.summary': 'Prose {prose}px · Code & terminal {code}px · UI {ui}px',
+  'appearance.text_size.preview_label': 'Live text preview',
+  'appearance.text_size.preview_prose_prefix': 'Updated ',
+  'appearance.text_size.preview_prose_middle': ' and ',
+  'appearance.text_size.preview_prose_suffix': ' for instant preview.',
+  'appearance.width.heading': 'Conversation width',
+  'appearance.width.standard': 'Standard',
+  'appearance.width.standard_desc': 'Centered reading measure for focused long-form reading.',
+  'appearance.width.wide': 'Wide',
+  'appearance.width.wide_desc': 'Wider canvas for tables, diffs, and build logs.',
   'appearance.material.heading': 'Window background',
   'appearance.material.system': 'Automatic',
   'appearance.material.system_desc':

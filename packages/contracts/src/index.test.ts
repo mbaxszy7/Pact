@@ -350,6 +350,16 @@ describe('foundation contracts', () => {
       appearanceSettingsUpdateSchema.safeParse({ expectedRevision: 2, materialOpacity: 86 })
         .success,
     ).toBe(true)
+    expect(
+      appearanceSettingsUpdateSchema.safeParse({
+        expectedRevision: 2,
+        textSize: 'large',
+        conversationWidth: 'wide',
+      }).success,
+    ).toBe(true)
+    expect(
+      appearanceSettingsUpdateSchema.safeParse({ expectedRevision: 2, textSize: 'huge' }).success,
+    ).toBe(false)
     expect(appearanceSettingsUpdateSchema.safeParse({ expectedRevision: 2 }).success).toBe(false)
     expect(
       appearanceSettingsUpdateSchema.safeParse({ expectedRevision: 2, materialOpacity: 69 })
@@ -361,6 +371,8 @@ describe('foundation contracts', () => {
           theme: 'system',
           windowMaterial: 'translucent',
           materialOpacity: 70,
+          textSize: 'large',
+          conversationWidth: 'wide',
           revision: 3,
         },
         effective: {

@@ -9,6 +9,8 @@ function settings(overrides: Partial<AppearanceSettings> = {}): AppearanceSettin
     theme: 'system',
     windowMaterial: 'translucent',
     materialOpacity: 85,
+    textSize: 'default',
+    conversationWidth: 'standard',
     revision: 1,
     ...overrides,
   }

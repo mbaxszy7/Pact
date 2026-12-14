@@ -1,11 +1,34 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 
-import type { AppearanceSettingsUpdate, AppearanceSnapshot } from '@pact/contracts'
+import type {
+  AppearanceSettingsUpdate,
+  AppearanceSnapshot,
+  AppearanceTextSize,
+} from '@pact/contracts'
 
 import { MATERIAL_OPACITY_MAX, MATERIAL_OPACITY_MIN } from '@pact/contracts'
 
 import { appearanceQueryKeys, unwrapRpcResult } from '../query-client'
+
+export const APPEARANCE_TEXT_SIZE_METRICS: Record<
+  AppearanceTextSize,
+  { prose: number; code: number; codeLineHeight: number; ui: string }
+> = {
+  small: { prose: 14, code: 12, codeLineHeight: 19, ui: '13' },
+  default: { prose: 15, code: 13, codeLineHeight: 20, ui: '13.5' },
+  large: { prose: 16, code: 14, codeLineHeight: 22, ui: '14' },
+  xl: { prose: 17, code: 15, codeLineHeight: 23, ui: '14.5' },
+}
+
+export function readActiveCodeFontMetrics(): { fontSize: number; lineHeight: number } {
+  const raw =
+    typeof document !== 'undefined' ? document.documentElement.dataset.textSize : undefined
+  const key: AppearanceTextSize =
+    raw === 'small' || raw === 'large' || raw === 'xl' ? raw : 'default'
+  const entry = APPEARANCE_TEXT_SIZE_METRICS[key]
+  return { fontSize: entry.code, lineHeight: entry.codeLineHeight }
+}
 
 export interface AppearanceSettingsFlow {
   snapshot: AppearanceSnapshot | undefined
@@ -66,6 +89,8 @@ export function useAppearanceSettings(): AppearanceSettingsFlow {
         theme: preview?.theme ?? snapshot.requested.theme,
         windowMaterial: preview?.windowMaterial ?? snapshot.requested.windowMaterial,
         materialOpacity: preview?.materialOpacity ?? snapshot.requested.materialOpacity,
+        textSize: preview?.textSize ?? snapshot.requested.textSize,
+        conversationWidth: preview?.conversationWidth ?? snapshot.requested.conversationWidth,
       }
     : undefined
 
@@ -74,6 +99,16 @@ export function useAppearanceSettings(): AppearanceSettingsFlow {
     if (theme === 'system') delete document.documentElement.dataset.theme
     else document.documentElement.dataset.theme = theme
   }, [settings?.theme])
+
+  useEffect(() => {
+    const root = document.documentElement
+    const textSize = settings?.textSize ?? 'default'
+    if (textSize === 'default') delete root.dataset.textSize
+    else root.dataset.textSize = textSize
+    const conversationWidth = settings?.conversationWidth ?? 'standard'
+    if (conversationWidth === 'standard') delete root.dataset.conversationWidth
+    else root.dataset.conversationWidth = conversationWidth
+  }, [settings?.textSize, settings?.conversationWidth])
 
   useEffect(() => {
     const root = document.documentElement
@@ -113,7 +148,13 @@ export function useAppearanceSettings(): AppearanceSettingsFlow {
     setSaveError(undefined)
     setPreview(
       kind === 'reset'
-        ? { theme: 'system', windowMaterial: 'system', materialOpacity: 85 }
+        ? {
+            theme: 'system',
+            windowMaterial: 'system',
+            materialOpacity: 85,
+            textSize: 'default',
+            conversationWidth: 'standard',
+          }
         : (update ?? null),
     )
 

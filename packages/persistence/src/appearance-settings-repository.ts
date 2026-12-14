@@ -15,11 +15,15 @@ const DEFAULT_APPEARANCE_SETTINGS = {
   theme: 'system',
   windowMaterial: 'system',
   materialOpacity: 85,
+  textSize: 'default',
+  conversationWidth: 'standard',
 } as const
 const appearanceSettingsColumns = {
   theme: appearanceSettings.theme,
   windowMaterial: appearanceSettings.windowMaterial,
   materialOpacity: appearanceSettings.materialOpacity,
+  textSize: appearanceSettings.textSize,
+  conversationWidth: appearanceSettings.conversationWidth,
   revision: appearanceSettings.revision,
 }
 
@@ -53,6 +57,8 @@ export class DrizzleAppearanceSettingsRepository implements AppearanceSettingsRe
       theme: input.theme ?? current.theme,
       windowMaterial: input.windowMaterial ?? current.windowMaterial,
       materialOpacity: input.materialOpacity ?? current.materialOpacity,
+      textSize: input.textSize ?? current.textSize,
+      conversationWidth: input.conversationWidth ?? current.conversationWidth,
     })
   }
 

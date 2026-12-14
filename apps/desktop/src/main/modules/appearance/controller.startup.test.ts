@@ -33,6 +33,8 @@ function fixture(material: AppearanceSettings['windowMaterial'] = 'translucent')
     theme: 'dark',
     windowMaterial: material,
     materialOpacity: 85,
+    textSize: 'default',
+    conversationWidth: 'standard',
     revision: 4,
   }
   let failRead = false
@@ -49,6 +51,8 @@ function fixture(material: AppearanceSettings['windowMaterial'] = 'translucent')
             theme: payload.input.theme ?? saved.theme,
             windowMaterial: payload.input.windowMaterial ?? saved.windowMaterial,
             materialOpacity: payload.input.materialOpacity ?? saved.materialOpacity,
+            textSize: payload.input.textSize ?? saved.textSize,
+            conversationWidth: payload.input.conversationWidth ?? saved.conversationWidth,
             revision: saved.revision + 1,
           }
         return {

@@ -1298,7 +1298,7 @@ export function ComposerEditor({
         contentEditable={!disabled}
         suppressContentEditableWarning
         data-placeholder={placeholder}
-        className="pact-composer-editor min-h-16 max-h-36 min-w-0 flex-1 overflow-y-auto bg-transparent px-2 py-2 text-body leading-relaxed whitespace-pre-wrap break-words text-primary outline-none"
+        className="pact-composer-editor min-h-16 max-h-36 min-w-0 flex-1 overflow-y-auto bg-transparent px-2 py-2 text-composer leading-[1.58] whitespace-pre-wrap break-words text-primary outline-none"
         aria-label={t('conversation.composer.message_aria')}
         aria-disabled={disabled}
         role="combobox"

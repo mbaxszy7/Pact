@@ -13,6 +13,8 @@ import {
   isConfirmedHardRuntimeFailure,
   isRuntimeAgentEnabled,
   LEAD_ROLE_ID,
+  type AppearanceConversationWidth,
+  type AppearanceTextSize,
   type AppearanceTheme,
   type ProjectCatalogState,
   type RuntimeAgentId,
@@ -1777,6 +1779,12 @@ function App(): React.JSX.Element {
                 saveError={appearance.saveError}
                 onThemeChange={(theme: AppearanceTheme) =>
                   void appearance.save('update', { theme })
+                }
+                onTextSizeChange={(textSize: AppearanceTextSize) =>
+                  void appearance.save('update', { textSize })
+                }
+                onConversationWidthChange={(conversationWidth: AppearanceConversationWidth) =>
+                  void appearance.save('update', { conversationWidth })
                 }
                 onMaterialChange={(windowMaterial: WindowMaterial) =>
                   void appearance.save('update', { windowMaterial })

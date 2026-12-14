@@ -6,7 +6,14 @@ import { handleAppearanceRequest } from './handler.js'
 
 function repository(): PactDatabase['appearanceSettingsRepository'] {
   return {
-    read: () => ({ theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 }),
+    read: () => ({
+      theme: 'system',
+      windowMaterial: 'system',
+      materialOpacity: 85,
+      textSize: 'default',
+      conversationWidth: 'standard',
+      revision: 0,
+    }),
     update: () => ({
       status: 'conflict',
       currentRevision: 4,

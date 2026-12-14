@@ -10,6 +10,7 @@ import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useStat
 import { IPC_TRAFFIC_UNIT, MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 
 import { measureMonacoWorkerMessage } from '../../../../shared/logical-ipc-traffic'
+import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { resolveFileLocation, type FileLocation } from './file-location'
 import {
@@ -415,13 +416,16 @@ export function ProjectCodeViewer({
     let themeObserver: MutationObserver | undefined
     let systemTheme: MediaQueryList | undefined
     let disposed = false
-    const syncTheme = (): void => monaco.editor.setTheme(activeTheme())
+    const syncAppearance = (): void => {
+      monaco.editor.setTheme(activeTheme())
+      editor?.updateOptions(readActiveCodeFontMetrics())
+    }
     const pool = poolRef.current
     const dispose = (): void => {
       if (disposed) return
       disposed = true
       themeObserver?.disconnect()
-      systemTheme?.removeEventListener('change', syncTheme)
+      systemTheme?.removeEventListener('change', syncAppearance)
       selectionListener?.dispose()
       scrollListener?.dispose()
       layoutListener?.dispose()
@@ -466,9 +470,9 @@ export function ProjectCodeViewer({
         stickyScroll: { enabled: false },
         wordWrap: 'on',
         wrappingIndent: 'indent',
-        fontFamily: 'JetBrains Mono Variable, SFMono-Regular, Consolas, monospace',
-        fontSize: 13,
-        lineHeight: 20,
+        fontFamily:
+          "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, monospace",
+        ...readActiveCodeFontMetrics(),
         scrollbar: {
           horizontalScrollbarSize: 9,
           verticalScrollbarSize: 9,
@@ -535,12 +539,12 @@ export function ProjectCodeViewer({
         },
       })
       systemTheme = window.matchMedia('(prefers-color-scheme: dark)')
-      themeObserver = new MutationObserver(syncTheme)
+      themeObserver = new MutationObserver(syncAppearance)
       themeObserver.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['data-theme'],
+        attributeFilter: ['data-theme', 'data-text-size'],
       })
-      systemTheme.addEventListener('change', syncTheme)
+      systemTheme.addEventListener('change', syncAppearance)
     } catch (error) {
       dispose()
       const err = error instanceof Error ? error : new Error(String(error))
@@ -947,7 +951,12 @@ export function ProjectDiffViewer({
     let themeObserver: MutationObserver | undefined
     let systemTheme: MediaQueryList | undefined
     let disposed = false
-    const syncTheme = (): void => monaco.editor.setTheme(activeTheme())
+    const syncDiffAppearance = (): void => {
+      monaco.editor.setTheme(activeTheme())
+      const metrics = readActiveCodeFontMetrics()
+      diffEditor?.getOriginalEditor().updateOptions(metrics)
+      diffEditor?.getModifiedEditor().updateOptions(metrics)
+    }
     const pool = poolRef.current
     const publishHunkState = (currentIndex: number, total: number): void => {
       activeHunkIndexRef.current = currentIndex
@@ -978,7 +987,7 @@ export function ProjectDiffViewer({
       if (disposed) return
       disposed = true
       themeObserver?.disconnect()
-      systemTheme?.removeEventListener('change', syncTheme)
+      systemTheme?.removeEventListener('change', syncDiffAppearance)
       diffUpdateListener?.dispose()
       cursorListener?.dispose()
       selectionListener?.dispose()
@@ -1039,9 +1048,9 @@ export function ProjectDiffViewer({
         stickyScroll: { enabled: false },
         wordWrap: initialOptions.wordWrap ? 'on' : 'off',
         diffWordWrap: initialOptions.wordWrap ? 'on' : 'off',
-        fontFamily: 'JetBrains Mono Variable, SFMono-Regular, Consolas, monospace',
-        fontSize: 13,
-        lineHeight: 20,
+        fontFamily:
+          "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, monospace",
+        ...readActiveCodeFontMetrics(),
         padding: { top: 12, bottom: 12 },
         scrollbar: { horizontalScrollbarSize: 9, verticalScrollbarSize: 9, useShadows: false },
         theme: activeTheme(),
@@ -1161,12 +1170,12 @@ export function ProjectDiffViewer({
         },
       })
       systemTheme = window.matchMedia('(prefers-color-scheme: dark)')
-      themeObserver = new MutationObserver(syncTheme)
+      themeObserver = new MutationObserver(syncDiffAppearance)
       themeObserver.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['data-theme'],
+        attributeFilter: ['data-theme', 'data-text-size'],
       })
-      systemTheme.addEventListener('change', syncTheme)
+      systemTheme.addEventListener('change', syncDiffAppearance)
     } catch (error) {
       dispose()
       const err = error instanceof Error ? error : new Error(String(error))

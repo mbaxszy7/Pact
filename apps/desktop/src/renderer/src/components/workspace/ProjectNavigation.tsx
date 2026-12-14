@@ -1888,7 +1888,7 @@ export function ProjectNavigation({
                   }}
                 >
                   <button
-                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-caption text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-data-[menu-open=true]/session:bg-row-hover group-data-[menu-open=true]/session:text-primary data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem]' : '[@media(hover:none)]:pr-[4rem]'}`}
+                    className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-session text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-data-[menu-open=true]/session:bg-row-hover group-data-[menu-open=true]/session:text-primary data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem]' : '[@media(hover:none)]:pr-[4rem]'}`}
                     data-selected={selected}
                     aria-disabled={row.pending || undefined}
                     aria-current={selected ? 'page' : undefined}
@@ -2102,7 +2102,7 @@ export function ProjectNavigation({
         />
         <button
           ref={settingsButtonRef}
-          className="flex min-h-9 w-full items-center gap-group rounded-xl px-group py-2 text-left text-body font-medium text-primary transition-colors duration-150 hover:bg-row-hover"
+          className="flex min-h-9 w-full items-center gap-group rounded-xl px-group py-2 text-left text-ui font-medium text-primary transition-colors duration-150 hover:bg-row-hover"
           type="button"
           onClick={() => {
             drag.cancel()
@@ -2224,7 +2224,7 @@ function ProjectInlineRenameForm({
     >
       <input
         ref={inputRef}
-        className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-body text-primary caret-focus focus-visible:outline-none"
+        className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-ui text-primary caret-focus focus-visible:outline-none"
         aria-label={t('nav.project.name_aria')}
         aria-invalid={Boolean(error)}
         aria-describedby={error ? errorId : undefined}
@@ -2356,7 +2356,7 @@ function ProjectNavigationHeader({
     >
       <button
         ref={rowButtonRef}
-        className="flex h-9 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-xl text-left text-body font-medium text-primary [@media(hover:none)]:pr-16"
+        className="flex h-9 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-xl text-left text-ui font-medium text-primary [@media(hover:none)]:pr-16"
         aria-label={
           collapsed
             ? t('nav.project.expand_aria', { name: project.name })

@@ -36,31 +36,49 @@ colors:
   diff-removed-dark: '#402421'
 typography:
   display:
-    fontFamily: 'Inter Variable, Inter, ui-sans-serif, system-ui, sans-serif'
-    fontSize: '45px'
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '44px'
     fontWeight: 500
-    lineHeight: 1.07
-    letterSpacing: '-0.03em'
-  title:
-    fontFamily: 'Inter Variable, Inter, ui-sans-serif, system-ui, sans-serif'
-    fontSize: '32px'
-    fontWeight: 500
-    lineHeight: 1.125
+    lineHeight: 1.09
     letterSpacing: '-0.025em'
-  body:
-    fontFamily: 'Inter Variable, Inter, ui-sans-serif, system-ui, sans-serif'
-    fontSize: '14px'
-    fontWeight: 400
-    lineHeight: 1.43
+  title:
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '28px'
+    fontWeight: 500
+    lineHeight: 1.21
+    letterSpacing: '-0.02em'
+  subtitle:
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '19px'
+    fontWeight: 600
+    lineHeight: 1.37
+    letterSpacing: '-0.015em'
+  heading:
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '16.5px'
+    fontWeight: 600
+    lineHeight: 1.4
     letterSpacing: '-0.01em'
+  body:
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '15px'
+    fontWeight: 400
+    lineHeight: 1.64
+    letterSpacing: '-0.005em'
+  ui:
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
+    fontSize: '13.5px'
+    fontWeight: 500
+    lineHeight: 1.48
+    letterSpacing: 'normal'
   label:
-    fontFamily: 'Inter Variable, Inter, ui-sans-serif, system-ui, sans-serif'
+    fontFamily: 'Google Sans Flex Variable, Google Sans Flex, ui-sans-serif, system-ui, sans-serif'
     fontSize: '12px'
     fontWeight: 500
-    lineHeight: 1.33
-    letterSpacing: '-0.01em'
+    lineHeight: 1.42
+    letterSpacing: 'normal'
   code:
-    fontFamily: 'JetBrains Mono Variable, SFMono-Regular, Consolas, monospace'
+    fontFamily: 'Google Sans Code Variable, Google Sans Code, SFMono-Regular, Consolas, monospace'
     fontSize: '13px'
     fontWeight: 400
     lineHeight: 1.54
@@ -181,20 +199,23 @@ The palette uses porcelain and obsidian as environmental canvases, inset work sh
 
 ## Typography
 
-- **Display Font:** Inter Variable with CJK (`PingFang SC`, `Hiragino Sans GB`, `Microsoft YaHei UI`, `Microsoft YaHei`, `Noto Sans CJK SC`) and platform sans fallbacks
-- **Body Font:** Inter Variable with CJK and platform sans fallbacks
-- **Label/Mono Font:** JetBrains Mono Variable for code, paths, hashes, commands, and measurement only
+- **Display Font:** Google Sans Flex Variable (weight + optical-size axes) with CJK (`PingFang SC`, `Hiragino Sans GB`, `Microsoft YaHei UI`, `Microsoft YaHei`, `Noto Sans CJK SC`) and platform sans fallbacks
+- **Body Font:** Google Sans Flex Variable with CJK and platform sans fallbacks (explicitly scoping bundled subsets to Latin/Latin-Ext so CJK punctuation and native OS color emoji stay on platform fonts)
+- **Label/Mono Font:** Google Sans Code Variable for code, paths, hashes, commands, terminal, and measurement only
 
-**Character:** Geometric and conversational. Weight 500 provides compact confidence; size, alignment, and spacing do most hierarchy work. Under `zh-Hans`, `<html lang="zh-Hans">` drives native CJK glyph selection and tabular numerals keep numbers aligned across both locales.
+**Character:** Open, geometric, and calm for multi-hour coding sessions. Weight 500 carries everyday UI emphasis, weight 600 anchors Markdown headings (`h1`/`h2`/`h3`), and dark mode applies subtle leading (`1.68`) and tracking compensation. Under `zh-Hans`, `<html lang="zh-Hans">` drives native CJK glyph selection and tabular numerals keep numbers aligned across both locales.
 
 ### Hierarchy
 
-- **Display** (500, 45px/48px): onboarding and intentional empty states only.
-- **Title** (500, 32px/36px): top-level settings and Project overview surfaces.
-- **Subtitle** (500, 18px/24px): Session, panel, and Artifact titles.
-- **Body** (400, 14px/20px): transcript, forms, and general interface content.
-- **Label** (500, 12px/16px): metadata, toolbar labels, chips, and navigation.
-- **Code** (400, 13px/20px): source, Diff, terminal, commands, identifiers, and measurements.
+- **Display** (500, 44px/48px): onboarding and intentional empty states only.
+- **Title** (500, 28px/34px): top-level settings and Project overview surfaces.
+- **Subtitle / Markdown `h1`** (600, 19px/26px): Session, panel, Artifact titles, and primary Markdown headings (`h2` 16.5px/600, `h3` 15px/600).
+- **Body** (400, 15px/24px, prose leading 1.64 light / 1.68 dark): transcript, plans, and long-form reading surfaces (composer 14.5px).
+- **Interface / Nav (`--text-ui`)** (400–500, 13.5px/20px; session rows 13px): sidebar projects/sessions, topbar breadcrumbs, and primary action buttons.
+- **Label** (500, 12px/17px): metadata, toolbar labels, chips, Work Log rows, and statusbar cues.
+- **Code** (400, 13px/20px; inline `0.88em`): source, Diff, terminal, commands, identifiers, and measurements.
+
+**Configurable Reading Preferences (Settings → Appearance):** Text size offers four immediate semantic presets (`small` 14px/12px, `default` 15px/13px, `large` 16px/14px, `xl` 17px/15px prose/code) that scale semantic typography variables plus Monaco and xterm font sizes without scaling layout spacing or browser zoom. Conversation width offers `standard` (`clamp(44rem, 82cqw, 52rem)`) and `wide` (`clamp(52rem, 94cqw, 76rem)`).
 
 **The Mid-weight Ceiling Rule.** Use weight 500 for normal emphasis and 600 only when compact accessibility testing proves 500 insufficient. Product UI never inherits marketing-scale display type.
 
@@ -239,7 +260,7 @@ Windows opaque Solid windows use system corner and shadow treatment, without a m
 - **Primary:** charcoal with white text in light mode; pale inverse with dark text in dark mode.
 - **Project actions:** New Session, Rename and Archive controls are hidden at rest and appear together on Project header Hover or `:focus-within`. Rename uses a 14px Pencil beside Archive. Session Archive also appears on Hover/focus. Archive uses a 14px icon inside a 28px hit area. Idle archive acts directly; active work opens the Pact archive confirmation. The summary notice retains individual Undo actions without restarting tasks.
 
-Archive confirmation uses the current raised surface, Inter body/18px title, 14px corners and dialog
+Archive confirmation uses the current raised surface, Google Sans Flex body/19px title, 14px corners and dialog
 shadow. A compact header names the action; complete target and affected Session names remain readable.
 Flat task rows separate current activity from the later Stop outcome. Cancel receives initial focus;
 Stop and archive names its consequence. During stopping, the same modal retains focus, displays
@@ -489,7 +510,7 @@ An active Project can dock or maximize an Integrated Terminal panel as an indepe
 rounded card (`14px` sheet radius matching the workspace sheets, separated from the session
 sheet above by an `8px` gutter) (`Ctrl+\`` or the header Terminal toggle). It renders on a calm
 Light porcelain well (`#f3f7fb`) and Dark midnight-slate `--pact-code-block-surface` (`#0e1620`,
-preserving `--pact-material-code-alpha`under Translucent material) in`13px`/`1.42`line-height`JetBrains Mono Variable`, with opaque crisp glyphs, a soft neutral `2px × 14px`vertically centered rounded bar caret (muted
+preserving `--pact-material-code-alpha`under Translucent material) in`13px`/`1.42`line-height`Google Sans Code Variable`, with opaque crisp glyphs, a soft neutral `2px × 14px`vertically centered rounded bar caret (muted
 when unfocused), legible`SGR 7`reverse-video contrast, soft Iris selection tints in both themes,
 and automatic selection clearing on copy, paste, or typed input. A single 36 px header carries a subtle terminal icon,`tablist`tabs (status dot with screen-reader label and reserved close-button slot), a`+`creation action, a compact **Quick Scripts** split dropdown (run saved Project verification commands on user click, batch-import from`package.json`, or manage scripts in a modal, with viewport-clamped drop-up height so tall script lists scroll cleanly without top-edge clipping), Maximize/Restore, and Collapse; a centered pill resize separator inside the `8px`gutter matching`.workspace-separator`resizes cleanly with`140 px`minimum height, and a`220 ms` `--ease-silk-out` height and opacity transition (`100 ms`fade under reduced motion,`fill: 'forwards'` during collapse) avoids post-fade flicker while moving focus into the ready terminal immediately on open. When a quick script exits non-zero, a compact inline banner offers one-click insertion of the ANSI-stripped tail output into the Composer draft without auto-sending. Closing a tab with an active subprocess opens an inline non-modal confirmation with Keep open focused first, while App Quit terminates open terminals gracefully without blocking exit.
 
