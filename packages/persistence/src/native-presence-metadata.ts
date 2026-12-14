@@ -56,6 +56,39 @@ function projectNativeIssueRun(
     : undefined
 }
 
+/**
+ * Binding-level continuation cursor guard ("live work or unsuperseded crash cut").
+ * Live active turns and live `pending` background effects always block. A terminal historical
+ * `unknown` / unacknowledged persistent run blocks only until a later persistent non-abandoned
+ * turn of at-least-equal write privilege (`later.turn_write_access = 'write'` or the earlier
+ * run itself was `'read_only'`) completes and settles cleanly on the same binding generation.
+ * Uses `agent_runs_native_role_generation_latest_idx` (`session_id, role_id, binding_generation, created_at`)
+ * with zero table scans while preserving raw `native_effects_state = 'unknown'` for destructive workspace guards.
+ */
+export function isPersistentTurnNotSupersededSql() {
+  return sql`(
+    ${agentRuns.status} IN ('starting', 'running', 'recovering')
+    OR ${agentRuns.nativeEffectsState} = 'pending'
+    OR NOT EXISTS (
+      SELECT 1 FROM ${agentRuns} AS later INDEXED BY agent_runs_native_role_generation_latest_idx
+      WHERE later.session_id = ${agentRuns.sessionId}
+        AND later.role_id = ${agentRuns.roleId}
+        AND later.binding_generation = ${agentRuns.bindingGeneration}
+        AND later.created_at >= ${agentRuns.createdAt}
+        AND later.rowid > ${agentRuns}.rowid
+        AND later.agent_id = ${agentRuns.agentId}
+        AND later.fork_source_run_id IS NULL
+        AND later.role_persistence = 'persistent'
+        AND later.control_disposition <> 'abandoned'
+        AND (later.turn_write_access = 'write' OR ${agentRuns.turnWriteAccess} = 'read_only')
+        AND later.status = 'completed'
+        AND later.dispatch_phase = 'ended'
+        AND later.native_outcome = 'completed'
+        AND later.native_effects_state = 'settled'
+    )
+  )`
+}
+
 /** Narrow current metadata only; no private JSON decoding, bodies or native I/O. */
 export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessionId: string) {
   const roleRows = database

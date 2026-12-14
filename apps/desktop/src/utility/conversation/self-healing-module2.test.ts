@@ -1721,4 +1721,159 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       await f.dispose()
     }
   })
+
+  it('auto-resumes write Lead after parallel read-only fanout when an earlier restart-interrupted Lead run on the same binding generation was superseded by a settled write turn', async () => {
+    const f = await createModule2Fixture('claude')
+    try {
+      // 1. Seed a historical restart-interrupted Lead run on binding_generation = 1 (unknown + retained).
+      const interrupted = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Interrupted Lead work before restart',
+        commentIds: [],
+        expectedCommentsRevision: 0,
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      f.repo.applyEvent(f.sessionId, interrupted.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'lead-same-gen-sid',
+      })
+      f.repo.recordDispatch(interrupted.id, 'accepted', 'lead-same-gen-sid', randomUUID())
+      f.repo.recordNativeEffects(interrupted.id, 'pending')
+      f.repo.recoverInterruptedRuns()
+      expect(f.repo.findRun(interrupted.id)).toMatchObject({
+        status: 'interrupted',
+        nativeEffectsState: 'unknown',
+        nativeEffectsReason: 'pact_restarted',
+        controlDisposition: 'retained',
+      })
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(true)
+
+      // 2. User explicitly sends a follow-up write turn on the SAME binding generation -> completes & settles cleanly.
+      const continueRes = await f.send('继续排查并派发并行核查')
+      expect(continueRes.ok).toBe(true)
+      await f.waitIdle()
+      const recoveredLead = f.repo.latestAgentRun(f.sessionId, 'claude', 1, LEAD_ROLE_ID)!
+      expect(recoveredLead.id).not.toBe(interrupted.id)
+      expect(recoveredLead).toMatchObject({
+        status: 'completed',
+        turnWriteAccess: 'write',
+        nativeEffectsState: 'settled',
+        bindingGeneration: 1,
+      })
+      expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
+
+      // 3. Start a subsequent Lead fanout turn on the same binding generation, enqueue two parallel
+      //    read-only specialist delegations while the parent run is active, then complete & settle parentLead.
+      const parentLead = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: '派发两路并行只读核查',
+        commentIds: [],
+        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      const advisor = f.db.sessionRepository.find(f.sessionId)!.settings.roles[0]!
+      const delA = f.repo.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parentLead.id,
+        rootUserMessageId: parentLead.userMessageId,
+        nativeCallId: 'call-fanout-a',
+        roleSlug: advisor.slug,
+        goal: 'Inspect shard A',
+        doneCriteria: 'Report shard A findings',
+        brief: 'Check shard A',
+      })
+      const delB = f.repo.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parentLead.id,
+        rootUserMessageId: parentLead.userMessageId,
+        nativeCallId: 'call-fanout-b',
+        roleSlug: advisor.slug,
+        goal: 'Inspect shard B',
+        doneCriteria: 'Report shard B findings',
+        brief: 'Check shard B',
+      })
+      if (!delA.ok || !delB.ok) {
+        throw new Error(
+          `Expected both fanout delegations to enqueue: delA=${delA.ok ? 'ok' : delA.code}, delB=${delB.ok ? 'ok' : delB.code}`,
+        )
+      }
+      f.repo.applyEvent(f.sessionId, parentLead.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'lead-fanout-parent-1',
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(parentLead.id, 'settled', 'native_work_drained')
+      for (const delId of [delA.delegationId, delB.delegationId]) {
+        const started = f.repo.beginDelegatedSpecialistRun({
+          delegationId: delId,
+          authorization: { mode: 'auto', isGitRepo: true },
+        })
+        if (!started.ok) throw new Error(`Expected specialist start ok: ${started.reason}`)
+        f.repo.applyEvent(f.sessionId, started.run.id, {
+          type: 'turn.completed',
+          agentId: advisor.agentId,
+          turnId: `spec:${started.run.id}`,
+          outcome: 'completed',
+        })
+        f.repo.recordNativeEffects(started.run.id, 'settled', 'native_work_drained')
+        f.repo.settleDelegatedSpecialistRun({
+          delegationId: delId,
+          status: 'completed',
+          outcomeKind: 'done',
+          resultSummary: `Done ${delId}`,
+          expectedSpecialistRunId: started.run.id,
+        })
+      }
+
+      // 4. Automatic (non-manualRetry) write Lead resumption MUST succeed without `background_work_unconfirmed`!
+      const coreObj: unknown = Reflect.get(f.flow, 'core')
+      const delegationsObj: unknown =
+        coreObj && typeof coreObj === 'object' ? Reflect.get(coreObj, 'delegations') : undefined
+      const executionObj: unknown =
+        delegationsObj && typeof delegationsObj === 'object'
+          ? Reflect.get(delegationsObj, 'execution')
+          : undefined
+      const resumeFn: unknown =
+        executionObj && typeof executionObj === 'object'
+          ? Reflect.get(executionObj, 'resumeLeadAfterDelegation')
+          : undefined
+      if (typeof resumeFn !== 'function') {
+        throw new Error('Expected resumeLeadAfterDelegation on execution coordinator')
+      }
+      const resumed: unknown = await Promise.resolve(
+        Reflect.apply(resumeFn, executionObj, [delA.delegationId]),
+      )
+      expect(resumed).toBe(true)
+      await f.waitIdle()
+
+      const finalA = f.repo.getRoleDelegation(delA.delegationId)!
+      const finalB = f.repo.getRoleDelegation(delB.delegationId)!
+      expect(finalA.resumeFailureReason).toBeNull()
+      expect(finalB.resumeFailureReason).toBeNull()
+      expect(finalA.resumeLeadRunId).toBeTruthy()
+      expect(finalB.resumeLeadRunId).toBe(finalA.resumeLeadRunId)
+      expect(f.repo.findRun(finalA.resumeLeadRunId!)).toMatchObject({
+        status: 'completed',
+        turnWriteAccess: 'write',
+        nativeEffectsState: 'settled',
+      })
+      // Historical interrupted row retains honest physical fact (`unknown` + `retained`).
+      expect(f.repo.findRun(interrupted.id)).toMatchObject({
+        nativeEffectsState: 'unknown',
+        controlDisposition: 'retained',
+      })
+    } finally {
+      await f.dispose()
+    }
+  })
 })
