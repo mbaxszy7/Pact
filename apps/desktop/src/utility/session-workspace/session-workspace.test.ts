@@ -15,6 +15,10 @@ import { PactDatabase } from '@pact/persistence'
 
 import type { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
 
+import {
+  applyLiveBackgroundSessionActivity,
+  decorateSessionCatalogPushEvent,
+} from '../conversation/conversation-admission-gate'
 import { SessionWorkspace } from './session-workspace'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
@@ -647,6 +651,148 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
       process.argv = prevArgv
       Reflect.set(process, 'parentPort', prevParentPort)
       vi.resetModules()
+    }
+  })
+
+  it('projects live background work onto SessionWorkspace reads and catalog mutations without overriding attention or archived states', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-session-bg-activity-'))
+    tempDirs.push(dir)
+    const db = await PactDatabase.open({ filePath: join(dir, 'pact.sqlite'), migrationsFolder })
+    try {
+      const projectId = randomUUID()
+      const sessionId = randomUUID()
+      const now = '2026-12-14T00:00:00.000Z'
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Bg Demo',
+        directoryPath: dir,
+        kind: 'directory',
+        createdAt: now,
+      })
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Bg Session', createdAt: now },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SessionWorkspace read/mutation test does not call DefaultSessionSettings.
+      const defaultSettings = {} as DefaultSessionSettings
+      let liveBgAgent: 'claude' | undefined = 'claude'
+      const workspace = new SessionWorkspace(
+        db.projectCatalogRepository,
+        db.sessionRepository,
+        defaultSettings,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (id) => (id === sessionId ? liveBgAgent : undefined),
+      )
+
+      const loaded = workspace.load({ projectId })
+      expect(loaded.ok && loaded.value.sessions[0]?.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+      const markedRead = workspace.markRead({ sessionId, throughSequence: 1 })
+      expect(markedRead.ok && markedRead.value.session.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+      const renamed = workspace.rename({ sessionId, title: 'Bg Session Renamed' })
+      expect(renamed.ok && renamed.value.session.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+
+      // Group mutations and catalog push events (including resolvedSideChat & group-mutation) preserve live background working state.
+      const createdGroup = workspace.createGroup({
+        projectId,
+        groupId: randomUUID(),
+        name: 'Background Group',
+        color: 'blue',
+        expectedRevision: 0,
+        sessionId,
+      })
+      expect(createdGroup.ok).toBe(true)
+      if (!createdGroup.ok) throw new Error(createdGroup.error.message)
+      expect(createdGroup.value.session?.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+
+      const sideChat = db.conversationRepository.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: sessionId,
+        origin: 'btw',
+      }).sideChat
+      const resolved = workspace.resolveNativeSession(sideChat.id)
+      expect(resolved.ok).toBe(true)
+      if (!resolved.ok) throw new Error(resolved.error.message)
+      expect(resolved.value.session.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+      expect(resolved.value.resolvedSideChat?.activity).toEqual({ state: 'idle' })
+
+      const sideChatRecord = db.sessionRepository.find(sideChat.id)!
+      const pushWithSideChat = decorateSessionCatalogPushEvent(
+        {
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 1,
+            session: db.sessionRepository.find(sessionId)!,
+            resolvedSideChat: sideChatRecord,
+          },
+        },
+        (id) => (id === sessionId || id === sideChat.id ? 'claude' : undefined),
+      )
+      expect(pushWithSideChat.change.session.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+      expect(pushWithSideChat.change.resolvedSideChat?.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+      const pushGroupMutation = decorateSessionCatalogPushEvent(
+        {
+          kind: 'group-mutation',
+          mutation: {
+            kind: 'session_group_set',
+            revision: 2,
+            session: db.sessionRepository.find(sessionId)!,
+          },
+        },
+        (id) => (id === sessionId ? 'claude' : undefined),
+      )
+      expect(pushGroupMutation.mutation.session?.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
+
+      liveBgAgent = undefined
+      const afterSettle = workspace.markRead({ sessionId, throughSequence: 1 })
+      expect(afterSettle.ok && afterSettle.value.session.activity.state).toBe('idle')
+
+      // Never clobbers waiting_for_user or archived sessions.
+      expect(
+        applyLiveBackgroundSessionActivity(
+          { status: 'idle', activity: { state: 'waiting_for_user', agentId: 'claude' } },
+          'claude',
+        ).activity,
+      ).toEqual({ state: 'waiting_for_user', agentId: 'claude' })
+      expect(
+        applyLiveBackgroundSessionActivity(
+          { status: 'archived', activity: { state: 'idle' } },
+          'claude',
+        ).activity,
+      ).toEqual({ state: 'idle' })
+    } finally {
+      db.close()
     }
   })
 })

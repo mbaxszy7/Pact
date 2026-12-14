@@ -8,6 +8,7 @@ import {
   type ProjectSessionDefaultsState,
   type RequestedAgentsInput,
   type RpcResult,
+  type RuntimeAgentId,
   SessionArchiveInput,
   SessionPinInput,
   SessionSidebarHiddenInput,
@@ -59,6 +60,7 @@ import {
 } from '@pact/persistence'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
+import { applyLiveBackgroundSessionActivity } from '../conversation/conversation-admission-gate'
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
 import { buildAgentDisabledError } from '../runtime-preparation/readiness-cache-store'
 import {
@@ -82,7 +84,42 @@ export class SessionWorkspace {
     private readonly onNativeMetadataChanged?: () => void,
     private readonly resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = defaultResolveSessionWorkspaceRoot,
     private readonly sessionWorktrees?: SessionWorktreeManager,
+    private readonly liveBackgroundAgentForSession?: (
+      sessionId: string,
+    ) => RuntimeAgentId | undefined,
   ) {}
+
+  private decorateSession<T extends SessionCatalogPage['sessions'][number]>(session: T): T {
+    return applyLiveBackgroundSessionActivity(
+      session,
+      this.liveBackgroundAgentForSession?.(session.id),
+    )
+  }
+
+  private decorateSessions<T extends SessionCatalogPage['sessions'][number]>(sessions: T[]): T[] {
+    if (!this.liveBackgroundAgentForSession) return sessions
+    return sessions.map((session) => this.decorateSession(session))
+  }
+
+  private decorateChange(change: SessionCatalogChange): SessionCatalogChange {
+    const session = this.decorateSession(change.session)
+    const resolvedSideChat = change.resolvedSideChat
+      ? this.decorateSession(change.resolvedSideChat)
+      : undefined
+    return session === change.session && resolvedSideChat === change.resolvedSideChat
+      ? change
+      : {
+          ...change,
+          session,
+          ...(resolvedSideChat ? { resolvedSideChat } : {}),
+        }
+  }
+
+  private decorateGroupMutation(mutation: SessionGroupMutation): SessionGroupMutation {
+    if (!mutation.session) return mutation
+    const session = this.decorateSession(mutation.session)
+    return session === mutation.session ? mutation : { ...mutation, session }
+  }
 
   readQuitRecent(): NativeSessionRow[] {
     return this.sessions.nativeQuitRecent()
@@ -90,7 +127,10 @@ export class SessionWorkspace {
 
   resolveNativeSession(sessionId: string): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.resolveNativeSession(sessionId) }
+      return {
+        ok: true,
+        value: this.decorateChange(this.sessions.resolveNativeSession(sessionId)),
+      }
     } catch {
       return {
         ok: false,
@@ -130,7 +170,8 @@ export class SessionWorkspace {
 
   load(input: SessionCatalogPageInput): RpcResult<SessionCatalogPage> {
     try {
-      return { ok: true, value: this.sessions.readPage(input.projectId, input.cursor) }
+      const page = this.sessions.readPage(input.projectId, input.cursor)
+      return { ok: true, value: { ...page, sessions: this.decorateSessions(page.sessions) } }
     } catch (error) {
       if (error instanceof StaleCatalogCursorError) {
         return { ok: false, error: { code: 'CONFLICT', message: error.message } }
@@ -144,7 +185,8 @@ export class SessionWorkspace {
 
   loadPage(input: SessionPageInput): RpcResult<SessionPage> {
     try {
-      return { ok: true, value: this.sessions.readSessionPage(input) }
+      const page = this.sessions.readSessionPage(input)
+      return { ok: true, value: { ...page, sessions: this.decorateSessions(page.sessions) } }
     } catch (error) {
       if (error instanceof StaleCatalogCursorError) {
         return { ok: false, error: { code: 'CONFLICT', message: error.message } }
@@ -194,7 +236,11 @@ export class SessionWorkspace {
 
   locate(input: LocateSessionNavigationInput): RpcResult<LocatedSessionNavigation> {
     try {
-      return { ok: true, value: this.sessions.locateSessionNavigation(input) }
+      const located = this.sessions.locateSessionNavigation(input)
+      return {
+        ok: true,
+        value: { ...located, sessions: this.decorateSessions(located.sessions) },
+      }
     } catch {
       return {
         ok: false,
@@ -206,6 +252,10 @@ export class SessionWorkspace {
   loadCreationState(input: SessionCreationStateInput): RpcResult<SessionCreationState> {
     try {
       const current = this.sessions.readSessionCreationState(input)
+      const decorated =
+        current.state === 'present'
+          ? { ...current, session: this.decorateSession(current.session) }
+          : current
       return {
         ok: true,
         value:
@@ -216,7 +266,7 @@ export class SessionWorkspace {
                 revision: current.revision,
                 catalogRevision: current.catalogRevision,
               }
-            : current,
+            : decorated,
       }
     } catch {
       return {
@@ -228,7 +278,10 @@ export class SessionWorkspace {
 
   createGroup(input: CreateSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.sessions.createSessionGroup(input) }
+      return {
+        ok: true,
+        value: this.decorateGroupMutation(this.sessions.createSessionGroup(input)),
+      }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be created.')
     } finally {
@@ -238,7 +291,10 @@ export class SessionWorkspace {
 
   updateGroup(input: UpdateSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.sessions.updateSessionGroup(input) }
+      return {
+        ok: true,
+        value: this.decorateGroupMutation(this.sessions.updateSessionGroup(input)),
+      }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be updated.')
     }
@@ -246,7 +302,10 @@ export class SessionWorkspace {
 
   moveGroup(input: MoveSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.sessions.moveSessionGroup(input) }
+      return {
+        ok: true,
+        value: this.decorateGroupMutation(this.sessions.moveSessionGroup(input)),
+      }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be moved.')
     }
@@ -254,7 +313,10 @@ export class SessionWorkspace {
 
   dissolveGroup(input: DissolveSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.sessions.dissolveSessionGroup(input) }
+      return {
+        ok: true,
+        value: this.decorateGroupMutation(this.sessions.dissolveSessionGroup(input)),
+      }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(
         error,
@@ -267,7 +329,7 @@ export class SessionWorkspace {
 
   setGroup(input: SetSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.sessions.setSessionGroup(input) }
+      return { ok: true, value: this.decorateGroupMutation(this.sessions.setSessionGroup(input)) }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(
         error,
@@ -518,7 +580,7 @@ export class SessionWorkspace {
 
   archiveReceipt(sessionId: string): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.change(sessionId) }
+      return { ok: true, value: this.decorateChange(this.sessions.change(sessionId)) }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'The archive result could not be read.')
     }
@@ -526,7 +588,10 @@ export class SessionWorkspace {
 
   rename(input: SessionRenameInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.rename(input.sessionId, input.title) }
+      return {
+        ok: true,
+        value: this.decorateChange(this.sessions.rename(input.sessionId, input.title)),
+      }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be renamed.')
     } finally {
@@ -545,7 +610,7 @@ export class SessionWorkspace {
     try {
       return {
         ok: true,
-        value: this.sessions.markRead(input.sessionId, input.throughSequence),
+        value: this.decorateChange(this.sessions.markRead(input.sessionId, input.throughSequence)),
       }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be marked read.')
@@ -556,7 +621,7 @@ export class SessionWorkspace {
 
   restore(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.restore(input.sessionId) }
+      return { ok: true, value: this.decorateChange(this.sessions.restore(input.sessionId)) }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be restored.')
     } finally {
@@ -566,7 +631,7 @@ export class SessionWorkspace {
 
   setSidebarHidden(input: SessionSidebarHiddenInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.setSidebarHidden(input) }
+      return { ok: true, value: this.decorateChange(this.sessions.setSidebarHidden(input)) }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(
         error,
@@ -577,7 +642,7 @@ export class SessionWorkspace {
 
   setPinned(input: SessionPinInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.sessions.setPinned(input) }
+      return { ok: true, value: this.decorateChange(this.sessions.setPinned(input)) }
     } catch (error) {
       if (error instanceof SessionPinLimitError) {
         return {
@@ -606,7 +671,7 @@ export class SessionWorkspace {
       return {
         ok: true,
         value: {
-          session: context.value.session,
+          session: this.decorateSession(context.value.session),
           modelCatalogs: {
             claude: { agentId: 'claude', status: 'unavailable', models: [], checkedAt },
             codex: { agentId: 'codex', status: 'unavailable', models: [], checkedAt },
@@ -631,7 +696,10 @@ export class SessionWorkspace {
     if (!prepared.ok) return prepared
     return {
       ok: true,
-      value: { session: context.value.session, modelCatalogs: prepared.value.modelCatalogs },
+      value: {
+        session: this.decorateSession(context.value.session),
+        modelCatalogs: prepared.value.modelCatalogs,
+      },
     }
   }
 
@@ -672,21 +740,23 @@ export class SessionWorkspace {
       return {
         ok: true,
         value: {
-          catalogChange: this.sessions.saveSettings(
-            input.sessionId,
-            {
-              lead: {
-                ...input.settings.lead,
-                permissionMode:
-                  input.settings.lead.permissionMode ?? current.settings.lead.permissionMode,
-                speed:
-                  input.settings.lead.agentId !== current.settings.lead.agentId
-                    ? 'native'
-                    : (input.settings.lead.speed ?? current.settings.lead.speed ?? 'native'),
+          catalogChange: this.decorateChange(
+            this.sessions.saveSettings(
+              input.sessionId,
+              {
+                lead: {
+                  ...input.settings.lead,
+                  permissionMode:
+                    input.settings.lead.permissionMode ?? current.settings.lead.permissionMode,
+                  speed:
+                    input.settings.lead.agentId !== current.settings.lead.agentId
+                      ? 'native'
+                      : (input.settings.lead.speed ?? current.settings.lead.speed ?? 'native'),
+                },
+                roles: input.settings.roles,
               },
-              roles: input.settings.roles,
-            },
-            input.expectedRevision,
+              input.expectedRevision,
+            ),
           ),
           modelCatalogs: resolvedCatalogs,
         },
@@ -761,7 +831,7 @@ export class SessionWorkspace {
           },
         }
       }
-      return { ok: true, value: this.sessions.savePermission(input) }
+      return { ok: true, value: this.decorateChange(this.sessions.savePermission(input)) }
     } catch (error) {
       if (error instanceof OversizedCatalogSessionError) {
         return SessionWorkspace.catalogMutationFailure(error, 'Permissions could not be saved.')
@@ -787,7 +857,7 @@ export class SessionWorkspace {
           },
         }
       }
-      return { ok: true, value: this.sessions.saveSpeed(input) }
+      return { ok: true, value: this.decorateChange(this.sessions.saveSpeed(input)) }
     } catch (error) {
       return {
         ok: false,

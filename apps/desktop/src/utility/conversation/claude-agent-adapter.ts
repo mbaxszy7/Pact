@@ -30,6 +30,7 @@ import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ClaudeLiveSession } from './claude/live-session'
 
 import { AgentExecutionError } from './agent-execution-error'
+import { peekCachedClaudeInChromeEnabled } from './claude/chrome-default'
 import { ClaudeLifecycleCoordinator } from './claude/fork-and-rebuild'
 import { withDeadline } from './claude/permissions-and-settings'
 import { ClaudeTurnSession } from './claude/turn-session'
@@ -207,11 +208,12 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     readonly speed?: 'standard' | 'fast' | 'native' | undefined
   }): boolean {
     const roleId = input.roleId ?? LEAD_ROLE_ID
+    const chromeEnabled = peekCachedClaudeInChromeEnabled({ allowChrome: true, cwd: input.cwd })
     for (const live of this.runtime.liveSessions.values()) {
       if (
         live.signature.sessionId === input.sessionId &&
         live.signature.roleId === roleId &&
-        live.canHandOffBackground(input)
+        live.canHandOffBackground({ ...input, chromeEnabled })
       ) {
         return true
       }

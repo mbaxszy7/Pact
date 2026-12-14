@@ -94,6 +94,7 @@ import {
   CODEX_FEATURE_PROBE_EXIT_MS,
   CODEX_FEATURE_PROBE_RETRY_DELAY_MS,
   CODEX_FEATURE_PROBE_TIMEOUT_MS,
+  WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
   cleanTitle,
 } from './codex/types'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
@@ -1411,7 +1412,7 @@ describe('Codex native launch capabilities', () => {
     ['invalid Boolean', 'code_mode_host stable yes\n'],
     ['unknown stage', 'code_mode_host available true\n'],
     ['empty inventory', ' \n'],
-    ['row overflow', 'shell_tool stable true\n'.repeat(257)],
+    ['row overflow', 'shell_tool stable true\n'.repeat(2049)],
   ])('refuses %s before starting an execution actor', async (_name, inventory) => {
     nativeLaunch.spawn.mockImplementationOnce(() => featureProcess(inventory))
     const adapter = new CodexAgentAdapter('/owned/codex')
@@ -1516,12 +1517,12 @@ describe('Codex native launch capabilities', () => {
 
       // Modifying the executable invalidates the fingerprint cache.
       await writeFile(fakeBin, '#!/bin/sh\n# upgraded binary\n')
+      const largeFeatureOutput = [
+        ...Array.from({ length: 299 }, (_, index) => `feature_${index} stable true`),
+        'code_mode_interrupt under development false',
+      ].join('\n')
       nativeLaunch.spawn
-        .mockImplementationOnce(() =>
-          featureProcess(
-            'code_mode_host stable true\ncode_mode_interrupt under development false\n',
-          ),
-        )
+        .mockImplementationOnce(() => featureProcess(`${largeFeatureOutput}\n`))
         .mockImplementationOnce(() => completedCapabilityActor())
       const adapterD = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
       try {
@@ -1634,7 +1635,7 @@ describe('Codex native launch capabilities', () => {
       const outcome = collectRun(adapter).catch((error: unknown) => error)
       try {
         await vi.advanceTimersByTimeAsync(0)
-        probe[stream].write(Buffer.alloc(64 * 1024 + 1, 'a'))
+        probe[stream].write(Buffer.alloc(256 * 1024 + 1, 'a'))
         await vi.advanceTimersByTimeAsync(0)
         expect(await outcome).toMatchObject({
           kind: 'runtime_incompatible',
@@ -6763,5 +6764,647 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
     expect(cleanTitle('[Pact] Repo · Synced title')).toBeUndefined()
     expect(cleanTitle(`${'a'.repeat(119)}😀tail`)).toBe('a'.repeat(119))
     expect(cleanTitle('  Clean native thread title  ')).toBe('Clean native thread title')
+  })
+
+  it('fast-aborts a read-only turn after two consecutive Windows 1260 sandbox policy failures with zero successes', async () => {
+    let interruptCount = 0
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-1260', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260', turn: { id: 'turn-1260', status: 'inProgress' } },
+          })
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260',
+              turnId: 'turn-1260',
+              item: {
+                id: 'cmd-1',
+                type: 'commandExecution',
+                status: 'failed',
+                aggregatedOutput:
+                  'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+              },
+            },
+          })
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260',
+              turnId: 'turn-1260',
+              item: {
+                id: 'cmd-2',
+                type: 'commandExecution',
+                status: 'failed',
+                aggregatedOutput:
+                  'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+              },
+            },
+          })
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          respond({ id, result: {} })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260', turn: { id: 'turn-1260', status: 'interrupted' } },
+          })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId: randomUUID(),
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo read-only' },
+                comments: [],
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('unelevated'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE.length).toBeLessThanOrEqual(140)
+      expect(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE.slice(0, 140)).toContain('unelevated')
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('requires two distinct consecutive Windows 1260 sandbox errors with zero prior successes before fast-aborting', async () => {
+    const runCommandSequence = async (
+      items: ReadonlyArray<{
+        readonly id: string
+        readonly status: string
+        readonly aggregatedOutput?: string
+      }>,
+    ): Promise<{ interrupted: boolean; completed: boolean }> => {
+      let interrupted = false
+      let completed = false
+      const adapter = new CodexAgentAdapter('/fake/codex', () => {
+        const child = fakeCodexProcess((request, respond, notify) => {
+          const method = String(Reflect.get(request, 'method'))
+          const id = Reflect.get(request, 'id')
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          } else if (method === 'config/read') {
+            respond({ id, result: { config: {}, origins: {} } })
+          } else if (method === 'thread/start' || method === 'thread/settings/update') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                thread: { id: 'th-1260-seq' },
+                approvalPolicy: 'never',
+                approvalsReviewer: 'user',
+                sandboxPolicy: { type: 'readOnly', networkAccess: false },
+                sandbox: { type: 'readOnly', networkAccess: false },
+              },
+            })
+          } else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-seq', status: 'inProgress', items: [] } } })
+            notify({
+              method: 'turn/started',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'inProgress' } },
+            })
+            for (const item of items) {
+              notify({
+                method: 'item/completed',
+                params: {
+                  threadId: 'th-1260-seq',
+                  turnId: 'turn-seq',
+                  item: { type: 'commandExecution', ...item },
+                },
+              })
+            }
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-seq',
+                turnId: 'turn-seq',
+                item: { id: 'ans', type: 'agentMessage', text: 'Done inspecting.' },
+              },
+            })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'completed' } },
+            })
+          } else if (method === 'turn/interrupt') {
+            interrupted = true
+            respond({ id, result: {} })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'interrupted' } },
+            })
+          }
+        })
+        return {
+          child,
+          close: async () => {
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      })
+      try {
+        for await (const ev of adapter.run(
+          {
+            runId: randomUUID(),
+            sessionId: randomUUID(),
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            roleId: 'aide',
+            turnWriteAccess: 'read_only',
+            permissionMode: 'full',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: randomUUID(), content: 'Inspect repo' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        )) {
+          if (ev.type === 'turn.completed') completed = true
+        }
+      } finally {
+        await adapter.dispose()
+      }
+      return { interrupted, completed }
+    }
+
+    const err1260 = 'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)'
+
+    // Non-consecutive 1260 (ordinary failure in between) does NOT abort.
+    expect(
+      await runCommandSequence([
+        { id: 'c1', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c2', status: 'failed', aggregatedOutput: 'rg: exit code 1 (no matches)' },
+        { id: 'c3', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Duplicate item.id frame does NOT double-count.
+    expect(
+      await runCommandSequence([
+        { id: 'c-dup', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c-dup', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Any prior success disables 1260 fast-abort for the turn.
+    expect(
+      await runCommandSequence([
+        { id: 'c-ok', status: 'completed', aggregatedOutput: 'git status clean' },
+        { id: 'c-f1', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c-f2', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Bare "blocked by group policy" without CreateProcessWithLogonW / codex-command-runner does NOT abort.
+    expect(
+      await runCommandSequence([
+        {
+          id: 'c-g1',
+          status: 'failed',
+          aggregatedOutput: 'This program is blocked by group policy',
+        },
+        {
+          id: 'c-g2',
+          status: 'failed',
+          aggregatedOutput: 'This program is blocked by group policy',
+        },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Missing/empty item.id frames cannot prove distinct commands and do NOT abort.
+    expect(
+      await runCommandSequence([
+        { id: '', status: 'failed', aggregatedOutput: err1260 },
+        { id: '', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Two 1260 frames racing with a natural turn/completed(completed) MUST NOT throw runtime_incompatible:
+    // the adapter settles cleanly and delivers the completed answer via archived terminal snapshot.
+    let archivedCompleted = false
+    const raceAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-race' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-race', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-race', turn: { id: 'turn-race', status: 'inProgress' } },
+          })
+          for (const cmdId of ['c-done-1', 'c-done-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-race',
+                turnId: 'turn-race',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput: err1260,
+                },
+              },
+            })
+          }
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260-race',
+              turnId: 'turn-race',
+              item: { id: 'ans-race', type: 'agentMessage', text: 'Answer still succeeded.' },
+            },
+          })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260-race', turn: { id: 'turn-race', status: 'completed' } },
+          })
+        } else if (method === 'turn/interrupt') {
+          respond({ id, result: {} })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+    try {
+      let fgCompleted = false
+      for await (const ev of raceAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId: randomUUID(),
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          roleId: 'aide',
+          turnWriteAccess: 'read_only',
+          permissionMode: 'full',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId: randomUUID(),
+            message: { id: randomUUID(), content: 'Inspect repo' },
+            comments: [],
+          },
+          host: {
+            effects: {
+              recordArchivedEvent: (archivedEv) => {
+                if (archivedEv.type === 'turn.completed' && archivedEv.outcome === 'completed') {
+                  archivedCompleted = true
+                }
+              },
+            },
+          },
+        },
+        new AbortController().signal,
+      )) {
+        if (ev.type === 'turn.completed' && ev.outcome === 'completed') fgCompleted = true
+      }
+      expect(fgCompleted || archivedCompleted).toBe(true)
+    } finally {
+      await raceAdapter.dispose()
+    }
+  })
+
+  it('bounds foreground wait with awaiting_terminal unknown_delivery when 1260 turn/interrupt fails and settles on late exact turn/completed', async () => {
+    let interruptCount = 0
+    let emitLateNotify: ((msg: object) => void) | undefined
+    const effects: string[] = []
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        emitLateNotify = notify
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-stuck' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-stuck', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-stuck', turn: { id: 'turn-stuck', status: 'inProgress' } },
+          })
+          for (const cmdId of ['cmd-1', 'cmd-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-stuck',
+                turnId: 'turn-stuck',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput:
+                    'codex-command-runner-0.177.3.exe failed with code 1260 (blocked by group policy)',
+                },
+              },
+            })
+          }
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          // Refuse interrupt and hold turn/completed until after foreground yields unknown_delivery.
+          respond({ id, error: { code: -32000, message: 'Interrupt refused' } })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    const runId = randomUUID()
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId,
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo' },
+                comments: [],
+              },
+              host: {
+                effects: {
+                  reportNativeEffects: (report) => {
+                    effects.push(report.state)
+                  },
+                },
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'unknown_delivery',
+        message: expect.stringContaining('sandbox abort could not be confirmed'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(effects).toContain('unknown')
+      expect(effects).not.toContain('settled')
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+
+      // Late exact turn/completed(interrupted) with zero remaining operations settles cleanly.
+      emitLateNotify?.({
+        method: 'turn/completed',
+        params: {
+          threadId: 'th-1260-stuck',
+          turn: { id: 'turn-stuck', status: 'interrupted' },
+        },
+      })
+      await vi.waitFor(() => {
+        expect(effects).toContain('settled')
+        expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('clears confirmed-terminated parallel root command via C2 grace when 1260 policy abort triggers and CLI omits item/completed', async () => {
+    let interruptCount = 0
+    let terminateCount = 0
+    const effects: string[] = []
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-c2' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-c2', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-c2', turn: { id: 'turn-c2', status: 'inProgress' } },
+          })
+          // Parallel root command stays open (CLI will omit its item/completed after terminate).
+          notify({
+            method: 'item/started',
+            params: {
+              threadId: 'th-1260-c2',
+              turnId: 'turn-c2',
+              item: {
+                id: 'cmd-parallel',
+                type: 'commandExecution',
+                source: 'agent',
+                processId: 'proc-parallel',
+                command: 'rg foo',
+              },
+            },
+          })
+          for (const cmdId of ['cmd-1260-1', 'cmd-1260-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-c2',
+                turnId: 'turn-c2',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput:
+                    'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+                },
+              },
+            })
+          }
+        } else if (method === 'thread/backgroundTerminals/list') {
+          respond({
+            id,
+            result: {
+              data: [
+                {
+                  itemId: 'cmd-parallel',
+                  processId: 'proc-parallel',
+                  command: 'rg foo',
+                  cwd: '/project',
+                },
+              ],
+              nextCursor: null,
+            },
+          })
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          respond({ id, result: {} })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260-c2', turn: { id: 'turn-c2', status: 'interrupted' } },
+          })
+        } else if (method === 'thread/backgroundTerminals/terminate') {
+          terminateCount += 1
+          respond({ id, result: { terminated: true } })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    const runId = randomUUID()
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId,
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo' },
+                comments: [],
+              },
+              host: {
+                effects: {
+                  reportNativeEffects: (report) => {
+                    effects.push(report.state)
+                  },
+                },
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('unelevated'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(terminateCount).toBeGreaterThanOrEqual(1)
+      expect(effects).toContain('settled')
+      expect(effects).not.toContain('unknown')
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
+    } finally {
+      await adapter.dispose()
+    }
   })
 })

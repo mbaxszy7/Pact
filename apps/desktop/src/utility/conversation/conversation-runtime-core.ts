@@ -193,14 +193,7 @@ export interface ConversationCoordinatorRegistry {
   readonly stopSession: (sessionId: string) => RpcResult<ConversationPatch>
 }
 
-/**
- * Single authoritative runtime state owner shared by all deep Conversation coordinators.
- *
- * Replaces the former 3 shallow `*Host` callback bags (`ConversationHandoffHost`,
- * `ConversationSideChatHost`, `ConversationCollaborationHost`) with direct typed
- * ownership of live operational maps, adapter/pool registries, stream traces,
- * markdown projection worker, and the serialized `publish()` pipeline.
- */
+/** Single authoritative runtime state owner shared by all Conversation coordinators. */
 export class ConversationRuntimeCore {
   readonly nativeIncarnation = randomUUID()
   nativeRevision = 0
@@ -385,7 +378,8 @@ export class ConversationRuntimeCore {
   }
 
   publishSessionCatalogPush(event: SessionCatalogPushEvent): void {
-    if (!this.disposed) this.notifyListeners(this.sessionCatalogPushListeners, event)
+    if (!this.disposed)
+      this.notifyListeners(this.sessionCatalogPushListeners, this.gate.decorateCatalogPush(event))
   }
 
   adapterSlotKeyForRun(
@@ -1741,6 +1735,7 @@ export class ConversationRuntimeCore {
           input.sessionId,
         )
         page.header.forkBlocked = this.gate.forkBlocked(input.sessionId)
+        page.header.session = this.gate.decorateSessionActivity(page.header.session)
         page.header.sessionIssues = this.gate.sessionIssues(
           input.sessionId,
           page.header.nativeContexts ?? [],
@@ -2352,6 +2347,9 @@ export class ConversationRuntimeCore {
     if (streamTrace) this.bumpStreamTrace(streamTrace, streamTrace.data.publication, 'attempts')
     let notificationEvents: SessionNotificationEvent[] = []
     try {
+      if (this.nativeObservations.size > 0) {
+        patch.session = this.gate.decorateSessionActivity(patch.session)
+      }
       if (!progress) {
         this.archiveAndQuit.nativeMetadataChanged()
         this.collaboration.schedulePendingRoutedContinuations()

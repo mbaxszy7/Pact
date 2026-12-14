@@ -333,6 +333,10 @@ export class ClaudePlanCaptureCoordinator {
     })
   }
 
+  hasPendingOrCommittedForegroundDelegations(): boolean {
+    return this.validatedDelegations.length > 0 || this.committedDelegationCount > 0
+  }
+
   recordValidatedDelegation(
     args: DelegateRoleInput,
     toolUseId?: string,
@@ -1015,6 +1019,7 @@ export class ClaudePlanCaptureCoordinator {
       )
       .then((result) => {
         if (!result.ok) {
+          this.committedDelegationCount = Math.max(0, this.committedDelegationCount - 1)
           recordDiagnostic({
             operation: 'native_check',
             phase: 'blocked',
@@ -1030,6 +1035,7 @@ export class ClaudePlanCaptureCoordinator {
         return undefined
       })
       .catch((error: unknown) => {
+        this.committedDelegationCount = Math.max(0, this.committedDelegationCount - 1)
         const classified = classifyAgentError(error)
         recordDiagnostic({
           operation: 'native_check',

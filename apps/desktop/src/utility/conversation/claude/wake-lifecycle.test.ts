@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion, vitest/require-mock-type-parameters -- Protocol stubs intentionally supply only fields consumed by the adapter. */
 import type { query as sdkQuery, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 
+import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { realpathSync } from 'node:fs'
@@ -224,9 +225,19 @@ function createControlledLiveHarness(): ControlledLiveHarness {
   }
 }
 
+async function disposeControlledLiveContext(ctx: {
+  harness: ControlledLiveHarness
+  adapter: ClaudeAgentAdapter
+}): Promise<void> {
+  ctx.harness.closeStream()
+  ctx.harness.child.emit('close', 0, null)
+  await ctx.adapter.dispose()
+}
+
 describe('Claude persistent live session & slim wake lease', () => {
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllEnvs()
   })
 
   it('decides reuse, in-session model update, or restart_and_resume purely from session signature', () => {
@@ -242,6 +253,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       permissionMode: 'ask',
       speed: 'standard',
       requestSessionTitle: true,
+      chromeEnabled: false,
     }
     expect(decideClaudeSessionTransition(undefined, base, true)).toEqual({
       type: 'restart_and_resume',
@@ -266,6 +278,9 @@ describe('Claude persistent live session & slim wake lease', () => {
       type: 'restart_and_resume',
     })
     expect(decideClaudeSessionTransition(base, { ...base, cwd: '/other' }, true)).toEqual({
+      type: 'restart_and_resume',
+    })
+    expect(decideClaudeSessionTransition(base, { ...base, chromeEnabled: true }, true)).toEqual({
       type: 'restart_and_resume',
     })
   })
@@ -554,6 +569,7 @@ describe('Claude persistent live session & slim wake lease', () => {
   })
 
   it('parks the persistent session cleanly when the 30s wake lease expires and closes it after the 3m idle TTL', async () => {
+    vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
     vi.useFakeTimers()
     const harness = createControlledLiveHarness()
     const adapter = new ClaudeAgentAdapter('/fake/claude', {
@@ -837,6 +853,11 @@ describe('Claude persistent live session & slim wake lease', () => {
         (issue) => issue.phase === 'background_working',
       )
       expect(bgIssueAfterT2?.backgroundStop?.runId).toBe(run2.id)
+      // Live background work projects `agent_working` onto session activity so Sidebar & Header stay active.
+      expect(pageAfterT2.value.header.session.activity).toEqual({
+        state: 'agent_working',
+        agentId: 'claude',
+      })
 
       // Turn 3: user sends immediately while bg-live-1 is STILL running -> NO queue, immediate execution on SAME live session!
       const send3 = await sendMsg('Follow-up while background task keeps running')
@@ -894,6 +915,11 @@ describe('Claude persistent live session & slim wake lease', () => {
       await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
       expect(db.conversationRepository.findRun(run3.id)?.status).toBe('completed')
       expect(db.conversationRepository.findRun(run3.id)?.nativeEffectsState).toBe('settled')
+      const pageAfterT3 = await flow.load({ scope: 'messages', sessionId })
+      if (!pageAfterT3.ok || pageAfterT3.value.scope !== 'messages') {
+        throw new Error('Expected messages page after Turn 3')
+      }
+      expect(pageAfterT3.value.header.session.activity.state).toBe('idle')
     } finally {
       await flow.dispose()
       db.close()
@@ -1033,6 +1059,7 @@ describe('Claude persistent live session & slim wake lease', () => {
   })
 
   it('refuses to overwrite a retiring ClaudeLiveSession whose OS process has not exited yet', async () => {
+    vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
     vi.useFakeTimers()
     const harness = createControlledLiveHarness()
     const querySpy = vi.fn(harness.query)
@@ -1103,6 +1130,824 @@ describe('Claude persistent live session & slim wake lease', () => {
       harness.child.emit('close', 0, null)
       await adapter.dispose()
       vi.useRealTimers()
+    }
+  })
+
+  it('clears stale hasWakeCandidate once a new foreground assistant round consumes a foreground task_notification (no 30s wake wait)', async () => {
+    vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    vi.useFakeTimers()
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const effects: string[] = []
+    try {
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            runId: run1Id,
+            sessionId,
+            nativeSessionId,
+            host: {
+              effects: {
+                reportNativeEffects: (report) => {
+                  effects.push(report.state)
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(harness.receivedPrompts).toHaveLength(1)
+
+      // Foreground assistant round 1, then a background task starts and completes mid-turn.
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-round-1',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Checking status...' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-mid-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-mid-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      // New foreground assistant round 2 folds and consumes that task_notification before result!
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-round-2',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'All checks finished, delegating next.' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'All checks finished, delegating next.',
+      } as SDKMessage)
+
+      await turn1
+      await vi.advanceTimersByTimeAsync(0)
+      // Must settle immediately without entering the 30s wake lease!
+      expect(effects).toContain('settled')
+      expect(adapter.hasActiveBackgroundWork(run1Id)).toBe(false)
+    } finally {
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      await adapter.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips root wake lease after a foreground delegation commits, while preserving real post-terminal background wakes', async () => {
+    vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    vi.useFakeTimers()
+    const setupCommittedDelegation = async (withPostTerminalBgTask: boolean) => {
+      const harness = createControlledLiveHarness()
+      let capturedDelegateHandler: ((raw: unknown, extra: unknown) => Promise<unknown>) | undefined
+      const wrappedQuery: typeof sdkQuery = (params) => {
+        const leadServer = params.options?.mcpServers?.pact_lead as
+          | { instance?: object | undefined }
+          | undefined
+        const tools = leadServer?.instance
+          ? Reflect.get(leadServer.instance, '_registeredTools')
+          : undefined
+        const tool =
+          tools && typeof tools === 'object' ? Reflect.get(tools, 'delegate_role') : undefined
+        capturedDelegateHandler =
+          tool && typeof tool === 'object'
+            ? (Reflect.get(tool, 'handler') as typeof capturedDelegateHandler)
+            : undefined
+        return harness.query(params)
+      }
+
+      const adapter = new ClaudeAgentAdapter('/fake/claude', {
+        query: wrappedQuery,
+        spawn: harness.spawn as never,
+        getSessionInfo: vi.fn() as never,
+      })
+      const sessionId = randomUUID()
+      const nativeSessionId = randomUUID()
+      const runId = randomUUID()
+      const effects: string[] = []
+      const enqueued: string[] = []
+      const bgReports: string[] = []
+      const turn = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            runId,
+            sessionId,
+            nativeSessionId,
+            roleId: 'lead',
+            subagentDepth: 0,
+            host: {
+              effects: {
+                reportNativeEffects: (report) => {
+                  effects.push(report.state)
+                },
+                recordBackgroundReport: async (report) => {
+                  bgReports.push(report.text)
+                },
+              },
+              workflow: {
+                validateDelegation: (req) => ({
+                  ok: true,
+                  targetRoleSlug: req.roleSlug,
+                  capability: 'read_only',
+                }),
+                enqueueDelegation: (req) => {
+                  enqueued.push(req.roleSlug)
+                  return {
+                    ok: true,
+                    delegationId: randomUUID(),
+                    targetRoleSlug: req.roleSlug,
+                    status: 'queued_on_turn',
+                    idempotentReplay: false,
+                  }
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(harness.receivedPrompts).toHaveLength(1)
+      const preHook = harness.getPreToolUseHook()
+      expect(preHook).toBeDefined()
+      expect(capturedDelegateHandler).toBeDefined()
+
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: nativeSessionId,
+      } as unknown as SDKMessage)
+      await vi.advanceTimersByTimeAsync(0)
+
+      const toolUseId = 'tu-delegate-1'
+      const delegateInput = {
+        roleSlug: 'aide',
+        goal: 'Inspect auth handlers',
+        doneCriteria: 'Return file paths',
+      }
+      await preHook!(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: nativeSessionId,
+          tool_name: 'mcp__pact_lead__delegate_role',
+          tool_use_id: toolUseId,
+          tool_input: delegateInput,
+        },
+        toolUseId,
+        { signal: new AbortController().signal },
+      )
+      const toolResult = (await capturedDelegateHandler!(delegateInput, {
+        _meta: { 'claudecode/toolUseId': toolUseId },
+      })) as {
+        content: Array<{ text: string }>
+      }
+      // Commit the foreground delegation via tool_use + tool_result so validatedDelegations empties
+      // while committedDelegationCount becomes 1.
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        user_message_uuid: runId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-del-1',
+          model: 'claude-sonnet-5-5',
+          content: [
+            {
+              type: 'tool_use',
+              id: toolUseId,
+              name: 'mcp__pact_lead__delegate_role',
+              input: delegateInput,
+            },
+          ],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'user',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        user_message_uuid: runId,
+        parent_tool_use_id: null,
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: toolUseId,
+              content: toolResult.content[0]!.text,
+            },
+          ],
+        },
+      } as unknown as SDKMessage)
+      if (withPostTerminalBgTask) {
+        harness.push({
+          type: 'system',
+          subtype: 'task_started',
+          task_id: 'bg-live-real',
+          session_id: nativeSessionId,
+          user_message_uuid: runId,
+        } as unknown as SDKMessage)
+      } else {
+        // A stale task_notification arrives right before root result (no subsequent assistant round).
+        harness.push({
+          type: 'system',
+          subtype: 'task_started',
+          task_id: 'bg-stale',
+          session_id: nativeSessionId,
+          user_message_uuid: runId,
+        } as unknown as SDKMessage)
+        harness.push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'bg-stale',
+          status: 'completed',
+          session_id: nativeSessionId,
+          user_message_uuid: runId,
+        } as unknown as SDKMessage)
+      }
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: runId,
+        result: 'Delegated to @aide.',
+      } as SDKMessage)
+      await turn
+      await vi.advanceTimersByTimeAsync(0)
+      return { harness, adapter, nativeSessionId, runId, effects, enqueued, bgReports }
+    }
+
+    try {
+      // Case 1: Zero active background work + committed foreground delegation => immediate settle (no 30s wake!).
+      const noBg = await setupCommittedDelegation(false)
+      try {
+        expect(noBg.enqueued).toEqual(['aide'])
+        expect(noBg.effects).toContain('settled')
+        expect(noBg.adapter.hasActiveBackgroundWork(noBg.runId)).toBe(false)
+      } finally {
+        await disposeControlledLiveContext(noBg)
+      }
+
+      // Case 2: Real active background work still keeps drain alive and enters post-terminal wake!
+      const withBg = await setupCommittedDelegation(true)
+      try {
+        expect(withBg.enqueued).toEqual(['aide'])
+        expect(withBg.adapter.hasActiveBackgroundWork(withBg.runId)).toBe(true)
+        withBg.harness.push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'bg-live-real',
+          status: 'completed',
+          session_id: withBg.nativeSessionId,
+          user_message_uuid: withBg.runId,
+        } as unknown as SDKMessage)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(withBg.effects).not.toContain('settled')
+        withBg.harness.push({
+          type: 'assistant',
+          uuid: randomUUID(),
+          session_id: withBg.nativeSessionId,
+          parent_tool_use_id: null,
+          message: {
+            id: 'msg-real-wake',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'Real background task finished.' }],
+          },
+        } as unknown as SDKMessage)
+        withBg.harness.push({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: withBg.nativeSessionId,
+          result: 'Real background task finished.',
+        } as SDKMessage)
+        for (let tick = 0; tick < 5; tick += 1) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Flush chained async reportBackgroundReport -> settle microtasks under fake timers.
+          await vi.advanceTimersByTimeAsync(0)
+        }
+        expect(withBg.bgReports).toEqual(['Real background task finished.'])
+        expect(withBg.effects).toContain('settled')
+      } finally {
+        await disposeControlledLiveContext(withBg)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves existing live background Claude Query untouched when Turn 2 is cancelled during async pre-acquire/Chrome probe', async () => {
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const run2Id = randomUUID()
+    const turn1Effects: string[] = []
+    const turn1Reasons: Array<string | undefined> = []
+    const turn1Reports: string[] = []
+    try {
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            runId: run1Id,
+            sessionId,
+            nativeSessionId,
+            permissionMode: 'full',
+            host: {
+              effects: {
+                reportNativeEffects: (r) => {
+                  turn1Effects.push(r.state)
+                  turn1Reasons.push(r.reason)
+                },
+                recordBackgroundReport: async (r) => {
+                  turn1Reports.push(r.text)
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-protect-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Turn 1 foreground done.',
+      } as SDKMessage)
+      await turn1
+      expect(adapter.hasLiveBackgroundWork(run1Id)).toBe(true)
+
+      // Start Turn 2 and cancel immediately during async pre-acquire/Chrome probe!
+      const turn2Abort = new AbortController()
+      const turn2Task = (async () => {
+        for await (const ev of adapter.run(
+          {
+            ...makeRunInput({
+              runId: run2Id,
+              sessionId,
+              nativeSessionId,
+              permissionMode: 'full',
+            }),
+            expectedBackgroundHandoff: {
+              runId: run1Id,
+              executorId: adapter.executorId,
+              nativeSessionId,
+              bindingGeneration: 1,
+            },
+          },
+          turn2Abort.signal,
+        )) {
+          void ev
+        }
+      })()
+      turn2Abort.abort()
+      await expect(turn2Task).rejects.toMatchObject({ kind: 'user_stopped' })
+
+      // Turn 1's live Query MUST remain open, unhanded-off, and still observing bg-protect-1!
+      expect(harness.close).not.toHaveBeenCalled()
+      expect(harness.isPromptClosed()).toBe(false)
+      expect(adapter.hasLiveBackgroundWork(run1Id)).toBe(true)
+      expect(turn1Effects).toEqual([])
+
+      // R3-4: Even if a caller wakes Turn 1's drain loop via backgroundHandoffHandler and aborts
+      // before handoff commits, Turn 1 re-arms its wake waiter so Turn 3 can still hand off
+      // immediately with ZERO new SDK frames!
+      const runtimeObj = Reflect.get(adapter, 'runtime') as {
+        liveSessions: Map<
+          string,
+          {
+            executorId: string
+            backgroundHandoffHandler?: (s?: AbortSignal) => Promise<unknown>
+          }
+        >
+      }
+      const liveEntry = [...runtimeObj.liveSessions.values()][0]
+      expect(liveEntry?.backgroundHandoffHandler).toBeDefined()
+      const midHandoffAbort = new AbortController()
+      const cancelledHandoff = liveEntry!.backgroundHandoffHandler!(midHandoffAbort.signal)
+      midHandoffAbort.abort()
+      expect(await cancelledHandoff).toBeUndefined()
+      expect(adapter.hasLiveBackgroundWork(run1Id)).toBe(true)
+
+      const run3Id = randomUUID()
+      const turn3Task = (async () => {
+        for await (const ev of adapter.run(
+          {
+            ...makeRunInput({
+              runId: run3Id,
+              sessionId,
+              nativeSessionId,
+              permissionMode: 'full',
+            }),
+            expectedBackgroundHandoff: {
+              runId: run1Id,
+              executorId: liveEntry!.executorId,
+              nativeSessionId,
+              bindingGeneration: 1,
+            },
+          },
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      expect(harness.spawnCount()).toBe(1)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run3Id,
+        result: 'Turn 3 handed off cleanly after cancelled Turn 2 wake.',
+      } as SDKMessage)
+      await turn3Task
+      expect(turn1Effects).toContain('settled')
+      expect(turn1Reasons).toContain('background_handed_off')
+      expect(turn1Reports).toEqual([])
+
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-protect-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run3Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-bg-protect-done',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Protected background task completed.' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        result: 'Protected background task completed.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(adapter.hasLiveBackgroundWork(run3Id)).toBe(false))
+    } finally {
+      await disposeControlledLiveContext({ harness, adapter })
+    }
+  })
+
+  it('projects a real pending background side chat as isRunning=true, needsAttention=false, activeCount=1, attentionCount=0 across pages while keeping SQLite recovery flags intact', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pact-sidechat-bg-live-'))
+    const realDir = realpathSync(dir)
+    const migrationsFolder = resolvePath(
+      import.meta.dirname,
+      '../../../../../../packages/persistence/drizzle',
+    )
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const harness = createControlledLiveHarness()
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            executablePath: '/fake/claude',
+            state: 'ready',
+            checkedAt: new Date().toISOString(),
+          },
+          {
+            agentId: 'codex',
+            executablePath: '/fake/codex',
+            state: 'ready',
+            checkedAt: new Date().toISOString(),
+          },
+          {
+            agentId: 'agy',
+            executablePath: '/fake/agy',
+            state: 'ready',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    })
+    const flow = new Conversation(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+
+    try {
+      const projectId = randomUUID()
+      const parentSessionId = randomUUID()
+      const baseTime = '2026-12-14T01:00:00.000Z'
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'SideChat BG Repo',
+        directoryPath: realDir,
+        kind: 'directory',
+        createdAt: baseTime,
+      })
+      db.sessionRepository.create(
+        { id: parentSessionId, projectId, title: 'Main Session', createdAt: baseTime },
+        {
+          lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+
+      // Create 6 side chats with deterministic strictly-increasing timestamps so sc0 lives on page 2.
+      const sideChatIds: string[] = []
+      for (let i = 0; i < 6; i += 1) {
+        const created = db.conversationRepository.createSideChat({
+          operationId: randomUUID(),
+          parentSessionId,
+          origin: 'btw',
+        }).sideChat
+        const ts = new Date(Date.parse(baseTime) + (i + 1) * 1_000).toISOString()
+        db.drizzle.run(
+          sql`UPDATE sessions SET created_at = ${ts}, updated_at = ${ts} WHERE id = ${created.id}`,
+        )
+        sideChatIds.push(created.id)
+      }
+      const bgSideChatId = sideChatIds[0]!
+      const claudeAdapter = new ClaudeAgentAdapter('/fake/claude', {
+        query: harness.query,
+        spawn: harness.spawn as never,
+        getSessionInfo: vi.fn() as never,
+      })
+      const coreObj = Reflect.get(flow, 'core') as { adapters: Map<string, unknown> }
+      coreObj.adapters.set(`${bgSideChatId}:claude`, {
+        sessionId: bgSideChatId,
+        agentId: 'claude',
+        executablePath: '/fake/claude',
+        cwd: realDir,
+        adapter: claudeAdapter,
+      })
+      const drafts = db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: bgSideChatId,
+      })
+      if (drafts.scope !== 'drafts') throw new Error('Expected drafts page')
+
+      const sendRes = await flow.send({
+        sessionId: bgSideChatId,
+        clientMessageId: randomUUID(),
+        content: 'Start side chat background job',
+        expectedCommentsRevision: drafts.commentsRevision,
+        commentIds: [],
+        freezeDrafts: false,
+      })
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      const nativeSessionId = harness.receivedPrompts[0]!.session_id
+      const run = db.conversationRepository.read(bgSideChatId).runs[0]!
+
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: nativeSessionId,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-sidechat-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        user_message_uuid: run.id,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-sc-fg',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Running check in background.' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run.id,
+        result: 'Running check in background.',
+      } as SDKMessage)
+
+      // Wait for foreground completion while background task remains live & pending.
+      await vi.waitFor(() => {
+        expect(flow.diagnostics().activeExecutions).toBe(0)
+        expect(db.conversationRepository.findRun(run.id)?.nativeEffectsState).toBe('pending')
+      })
+
+      // Persisted SQLite needs_attention IS 1 (background_check recovery evidence preserved),
+      // yet live listSideChats projects Running with attentionCount=0 across both pages!
+      const persistedFlag = db.drizzle.get<{ needs_attention: number }>(
+        sql`SELECT needs_attention FROM sessions WHERE id = ${bgSideChatId}`,
+      )
+      expect(persistedFlag?.needs_attention).toBe(1)
+
+      const page1 = await flow.listSideChats({ parentSessionId, direction: 'older', limit: 5 })
+      expect(page1.ok).toBe(true)
+      if (!page1.ok) throw new Error(page1.error.message)
+      expect(page1.value.activeCount).toBe(1)
+      expect(page1.value.attentionCount).toBe(0)
+      expect(page1.value.nextCursor).toBeTruthy()
+
+      const page2 = await flow.listSideChats({
+        parentSessionId,
+        direction: 'older',
+        limit: 5,
+        cursor: page1.value.nextCursor!,
+      })
+      expect(page2.ok).toBe(true)
+      if (!page2.ok) throw new Error(page2.error.message)
+      expect(page2.value.activeCount).toBe(1)
+      expect(page2.value.attentionCount).toBe(0)
+      const bgEntry = page2.value.items.find((item) => item.id === bgSideChatId)
+      expect(bgEntry).toMatchObject({ isRunning: true, needsAttention: false })
+
+      // Complete background task -> wake -> settles cleanly to activeCount=0, attentionCount=0!
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-sidechat-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: nativeSessionId,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-sc-bg-done',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Side chat background finished.' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        result: 'Side chat background finished.',
+      } as SDKMessage)
+      await vi.waitFor(() => {
+        expect(db.conversationRepository.findRun(run.id)?.nativeEffectsState).toBe('settled')
+      })
+      const afterSettle = await flow.listSideChats({
+        parentSessionId,
+        direction: 'older',
+        limit: 5,
+        cursor: page1.value.nextCursor!,
+      })
+      expect(afterSettle.ok).toBe(true)
+      if (!afterSettle.ok) throw new Error(afterSettle.error.message)
+      expect(afterSettle.value.activeCount).toBe(0)
+      expect(afterSettle.value.attentionCount).toBe(0)
+      expect(afterSettle.value.items.find((item) => item.id === bgSideChatId)).toMatchObject({
+        isRunning: false,
+        needsAttention: false,
+      })
+
+      // R3-5: If a side chat's foreground root turn fails (activity='error') while a background
+      // task remains live, listSideChats MUST preserve needsAttention=true (never mask as Running).
+      const errSideChatId = sideChatIds[5]!
+      const errHarness = createControlledLiveHarness()
+      coreObj.adapters.set(`${errSideChatId}:claude`, {
+        sessionId: errSideChatId,
+        agentId: 'claude',
+        executablePath: '/fake/claude',
+        cwd: realDir,
+        adapter: new ClaudeAgentAdapter('/fake/claude', {
+          query: errHarness.query,
+          spawn: errHarness.spawn as never,
+          getSessionInfo: vi.fn() as never,
+        }),
+      })
+      const errDrafts = db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: errSideChatId,
+      })
+      if (errDrafts.scope !== 'drafts') throw new Error('Expected drafts page')
+      const errSend = await flow.send({
+        sessionId: errSideChatId,
+        clientMessageId: randomUUID(),
+        content: 'Start side chat whose foreground fails while bg task stays alive',
+        expectedCommentsRevision: errDrafts.commentsRevision,
+        commentIds: [],
+        freezeDrafts: false,
+      })
+      expect(errSend.ok).toBe(true)
+      await vi.waitFor(() => expect(errHarness.receivedPrompts).toHaveLength(1))
+      const errNativeId = errHarness.receivedPrompts[0]!.session_id
+      const errRun = db.conversationRepository.read(errSideChatId).runs[0]!
+      errHarness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: errNativeId,
+      } as unknown as SDKMessage)
+      errHarness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-sidechat-err-1',
+        session_id: errNativeId,
+        user_message_uuid: errRun.id,
+      } as unknown as SDKMessage)
+      errHarness.push({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        session_id: errNativeId,
+        user_message_uuid: errRun.id,
+        result: 'Foreground turn errored while background task stays alive.',
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => {
+        expect(flow.diagnostics().activeExecutions).toBe(0)
+        expect(db.conversationRepository.findRun(errRun.id)?.nativeEffectsState).toBe('pending')
+      })
+      const errPage1 = await flow.listSideChats({ parentSessionId, direction: 'older', limit: 5 })
+      expect(errPage1.ok).toBe(true)
+      if (!errPage1.ok) throw new Error(errPage1.error.message)
+      expect(errPage1.value.attentionCount).toBe(1)
+      expect(errPage1.value.activeCount).toBe(1)
+      expect(errPage1.value.items.find((item) => item.id === errSideChatId)).toMatchObject({
+        isRunning: false,
+        needsAttention: true,
+      })
+      errHarness.closeStream()
+      errHarness.child.emit('close', 0, null)
+    } finally {
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      await flow.dispose()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

@@ -6,8 +6,11 @@ import type {
   ConversationPatch,
   NativeAgentContext,
   RuntimeAgentId,
+  SessionActivity,
+  SessionCatalogPushEvent,
   SessionIssues,
   SessionPermissionMode,
+  SessionStatus,
 } from '@pact/contracts'
 
 import { AGENTS, LEAD_ROLE_ID, resolveActiveRoles } from '@pact/contracts'
@@ -17,6 +20,11 @@ import type { ConversationRuntimeCore } from './conversation-runtime-core'
 
 import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { isCodexArchivedSessionRejection } from './agent-execution-error'
+import { resolveClaudeInChromeLaunch } from './claude/chrome-default'
+import {
+  isWindowsCodexSandboxPolicyMessage,
+  WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+} from './codex/types'
 import {
   MAX_AGENT_OPERATIONS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
@@ -26,6 +34,82 @@ import {
 } from './conversation-types'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
+
+export function applyLiveBackgroundSessionActivity<
+  T extends { readonly status: SessionStatus; readonly activity: SessionActivity },
+>(session: T, liveAgentId: RuntimeAgentId | undefined): T {
+  if (
+    !liveAgentId ||
+    session.status === 'archived' ||
+    (session.activity.state !== 'idle' && session.activity.state !== 'completed')
+  ) {
+    return session
+  }
+  return { ...session, activity: { state: 'agent_working', agentId: liveAgentId } }
+}
+
+export function decorateSessionCatalogPushEvent<
+  T extends {
+    readonly kind: string
+    readonly change?: {
+      readonly session: {
+        readonly id: string
+        readonly status: SessionStatus
+        readonly activity: SessionActivity
+      }
+      readonly resolvedSideChat?:
+        | {
+            readonly id: string
+            readonly status: SessionStatus
+            readonly activity: SessionActivity
+          }
+        | undefined
+    }
+    readonly mutation?: {
+      readonly session?:
+        | {
+            readonly id: string
+            readonly status: SessionStatus
+            readonly activity: SessionActivity
+          }
+        | undefined
+    }
+  },
+>(event: T, liveAgentForSession: (sessionId: string) => RuntimeAgentId | undefined): T {
+  if (event.kind === 'session-change' && event.change) {
+    const decoratedSession = applyLiveBackgroundSessionActivity(
+      event.change.session,
+      liveAgentForSession(event.change.session.id),
+    )
+    const decoratedSideChat = event.change.resolvedSideChat
+      ? applyLiveBackgroundSessionActivity(
+          event.change.resolvedSideChat,
+          liveAgentForSession(event.change.resolvedSideChat.id),
+        )
+      : undefined
+    return decoratedSession === event.change.session &&
+      decoratedSideChat === event.change.resolvedSideChat
+      ? event
+      : {
+          ...event,
+          change: {
+            ...event.change,
+            session: decoratedSession,
+            ...(decoratedSideChat ? { resolvedSideChat: decoratedSideChat } : {}),
+          },
+        }
+  }
+  if (event.kind === 'group-mutation' && event.mutation?.session) {
+    const decorated = applyLiveBackgroundSessionActivity(
+      event.mutation.session,
+      liveAgentForSession(event.mutation.session.id),
+    )
+    return decorated === event.mutation.session
+      ? event
+      : { ...event, mutation: { ...event.mutation, session: decorated } }
+  }
+  return event
+}
 
 function isLiveBackgroundObservation(owner: NativeObservation | undefined, runId: string): boolean {
   return Boolean(
@@ -44,7 +128,127 @@ function isLiveBackgroundObservation(owner: NativeObservation | undefined, runId
  * `forkSession`, `archive`, and `quit` so predicates never drift across callers.
  */
 export class ConversationAdmissionGate {
+  private readonly sandboxPolicyFailedBatches = new Map<string, string>()
+
   constructor(private readonly core: ConversationRuntimeCore) {}
+
+  recordBatchSandboxPolicyFailure(
+    sessionId: string,
+    fanoutBatchId: string | null | undefined,
+    agentId: RuntimeAgentId,
+    failureKind: string | null | undefined,
+    failureMessage: string | null | undefined,
+  ): boolean {
+    if (
+      !fanoutBatchId ||
+      failureKind !== 'runtime_incompatible' ||
+      !isWindowsCodexSandboxPolicyMessage(failureMessage ?? undefined)
+    ) {
+      return false
+    }
+    const key = `${sessionId}:${fanoutBatchId}:${agentId}`
+    this.sandboxPolicyFailedBatches.delete(key)
+    while (this.sandboxPolicyFailedBatches.size >= 32) {
+      const oldest = this.sandboxPolicyFailedBatches.keys().next().value
+      if (oldest === undefined) break
+      this.sandboxPolicyFailedBatches.delete(oldest)
+    }
+    this.sandboxPolicyFailedBatches.set(key, WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE)
+    return true
+  }
+
+  recordBatchSandboxPolicyFailureForRun(
+    run: Pick<AgentRun, 'sessionId' | 'fanoutBatchId' | 'agentId' | 'turnWriteAccess'>,
+    failureKind: string | null | undefined,
+    failureMessage: string | null | undefined,
+  ): boolean {
+    if (run.turnWriteAccess !== 'read_only') return false
+    return this.recordBatchSandboxPolicyFailure(
+      run.sessionId,
+      run.fanoutBatchId,
+      run.agentId,
+      failureKind,
+      failureMessage,
+    )
+  }
+
+  recordSettledBatchSandboxFailure(runId: string): boolean {
+    const settled = this.core.conversations.findRun(runId)
+    if (
+      !settled ||
+      (settled.status !== 'failed' && settled.status !== 'interrupted') ||
+      this.core.conversations.hasCommittedUserStop(runId)
+    ) {
+      return false
+    }
+    return this.recordBatchSandboxPolicyFailureForRun(
+      settled,
+      settled.failureKind,
+      settled.failureMessage,
+    )
+  }
+
+  batchSandboxPolicyFailure(
+    sessionId: string,
+    fanoutBatchId: string | null | undefined,
+    agentId: RuntimeAgentId,
+  ): string | undefined {
+    return fanoutBatchId
+      ? this.sandboxPolicyFailedBatches.get(`${sessionId}:${fanoutBatchId}:${agentId}`)
+      : undefined
+  }
+
+  failReadOnlyRunIfBatchSandboxBlocked(
+    run: Pick<AgentRun, 'id' | 'sessionId' | 'fanoutBatchId' | 'agentId' | 'turnWriteAccess'>,
+  ): boolean {
+    if (run.turnWriteAccess !== 'read_only') return false
+    const message = this.batchSandboxPolicyFailure(run.sessionId, run.fanoutBatchId, run.agentId)
+    if (!message) return false
+    this.core.publish(
+      this.core.conversations.failRun(run.id, 'runtime_incompatible', message, false),
+    )
+    this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'not_dispatched'))
+    return true
+  }
+
+  decorateSessionActivity<
+    T extends {
+      readonly id: string
+      readonly status: SessionStatus
+      readonly activity: SessionActivity
+    },
+  >(session: T): T {
+    if (
+      session.status === 'archived' ||
+      (session.activity.state !== 'idle' && session.activity.state !== 'completed')
+    ) {
+      return session
+    }
+    return applyLiveBackgroundSessionActivity(
+      session,
+      this.liveBackgroundAgentForSession(session.id),
+    )
+  }
+
+  decorateCatalogPush(event: SessionCatalogPushEvent): SessionCatalogPushEvent {
+    return decorateSessionCatalogPushEvent(event, (id) => this.liveBackgroundAgentForSession(id))
+  }
+
+  async refreshClaudeChromeForLiveBackgroundSend(
+    sessionId: string,
+    agentId: RuntimeAgentId | undefined,
+    isolated: boolean,
+  ): Promise<'confirmed' | 'unconfirmed' | 'not_applicable'> {
+    if (agentId !== 'claude' || isolated || !this.activeBackgroundOwner(sessionId)) {
+      return 'not_applicable'
+    }
+    const session = this.core.sessions.find(sessionId)
+    const project = session ? this.core.projects.find(session.projectId) : undefined
+    if (!session || !project || session.status === 'archived') return 'not_applicable'
+    const cwd = this.core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
+    const resolution = await resolveClaudeInChromeLaunch({ allowChrome: true, cwd })
+    return resolution.confirmed ? 'confirmed' : 'unconfirmed'
+  }
 
   private get optionalExecutor(): ConversationRuntimeCore['executor'] | undefined {
     return this.core.executor
@@ -309,6 +513,38 @@ export class ConversationAdmissionGate {
     }
   }
 
+  async canAcceptImmediateSendWithLiveBackgroundFresh(params: {
+    readonly sessionId: string
+    readonly targetAgentId: RuntimeAgentId
+    readonly targetRoleId: string
+    readonly hasWorkflowTask: boolean
+    readonly hasPactCommand: boolean
+    readonly isParallelFanout: boolean
+    readonly isCleanBrief: boolean
+    readonly isAskOnly: boolean
+    readonly isReplyToDecision: boolean
+    readonly observedStop: boolean
+  }): Promise<boolean> {
+    if (
+      params.hasWorkflowTask ||
+      params.hasPactCommand ||
+      params.isParallelFanout ||
+      params.isCleanBrief ||
+      params.isAskOnly ||
+      params.isReplyToDecision ||
+      params.observedStop
+    ) {
+      return false
+    }
+    const chromeState = await this.refreshClaudeChromeForLiveBackgroundSend(
+      params.sessionId,
+      params.targetAgentId,
+      false,
+    )
+    if (chromeState === 'unconfirmed') return false
+    return this.canAcceptImmediateSendWithLiveBackground(params)
+  }
+
   canAcceptImmediateSendWithLiveBackground(params: {
     readonly sessionId: string
     readonly targetAgentId: RuntimeAgentId
@@ -544,6 +780,75 @@ export class ConversationAdmissionGate {
         (['not_sent', 'rejected'].includes(latest.dispatchPhase ?? '') && isLiveForRun(latest.id))
       )
     })
+  }
+
+  liveBackgroundAgentForSession(sessionId: string): RuntimeAgentId | undefined {
+    if (this.core.interactions.pendingNativeInteractions(sessionId).length > 0) return undefined
+    for (const [runId, owner] of this.core.nativeObservations.entries()) {
+      if (owner.sessionId !== sessionId || owner.backgroundStopUnconfirmed) continue
+      const run = this.core.conversations.findRun(runId)
+      if (
+        !run ||
+        run.nativeEffectsState !== 'pending' ||
+        !run.executorId ||
+        !this.ownedBackground(run)
+      ) {
+        continue
+      }
+      const work = owner.adapter.backgroundWork?.(run.id, run.executorId)
+      if (work === 'working' || work === 'stoppable') {
+        return run.agentId
+      }
+    }
+    return undefined
+  }
+
+  liveBackgroundSessionIds(): Set<string> {
+    const active = new Set<string>()
+    for (const owner of this.core.nativeObservations.values()) {
+      if (active.has(owner.sessionId)) continue
+      if (this.liveBackgroundAgentForSession(owner.sessionId) !== undefined) {
+        active.add(owner.sessionId)
+      }
+    }
+    return active
+  }
+
+  /**
+   * Projects live background side-chat state without mutating persisted recovery flags:
+   * distinguishes live background work (`background_working`) from independent attention issues
+   * (approvals, unconfirmed stops, errors, or other broken bindings).
+   */
+  liveBackgroundSideChatProjection(parentSessionId?: string): {
+    readonly liveBackgroundIds: Set<string>
+    readonly clearBackgroundAttentionIds: Set<string>
+  } {
+    const liveBackgroundIds = new Set<string>()
+    const clearBackgroundAttentionIds = new Set<string>()
+    for (const sessionId of this.liveBackgroundSessionIds()) {
+      const session = this.core.sessions.find(sessionId)
+      if (
+        !session?.parentSessionId ||
+        session.status === 'archived' ||
+        (session.activity.state !== 'idle' && session.activity.state !== 'completed')
+      ) {
+        continue
+      }
+      if (parentSessionId && session.parentSessionId !== parentSessionId) continue
+      liveBackgroundIds.add(sessionId)
+      if (this.core.interactions.pendingNativeInteractions(sessionId).length > 0) continue
+      const issues = this.sessionIssues(
+        sessionId,
+        this.core.conversations.nativeContexts(sessionId),
+      )
+      const hasIndependentAttention = issues.agents.some(
+        (issue) => issue.phase !== 'resolved' && issue.phase !== 'background_working',
+      )
+      if (!hasIndependentAttention) {
+        clearBackgroundAttentionIds.add(sessionId)
+      }
+    }
+    return { liveBackgroundIds, clearBackgroundAttentionIds }
   }
 
   ownedBackground(run: AgentRun): NativeObservation | undefined {

@@ -21,6 +21,7 @@ import { LEAD_ROLE_ID } from '@pact/contracts'
 import type { ClaudeNativeWorkHandoffState } from './wake-lease'
 
 import { AgentExecutionError, ClaudeHandoffUnavailableError } from '../agent-execution-error'
+import { buildClaudeChromeProcessEnv, resolveClaudeInChromeLaunch } from './chrome-default'
 import { withDeadline, type ClaudeTurnPolicy } from './permissions-and-settings'
 
 export const CLAUDE_IDLE_SESSION_TTL_MS = 180_000
@@ -41,6 +42,7 @@ export interface ClaudeSessionReuseSignature {
   readonly effort: string | undefined
   readonly permissionMode: SessionPermissionMode | undefined
   readonly speed: 'standard' | 'fast' | 'native' | undefined
+  readonly chromeEnabled: boolean
   readonly requestSessionTitle: boolean
 }
 
@@ -68,6 +70,7 @@ export function decideClaudeSessionTransition(
     current.effort !== target.effort ||
     current.permissionMode !== target.permissionMode ||
     current.speed !== target.speed ||
+    current.chromeEnabled !== target.chromeEnabled ||
     (!current.requestSessionTitle && target.requestSessionTitle)
   ) {
     return { type: 'restart_and_resume' }
@@ -280,7 +283,9 @@ export class ClaudeLiveSession {
   pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
   owner: ClaudeLiveSessionOwner | undefined
   lastOwnerRunId: string | undefined
-  backgroundHandoffHandler: (() => Promise<ClaudeBackgroundHandoff | undefined>) | undefined
+  backgroundHandoffHandler:
+    | ((callerSignal?: AbortSignal) => Promise<ClaudeBackgroundHandoff | undefined>)
+    | undefined
   private closed = false
   private closingTask: Promise<boolean> | undefined
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -327,6 +332,7 @@ export class ClaudeLiveSession {
     readonly effort?: string | undefined
     readonly permissionMode?: SessionPermissionMode | undefined
     readonly speed?: 'standard' | 'fast' | 'native' | undefined
+    readonly chromeEnabled?: boolean | undefined
   }): boolean {
     if (this.closed || !this.backgroundHandoffHandler || !this.query || !this.iterator) {
       return false
@@ -338,6 +344,12 @@ export class ClaudeLiveSession {
     if (this.signature.effort !== target.effort) return false
     if (this.signature.permissionMode !== target.permissionMode) return false
     if (this.signature.speed !== target.speed) return false
+    if (
+      target.chromeEnabled === undefined ||
+      this.signature.chromeEnabled !== target.chromeEnabled
+    ) {
+      return false
+    }
     return this.signature.model === target.model
   }
 
@@ -507,6 +519,7 @@ export function buildClaudeSessionReuseSignature(
   input: AgentRunInput,
   policy: ClaudeTurnPolicy,
   resolvedSessionId: string,
+  chromeEnabled = false,
 ): ClaudeSessionReuseSignature {
   const roleId = input.roleId ?? LEAD_ROLE_ID
   const key = `${input.sessionId}:${roleId}:${input.isSideChat ? 'side' : 'main'}:${input.delegationId ?? ''}:${input.subagentDepth ?? 0}`
@@ -520,6 +533,7 @@ export function buildClaudeSessionReuseSignature(
     effort: input.effort ?? undefined,
     permissionMode: policy.effectivePermissionMode,
     speed: input.speed,
+    chromeEnabled,
     requestSessionTitle: Boolean(input.promptEnvelope.requestSessionTitle),
     configHash: computeClaudeSessionConfigHash({
       cwd: input.cwd,
@@ -529,6 +543,7 @@ export function buildClaudeSessionReuseSignature(
       subagentDepth: input.subagentDepth ?? 0,
       hasSourceReader: Boolean(input.host?.workflow?.sourceReader),
       policy,
+      chromeEnabled,
       roleInstructions: input.roleInstructions ?? null,
       compactRoster:
         policy.isLeadRoot && policy.delegateRoleAllowed
@@ -539,11 +554,80 @@ export function buildClaudeSessionReuseSignature(
   }
 }
 
+export async function awaitDrainOrAbort(
+  drainTask: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!signal) {
+    await drainTask
+    return
+  }
+  if (signal.aborted) return
+  let onAbort: (() => void) | undefined
+  try {
+    await Promise.race([
+      drainTask,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve()
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+export async function waitForDrainFrameOrWake<T>(params: {
+  readonly next: Promise<T>
+  readonly shouldBreak: () => boolean
+  readonly isLiveOpen: () => boolean
+  readonly setWakeCallback: (cb: (() => void) | undefined) => void
+  readonly clearWakeCallback: (cb: () => void) => void
+}): Promise<{ readonly kind: 'break' } | { readonly kind: 'frame'; readonly value: T }> {
+  const state: {
+    settled?:
+      | { readonly ok: true; readonly value: T }
+      | { readonly ok: false; readonly error: unknown }
+  } = {}
+  let wakeWaiter: (() => void) | undefined
+  void (async () => {
+    try {
+      state.settled = { ok: true, value: await params.next }
+    } catch (error) {
+      state.settled = { ok: false, error }
+    }
+    wakeWaiter?.()
+  })()
+  for (;;) {
+    if (state.settled) {
+      if (!state.settled.ok) throw state.settled.error
+      return { kind: 'frame', value: state.settled.value }
+    }
+    if (params.shouldBreak()) return { kind: 'break' }
+    if (!params.isLiveOpen()) {
+      // oxlint-disable-next-line no-await-in-loop -- Live session closed while awaiting frame.
+      return { kind: 'frame', value: await params.next }
+    }
+    // oxlint-disable-next-line no-await-in-loop -- Re-armable single-listener wake wait per SDK read.
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        params.clearWakeCallback(done)
+        if (wakeWaiter === done) wakeWaiter = undefined
+        resolve()
+      }
+      wakeWaiter = done
+      params.setWakeCallback(done)
+      if (state.settled) done()
+    })
+  }
+}
+
 export interface ClaudeLiveSessionSelection {
   readonly reuseLive?: ClaudeLiveSession | undefined
   readonly reuseModelUpdate?: string | undefined
   readonly persistentSignature?: ClaudeSessionReuseSignature | undefined
   readonly handoff?: ClaudeBackgroundHandoff | undefined
+  readonly chromeProcessEnv?: NodeJS.ProcessEnv | undefined
 }
 
 /**
@@ -560,9 +644,34 @@ export async function acquireClaudeLiveSession(params: {
   readonly resolvedSessionId: string
   readonly startupDeadline: number
   readonly signal: AbortSignal
+  readonly isDisposed?: (() => boolean) | undefined
 }): Promise<ClaudeLiveSessionSelection> {
-  const { liveSessions, input, policy, resolvedSessionId, startupDeadline, signal } = params
-  const candidateSignature = buildClaudeSessionReuseSignature(input, policy, resolvedSessionId)
+  const { liveSessions, input, policy, resolvedSessionId, startupDeadline, signal, isDisposed } =
+    params
+  const throwIfCancelled = (): void => {
+    if (signal.aborted || isDisposed?.()) {
+      throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+    }
+  }
+  throwIfCancelled()
+  const chrome = await resolveClaudeInChromeLaunch({
+    allowChrome: !policy.strictFrozenReadOnly && !policy.nativePlanning,
+    cwd: input.cwd,
+    signal,
+  })
+  throwIfCancelled()
+  if (input.expectedBackgroundHandoff && !chrome.confirmed) {
+    throw new ClaudeHandoffUnavailableError(
+      'Claude Chrome settings could not be confirmed before handoff. Your message was not sent.',
+    )
+  }
+  const chromeProcessEnv = buildClaudeChromeProcessEnv(process.env, chrome)
+  const candidateSignature = buildClaudeSessionReuseSignature(
+    input,
+    policy,
+    resolvedSessionId,
+    chrome.enabled,
+  )
   if (!policy.persistentEligible) {
     for (const existing of Array.from(liveSessions.values())) {
       const sameTarget =
@@ -573,9 +682,7 @@ export async function acquireClaudeLiveSession(params: {
       if (existing.isRetiring || existing.isIdle) {
         // oxlint-disable-next-line no-await-in-loop -- Bounded at most one matching live session per target.
         const exited = await existing.close()
-        if (signal.aborted) {
-          throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
-        }
+        throwIfCancelled()
         if (!exited) {
           throw new ClaudeHandoffUnavailableError(
             'Previous Claude session did not exit before starting an isolated turn. Your message was not sent.',
@@ -587,7 +694,7 @@ export async function acquireClaudeLiveSession(params: {
         )
       }
     }
-    return {}
+    return { chromeProcessEnv }
   }
 
   for (const other of Array.from(liveSessions.values())) {
@@ -596,9 +703,7 @@ export async function acquireClaudeLiveSession(params: {
     if (other.isRetiring || other.isIdle) {
       // oxlint-disable-next-line no-await-in-loop -- Bounded at most one matching live session per nativeSessionId.
       const exited = await other.close()
-      if (signal.aborted) {
-        throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
-      }
+      throwIfCancelled()
       if (!exited) {
         throw new ClaudeHandoffUnavailableError(
           'Previous Claude session did not exit before restarting. Your message was not sent.',
@@ -624,9 +729,7 @@ export async function acquireClaudeLiveSession(params: {
       )
     }
     const exited = await existing.close()
-    if (signal.aborted) {
-      throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
-    }
+    throwIfCancelled()
     if (!exited) {
       throw new ClaudeHandoffUnavailableError(
         'Previous Claude session did not exit before restarting. Your message was not sent.',
@@ -658,6 +761,7 @@ export async function acquireClaudeLiveSession(params: {
   }
 
   if (existing && !existing.isClosed) {
+    throwIfCancelled()
     if (existing.backgroundHandoffHandler) {
       const transition = decideClaudeSessionTransition(
         existing.signature,
@@ -665,15 +769,19 @@ export async function acquireClaudeLiveSession(params: {
         typeof existing.query?.setModel === 'function',
       )
       if (transition.type === 'reuse') {
-        const received = await existing.backgroundHandoffHandler()
+        throwIfCancelled()
+        const received = await existing.backgroundHandoffHandler(signal)
         if (received && !existing.isClosed) {
           handoff = received
           reuseLive = existing
           persistentSignature = candidateSignature
+        } else {
+          throwIfCancelled()
         }
       }
     }
     if (!reuseLive && !existing.isClosed) {
+      throwIfCancelled()
       if (existing.isIdle) {
         const transition = decideClaudeSessionTransition(
           existing.signature,
@@ -692,10 +800,9 @@ export async function acquireClaudeLiveSession(params: {
             'The original Claude background session settings changed before handoff. Your message was not sent.',
           )
         } else {
+          throwIfCancelled()
           const exited = await existing.close()
-          if (signal.aborted) {
-            throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
-          }
+          throwIfCancelled()
           if (!exited) {
             throw new ClaudeHandoffUnavailableError(
               'Previous Claude session did not exit before restarting. Your message was not sent.',
@@ -715,9 +822,7 @@ export async function acquireClaudeLiveSession(params: {
     } else if (!reuseLive) {
       if (existing.isRetiring) {
         const exited = await existing.close()
-        if (signal.aborted) {
-          throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
-        }
+        throwIfCancelled()
         if (!exited) {
           throw new ClaudeHandoffUnavailableError(
             'Previous Claude session did not exit before restarting. Your message was not sent.',
@@ -731,6 +836,7 @@ export async function acquireClaudeLiveSession(params: {
   }
 
   if (reuseLive && reuseModelUpdate && reuseLive.query) {
+    throwIfCancelled()
     try {
       await withDeadline(
         reuseLive.query.setModel(reuseModelUpdate),
@@ -746,5 +852,5 @@ export async function acquireClaudeLiveSession(params: {
     }
   }
 
-  return { reuseLive, reuseModelUpdate, persistentSignature, handoff }
+  return { reuseLive, reuseModelUpdate, persistentSignature, handoff, chromeProcessEnv }
 }

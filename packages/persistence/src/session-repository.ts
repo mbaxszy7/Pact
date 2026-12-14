@@ -432,12 +432,24 @@ export class SessionRepository {
   }
 
   /** Keyset-paginated list of non-archived side chats under a parent Session (<=5 items / <=64 KiB). */
-  listSideChatsPage(input: ListSideChatsInput): ListSideChatsPage {
+  listSideChatsPage(
+    input: ListSideChatsInput,
+    liveProjection?: {
+      readonly liveBackgroundIds: ReadonlySet<string>
+      readonly clearBackgroundAttentionIds: ReadonlySet<string>
+    },
+  ): ListSideChatsPage {
     const limit = Math.min(
       Math.max(1, input.limit ?? SIDE_CHAT_LIST_PAGE_ITEMS),
       SIDE_CHAT_LIST_PAGE_ITEMS,
     )
     const direction = input.direction ?? 'older'
+    const liveIds = liveProjection?.liveBackgroundIds.size
+      ? [...liveProjection.liveBackgroundIds].slice(0, 64)
+      : []
+    const clearAttentionIds = liveProjection?.clearBackgroundAttentionIds.size
+      ? [...liveProjection.clearBackgroundAttentionIds].slice(0, 64)
+      : []
     return this.database.transaction((transaction) => {
       const parent = transaction
         .select({ id: sessions.id, parentSessionId: sessions.parentSessionId })
@@ -448,10 +460,15 @@ export class SessionRepository {
       if (parent.parentSessionId) throw new Error('Side chats cannot contain nested side chats.')
 
       const scopeFilter = and(liveSideChatsOf(input.parentSessionId))
+      const effectiveAttentionSql =
+        clearAttentionIds.length > 0
+          ? sql`(${sessions.needsAttention} = 1 AND NOT ${inArray(sessions.id, clearAttentionIds)})`
+          : sql`(${sessions.needsAttention} = 1)`
+      const extraActiveExpr = liveIds.length > 0 ? sql` OR ${inArray(sessions.id, liveIds)}` : sql``
       const counts = transaction
         .select({
-          activeCount: sql<number>`coalesce(sum(CASE WHEN (${sessions.needsAttention} = 1 OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "sessions"."id" AND r.fork_source_run_id IS NULL AND r.control_disposition <> 'abandoned' AND r.status IN ('starting', 'running', 'recovering') LIMIT 1)) THEN 1 ELSE 0 END), 0)`,
-          attentionCount: sql<number>`coalesce(sum(CASE WHEN ${sessions.needsAttention} = 1 THEN 1 ELSE 0 END), 0)`,
+          activeCount: sql<number>`coalesce(sum(CASE WHEN (${effectiveAttentionSql} OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = "sessions"."id" AND r.fork_source_run_id IS NULL AND r.control_disposition <> 'abandoned' AND r.status IN ('starting', 'running', 'recovering') LIMIT 1)${extraActiveExpr}) THEN 1 ELSE 0 END), 0)`,
+          attentionCount: sql<number>`coalesce(sum(CASE WHEN ${effectiveAttentionSql} THEN 1 ELSE 0 END), 0)`,
           unreadCount: sql<number>`coalesce(sum(CASE WHEN (${sessions.lastSeenMessageSequence} IS NOT NULL AND (SELECT max(m.sequence) FROM conversation_messages m WHERE m.session_id = "sessions"."id" AND m.role = 'assistant' AND m.state = 'complete' AND m.is_visible = 1) > ${sessions.lastSeenMessageSequence}) THEN 1 ELSE 0 END), 0)`,
         })
         .from(sessions)
@@ -526,6 +543,8 @@ export class SessionRepository {
         const normalizedPreview = row.previewRaw
           ? trimToSurrogateSafePrefix(row.previewRaw.replace(/\s+/gu, ' ').trim(), 240)
           : ''
+        const effectiveNeedsAttention =
+          row.needsAttention && !liveProjection?.clearBackgroundAttentionIds.has(row.id)
         const summary: SideChatSummary = {
           id: row.id,
           parentSessionId: row.parentSessionId ?? input.parentSessionId,
@@ -535,8 +554,10 @@ export class SessionRepository {
           anchorQuotePreview: row.anchorQuotePreview ?? null,
           previewText: normalizedPreview || null,
           status: row.status,
-          isRunning: Boolean(row.isRunning),
-          needsAttention: row.needsAttention,
+          isRunning:
+            Boolean(row.isRunning) ||
+            (!effectiveNeedsAttention && Boolean(liveProjection?.liveBackgroundIds.has(row.id))),
+          needsAttention: effectiveNeedsAttention,
           hasUnread: hasUnreadSessionMessage(
             row.lastSeenMessageSequence,
             row.latestCompleteAssistantSequence ?? undefined,

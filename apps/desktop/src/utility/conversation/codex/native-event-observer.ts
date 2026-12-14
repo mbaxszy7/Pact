@@ -162,6 +162,10 @@ export class CodexTurnNativeObserver {
     return false
   }
 
+  getRootTerminalOutcome(): 'completed' | 'failed' | 'interrupted' | undefined {
+    return this.rootTerminalOutcome
+  }
+
   getRootInterruptState(): {
     readonly promise: Promise<boolean> | undefined
     readonly confirmed: boolean

@@ -797,6 +797,15 @@ export class ClaudeMessageProjector {
           ? message.event.message.id
           : undefined
     if (nativeMessageId !== undefined) {
+      if (
+        !this.host.isTerminalKnown() &&
+        this.host.nativeWork.hasWakeCandidate &&
+        !this.host.answer.hasNativeMessage(nativeMessageId)
+      ) {
+        // Claude folds in-turn task_notifications into the next model round; once a new root
+        // assistant message starts, any prior wake candidate has been consumed by this turn.
+        this.host.nativeWork.clearWakeCandidate()
+      }
       try {
         this.host.answer.observeNativeMessage(nativeMessageId)
       } catch (error) {

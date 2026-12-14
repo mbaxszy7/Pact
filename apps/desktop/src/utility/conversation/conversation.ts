@@ -37,6 +37,7 @@ import type {
   RevokeDelegationPolicyInput,
   RoleDelegationRespondInput,
   RpcResult,
+  RuntimeAgentId,
   SessionCheckpointRestoreAndForkInput,
   SessionCheckpointRestoreAndForkResult,
   SessionCheckpointRestoreInput,
@@ -275,6 +276,10 @@ export class Conversation {
 
   isTerminalQuitSealed(): boolean {
     return this.gate.isTerminalQuitSealed()
+  }
+
+  liveBackgroundAgentForSession(sessionId: string): RuntimeAgentId | undefined {
+    return this.gate.liveBackgroundAgentForSession(sessionId)
   }
 
   prepareWorkspaceArchive(input: WorkspaceArchivePrepareInput): RpcResult<WorkspaceArchivePreview> {

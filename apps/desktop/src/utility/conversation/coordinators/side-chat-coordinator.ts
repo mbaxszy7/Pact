@@ -228,7 +228,12 @@ export class SideChatCoordinator {
       if (parent.parentSessionId) {
         throw new RunOperationConflictError('Side chats cannot contain nested side chats.')
       }
-      return { ok: true, value: this.core.sessions.listSideChatsPage(input) }
+      const liveProjection = this.core.gate.liveBackgroundSideChatProjection(input.parentSessionId)
+      const page = this.core.sessions.listSideChatsPage(
+        input,
+        liveProjection.liveBackgroundIds.size > 0 ? liveProjection : undefined,
+      )
+      return { ok: true, value: page }
     } catch (error) {
       return this.core.sendFailure(error)
     }

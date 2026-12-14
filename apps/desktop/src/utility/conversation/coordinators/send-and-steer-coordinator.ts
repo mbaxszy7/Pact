@@ -368,13 +368,11 @@ export class SendAndSteerCoordinator {
           : prefix.route?.type === 'agent'
             ? prefix.route.agentId
             : targetSession?.settings.lead.agentId)
-      const canSendImmediatelyWithLiveBackground = Boolean(
-        currentBackgroundOwner &&
-        !initialFinalizingWorkspaceRun &&
-        immediateAgentId &&
-        this.core.gate.canAcceptImmediateSendWithLiveBackground({
+      const canSendImmediatelyWithLiveBackground =
+        Boolean(currentBackgroundOwner && !initialFinalizingWorkspaceRun && immediateAgentId) &&
+        (await this.core.gate.canAcceptImmediateSendWithLiveBackgroundFresh({
           sessionId: input.sessionId,
-          targetAgentId: immediateAgentId,
+          targetAgentId: immediateAgentId!,
           targetRoleId: explicitRole?.id ?? LEAD_ROLE_ID,
           hasWorkflowTask: Boolean(task),
           hasPactCommand: Boolean(prefix.pact),
@@ -383,8 +381,7 @@ export class SendAndSteerCoordinator {
           isAskOnly: Boolean(input.askOnly),
           isReplyToDecision: Boolean(input.replyToDecision),
           observedStop: observedNormalStopAfterAttach,
-        }),
-      )
+        }))
       const currentWaitingForWork =
         !canSendImmediatelyWithLiveBackground &&
         (task?.status === 'running' ||
@@ -2342,6 +2339,9 @@ export class SendAndSteerCoordinator {
               handoffSourceRefs: sibHandoff.sourceRefs,
             })
             this.core.publish(sibStarted.patch)
+            if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(sibStarted.run)) {
+              return { kind: 'failed' }
+            }
             let handoffSlot: AdapterSlotReservation | undefined
             try {
               handoffSlot = takeSiblingSlot()

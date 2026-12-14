@@ -191,7 +191,7 @@ export function buildSpecialistTaskPrompt(input: {
     )
   }
   lines.push(
-    'Complete only this deliverable and return a concise, evidence-backed result referencing exact file paths where applicable.',
+    'Complete only this deliverable and return a concise, evidence-backed result referencing exact file paths where applicable. You are running as a delegated Pact sub-role, not a top-level session; do not append personal global routing footers or dispatch summaries.',
   )
   return lines.join('\n')
 }
