@@ -20,7 +20,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { useLocalTelemetry } from './useLocalTelemetry'
+import { useLocalTelemetry, type LocalTelemetryFlow } from './useLocalTelemetry'
 
 const CATEGORIES: readonly {
   readonly id: LocalTelemetryCategory
@@ -45,6 +45,8 @@ const ANALYSIS_ERROR_KEYS = {
   output_too_large: 'local_telemetry.analysis_error.output_too_large',
   invalid_output: 'local_telemetry.analysis_error.invalid_output',
   spawn_failed: 'local_telemetry.analysis_error.spawn_failed',
+  cli_execution_failed: 'local_telemetry.analysis_error.cli_execution_failed',
+  queue_full: 'local_telemetry.analysis_error.queue_full',
   write_failed: 'local_telemetry.analysis_error.write_failed',
   cancelled: 'local_telemetry.analysis_error.cancelled',
   timeout: 'local_telemetry.analysis_error.timeout',
@@ -53,12 +55,37 @@ const ANALYSIS_ERROR_KEYS = {
 export function LocalTelemetryOverlay({
   sessionId,
   suspended = false,
+  telemetry,
 }: {
   readonly sessionId: string | null
   readonly suspended?: boolean
+  readonly telemetry?: LocalTelemetryFlow | undefined
+}): React.JSX.Element | null {
+  if (telemetry) {
+    return <LocalTelemetryOverlayView telemetry={telemetry} suspended={suspended} />
+  }
+  return <StandaloneLocalTelemetryOverlay sessionId={sessionId} suspended={suspended} />
+}
+
+function StandaloneLocalTelemetryOverlay({
+  sessionId,
+  suspended,
+}: {
+  readonly sessionId: string | null
+  readonly suspended: boolean
+}): React.JSX.Element | null {
+  const telemetry = useLocalTelemetry(sessionId)
+  return <LocalTelemetryOverlayView telemetry={telemetry} suspended={suspended} />
+}
+
+function LocalTelemetryOverlayView({
+  telemetry,
+  suspended,
+}: {
+  readonly telemetry: LocalTelemetryFlow
+  readonly suspended: boolean
 }): React.JSX.Element | null {
   const { t } = useI18n()
-  const telemetry = useLocalTelemetry(sessionId)
   const { enabled, prompt, toast, cancel, submit } = telemetry
   const headingId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -115,6 +142,9 @@ export function LocalTelemetryOverlay({
 
   const canAddMoreImages = telemetry.extraImages.length < LOCAL_TELEMETRY_MAX_EXTRA_IMAGES
   const showWindowThumbnail = Boolean(prompt?.previewDataUrl && telemetry.includeWindowScreenshot)
+  const savingOnly = telemetry.savingMode === 'save_only'
+  const savingAnalyze = telemetry.savingMode === 'analyze'
+  const isBackgroundRunningToast = toast?.kind === 'analyzing' || toast?.kind === 'queued'
 
   const errorBanner =
     telemetry.errorCode === 'invalid_image'
@@ -352,16 +382,19 @@ export function LocalTelemetryOverlay({
             <button
               type="button"
               disabled={telemetry.saving}
-              className={`h-8 rounded-control px-3.5 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-control px-3.5 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 ${
                 prompt.analysisEnabled
                   ? 'border border-border-strong bg-surface text-primary hover:bg-row-hover'
                   : 'bg-surface-inverse text-inverse hover:opacity-90'
               }`}
               onClick={() => void submit(false)}
             >
-              {telemetry.saving && !prompt.analysisEnabled
-                ? t('local_telemetry.saving')
-                : t('local_telemetry.save_only')}
+              {savingOnly ? (
+                <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+              ) : null}
+              <span>
+                {savingOnly ? t('local_telemetry.saving') : t('local_telemetry.save_only')}
+              </span>
             </button>
             {prompt.analysisEnabled ? (
               <button
@@ -370,13 +403,13 @@ export function LocalTelemetryOverlay({
                 className="inline-flex h-8 items-center gap-1.5 rounded-control bg-surface-inverse px-3.5 text-caption font-medium text-inverse transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
                 onClick={() => void submit(true)}
               >
-                {telemetry.saving ? (
+                {savingAnalyze ? (
                   <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
                 ) : (
                   <Sparkles aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                 )}
                 <span>
-                  {telemetry.saving
+                  {savingAnalyze
                     ? t('local_telemetry.saving')
                     : t('local_telemetry.save_and_analyze')}
                 </span>
@@ -396,10 +429,10 @@ export function LocalTelemetryOverlay({
           }
           aria-live="polite"
           data-pact-local-telemetry-toast={toast.kind}
-          className="fixed bottom-5 right-5 z-[90] w-[min(25rem,calc(100vw-2.5rem))] rounded-card border border-border-strong bg-surface-raised p-3.5 text-primary shadow-popover"
+          className="fixed bottom-5 right-5 z-[90] w-[min(26rem,calc(100vw-2.5rem))] rounded-card border border-border-strong bg-surface-raised p-3.5 text-primary shadow-popover"
         >
           <div className="flex items-start gap-2.5">
-            {toast.kind === 'analyzing' ? (
+            {isBackgroundRunningToast ? (
               <LoaderCircle
                 aria-hidden="true"
                 className="mt-0.5 size-4 shrink-0 animate-spin text-status-info"
@@ -424,17 +457,23 @@ export function LocalTelemetryOverlay({
                   ? t('local_telemetry.toast.saved', { count: toast.screenshotCount ?? 0 })
                   : toast.kind === 'analyzing'
                     ? t('local_telemetry.toast.analyzing')
-                    : toast.kind === 'analysis_busy'
-                      ? t('local_telemetry.toast.analysis_busy')
-                      : toast.kind === 'analysis_done'
-                        ? t('local_telemetry.toast.analysis_done', {
-                            seconds: Math.max(1, Math.round((toast.durationMs ?? 0) / 1000)),
-                          })
-                        : toast.kind === 'analysis_timeout'
-                          ? t('local_telemetry.toast.analysis_timeout')
-                          : t('local_telemetry.toast.analysis_failed')}
+                    : toast.kind === 'queued'
+                      ? t('local_telemetry.toast.queued')
+                      : toast.kind === 'analysis_busy'
+                        ? t('local_telemetry.toast.analysis_busy')
+                        : toast.kind === 'analysis_done'
+                          ? t('local_telemetry.toast.analysis_done', {
+                              seconds: Math.max(1, Math.round((toast.durationMs ?? 0) / 1000)),
+                            })
+                          : toast.kind === 'analysis_timeout'
+                            ? t('local_telemetry.toast.analysis_timeout')
+                            : t('local_telemetry.toast.analysis_failed')}
               </p>
-              {toast.errorMessage || (toast.errorCode && toast.kind !== 'analysis_timeout') ? (
+              {isBackgroundRunningToast ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-secondary">
+                  {t('local_telemetry.toast.analyzing_hint')}
+                </p>
+              ) : toast.errorMessage || toast.errorCode ? (
                 <p className="mt-1 line-clamp-2 text-[11px] text-secondary">
                   {toast.errorMessage ??
                     (toast.errorCode ? t(ANALYSIS_ERROR_KEYS[toast.errorCode]) : null)}
@@ -449,6 +488,15 @@ export function LocalTelemetryOverlay({
                   <FolderOpen aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                   <span>{t('local_telemetry.toast.open_folder')}</span>
                 </button>
+                {isBackgroundRunningToast ? (
+                  <button
+                    type="button"
+                    className="inline-flex h-7 items-center gap-1 rounded-control border border-border bg-surface-muted px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                    onClick={telemetry.dismissToast}
+                  >
+                    <span>{t('local_telemetry.toast.close_keep_background')}</span>
+                  </button>
+                ) : null}
                 {toast.analysisFile ? (
                   <button
                     type="button"

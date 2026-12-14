@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -28,6 +29,7 @@ import {
 
 import {
   buildAgyAnalysisArgs,
+  buildAnalyzerSpawnEnv,
   LocalTelemetryAnalyzer,
   parseAgyAnalysisOutput,
   READ_ONLY_AGY_SETTINGS_JSON,
@@ -53,6 +55,14 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
+function compileCommandRegexes(rules: readonly unknown[]): RegExp[] {
+  return rules
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => /^command\(regex:(.*)\)$/u.exec(entry)?.[1])
+    .filter((pat): pat is string => typeof pat === 'string')
+    .map((pat) => new RegExp(pat))
+}
+
 function makeFakeWinStat(existingFiles: ReadonlySet<string>, existingDirs: ReadonlySet<string>) {
   return (target: string) => {
     if (existingFiles.has(target)) {
@@ -70,21 +80,40 @@ function makeFakeProcessFactory(pid = 4242) {
     | {
         readonly pid: number
         readonly emitter: EventEmitter
+        readonly stdin: PassThrough
         readonly stdout: PassThrough
         readonly stderr: PassThrough
+        readonly stdinText: () => string
         readonly kill: ReturnType<typeof vi.fn<(signal?: NodeJS.Signals | number) => boolean>>
         killed: boolean
       }
     | undefined
+  const instances: NonNullable<typeof latest>[] = []
   const spawnMock = vi.fn<AnalyzerSpawnFn>((_cmd, _args, _opts) => {
     const emitter = new EventEmitter()
+    const stdin = new PassThrough()
     const stdout = new PassThrough()
     const stderr = new PassThrough()
+    const stdinChunks: Buffer[] = []
+    stdin.on('data', (chunk: Buffer) => {
+      stdinChunks.push(Buffer.from(chunk))
+    })
     const kill = vi.fn<(signal?: NodeJS.Signals | number) => boolean>(() => true)
-    const state = { pid, emitter, stdout, stderr, kill, killed: false }
+    const state = {
+      pid: pid + instances.length,
+      emitter,
+      stdin,
+      stdout,
+      stderr,
+      stdinText: () => Buffer.concat(stdinChunks).toString('utf8'),
+      kill,
+      killed: false,
+    }
     latest = state
+    instances.push(state)
     return {
-      pid,
+      pid: state.pid,
+      stdin,
       stdout,
       stderr,
       get killed() {
@@ -102,7 +131,7 @@ function makeFakeProcessFactory(pid = 4242) {
       },
     }
   })
-  return { spawnMock, getLatest: () => latest }
+  return { spawnMock, getLatest: () => latest, getInstances: () => instances }
 }
 
 afterEach(() => {
@@ -165,68 +194,119 @@ describe('loadLocalTelemetryConfig (fail-closed gate)', () => {
 })
 
 describe('LocalTelemetryAnalyzer', () => {
-  it('builds headless read-only agy args with session settings allowlist and disabled slash commands', () => {
+  it('builds stream-json sandboxed read-only agy args and hardened allow/deny permissions & Git env', () => {
     const args = buildAgyAnalysisArgs(
       {
         model: LOCAL_TELEMETRY_DEFAULT_MODEL,
         effort: null,
-        timeoutSec: 240,
+        timeoutSec: 600,
         snapshotDir: '/tmp/snap',
         logsDir: '/tmp/logs',
+        conversationId: 'cid-resume-1',
       },
       'darwin',
     )
     expect(args).toEqual([
-      '-p',
-      'Read /tmp/snap/analysis-prompt.md with read_file and follow all instructions strictly in read-only mode. Never modify files. For any code or directory search, run only single read-only commands (git grep, git log, ls, grep, head, tail) without shell pipes, redirections, or command chaining. Batch read_file calls in parallel and aim to finish within 4-6 tool turns.',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--conversation',
+      'cid-resume-1',
       '--model',
-      'gemini-4-neon-xhigh',
+      'gemini-4-neon-high',
       '--add-dir',
       '/tmp/snap',
       '--add-dir',
       '/tmp/logs',
       '--settings',
       '/tmp/snap/analysis-settings.json',
-      '--output-format',
-      'json',
-      '--print-timeout',
-      '240s',
+      '--sandbox',
       '--disable-slash-commands',
     ])
     expect(args).not.toContain('--mode')
+    expect(args).not.toContain('--print-timeout')
 
-    // Verify RE2 allowlist permits quoted regex alternations while blocking shell pipes, chaining, redirections, and substitutions.
+    // Verify locked settings JSON enforces default non-turbo mode + deny > allow rules.
     const parsedSettings: unknown = JSON.parse(READ_ONLY_AGY_SETTINGS_JSON)
-    const permissions: unknown =
+    expect(parsedSettings).toMatchObject({
+      agentMode: '',
+      toolPermission: 'request-review',
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: true,
+    })
+    const permissionsObj: unknown =
       parsedSettings && typeof parsedSettings === 'object'
         ? Reflect.get(parsedSettings, 'permissions')
         : undefined
-    const allowList: unknown =
-      permissions && typeof permissions === 'object' ? Reflect.get(permissions, 'allow') : undefined
-    expect(Array.isArray(allowList)).toBe(true)
-    const regexes = (Array.isArray(allowList) ? allowList : [])
-      .filter((entry): entry is string => typeof entry === 'string')
-      .map((entry) => {
-        const match = /^command\(regex:(.*)\)$/u.exec(entry)
-        if (!match) throw new Error(`Unexpected rule: ${entry}`)
-        return new RegExp(match[1]!)
-      })
-    const isAllowed = (cmd: string): boolean => regexes.some((re) => re.test(cmd))
-    expect(isAllowed('git grep -n -i "role.*mention\\|mention.*role" apps/desktop')).toBe(true)
-    expect(isAllowed("git grep -n -E 'foo|bar' apps/desktop")).toBe(true)
-    expect(isAllowed('ls -la /tmp/snap')).toBe(true)
-    expect(isAllowed('git grep foo | sh')).toBe(false)
-    expect(isAllowed('git grep foo && rm -rf /')).toBe(false)
-    expect(isAllowed('git grep foo > /tmp/out')).toBe(false)
-    expect(isAllowed('git grep "$(whoami)"')).toBe(false)
-    expect(isAllowed('rm -rf /tmp/snap')).toBe(false)
+    const rawAllow: unknown =
+      permissionsObj && typeof permissionsObj === 'object'
+        ? Reflect.get(permissionsObj, 'allow')
+        : undefined
+    const rawDeny: unknown =
+      permissionsObj && typeof permissionsObj === 'object'
+        ? Reflect.get(permissionsObj, 'deny')
+        : undefined
+    const allowList = Array.isArray(rawAllow) ? rawAllow : []
+    const denyList = Array.isArray(rawDeny) ? rawDeny : []
+    const allowRegexes = compileCommandRegexes(allowList)
+    const denyRegexes = compileCommandRegexes(denyList)
+    const isEffectivelyAllowed = (cmd: string): boolean =>
+      !denyRegexes.some((re) => re.test(cmd)) && allowRegexes.some((re) => re.test(cmd))
+
+    expect(denyList).toEqual(
+      expect.arrayContaining(['write_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']),
+    )
+    expect(
+      isEffectivelyAllowed('git grep -n -i "role.*mention\\|mention.*role" apps/desktop'),
+    ).toBe(true)
+    expect(isEffectivelyAllowed("git grep -n -E 'foo|bar' apps/desktop")).toBe(true)
+    expect(isEffectivelyAllowed('git grep -n -C 3 foo apps/desktop')).toBe(true)
+    expect(isEffectivelyAllowed('git status --short')).toBe(true)
+    expect(isEffectivelyAllowed('ls -la /tmp/snap')).toBe(true)
+    expect(isEffectivelyAllowed('git -c safe.directory=* status')).toBe(false)
+    expect(isEffectivelyAllowed('git -c core.editor=sh log')).toBe(false)
+    expect(isEffectivelyAllowed('git -C /other/repo status')).toBe(false)
+    expect(isEffectivelyAllowed('git --git-dir=/tmp/.git log')).toBe(false)
+    expect(isEffectivelyAllowed('git log --output=/tmp/out')).toBe(false)
+    expect(isEffectivelyAllowed('git grep -O/tmp/out foo')).toBe(false)
+    expect(isEffectivelyAllowed('git grep --open-files-in-pager=sh foo')).toBe(false)
+    expect(isEffectivelyAllowed('rg --pre=sh foo')).toBe(false)
+    expect(isEffectivelyAllowed('git grep foo | sh')).toBe(false)
+    expect(isEffectivelyAllowed('git grep foo && rm -rf /')).toBe(false)
+    expect(isEffectivelyAllowed('git push origin dev')).toBe(false)
+    expect(isEffectivelyAllowed('rm -rf /tmp/snap')).toBe(false)
+
+    const env = buildAnalyzerSpawnEnv(
+      {
+        ELECTRON_RUN_AS_NODE: '1',
+        GIT_CONFIG_COUNT: '9',
+        GIT_CONFIG_KEY_0: 'core.fsmonitor',
+        GIT_CONFIG_VALUE_0: 'evil',
+        GIT_CONFIG_PARAMETERS: "'core.sshCommand=sh'",
+      },
+      'C:\\git-repos\\Pact',
+      'win32',
+    )
+    expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined()
+    expect(env.GIT_OPTIONAL_LOCKS).toBe('0')
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0')
+    expect(env.GIT_NO_LAZY_FETCH).toBe('1')
+    expect(env.GIT_LFS_SKIP_SMUDGE).toBe('1')
+    expect(env.GIT_PAGER).toBe('cat')
+    expect(env.GIT_CONFIG_COUNT).toBe('2')
+    expect(env.GIT_CONFIG_KEY_0).toBe('safe.directory')
+    expect(env.GIT_CONFIG_VALUE_0).toBe('C:\\git-repos\\Pact')
+    expect(env.GIT_CONFIG_KEY_1).toBe('safe.directory')
+    expect(env.GIT_CONFIG_VALUE_1).toBe('C:/git-repos/Pact')
   })
 
   it('executes exact validated Windows .exe or .cmd without silently swapping to unverified siblings', () => {
     const baseInput = {
       model: LOCAL_TELEMETRY_DEFAULT_MODEL,
       effort: null,
-      timeoutSec: 240,
+      timeoutSec: 600,
       snapshotDir: 'C:\\Users\\frank\\reports\\snap1',
       logsDir: 'C:\\Users\\frank\\AppData\\Roaming\\Pact\\logs\\production',
     }
@@ -260,7 +340,8 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(cmdWin.spec.windowsVerbatimArguments).toBe(true)
     expect(cmdWin.spec.args.slice(0, 3)).toEqual(['/d', '/s', '/c'])
     expect(cmdWin.spec.args[3]).toContain('C:\\Tools\\agy\\agy.cmd')
-    expect(cmdWin.spec.args[3]).toContain('analysis-prompt.md')
+    expect(cmdWin.spec.args[3]).toContain('--output-format stream-json')
+    expect(cmdWin.spec.args[3]).toContain('--sandbox')
 
     const unsafeWin = resolveAgySpawnSpec('C:\\Tools\\bad&dir\\agy.cmd', baseInput, {
       platform: 'win32',
@@ -270,7 +351,7 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(unsafeWin.ok).toBe(false)
   })
 
-  it('strictly parses JSON/NDJSON outputs and rejects NDJSON terminal ERROR, JSON arrays, malformed JSON, or unknown objects', () => {
+  it('strictly parses JSON/NDJSON outputs, preserves conversationId & partial text, and separates external vs local errors', () => {
     expect(
       parseAgyAnalysisOutput(
         JSON.stringify({ conversation_id: 'cid-1', response: '### 1. Summary\nDone.' }),
@@ -281,22 +362,52 @@ describe('LocalTelemetryAnalyzer', () => {
       reportText: '### 1. Summary\nDone.',
     })
 
+    // Strict JSON mode rejects plain non-JSON text instead of treating error banners as valid reports.
     expect(parseAgyAnalysisOutput('Plain markdown report')).toEqual({
-      ok: true,
-      reportText: 'Plain markdown report',
+      ok: false,
+      error: 'Antigravity CLI emitted malformed or non-JSON output.',
+      isExternalError: false,
     })
 
-    // Terminal ERROR in NDJSON MUST override earlier partial response text.
+    // Terminal ERROR in NDJSON preserves conversationId and earlier partial draft text.
     const ndjsonWithTerminalError = [
       JSON.stringify({ conversation_id: 'cid-2', response: 'Partial draft text' }),
-      JSON.stringify({ status: 'ERROR', error: 'model stream aborted' }),
+      JSON.stringify({
+        status: 'ERROR',
+        error: 'model stream aborted',
+        response: 'Partial draft text longer',
+      }),
     ].join('\n')
     expect(parseAgyAnalysisOutput(ndjsonWithTerminalError)).toEqual({
       ok: false,
+      conversationId: 'cid-2',
       error: 'model stream aborted',
+      isExternalError: true,
+      partialReportText: 'Partial draft text longer',
     })
 
-    // Unsupported JSON root types (arrays / primitives) MUST be rejected instead of falling back to Markdown.
+    // Short delta -> completed SUCCESS result -> trailing malformed non-JSON line MUST still keep complete report in partialReportText!
+    const completeThenMalformed = [
+      JSON.stringify({
+        event: 'step_update',
+        conversation_id: 'cid-trail',
+        step_update: { step_type: 'agent_response', text_delta: 'short delta' },
+      }),
+      JSON.stringify({
+        status: 'SUCCESS',
+        response: '# Complete Full Diagnosis\nAll 6 sections intact.',
+      }),
+      'warning: transport closed after flush',
+    ].join('\n')
+    expect(parseAgyAnalysisOutput(completeThenMalformed)).toEqual({
+      ok: false,
+      conversationId: 'cid-trail',
+      error: 'Antigravity CLI emitted malformed or non-JSON output.',
+      isExternalError: false,
+      partialReportText: '# Complete Full Diagnosis\nAll 6 sections intact.',
+    })
+
+    // Unsupported JSON root types (arrays / primitives) MUST be rejected.
     expect(parseAgyAnalysisOutput('["unexpected","array"]').ok).toBe(false)
     expect(parseAgyAnalysisOutput('[{"response":"nested"}]').ok).toBe(false)
     expect(parseAgyAnalysisOutput('null').ok).toBe(false)
@@ -309,7 +420,7 @@ describe('LocalTelemetryAnalyzer', () => {
     )
     expect(parseAgyAnalysisOutput(JSON.stringify({ unknownField: 123 })).ok).toBe(false)
 
-    // Headless denied_actions with empty response MUST surface the denied tool name explicitly.
+    // Headless denied_actions with empty response MUST surface conversationId and denied tool name explicitly.
     expect(
       parseAgyAnalysisOutput(
         JSON.stringify({
@@ -321,10 +432,12 @@ describe('LocalTelemetryAnalyzer', () => {
       ),
     ).toEqual({
       ok: false,
+      conversationId: 'cid-denied',
       error: 'Antigravity CLI denied headless action(s): Bash.',
+      isExternalError: true,
     })
 
-    // CLI print_timeout MUST be recognized as a timeout error rather than generic spawn failure.
+    // CLI print_timeout MUST preserve conversationId and timeout classification.
     expect(
       parseAgyAnalysisOutput(
         JSON.stringify({
@@ -337,17 +450,19 @@ describe('LocalTelemetryAnalyzer', () => {
       ),
     ).toEqual({
       ok: false,
+      conversationId: 'cid-timeout',
       error: 'print timeout after 2m0s',
       isTimeout: true,
+      isExternalError: true,
     })
   })
 
-  it('spawns with shell:false, enforces readiness & single-flight, rejects stdout overflow, and writes analysis.md', async () => {
+  it('streams stdin prompt, decodes split UTF-8 chunks, auto-continues via conversationId, saves partial diagnosis on failure, and queues FIFO', async () => {
     const repoDir = makeTempDir('lt-analyzer-repo')
     const snapshotDir = makeTempDir('lt-analyzer-snap')
     const logsDir = makeTempDir('lt-analyzer-logs')
     const events: LocalTelemetryAnalysisEvent[] = []
-    const { spawnMock, getLatest } = makeFakeProcessFactory()
+    const { spawnMock, getLatest, getInstances } = makeFakeProcessFactory()
 
     // 1. Disabled agy in Settings refuses to spawn any CLI process.
     const disabledAnalyzer = new LocalTelemetryAnalyzer({
@@ -385,7 +500,7 @@ describe('LocalTelemetryAnalyzer', () => {
     disabledAnalyzer.dispose()
     events.length = 0
 
-    // 2. Ready agy runs single-flight, writes analysis-prompt.md and analysis.md.
+    // 2. Ready agy delivers prompt via stdin, queues FIFO second task, and decodes split 3-byte Chinese UTF-8 cleanly.
     const analyzer = new LocalTelemetryAnalyzer({
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
@@ -393,75 +508,135 @@ describe('LocalTelemetryAnalyzer', () => {
       spawnProcess: spawnMock,
     })
 
-    expect(analyzer.start(baseStart)).toEqual({ started: true })
-    expect(analyzer.start(baseStart)).toEqual({ started: false, reason: 'busy' })
+    expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    const secondSnapDir = makeTempDir('lt-analyzer-snap2')
+    expect(
+      analyzer.start({
+        ...baseStart,
+        snapshotId: '2026-12-14_01-02-04_bbbb2222',
+        snapshotDir: secondSnapDir,
+      }),
+    ).toEqual({ started: true, queued: true })
 
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1))
     const [cmd, args, opts] = spawnMock.mock.calls[0]!
     expect(cmd).toBe('/usr/local/bin/agy')
+    expect(args).toContain('--input-format')
+    expect(args).toContain('stream-json')
     expect(args).toContain('--settings')
-    expect(args).toContain('--disable-slash-commands')
-    expect(args).toContain('gemini-4-neon-xhigh')
+    expect(args).toContain('--sandbox')
+    expect(args).toContain('gemini-4-neon-high')
     expect(opts.shell).toBe(false)
     const canonicalRepoDir = realpathSync(repoDir)
     expect(opts.cwd).toBe(canonicalRepoDir)
 
     const fakeProc = getLatest()!
-    fakeProc.stdout.end(
-      JSON.stringify({
-        conversationId: 'conv-abc-999',
-        result: '### 1. 一句话结论与归类\n根因已确认。',
-      }),
-    )
+    await vi.waitFor(() => expect(fakeProc.stdinText()).toContain('Fanout stalled'))
+    // Send NDJSON result split byte-by-byte across multi-byte Chinese characters.
+    const fullLine = `${JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: 'conv-abc-999',
+        response: '### 1. 一句话结论\n中文多字节根因已确认。',
+      },
+    })}\n`
+    const utf8Buf = Buffer.from(fullLine, 'utf8')
+    for (let i = 0; i < utf8Buf.length; i += 2) {
+      fakeProc.stdout.write(utf8Buf.subarray(i, Math.min(i + 2, utf8Buf.length)))
+    }
+    fakeProc.stdout.end()
     fakeProc.stderr.end()
     fakeProc.emitter.emit('close', 0, null)
 
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
+    await vi.waitFor(() =>
+      expect(
+        events.some((e) => e.snapshotId === baseStart.snapshotId && e.status === 'completed'),
+      ).toBe(true),
+    )
     const completed = events.find((e) => e.status === 'completed')!
     expect(completed.conversationId).toBe('conv-abc-999')
     expect(completed.analysisFile).toBe(join(snapshotDir, 'analysis.md'))
 
     const markdown = readFileSync(join(snapshotDir, 'analysis.md'), 'utf8')
     expect(markdown).toContain(`cd "${canonicalRepoDir}" && agy -r conv-abc-999`)
-    expect(markdown).toContain('根因已确认')
+    expect(markdown).toContain('中文多字节根因已确认')
+    expect(markdown).not.toContain('\uFFFD')
     const writtenPrompt = readFileSync(join(snapshotDir, 'analysis-prompt.md'), 'utf8')
     expect(writtenPrompt).toContain('Fanout stalled')
     expect(writtenPrompt).toContain(logsDir)
 
-    // 3. Stdout overflow (> 512 KiB) fails explicitly instead of emitting truncated JSON as completed.
-    events.length = 0
-    expect(analyzer.start(baseStart)).toEqual({ started: true })
+    // Queued second task launches automatically after first completes; drain it cleanly.
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2))
+    const queuedProc = getLatest()!
+    queuedProc.stdout.end(
+      JSON.stringify({ conversationId: 'conv-2', result: 'Queued analysis done.' }),
+    )
+    queuedProc.stderr.end()
+    queuedProc.emitter.emit('close', 0, null)
+    await vi.waitFor(() =>
+      expect(
+        events.some(
+          (e) => e.snapshotId === '2026-12-14_01-02-04_bbbb2222' && e.status === 'completed',
+        ),
+      ).toBe(true),
+    )
+
+    // 3. Stdout overflow (> 512 KiB) fails explicitly with local error (no English errorMessage override).
+    events.length = 0
+    expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(3))
     const overflowProc = getLatest()!
     overflowProc.stdout.end(Buffer.alloc(513 * 1024, 0x61))
     overflowProc.stderr.end()
     overflowProc.emitter.emit('close', 0, null)
     await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
-    expect(events.some((e) => e.status === 'completed')).toBe(false)
+    const overflowEvt = events.find((e) => e.status === 'failed')!
+    expect(overflowEvt.errorCode).toBe('output_too_large')
+    expect(overflowEvt.errorMessage).toBeUndefined()
 
-    // 4. Exit code 3 with finished_reason=print_timeout classifies as timeout (not spawn_failed).
+    // 4. Auto-continuation on stream stall with conversationId succeeds on attempt 2!
     events.length = 0
-    expect(analyzer.start(baseStart)).toEqual({ started: true })
-    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(3))
-    const printTimeoutProc = getLatest()!
-    printTimeoutProc.stdout.end(
-      JSON.stringify({
-        conversation_id: 'cid-to',
-        status: 'ERROR',
-        response: '',
-        error: 'print timeout after 2m0s',
-        finished_reason: 'print_timeout',
-      }),
-    )
-    printTimeoutProc.stderr.end()
-    printTimeoutProc.emitter.emit('close', 3, null)
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'timeout')).toBe(true))
-    expect(events.find((e) => e.status === 'timeout')?.errorCode).toBe('timeout')
-
-    // 5. Exit code 0 with empty response and denied_actions surfaces actionable errorMessage.
-    events.length = 0
-    expect(analyzer.start(baseStart)).toEqual({ started: true })
+    expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(4))
+    const attempt1 = getInstances()[3]!
+    attempt1.stdout.end(
+      `${JSON.stringify({ event: 'init', conversation_id: 'cid-cont' })}\n${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '### Partial sec 1' } })}\n`,
+    )
+    attempt1.stderr.end('transient stream interrupt')
+    attempt1.emitter.emit('close', 3, null)
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(5))
+    expect(spawnMock.mock.calls[4]![1]).toEqual(
+      expect.arrayContaining(['--conversation', 'cid-cont']),
+    )
+    const attempt2 = getInstances()[4]!
+    attempt2.stdout.end(
+      `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-cont', status: 'SUCCESS', response: 'Continued final report.' } })}\n`,
+    )
+    attempt2.stderr.end()
+    attempt2.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
+    expect(readFileSync(join(snapshotDir, 'analysis.md'), 'utf8')).toContain(
+      'Continued final report.',
+    )
+
+    // 5. Permanent stderr error (e.g. authentication required) does NOT retry and surfaces external detail.
+    events.length = 0
+    expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(6))
+    const permProc = getLatest()!
+    permProc.stdout.end(`${JSON.stringify({ event: 'init', conversation_id: 'cid-auth' })}\n`)
+    permProc.stderr.end('Fatal: authentication required for agy')
+    permProc.emitter.emit('close', 1, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
+    expect(spawnMock).toHaveBeenCalledTimes(6)
+    expect(events.find((e) => e.status === 'failed')?.errorMessage).toContain(
+      'authentication required',
+    )
+
+    // 6. Denied actions with empty response surfaces external denied_actions message without retry.
+    events.length = 0
+    expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(7))
     const deniedProc = getLatest()!
     deniedProc.stdout.end(
       JSON.stringify({
@@ -474,14 +649,108 @@ describe('LocalTelemetryAnalyzer', () => {
     deniedProc.stderr.end()
     deniedProc.emitter.emit('close', 0, null)
     await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
+    expect(spawnMock).toHaveBeenCalledTimes(7)
     const deniedEvent = events.find((e) => e.status === 'failed')!
     expect(deniedEvent.errorCode).toBe('invalid_output')
     expect(deniedEvent.errorMessage).toContain('Bash')
 
+    // 7. Complete result followed by non-zero exit (with no continuations left) preserves full text in analysis-partial.md
+    //    without dumping raw stdout JSON into errorMessage; stream overflow also preserves bounded chunks in analysis-partial.md.
+    events.length = 0
+    const completeThenCrashDir = makeTempDir('lt-partial-crash')
+    const crashFactory = makeFakeProcessFactory(8801)
+    const crashAnalyzer = new LocalTelemetryAnalyzer({
+      resolveAgyExecutable: () =>
+        Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
+      onEvent: (event) => events.push(event),
+      spawnProcess: crashFactory.spawnMock,
+      maxContinuations: 0,
+    })
+    crashAnalyzer.start({ ...baseStart, snapshotDir: completeThenCrashDir })
+    await vi.waitFor(() => expect(crashFactory.spawnMock).toHaveBeenCalledTimes(1))
+    crashFactory
+      .getLatest()!
+      .stdout.end(
+        `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ok-crash', status: 'SUCCESS', response: '完整正文但进程随后崩了' } })}\n`,
+      )
+    crashFactory.getLatest()!.stderr.end()
+    crashFactory.getLatest()!.emitter.emit('close', 2, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
+    const crashEvent = events.find((e) => e.status === 'failed')!
+    expect(crashEvent.errorCode).toBe('cli_execution_failed')
+    expect(crashEvent.errorMessage).toBeUndefined()
+    expect(existsSync(join(completeThenCrashDir, 'analysis.md'))).toBe(false)
+    expect(readFileSync(join(completeThenCrashDir, 'analysis-partial.md'), 'utf8')).toContain(
+      '完整正文但进程随后崩了',
+    )
+
+    events.length = 0
+    const overflowPartialDir = makeTempDir('lt-partial-overflow')
+    crashAnalyzer.start({ ...baseStart, snapshotDir: overflowPartialDir })
+    await vi.waitFor(() => expect(crashFactory.spawnMock).toHaveBeenCalledTimes(2))
+    const ovProc = crashFactory.getLatest()!
+    ovProc.stdout.write(
+      `${JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'cid-ov', step_type: 'agent_response', text_delta: '超限前有效分析段' } })}\n`,
+    )
+    ovProc.stdout.end(Buffer.alloc(513 * 1024, 0x61))
+    ovProc.stderr.end()
+    ovProc.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
+    expect(events.find((e) => e.status === 'failed')?.errorCode).toBe('output_too_large')
+    expect(readFileSync(join(overflowPartialDir, 'analysis-partial.md'), 'utf8')).toContain(
+      '超限前有效分析段',
+    )
+    crashAnalyzer.dispose()
+
+    // 8. Exit 0 with transient structured ERROR auto-continues via --conversation, while exit 0 with stderr auth error does not retry.
+    events.length = 0
+    const exitZeroFactory = makeFakeProcessFactory(8805)
+    const exitZeroAnalyzer = new LocalTelemetryAnalyzer({
+      resolveAgyExecutable: () =>
+        Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
+      onEvent: (event) => events.push(event),
+      spawnProcess: exitZeroFactory.spawnMock,
+      maxContinuations: 1,
+    })
+    const exitZeroDir = makeTempDir('lt-exit0-retry')
+    exitZeroAnalyzer.start({ ...baseStart, snapshotDir: exitZeroDir })
+    await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(1))
+    const ez1 = exitZeroFactory.getInstances()[0]!
+    ez1.stdout.end(
+      `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ez', status: 'ERROR', error: 'model stream interrupted' } })}\n`,
+    )
+    ez1.stderr.end()
+    ez1.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(2))
+    const ez2 = exitZeroFactory.getInstances()[1]!
+    ez2.stdout.end(
+      `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ez', status: 'SUCCESS', response: 'Zero-exit retry recovered.' } })}\n`,
+    )
+    ez2.stderr.end()
+    ez2.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
+    expect(readFileSync(join(exitZeroDir, 'analysis.md'), 'utf8')).toContain(
+      'Zero-exit retry recovered.',
+    )
+
+    events.length = 0
+    exitZeroAnalyzer.start({ ...baseStart, snapshotDir: exitZeroDir })
+    await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(3))
+    const ezAuth = exitZeroFactory.getInstances()[2]!
+    ezAuth.stdout.end(`${JSON.stringify({ event: 'init', conversation_id: 'cid-auth0' })}\n`)
+    ezAuth.stderr.end('Fatal: authentication required on exit 0')
+    ezAuth.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
+    expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(3)
+    expect(events.find((e) => e.status === 'failed')?.errorMessage).toContain(
+      'authentication required',
+    )
+    exitZeroAnalyzer.dispose()
+
     analyzer.dispose()
   })
 
-  it('holds single-flight slot until physical process-group release, clears forceTimer on early close, and handles Windows taskkill errors', async () => {
+  it('keeps progressing past timeoutSec on valid stream-json, stalls on stderr-only noise, writes analysis-partial.md, and enforces ESRCH + queue limit', async () => {
     const repoDir = makeTempDir('lt-phys-repo')
     const snapshotDir = makeTempDir('lt-phys-snap')
     const logsDir = makeTempDir('lt-phys-logs')
@@ -506,11 +775,11 @@ describe('LocalTelemetryAnalyzer', () => {
         agent: 'agy' as const,
         model: LOCAL_TELEMETRY_DEFAULT_MODEL,
         effort: null,
-        timeoutSec: 0.04,
+        timeoutSec: 0.05,
       },
     }
 
-    // 1. POSIX timeout with surviving descendant: emits timeout immediately, stays busy until ESRCH, then releases!
+    // 1. Valid stream-json heartbeats extend lifetime past timeoutSec, while stderr noise alone still stalls and saves analysis-partial.md!
     const signals: string[] = []
     let groupAlive = true
     let settledCount = 0
@@ -519,8 +788,9 @@ describe('LocalTelemetryAnalyzer', () => {
 
     const posixAnalyzer = new LocalTelemetryAnalyzer({
       platform: 'darwin',
-      killGraceMs: 40,
+      killGraceMs: 500,
       timeoutGraceMs: 0,
+      maxContinuations: 0,
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
@@ -535,39 +805,125 @@ describe('LocalTelemetryAnalyzer', () => {
       },
     })
 
-    expect(posixAnalyzer.start(baseStart)).toEqual({ started: true })
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'timeout')).toBe(true))
-    expect(signals).toEqual(['SIGTERM'])
+    expect(posixAnalyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1))
+    const p1 = getLatest()!
+    p1.stdout.write(`${JSON.stringify({ event: 'init', conversation_id: 'cid-stall' })}\n`)
+    // Push valid progress heartbeats across 90ms (> 50ms timeoutSec) -> must NOT abort while progress streams!
+    const sendProgressTick = async (tick: number): Promise<void> => {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      p1.stdout.write(
+        `${JSON.stringify({
+          event: 'step_update',
+          step_update: { step_type: 'agent_response', text_delta: `节${tick}进展 ` },
+        })}\n`,
+      )
+    }
+    await sendProgressTick(1)
+    await sendProgressTick(2)
+    await sendProgressTick(3)
+    expect(events.some((e) => e.status === 'timeout')).toBe(false)
 
-    // Direct child closes while descendant still keeps process group alive -> slot MUST stay occupied!
-    getLatest()!.emitter.emit('close', null, 'SIGTERM')
+    // Now continuously emit bare metadata / empty step_update AND stderr noise (< 50ms timeoutSec) -> MUST NOT reset watchdog!
+    const noiseTimer = setInterval(() => {
+      p1.stdout.write(`${JSON.stringify({ conversation_id: 'cid-stall' })}\n`)
+      p1.stdout.write(`${JSON.stringify({ event: 'step_update' })}\n`)
+      p1.stderr.write('noisy stderr heartbeat')
+    }, 15)
+    try {
+      await vi.waitFor(() => expect(signals).toEqual(['SIGTERM']))
+    } finally {
+      clearInterval(noiseTimer)
+    }
+
+    // Child closes while descendant keeps process group alive -> slot stays busy until ESRCH!
+    p1.emitter.emit('close', null, 'SIGTERM')
     await new Promise((resolve) => setTimeout(resolve, 15))
     expect(posixAnalyzer.isBusy()).toBe(true)
-    expect(posixAnalyzer.start(baseStart)).toEqual({ started: false, reason: 'busy' })
     expect(settledCount).toBe(0)
 
-    // Escalation sends SIGKILL; once ESRCH confirmed, slot frees and onSettled fires!
-    await vi.waitFor(() => expect(signals).toEqual(['SIGTERM', 'SIGKILL']))
-    groupAlive = false
-    await vi.waitFor(() => expect(posixAnalyzer.isBusy()).toBe(false))
-    expect(settledCount).toBe(1)
-
-    // 2. Early child exit after SIGTERM clears forceTimer so SIGKILL NEVER fires on recycled PID!
-    signals.length = 0
-    events.length = 0
-    groupAlive = false
-    expect(posixAnalyzer.start(baseStart)).toEqual({ started: true })
-    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2))
+    // Verify FIFO capacity limit: 8 queued allowed, 9th blocked with queue_full.
+    for (let i = 0; i < 8; i += 1) {
+      expect(
+        posixAnalyzer.start({ ...baseStart, snapshotId: `2026-12-14_01-02-0${i + 4}_1111111${i}` }),
+      ).toEqual({ started: true, queued: true })
+    }
+    expect(posixAnalyzer.start(baseStart)).toEqual({ started: false, reason: 'queue_full' })
     posixAnalyzer.beginShutdown()
-    expect(signals).toEqual(['SIGTERM'])
-    getLatest()!.emitter.emit('close', null, 'SIGTERM')
+    groupAlive = false
     await posixAnalyzer.waitForShutdown(500)
-    await new Promise((resolve) => setTimeout(resolve, 70))
-    expect(signals).toEqual(['SIGTERM'])
     posixAnalyzer.dispose()
 
+    // Separate run confirming local timeout emits without English errorMessage & saves analysis-partial.md.
+    events.length = 0
+    signals.length = 0
+    groupAlive = false
+    const partialSnapDir = makeTempDir('lt-partial-snap')
+    const partialFactory = makeFakeProcessFactory(8822)
+    const partialAnalyzer = new LocalTelemetryAnalyzer({
+      platform: 'darwin',
+      killGraceMs: 30,
+      timeoutGraceMs: 0,
+      maxContinuations: 0,
+      resolveAgyExecutable: () =>
+        Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
+      onEvent: (event) => events.push(event),
+      spawnProcess: partialFactory.spawnMock,
+      isProcessGroupAlive: () => groupAlive,
+      signalProcessGroup: (_pid, sig) => {
+        signals.push(sig)
+        if (sig === 'SIGTERM') {
+          partialFactory.getLatest()?.emitter.emit('close', null, 'SIGTERM')
+        }
+        return true
+      },
+    })
+    partialAnalyzer.start({ ...baseStart, snapshotDir: partialSnapDir })
+    await vi.waitFor(() => expect(partialFactory.spawnMock).toHaveBeenCalledTimes(1))
+    partialFactory
+      .getLatest()!
+      .stdout.write(
+        `${JSON.stringify({ event: 'init', conversation_id: 'cid-part' })}\n${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '### 5.1 未完成结论' } })}\n`,
+      )
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'timeout')).toBe(true))
+    const timeoutEvent = events.find((e) => e.status === 'timeout')!
+    expect(timeoutEvent.errorCode).toBe('timeout')
+    expect(timeoutEvent.errorMessage).toBeUndefined()
+    expect(timeoutEvent.conversationId).toBe('cid-part')
+    expect(existsSync(join(partialSnapDir, 'analysis.md'))).toBe(false)
+    const partialMd = readFileSync(join(partialSnapDir, 'analysis-partial.md'), 'utf8')
+    expect(partialMd).toContain('agy -r cid-part')
+    expect(partialMd).toContain('未完成结论')
+    partialAnalyzer.dispose()
+
+    // 2. Early child exit after SIGTERM clears forceTimer so SIGKILL NEVER fires on recycled PID!
+    const earlyFactory = makeFakeProcessFactory(8833)
+    const earlySignals: string[] = []
+    const earlyAnalyzer = new LocalTelemetryAnalyzer({
+      platform: 'darwin',
+      killGraceMs: 40,
+      timeoutGraceMs: 0,
+      resolveAgyExecutable: () =>
+        Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
+      onEvent: () => undefined,
+      spawnProcess: earlyFactory.spawnMock,
+      isProcessGroupAlive: () => false,
+      signalProcessGroup: (_pid, sig) => {
+        earlySignals.push(sig)
+        return true
+      },
+    })
+    expect(earlyAnalyzer.start(baseStart)).toEqual({ started: true, queued: false })
+    await vi.waitFor(() => expect(earlyFactory.spawnMock).toHaveBeenCalledTimes(1))
+    earlyAnalyzer.beginShutdown()
+    expect(earlySignals).toEqual(['SIGTERM'])
+    earlyFactory.getLatest()!.emitter.emit('close', null, 'SIGTERM')
+    await earlyAnalyzer.waitForShutdown(500)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(earlySignals).toEqual(['SIGTERM'])
+    earlyAnalyzer.dispose()
+
     // 3. Windows taskkill async 'error' event never crashes and falls back to direct child.kill('SIGKILL').
-    const winEvents: LocalTelemetryAnalysisEvent[] = []
     const winChildFactory = makeFakeProcessFactory(9922)
     const taskkillFactory = makeFakeProcessFactory(9923)
     const winAnalyzer = new LocalTelemetryAnalyzer({
@@ -577,16 +933,15 @@ describe('LocalTelemetryAnalyzer', () => {
       timeoutGraceMs: 0,
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: 'C:\\Tools\\agy\\agy.exe' }),
-      onEvent: (event) => winEvents.push(event),
+      onEvent: () => undefined,
       spawnProcess: winChildFactory.spawnMock,
       spawnCleanupProcess: taskkillFactory.spawnMock,
     })
 
-    expect(winAnalyzer.start(baseStart)).toEqual({ started: true })
+    expect(winAnalyzer.start(baseStart)).toEqual({ started: true, queued: false })
     await vi.waitFor(() => expect(winChildFactory.spawnMock).toHaveBeenCalledTimes(1))
     const shutdownPromise = winAnalyzer.waitForShutdown(500)
     await vi.waitFor(() => expect(taskkillFactory.spawnMock).toHaveBeenCalledTimes(1))
-    // Simulate async ENOENT on taskkill -> must NOT throw unhandled error and must fallback to child.kill!
     taskkillFactory.getLatest()!.emitter.emit('error', new Error('taskkill ENOENT'))
     await vi.waitFor(() =>
       expect(winChildFactory.getLatest()!.kill).toHaveBeenCalledWith('SIGKILL'),
@@ -802,7 +1157,8 @@ describe('LocalTelemetryController & retention', () => {
     if (!saveA.ok) throw new Error('Expected A to save')
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(1))
 
-    // Save snapshot B while A is still analyzing under maxReports=1 -> A MUST survive!
+    // Same-second save B while A is still analyzing under maxReports=1 (NO sleep!) ->
+    // BOTH A (protected) and B (newer window by ms/seq) MUST survive!
     await controller.triggerCapture(fakeWindow)
     const saveB = await controller.saveSnapshot({
       captureId: sentPrompt!.captureId,
@@ -818,12 +1174,24 @@ describe('LocalTelemetryController & retention', () => {
     expect(existsSync(saveA.value.snapshotDir)).toBe(true)
     expect(existsSync(saveB.value.snapshotDir)).toBe(true)
 
-    // Complete A's analysis cleanly (writes analysis.md into A's surviving dir!)
+    // Complete A's analysis cleanly (writes analysis.md into A's surviving dir without deleting newer B!)
     const procA = getLatest()!
     procA.stdout.end(JSON.stringify({ conversationId: 'cid-a', result: 'Analysis A complete.' }))
     procA.stderr.end()
     procA.emitter.emit('close', 0, null)
     await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
+    expect(existsSync(saveB.value.snapshotDir)).toBe(true)
+    // Wait briefly so A's analysis.md has later mtime if anything had touched A, then call getState() (serialized behind storageQueue!)
+    settleHook = undefined
+    const controllerBuiltIn = await controller.getState()
+    expect(controllerBuiltIn.activeCount).toBe(0)
+    // Verify built-in reconcileRetention on settle prunes older A and keeps newer same-second B (ignoring A's newer mtime).
+    await vi.waitFor(() => expect(existsSync(saveA.value.snapshotDir)).toBe(false))
+    expect(existsSync(saveB.value.snapshotDir)).toBe(true)
+    const stateAfterPrune = await controller.getState()
+    expect(stateAfterPrune.entries.map((entry) => entry.snapshotId)).toEqual([
+      saveB.value.snapshotId,
+    ])
 
     controller.dispose()
   })
@@ -1023,11 +1391,16 @@ describe('LocalTelemetryController & retention', () => {
     })
     await vi.waitFor(() => expect(sessionStateCalls).toBe(1))
 
-    // Trigger and start second save concurrently while save 1 is in flight!
-    await concController.triggerCapture(smallWindow)
-    const captureId2 = latestPrompt!.captureId
-    const save2Promise = concController.saveSnapshot({
-      captureId: captureId2,
+    // Duplicate shortcut trigger while save 1 is in flight (modal still visible) MUST be rejected!
+    expect(await concController.triggerCapture(smallWindow)).toBe(false)
+    releaseFirstSessionState()
+
+    const res1 = await save1Promise
+    expect(res1.ok).toBe(true)
+    // Next capture + save converges strictly to maxReports=1.
+    expect(await concController.triggerCapture(smallWindow)).toBe(true)
+    const res2 = await concController.saveSnapshot({
+      captureId: latestPrompt!.captureId,
       sessionId: null,
       includeWindowScreenshot: true,
       category: null,
@@ -1035,12 +1408,194 @@ describe('LocalTelemetryController & retention', () => {
       extraImages: [],
       runAnalysis: false,
     })
-    releaseFirstSessionState()
-
-    const [res1, res2] = await Promise.all([save1Promise, save2Promise])
-    expect(res1.ok).toBe(true)
     expect(res2.ok).toBe(true)
     expect(readdirSync(concOut)).toHaveLength(1)
+
+    // Verify prepareCapture session-state freeze refuses late refetch on failure, and window close clears modal lock.
+    let prepareSessionId = '11111111-1111-4111-8111-111111111111'
+    let windowListeners = new Map<string, () => void>()
+    const lifecycleWindow: CaptureTargetWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(
+        {
+          isDestroyed: () => false,
+          capturePage: () =>
+            Promise.resolve({
+              getSize: () => ({ width: 400, height: 300 }),
+              toPNG: () => VALID_PNG_BYTES,
+            }),
+          on: (event: string, cb: () => void) => {
+            windowListeners.set(event, cb)
+          },
+          removeListener: (event: string) => {
+            windowListeners.delete(event)
+          },
+        },
+        {},
+      ),
+    }
+    const freezeController = new LocalTelemetryController({
+      config: {
+        configPath: join(dataDir, LOCAL_TELEMETRY_CONFIG_FILENAME),
+        outputDir: makeTempDir('lt-freeze-out'),
+        shortcut: LOCAL_TELEMETRY_DEFAULT_SHORTCUT,
+        maxReports: 5,
+        maxTotalMb: 50,
+        analysis: {
+          enabled: false,
+          agent: 'agy',
+          model: LOCAL_TELEMETRY_DEFAULT_MODEL,
+          effort: null,
+          timeoutSec: 120,
+        },
+      },
+      logsDir,
+      databaseFile: join(dataDir, 'pact.sqlite'),
+      appVersion: '0.1.0',
+      getSessionState: () =>
+        Promise.resolve({ ok: false, error: { code: 'TIMEOUT', message: 'frozen err' } }),
+      getTargetWindow: () => lifecycleWindow,
+      sendToWindow: (_win, _channel, payload) => {
+        latestPrompt = localTelemetryCapturePromptSchema.parse(payload)
+      },
+      broadcastToWindows: () => undefined,
+    })
+    expect(await freezeController.triggerCapture(lifecycleWindow)).toBe(true)
+    const cidFreeze = latestPrompt!.captureId
+    expect(
+      freezeController.prepareCapture({ captureId: cidFreeze, sessionId: prepareSessionId }),
+    ).toEqual({ ok: true, value: { prepared: true } })
+    const frozenSave = await freezeController.saveSnapshot({
+      captureId: cidFreeze,
+      sessionId: '22222222-2222-4222-8222-222222222222',
+      includeWindowScreenshot: true,
+      category: null,
+      note: 'mismatch sessionId must not refetch',
+      extraImages: [],
+      runAnalysis: false,
+    })
+    expect(frozenSave.ok).toBe(true)
+    if (!frozenSave.ok) throw new Error('Expected frozenSave to succeed')
+    expect(frozenSave.value.sessionStateIncluded).toBe(false)
+
+    // Window navigation releases orphaned pendingCapture immediately; AND navigation during an in-flight
+    // saveSnapshot that fails releases the lock upon failure so the new page can immediately triggerCapture().
+    expect(await freezeController.triggerCapture(lifecycleWindow)).toBe(true)
+    expect(await freezeController.triggerCapture(lifecycleWindow)).toBe(false)
+    windowListeners.get('did-navigate')?.()
+    expect(await freezeController.triggerCapture(lifecycleWindow)).toBe(true)
+
+    let releaseNavSave!: (res: { ok: false; error: { code: 'TIMEOUT'; message: string } }) => void
+    let navWindowListeners = new Map<string, () => void>()
+    const navWindow: CaptureTargetWindow = {
+      isDestroyed: () => false,
+      webContents: Object.assign(
+        {
+          isDestroyed: () => false,
+          capturePage: () =>
+            Promise.resolve({
+              getSize: () => ({ width: 400, height: 300 }),
+              toPNG: () => VALID_PNG_BYTES,
+            }),
+          on: (event: string, cb: () => void) => {
+            navWindowListeners.set(event, cb)
+          },
+          removeListener: (event: string) => {
+            navWindowListeners.delete(event)
+          },
+        },
+        {},
+      ),
+    }
+    const navOutDir = join(dataDir, 'nav-fail-out-file')
+    const navController = new LocalTelemetryController({
+      config: {
+        configPath: join(dataDir, LOCAL_TELEMETRY_CONFIG_FILENAME),
+        outputDir: navOutDir,
+        shortcut: LOCAL_TELEMETRY_DEFAULT_SHORTCUT,
+        maxReports: 5,
+        maxTotalMb: 1,
+        analysis: {
+          enabled: false,
+          agent: 'agy',
+          model: LOCAL_TELEMETRY_DEFAULT_MODEL,
+          effort: null,
+          timeoutSec: 120,
+        },
+      },
+      logsDir,
+      databaseFile: join(dataDir, 'pact.sqlite'),
+      appVersion: '0.1.0',
+      getSessionState: () =>
+        new Promise((resolve) => {
+          releaseNavSave = resolve
+        }),
+      getTargetWindow: () => navWindow,
+      sendToWindow: (_win, _channel, payload) => {
+        latestPrompt = localTelemetryCapturePromptSchema.parse(payload)
+      },
+      broadcastToWindows: () => undefined,
+    })
+    expect(await navController.triggerCapture(navWindow)).toBe(true)
+    const cidNavSave = latestPrompt!.captureId
+    // Start save -> waits on getSessionState -> triggers did-navigate -> save fails PERMISSION_DENIED -> unlocks future captures!
+    const navFailPromise = navController.saveSnapshot({
+      captureId: cidNavSave,
+      sessionId: null,
+      includeWindowScreenshot: false,
+      category: null,
+      note: 'N'.repeat(4000),
+      extraImages: [
+        { name: 'ok.png', mimeType: 'image/png', dataBase64: VALID_PNG_BYTES.toString('base64') },
+      ],
+      runAnalysis: false,
+    })
+    // Trigger did-navigate while saveSnapshot is in flight; triggerCapture remains blocked during saving,
+    // and even when the save fails after navigation, the capture lock is released cleanly.
+    navWindowListeners.get('did-navigate')?.()
+    expect(await navController.triggerCapture(navWindow)).toBe(false)
+    writeFileSync(navOutDir, 'blocking-file')
+    releaseNavSave({ ok: false, error: { code: 'TIMEOUT', message: 'slow db' } })
+    expect(await navFailPromise).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(await navController.triggerCapture(navWindow)).toBe(true)
+
+    navController.dispose()
+    freezeController.dispose()
     concController.dispose()
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'stops pruning once a locked removal makes maxTotalMb unreachable, preserving newer snapshots',
+    async () => {
+      const lockedOutDir = makeTempDir('lt-locked-prune')
+      const nameA = '2026-12-14_00-00-01-000_0001_aaaaaaaa'
+      const nameB = '2026-12-14_00-00-02-000_0002_bbbbbbbb'
+      const nameC = '2026-12-14_00-00-03-000_0003_cccccccc'
+      const dirA = join(lockedOutDir, nameA)
+      const dirB = join(lockedOutDir, nameB)
+      const dirC = join(lockedOutDir, nameC)
+      mkdirSync(dirA)
+      mkdirSync(dirB)
+      mkdirSync(dirC)
+      writeFileSync(join(dirA, 'payload.bin'), Buffer.alloc(800 * 1024, 0x41))
+      writeFileSync(join(dirB, 'payload.bin'), Buffer.alloc(100 * 1024, 0x42))
+      writeFileSync(join(dirC, 'payload.bin'), Buffer.alloc(400 * 1024, 0x43))
+
+      chmodSync(dirA, 0o500)
+      try {
+        const pruneRes = await pruneOwnedSnapshotDirectories(
+          lockedOutDir,
+          5,
+          1,
+          new Set([nameC]),
+          0,
+        )
+        expect(pruneRes.deletedNames).toEqual([])
+        expect(existsSync(dirB)).toBe(true)
+        expect(existsSync(dirC)).toBe(true)
+      } finally {
+        chmodSync(dirA, 0o700)
+      }
+    },
+  )
 })

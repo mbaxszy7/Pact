@@ -5,10 +5,13 @@ import { delegationResumeFailureCodeSchema, USER_SKIPPED_QUEUED_REASON } from '.
 
 export const LOCAL_TELEMETRY_CONFIG_FILENAME = 'local-telemetry.json' as const
 export const LOCAL_TELEMETRY_DEFAULT_SHORTCUT = 'CommandOrControl+Shift+D' as const
-export const LOCAL_TELEMETRY_DEFAULT_MODEL = 'gemini-4-neon-xhigh' as const
+export const LOCAL_TELEMETRY_DEFAULT_MODEL = 'gemini-4-neon-high' as const
 export const LOCAL_TELEMETRY_DEFAULT_MAX_REPORTS = 100
 export const LOCAL_TELEMETRY_DEFAULT_MAX_TOTAL_MB = 200
-export const LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC = 240
+/** Inactivity stall timeout (seconds without CLI output/progress); active turns keep running. */
+export const LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC = 600
+export const LOCAL_TELEMETRY_MAX_QUEUED_ANALYSES = 8
+export const LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS = 32
 export const LOCAL_TELEMETRY_CONFIG_MAX_BYTES = 16_384
 export const LOCAL_TELEMETRY_MAX_EXTRA_IMAGES = 5
 export const LOCAL_TELEMETRY_MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -47,7 +50,7 @@ export const localTelemetryAnalysisConfigSchema = z.strictObject({
     .regex(/^[A-Za-z0-9._:/-]{1,128}$/u)
     .default(LOCAL_TELEMETRY_DEFAULT_MODEL),
   effort: localTelemetryAnalysisEffortSchema.nullable().optional().default(null),
-  timeoutSec: z.number().int().min(30).max(900).default(LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC),
+  timeoutSec: z.number().int().min(30).max(3600).default(LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC),
 })
 export type LocalTelemetryAnalysisConfig = z.infer<typeof localTelemetryAnalysisConfigSchema>
 
@@ -120,6 +123,26 @@ export const LOCAL_TELEMETRY_CANONICAL_REASON_CODES = [
   'git_required_for_write',
   'worktree_unavailable',
   'concurrent_write_conflict',
+  'workspace_archived',
+  'loop_breaker_paused',
+  'workspace_record_failed',
+  'windows_codex_sandbox_blocked',
+  'execution_stopped',
+  'automatic_delivery_prep_failed',
+  'prep_timeout',
+  'handoff_failed',
+  'paused_background_unconfirmed',
+  'paused_background_stopped',
+  'paused_execution_incomplete',
+  'cross_session_permission',
+  'active_workflow_blocked',
+  'queued_command_mismatch',
+  'anchor_check_required',
+  'task_checkpoint_changed',
+  'target_role_changed',
+  'plan_reviewer_changed',
+  'retired_build_task',
+  'ask_only_stage_mismatch',
   'dynamic_error_redacted',
 ] as const
 
@@ -135,6 +158,8 @@ export const localTelemetryAnalysisErrorCodeSchema = z.enum([
   'output_too_large',
   'invalid_output',
   'spawn_failed',
+  'cli_execution_failed',
+  'queue_full',
   'write_failed',
   'cancelled',
   'timeout',
@@ -168,6 +193,28 @@ export const localTelemetryRevealResultSchema = z.strictObject({
   revealed: z.literal(true),
 })
 
+const boundedCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
+
+export const localTelemetryPrepareCaptureInputSchema = z.strictObject({
+  captureId: z.string().uuid(),
+  sessionId: z.string().uuid().nullable(),
+})
+export type LocalTelemetryPrepareCaptureInput = z.infer<
+  typeof localTelemetryPrepareCaptureInputSchema
+>
+
+export const localTelemetryPrepareCaptureResultSchema = z.strictObject({
+  prepared: z.boolean(),
+})
+
+export const localTelemetryTriggerResultSchema = z.strictObject({
+  triggered: z.boolean(),
+})
+
+export const localTelemetryOpenFolderResultSchema = z.strictObject({
+  opened: z.boolean(),
+})
+
 export const localTelemetrySaveResultSchema = z.strictObject({
   snapshotId: z.string().min(1).max(128),
   snapshotDir: z.string().min(1).max(4096),
@@ -178,7 +225,8 @@ export const localTelemetrySaveResultSchema = z.strictObject({
     .max(LOCAL_TELEMETRY_MAX_EXTRA_IMAGES + 1),
   sessionStateIncluded: z.boolean(),
   analysisStarted: z.boolean(),
-  analysisSkippedReason: z.enum(['disabled', 'busy', 'invalid_repo']).optional(),
+  analysisQueued: z.boolean().optional(),
+  analysisSkippedReason: z.enum(['disabled', 'busy', 'queue_full', 'invalid_repo']).optional(),
 })
 export type LocalTelemetrySaveResult = z.infer<typeof localTelemetrySaveResultSchema>
 
@@ -191,7 +239,11 @@ export type LocalTelemetryRevealInput = z.infer<typeof localTelemetryRevealInput
 export const localTelemetryAnalysisEventSchema = z.strictObject({
   snapshotId: z.string().min(1).max(128),
   snapshotDir: z.string().min(1).max(4096),
-  status: z.enum(['started', 'completed', 'failed', 'timeout']),
+  status: z.enum(['queued', 'started', 'completed', 'failed', 'timeout']),
+  model: z.string().min(1).max(128).optional(),
+  capturedAt: z.string().max(64).optional(),
+  startedAt: z.iso.datetime().optional(),
+  category: localTelemetryCategorySchema.nullable().optional(),
   analysisFile: z.string().min(1).max(4096).optional(),
   conversationId: z.string().min(1).max(128).optional(),
   durationMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -200,12 +252,39 @@ export const localTelemetryAnalysisEventSchema = z.strictObject({
 })
 export type LocalTelemetryAnalysisEvent = z.infer<typeof localTelemetryAnalysisEventSchema>
 
+export const localTelemetryAnalysisEntrySchema = z.strictObject({
+  snapshotId: z.string().min(1).max(128),
+  snapshotDir: z.string().min(1).max(4096),
+  capturedAt: z.string().max(64),
+  status: z.enum(['saved', 'queued', 'running', 'completed', 'failed', 'timeout']),
+  category: localTelemetryCategorySchema.nullable().optional(),
+  model: z.string().min(1).max(128).optional(),
+  startedAt: z.iso.datetime().optional(),
+  durationMs: boundedCount.optional(),
+  analysisFile: z.string().min(1).max(4096).optional(),
+  conversationId: z.string().min(1).max(128).optional(),
+  errorCode: localTelemetryAnalysisErrorCodeSchema.optional(),
+  errorMessage: z.string().max(512).optional(),
+})
+export type LocalTelemetryAnalysisEntry = z.infer<typeof localTelemetryAnalysisEntrySchema>
+
+export const localTelemetryStateSnapshotSchema = z.strictObject({
+  enabled: z.boolean(),
+  analysisEnabled: z.boolean(),
+  shortcut: z.string().min(1).max(64).optional(),
+  outputDir: z.string().min(1).max(4096).optional(),
+  analysisModel: z.string().min(1).max(128).optional(),
+  analysisRepoDir: z.string().min(1).max(4096).optional(),
+  activeCount: boundedCount,
+  queuedCount: boundedCount,
+  entries: z.array(localTelemetryAnalysisEntrySchema).max(LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS),
+})
+export type LocalTelemetryStateSnapshot = z.infer<typeof localTelemetryStateSnapshotSchema>
+
 export const localTelemetrySessionStateInputSchema = z.strictObject({
   sessionId: z.string().uuid().nullable(),
 })
 export type LocalTelemetrySessionStateInput = z.infer<typeof localTelemetrySessionStateInputSchema>
-
-const boundedCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 
 export const localTelemetryRunMetadataSchema = z.strictObject({
   id: z.string().uuid(),

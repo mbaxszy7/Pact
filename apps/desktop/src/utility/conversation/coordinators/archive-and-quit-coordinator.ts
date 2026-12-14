@@ -1283,6 +1283,10 @@ export class ArchiveAndQuitCoordinator {
         .filter((entry) => work.tasks.some((task) => task.sessionId === entry.run.sessionId))
         .map((entry) => entry.run.id)
       const retiredPatches: ConversationPatch[] = []
+      const cancelledFanoutBatches: {
+        readonly sessionId: string
+        readonly batchIds: readonly string[]
+      }[] = []
       const receipt = this.core.conversations.archives.claim(
         id,
         this.core.archiveOwnerId,
@@ -1301,6 +1305,12 @@ export class ArchiveAndQuitCoordinator {
             retiredPatches.push(
               this.core.conversations.cancelPendingRoutedContinuation(task.sessionId),
             )
+            if (cancelledDelegations.affectedFanoutBatchIds.length > 0) {
+              cancelledFanoutBatches.push({
+                sessionId: task.sessionId,
+                batchIds: cancelledDelegations.affectedFanoutBatchIds,
+              })
+            }
             if (cancelledDelegations.cancelledIds.length > 0) {
               retiredPatches.push(
                 this.core.conversations.metadataPatch(task.sessionId, {
@@ -1315,6 +1325,9 @@ export class ArchiveAndQuitCoordinator {
       if (JSON.stringify(receipt.preview.scope) !== JSON.stringify(scope))
         throw new WorkspaceArchiveConflictError('This confirmation belongs to another item.')
       claimed = true
+      for (const batch of cancelledFanoutBatches) {
+        this.core.delegations.emitLocalTelemetryForSettledBatches(batch.sessionId, batch.batchIds)
+      }
       this.core.archiveOperations.add(id)
       confirmedTasks = receipt.preview.tasks
       for (const runId of this.core.conversations.archives.resolvePreviewStrictRunIds(
@@ -1435,6 +1448,9 @@ export class ArchiveAndQuitCoordinator {
         if (!pending.size && !current && !background) break
         // oxlint-disable-next-line no-await-in-loop -- One absolute 15-second settlement chain, at most one timer.
         await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      }
+      for (const batch of cancelledFanoutBatches) {
+        this.core.delegations.emitLocalTelemetryForSettledBatches(batch.sessionId, batch.batchIds)
       }
       for (const runId of this.core.conversations.archives.resolvePreviewStrictRunIds(
         scope,

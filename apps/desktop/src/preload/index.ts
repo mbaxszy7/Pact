@@ -122,11 +122,16 @@ import {
   localTelemetryCancelInputSchema,
   localTelemetryCancelResultSchema,
   localTelemetryCapturePromptSchema,
+  localTelemetryOpenFolderResultSchema,
+  localTelemetryPrepareCaptureInputSchema,
+  localTelemetryPrepareCaptureResultSchema,
   localTelemetryRevealInputSchema,
   localTelemetryRevealResultSchema,
   localTelemetrySaveInputSchema,
   localTelemetrySaveResultSchema,
+  localTelemetryStateSnapshotSchema,
   localTelemetryStatusSchema,
+  localTelemetryTriggerResultSchema,
 } from '@pact/contracts'
 
 import {
@@ -162,6 +167,10 @@ const controlChannels = new Set<string>([
   IPC_CHANNELS.appInfo,
   IPC_CHANNELS.diagnosticStatus,
   IPC_CHANNELS.localTelemetryStatus,
+  IPC_CHANNELS.localTelemetryGetState,
+  IPC_CHANNELS.localTelemetryPrepareCapture,
+  IPC_CHANNELS.localTelemetryTriggerCapture,
+  IPC_CHANNELS.localTelemetryOpenFolder,
 ])
 const eventCleanup: (() => void)[] = []
 
@@ -1002,8 +1011,27 @@ const bridge: DesktopBridge = {
       rpcResultSchema(localTelemetryStatusSchema).parse(
         await invoke(IPC_CHANNELS.localTelemetryStatus),
       ),
+    getState: async () =>
+      rpcResultSchema(localTelemetryStateSnapshotSchema).parse(
+        await invoke(IPC_CHANNELS.localTelemetryGetState),
+      ),
     onCapturePrompt: onLocalTelemetryCapturePrompt,
     onAnalysisEvent: onLocalTelemetryAnalysisEvent,
+    prepareCapture: async (input) =>
+      rpcResultSchema(localTelemetryPrepareCaptureResultSchema).parse(
+        await invoke(
+          IPC_CHANNELS.localTelemetryPrepareCapture,
+          localTelemetryPrepareCaptureInputSchema.parse(input),
+        ),
+      ),
+    triggerCapture: async () =>
+      rpcResultSchema(localTelemetryTriggerResultSchema).parse(
+        await invoke(IPC_CHANNELS.localTelemetryTriggerCapture),
+      ),
+    openSnapshotsFolder: async () =>
+      rpcResultSchema(localTelemetryOpenFolderResultSchema).parse(
+        await invoke(IPC_CHANNELS.localTelemetryOpenFolder),
+      ),
     saveSnapshot: async (input) =>
       rpcResultSchema(localTelemetrySaveResultSchema).parse(
         await invoke(IPC_CHANNELS.localTelemetrySave, localTelemetrySaveInputSchema.parse(input)),
