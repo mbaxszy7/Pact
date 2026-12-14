@@ -162,6 +162,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'project-session-defaults.reset.request',
   'workspace-search.query.request',
   'workspace-search.files.request',
+  'local-telemetry.session-state.request',
 ])
 export const diagnosticNativeMethodSchema = z.enum([
   'initialize',
@@ -459,6 +460,38 @@ export const diagnosticEventSchema = z.strictObject({
       stdinWritableEnded: z.boolean().optional(),
       activeTaskCount: boundedCount,
       wakeRound: boundedCount,
+    })
+    .optional(),
+  runTelemetry: z
+    .strictObject({
+      roleKind: z.enum(['lead', 'read_only_role', 'write_role']),
+      roleSlug: z
+        .string()
+        .regex(/^[a-z0-9_-]{1,64}$/u)
+        .optional(),
+      fanoutBatchId: z.uuid().optional(),
+      delegationId: z.uuid().optional(),
+      status: z.enum(['completed', 'failed', 'interrupted']),
+      dispatchPhase: z.enum(['not_sent', 'possibly_sent', 'accepted', 'ended', 'rejected']),
+      nativeOutcome: z.enum(['completed', 'failed', 'interrupted']).optional(),
+      nativeEffectsState: z.enum(['not_dispatched', 'pending', 'settled', 'unknown']),
+      attemptCount: boundedCount,
+      firstTokenMs: boundedCount.optional(),
+      inputTokens: boundedCount.optional(),
+      outputTokens: boundedCount.optional(),
+      cacheReadTokens: boundedCount.optional(),
+    })
+    .optional(),
+  fanoutTelemetry: z
+    .strictObject({
+      fanoutBatchId: z.uuid(),
+      totalSiblings: boundedCount,
+      completedCount: boundedCount,
+      failedCount: boundedCount,
+      declinedCount: boundedCount,
+      cancelledCount: boundedCount,
+      peakActiveCount: boundedCount.optional(),
+      wallMs: boundedCount.optional(),
     })
     .optional(),
   scope: z.enum(['request', 'run', 'process']).optional(),

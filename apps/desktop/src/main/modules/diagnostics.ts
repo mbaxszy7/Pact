@@ -116,7 +116,10 @@ export class DiagnosticLogs {
     this.record({ operation: 'app', phase: 'started' })
   }
 
-  createMenuItem(locale: SupportedUiLocale = 'en'): { item: MenuItem; release: () => void } {
+  createMenuItem(
+    locale: SupportedUiLocale = 'en',
+    extraItems?: readonly MenuItem[],
+  ): { item: MenuItem; release: () => void } {
     if (this.debugItems.size >= 2) throw new Error('Diagnostics menu capacity exceeded.')
     const { t } = createNativeTranslator(locale)
     const debugItem = new MenuItem({
@@ -141,6 +144,11 @@ export class DiagnosticLogs {
       }),
     )
     submenu.append(debugItem)
+    if (extraItems) {
+      for (const extraItem of extraItems) {
+        submenu.append(extraItem)
+      }
+    }
     this.debugItems.add(debugItem)
     return {
       item: new MenuItem({ label: t('native.menu.diagnostics'), submenu }),

@@ -25,6 +25,7 @@ import {
 import { Conversation } from './conversation/conversation'
 import { ConversationImages } from './conversation/conversation-images'
 import { UtilityDiagnosticLogClient } from './conversation/diagnostic-log-client'
+import { configureLocalTelemetryTracker } from './conversation/local-telemetry-tracker'
 import {
   nativeWorkingMemoryCapacities,
   nativeWorkingMemoryDiagnostics,
@@ -417,6 +418,8 @@ async function bootstrap(
     recordDiagnostic({ operation: 'utility', phase: 'failed' })
   })
   const shouldFailAppearanceWrites = process.argv[4] === '1'
+  const localTelemetryEnabled = process.argv[9] === '1'
+  configureLocalTelemetryTracker(localTelemetryEnabled)
   const appUpdates = new AppUpdates(openedDatabase.appUpdatesRepository)
   const conversationOwner = conversation
   let closing = false
@@ -765,6 +768,7 @@ async function bootstrap(
     workspaceFileSearch,
     searchBackfill,
     shouldFailAppearanceWrites,
+    localTelemetryEnabled,
     isClosing: () => closing,
     hasActiveRequests: () => activeRequests > 0,
     postResponse: (response: import('@pact/contracts').UtilityResponse) => {

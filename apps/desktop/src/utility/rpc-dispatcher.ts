@@ -1,6 +1,5 @@
-import type { PactDatabase } from '@pact/persistence'
-
 import { utilityResponseSchema, type UtilityRequest, type UtilityResponse } from '@pact/contracts'
+import { readLocalTelemetrySessionState, type PactDatabase } from '@pact/persistence'
 
 import type { AppUpdates } from './app-updates/app-updates'
 import type { Conversation } from './conversation/conversation'
@@ -45,6 +44,7 @@ export interface UtilityRpcDispatcherContext {
   readonly workspaceFileSearch?: WorkspaceFileSearch | undefined
   readonly searchBackfill?: SearchBackfillCoordinator | undefined
   readonly shouldFailAppearanceWrites: boolean
+  readonly localTelemetryEnabled?: boolean | undefined
   readonly isClosing: () => boolean
   readonly hasActiveRequests: () => boolean
   readonly postResponse: (response: UtilityResponse) => void
@@ -1059,6 +1059,25 @@ export function dispatchUtilityRpcRequest(
       replyAsync('workspace-search.files.response', request.requestId, () =>
         workspaceSearch.searchFiles(request.input),
       )
+      return
+
+    // ── Local Telemetry Snapshot (strictly config-gated) ──────────────────
+    case 'local-telemetry.session-state.request':
+      replySync('local-telemetry.session-state.response', request.requestId, () => {
+        if (!ctx.localTelemetryEnabled) {
+          return {
+            ok: false as const,
+            error: {
+              code: 'PERMISSION_DENIED' as const,
+              message: 'Local telemetry is not enabled.',
+            },
+          }
+        }
+        return {
+          ok: true as const,
+          value: readLocalTelemetrySessionState(openedDatabase.drizzle, request.input.sessionId),
+        }
+      })
       return
     default: {
       const exhaustive: never = request

@@ -6,6 +6,8 @@ export const enNativeCatalog = {
   'native.menu.diagnostics': 'Diagnostics',
   'native.menu.debug_logging_30m': 'Debug logging (30 minutes)',
   'native.menu.open_logs_folder': 'Open log folder',
+  'native.menu.capture_snapshot': 'Capture incident snapshot…',
+  'native.menu.open_snapshots_folder': 'Open snapshots folder',
 
   // Tray / Dock / JumpList / Overlay
   'native.presence.group.attention': 'Needs attention',

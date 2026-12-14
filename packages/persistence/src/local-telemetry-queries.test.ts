@@ -1,0 +1,216 @@
+import { sql } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+import { LOCAL_TELEMETRY_MAX_RECENT_RUNS } from '@pact/contracts'
+
+import { PactDatabase, readLocalTelemetrySessionState } from './index.js'
+import { agentRuns, projects, roleDelegations, sessions } from './schema/index.js'
+
+const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url))
+
+describe('readLocalTelemetrySessionState', () => {
+  it('returns bounded metadata-only session state, redacts dynamic error prose in reason fields, and uses indexes', async () => {
+    const db = await PactDatabase.open({
+      filePath: ':memory:',
+      migrationsFolder,
+    })
+
+    try {
+      const now = new Date().toISOString()
+      const projectId = randomUUID()
+      const sessionId = randomUUID()
+      const secretMarker = 'TOP_SECRET_USER_GOAL_AND_API_KEY_sk-1234567890abcdef'
+
+      db.drizzle
+        .insert(projects)
+        .values({
+          id: projectId,
+          name: 'Test Project',
+          directoryPath: '/tmp/test-project',
+          kind: 'git',
+          createdAt: now,
+        })
+        .run()
+
+      db.drizzle
+        .insert(sessions)
+        .values({
+          id: sessionId,
+          projectId,
+          title: 'Private Title',
+          status: 'building',
+          queuePauseReason: `Free-form dynamic error ${secretMarker}`,
+          settingsRevision: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+
+      let firstRunId = ''
+      for (let i = 0; i < LOCAL_TELEMETRY_MAX_RECENT_RUNS + 5; i += 1) {
+        const runId = randomUUID()
+        if (i === 0) firstRunId = runId
+        const stamp = new Date(Date.now() + i * 1000).toISOString()
+        db.drizzle
+          .insert(agentRuns)
+          .values({
+            id: runId,
+            sessionId,
+            userMessageId: randomUUID(),
+            agentId: 'claude',
+            roleId: 'lead',
+            status: i === LOCAL_TELEMETRY_MAX_RECENT_RUNS + 4 ? 'running' : 'completed',
+            attemptCount: 1,
+            settingsRevision: 1,
+            dispatchPhase: 'ended',
+            nativeEffectsState: 'settled',
+            nativeEffectsReason:
+              i === 0 ? `Dynamic native reason ${secretMarker}` : 'native_work_drained',
+            failureMessage: secretMarker,
+            createdAt: stamp,
+            updatedAt: stamp,
+          })
+          .run()
+      }
+
+      db.drizzle
+        .insert(roleDelegations)
+        .values([
+          {
+            id: randomUUID(),
+            sessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-1',
+            turnSequenceOrdinal: 1,
+            targetRoleId: 'role-1',
+            targetRoleSlug: 'reviewer',
+            targetRoleDisplayName: 'Reviewer',
+            targetRoleRevision: 1,
+            targetAgentId: 'agy',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: secretMarker,
+            doneCriteria: secretMarker,
+            brief: secretMarker,
+            resultSummary: secretMarker,
+            declineReason: `Specialist failed with ${secretMarker}`,
+            resumeFailureReason: 'loop_breaker_paused',
+            status: 'failed',
+            outcomeKind: 'blocked',
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: randomUUID(),
+            sessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-2',
+            turnSequenceOrdinal: 2,
+            targetRoleId: 'role-2',
+            targetRoleSlug: 'auditor',
+            targetRoleDisplayName: 'Auditor',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: secretMarker,
+            doneCriteria: secretMarker,
+            brief: secretMarker,
+            status: 'cancelled',
+            declineReason: 'background_work_active',
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: randomUUID(),
+            sessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-3',
+            turnSequenceOrdinal: 3,
+            targetRoleId: 'role-3',
+            targetRoleSlug: 'builder',
+            targetRoleDisplayName: 'Builder',
+            targetRoleRevision: 1,
+            targetAgentId: 'claude',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: secretMarker,
+            doneCriteria: secretMarker,
+            brief: secretMarker,
+            status: 'failed',
+            declineReason: 'private_build_name',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ])
+        .run()
+
+      const snapshot = readLocalTelemetrySessionState(db.drizzle, sessionId)
+      expect(snapshot.session?.id).toBe(sessionId)
+      expect(snapshot.session?.queuePauseReason).toBe('dynamic_error_redacted')
+      expect(snapshot.activeRunsCount).toBe(1)
+      expect(snapshot.recentRuns).toHaveLength(LOCAL_TELEMETRY_MAX_RECENT_RUNS)
+      expect(snapshot.recentDelegations).toHaveLength(3)
+
+      const failedDelegation = snapshot.recentDelegations.find(
+        (d) => d.targetRoleSlug === 'reviewer',
+      )
+      const cancelledDelegation = snapshot.recentDelegations.find(
+        (d) => d.targetRoleSlug === 'auditor',
+      )
+      const snakeCaseDynamicDelegation = snapshot.recentDelegations.find(
+        (d) => d.targetRoleSlug === 'builder',
+      )
+      expect(failedDelegation?.declineReason).toBe('dynamic_error_redacted')
+      expect(failedDelegation?.resumeFailureReason).toBe('loop_breaker_paused')
+      expect(cancelledDelegation?.declineReason).toBe('background_work_active')
+      // Even lowercase snake_case strings outside the finite canonical set must be redacted.
+      expect(snakeCaseDynamicDelegation?.declineReason).toBe('dynamic_error_redacted')
+      expect(snapshot.recentRuns[0]?.nativeEffectsReason).toBe('native_work_drained')
+
+      const serialized = JSON.stringify(snapshot)
+      expect(serialized).not.toContain(secretMarker)
+      expect(serialized).not.toContain('private_build_name')
+      expect(serialized).not.toContain('Private Title')
+
+      // Verify SQLite query plans hit indexes with zero full-table scans or temp B-trees.
+      const activePlan = db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT COUNT(*) AS count
+        FROM ${agentRuns} INDEXED BY agent_runs_active_per_session_idx
+        WHERE ${agentRuns.status} IN ('starting', 'running', 'recovering')
+          AND ${agentRuns.controlDisposition} <> 'abandoned'
+      `)
+      expect(activePlan.map((row) => row.detail).join('\n')).toContain(
+        'agent_runs_active_per_session_idx',
+      )
+
+      const delegationPlan = db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT id FROM ${roleDelegations}
+        WHERE ${roleDelegations.sessionId} = ${sessionId}
+          AND ${roleDelegations.status} = 'failed'
+        ORDER BY ${roleDelegations.createdAt} DESC
+        LIMIT 32
+      `)
+      const delegationPlanText = delegationPlan.map((row) => row.detail).join('\n')
+      expect(delegationPlanText).toContain('role_delegations_session_status_created_idx')
+      expect(delegationPlanText).not.toContain('TEMP B-TREE')
+
+      const nullSession = readLocalTelemetrySessionState(db.drizzle, null)
+      expect(nullSession.session).toBeNull()
+      expect(nullSession.activeRunsCount).toBe(1)
+      expect(nullSession.recentRuns).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+})

@@ -118,6 +118,15 @@ import {
   remoteHostCatalogEventSchema,
   remoteHostCatalogSnapshotSchema,
   remoteRelaySettingsInputSchema,
+  localTelemetryAnalysisEventSchema,
+  localTelemetryCancelInputSchema,
+  localTelemetryCancelResultSchema,
+  localTelemetryCapturePromptSchema,
+  localTelemetryRevealInputSchema,
+  localTelemetryRevealResultSchema,
+  localTelemetrySaveInputSchema,
+  localTelemetrySaveResultSchema,
+  localTelemetryStatusSchema,
 } from '@pact/contracts'
 
 import {
@@ -152,6 +161,7 @@ const controlChannels = new Set<string>([
   IPC_CHANNELS.runtimeHealth,
   IPC_CHANNELS.appInfo,
   IPC_CHANNELS.diagnosticStatus,
+  IPC_CHANNELS.localTelemetryStatus,
 ])
 const eventCleanup: (() => void)[] = []
 
@@ -188,9 +198,13 @@ function eventSubscription<T>(
     safeParse(input: unknown): { success: true; data: T } | { success: false }
   },
   lane: 'business' | 'control',
+  lazyObserve = false,
 ): (listener: (input: T) => void) => () => void {
-  if (traffic) {
-    // Seven fixed observation taps own no consumer registry. Actual business
+  let observeInstalled = false
+  const installObserver = (): void => {
+    if (!traffic || observeInstalled) return
+    observeInstalled = true
+    // Fixed observation taps own no consumer registry. Actual business
     // registrations keep Electron's duplicate and dispatch-snapshot semantics.
     const observe = (_event: Electron.IpcRendererEvent, raw: unknown): void => {
       try {
@@ -203,7 +217,11 @@ function eventSubscription<T>(
     ipcRenderer.on(channel, observe)
     eventCleanup.push(() => ipcRenderer.removeListener(channel, observe))
   }
+  if (!lazyObserve) {
+    installObserver()
+  }
   return (listener) => {
+    installObserver()
     const handle = (_event: Electron.IpcRendererEvent, raw: unknown): void => {
       const parsed = schema.safeParse(raw)
       if (parsed.success) listener(parsed.data)
@@ -305,6 +323,20 @@ const onRuntimePreparationInvalidated = eventSubscription(
   IPC_CHANNELS.runtimePreparationInvalidated,
   runtimePreparationInvalidatedEventSchema,
   'business',
+)
+
+const onLocalTelemetryCapturePrompt = eventSubscription(
+  IPC_CHANNELS.localTelemetryCapturePrompt,
+  localTelemetryCapturePromptSchema,
+  'control',
+  true,
+)
+
+const onLocalTelemetryAnalysisEvent = eventSubscription(
+  IPC_CHANNELS.localTelemetryAnalysisEvent,
+  localTelemetryAnalysisEventSchema,
+  'control',
+  true,
 )
 
 const onTerminalOutputFallback = eventSubscription(
@@ -965,6 +997,32 @@ const bridge: DesktopBridge = {
         remoteControlDeviceIdInputSchema.parse(input),
       ),
     ),
+  localTelemetry: {
+    getStatus: async () =>
+      rpcResultSchema(localTelemetryStatusSchema).parse(
+        await invoke(IPC_CHANNELS.localTelemetryStatus),
+      ),
+    onCapturePrompt: onLocalTelemetryCapturePrompt,
+    onAnalysisEvent: onLocalTelemetryAnalysisEvent,
+    saveSnapshot: async (input) =>
+      rpcResultSchema(localTelemetrySaveResultSchema).parse(
+        await invoke(IPC_CHANNELS.localTelemetrySave, localTelemetrySaveInputSchema.parse(input)),
+      ),
+    cancelCapture: async (input) =>
+      rpcResultSchema(localTelemetryCancelResultSchema).parse(
+        await invoke(
+          IPC_CHANNELS.localTelemetryCancel,
+          localTelemetryCancelInputSchema.parse(input),
+        ),
+      ),
+    revealPath: async (input) =>
+      rpcResultSchema(localTelemetryRevealResultSchema).parse(
+        await invoke(
+          IPC_CHANNELS.localTelemetryReveal,
+          localTelemetryRevealInputSchema.parse(input),
+        ),
+      ),
+  },
 }
 
 contextBridge.exposeInMainWorld('pact', bridge)

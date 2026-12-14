@@ -80,6 +80,65 @@ export const enFoundationCatalog = {
   'archive.receipt.nothing_archived': 'Nothing was archived.',
   'archive.error.receipt_save_failed':
     'The archive result could not be saved. Check this operation after restarting Pact; it will not automatically repeat.',
+
+  // Local diagnostic snapshot capture (active only when local-telemetry.json is configured)
+  'local_telemetry.title': 'Capture incident snapshot',
+  'local_telemetry.subtitle':
+    'Saves the current screenshot and local runtime context to your machine.',
+  'local_telemetry.screenshots_label': 'Screenshots',
+  'local_telemetry.screenshots_hint':
+    'Auto-captured current window · Paste or add up to {max} more',
+  'local_telemetry.auto_window_badge': 'Current window',
+  'local_telemetry.add_screenshot': 'Add image',
+  'local_telemetry.remove_screenshot': 'Remove image',
+  'local_telemetry.screenshot_limit_reached': 'You can attach up to {max} additional screenshots.',
+  'local_telemetry.screenshot_invalid': 'Only PNG, JPEG, or WebP images up to 10 MB are supported.',
+  'local_telemetry.category_label': 'Category (optional)',
+  'local_telemetry.category.multi_agent': 'Multi-agent scheduling',
+  'local_telemetry.category.stability': 'Stability / stall',
+  'local_telemetry.category.ui_ux': 'UI / interaction',
+  'local_telemetry.category.performance': 'Performance / lag',
+  'local_telemetry.note_label': 'What happened? (optional)',
+  'local_telemetry.note_placeholder': 'Describe the anomaly or steps to reproduce…',
+  'local_telemetry.privacy_summary':
+    'Local only · Links full logs on demand · Structured metadata excludes chat bodies & credentials (click × on any screenshot to omit it)',
+  'local_telemetry.save_only': 'Save snapshot',
+  'local_telemetry.save_and_analyze': 'Save & analyze with Antigravity',
+  'local_telemetry.saving': 'Saving snapshot…',
+  'local_telemetry.toast.saved': 'Snapshot saved ({count} screenshot(s)).',
+  'local_telemetry.toast.analyzing':
+    'Snapshot saved. Antigravity is analyzing logs and repository in the background…',
+  'local_telemetry.toast.analysis_busy':
+    'Snapshot saved. Another background analysis is already running.',
+  'local_telemetry.toast.analysis_done': 'Antigravity analysis report is ready ({seconds}s).',
+  'local_telemetry.toast.analysis_failed':
+    'Snapshot saved, but background analysis did not finish.',
+  'local_telemetry.toast.analysis_timeout': 'Snapshot saved, but background analysis timed out.',
+  'local_telemetry.toast.open_folder': 'Open folder',
+  'local_telemetry.toast.open_report': 'Open report',
+  'local_telemetry.error.save_failed': 'Could not save incident snapshot.',
+  'local_telemetry.error.expired':
+    'This capture session expired. Trigger a fresh capture to try again.',
+  'local_telemetry.error.quota_exceeded':
+    'Snapshot exceeds the configured local storage limit (maxTotalMb). Remove an image or raise maxTotalMb.',
+  'local_telemetry.analysis_error.repo_unavailable':
+    'Configured analysis repository directory is unavailable or invalid.',
+  'local_telemetry.analysis_error.cli_disabled': 'Antigravity CLI is disabled in Settings.',
+  'local_telemetry.analysis_error.cli_not_ready':
+    'Antigravity CLI is not ready in Settings. Verify its status and try again.',
+  'local_telemetry.analysis_error.cli_unavailable':
+    'Antigravity CLI readiness service is unavailable.',
+  'local_telemetry.analysis_error.storage_budget_exceeded':
+    'Analysis report would exceed the configured maxTotalMb storage budget. Base snapshot was kept.',
+  'local_telemetry.analysis_error.output_too_large':
+    'Antigravity analysis output exceeded the 512 KiB report size limit.',
+  'local_telemetry.analysis_error.invalid_output':
+    'Antigravity CLI returned an unrecognized or incomplete response.',
+  'local_telemetry.analysis_error.spawn_failed': 'Could not start Antigravity CLI.',
+  'local_telemetry.analysis_error.write_failed': 'Could not write analysis files to disk.',
+  'local_telemetry.analysis_error.cancelled':
+    'Background analysis was cancelled before completing.',
+  'local_telemetry.analysis_error.timeout': 'Background analysis exceeded its time limit.',
 } as const
 
 export type FoundationCatalog = typeof enFoundationCatalog

@@ -194,6 +194,12 @@ export const IPC_CHANNELS = {
   remoteControlActivateHost: 'pact:remote-control:activate-host',
   remoteControlSetSidebarOrder: 'pact:remote-control:set-sidebar-order',
   remoteControlReadHostCatalog: 'pact:remote-control:read-host-catalog',
+  localTelemetryStatus: 'pact:local-telemetry:status',
+  localTelemetryCapturePrompt: 'pact:local-telemetry:capture-prompt',
+  localTelemetrySave: 'pact:local-telemetry:save',
+  localTelemetryCancel: 'pact:local-telemetry:cancel',
+  localTelemetryReveal: 'pact:local-telemetry:reveal',
+  localTelemetryAnalysisEvent: 'pact:local-telemetry:analysis-event',
 } as const
 
 export const appErrorSchema = z.object({

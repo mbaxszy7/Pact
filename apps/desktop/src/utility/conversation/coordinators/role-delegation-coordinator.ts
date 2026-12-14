@@ -27,6 +27,10 @@ import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { verifyGitWorktreeRoot } from '../../workspace-changes/git-checkpoint-store'
 import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
 import {
+  emitLocalTelemetryFanoutSettled,
+  observeLocalTelemetrySettledFanoutBatches,
+} from '../local-telemetry-tracker'
+import {
   DelegationBreakerPauseTracker,
   DelegationPrepSlotPool,
   evaluateRetryResumePreflight,
@@ -373,6 +377,9 @@ export class RoleDelegationCoordinator {
           this.activePreparations.delete(delegation.id)
         }
         completionResolve()
+        if (delegation.fanoutBatchId) {
+          this.emitLocalTelemetryForSettledBatches(delegation.sessionId, [delegation.fanoutBatchId])
+        }
         if (outcome !== 'deferred' && !this.core.disposed && !this.core.gate.nativeQuitSealed()) {
           this.core.collaboration.schedulePendingRoutedContinuations()
         }
@@ -1018,6 +1025,22 @@ export class RoleDelegationCoordinator {
     }
   }
 
+  private emitLocalTelemetryForSettledBatches(
+    sessionId: string,
+    fanoutBatchIds: readonly string[],
+  ): void {
+    observeLocalTelemetrySettledFanoutBatches({
+      sessionId,
+      fanoutBatchIds,
+      inactive: this.core.disposed || this.core.gate.nativeQuitSealed(),
+      listActiveExecutions: () => this.core.activeExecutions.forSession(sessionId),
+      hasActivePreparation: (id) => this.hasActivePreparationForBatch(sessionId, id),
+      hasBatchDraining: (id) => this.hasOwnFanoutBatchDraining(sessionId, id),
+      listSiblings: (id) => this.core.conversations.listDelegationsForFanoutBatch(sessionId, id),
+      isUnsettled: isDelegationEntryUnsettled,
+    })
+  }
+
   cancelOnUserStop(sessionId: string): void {
     this.breakerPauses.clearSession(sessionId)
     this.prepSlots.abortSession(sessionId, DELEGATION_USER_STOP_REASON)
@@ -1037,6 +1060,9 @@ export class RoleDelegationCoordinator {
         }),
       )
     }
+    if (affectedFanoutBatchIds.length > 0) {
+      this.emitLocalTelemetryForSettledBatches(sessionId, affectedFanoutBatchIds)
+    }
   }
 
   cancelForRunStop(sessionId: string, runId: string): void {
@@ -1048,6 +1074,9 @@ export class RoleDelegationCoordinator {
           fanoutBatchId: affectedFanoutBatchIds[0],
         }),
       )
+    }
+    if (affectedFanoutBatchIds.length > 0) {
+      this.emitLocalTelemetryForSettledBatches(sessionId, affectedFanoutBatchIds)
     }
   }
 
@@ -2123,6 +2152,7 @@ export class RoleDelegationCoordinator {
     if (this.hasActivePreparationForBatch(sessionId, fanoutBatchId)) return false
     if (siblings.some(isDelegationEntryUnsettled)) return false
     if (this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)) return false
+    emitLocalTelemetryFanoutSettled(sessionId, fanoutBatchId, siblings)
 
     const resumeTarget = siblings.find(
       (entry) =>
