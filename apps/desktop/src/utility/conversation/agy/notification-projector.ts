@@ -42,6 +42,7 @@ import {
   isVerifiedDirectBrainPlanWriteTarget,
   mergeArgsFingerprints,
   mergePlainArgsRecords,
+  resolveValidatedAgyToolIdentity,
   type AcpToolCallAdmissionResult,
   type CompactPostCutoffBackgroundRecord,
 } from './frame-validator'
@@ -78,6 +79,13 @@ import {
 } from './types'
 
 export { classifyAgyFileOperation }
+
+function isSameVerifiedToolIdentity(a: string, b: string, mcpServer: AgyRunMcpServer): boolean {
+  if (a === b) return true
+  const authA = mcpServer.isAuthorizedMcpToolCallName(a)
+  const authB = mcpServer.isAuthorizedMcpToolCallName(b)
+  return authA !== undefined && authB !== undefined && authA.tool === authB.tool
+}
 
 /**
  * Deep notification, permission/elicitation, steer-receipt verification, and
@@ -171,15 +179,30 @@ export class AgyNotificationProjector {
       (validated.executionId !== undefined &&
         Boolean(activeRun?.knownForeignExecutionIds.has(validated.executionId)))
     const validTcId = validated.toolCallIdInvalid ? undefined : validated.toolCallId
+    const sameExecExistingTool =
+      !hasForeignOrInvalidMeta && !executionContradicted && validTcId !== undefined
+        ? tools.get(validTcId)
+        : undefined
     const inheritedName =
       validated.explicitToolName === undefined &&
       !validated.explicitToolNameInvalid &&
       validTcId !== undefined
         ? mcpServer.lookupVerifiedCallToolName(validTcId)
         : undefined
+    const permIdentity = resolveValidatedAgyToolIdentity({
+      validated,
+      inheritedName,
+      existingName: sameExecExistingTool?.explicitToolName,
+      isSameVerifiedToolIdentity: (a, b) => isSameVerifiedToolIdentity(a, b, mcpServer),
+    })
+    const toolIdentityConflictWithExisting = permIdentity.identityConflict
+    const wrapperIdentityInvalid = permIdentity.wrapperInvalid
+    const effectivePermArgsEvidence = permIdentity.argsEvidence
     const exactToolName = validated.explicitToolName ?? inheritedName ?? ''
     const isAuthorizedPactTool =
       !validated.explicitToolNameInvalid &&
+      !toolIdentityConflictWithExisting &&
+      !wrapperIdentityInvalid &&
       Boolean(mcpServer.isAuthorizedMcpToolCallName(exactToolName))
     const disputedTokens = validated.tokens.allCanonicalTokens
     const resolvedPt = validated.tokens.resolvedToken
@@ -198,7 +221,10 @@ export class AgyNotificationProjector {
       validated.tokens.hasConflictingTokens ||
       validated.toolCallIdInvalid ||
       hasTerminalOrInvalidPermStatus ||
-      validated.argsEvidence.kind === 'invalid_or_conflict'
+      wrapperIdentityInvalid ||
+      toolIdentityConflictWithExisting ||
+      sameExecExistingTool?.toolIdentityConflicted === true ||
+      effectivePermArgsEvidence.kind === 'invalid_or_conflict'
 
     const recordNegativeNonPactDecision = (): void => {
       if (!mayRevokeCurrentSessionMcp) return
@@ -233,17 +259,6 @@ export class AgyNotificationProjector {
     // 2. Record non-Pact call ID & token ownership before replying (independent of activeRun or prior admission).
     if (!isAuthorizedPactTool) {
       recordNegativeNonPactDecision()
-      // Fail closed on stale prior-turn or foreign Pact-owned MCP tool names (e.g. a closed
-      // `mcp_pact_lead_<prevRunHex>_delegate_role` repeated from earlier session history) so
-      // Pact never surfaces a dead approval card or stalls the turn waiting for user approval.
-      if (
-        /^(?:mcp_|mcp__)?(?:pact_lead|pact_specialist_review|pact_specialist_direct|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?(?:_|__|\/)/u.test(
-          exactToolName,
-        )
-      ) {
-        await denyPermission()
-        return
-      }
     }
 
     // Reject contradictory, malformed, foreign-execution, terminal-status, or invalid-token
@@ -260,17 +275,40 @@ export class AgyNotificationProjector {
         const existingForConflict = tools.get(validTcId)
         if (existingForConflict) {
           existingForConflict.denyPendingPermissions = true
-          if (validated.argsEvidence.kind === 'invalid_or_conflict') {
+          if (effectivePermArgsEvidence.kind === 'invalid_or_conflict') {
             existingForConflict.argsConflicted = true
           }
-          if (validated.explicitToolNameInvalid) {
+          if (
+            validated.explicitToolNameInvalid ||
+            wrapperIdentityInvalid ||
+            toolIdentityConflictWithExisting
+          ) {
             existingForConflict.toolIdentityConflicted = true
           }
         }
       }
-      if (mayRevokeCurrentSessionMcp && isAuthorizedPactTool) {
+      if (
+        mayRevokeCurrentSessionMcp &&
+        (isAuthorizedPactTool ||
+          toolIdentityConflictWithExisting ||
+          wrapperIdentityInvalid ||
+          sameExecExistingTool !== undefined)
+      ) {
         mcpServer.revokeDisputedTokens(validTcId, disputedTokens)
       }
+      await denyPermission()
+      return
+    }
+
+    // Fail closed on stale prior-turn or foreign Pact-owned MCP tool names (e.g. a closed
+    // `mcp_pact_lead_<prevRunHex>_delegate_role` or `pact_lead_<prevRunHex>/delegate_role`
+    // repeated from earlier session history) so Pact never surfaces a dead approval card.
+    if (
+      !isAuthorizedPactTool &&
+      /^(?:mcp_|mcp__)?(?:pact_lead|pact_specialist_review|pact_specialist_direct|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?(?:_|__|\/)/u.test(
+        exactToolName,
+      )
+    ) {
       await denyPermission()
       return
     }
@@ -325,10 +363,10 @@ export class AgyNotificationProjector {
         toolCallId: validTcId,
         rawToolName: exactToolName,
         status: validated.status ?? 'pending',
-        ...(validated.argsEvidence.kind === 'present'
+        ...(effectivePermArgsEvidence.kind === 'present'
           ? {
-              args: validated.argsEvidence.args,
-              argsFingerprint: validated.argsEvidence.fingerprint,
+              args: effectivePermArgsEvidence.args,
+              argsFingerprint: effectivePermArgsEvidence.fingerprint,
             }
           : {}),
         ...(resolvedPt !== undefined ? { progressToken: resolvedPt.canonical } : {}),
@@ -347,11 +385,22 @@ export class AgyNotificationProjector {
       } else if (resolvedPt?.structured && !resolvedPt.structured.hasLeadingZeros) {
         mcpServer.pinRootTrajectoryId(resolvedPt.structured.trajectoryId)
       }
+      const isAutoAllowFenceCurrent = (): boolean => {
+        if (!isFenceCurrent() || !mcpServer.isCallAuthorizedOpen(validTcId, exactToolName)) {
+          return false
+        }
+        const tracked = tools.get(validTcId)
+        return (
+          tracked?.toolIdentityConflicted !== true &&
+          tracked?.denyPendingPermissions !== true &&
+          tracked?.argsConflicted !== true
+        )
+      }
       try {
         await connection.respond(
           rpcId,
           { outcome: { outcome: 'selected', optionId: allowOnce } },
-          { signal, canDispatch: isFenceCurrent },
+          { signal, canDispatch: isAutoAllowFenceCurrent },
         )
       } catch (err) {
         if (connection.isOpen && !(err instanceof NativeFrameWriteError && err.possiblyWritten)) {
@@ -498,13 +547,16 @@ export class AgyNotificationProjector {
         accumulatedExistingState = true
       }
     }
+    const effectiveRoleReadOnlyToolName =
+      exactToolName ||
+      (validated.mcpWrapper?.kind === 'valid' ? validated.mcpWrapper.canonicalToolName : '')
     if (
       roleReadOnly &&
       (validated.explicitToolNameInvalid ||
         isAgyRoleReadOnlyDisallowedWorkspaceWrite(
-          exactToolName,
+          effectiveRoleReadOnlyToolName,
           params.toolCall,
-          validated.argsEvidence,
+          effectivePermArgsEvidence,
           cwd,
           validTcId !== undefined ? tools.get(validTcId) : undefined,
         ))
@@ -528,7 +580,7 @@ export class AgyNotificationProjector {
 
     let card: ReturnType<typeof buildAgyPermissionCard>
     try {
-      card = preBuiltCard ?? buildAgyPermissionCard(params, cwd)
+      card = preBuiltCard ?? buildAgyPermissionCard(params, cwd, validated)
     } catch {
       await denyPermission()
       return
@@ -557,11 +609,12 @@ export class AgyNotificationProjector {
           await denyPermission()
           return
         }
+        const stubToolName = exactToolName || permIdentity.boundToolName || ''
         trackedToolState = {
           toolCallId: validTcId,
-          name: exactToolName || 'tool',
-          ...(exactToolName ? { explicitToolName: exactToolName } : {}),
-          title: (exactToolName || 'Tool').slice(0, 160),
+          name: (stubToolName || 'tool').slice(0, 120),
+          ...(stubToolName ? { explicitToolName: stubToolName } : {}),
+          title: (stubToolName || 'Tool').slice(0, 160),
           status: 'pending',
           reservedBytes: 0,
           startedEmitted: false,
@@ -608,9 +661,9 @@ export class AgyNotificationProjector {
       roleReadOnly && validTcId === undefined
         ? validated.explicitToolNameInvalid ||
           isAgyRoleReadOnlyDisallowedWorkspaceWrite(
-            exactToolName,
+            effectiveRoleReadOnlyToolName,
             params.toolCall,
-            validated.argsEvidence,
+            effectivePermArgsEvidence,
             cwd,
           )
         : false
@@ -1181,6 +1234,16 @@ export class AgyNotificationProjector {
         const incomingStatusInvalid = validated.statusInvalid
 
         let state = context.tools.get(toolCallId)
+        const inheritedExplicitName =
+          !state && validated.explicitToolName === undefined && !validated.explicitToolNameInvalid
+            ? context.mcpServer.lookupVerifiedCallToolName(toolCallId)
+            : undefined
+        const resolvedUpdateIdentity = resolveValidatedAgyToolIdentity({
+          validated,
+          inheritedName: inheritedExplicitName,
+          existingName: state?.explicitToolName,
+          isSameVerifiedToolIdentity: (a, b) => isSameVerifiedToolIdentity(a, b, context.mcpServer),
+        })
         if (!state) {
           if (context.tools.size >= AGY_MAX_TOOL_STATES) {
             // Evict oldest idle completed tool state (never evict a state with pending permissions).
@@ -1199,26 +1262,38 @@ export class AgyNotificationProjector {
               false,
             )
           }
-          const inheritedExplicitName =
-            validated.explicitToolName === undefined && !validated.explicitToolNameInvalid
-              ? context.mcpServer.lookupVerifiedCallToolName(toolCallId)
-              : undefined
           const priorApproved = context.approvedBrainPlanCalls.get(toolCallId)
-          const initialExplicitName = validated.explicitToolName ?? inheritedExplicitName
+          const initialExplicitName =
+            validated.explicitToolName ??
+            inheritedExplicitName ??
+            resolvedUpdateIdentity.boundToolName
           const approvedIdentityMismatch = Boolean(
             priorApproved &&
             initialExplicitName !== undefined &&
             initialExplicitName !== priorApproved.toolName,
           )
+          const initialIdentityConflicted =
+            validated.explicitToolNameInvalid ||
+            approvedIdentityMismatch ||
+            resolvedUpdateIdentity.identityConflict ||
+            resolvedUpdateIdentity.wrapperInvalid
+          const initialDisplayName = (
+            initialExplicitName ??
+            (validated.mcpWrapper?.kind === 'valid'
+              ? validated.mcpWrapper.canonicalToolName
+              : undefined) ??
+            asString(update.kind) ??
+            'tool'
+          ).slice(0, 120)
           state = {
             toolCallId,
-            // Display name may fall back to `update.kind`; authorization STRICTLY uses `explicitToolName`!
-            name: initialExplicitName ?? asString(update.kind)?.slice(0, 120) ?? 'tool',
+            // Display name is bounded to 120 chars for event contracts; authorization STRICTLY uses full `explicitToolName`!
+            name: initialDisplayName,
             ...(initialExplicitName !== undefined ? { explicitToolName: initialExplicitName } : {}),
-            ...(validated.explicitToolNameInvalid || approvedIdentityMismatch
-              ? { toolIdentityConflicted: true }
+            ...(initialIdentityConflicted
+              ? { toolIdentityConflicted: true, denyPendingPermissions: true }
               : {}),
-            title: (asString(update.title) ?? initialExplicitName ?? 'Tool').slice(0, 160),
+            title: (asString(update.title) ?? initialDisplayName ?? 'Tool').slice(0, 160),
             status: normalizedIncomingStatus ?? 'pending',
             ...(incomingStatusInvalid ? { invalidStatus: true } : {}),
             reservedBytes: 0,
@@ -1228,27 +1303,38 @@ export class AgyNotificationProjector {
           context.tools.set(toolCallId, state)
         } else {
           const priorApproved = context.approvedBrainPlanCalls.get(state.toolCallId)
-          if (validated.explicitToolNameInvalid) {
+          const incomingApprovedMismatch = Boolean(
+            validated.explicitToolName !== undefined &&
+            priorApproved &&
+            validated.explicitToolName !== priorApproved.toolName,
+          )
+          if (
+            validated.explicitToolNameInvalid ||
+            resolvedUpdateIdentity.identityConflict ||
+            resolvedUpdateIdentity.wrapperInvalid ||
+            incomingApprovedMismatch
+          ) {
             context.mcpServer.revokeDisputedTokens(
               state.toolCallId,
               state.progressToken ? [...disputedTokens, state.progressToken] : disputedTokens,
             )
             state.toolIdentityConflicted = true
-          } else if (validated.explicitToolName !== undefined) {
-            const incomingName = validated.explicitToolName
-            if (
-              (state.explicitToolName !== undefined && incomingName !== state.explicitToolName) ||
-              (priorApproved && incomingName !== priorApproved.toolName)
-            ) {
-              context.mcpServer.revokeDisputedTokens(
-                state.toolCallId,
-                state.progressToken ? [...disputedTokens, state.progressToken] : disputedTokens,
-              )
-              state.toolIdentityConflicted = true
-            } else if (state.explicitToolName === undefined) {
-              state.explicitToolName = incomingName
+            state.denyPendingPermissions = true
+          }
+          if (!validated.explicitToolNameInvalid && validated.explicitToolName !== undefined) {
+            if (state.explicitToolName === undefined && !state.toolIdentityConflicted) {
+              state.explicitToolName = validated.explicitToolName
             }
-            state.name = incomingName
+            state.name = validated.explicitToolName.slice(0, 120)
+          } else if (
+            !validated.explicitToolNameInvalid &&
+            resolvedUpdateIdentity.boundToolName !== undefined &&
+            !state.toolIdentityConflicted
+          ) {
+            if (state.explicitToolName === undefined) {
+              state.explicitToolName = resolvedUpdateIdentity.boundToolName
+            }
+            state.name = resolvedUpdateIdentity.boundToolName.slice(0, 120)
           }
           if (asString(update.title)) state.title = asString(update.title)!.slice(0, 160)
           if (hasExplicitStatus) {
@@ -1303,9 +1389,9 @@ export class AgyNotificationProjector {
         const computeToolStateBytes = (extraBytes = 0): number =>
           computeFullAgyToolStateBytes(state, extraBytes)
 
-        const frameArgs = validated.frameArgs
-        const frameRawInput = validated.frameRawInput
-        const frameArgsEvidence = validated.argsEvidence
+        const frameArgs = resolvedUpdateIdentity.frameArgs
+        const frameRawInput = resolvedUpdateIdentity.frameRawInput
+        const frameArgsEvidence = resolvedUpdateIdentity.argsEvidence
 
         let acpAdmission: AcpToolCallAdmissionResult = 'already_retired'
         if (!state.completedEmitted) {

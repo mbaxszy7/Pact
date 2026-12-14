@@ -285,6 +285,7 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'cutoffId',
   'messageId',
   'commentId',
+  'query',
   'sourceReference',
   'ordinal',
   'context',
@@ -315,6 +316,8 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'groupId',
   'targetSessionId',
   'message',
+  'delivery',
+  'replyToCaller',
   'pinned',
   'actionKind',
   'targetLabel',
@@ -517,6 +520,129 @@ function fingerprintsConflict(a: CompactArgsFingerprint, b: CompactArgsFingerpri
     }
   }
   return false
+}
+
+export const PACT_OWNED_MCP_SERVER_RE =
+  /^(?:pact_lead|pact_specialist_review|pact_specialist_direct|pact_specialist_source|pact_peer)(?:_[a-f0-9]{8,32})?$/u
+
+export function resolveValidatedAgyToolIdentity(params: {
+  readonly validated: ValidatedAgyFrame
+  readonly inheritedName: string | undefined
+  readonly existingName: string | undefined
+  readonly isSameVerifiedToolIdentity: (a: string, b: string) => boolean
+}): {
+  readonly identityConflict: boolean
+  readonly wrapperInvalid: boolean
+  readonly boundToolName: string | undefined
+  readonly argsEvidence: ValidatedAgyFrame['argsEvidence']
+  readonly frameArgs: Record<string, unknown> | undefined
+  readonly frameRawInput: Record<string, unknown> | undefined
+} {
+  const { validated, inheritedName, existingName, isSameVerifiedToolIdentity } = params
+  let identityConflict = false
+  let wrapperInvalid = false
+  let boundToolName: string | undefined
+  let argsEvidence = validated.argsEvidence
+  let frameArgs = validated.frameArgs
+  let frameRawInput = validated.frameRawInput
+
+  if (validated.explicitToolName !== undefined) {
+    if (
+      existingName !== undefined &&
+      !isSameVerifiedToolIdentity(existingName, validated.explicitToolName)
+    ) {
+      identityConflict = true
+    }
+  } else if (!validated.explicitToolNameInvalid && validated.mcpWrapper !== undefined) {
+    if (validated.mcpWrapper.kind === 'invalid') {
+      wrapperInvalid = true
+    } else {
+      const wrapperName = validated.mcpWrapper.canonicalToolName
+      const knownName = inheritedName ?? existingName
+      if (
+        (inheritedName !== undefined && !isSameVerifiedToolIdentity(inheritedName, wrapperName)) ||
+        (existingName !== undefined && !isSameVerifiedToolIdentity(existingName, wrapperName))
+      ) {
+        identityConflict = true
+      } else if (
+        knownName === undefined &&
+        PACT_OWNED_MCP_SERVER_RE.test(validated.mcpWrapper.serverName)
+      ) {
+        wrapperInvalid = true
+      } else {
+        if (knownName === undefined) {
+          boundToolName = wrapperName
+        }
+        argsEvidence = validated.mcpWrapper.argsEvidence
+        frameArgs = validated.rawArgsPresent ? validated.mcpWrapper.unwrappedArgs : undefined
+        frameRawInput = validated.rawInputPresent ? validated.mcpWrapper.unwrappedArgs : undefined
+      }
+    }
+  }
+  return { identityConflict, wrapperInvalid, boundToolName, argsEvidence, frameArgs, frameRawInput }
+}
+
+const AGY_MCP_WRAPPER_SERVER_RE = /^[A-Za-z0-9._-]{1,64}$/u
+const AGY_MCP_WRAPPER_TOOL_RE = /^[A-Za-z0-9._-]{1,80}$/u
+const AGY_MCP_WRAPPER_ALLOWED_KEYS = new Set(['ServerName', 'ToolName', 'Arguments', 'toolSummary'])
+
+function unwrapAgyMcpToolCallEnvelope(envelope: Record<string, unknown>):
+  | { readonly kind: 'passthrough' }
+  | { readonly kind: 'invalid' }
+  | {
+      readonly kind: 'unwrapped'
+      readonly serverName: string
+      readonly toolName: string
+      readonly canonicalToolName: string
+      readonly argsEvidence: ValidatedAgyFrame['argsEvidence']
+      readonly unwrappedArgs: Record<string, unknown> | undefined
+    } {
+  const serverName = Object.hasOwn(envelope, 'ServerName') ? envelope.ServerName : undefined
+  const toolName = Object.hasOwn(envelope, 'ToolName') ? envelope.ToolName : undefined
+  const isPactServer = typeof serverName === 'string' && PACT_OWNED_MCP_SERVER_RE.test(serverName)
+
+  for (const key in envelope) {
+    if (!Object.hasOwn(envelope, key)) continue
+    if (envelope[key] === undefined) continue
+    if (!AGY_MCP_WRAPPER_ALLOWED_KEYS.has(key)) {
+      return isPactServer ? { kind: 'invalid' } : { kind: 'passthrough' }
+    }
+  }
+  if (
+    typeof serverName !== 'string' ||
+    typeof toolName !== 'string' ||
+    !AGY_MCP_WRAPPER_SERVER_RE.test(serverName) ||
+    !AGY_MCP_WRAPPER_TOOL_RE.test(toolName)
+  ) {
+    return isPactServer ? { kind: 'invalid' } : { kind: 'passthrough' }
+  }
+  const canonicalToolName = `${serverName}/${toolName}`
+  const hasArguments = Object.hasOwn(envelope, 'Arguments') && envelope.Arguments !== undefined
+  if (!hasArguments) {
+    return {
+      kind: 'unwrapped',
+      serverName,
+      toolName,
+      canonicalToolName,
+      argsEvidence: { kind: 'absent' },
+      unwrappedArgs: undefined,
+    }
+  }
+  if (!isPlainObject(envelope.Arguments)) {
+    return { kind: 'invalid' }
+  }
+  const innerFp = buildCompactArgsFingerprint(envelope.Arguments, true)
+  if (!innerFp) {
+    return { kind: 'invalid' }
+  }
+  return {
+    kind: 'unwrapped',
+    serverName,
+    toolName,
+    canonicalToolName,
+    argsEvidence: { kind: 'present', args: envelope.Arguments, fingerprint: innerFp },
+    unwrappedArgs: envelope.Arguments,
+  }
 }
 
 function resolveFrameArgsEvidence(
@@ -876,8 +1002,8 @@ export function validateAgyFrame(
   const rawInputPresent = Boolean(
     payload && Object.hasOwn(payload, 'rawInput') && payload.rawInput !== undefined,
   )
-  const frameArgs = rawArgsPresent && isPlainObject(payload!.args) ? payload!.args : undefined
-  const frameRawInput =
+  let frameArgs = rawArgsPresent && isPlainObject(payload!.args) ? payload!.args : undefined
+  let frameRawInput =
     rawInputPresent && isPlainObject(payload!.rawInput) ? payload!.rawInput : undefined
   let argsEvidence: ValidatedAgyFrame['argsEvidence']
   if ((rawArgsPresent && !frameArgs) || (rawInputPresent && !frameRawInput)) {
@@ -890,6 +1016,64 @@ export function validateAgyFrame(
         : resolved.kind === 'present'
           ? { kind: 'present', args: resolved.args, fingerprint: resolved.fingerprint }
           : { kind: 'invalid_or_conflict' }
+  }
+
+  // 10. Antigravity >=1.5.30 wraps MCP tool invocations in `name: "call_mcp_tool"` with
+  // `{ ServerName, ToolName, Arguments }`. Unwrap ONLY after strict args/rawInput agreement
+  // into an injective `${ServerName}/${ToolName}` identity + inner `Arguments` fingerprint so
+  // permission auto-allow, stale-server fail-closed denial, and HTTP tools/call correlation
+  // validate the exact same server, tool, and arguments. Also retain structured wrapper
+  // evidence on nameless frames carrying `ServerName`/`ToolName` so inherited calls verify
+  // cross-frame wrapper identity instead of merging outer wrapper keys as disjoint args.
+  let mcpWrapper: ValidatedAgyFrame['mcpWrapper']
+  if (
+    !explicitToolNameInvalid &&
+    explicitToolName === 'call_mcp_tool' &&
+    argsEvidence.kind === 'present'
+  ) {
+    const unwrapped = unwrapAgyMcpToolCallEnvelope(argsEvidence.args)
+    if (unwrapped.kind === 'invalid') {
+      argsEvidence = { kind: 'invalid_or_conflict' }
+      mcpWrapper = { kind: 'invalid' }
+    } else if (unwrapped.kind === 'unwrapped') {
+      explicitToolName = unwrapped.canonicalToolName
+      argsEvidence = unwrapped.argsEvidence
+      frameArgs = rawArgsPresent ? unwrapped.unwrappedArgs : undefined
+      frameRawInput = rawInputPresent ? unwrapped.unwrappedArgs : undefined
+      mcpWrapper = {
+        kind: 'valid',
+        serverName: unwrapped.serverName,
+        toolName: unwrapped.toolName,
+        canonicalToolName: unwrapped.canonicalToolName,
+        argsEvidence: unwrapped.argsEvidence,
+        ...(unwrapped.unwrappedArgs !== undefined
+          ? { unwrappedArgs: unwrapped.unwrappedArgs }
+          : {}),
+      }
+    }
+  } else if (
+    !explicitToolNameInvalid &&
+    explicitToolName === undefined &&
+    argsEvidence.kind === 'present' &&
+    ((Object.hasOwn(argsEvidence.args, 'ServerName') &&
+      argsEvidence.args.ServerName !== undefined) ||
+      (Object.hasOwn(argsEvidence.args, 'ToolName') && argsEvidence.args.ToolName !== undefined))
+  ) {
+    const unwrapped = unwrapAgyMcpToolCallEnvelope(argsEvidence.args)
+    if (unwrapped.kind === 'unwrapped') {
+      mcpWrapper = {
+        kind: 'valid',
+        serverName: unwrapped.serverName,
+        toolName: unwrapped.toolName,
+        canonicalToolName: unwrapped.canonicalToolName,
+        argsEvidence: unwrapped.argsEvidence,
+        ...(unwrapped.unwrappedArgs !== undefined
+          ? { unwrappedArgs: unwrapped.unwrappedArgs }
+          : {}),
+      }
+    } else {
+      mcpWrapper = { kind: 'invalid' }
+    }
   }
 
   return {
@@ -926,6 +1110,7 @@ export function validateAgyFrame(
     statusPresent,
     statusInvalid,
     argsEvidence,
+    ...(mcpWrapper !== undefined ? { mcpWrapper } : {}),
     rawArgsPresent,
     rawInputPresent,
     ...(frameArgs !== undefined ? { frameArgs } : {}),

@@ -159,7 +159,11 @@ export async function runAgyInteractivePermissionWait(wait: {
     const isInteractiveAllow = card.allowDecisionIds.has(decisionId)
     const isRoleReadOnlyEvidenceBlockedNow = (): boolean => {
       if (!isInteractiveAllow) return false
-      if (trackedToolState?.completedEmitted || trackedToolState?.denyPendingPermissions) {
+      if (
+        trackedToolState?.completedEmitted ||
+        trackedToolState?.denyPendingPermissions ||
+        trackedToolState?.toolIdentityConflicted
+      ) {
         return true
       }
       if (!roleReadOnly) return false

@@ -7768,17 +7768,93 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
         'call-specialist-ignored',
       )
 
+      const insertWrappedPublish = (
+        idx: number,
+        callId: string,
+        payload: Record<string, unknown>,
+      ): void => {
+        const toolCallBytes = encodeProtobufFields([
+          encodeStringField(1, callId),
+          encodeStringField(2, 'call_mcp_tool'),
+          encodeStringField(3, JSON.stringify(payload)),
+        ])
+        const meta = encodeProtobufFields([
+          ...decodeProtobufFields(
+            encodeCortexStepMetadata({
+              createdAtSeconds: 1_710_000_800n + BigInt(idx),
+              source: 2,
+              executionId: 'exec-dual-cold',
+              trajectoryId,
+              stepIndex: idx,
+              cascadeId: sid,
+              stepId: `step-${idx}`,
+            }),
+          ),
+          encodeBytesField(4, toolCallBytes),
+        ])
+        const data = encodeProtobufFields([
+          encodeVarintField(1, CORTEX_STEP_TYPE_GENERIC),
+          encodeVarintField(4, CORTEX_STEP_STATUS_DONE),
+          encodeBytesField(5, meta),
+        ])
+        insertStep.run(idx, CORTEX_STEP_TYPE_GENERIC, CORTEX_STEP_STATUS_DONE, meta, data)
+      }
+
+      // agy >=1.5.30 call_mcp_tool wrapped publish_plan:
+      // - lead accepted (including tokenless with valid callId)
+      // - specialist, legacy pact_peer inside new wrapper, conflicting meta, and invalid progressToken ignored
+      insertWrappedPublish(5, 'call-wrapped-lead', {
+        ServerName: 'pact_lead_abcdef12',
+        ToolName: 'publish_plan',
+        Arguments: { text: '# Wrapped plan\n', complete: true },
+      })
+      insertWrappedPublish(6, 'call-wrapped-specialist-ignored', {
+        ServerName: 'pact_specialist_source_abcdef12',
+        ToolName: 'publish_plan',
+        Arguments: { text: '# Specialist ignored\n', complete: true },
+      })
+      insertWrappedPublish(7, 'call-wrapped-conflict-ignored', {
+        ServerName: 'pact_lead_abcdef12',
+        ToolName: 'publish_plan',
+        _meta: { progressToken: 'pt-outer' },
+        Arguments: {
+          text: '# Conflict ignored\n',
+          complete: true,
+          _meta: { progressToken: 'pt-inner' },
+        },
+      })
+      insertWrappedPublish(8, 'call-wrapped-legacy-peer-ignored', {
+        ServerName: 'pact_peer_0123456789abcdef',
+        ToolName: 'publish_plan',
+        Arguments: { text: '# Legacy peer ignored in new wrapper\n', complete: true },
+      })
+      insertWrappedPublish(9, 'call-wrapped-invalid-pt-ignored', {
+        ServerName: 'pact_lead_abcdef12',
+        ToolName: 'publish_plan',
+        _meta: { progressToken: '' },
+        Arguments: { text: '# Invalid outer progressToken ignored\n', complete: true },
+      })
+      insertWrappedPublish(10, 'call-wrapped-invalid-inner-pt-ignored', {
+        ServerName: 'pact_lead_abcdef12',
+        ToolName: 'publish_plan',
+        Arguments: {
+          text: '# Invalid inner progressToken ignored\n',
+          complete: true,
+          _meta: { progressToken: { bad: true } },
+        },
+      })
+
       const pMeta = encodeCortexStepMetadata({
-        createdAtSeconds: 1_710_000_810n,
+        createdAtSeconds: 1_710_000_820n,
         source: 2,
         executionId: 'exec-dual-cold',
         trajectoryId,
-        stepIndex: 5,
+        stepIndex: 11,
         cascadeId: sid,
-        stepId: 'step-p5',
+        stepId: 'step-p11',
       })
       insertStep.run(
-        5,
+        11,
         CORTEX_STEP_TYPE_PLANNER_RESPONSE,
         CORTEX_STEP_STATUS_DONE,
         pMeta,
@@ -7789,7 +7865,7 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
         encodeExecutorMetadata({
           terminationReason: EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL,
           numGeneratorInvocations: 1,
-          lastStepIdx: 5,
+          lastStepIdx: 11,
           executionId: 'exec-dual-cold',
         }),
       )
@@ -7807,7 +7883,12 @@ describe('agy-native-storage Wave-6 audit remediation regressions', () => {
     expect(inspected.terminalState?.hasCompletedPactPublishPlan).toBe(true)
     expect(
       inspected.terminalState?.completedPactPublishPlanCalls?.map((c) => c.serverName),
-    ).toEqual(['pact_lead', 'pact_lead_0123456789', 'pact_peer_0123456789abcdef'])
+    ).toEqual([
+      'pact_lead',
+      'pact_lead_0123456789',
+      'pact_peer_0123456789abcdef',
+      'pact_lead_abcdef12',
+    ])
   })
 
   it('fails executeAgyFork and writeAgyRebuildSeed before summary CAS on post-publish inode drift or uncertain publish', async () => {

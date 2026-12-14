@@ -749,6 +749,24 @@ export interface ValidatedAgyFrame {
         readonly fingerprint: CompactArgsFingerprint
       }
     | { readonly kind: 'invalid_or_conflict' }
+  readonly mcpWrapper?:
+    | {
+        readonly kind: 'valid'
+        readonly serverName: string
+        readonly toolName: string
+        readonly canonicalToolName: string
+        readonly argsEvidence:
+          | { readonly kind: 'absent' }
+          | {
+              readonly kind: 'present'
+              readonly args: Record<string, unknown>
+              readonly fingerprint: CompactArgsFingerprint
+            }
+          | { readonly kind: 'invalid_or_conflict' }
+        readonly unwrappedArgs?: Record<string, unknown> | undefined
+      }
+    | { readonly kind: 'invalid' }
+    | undefined
   readonly rawArgsPresent: boolean
   readonly rawInputPresent: boolean
   readonly frameArgs?: Record<string, unknown> | undefined

@@ -470,8 +470,16 @@ function evaluateColdPlanArtifact(
   return { plan: { nativeId: lastOp.nativeId, text: diskText } }
 }
 
+const PACT_WRAPPED_PUBLISH_PLAN_SERVER_RE = /^pact_lead(?:_[a-f0-9]{8,16})?$/u
 const PACT_PUBLISH_PLAN_NAME_RE =
   /^(?:mcp_(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})_|mcp__(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})__|(pact_lead(?:_[a-f0-9]{8,16})?|pact_peer_[a-f0-9]{16,32})\/)publish_plan$/u
+const CALL_MCP_TOOL_ALLOWED_KEYS = new Set([
+  'ServerName',
+  'ToolName',
+  'Arguments',
+  'toolSummary',
+  '_meta',
+])
 
 const MAX_PACT_PUBLISH_PLAN_RAW_ID_BYTES = 1024
 
@@ -491,6 +499,26 @@ function normalizePublishPlanRawId(raw: unknown): string | undefined {
   return normalized
 }
 
+function parseMetaProgressToken(
+  container: Record<string, unknown>,
+):
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'valid'; readonly value: string } {
+  if (!Object.hasOwn(container, '_meta') || container['_meta'] === undefined) {
+    return { kind: 'absent' }
+  }
+  const meta = container['_meta']
+  if (!isPlainObject(meta)) {
+    return { kind: 'invalid' }
+  }
+  if (!Object.hasOwn(meta, 'progressToken') || meta['progressToken'] === undefined) {
+    return { kind: 'absent' }
+  }
+  const normalized = normalizePublishPlanRawId(meta['progressToken'])
+  return normalized !== undefined ? { kind: 'valid', value: normalized } : { kind: 'invalid' }
+}
+
 function extractCompletedPactPublishPlanStepCall(
   meta: DecodedCortexStepMetadata,
   rowStatus: number,
@@ -507,26 +535,73 @@ function extractCompletedPactPublishPlanStepCall(
     return undefined
   }
   const call = meta.modifiedToolCall ?? meta.toolCall
-  if (!call?.name) {
+  if (!call?.name || !call.argumentsJson) {
     return undefined
   }
-  const nameMatch = PACT_PUBLISH_PLAN_NAME_RE.exec(call.name)
-  const serverName = nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3]
-  if (!serverName) {
+  const isWrappedCall = call.name === 'call_mcp_tool'
+  const legacyNameMatch = isWrappedCall ? null : PACT_PUBLISH_PLAN_NAME_RE.exec(call.name)
+  if (!isWrappedCall && !legacyNameMatch) {
     return undefined
   }
-  if (!call.argumentsJson) {
-    return undefined
-  }
-  let argsRecord: Record<string, unknown>
+  let parsedRecord: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(call.argumentsJson)
     if (!isPlainObject(parsed)) return undefined
-    argsRecord = parsed
+    parsedRecord = parsed
   } catch {
     return undefined
   }
-  const nestedMeta = argsRecord['_meta']
+
+  let serverName: string | undefined
+  let argsRecord: Record<string, unknown>
+  let rawProgressToken: string | undefined
+  if (isWrappedCall) {
+    for (const key in parsedRecord) {
+      if (!Object.hasOwn(parsedRecord, key)) continue
+      if (parsedRecord[key] !== undefined && !CALL_MCP_TOOL_ALLOWED_KEYS.has(key)) {
+        return undefined
+      }
+    }
+    const rawServer = parsedRecord['ServerName']
+    const rawTool = parsedRecord['ToolName']
+    const rawInnerArgs = parsedRecord['Arguments']
+    if (
+      typeof rawServer !== 'string' ||
+      !PACT_WRAPPED_PUBLISH_PLAN_SERVER_RE.test(rawServer) ||
+      rawTool !== 'publish_plan' ||
+      !isPlainObject(rawInnerArgs)
+    ) {
+      return undefined
+    }
+    serverName = rawServer
+    argsRecord = rawInnerArgs
+    const outerPt = parseMetaProgressToken(parsedRecord)
+    const innerPt = parseMetaProgressToken(rawInnerArgs)
+    if (outerPt.kind === 'invalid' || innerPt.kind === 'invalid') {
+      return undefined
+    }
+    if (outerPt.kind === 'valid' && innerPt.kind === 'valid' && outerPt.value !== innerPt.value) {
+      return undefined
+    }
+    rawProgressToken =
+      outerPt.kind === 'valid'
+        ? outerPt.value
+        : innerPt.kind === 'valid'
+          ? innerPt.value
+          : undefined
+  } else {
+    serverName = legacyNameMatch?.[1] ?? legacyNameMatch?.[2] ?? legacyNameMatch?.[3]
+    if (!serverName) {
+      return undefined
+    }
+    argsRecord = parsedRecord
+    const legacyPt = parseMetaProgressToken(argsRecord)
+    if (legacyPt.kind === 'invalid') {
+      return undefined
+    }
+    rawProgressToken = legacyPt.kind === 'valid' ? legacyPt.value : undefined
+  }
+
   const { _meta: _ignoredMeta, ...toolArgs } = argsRecord
   const parsedArgs = collaborationPublishPlanInputSchema.safeParse(toolArgs)
   if (!parsedArgs.success) {
@@ -538,9 +613,6 @@ function extractCompletedPactPublishPlanStepCall(
   }
 
   const rawCallId = normalizePublishPlanRawId(call.id)
-  const rawProgressToken = isPlainObject(nestedMeta)
-    ? normalizePublishPlanRawId(nestedMeta['progressToken'])
-    : undefined
   const rawStepId = normalizePublishPlanRawId(meta.stepId)
 
   const callId =

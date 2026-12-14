@@ -421,6 +421,7 @@ export class AgySessionBootstrapper {
           controlIdentityInvalid ||
           validated.toolCallIdInvalid ||
           validated.argsEvidence.kind === 'invalid_or_conflict' ||
+          validated.mcpWrapper?.kind === 'invalid' ||
           (validated.statusPresent &&
             (validated.statusInvalid ||
               validated.status === 'completed' ||
@@ -453,7 +454,7 @@ export class AgySessionBootstrapper {
           }
           let card: ReturnType<typeof buildAgyPermissionCard>
           try {
-            card = buildAgyPermissionCard(reqParams, cwd)
+            card = buildAgyPermissionCard(reqParams, cwd, validated)
           } catch {
             const rejectOnce = findRejectOnceOptionId(reqParams.options)
             await connection
