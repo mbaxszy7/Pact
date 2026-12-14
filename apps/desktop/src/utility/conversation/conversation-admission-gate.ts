@@ -1,10 +1,13 @@
+import type { AgentAdapter, ExpectedBackgroundHandoff } from '@pact/agent-runtime'
 import type {
   AgentRun,
+  AgentSpeed,
   BackgroundStopTarget,
   ConversationPatch,
   NativeAgentContext,
   RuntimeAgentId,
   SessionIssues,
+  SessionPermissionMode,
 } from '@pact/contracts'
 
 import { AGENTS, LEAD_ROLE_ID, resolveActiveRoles } from '@pact/contracts'
@@ -254,6 +257,58 @@ export class ConversationAdmissionGate {
    * Returns true when an ordinary Send can execute immediately in the SAME live persistent
    * session while keeping existing background tasks running untouched (decoupled background/send).
    */
+  /**
+   * Resolves the exact live background owner eligible for in-process handoff, or `undefined` when
+   * handoff cannot safely accept this Turn. Shared by admission checks and execution dispatch.
+   */
+  resolveLiveBackgroundHandoff(params: {
+    readonly sessionId: string
+    readonly targetAgentId: RuntimeAgentId
+    readonly targetRoleId: string
+    readonly cwd: string
+    readonly nativeSessionId?: string | undefined
+    readonly model?: string | undefined
+    readonly effort?: string | undefined
+    readonly permissionMode: SessionPermissionMode
+    readonly speed: AgentSpeed
+    readonly adapter?: AgentAdapter | undefined
+  }): ExpectedBackgroundHandoff | undefined {
+    const owners = this.listLiveBackgroundOwners(params.sessionId, {
+      includeEndingForeground: true,
+    })
+    if (owners.length !== 1) return undefined
+    const bg = owners[0]!
+    const adapter = params.adapter ?? bg.owner.adapter
+    if (
+      bg.stopping ||
+      bg.stopUnconfirmed ||
+      !bg.run.executorId ||
+      !bg.run.nativeSessionId ||
+      bg.run.agentId !== params.targetAgentId ||
+      (bg.run.roleId ?? LEAD_ROLE_ID) !== params.targetRoleId ||
+      !adapter.canAcceptTurnWithLiveBackground
+    ) {
+      return undefined
+    }
+    const accepted = adapter.canAcceptTurnWithLiveBackground({
+      sessionId: params.sessionId,
+      roleId: params.targetRoleId,
+      cwd: params.cwd,
+      nativeSessionId: params.nativeSessionId ?? bg.run.nativeSessionId,
+      model: params.model,
+      effort: params.effort,
+      permissionMode: params.permissionMode,
+      speed: params.speed,
+    })
+    if (!accepted) return undefined
+    return {
+      runId: bg.run.id,
+      executorId: bg.run.executorId,
+      nativeSessionId: bg.run.nativeSessionId,
+      bindingGeneration: bg.run.bindingGeneration ?? 1,
+    }
+  }
+
   canAcceptImmediateSendWithLiveBackground(params: {
     readonly sessionId: string
     readonly targetAgentId: RuntimeAgentId
@@ -279,20 +334,6 @@ export class ConversationAdmissionGate {
     }
     if (this.core.activeExecutions.has(params.sessionId)) return false
     if (this.hasSessionOperation(params.sessionId, false, undefined, true)) return false
-    const owners = this.listLiveBackgroundOwners(params.sessionId, {
-      includeEndingForeground: true,
-    })
-    if (owners.length !== 1) return false
-    const bg = owners[0]!
-    if (
-      bg.stopping ||
-      bg.stopUnconfirmed ||
-      bg.run.agentId !== params.targetAgentId ||
-      (bg.run.roleId ?? LEAD_ROLE_ID) !== params.targetRoleId ||
-      !bg.owner.adapter.canAcceptTurnWithLiveBackground
-    ) {
-      return false
-    }
     const session = this.core.sessions.find(params.sessionId)
     const project = session ? this.core.projects.find(session.projectId) : undefined
     if (!session || !project || session.status === 'archived') return false
@@ -311,16 +352,40 @@ export class ConversationAdmissionGate {
       params.targetAgentId,
       roleConfig.roleId,
     )
-    const effectivePermissionMode = session.parentSessionId ? 'ask' : roleConfig.permissionMode
-    return bg.owner.adapter.canAcceptTurnWithLiveBackground({
-      sessionId: params.sessionId,
-      roleId: roleConfig.roleId,
-      cwd: effectiveCwd,
-      nativeSessionId: nativeContext?.nativeSessionId ?? bg.run.nativeSessionId,
-      model: roleConfig.model ?? undefined,
-      effort: roleConfig.effort ?? undefined,
-      permissionMode: effectivePermissionMode,
-      speed: roleConfig.speed,
+    return Boolean(
+      this.resolveLiveBackgroundHandoff({
+        sessionId: params.sessionId,
+        targetAgentId: params.targetAgentId,
+        targetRoleId: roleConfig.roleId,
+        cwd: effectiveCwd,
+        nativeSessionId: nativeContext?.nativeSessionId,
+        model: roleConfig.model ?? undefined,
+        effort: roleConfig.effort ?? undefined,
+        permissionMode:
+          session.parentSessionId && roleConfig.roleCapability === 'read_only'
+            ? 'ask'
+            : roleConfig.permissionMode,
+        speed: roleConfig.speed,
+      }),
+    )
+  }
+
+  private canProjectImmediateSendWithLiveBackground(sessionId: string): boolean {
+    const session = this.core.sessions.find(sessionId)
+    if (!session) return false
+    const activeTask = this.core.conversations.collaboration(sessionId)
+    const hasActiveWorkflow = Boolean(activeTask && activeTask.status !== 'complete')
+    return this.canAcceptImmediateSendWithLiveBackground({
+      sessionId,
+      targetAgentId: session.settings.lead.agentId,
+      targetRoleId: LEAD_ROLE_ID,
+      hasWorkflowTask: hasActiveWorkflow,
+      hasPactCommand: false,
+      isParallelFanout: false,
+      isCleanBrief: false,
+      isAskOnly: false,
+      isReplyToDecision: false,
+      observedStop: false,
     })
   }
 
@@ -836,6 +901,11 @@ export class ConversationAdmissionGate {
               nativeSessionId: run.nativeSessionId,
               bindingGeneration: run.bindingGeneration ?? 1,
             }
+            if (!this.canProjectImmediateSendWithLiveBackground(sessionId)) {
+              issue.reason =
+                'Results will summarize when done; new messages will queue until it finishes.'
+              issue.reasonKey = 'conversation.background.strip_hint_queued'
+            }
           } else {
             issue.reason = 'The provider has not exposed a Stop target for this work.'
             issue.reasonKey = 'conversation.issue.background_working_unstoppable.reason'
@@ -869,6 +939,10 @@ export class ConversationAdmissionGate {
       if (!work) continue
       const roleId = activeRun.roleId ?? LEAD_ROLE_ID
       const roleDisplayName = roleId !== LEAD_ROLE_ID ? roleDisplayNames?.get(roleId) : undefined
+      const activeQueuedHint =
+        work === 'stoppable' &&
+        !activeOwner.backgroundStop &&
+        !this.canProjectImmediateSendWithLiveBackground(sessionId)
       projection.agents.push({
         agentId: activeRun.agentId,
         ...(roleId !== LEAD_ROLE_ID ? { roleId } : {}),
@@ -883,12 +957,16 @@ export class ConversationAdmissionGate {
           ? 'conversation.issue.background_stopping.title'
           : 'conversation.issue.background_working.title',
         reason:
-          work === 'stoppable' || !activeOwner.adapter.stopBackgroundWork
-            ? ''
-            : 'The provider has not exposed a Stop target for this work.',
+          work !== 'stoppable' && activeOwner.adapter.stopBackgroundWork
+            ? 'The provider has not exposed a Stop target for this work.'
+            : activeQueuedHint
+              ? 'Results will summarize when done; new messages will queue until it finishes.'
+              : '',
         ...(work !== 'stoppable' && !activeOwner.backgroundStop
           ? { reasonKey: 'conversation.issue.background_working_unstoppable.reason' }
-          : {}),
+          : activeQueuedHint
+            ? { reasonKey: 'conversation.background.strip_hint_queued' }
+            : {}),
         inputDisposition: 'submitted',
         resultDisposition: 'pending',
         action: 'none',

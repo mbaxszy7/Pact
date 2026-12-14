@@ -4,6 +4,7 @@ import type {
   AgentAdapter,
   AgentPromptEnvelope,
   AgentRunInput,
+  ExpectedBackgroundHandoff,
   RunExecutionHost,
 } from '@pact/agent-runtime'
 import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
@@ -26,6 +27,7 @@ import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { canonicalizePathSync, pathsOverlap } from '../../session-workspace/session-workspace-root'
 import {
   AgentExecutionError,
+  ClaudeHandoffUnavailableError,
   classifyAgentError,
   isUserStopCancellationError,
   NativeCapacityError,
@@ -162,6 +164,7 @@ export class RunExecutor {
     executablePaths: Record<RuntimeAgentId, string>,
     adapterReservation?: AdapterSlotReservation,
     initialAdapter?: AgentAdapter,
+    expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
   ): Promise<void> {
     return this.trackExecution(
       run,
@@ -175,6 +178,7 @@ export class RunExecutor {
             settings,
             executablePaths,
             adapterReservation,
+            expectedBackgroundHandoff,
           )
         } finally {
           if (!this.core.nativeObservations.has(run.id)) this.activeWriteCheckouts.delete(run.id)
@@ -706,6 +710,7 @@ export class RunExecutor {
     settings: SessionSettings,
     executablePaths: Record<RuntimeAgentId, string>,
     adapterReservation?: AdapterSlotReservation,
+    expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
   ): Promise<void> {
     const diagnosticStartedAt = Date.now()
     // Reset per-Run delivery state; preserve `initialAdapter` handed over for this exact Run so
@@ -2050,6 +2055,7 @@ export class RunExecutor {
         runId: run.id,
         sessionId: run.sessionId,
         ...(isSideChat ? { isSideChat: true } : {}),
+        ...(expectedBackgroundHandoff ? { expectedBackgroundHandoff } : {}),
         roleId: effectiveRoleId,
         roleSlug: effectiveRoleSlug,
         roleCapability: effectiveRoleCapability,
@@ -2106,6 +2112,21 @@ export class RunExecutor {
         this.readOnlyGitSnapshots.delete(run.id)
         this.settleUnstartedAutoPausedRun(execution, run)
         return
+      }
+      if (expectedBackgroundHandoff) {
+        const currentBinding = this.core.conversations.nativeContext(
+          run.sessionId,
+          run.agentId,
+          run.roleId,
+        )
+        const bindingMatches =
+          currentBinding?.bindingGeneration === expectedBackgroundHandoff.bindingGeneration &&
+          currentBinding.nativeSessionId === expectedBackgroundHandoff.nativeSessionId
+        if (!bindingMatches) {
+          throw new ClaudeHandoffUnavailableError(
+            'The original native background session binding changed before handoff. Your message was not sent.',
+          )
+        }
       }
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
       enteredNativeAdapter = true
@@ -2411,9 +2432,18 @@ export class RunExecutor {
             ),
           )
         }
+        const handoffUnavailable =
+          error instanceof ClaudeHandoffUnavailableError &&
+          provenUnsent &&
+          !adapter.hasActiveBackgroundWork?.(run.id)
+        if (handoffUnavailable) {
+          const returnedPatch = this.core.conversations.returnUnsentRunInput(run.sessionId, run.id)
+          if (returnedPatch) this.core.publish(returnedPatch)
+        }
         const unchangedReadyBinding =
           confirmedUnsentBinding ||
           withheldSettled ||
+          handoffUnavailable ||
           (context?.continuationState === 'ready' &&
             currentContext?.continuationState === 'ready' &&
             currentContext.nativeSessionId === context.nativeSessionId &&

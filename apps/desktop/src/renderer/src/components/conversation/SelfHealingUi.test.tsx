@@ -505,4 +505,44 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
     expect(screen.getByText('后台任务失败')).toBeTruthy()
     expect(screen.getByText('后台任务已停止')).toBeTruthy()
   })
+
+  it('prefers honest queued hint over direct-send hint when background task cannot accept immediate concurrent send', async () => {
+    stubLocale('zh-Hans')
+    const sessionId = crypto.randomUUID()
+    const stopTarget: BackgroundStopTarget = {
+      runId: crypto.randomUUID(),
+      nativeSessionId: 'native-bg-1',
+      bindingGeneration: 1,
+      executorId: 'exec-1',
+    }
+    const issues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'codex',
+        generation: 1,
+        runId: stopTarget.runId,
+        phase: 'background_working',
+        title: 'Working in background…',
+        titleKey: 'conversation.issue.background_working.title',
+        reason: 'Results will summarize when done; new messages will queue until it finishes.',
+        reasonKey: 'conversation.background.strip_hint_queued',
+        backgroundStop: stopTarget,
+        inputDisposition: 'submitted',
+        resultDisposition: 'pending',
+        action: 'none',
+      },
+    ])
+    render(
+      <LocaleProvider>
+        <SessionWarningCard
+          value={issues}
+          enabled
+          onStopBackground={vi.fn<() => Promise<boolean>>(async () => true)}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(screen.getByText(/完成后会自动汇总结果，新消息将在结束后发出/u)).toBeTruthy(),
+    )
+    expect(screen.queryByText(/你现在仍可直接发消息/u)).toBeNull()
+  })
 })

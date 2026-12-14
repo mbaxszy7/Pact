@@ -82,6 +82,14 @@ export class NativeCapacityError extends AgentExecutionError {
   }
 }
 
+/** Claude live-session admission/handoff could not acquire the executor before any Turn input was sent. */
+export class ClaudeHandoffUnavailableError extends AgentExecutionError {
+  constructor(message: string) {
+    super('transient_transport', message, false)
+    this.name = 'ClaudeHandoffUnavailableError'
+  }
+}
+
 export function classifyAgentError(error: unknown): AgentExecutionError {
   if (error instanceof AgentExecutionError) return error
   const message = error instanceof Error ? error.message : 'The agent process failed.'

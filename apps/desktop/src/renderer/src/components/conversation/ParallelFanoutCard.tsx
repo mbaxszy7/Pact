@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Square,
   X,
+  XCircle,
 } from 'lucide-react'
 import { useEffect, useId, useState } from 'react'
 
@@ -217,17 +218,26 @@ function resolveClarificationStatus(
   return entry.delegation?.clarification?.status ?? entry.member?.clarificationStatus
 }
 
+function authoritativeMemberStatus(entry: ParallelFanoutEntry): string | undefined {
+  return entry.delegation?.status ?? entry.member?.status
+}
+
 function isEntryRunning(entry: ParallelFanoutEntry): boolean {
+  const memberStatus = authoritativeMemberStatus(entry)
+  if (memberStatus !== undefined) {
+    return memberStatus === 'running' || resolveClarificationStatus(entry) === 'pending_lead'
+  }
   if (entry.run && ACTIVE_RUN_STATUSES.has(entry.run.status)) return true
-  if (entry.member?.status === 'running' || entry.delegation?.status === 'running') return true
   return resolveClarificationStatus(entry) === 'pending_lead'
 }
 
 function isEntryQueued(entry: ParallelFanoutEntry): boolean {
   if (isEntryRunning(entry)) return false
-  if (entry.run) return false
-  const status = entry.member?.status ?? entry.delegation?.status
-  return status === 'queued_on_turn' || status === 'approved'
+  const memberStatus = authoritativeMemberStatus(entry)
+  if (memberStatus !== undefined) {
+    return memberStatus === 'queued_on_turn' || memberStatus === 'approved'
+  }
+  return false
 }
 
 function isEntryAwaitingApproval(entry: ParallelFanoutEntry): boolean {
@@ -300,28 +310,32 @@ function resolveEntryDetailLine(
     if (step) return step.length > 110 ? `${step.slice(0, 109)}…` : step
     return t('conversation.fanout.default_running_summary')
   }
-  const rawContent = entry.message?.content?.trim()
-  const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
-  if (content) {
-    const firstLine = content
-      .split(/\r?\n/u)
-      .map((line) => line.replace(/^[#>*`\-\s]+/u, '').trim())
-      .find((line) => line.length > 0)
-    if (firstLine) {
-      return firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine
+  const settledOutcome = classifySettledEntry(entry)
+  if (settledOutcome === 'done' || settledOutcome === 'partial' || settledOutcome === 'blocked') {
+    const rawContent = entry.message?.content?.trim()
+    const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
+    if (content) {
+      const firstLine = content
+        .split(/\r?\n/u)
+        .map((line) => line.replace(/^[#>*`\-\s]+/u, '').trim())
+        .find((line) => line.length > 0)
+      if (firstLine) {
+        return firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine
+      }
     }
-  }
-  if (entry.run?.status === 'completed' || entry.member?.status === 'completed') {
     return t('conversation.fanout.default_done_summary')
   }
-  if (
-    (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') ||
-    entry.member?.status === 'cancelled' ||
-    entry.member?.status === 'declined'
-  ) {
+  if (settledOutcome === 'stopped') {
     return t('conversation.fanout.default_stopped_summary')
   }
-  return entry.run?.failureMessage?.trim() || t('conversation.fanout.default_failed_summary')
+  const rawDeclineReason = entry.delegation?.declineReason?.trim()
+  const displayDeclineReason =
+    rawDeclineReason && !/^[a-z0-9_:-]+$/u.test(rawDeclineReason) ? rawDeclineReason : undefined
+  return (
+    displayDeclineReason ||
+    entry.run?.failureMessage?.trim() ||
+    t('conversation.fanout.default_failed_summary')
+  )
 }
 
 function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string {
@@ -335,6 +349,35 @@ function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string
   const endMs = isEntryRunning(entry) ? nowMs : Date.parse(entry.run.updatedAt)
   const delta = Math.max(0, (Number.isFinite(endMs) ? endMs : nowMs) - createdMs)
   return formatCompactDuration(delta) ?? ''
+}
+
+type SettledEntryOutcome = 'done' | 'partial' | 'blocked' | 'stopped' | 'skipped' | 'failed'
+
+function classifySettledEntry(entry: ParallelFanoutEntry): SettledEntryOutcome {
+  if (isEntrySkipped(entry)) return 'skipped'
+  const memberStatus = authoritativeMemberStatus(entry)
+  if (memberStatus !== undefined) {
+    if (memberStatus === 'completed') {
+      const outcome = entry.delegation?.outcomeKind ?? entry.member?.outcomeKind
+      if (outcome === 'blocked') return 'blocked'
+      if (outcome === 'partial') return 'partial'
+      return 'done'
+    }
+    if (memberStatus === 'cancelled' || memberStatus === 'declined') {
+      return 'stopped'
+    }
+    return 'failed'
+  }
+  if (entry.run?.status === 'completed') {
+    const outcome = entry.delegation?.outcomeKind ?? entry.member?.outcomeKind
+    if (outcome === 'blocked') return 'blocked'
+    if (outcome === 'partial') return 'partial'
+    return 'done'
+  }
+  if (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') {
+    return 'stopped'
+  }
+  return 'failed'
 }
 
 function statusBadgeMeta(
@@ -382,28 +425,26 @@ function statusBadgeMeta(
       className: 'bg-surface-muted text-secondary',
     }
   }
-  if (isEntrySkipped(entry)) {
-    return {
-      label: t('conversation.fanout.status.skipped'),
-      className: 'bg-surface-muted text-secondary',
-    }
-  }
-  if (entry.run?.status === 'completed' || entry.member?.status === 'completed') {
-    return outcomeBadgeMeta(entry.delegation?.outcomeKind ?? entry.member?.outcomeKind, t)
-  }
-  if (
-    (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') ||
-    entry.member?.status === 'cancelled' ||
-    entry.member?.status === 'declined'
-  ) {
-    return {
-      label: t('conversation.fanout.status.stopped'),
-      className: 'bg-surface-muted text-secondary',
-    }
-  }
-  return {
-    label: t('conversation.fanout.status.failed'),
-    className: 'bg-status-danger-muted text-status-danger-foreground',
+  switch (classifySettledEntry(entry)) {
+    case 'skipped':
+      return {
+        label: t('conversation.fanout.status.skipped'),
+        className: 'bg-surface-muted text-secondary',
+      }
+    case 'done':
+    case 'partial':
+    case 'blocked':
+      return outcomeBadgeMeta(entry.delegation?.outcomeKind ?? entry.member?.outcomeKind, t)
+    case 'stopped':
+      return {
+        label: t('conversation.fanout.status.stopped'),
+        className: 'bg-surface-muted text-secondary',
+      }
+    default:
+      return {
+        label: t('conversation.fanout.status.failed'),
+        className: 'bg-status-danger-muted text-status-danger-foreground',
+      }
   }
 }
 
@@ -430,6 +471,77 @@ export function ParallelFanoutCard({
   const activeCount = entries.filter(isEntryActive).length
   const settledCount = totalCount - activeCount
   const allSettled = activeCount === 0
+  let doneCount = 0
+  let failedCount = 0
+  let partialCount = 0
+  let blockedCount = 0
+  let stoppedOrSkippedCount = 0
+  if (allSettled) {
+    for (const entry of entries) {
+      switch (classifySettledEntry(entry)) {
+        case 'done':
+          doneCount += 1
+          break
+        case 'partial':
+          partialCount += 1
+          break
+        case 'blocked':
+          blockedCount += 1
+          break
+        case 'stopped':
+        case 'skipped':
+          stoppedOrSkippedCount += 1
+          break
+        case 'failed':
+          failedCount += 1
+          break
+      }
+    }
+  }
+  const hasAttentionOutcome =
+    allSettled && (failedCount > 0 || blockedCount > 0 || partialCount > 0)
+  const settledOutcome = !allSettled
+    ? 'running'
+    : totalCount > 0 && failedCount === totalCount
+      ? 'all_failed'
+      : hasAttentionOutcome
+        ? 'mixed_attention'
+        : totalCount > 0 && stoppedOrSkippedCount === totalCount
+          ? 'all_stopped'
+          : stoppedOrSkippedCount > 0
+            ? 'mixed_stopped'
+            : 'all_done'
+  const settledSummary = (() => {
+    if (!allSettled) return ''
+    const parts: string[] = []
+    if (doneCount > 0) parts.push(t('conversation.fanout.summary_done', { count: doneCount }))
+    if (partialCount > 0) {
+      parts.push(t('conversation.fanout.summary_partial', { count: partialCount }))
+    }
+    if (blockedCount > 0) {
+      parts.push(t('conversation.fanout.summary_blocked', { count: blockedCount }))
+    }
+    if (failedCount > 0) parts.push(t('conversation.fanout.summary_failed', { count: failedCount }))
+    if (stoppedOrSkippedCount > 0) {
+      parts.push(t('conversation.fanout.summary_stopped', { count: stoppedOrSkippedCount }))
+    }
+    return parts.join(' · ')
+  })()
+  const headerTitle = !allSettled
+    ? t('conversation.fanout.running_title', { done: settledCount, total: totalCount })
+    : settledOutcome === 'all_failed'
+      ? t('conversation.fanout.failed_title', { total: totalCount })
+      : settledOutcome === 'all_stopped'
+        ? t('conversation.fanout.stopped_title', { total: totalCount })
+        : settledOutcome === 'mixed_attention' || stoppedOrSkippedCount > 0
+          ? t('conversation.fanout.finished_title', { summary: settledSummary })
+          : t('conversation.fanout.done_title', { total: totalCount })
+  const cardBorderClass =
+    settledOutcome === 'all_failed'
+      ? 'border-status-danger/35'
+      : settledOutcome === 'mixed_attention'
+        ? 'border-status-warning/35'
+        : 'border-border'
   const hasPendingAttention = entries.some(
     (entry) =>
       (entry.run && pendingApprovalRunIds?.has(entry.run.id)) ||
@@ -450,7 +562,8 @@ export function ParallelFanoutCard({
 
   const [userExpandedOverride, setUserExpandedOverride] = useState<boolean | undefined>(undefined)
   const expanded =
-    userExpandedOverride ?? (!allSettled || hasPendingAttention || Boolean(retryableDelegation))
+    userExpandedOverride ??
+    (!allSettled || hasPendingAttention || Boolean(retryableDelegation) || hasAttentionOutcome)
   const [qaExpanded, setQaExpanded] = useState(false)
   const [stoppingRunIds, setStoppingRunIds] = useState<ReadonlySet<string>>(new Set())
   const [skippingDelegationIds, setSkippingDelegationIds] = useState<ReadonlySet<string>>(new Set())
@@ -516,7 +629,8 @@ export function ParallelFanoutCard({
       aria-label={t('conversation.fanout.card_aria')}
       data-pact-fanout-card={batchId}
       data-pact-fanout-state={allSettled ? 'settled' : 'running'}
-      className="overflow-hidden rounded-panel border border-border bg-surface-raised/85 shadow-xs"
+      data-pact-fanout-outcome={settledOutcome}
+      className={`overflow-hidden rounded-panel border ${cardBorderClass} bg-surface-raised/85 shadow-xs`}
     >
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
         <button
@@ -526,23 +640,33 @@ export function ParallelFanoutCard({
           onClick={toggleExpanded}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-caption font-medium text-primary focus-visible:outline-2 focus-visible:outline-focus"
         >
-          {allSettled ? (
+          {!allSettled ? (
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 animate-pulse rounded-full bg-focus"
+            />
+          ) : settledOutcome === 'all_failed' ? (
+            <XCircle
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-status-danger-foreground"
+              strokeWidth={2.2}
+            />
+          ) : settledOutcome === 'mixed_attention' ? (
+            <AlertTriangle
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-status-warning-foreground"
+              strokeWidth={2.2}
+            />
+          ) : settledOutcome === 'all_stopped' || settledOutcome === 'mixed_stopped' ? (
+            <Square aria-hidden="true" className="size-3 shrink-0 text-secondary" strokeWidth={2} />
+          ) : (
             <Check
               aria-hidden="true"
               className="size-3.5 shrink-0 text-status-ready-foreground"
               strokeWidth={2.2}
             />
-          ) : (
-            <span
-              aria-hidden="true"
-              className="size-2 shrink-0 animate-pulse rounded-full bg-focus"
-            />
           )}
-          <span className="truncate">
-            {allSettled
-              ? t('conversation.fanout.done_title', { total: totalCount })
-              : t('conversation.fanout.running_title', { done: settledCount, total: totalCount })}
-          </span>
+          <span className="truncate">{headerTitle}</span>
           {!allSettled && queuedCount > 0 ? (
             <span className="hidden shrink-0 text-[11.5px] font-normal text-tertiary sm:inline tabular-nums">
               {t('conversation.fanout.running_queued_meta', {

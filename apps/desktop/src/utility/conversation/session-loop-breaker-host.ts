@@ -180,6 +180,10 @@ export function observeSessionBreakerDelegationSettlement(
   delegationId: string,
   roleSlug: string,
   outcome: 'completed' | 'failed',
+  options?: {
+    readonly fanoutBatchId?: string | null | undefined
+    readonly transientStartupFailure?: boolean | undefined
+  },
 ): boolean {
   if (
     core.disposed ||
@@ -199,7 +203,12 @@ export function observeSessionBreakerDelegationSettlement(
     }
     return false
   }
-  const decision = loopBreakerForSession(core, sessionId).onDelegationFailure({ roleSlug, nowMs })
+  const decision = loopBreakerForSession(core, sessionId).onDelegationFailure({
+    roleSlug,
+    nowMs,
+    fanoutBatchId: options?.fanoutBatchId,
+    transientStartupFailure: options?.transientStartupFailure,
+  })
   publishLoopBreakerIfChanged(core, sessionId, decision)
   if (decision.shouldAutoPause) {
     abortActiveExecutionsForSessionAutoPause(core, sessionId)

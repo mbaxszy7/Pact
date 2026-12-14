@@ -19,10 +19,13 @@ import type { SessionWorkspaceFlow } from '../components/workspace/useSessionWor
 
 import { useConversation } from '../components/conversation/useConversation'
 import { useSideChats } from '../components/workspace/useSideChats'
+import { useI18n } from '../i18n/LocaleProvider'
 import { unwrapRpcResult } from '../query-client'
+import { formatLocalizedError } from '../rpc-result'
 
 const MAX_CACHED_SIDE_CHAT_SESSIONS = 100
 const MAX_PENDING_CREATE_SIDE_CHATS = 32
+const SIDE_CHAT_WARM_WINDOWS = 4
 
 function upsertSideChatSessionMap(
   current: Record<string, CollaborationSession>,
@@ -136,6 +139,14 @@ export function useSideChatFlow({
   onInspectorNavigate?: (() => void) | undefined
   onSelectParentSession: (sessionId: string, projectId: string) => void
 }): SideChatFlow {
+  const { t, tKey } = useI18n()
+  const localizeError = useCallback(
+    (error: unknown, fallback: string): string =>
+      formatLocalizedError(error, tKey, fallback, {
+        codeFallbacks: { TIMEOUT: fallback },
+      }),
+    [tKey],
+  )
   const [sideChatSessionsById, setSideChatSessionsById] = useState<
     Record<string, CollaborationSession>
   >({})
@@ -219,6 +230,8 @@ export function useSideChatFlow({
       disableAutoInterest: true,
       ensureSessionInterest,
       projectionActive: effectivePreviewActive,
+      maxWarmWindows: SIDE_CHAT_WARM_WINDOWS,
+      warmCacheScopeKey: mainParentSessionId,
       onSessionRead: (session) => {
         setSideChatSessionsById((current) => {
           const existing = current[session.id]
@@ -270,7 +283,7 @@ export function useSideChatFlow({
       )
       return response.scope === 'collaboration' ? (response.view.task ?? null) : null
     },
-    staleTime: 0,
+    staleTime: 5_000,
   })
 
   const activeParentTask =
@@ -288,8 +301,19 @@ export function useSideChatFlow({
 
   const sideChatSnapshotSession = sideChatConversation.snapshot?.session
   const currentSettingsRequestSeq = settingsRequest.requestSeq
+  const cachedActiveSideChat = activeSideChatId ? sideChatSessionsById[activeSideChatId] : undefined
+  const activeSideChatCached = Boolean(
+    cachedActiveSideChat &&
+    (!selectedMainSession || cachedActiveSideChat.parentSessionId === selectedMainSession.id),
+  )
+  const cachedRetryTokenRef = useRef(sideChatSettingsRetryToken)
   useEffect(() => {
     if (!activeSideChatId) return undefined
+    const explicitRetry = cachedRetryTokenRef.current !== sideChatSettingsRetryToken
+    cachedRetryTokenRef.current = sideChatSettingsRetryToken
+    if (activeSideChatCached && !explicitRetry) {
+      return undefined
+    }
     let active = true
     const requestSeq = currentSettingsRequestSeq
     void window.pact
@@ -300,7 +324,7 @@ export function useSideChatFlow({
           setSideChatSettingsResult({
             sideChatId: activeSideChatId,
             requestSeq,
-            error: result.error.message || 'Could not load side chat settings.',
+            error: localizeError(result.error, t('side_chats.error.load_settings_failed')),
           })
           return undefined
         }
@@ -326,32 +350,42 @@ export function useSideChatFlow({
         setSideChatSettingsResult({
           sideChatId: activeSideChatId,
           requestSeq,
-          error:
-            error instanceof Error && error.message
-              ? error.message
-              : 'Could not load side chat settings.',
+          error: localizeError(error, t('side_chats.error.load_settings_failed')),
         })
         return undefined
       })
     return () => {
       active = false
     }
-  }, [activeSideChatId, currentSettingsRequestSeq, updateSideChatFromSession])
+  }, [
+    activeSideChatCached,
+    activeSideChatId,
+    currentSettingsRequestSeq,
+    localizeError,
+    sideChatSettingsRetryToken,
+    t,
+    updateSideChatFromSession,
+  ])
 
   const settledSideChatSettings =
-    Boolean(activeSideChatId) &&
-    sideChatSettingsResult !== undefined &&
-    sideChatSettingsResult.sideChatId === activeSideChatId &&
-    sideChatSettingsResult.requestSeq === currentSettingsRequestSeq
+    activeSideChatCached ||
+    (Boolean(activeSideChatId) &&
+      sideChatSettingsResult !== undefined &&
+      sideChatSettingsResult.sideChatId === activeSideChatId &&
+      sideChatSettingsResult.requestSeq === currentSettingsRequestSeq)
   const sideChatSettingsState: SideChatSettingsState = {
     sideChatId: activeSideChatId,
     loading: Boolean(activeSideChatId) && !settledSideChatSettings,
-    error: settledSideChatSettings ? sideChatSettingsResult?.error : undefined,
+    error: activeSideChatCached
+      ? undefined
+      : settledSideChatSettings
+        ? sideChatSettingsResult?.error
+        : undefined,
     retryToken: sideChatSettingsRetryToken,
   }
 
   useEffect(() => {
-    if (!sideChatSnapshotSession) return
+    if (!sideChatSnapshotSession || sideChatConversation.history.warmUnverified) return
     setSideChatSessionsById((current) => {
       const existing = current[sideChatSnapshotSession.id]
       if (!existing) return current
@@ -380,7 +414,11 @@ export function useSideChatFlow({
       return upsertSideChatSessionMap(current, nextMerged, protectedSideChatIdsRef.current)
     })
     updateSideChatFromSession(sideChatSnapshotSession)
-  }, [sideChatSnapshotSession, updateSideChatFromSession])
+  }, [
+    sideChatConversation.history.warmUnverified,
+    sideChatSnapshotSession,
+    updateSideChatFromSession,
+  ])
 
   const latestStateRef = useRef({
     activeSideChatId,
@@ -455,6 +493,7 @@ export function useSideChatFlow({
   const maybeDiscardEmptySideChat = (sideChatId: string): boolean => {
     if (!isUntouchedEmptySideChat(sideChatId)) return false
     const parentId = mainParentSessionId
+    latestStateRef.current.sideChatConversation.evictWarmWindows?.({ sessionId: sideChatId })
     latestStateRef.current.sideChats.removeSideChat(sideChatId, { deferRefill: true })
     setSideChatSessionsById((current) => {
       if (!(sideChatId in current)) return current
@@ -530,7 +569,7 @@ export function useSideChatFlow({
       const latest = latestStateRef.current
       const resolvedParentId = loaded?.parentSessionId ?? summary?.parentSessionId
       if (!resolvedParentId || loaded?.status === 'archived') {
-        showWarning('The source side chat is no longer available.')
+        showWarning(t('side_chats.error.source_unavailable'))
         return
       }
       if (resolvedParentId === selectedSessionIdRef.current) {
@@ -547,7 +586,7 @@ export function useSideChatFlow({
           item.id === resolvedParentId && item.status !== 'archived' && !item.parentSessionId,
       )
       if (!targetParent) {
-        showWarning('The parent Session for this side chat is archived or unavailable.')
+        showWarning(t('side_chats.error.parent_unavailable'))
         return
       }
       latest.onSelectParentSession(targetParent.id, targetParent.projectId)
@@ -603,9 +642,7 @@ export function useSideChatFlow({
       }
       return true
     }
-    showError(
-      'Too many side chats have unconfirmed creations waiting for verification. Retry or wait for one to finish.',
-    )
+    showError(t('side_chats.error.too_many_pending'))
     return false
   }
 
@@ -629,7 +666,7 @@ export function useSideChatFlow({
       showError(
         error instanceof Error && error.message
           ? error.message
-          : 'Side chat creation could not be confirmed.',
+          : t('side_chats.error.create_unconfirmed'),
       )
       return { kind: 'uncertain' }
     }
@@ -639,10 +676,10 @@ export function useSideChatFlow({
         .readCreateSideChatReceipt({ operationId: input.operationId })
         .catch(() => undefined)
       if (receipt?.ok && receipt.value) return { kind: 'receipt', receipt: receipt.value }
-      showError(result.error.message || 'Side chat creation could not be confirmed.')
+      showError(localizeError(result.error, t('side_chats.error.create_unconfirmed')))
       return { kind: 'uncertain' }
     }
-    showError(result.error.message || 'Side chat could not be created.')
+    showError(localizeError(result.error, t('side_chats.error.create_failed')))
     return { kind: 'failed' }
   }
 
@@ -668,10 +705,7 @@ export function useSideChatFlow({
             .readCreateSideChatReceipt({ operationId: preserved.operationId })
             .catch(() => undefined)
           if (!prior?.ok) {
-            showError(
-              prior?.error.message ||
-                'Could not verify whether your previous side chat finished creating. Try again.',
-            )
+            showError(localizeError(prior?.error, t('side_chats.error.verify_previous_failed')))
             return false
           }
           if (prior.value && selectedSessionIdRef.current === parentSessionId) {
@@ -717,8 +751,8 @@ export function useSideChatFlow({
       if (!seeded) {
         showWarning(
           draftConflict
-            ? 'Opened the side chat, but kept both drafts because the side chat already has text.'
-            : 'Opened the side chat, but your main draft was kept because draft memory is full.',
+            ? t('side_chats.warning.draft_conflict')
+            : t('side_chats.warning.draft_memory_full'),
         )
         return false
       }
@@ -809,6 +843,11 @@ export function useSideChatFlow({
   }
 
   const purgeSideChatCaches = (scope: { sessionId?: string; projectId?: string }): void => {
+    latestStateRef.current.sideChatConversation.evictWarmWindows?.(
+      scope.projectId || (scope.sessionId && scope.sessionId === mainParentSessionId)
+        ? undefined
+        : scope,
+    )
     const projectParentIds = scope.projectId
       ? new Set(
           (sessionWorkspace.catalog?.sessions ?? [])
@@ -902,8 +941,17 @@ export function useSideChatFlow({
       id: sideChatId,
       projectId: summary?.projectId ?? selectedMainSession.projectId,
       parentSessionId: selectedMainSession.id,
-      title: summary?.title ?? 'New side chat',
-      titleSource: 'placeholder',
+      title: summary?.title ?? t('placeholder.side_chat'),
+      titleSource: summary
+        ? summary.titlePlaceholderKind
+          ? 'placeholder'
+          : 'local'
+        : 'placeholder',
+      ...(summary
+        ? summary.titlePlaceholderKind
+          ? { titlePlaceholderKind: summary.titlePlaceholderKind }
+          : {}
+        : { titlePlaceholderKind: 'side_chat' as const }),
       status: summary?.status ?? 'idle',
       activity: {
         state: summary?.needsAttention

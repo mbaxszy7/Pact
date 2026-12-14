@@ -2986,202 +2986,23 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     )
   })
 
-  it('renders ContextReceipt from frozen run.handoffSourceAgents across pagination + 3rd-agent swap, and neutral count copy for legacy runs', () => {
-    const base = fixture()
-    const createdAt = base.session.createdAt
-    // Session active pair was swapped to (codex, agy), and earlier Claude messages are paged out of snapshot.messages!
-    base.session = {
-      ...base.session,
-      settings: {
-        lead: { agentId: 'codex', model: null, effort: null },
-        roles: [defaultBuiltInSessionAdvisorRole('agy')],
-      },
-    }
-    const frozenUserId = crypto.randomUUID()
-    const frozenAssistantId = crypto.randomUUID()
-    const frozenRunId = crypto.randomUUID()
-    const legacyUserId = crypto.randomUUID()
-    const legacyAssistantId = crypto.randomUUID()
-    const legacyRunId = crypto.randomUUID()
-
-    base.snapshot!.messages = [
-      {
-        id: frozenUserId,
-        sessionId: base.session.id,
-        role: 'user',
-        content: '@agy Continue from earlier context',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 10,
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: frozenAssistantId,
-        sessionId: base.session.id,
-        runId: frozenRunId,
-        role: 'assistant',
-        agentId: 'agy',
-        content: 'Antigravity reply with frozen handoff.',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 11,
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: legacyUserId,
-        sessionId: base.session.id,
-        role: 'user',
-        content: '@codex Legacy handoff turn',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 12,
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: legacyAssistantId,
-        sessionId: base.session.id,
-        runId: legacyRunId,
-        role: 'assistant',
-        agentId: 'codex',
-        content: 'Codex reply with legacy handoff count only.',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 13,
-        createdAt,
-        updatedAt: createdAt,
-      },
-    ]
-    base.snapshot!.runs = [
-      {
-        id: frozenRunId,
-        sessionId: base.session.id,
-        userMessageId: frozenUserId,
-        responseMessageId: frozenAssistantId,
-        agentId: 'agy',
-        status: 'completed',
-        attemptCount: 1,
-        settingsRevision: 2,
-        model: null,
-        effort: null,
-        nativeSessionId: 'agy-sid-1',
-        nativeTurnId: 'agy-turn-1',
-        dispatchPhase: 'ended',
-        nativeOutcome: 'completed',
-        nativeEffectsState: 'settled',
-        handoffMessageCount: 4,
-        handoffSourceAgents: ['claude', 'codex'],
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: legacyRunId,
-        sessionId: base.session.id,
-        userMessageId: legacyUserId,
-        responseMessageId: legacyAssistantId,
-        agentId: 'codex',
-        status: 'completed',
-        attemptCount: 1,
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-        nativeSessionId: 'codex-sid-1',
-        nativeTurnId: 'codex-turn-1',
-        dispatchPhase: 'ended',
-        nativeOutcome: 'completed',
-        nativeEffectsState: 'settled',
-        handoffMessageCount: 3,
-        createdAt,
-        updatedAt: createdAt,
-      },
-    ]
-
-    render(<ConversationView {...base} />)
-    expect(screen.getByText('Included 4 earlier messages')).toBeTruthy()
-    expect(screen.getByText('Included 3 earlier messages')).toBeTruthy()
-    expect(screen.queryByText(/from Claude Code|from Codex|from Antigravity/u)).toBeNull()
-  })
-
-  it('renders clean role-first ContextReceipt without vendor names for forked multi-agent lineage', () => {
-    const base = fixture()
-    const createdAt = base.session.createdAt
-    const userId = crypto.randomUUID()
-    const assistantId = crypto.randomUUID()
-    const runId = crypto.randomUUID()
-    base.snapshot!.messages = [
-      {
-        id: userId,
-        sessionId: base.session.id,
-        role: 'user',
-        content: 'Continue forked child session',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 1,
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: assistantId,
-        sessionId: base.session.id,
-        runId,
-        role: 'assistant',
-        agentId: 'agy',
-        content: 'Antigravity reply including ancestor lineage.',
-        contentRevision: 0,
-        state: 'complete',
-        sequence: 2,
-        createdAt,
-        updatedAt: createdAt,
-      },
-    ]
-    base.snapshot!.runs = [
-      {
-        id: runId,
-        sessionId: base.session.id,
-        userMessageId: userId,
-        responseMessageId: assistantId,
-        agentId: 'agy',
-        status: 'completed',
-        attemptCount: 1,
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-        nativeSessionId: 'agy-sid-forked',
-        nativeTurnId: 'agy-turn-forked',
-        dispatchPhase: 'ended',
-        nativeOutcome: 'completed',
-        nativeEffectsState: 'settled',
-        handoffMessageCount: 5,
-        handoffSourceAgents: ['agy', 'claude', 'codex'],
-        createdAt,
-        updatedAt: createdAt,
-      },
-    ]
-
-    render(<ConversationView {...base} />)
-    expect(screen.getByText('Included 5 earlier messages')).toBeTruthy()
-    expect(screen.queryByText(/from Antigravity/u)).toBeNull()
-  })
-
-  it('hides Included N earlier messages on ephemeral_cold runs while preserving it on persistent runs', () => {
+  it('omits ContextReceipt and default speed metadata from message headers while keeping Fast speed when active', () => {
     const base = fixture()
     const createdAt = base.session.createdAt
     const user1Id = crypto.randomUUID()
-    const advisorMsgId = crypto.randomUUID()
-    const advisorRunId = crypto.randomUUID()
+    const standardMsgId = crypto.randomUUID()
+    const standardRunId = crypto.randomUUID()
     const user2Id = crypto.randomUUID()
-    const leadMsgId = crypto.randomUUID()
-    const leadRunId = crypto.randomUUID()
+    const fastMsgId = crypto.randomUUID()
+    const fastRunId = crypto.randomUUID()
 
     base.snapshot!.messages = [
       {
         id: user1Id,
         sessionId: base.session.id,
-        runId: advisorRunId,
+        runId: standardRunId,
         role: 'user',
-        content: 'Review plan v5',
+        content: 'Normal turn with handoff',
         contentRevision: 0,
         state: 'complete',
         sequence: 1,
@@ -3189,17 +3010,15 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
-        id: advisorMsgId,
+        id: standardMsgId,
         sessionId: base.session.id,
-        runId: advisorRunId,
+        runId: standardRunId,
         replyToMessageId: user1Id,
         role: 'assistant',
-        agentId: 'codex',
-        roleId: BUILTIN_ADVISOR_ROLE_ID,
-        roleSlug: BUILTIN_ADVISOR_SLUG,
-        roleDisplayName: 'Chief Advisor',
-        rolePersistence: 'ephemeral_cold',
-        content: 'Cold review output.',
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        rolePersistence: 'persistent',
+        content: 'Normal reply without speed badge.',
         contentRevision: 0,
         state: 'complete',
         sequence: 2,
@@ -3209,9 +3028,9 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       {
         id: user2Id,
         sessionId: base.session.id,
-        runId: leadRunId,
+        runId: fastRunId,
         role: 'user',
-        content: 'Follow up with Lead',
+        content: 'Fast speed turn',
         contentRevision: 0,
         state: 'complete',
         sequence: 3,
@@ -3219,15 +3038,15 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
-        id: leadMsgId,
+        id: fastMsgId,
         sessionId: base.session.id,
-        runId: leadRunId,
+        runId: fastRunId,
         replyToMessageId: user2Id,
         role: 'assistant',
-        agentId: 'agy',
+        agentId: 'codex',
         roleId: LEAD_ROLE_ID,
         rolePersistence: 'persistent',
-        content: 'Persistent Lead response.',
+        content: 'Fast speed response.',
         contentRevision: 0,
         state: 'complete',
         sequence: 4,
@@ -3237,41 +3056,45 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
-        id: advisorRunId,
+        id: standardRunId,
         sessionId: base.session.id,
         userMessageId: user1Id,
-        responseMessageId: advisorMsgId,
-        agentId: 'codex',
-        roleId: BUILTIN_ADVISOR_ROLE_ID,
-        roleSlug: BUILTIN_ADVISOR_SLUG,
-        roleDisplayName: 'Chief Advisor',
-        rolePersistence: 'ephemeral_cold',
-        status: 'completed',
-        attemptCount: 1,
-        settingsRevision: 1,
-        model: 'gpt-6.2-astra',
-        effort: 'xhigh',
-        dispatchPhase: 'ended',
-        nativeTurnId: 'advisor-turn-1',
-        nativeOutcome: 'completed',
-        nativeEffectsState: 'settled',
-        handoffMessageCount: 25,
-        createdAt,
-        updatedAt: createdAt,
-      },
-      {
-        id: leadRunId,
-        sessionId: base.session.id,
-        userMessageId: user2Id,
-        responseMessageId: leadMsgId,
-        agentId: 'agy',
+        responseMessageId: standardMsgId,
+        agentId: 'claude',
         roleId: LEAD_ROLE_ID,
         rolePersistence: 'persistent',
         status: 'completed',
         attemptCount: 1,
         settingsRevision: 1,
-        model: 'gemini-4-neon',
+        model: 'claude-opus-5-5',
         effort: 'xhigh',
+        speed: 'standard',
+        observedSpeed: 'standard',
+        speedDetail: 'Standard billing tier',
+        dispatchPhase: 'ended',
+        nativeTurnId: 'lead-turn-1',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        handoffMessageCount: 4,
+        handoffSourceAgents: ['claude', 'codex'],
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: fastRunId,
+        sessionId: base.session.id,
+        userMessageId: user2Id,
+        responseMessageId: fastMsgId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        rolePersistence: 'persistent',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        speed: 'fast',
+        observedSpeed: 'fast',
         dispatchPhase: 'ended',
         nativeTurnId: 'lead-turn-2',
         nativeOutcome: 'completed',
@@ -3282,9 +3105,66 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       },
     ]
 
+    const requestedFastMsgId = crypto.randomUUID()
+    const requestedFastRunId = crypto.randomUUID()
+    const user3Id = crypto.randomUUID()
+    base.snapshot!.messages.push(
+      {
+        id: user3Id,
+        sessionId: base.session.id,
+        role: 'user',
+        content: 'Third prompt',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 5,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: requestedFastMsgId,
+        sessionId: base.session.id,
+        role: 'assistant',
+        agentId: 'codex',
+        runId: requestedFastRunId,
+        replyToMessageId: user3Id,
+        content: 'Requested fast without observed confirmation',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 6,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    )
+    base.snapshot!.runs.push({
+      id: requestedFastRunId,
+      sessionId: base.session.id,
+      userMessageId: user3Id,
+      responseMessageId: requestedFastMsgId,
+      agentId: 'codex',
+      roleId: LEAD_ROLE_ID,
+      rolePersistence: 'persistent',
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+      speed: 'fast',
+      dispatchPhase: 'ended',
+      nativeTurnId: 'lead-turn-3',
+      nativeOutcome: 'completed',
+      nativeEffectsState: 'settled',
+      createdAt,
+      updatedAt: createdAt,
+    })
+
     render(<ConversationView {...base} />)
-    expect(screen.queryByText('Included 25 earlier messages')).toBeNull()
-    expect(screen.getByText('Included 2 earlier messages')).toBeTruthy()
+    expect(screen.getByText('claude-opus-5-5 · xhigh')).toBeTruthy()
+    expect(screen.getByText('gpt-6.3-astra · high · Fast')).toBeTruthy()
+    expect(screen.getByText('gpt-6.3-astra · medium')).toBeTruthy()
+    expect(screen.queryByText('gpt-6.3-astra · medium · Fast')).toBeNull()
+    expect(screen.queryByText(/Standard speed/u)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Speed information' })).toBeNull()
+    expect(screen.queryByText(/Included .* earlier message/u)).toBeNull()
   })
 
   it('gates Side Chat ordinary Send and @Main sync independently in both directions via button and Enter key', async () => {

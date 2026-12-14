@@ -32,6 +32,12 @@ const fakeNative = vi.hoisted(() => ({
     | ((input: AgentNativeProbeInput, signal: AbortSignal) => Promise<NativeProbeResult>)
     | undefined,
   onRunStarted: undefined as ((input: AgentRunInput) => void) | undefined,
+  canAcceptLiveBackground: undefined as
+    | ((input: {
+        readonly sessionId: string
+        readonly permissionMode?: string | undefined
+      }) => boolean)
+    | undefined,
 }))
 
 async function* scriptedAdapterRun(
@@ -107,6 +113,12 @@ function makeFakeAdapterClass(agentId: RuntimeAgentId) {
         ? ('stoppable' as const)
         : undefined
     }
+    canAcceptTurnWithLiveBackground(input: {
+      readonly sessionId: string
+      readonly permissionMode?: string | undefined
+    }): boolean {
+      return fakeNative.canAcceptLiveBackground ? fakeNative.canAcceptLiveBackground(input) : false
+    }
     async stopBackgroundWork(runId: string, executorId: string) {
       fakeNative.stopCalls.push({ runId, executorId })
       if (fakeNative.stopResult === 'throw') throw new Error('Simulated stop RPC failure')
@@ -179,6 +191,7 @@ afterEach(async () => {
   fakeNative.runDelayMs = 0
   fakeNative.statusCheck = undefined
   fakeNative.onRunStarted = undefined
+  fakeNative.canAcceptLiveBackground = undefined
   vi.useRealTimers()
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!
@@ -2634,6 +2647,78 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         vi.restoreAllMocks()
         await f.dispose()
       }
+    }
+  })
+
+  it('decouples Side Chat send from live background tasks with full permissionMode and surfaces honest queued hint otherwise', async () => {
+    const f = await createFixture('claude')
+    try {
+      // Elevate parent session to permissionMode: 'full', then create a Side Chat that inherits it.
+      const parent = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.savePermission({
+        sessionId: f.sessionId,
+        agentId: 'claude',
+        mode: 'full',
+        expectedRevision: parent.settingsRevision,
+        confirmedFullAccess: true,
+      })
+      const created = await f.flow.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: f.sessionId,
+        origin: 'btw',
+      })
+      if (!created.ok) throw new Error('Expected side chat creation')
+      const sideChatId = created.value.sideChat.id
+
+      // 1. When adapter does NOT support direct send during live background, issue projects honest queued hint.
+      fakeNative.retainNext = true
+      const bgSend = await f.flow.send({
+        sessionId: sideChatId,
+        clientMessageId: randomUUID(),
+        content: 'Start side-chat background job',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+      })
+      expect(bgSend.ok).toBe(true)
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+      const queuedPage = await f.flow.load({ scope: 'messages', sessionId: sideChatId })
+      if (!queuedPage.ok || queuedPage.value.scope !== 'messages') {
+        throw new Error('Expected side chat messages page')
+      }
+      const queuedBgIssue = queuedPage.value.header.sessionIssues?.agents.find(
+        (issue) => issue.phase === 'background_working',
+      )
+      expect(queuedBgIssue?.reasonKey).toBe('conversation.background.strip_hint_queued')
+
+      // 2. When adapter supports live background turns matching permissionMode='full', Side Chat must NOT
+      // force 'ask' (which previously broke signature matching) and must dispatch immediately!
+      const seenPermissionModes: Array<string | undefined> = []
+      fakeNative.canAcceptLiveBackground = (input) => {
+        seenPermissionModes.push(input.permissionMode)
+        return input.permissionMode === 'full'
+      }
+      const directPage = await f.flow.load({ scope: 'messages', sessionId: sideChatId })
+      if (!directPage.ok || directPage.value.scope !== 'messages') {
+        throw new Error('Expected side chat messages page')
+      }
+      const directBgIssue = directPage.value.header.sessionIssues?.agents.find(
+        (issue) => issue.phase === 'background_working',
+      )
+      expect(directBgIssue?.reasonKey).toBeUndefined()
+      expect(seenPermissionModes).toContain('full')
+
+      const followUp = await f.flow.send({
+        sessionId: sideChatId,
+        clientMessageId: randomUUID(),
+        content: 'Follow up while background runs',
+        expectedCommentsRevision: directPage.value.header.commentsRevision,
+        commentIds: [],
+      })
+      expect(followUp.ok ? 'ok' : followUp.error).toBe('ok')
+      await vi.waitFor(() => expect(fakeNative.actors).toBe(2))
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      await f.dispose()
     }
   })
 })

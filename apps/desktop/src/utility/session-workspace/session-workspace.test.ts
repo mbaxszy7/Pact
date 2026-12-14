@@ -248,6 +248,20 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
       const prepared = await workspace.prepareCreation(projectId, ['codex', 'agy'])
       expect(prepared.ok).toBe(true)
       expect(loadEditorState).toHaveBeenLastCalledWith(dir, ['codex', 'agy'])
+
+      // 4. Loading frozen Side Chat settings skips DefaultSessionSettings model catalog probes completely
+      const sideChat = db.conversationRepository.createSideChat({
+        operationId: randomUUID(),
+        parentSessionId: created.session.id,
+        origin: 'btw',
+      }).sideChat
+      const callsBeforeSideChat = loadEditorState.mock.calls.length
+      const loadedSideChat = await workspace.loadSettings({ sessionId: sideChat.id })
+      expect(loadedSideChat.ok).toBe(true)
+      if (!loadedSideChat.ok) throw new Error(loadedSideChat.error.message)
+      expect(loadedSideChat.value.session.id).toBe(sideChat.id)
+      expect(loadedSideChat.value.session.parentSessionId).toBe(created.session.id)
+      expect(loadEditorState.mock.calls.length).toBe(callsBeforeSideChat)
     } finally {
       db.close()
     }

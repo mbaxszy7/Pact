@@ -221,7 +221,9 @@ describe('Selected Session synchronization', () => {
     phase = 'fail'
     const before = f.get.mock.calls.length
     hook.rerender({ visible: true })
-    await waitFor(() => expect(hook.result.current.history.readError).toBe('Read unavailable'))
+    await waitFor(() =>
+      expect(hook.result.current.history.readError).toBe('Reading messages timed out. Try again.'),
+    )
     expect(
       f.get.mock.calls
         .slice(before)

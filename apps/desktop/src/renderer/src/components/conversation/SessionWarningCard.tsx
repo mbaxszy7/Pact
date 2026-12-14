@@ -160,13 +160,14 @@ export function SessionWarningCard({
                   <span
                     className="min-w-0 flex-1 truncate text-tertiary"
                     title={
-                      stopTarget ? t('conversation.background.strip_hint') : reasonText || undefined
+                      reasonText ||
+                      (stopTarget ? t('conversation.background.strip_hint') : undefined)
                     }
                   >
-                    {stopTarget
-                      ? `· ${t('conversation.background.strip_hint')}`
-                      : reasonText
-                        ? `· ${reasonText}`
+                    {reasonText
+                      ? `· ${reasonText}`
+                      : stopTarget
+                        ? `· ${t('conversation.background.strip_hint')}`
                         : null}
                   </span>
                 ) : null}

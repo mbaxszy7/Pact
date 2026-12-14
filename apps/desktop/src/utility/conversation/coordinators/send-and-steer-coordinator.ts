@@ -1919,23 +1919,24 @@ export class SendAndSteerCoordinator {
             'The native binding changed during message preparation.',
           )
       }
-      const liveBackgroundHandoffStillValid = Boolean(
-        options.allowLiveBackgroundHandoff &&
-        adapter?.canAcceptTurnWithLiveBackground?.({
-          sessionId: input.sessionId,
-          roleId: roleConfig.roleId,
-          cwd: context.value.projectDirectory,
-          nativeSessionId: nativeContext?.nativeSessionId,
-          model: roleConfig.model ?? undefined,
-          effort: roleConfig.effort ?? undefined,
-          permissionMode: context.value.session.parentSessionId ? 'ask' : roleConfig.permissionMode,
-          speed: roleConfig.speed,
-        }),
-      )
-      if (
-        !liveBackgroundHandoffStillValid &&
-        this.core.gate.hasBlockingBackgroundWork(input.sessionId)
-      )
+      const expectedBackgroundHandoff = options.allowLiveBackgroundHandoff
+        ? this.core.gate.resolveLiveBackgroundHandoff({
+            sessionId: input.sessionId,
+            targetAgentId: agentId,
+            targetRoleId: roleConfig.roleId,
+            cwd: context.value.projectDirectory,
+            nativeSessionId: nativeContext?.nativeSessionId,
+            model: roleConfig.model ?? undefined,
+            effort: roleConfig.effort ?? undefined,
+            permissionMode:
+              context.value.session.parentSessionId && turnWriteAccess === 'read_only'
+                ? 'ask'
+                : roleConfig.permissionMode,
+            speed: roleConfig.speed,
+            adapter,
+          })
+        : undefined
+      if (!expectedBackgroundHandoff && this.core.gate.hasBlockingBackgroundWork(input.sessionId))
         throw new RunOperationConflictError(BACKGROUND_INPUT_REASON)
       if (options.originSideChat) {
         const gateFailure = this.core.sideChats.checkSideChatSyncGateFailure(
@@ -2212,6 +2213,7 @@ export class SendAndSteerCoordinator {
             context.value.executablePaths,
             handoffFirstSlot,
             adapter,
+            expectedBackgroundHandoff,
           )
           handoffFirstSlot = undefined
         }

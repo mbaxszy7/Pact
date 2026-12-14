@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 /* oxlint-disable typescript/no-unsafe-type-assertion -- The fake process is a deliberately minimal protocol boundary stub. */
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -89,7 +89,13 @@ import {
 } from './codex-agent-adapter.js'
 import { CODEX_MAX_FRAME_BYTES } from './codex-app-server-connection.js'
 import { codexProcessEnvironment } from './codex-process-environment.js'
-import { cleanTitle } from './codex/types'
+import { resetCodexFeatureProbeCacheForTests } from './codex/connection-and-settings'
+import {
+  CODEX_FEATURE_PROBE_EXIT_MS,
+  CODEX_FEATURE_PROBE_RETRY_DELAY_MS,
+  CODEX_FEATURE_PROBE_TIMEOUT_MS,
+  cleanTitle,
+} from './codex/types'
 import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
 import { planRevisionFixture } from './plan-revision-fixture.test-support.js'
@@ -1418,26 +1424,203 @@ describe('Codex native launch capabilities', () => {
     }
   })
 
-  it('bounds the discovery deadline and closes only its zero-input probe', async () => {
+  it('bounds the discovery deadline, retries once on confirmed exit, and closes only its zero-input probes', async () => {
     vi.useFakeTimers()
-    const probe = featureProcess()
-    nativeLaunch.spawn.mockImplementationOnce(() => probe)
+    const probe1 = featureProcess()
+    const probe2 = featureProcess()
+    nativeLaunch.spawn.mockImplementationOnce(() => probe1).mockImplementationOnce(() => probe2)
     const adapter = new CodexAgentAdapter('/owned/codex')
     const outcome = collectRun(adapter).catch((error: unknown) => error)
     try {
-      await vi.advanceTimersByTimeAsync(2_000)
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      expect(probe1.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_RETRY_DELAY_MS + CODEX_FEATURE_PROBE_TIMEOUT_MS,
+      )
       expect(await outcome).toMatchObject({
-        kind: 'runtime_incompatible',
+        kind: 'transient_transport',
+        retryable: true,
         message: expect.stringContaining('deadline'),
       })
-      expect(probe.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
-      expect(nativeLaunch.spawn).toHaveBeenCalledOnce()
-      expect(probe.stdout.listenerCount('data')).toBe(0)
-      expect(probe.stderr.listenerCount('data')).toBe(0)
-      expect(probe.listenerCount('close')).toBe(0)
+      expect(probe2.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(2)
+      expect(probe1.stdout.listenerCount('data')).toBe(0)
+      expect(probe2.stdout.listenerCount('data')).toBe(0)
+      expect(probe2.listenerCount('close')).toBe(0)
       expect(vi.getTimerCount()).toBe(0)
     } finally {
       await adapter.dispose()
+    }
+  })
+
+  it('recovers automatically when the second capability discovery attempt succeeds after a deadline timeout', async () => {
+    vi.useFakeTimers()
+    const slowProbe = featureProcess()
+    nativeLaunch.spawn
+      .mockImplementationOnce(() => slowProbe)
+      .mockImplementationOnce(() =>
+        featureProcess('code_mode_host stable true\ncode_mode_interrupt under development false\n'),
+      )
+      .mockImplementationOnce(() => completedCapabilityActor())
+    const adapter = new CodexAgentAdapter('/owned/codex')
+    const runPromise = collectRun(adapter)
+    try {
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_RETRY_DELAY_MS)
+      vi.useRealTimers()
+      await runPromise
+      expect(slowProbe.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(3)
+      expect(nativeLaunch.spawn.mock.calls.map((call) => call[1])).toEqual([
+        ['features', 'list'],
+        ['features', 'list'],
+        ['--enable', 'code_mode_interrupt', 'app-server'],
+      ])
+    } finally {
+      vi.useRealTimers()
+      await adapter.dispose()
+    }
+  })
+
+  it('shares in-flight discovery across concurrent adapters and caches by executable fingerprint', async () => {
+    resetCodexFeatureProbeCacheForTests()
+    const dir = await mkdtemp(join(tmpdir(), 'pact-codex-probe-'))
+    const fakeBin = join(dir, 'codex-bin')
+    await writeFile(fakeBin, '#!/bin/sh\n')
+    const sharedProbe = featureProcess()
+    nativeLaunch.spawn
+      .mockImplementationOnce(() => sharedProbe)
+      .mockImplementationOnce(() => completedCapabilityActor())
+      .mockImplementationOnce(() => completedCapabilityActor())
+      .mockImplementationOnce(() => completedCapabilityActor())
+    const adapterA = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    const adapterB = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    const adapterC = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    try {
+      const runA = collectRun(adapterA)
+      const runB = collectRun(adapterB)
+      await vi.waitFor(() => expect(nativeLaunch.spawn).toHaveBeenCalledTimes(1))
+      sharedProbe.stdout.write(
+        'code_mode_host stable true\ncode_mode_interrupt under development false\n',
+      )
+      Object.assign(sharedProbe, { exitCode: 0 })
+      sharedProbe.emit('exit', 0, null)
+      sharedProbe.emit('close', 0, null)
+      await Promise.all([runA, runB])
+      // Third adapter hits the process-scoped cache without spawning `features list` again.
+      await collectRun(adapterC)
+      const featureSpawns = nativeLaunch.spawn.mock.calls.filter(
+        (call) => Array.isArray(call[1]) && call[1][0] === 'features',
+      )
+      expect(featureSpawns).toHaveLength(1)
+
+      // Modifying the executable invalidates the fingerprint cache.
+      await writeFile(fakeBin, '#!/bin/sh\n# upgraded binary\n')
+      nativeLaunch.spawn
+        .mockImplementationOnce(() =>
+          featureProcess(
+            'code_mode_host stable true\ncode_mode_interrupt under development false\n',
+          ),
+        )
+        .mockImplementationOnce(() => completedCapabilityActor())
+      const adapterD = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+      try {
+        await collectRun(adapterD)
+        const featureSpawnsAfterUpgrade = nativeLaunch.spawn.mock.calls.filter(
+          (call) => Array.isArray(call[1]) && call[1][0] === 'features',
+        )
+        expect(featureSpawnsAfterUpgrade).toHaveLength(2)
+      } finally {
+        await adapterD.dispose()
+      }
+    } finally {
+      await Promise.all([adapterA.dispose(), adapterB.dispose(), adapterC.dispose()])
+      resetCodexFeatureProbeCacheForTests()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('retains the shared probe key until physical close across adapters and honours caller AbortSignal during retry backoff', async () => {
+    vi.useFakeTimers()
+    resetCodexFeatureProbeCacheForTests()
+    const dir = await mkdtemp(join(tmpdir(), 'pact-codex-owner-barrier-'))
+    const fakeBin = join(dir, 'codex-bin')
+    await writeFile(fakeBin, '#!/bin/sh\n')
+    const hungProbe = featureProcess()
+    Object.assign(hungProbe, { kill: vi.fn<() => boolean>(() => false) })
+    nativeLaunch.spawn.mockImplementationOnce(() => hungProbe)
+    const adapterA = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+    const adapterB = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+    try {
+      // 1. Adapter A times out and fails exit confirmation -> shared key stays pinned across adapters.
+      const runA = collectRun(adapterA).catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_TIMEOUT_MS + CODEX_FEATURE_PROBE_EXIT_MS,
+      )
+      expect(await runA).toMatchObject({ kind: 'runtime_incompatible' })
+      // Adapter B with the exact same stat-fingerprinted key MUST NOT spawn a second physical probe.
+      await expect(collectRun(adapterB)).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('process exit'),
+      })
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(1)
+
+      // 2. Late physical close releases the key -> subsequent probes recover cleanly.
+      hungProbe.emit('close', 0, null)
+      await vi.advanceTimersByTimeAsync(0)
+      await adapterA.dispose()
+
+      // 3. Caller AbortSignal during 250ms retry backoff cancels cleanly without spawning Attempt 2 or app-server.
+      const slowAttempt1 = featureProcess()
+      nativeLaunch.spawn.mockImplementationOnce(() => slowAttempt1)
+      const controller = new AbortController()
+      const abortedRun = collectRun(adapterB, {}, controller.signal).catch(
+        (error: unknown) => error,
+      )
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      expect(slowAttempt1.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      slowAttempt1.emit('close', null, 'SIGKILL')
+      await vi.advanceTimersByTimeAsync(0)
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_RETRY_DELAY_MS + 100)
+      expect(await abortedRun).toMatchObject({ kind: 'user_stopped' })
+      // Still only 2 spawns total (hungProbe + slowAttempt1); Attempt 2 and app-server were never launched.
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(2)
+
+      // 4. Adapter B joins during the 1s closing window of Adapter A's last-waiter cancel while
+      // the child hangs (never closes) -> Adapter B and dispose() both settle boundedly (no hang),
+      // and the key stays pinned until late physical close fires.
+      const stuckClosingProbe = featureProcess()
+      Object.assign(stuckClosingProbe, { kill: vi.fn<() => boolean>(() => false) })
+      nativeLaunch.spawn.mockImplementationOnce(() => stuckClosingProbe)
+      const adapterC = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+      const adapterD = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+      try {
+        const cancelC = new AbortController()
+        const runC = collectRun(adapterC, {}, cancelC.signal).catch((error: unknown) => error)
+        await vi.advanceTimersByTimeAsync(0)
+        cancelC.abort() // enters closing (1s exit confirmation window)
+        await vi.advanceTimersByTimeAsync(0)
+        const runD = collectRun(adapterD).catch((error: unknown) => error)
+        await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_EXIT_MS)
+        expect(await runC).toMatchObject({ kind: 'user_stopped' })
+        expect(await runD).toMatchObject({
+          kind: 'runtime_incompatible',
+          message: expect.stringContaining('process exit'),
+        })
+        // Adapter D dispose must not hang even while stuckClosingProbe has not closed.
+        await adapterD.dispose()
+        expect(nativeLaunch.spawn).toHaveBeenCalledTimes(3)
+      } finally {
+        stuckClosingProbe.emit('close', 0, null)
+        await vi.advanceTimersByTimeAsync(0)
+        await adapterC.dispose()
+      }
+    } finally {
+      hungProbe.emit('close', 0, null)
+      await Promise.all([adapterA.dispose().catch(() => undefined), adapterB.dispose()])
+      resetCodexFeatureProbeCacheForTests()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
@@ -1476,7 +1659,9 @@ describe('Codex native launch capabilities', () => {
     const adapter = new CodexAgentAdapter('/owned/codex')
     const outcome = collectRun(adapter).catch((error: unknown) => error)
     try {
-      await vi.advanceTimersByTimeAsync(3_000)
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_TIMEOUT_MS + CODEX_FEATURE_PROBE_EXIT_MS,
+      )
       expect(await outcome).toMatchObject({
         kind: 'runtime_incompatible',
         message: expect.stringContaining('process exit'),

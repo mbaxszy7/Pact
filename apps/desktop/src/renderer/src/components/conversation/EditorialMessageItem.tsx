@@ -6,7 +6,6 @@ import {
   Copy,
   CornerDownRight,
   CornerUpLeft,
-  Info,
   LoaderCircle,
   RefreshCw,
   Sparkles,
@@ -15,7 +14,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { memo, useId, useState } from 'react'
+import { memo, useState } from 'react'
 
 import type {
   AgentActivity,
@@ -728,14 +727,6 @@ export function EditorialMessageItem({
                   {t('conversation.context_mode.fresh_view_badge')}
                 </span>
               ) : null}
-              {placeholderRun.contextMode !== 'clean_brief' &&
-              placeholderRun.handoffMessageCount &&
-              placeholderRun.rolePersistence !== 'ephemeral_cold' ? (
-                <ContextReceipt
-                  count={placeholderRun.handoffMessageCount}
-                  accepted={Boolean(placeholderRun.nativeTurnId)}
-                />
-              ) : null}
             </div>
             <RunWorkLog
               runId={placeholderRun.id}
@@ -1344,15 +1335,6 @@ export function EditorialMessageItem({
                     {t('conversation.context_mode.fresh_view_badge')}
                   </span>
                 ) : null}
-                {ownsRunActivity &&
-                !isCleanBriefMessage &&
-                messageRun?.handoffMessageCount &&
-                messageRun.rolePersistence !== 'ephemeral_cold' ? (
-                  <ContextReceipt
-                    count={messageRun.handoffMessageCount}
-                    accepted={Boolean(messageRun.nativeTurnId)}
-                  />
-                ) : null}
               </div>
             )}
 
@@ -1768,26 +1750,6 @@ function EditorialChangeGroup({
         </div>
       ) : null}
     </div>
-  )
-}
-
-function ContextReceipt({
-  count,
-  accepted,
-}: {
-  count: number
-  accepted: boolean
-}): React.JSX.Element {
-  const { t } = useI18n()
-  return (
-    <span className="text-caption text-tertiary">
-      <span aria-hidden="true">· </span>
-      <span>
-        {accepted
-          ? t('conversation.context_receipt.included', { count })
-          : t('conversation.context_receipt.prepared', { count })}
-      </span>
-    </span>
   )
 }
 
@@ -2222,42 +2184,12 @@ function DelegatedExpertRow({
 
 function RunConfiguration({ run }: { run: AgentRun }): React.JSX.Element | null {
   const { t } = useI18n()
-  const tooltipId = useId()
-  const speed = run.observedSpeed
-    ? run.observedSpeed === 'fast'
-      ? t('conversation.speed.fast')
-      : t('conversation.speed.standard_speed')
-    : run.speedDetail
-      ? t('conversation.speed.native_speed')
-      : run.speed === 'fast'
-        ? t('conversation.speed.fast_requested')
-        : run.speed === 'standard'
-          ? t('conversation.speed.standard_requested')
-          : undefined
+  const speed = run.observedSpeed === 'fast' ? t('conversation.speed.fast') : undefined
   const details = [run.model, run.effort, speed].filter((value): value is string => Boolean(value))
   if (!details.length) return null
   return (
-    <span className="relative inline-flex min-w-0 items-center gap-1 font-normal text-tertiary">
+    <span className="inline-flex min-w-0 items-center font-normal text-tertiary">
       <span className="truncate">{details.join(' · ')}</span>
-      {run.speedDetail ? (
-        <>
-          <button
-            type="button"
-            aria-label={t('conversation.speed.info_aria')}
-            aria-describedby={tooltipId}
-            className="peer grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            <Info aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-          </button>
-          <span
-            id={tooltipId}
-            role="tooltip"
-            className="pointer-events-none invisible absolute left-0 top-[calc(100%+0.25rem)] z-30 w-80 max-w-[calc(100vw-2rem)] whitespace-normal break-words rounded-control border border-border bg-surface-raised px-3 py-2 text-left text-caption font-normal leading-relaxed text-primary opacity-0 shadow-popover transition-opacity duration-150 peer-hover:visible peer-hover:opacity-100 peer-focus-visible:visible peer-focus-visible:opacity-100"
-          >
-            {run.speedDetail}
-          </span>
-        </>
-      ) : null}
     </span>
   )
 }

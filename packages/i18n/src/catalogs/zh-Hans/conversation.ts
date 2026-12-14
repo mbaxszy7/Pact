@@ -136,12 +136,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '本轮变更超出 1 GiB 快照上限，已跳过文件变更记录。可继续对话，但本轮修改无法在 Pact 内撤销。',
   'conversation.run.recording.slots_busy_unavailable':
     '当前文件变更记录槽位已满，暂无法记录本轮变更。可继续对话，但本轮修改无法在 Pact 内撤销。',
-  'conversation.context_receipt.included': {
-    other: '已附带 {count} 条较早消息',
-  },
-  'conversation.context_receipt.prepared': {
-    other: '已准备 {count} 条较早消息',
-  },
   'conversation.context_mode.clean_on': '不带前文',
   'conversation.context_mode.clean_off': '带前文',
   'conversation.context_mode.clean_on_note': '仅发本条消息，不把前面聊偏的记录灌给 @{role}',
@@ -157,6 +151,14 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.fanout.running_title': '并行核查进行中（已完成 {done}/{total}）',
   'conversation.fanout.running_queued_meta': '· {running} 运行中 · {queued} 排队中',
   'conversation.fanout.done_title': '并行核查已完成（{total} 位专家）',
+  'conversation.fanout.failed_title': '并行核查未完成（{total} 位专家）',
+  'conversation.fanout.stopped_title': '并行核查已停止（{total} 位专家）',
+  'conversation.fanout.finished_title': '并行核查已结束（{summary}）',
+  'conversation.fanout.summary_done': '{count} 完成',
+  'conversation.fanout.summary_failed': '{count} 未完成',
+  'conversation.fanout.summary_partial': '{count} 部分完成',
+  'conversation.fanout.summary_blocked': '{count} 受阻',
+  'conversation.fanout.summary_stopped': '{count} 已停止',
   'conversation.fanout.collapse': '收起',
   'conversation.fanout.expand': '展开明细',
   'conversation.fanout.status.running': '运行中',
@@ -297,11 +299,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.handoff.copy': '复制交接消息',
   'conversation.handoff.from': '· 来自 {label}',
   'conversation.speed.fast': '快速',
-  'conversation.speed.standard_speed': '标准速度',
-  'conversation.speed.native_speed': '原生速度',
-  'conversation.speed.fast_requested': '已请求快速模式',
-  'conversation.speed.standard_requested': '已请求标准速度',
-  'conversation.speed.info_aria': '速度说明',
 
   // AgentActivityList & LargeBodyPreview
   'conversation.activity.aria': 'Agent 活动记录',
@@ -1318,6 +1315,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.notice.dismiss_aria': '关闭提示',
   'conversation.system.context_carryover': '原会话已失效，已自动携带前文上下文继续',
   'conversation.background.strip_hint': '完成后会自动汇总结果，你现在仍可直接发消息',
+  'conversation.background.strip_hint_queued': '完成后会自动汇总结果，新消息将在结束后发出',
   'conversation.background.stop_button': '停止后台',
   'conversation.composer.send_again': '再次发送',
   'conversation.queue.paused_background_unconfirmed':
@@ -1331,4 +1329,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.activity.background_task.completed': '后台任务已完成',
   'conversation.activity.background_task.failed': '后台任务失败',
   'conversation.activity.background_task.stopped': '后台任务已停止',
+  'conversation.error.read_timeout': '读取消息超时，请重试。',
+  'conversation.error.subscribe_failed': '无法订阅会话更新，请重试。',
+  'conversation.error.load_failed': '无法加载对话消息，请重试。',
 }

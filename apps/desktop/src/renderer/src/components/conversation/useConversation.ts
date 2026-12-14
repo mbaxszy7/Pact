@@ -16,7 +16,9 @@ import type {
   SkillSelection,
 } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { conversationQueryKeys } from '../../query-client'
+import { formatLocalizedError } from '../../rpc-result'
 import { acceptSessionCatalogChange, patchCatalogSession } from '../workspace/session-catalog-cache'
 import { ComposerResidencyStore } from './composer-residency-store'
 import {
@@ -72,8 +74,11 @@ export function useConversation(
     onCatalogSessionPatch?: ((session: ConversationPatch['session']) => void) | undefined
     onCatalogSessionRead?: ((change: SessionCatalogChange) => void) | undefined
     projectionActive?: boolean | undefined
+    maxWarmWindows?: number | undefined
+    warmCacheScopeKey?: string | undefined
   },
 ): ConversationFlow {
+  const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
   const disableAutoInterest = Boolean(hookOptions?.disableAutoInterest)
   const isProjectionActive = Boolean(visible || hookOptions?.projectionActive)
@@ -126,6 +131,7 @@ export function useConversation(
         sessionId,
         visible,
         projectionActive: isProjectionActive,
+        maxWarmWindows: hookOptions?.maxWarmWindows,
         ...buildProjectionCallbacks(),
       }),
   )
@@ -187,11 +193,24 @@ export function useConversation(
     }
   }, [composerStore, projection])
 
+  const prevWarmCacheScopeKeyRef = useRef(hookOptions?.warmCacheScopeKey)
   useLayoutEffect(() => {
+    const scopeChanged = prevWarmCacheScopeKeyRef.current !== hookOptions?.warmCacheScopeKey
+    if (scopeChanged) {
+      prevWarmCacheScopeKeyRef.current = hookOptions?.warmCacheScopeKey
+      projection.evictWarmWindows()
+    }
     composerStore.setActiveSession(sessionId)
-    projection.selectSession(sessionId)
+    projection.selectSession(sessionId, scopeChanged ? { preserveOutgoing: false } : undefined)
     projection.setVisibility(visible, isProjectionActive)
-  }, [composerStore, isProjectionActive, projection, sessionId, visible])
+  }, [
+    composerStore,
+    hookOptions?.warmCacheScopeKey,
+    isProjectionActive,
+    projection,
+    sessionId,
+    visible,
+  ])
 
   const composerSnapshot = useSyncExternalStore(
     composerStore.subscribe,
@@ -325,6 +344,15 @@ export function useConversation(
       composerStore.removeComposerTerminalAttachment(targetSessionId ?? sessionId, terminalId),
     [composerStore, sessionId],
   )
+  const evictWarmWindows = useCallback(
+    (scope?: {
+      readonly sessionId?: string | undefined
+      readonly projectId?: string | undefined
+    }): void => {
+      projection.evictWarmWindows(scope)
+    },
+    [projection],
+  )
   const seedComposerDraft = useCallback(
     (
       targetSessionId: string,
@@ -369,7 +397,9 @@ export function useConversation(
   const retryDrafts = useCallback((): void => projection.retryDrafts(), [projection])
   const retryComments = useCallback((): void => projection.retryComments(), [projection])
   const cachePatch = useCallback(
-    (patch: ConversationPatch): void => projection.cachePatch(patch),
+    (patch: ConversationPatch): void => {
+      void projection.cachePatch(patch)
+    },
     [projection],
   )
   const loadOlder = useCallback((): Promise<void> => projection.loadOlder(), [projection])
@@ -435,6 +465,7 @@ export function useConversation(
     setComposerMention,
     composerRevision: composerDraft?.revision ?? 0,
     seedComposerDraft,
+    evictWarmWindows,
     clearSubmittedComposerDraft,
     syncToMain,
     loading: Boolean(
@@ -477,7 +508,16 @@ export function useConversation(
       discardReturnedInput,
       protectReading,
       readingPositionLost: Boolean(visibleWindow && projectionSnapshot.readingPositionLost),
-      readError: query.error?.message,
+      readError: query.error
+        ? formatLocalizedError(query.error, tKey, t('conversation.error.load_failed'), {
+            codeFallbacks: {
+              TIMEOUT: t('conversation.error.read_timeout'),
+              INTERNAL: t('conversation.error.load_failed'),
+            },
+          })
+        : undefined,
+      warmRefreshPending: Boolean(visibleWindow && projectionSnapshot.warmRefreshPending),
+      warmUnverified: Boolean(visibleWindow && projectionSnapshot.warmUnverified),
       retryRead: () => {
         if (sessionId && projection.isProjectionActive()) {
           void refetchConversation({ cancelRefetch: false })
