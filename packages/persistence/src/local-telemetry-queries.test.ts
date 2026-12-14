@@ -6,7 +6,13 @@ import { describe, expect, it } from 'vitest'
 import { LOCAL_TELEMETRY_MAX_RECENT_RUNS } from '@pact/contracts'
 
 import { PactDatabase, readLocalTelemetrySessionState } from './index.js'
-import { agentRuns, projects, roleDelegations, sessions } from './schema/index.js'
+import {
+  agentRuns,
+  nativeAgentContexts,
+  projects,
+  roleDelegations,
+  sessions,
+} from './schema/index.js'
 
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url))
 
@@ -209,6 +215,165 @@ describe('readLocalTelemetrySessionState', () => {
       expect(nullSession.session).toBeNull()
       expect(nullSession.activeRunsCount).toBe(1)
       expect(nullSession.recentRuns).toEqual([])
+      expect(nullSession.unsettledRuns).toEqual([])
+      expect(nullSession.nativeBindings).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('retains older unsettled runs outside recentRuns and projects nativeBindings without leaking prose or nativeSessionId', async () => {
+    const db = await PactDatabase.open({
+      filePath: ':memory:',
+      migrationsFolder,
+    })
+
+    try {
+      const baseTime = Date.parse('2026-12-14T06:30:00.000Z')
+      const projectId = randomUUID()
+      const sessionId = randomUUID()
+      const secretMarker = 'SECRET_NATIVE_SESSION_OR_RECOVERY_PROSE_987654'
+
+      db.drizzle
+        .insert(projects)
+        .values({
+          id: projectId,
+          name: 'Telemetry Project',
+          directoryPath: '/tmp/telemetry-project',
+          kind: 'git',
+          createdAt: new Date(baseTime).toISOString(),
+        })
+        .run()
+
+      db.drizzle
+        .insert(sessions)
+        .values({
+          id: sessionId,
+          projectId,
+          title: 'Long Session',
+          status: 'idle',
+          settingsRevision: 1,
+          createdAt: new Date(baseTime).toISOString(),
+          updatedAt: new Date(baseTime).toISOString(),
+        })
+        .run()
+
+      const historicalUnknownId = randomUUID()
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: historicalUnknownId,
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'claude',
+          roleId: 'lead',
+          rolePersistence: 'persistent',
+          turnWriteAccess: 'write',
+          status: 'interrupted',
+          attemptCount: 1,
+          settingsRevision: 1,
+          dispatchPhase: 'accepted',
+          nativeOutcome: null,
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'pact_restarted',
+          bindingGeneration: 2,
+          controlDisposition: 'retained',
+          createdAt: new Date(baseTime).toISOString(),
+          updatedAt: new Date(baseTime + 1_000).toISOString(),
+        })
+        .run()
+
+      let latestSettledId = ''
+      for (let i = 1; i <= LOCAL_TELEMETRY_MAX_RECENT_RUNS + 5; i += 1) {
+        const runId = randomUUID()
+        latestSettledId = runId
+        const stamp = new Date(baseTime + i * 60_000).toISOString()
+        db.drizzle
+          .insert(agentRuns)
+          .values({
+            id: runId,
+            sessionId,
+            userMessageId: randomUUID(),
+            agentId: 'claude',
+            roleId: 'lead',
+            rolePersistence: 'persistent',
+            turnWriteAccess: 'write',
+            status: 'completed',
+            attemptCount: 1,
+            settingsRevision: 1,
+            dispatchPhase: 'ended',
+            nativeOutcome: 'completed',
+            nativeEffectsState: 'settled',
+            nativeEffectsReason: 'native_observation_released',
+            bindingGeneration: 2,
+            controlDisposition: 'retained',
+            createdAt: stamp,
+            updatedAt: stamp,
+          })
+          .run()
+      }
+
+      db.drizzle
+        .insert(nativeAgentContexts)
+        .values({
+          sessionId,
+          roleId: 'lead',
+          agentId: 'claude',
+          nativeSessionId: `native-secret-${secretMarker}`,
+          bindingGeneration: 2,
+          continuationState: 'ready',
+          state: 'active',
+          recoveryReason: `Private recovery reason ${secretMarker}`,
+          recoveryFailureMessage: `Private failure detail ${secretMarker}`,
+          lastRunId: latestSettledId,
+          rebuildMessageCount: 24,
+          updatedAt: new Date(baseTime + 30 * 60_000).toISOString(),
+        })
+        .run()
+
+      const snapshot = readLocalTelemetrySessionState(db.drizzle, sessionId)
+      expect(snapshot.recentRuns).toHaveLength(LOCAL_TELEMETRY_MAX_RECENT_RUNS)
+      expect(snapshot.recentRuns.some((run) => run.id === historicalUnknownId)).toBe(false)
+      expect(snapshot.unsettledRuns).toEqual([
+        expect.objectContaining({
+          id: historicalUnknownId,
+          rolePersistence: 'persistent',
+          bindingGeneration: 2,
+          controlDisposition: 'retained',
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'pact_restarted',
+        }),
+      ])
+      expect(snapshot.nativeBindings).toEqual([
+        expect.objectContaining({
+          roleId: 'lead',
+          agentId: 'claude',
+          hasNativeSession: true,
+          bindingGeneration: 2,
+          state: 'active',
+          continuationState: 'ready',
+          lastRunId: latestSettledId,
+          rebuildMessageCount: 24,
+        }),
+      ])
+
+      const serialized = JSON.stringify(snapshot)
+      expect(serialized).not.toContain(secretMarker)
+
+      const unsettledPlan = db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+        WHERE ${agentRuns.sessionId} = ${sessionId}
+          AND ${agentRuns.forkSourceRunId} IS NULL
+          AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+            OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+            OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        LIMIT ${LOCAL_TELEMETRY_MAX_RECENT_RUNS}
+      `)
+      const unsettledPlanText = unsettledPlan.map((row) => row.detail).join('\n')
+      expect(unsettledPlanText).toContain('agent_runs_native_quit_unsettled_idx')
+      expect(unsettledPlanText).not.toMatch(/\bSCAN agent_runs\b/u)
+      expect(unsettledPlanText).not.toContain('TEMP B-TREE')
     } finally {
       db.close()
     }

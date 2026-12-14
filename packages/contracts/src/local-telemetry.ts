@@ -18,6 +18,7 @@ export const LOCAL_TELEMETRY_MAX_IMAGE_BASE64_CHARS =
 export const LOCAL_TELEMETRY_MAX_NOTE_CHARS = 4_000
 export const LOCAL_TELEMETRY_MAX_RECENT_RUNS = 20
 export const LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS = 32
+export const LOCAL_TELEMETRY_MAX_NATIVE_BINDINGS = 16
 export const LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS = 3_000
 
 export const localTelemetryCategorySchema = z.enum([
@@ -104,6 +105,13 @@ export const LOCAL_TELEMETRY_CANONICAL_REASON_CODES = [
   'native_turn_not_started',
   'native_observation_released',
   'pact_restarted',
+  'background_check_unconfirmed',
+  'stopped_before_native_dispatch',
+  'observer_ended_without_settlement',
+  'native_capacity_not_started',
+  'rejected_before_native_dispatch',
+  'failed_before_native_dispatch',
+  'lost_transport',
   'user_declined',
   USER_SKIPPED_QUEUED_REASON,
   'write_role_forbidden_in_plan',
@@ -213,6 +221,7 @@ export const localTelemetryRunMetadataSchema = z.strictObject({
   roleId: z.string().max(128),
   roleSlug: z.string().max(128).nullable(),
   roleCapability: z.enum(['read_only', 'write']).nullable(),
+  rolePersistence: z.enum(['persistent', 'ephemeral_cold']),
   turnWriteAccess: z.enum(['read_only', 'write']),
   contextMode: z.enum(['clean_brief', 'incremental_handoff']).nullable(),
   delegationId: z.string().uuid().nullable(),
@@ -226,6 +235,8 @@ export const localTelemetryRunMetadataSchema = z.strictObject({
   nativeOutcome: z.enum(['completed', 'failed', 'interrupted']).nullable(),
   nativeEffectsState: z.enum(['not_dispatched', 'pending', 'settled', 'unknown']),
   nativeEffectsReason: localTelemetryReasonCodeSchema.nullable(),
+  bindingGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  controlDisposition: z.enum(['retained', 'abandoned']),
   failureKind: localTelemetryReasonCodeSchema.nullable(),
   durationMs: boundedCount.nullable(),
   inputTokens: boundedCount.nullable(),
@@ -297,12 +308,48 @@ export const localTelemetrySessionSummarySchema = z.strictObject({
 })
 export type LocalTelemetrySessionSummary = z.infer<typeof localTelemetrySessionSummarySchema>
 
+export const localTelemetryNativeBindingMetadataSchema = z.strictObject({
+  roleId: z.string().max(128),
+  agentId: z.enum(['claude', 'codex', 'agy']),
+  hasNativeSession: z.boolean(),
+  bindingGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  state: z.enum([
+    'active',
+    'interrupted',
+    'missing',
+    'rebuilding',
+    'unavailable',
+    'uncertain',
+    'superseded',
+  ]),
+  continuationState: z.enum([
+    'ready',
+    'responding',
+    'waiting_user',
+    'checking',
+    'recovery_required',
+    'rebuilding',
+  ]),
+  recoveryAction: z.enum(['retry', 'rebuild', 'none']).nullable(),
+  recoveryFailureKind: localTelemetryReasonCodeSchema.nullable(),
+  lastRunId: z.string().max(128).nullable(),
+  rebuildMessageCount: boundedCount.nullable(),
+  updatedAt: z.string().max(64),
+})
+export type LocalTelemetryNativeBindingMetadata = z.infer<
+  typeof localTelemetryNativeBindingMetadataSchema
+>
+
 export const localTelemetrySessionStateSchema = z.strictObject({
   capturedAt: z.iso.datetime(),
   sessionId: z.string().uuid().nullable(),
   activeRunsCount: boundedCount,
   session: localTelemetrySessionSummarySchema.nullable(),
   recentRuns: z.array(localTelemetryRunMetadataSchema).max(LOCAL_TELEMETRY_MAX_RECENT_RUNS),
+  unsettledRuns: z.array(localTelemetryRunMetadataSchema).max(LOCAL_TELEMETRY_MAX_RECENT_RUNS),
+  nativeBindings: z
+    .array(localTelemetryNativeBindingMetadataSchema)
+    .max(LOCAL_TELEMETRY_MAX_NATIVE_BINDINGS),
   recentDelegations: z
     .array(localTelemetryDelegationMetadataSchema)
     .max(LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS),
