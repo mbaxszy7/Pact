@@ -575,4 +575,162 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(onSkipQueued).toHaveBeenCalledWith('del-10')
     expect(now).toBeTruthy()
   })
+
+  it('distinguishes all_failed, mixed_attention, all_stopped, and all_done settled card outcomes and default expansion', () => {
+    const allFailed: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-f1', roleSlug: 'aide', status: 'failed' }) },
+      { run: makeRun({ id: 'run-f2', roleSlug: 'aide', status: 'failed' }) },
+    ]
+    const failedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-fail" entries={allFailed} />
+      </LocaleProvider>,
+    )
+    const failedCard = failedView.container.querySelector('[data-pact-fanout-card="batch-fail"]')!
+    expect(failedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_failed')
+    expect(failedCard.textContent).toContain('Parallel checks failed (2 specialists)')
+    expect(failedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    )
+    cleanup()
+
+    const mixedAttention: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-m1', roleSlug: 'aide', status: 'completed' }) },
+      { run: makeRun({ id: 'run-m2', roleSlug: 'aide', status: 'failed' }) },
+    ]
+    const mixedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-mixed" entries={mixedAttention} />
+      </LocaleProvider>,
+    )
+    const mixedCard = mixedView.container.querySelector('[data-pact-fanout-card="batch-mixed"]')!
+    expect(mixedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_attention')
+    expect(mixedCard.textContent).toContain('Parallel checks finished (1 done · 1 failed)')
+    expect(mixedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    )
+    cleanup()
+
+    const allStopped: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({
+          id: 'run-s1',
+          roleSlug: 'aide',
+          status: 'interrupted',
+          failureKind: 'user_stopped',
+        }),
+      },
+      {
+        member: {
+          delegationId: 'del-skip',
+          ordinal: 2,
+          roleSlug: 'aide',
+          agentId: 'codex',
+          status: 'declined',
+          goal: 'Skipped check',
+          skipped: true,
+          canSkip: false,
+        },
+      },
+    ]
+    const stoppedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-stopped" entries={allStopped} />
+      </LocaleProvider>,
+    )
+    const stoppedCard = stoppedView.container.querySelector(
+      '[data-pact-fanout-card="batch-stopped"]',
+    )!
+    expect(stoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_stopped')
+    expect(stoppedCard.textContent).toContain('Parallel checks stopped (2 specialists)')
+    expect(stoppedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    )
+    cleanup()
+
+    const allDone: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-d1', roleSlug: 'aide', status: 'completed' }) },
+    ]
+    const doneView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-done" entries={allDone} />
+      </LocaleProvider>,
+    )
+    const doneCard = doneView.container.querySelector('[data-pact-fanout-card="batch-done"]')!
+    expect(doneCard.getAttribute('data-pact-fanout-outcome')).toBe('all_done')
+    expect(doneCard.textContent).toContain('Parallel checks complete (1 specialists)')
+    expect(doneCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    )
+    cleanup()
+
+    // Authoritative delegation/member status takes precedence over a historical completed Run:
+    // - completed clarification Run + cancelled delegation -> Stopped (mixed_stopped when paired with done)
+    // - completed Run + failed delegation -> Failed
+    // - historical Run + approved delegation (post-clarification requeue) -> Queued (still active)
+    const donePlusCancelled: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-ok', roleSlug: 'advisor', status: 'completed' }),
+        member: {
+          delegationId: 'del-ok',
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex',
+          status: 'completed',
+          goal: 'Completed check',
+          specialistRunId: 'run-ok',
+          outcomeKind: 'done',
+          canSkip: false,
+        },
+      },
+      {
+        run: makeRun({ id: 'run-hist-cancelled', roleSlug: 'security', status: 'completed' }),
+        member: {
+          delegationId: 'del-cancelled',
+          ordinal: 2,
+          roleSlug: 'security',
+          agentId: 'claude',
+          status: 'cancelled',
+          goal: 'Cancelled after clarification',
+          canSkip: false,
+        },
+      },
+    ]
+    const mixedStoppedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-mixed-stopped" entries={donePlusCancelled} />
+      </LocaleProvider>,
+    )
+    const mixedStoppedCard = mixedStoppedView.container.querySelector(
+      '[data-pact-fanout-card="batch-mixed-stopped"]',
+    )!
+    expect(mixedStoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
+    expect(mixedStoppedCard.textContent).toContain('Parallel checks finished (1 done · 1 stopped)')
+    cleanup()
+
+    const requeuedWithHistoricalRun: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-hist-approved', roleSlug: 'advisor', status: 'completed' }),
+        member: {
+          delegationId: 'del-approved',
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex',
+          status: 'approved',
+          goal: 'Resuming after clarification answer',
+          canSkip: false,
+        },
+      },
+    ]
+    const requeuedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-requeued" entries={requeuedWithHistoricalRun} />
+      </LocaleProvider>,
+    )
+    const requeuedCard = requeuedView.container.querySelector(
+      '[data-pact-fanout-card="batch-requeued"]',
+    )!
+    expect(requeuedCard.getAttribute('data-pact-fanout-state')).toBe('running')
+    expect(requeuedCard.textContent).toContain('Queued')
+  })
 })

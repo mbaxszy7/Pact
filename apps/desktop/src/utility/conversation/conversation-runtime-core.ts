@@ -2444,6 +2444,10 @@ export class ConversationRuntimeCore {
     delegationId: string,
     roleSlug: string,
     outcome: 'completed' | 'failed',
+    options?: {
+      readonly fanoutBatchId?: string | null | undefined
+      readonly transientStartupFailure?: boolean | undefined
+    },
   ): boolean {
     return observeSessionBreakerDelegationSettlement(
       this,
@@ -2451,6 +2455,7 @@ export class ConversationRuntimeCore {
       delegationId,
       roleSlug,
       outcome,
+      options,
     )
   }
 

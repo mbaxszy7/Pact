@@ -67,7 +67,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     input: AgentNativeForkSourceInput,
     signal: AbortSignal,
   ): Promise<AgentNativeForkBoundary> {
-    const live = await this.runtime.connections.ensureConnection(input.cwd)
+    const live = await this.runtime.connections.ensureConnection(input.cwd, signal)
     await this.runtime.connections.initializeConnection(live, signal)
     return this.withNativeInspectionConnection(
       live,
@@ -210,7 +210,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         reason: 'Codex Fork witness belongs to another source or settings revision.',
       }
     try {
-      const live = await this.runtime.connections.ensureConnection(input.cwd)
+      const live = await this.runtime.connections.ensureConnection(input.cwd, signal)
       await this.runtime.connections.initializeConnection(live, signal)
       const prefix = await this.withNativeInspectionConnection(
         live,
@@ -460,7 +460,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         await input.onCandidate(input.nativeSessionId, freshWitness)
         input = { ...input, witness: freshWitness }
       }
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
+      const connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
       await this.runtime.connections.initializeConnection(connection, signal)
       const effectiveForkPermission = input.readOnly ? 'ask' : input.permissionMode
       const toolConfig = await this.runtime.connections.pactToolConfig(
@@ -799,7 +799,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = undefined
     try {
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
+      const connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
       this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
       await this.runtime.connections.initializeConnection(connection, signal)
       await this.withNativeInspectionConnection(
@@ -877,7 +877,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     clearTimeout(this.runtime.idleTimer)
     this.runtime.idleTimer = undefined
     try {
-      const connection = await this.runtime.connections.ensureConnection(input.cwd)
+      const connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
       this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
       await this.runtime.connections.initializeConnection(connection, signal)
       const response = await connection.request(
@@ -1278,7 +1278,12 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           )
         const owned = this.runtime.processFactory
           ? await this.runtime.connections.injectedProcess(cwd)
-          : await this.runtime.connections.startProcess(cwd, this.runtime.processStorageRoot)
+          : await this.runtime.connections.startProcess(
+              cwd,
+              this.runtime.processStorageRoot,
+              undefined,
+              readSignal,
+            )
         if (owned.child === this.runtime.connectionProcess)
           throw new AgentExecutionError(
             'protocol_error',
@@ -1531,7 +1536,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     signal: AbortSignal,
   ): Promise<import('@pact/contracts').SkillBinding[]> {
     signal.throwIfAborted()
-    const connection = await this.runtime.connections.ensureConnection(cwd)
+    const connection = await this.runtime.connections.ensureConnection(cwd, signal)
     await this.runtime.connections.initializeConnection(connection, signal)
     const reply = await connection.request(
       'skills/list',

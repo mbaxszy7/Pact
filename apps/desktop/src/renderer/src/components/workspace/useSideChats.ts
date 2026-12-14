@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER,
   SIDE_CHAT_LIST_PAGE_BYTES,
@@ -12,6 +14,9 @@ import {
   type SideChatCursor,
   type SideChatSummary,
 } from '@pact/contracts'
+
+import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError } from '../../rpc-result'
 
 const SIDE_CHAT_READ_TIMEOUT_MS = 5_000
 const textEncoder = new TextEncoder()
@@ -144,6 +149,7 @@ function commitSideChatState(
 
 async function readSideChatsWithTimeout(
   input: Parameters<Window['pact']['listSideChats']>[0],
+  i18n: Pick<I18nRuntime, 't' | 'tKey'>,
   onStart?: (underlying: Promise<unknown>) => void,
 ): Promise<ListSideChatsPage> {
   let timer: number | undefined
@@ -152,15 +158,23 @@ async function readSideChatsWithTimeout(
   try {
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = window.setTimeout(() => {
-        reject(new Error('Couldn’t load side chats in time. Try again.'))
+        reject(new Error(i18n.t('side_chats.error.load_timeout')))
       }, SIDE_CHAT_READ_TIMEOUT_MS)
     })
     const result = await Promise.race([ipcPromise, timeout])
     if (!result.ok) {
-      throw new Error(result.error.message || 'Side chats could not be loaded.')
+      throw new Error(
+        formatLocalizedError(result.error, i18n.tKey, i18n.t('side_chats.error.load_failed'), {
+          codeFallbacks: {
+            TIMEOUT: i18n.t('side_chats.error.load_timeout'),
+            INTERNAL: i18n.t('side_chats.error.load_failed'),
+            RUNTIME_UNAVAILABLE: i18n.t('side_chats.error.load_failed'),
+          },
+        }),
+      )
     }
     if (!pageWithinByteLimit(result.value)) {
-      throw new Error('Side chat response exceeded its page byte budget.')
+      throw new Error(i18n.t('side_chats.error.page_budget'))
     }
     return result.value
   } finally {
@@ -181,6 +195,11 @@ export function useActiveSessionInterest(
   ensureSessionInterest: (requestedSessionId?: string) => Promise<boolean>
   error: string | undefined
 } {
+  const { t, tKey } = useI18n()
+  const i18nRef = useRef({ t, tKey })
+  useLayoutEffect(() => {
+    i18nRef.current = { t, tKey }
+  }, [t, tKey])
   const generationRef = useRef(0)
   const publishedRef = useRef<
     { key: string; ids: readonly string[]; resetGeneration: number } | undefined
@@ -274,14 +293,30 @@ export function useActiveSessionInterest(
             return true
           }
           publishedRef.current = undefined
-          setError(result.error.message)
+          const localizedError = formatLocalizedError(
+            result.error,
+            i18nRef.current.tKey,
+            i18nRef.current.t('side_chats.error.subscribe_failed'),
+            {
+              codeFallbacks: {
+                TIMEOUT: i18nRef.current.t('side_chats.error.subscribe_failed'),
+                INTERNAL: i18nRef.current.t('side_chats.error.subscribe_failed'),
+                RUNTIME_UNAVAILABLE: i18nRef.current.t('side_chats.error.subscribe_failed'),
+              },
+            },
+          )
+          setError(localizedError)
           return false
         })
         .catch((caught: unknown) => {
           if (unmountedRef.current || generationRef.current !== generation) return false
           publishedRef.current = undefined
           setError(
-            caught instanceof Error ? caught.message : 'Could not subscribe to active sessions.',
+            formatLocalizedError(
+              caught,
+              i18nRef.current.tKey,
+              i18nRef.current.t('side_chats.error.subscribe_failed'),
+            ),
           )
           return false
         })
@@ -346,6 +381,12 @@ export function useActiveSessionInterest(
         const current = desiredRef.current
         if (!current.visible) return true
         if (requestedSessionId && !current.unique.includes(requestedSessionId)) {
+          if (hop === 0) {
+            // Allow one microtask for layout effects to commit newly selected Side Chat interest.
+            // oxlint-disable-next-line no-await-in-loop -- Bounded single microtask yield on hop 0.
+            await Promise.resolve()
+            continue
+          }
           // A navigated-away or closed side chat must never rewrite the interest set or evict Main.
           return false
         }
@@ -414,6 +455,11 @@ export function useSideChats({
   parentSessionId: string | undefined
   listOpen: boolean
 }) {
+  const { t, tKey } = useI18n()
+  const i18nRef = useRef({ t, tKey })
+  useLayoutEffect(() => {
+    i18nRef.current = { t, tKey }
+  }, [t, tKey])
   const [trackedParent, setTrackedParent] = useState(parentSessionId)
   const [state, setState] = useState<SideChatWindowState>(() =>
     parentSessionId
@@ -494,12 +540,15 @@ export function useSideChats({
 
           try {
             // oxlint-disable-next-line no-await-in-loop -- Bounded single-flight reader with coalesced refresh loop.
-            const page = await readSideChatsWithTimeout({
-              parentSessionId: reqParentId,
-              limit: SIDE_CHAT_LIST_PAGE_ITEMS,
-              ...(reqCursor ? { cursor: reqCursor } : {}),
-              direction: reqMode === 'newer' ? 'newer' : 'older',
-            })
+            const page = await readSideChatsWithTimeout(
+              {
+                parentSessionId: reqParentId,
+                limit: SIDE_CHAT_LIST_PAGE_ITEMS,
+                ...(reqCursor ? { cursor: reqCursor } : {}),
+                direction: reqMode === 'newer' ? 'newer' : 'older',
+              },
+              i18nRef.current,
+            )
 
             let refreshCollected = page.items
             let refreshLastPage = page
@@ -522,12 +571,15 @@ export function useSideChats({
               ) {
                 if (parentRef.current !== reqParentId || generation !== generationRef.current) break
                 // oxlint-disable-next-line no-await-in-loop -- At most two bounded bridge pages to close a refresh gap.
-                const nextBridge = await readSideChatsWithTimeout({
-                  parentSessionId: reqParentId,
-                  limit: SIDE_CHAT_LIST_PAGE_ITEMS,
-                  cursor: refreshLastPage.nextCursor,
-                  direction: 'older',
-                })
+                const nextBridge = await readSideChatsWithTimeout(
+                  {
+                    parentSessionId: reqParentId,
+                    limit: SIDE_CHAT_LIST_PAGE_ITEMS,
+                    cursor: refreshLastPage.nextCursor,
+                    direction: 'older',
+                  },
+                  i18nRef.current,
+                )
                 refreshCollected = mergeOrderedUnique(refreshCollected, nextBridge.items)
                 refreshLastPage = nextBridge
                 overlaps =
@@ -670,7 +722,7 @@ export function useSideChats({
               const message =
                 error instanceof Error
                   ? error.message
-                  : 'Side chats could not be loaded. Try again.'
+                  : i18nRef.current.t('side_chats.error.load_failed')
               const queuedForParent =
                 queuedReadRef.current?.targetParentId === reqParentId
                   ? queuedReadRef.current.mode

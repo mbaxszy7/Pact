@@ -297,6 +297,7 @@ export class LoopCircuitBreaker {
   private policy: LoopCircuitBreakerPolicy
   private readonly runStreaks = new Map<string, RunBreakerStreak>()
   private lastFailedDelegationRole: string | undefined
+  private lastFailedDelegationBatchId: string | undefined
   private consecutiveDelegationFailures = 0
 
   private loopJudgedUntilMs = 0
@@ -396,6 +397,7 @@ export class LoopCircuitBreaker {
     streak.consecutiveErrorCount = 0
     if (runId === undefined) {
       this.lastFailedDelegationRole = undefined
+      this.lastFailedDelegationBatchId = undefined
       this.consecutiveDelegationFailures = 0
       return this.clearActiveAlert(nowMs)
     }
@@ -420,6 +422,7 @@ export class LoopCircuitBreaker {
   onUserPromptOrSteer(nowMs: number): LoopBreakerDecision {
     this.runStreaks.clear()
     this.lastFailedDelegationRole = undefined
+    this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
     this.loopJudgedUntilMs = 0
     this.errorJudgedUntilMs = 0
@@ -430,6 +433,7 @@ export class LoopCircuitBreaker {
   onDistinctProgress(nowMs: number): LoopBreakerDecision {
     this.runStreaks.clear()
     this.lastFailedDelegationRole = undefined
+    this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
     return this.clearActiveAlert(nowMs)
   }
@@ -447,6 +451,7 @@ export class LoopCircuitBreaker {
     }
     this.runStreaks.clear()
     this.lastFailedDelegationRole = undefined
+    this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
     return this.clearActiveAlert(nowMs)
   }
@@ -600,9 +605,21 @@ export class LoopCircuitBreaker {
   onDelegationFailure(input: {
     readonly roleSlug: string
     readonly nowMs: number
+    readonly fanoutBatchId?: string | null | undefined
+    readonly transientStartupFailure?: boolean | undefined
   }): LoopBreakerDecision {
-    const { roleSlug, nowMs } = input
-    if (this.isCompactionExempt(nowMs)) {
+    const { roleSlug, nowMs, fanoutBatchId, transientStartupFailure } = input
+    if (transientStartupFailure || this.isCompactionExempt(nowMs)) {
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    }
+    const normalizedBatchId = fanoutBatchId ?? undefined
+    if (
+      normalizedBatchId &&
+      this.lastFailedDelegationRole === roleSlug &&
+      this.lastFailedDelegationBatchId === normalizedBatchId
+    ) {
+      // Siblings inside the same parallel fan-out batch represent one dispatch attempt,
+      // not repeated retry loops by the Lead agent.
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
     if (this.lastFailedDelegationRole === roleSlug) {
@@ -614,6 +631,7 @@ export class LoopCircuitBreaker {
       this.lastFailedDelegationRole = roleSlug
       this.consecutiveDelegationFailures = 1
     }
+    this.lastFailedDelegationBatchId = normalizedBatchId
     if (nowMs < this.loopJudgedUntilMs || nowMs < this.warningCooldownUntilMs) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
@@ -632,6 +650,7 @@ export class LoopCircuitBreaker {
 
   onDelegationSuccess(input: { readonly nowMs: number }): LoopBreakerDecision {
     this.lastFailedDelegationRole = undefined
+    this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
     if (
       this.status === 'warning' &&

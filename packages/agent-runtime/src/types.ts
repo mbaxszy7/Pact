@@ -456,6 +456,13 @@ export interface RunExecutionHost {
   readonly sessionControl?: RunSessionControlPort | undefined
 }
 
+export interface ExpectedBackgroundHandoff {
+  readonly runId: string
+  readonly executorId: string
+  readonly nativeSessionId: string
+  readonly bindingGeneration: number
+}
+
 export interface AgentRunInput {
   /** Grouped host ports (lifecycle, effects, workflow, interactions, recovery). */
   host?: RunExecutionHost | undefined
@@ -463,6 +470,12 @@ export interface AgentRunInput {
   sessionId: string
   /** True when executing inside a Side Chat (`sessions.parent_session_id IS NOT NULL`). */
   isSideChat?: boolean | undefined
+  /**
+   * Required when this Turn was admitted while live background work was active on the same
+   * persistent executor: native execution must acquire this exact live session (handoff or
+   * confirmed-idle transition) and must never spawn a second concurrent Query for the session.
+   */
+  expectedBackgroundHandoff?: ExpectedBackgroundHandoff | undefined
   /** Frozen Pact role identity for this Run (defaults to `'lead'` when omitted). */
   roleId?: string | undefined
   roleSlug?: string | undefined

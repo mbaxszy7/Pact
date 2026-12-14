@@ -463,4 +463,46 @@ describe('LoopCircuitBreaker', () => {
     }
     expect(autoPauseTriggers).toBe(1)
   })
+
+  it('deduplicates same-fanoutBatchId sibling failures and exempts transientStartupFailure', () => {
+    const breaker = new LoopCircuitBreaker()
+    const t0 = 1_700_000_000_000
+
+    // Transient infrastructure startup failures never trip repeat_delegation_failure.
+    for (let i = 0; i < 4; i += 1) {
+      const d = breaker.onDelegationFailure({
+        roleSlug: 'aide',
+        nowMs: t0 + i * 100,
+        fanoutBatchId: `batch-transient-${i}`,
+        transientStartupFailure: true,
+      })
+      expect(d.state.status).toBe('healthy')
+      expect(d.changed).toBe(false)
+    }
+
+    // Multiple sibling failures inside the same fan-out batch count as only 1 dispatch failure.
+    const first = breaker.onDelegationFailure({
+      roleSlug: 'aide',
+      nowMs: t0 + 1_000,
+      fanoutBatchId: 'batch-1',
+    })
+    expect(first.state.status).toBe('healthy')
+    const secondSameBatch = breaker.onDelegationFailure({
+      roleSlug: 'aide',
+      nowMs: t0 + 1_050,
+      fanoutBatchId: 'batch-1',
+    })
+    expect(secondSameBatch.state.status).toBe('healthy')
+    expect(secondSameBatch.changed).toBe(false)
+
+    // A failure in a subsequent distinct batch escalates cleanly.
+    const secondDistinctBatch = breaker.onDelegationFailure({
+      roleSlug: 'aide',
+      nowMs: t0 + 2_000,
+      fanoutBatchId: 'batch-2',
+    })
+    expect(secondDistinctBatch.state.status).toBe('paused_for_user')
+    expect(secondDistinctBatch.state.reason).toBe('repeat_delegation_failure')
+    expect(secondDistinctBatch.state.repeatCount).toBe(2)
+  })
 })

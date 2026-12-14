@@ -20,7 +20,7 @@ import { LEAD_ROLE_ID } from '@pact/contracts'
 
 import type { ClaudeNativeWorkHandoffState } from './wake-lease'
 
-import { AgentExecutionError } from '../agent-execution-error'
+import { AgentExecutionError, ClaudeHandoffUnavailableError } from '../agent-execution-error'
 import { withDeadline, type ClaudeTurnPolicy } from './permissions-and-settings'
 
 export const CLAUDE_IDLE_SESSION_TTL_MS = 180_000
@@ -279,6 +279,7 @@ export class ClaudeLiveSession {
   cachedEffectiveSettings: RunEffectiveExecutionSettings | undefined
   pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
   owner: ClaudeLiveSessionOwner | undefined
+  lastOwnerRunId: string | undefined
   backgroundHandoffHandler: (() => Promise<ClaudeBackgroundHandoff | undefined>) | undefined
   private closed = false
   private closingTask: Promise<boolean> | undefined
@@ -393,6 +394,7 @@ export class ClaudeLiveSession {
     this.idleDeadlineMs = undefined
     this.backgroundHandoffHandler = undefined
     this.owner = owner
+    this.lastOwnerRunId = owner.input.runId
     const pending = this.pendingRead
     this.pendingRead = undefined
     return pending
@@ -568,71 +570,163 @@ export async function acquireClaudeLiveSession(params: {
         (Boolean(input.nativeSessionId) &&
           existing.signature.nativeSessionId === input.nativeSessionId)
       if (!sameTarget) continue
-      if (existing.isIdle) {
+      if (existing.isRetiring || existing.isIdle) {
         // oxlint-disable-next-line no-await-in-loop -- Bounded at most one matching live session per target.
         const exited = await existing.close()
+        if (signal.aborted) {
+          throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+        }
         if (!exited) {
-          throw new AgentExecutionError(
-            'unknown_delivery',
-            'Previous Claude session did not exit before starting an isolated turn.',
-            false,
+          throw new ClaudeHandoffUnavailableError(
+            'Previous Claude session did not exit before starting an isolated turn. Your message was not sent.',
           )
         }
       } else if (!existing.isClosed) {
-        throw new AgentExecutionError(
-          'native_session_occupied',
-          'This Claude session is currently busy.',
-          false,
+        throw new ClaudeHandoffUnavailableError(
+          'This Claude session is currently busy. Your message was not sent.',
         )
       }
     }
     return {}
   }
 
+  for (const other of Array.from(liveSessions.values())) {
+    if (other.key === candidateSignature.key) continue
+    if (other.signature.nativeSessionId !== resolvedSessionId) continue
+    if (other.isRetiring || other.isIdle) {
+      // oxlint-disable-next-line no-await-in-loop -- Bounded at most one matching live session per nativeSessionId.
+      const exited = await other.close()
+      if (signal.aborted) {
+        throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+      }
+      if (!exited) {
+        throw new ClaudeHandoffUnavailableError(
+          'Previous Claude session did not exit before restarting. Your message was not sent.',
+        )
+      }
+    } else if (!other.isClosed) {
+      throw new ClaudeHandoffUnavailableError(
+        'This Claude session is currently busy. Your message was not sent.',
+      )
+    }
+  }
+
   let reuseLive: ClaudeLiveSession | undefined
   let reuseModelUpdate: string | undefined
   let persistentSignature: ClaudeSessionReuseSignature | undefined
   let handoff: ClaudeBackgroundHandoff | undefined
-  const existing = liveSessions.get(candidateSignature.key)
-  if (existing?.backgroundHandoffHandler) {
-    const transition = decideClaudeSessionTransition(
-      existing.signature,
-      candidateSignature,
-      typeof existing.query?.setModel === 'function',
+  const expectedHandoff = input.expectedBackgroundHandoff
+  let existing = liveSessions.get(candidateSignature.key)
+  if (existing?.isRetiring) {
+    if (expectedHandoff) {
+      throw new ClaudeHandoffUnavailableError(
+        'The original Claude background session is closing and could not hand off this Turn. Your message was not sent.',
+      )
+    }
+    const exited = await existing.close()
+    if (signal.aborted) {
+      throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+    }
+    if (!exited) {
+      throw new ClaudeHandoffUnavailableError(
+        'Previous Claude session did not exit before restarting. Your message was not sent.',
+      )
+    }
+    existing = liveSessions.get(candidateSignature.key)
+    if (existing?.isRetiring) {
+      throw new ClaudeHandoffUnavailableError(
+        'Previous Claude session did not exit before restarting. Your message was not sent.',
+      )
+    }
+  }
+
+  const matchesExpectedHandoff = (session: ClaudeLiveSession | undefined): boolean =>
+    Boolean(
+      !expectedHandoff ||
+      (session &&
+        !session.isClosed &&
+        session.executorId === expectedHandoff.executorId &&
+        session.signature.nativeSessionId === expectedHandoff.nativeSessionId &&
+        (session.owner?.input.runId === expectedHandoff.runId ||
+          (session.isIdle && session.lastOwnerRunId === expectedHandoff.runId))),
     )
-    if (transition.type === 'reuse') {
-      const received = await existing.backgroundHandoffHandler()
-      if (received && !existing.isClosed) {
-        handoff = received
-        reuseLive = existing
-        persistentSignature = candidateSignature
+
+  if (expectedHandoff && !matchesExpectedHandoff(existing)) {
+    throw new ClaudeHandoffUnavailableError(
+      'The original Claude background session is no longer available for handoff. Your message was not sent.',
+    )
+  }
+
+  if (existing && !existing.isClosed) {
+    if (existing.backgroundHandoffHandler) {
+      const transition = decideClaudeSessionTransition(
+        existing.signature,
+        candidateSignature,
+        typeof existing.query?.setModel === 'function',
+      )
+      if (transition.type === 'reuse') {
+        const received = await existing.backgroundHandoffHandler()
+        if (received && !existing.isClosed) {
+          handoff = received
+          reuseLive = existing
+          persistentSignature = candidateSignature
+        }
       }
     }
-  } else if (existing?.isIdle) {
-    const transition = decideClaudeSessionTransition(
-      existing.signature,
-      candidateSignature,
-      typeof existing.query?.setModel === 'function',
-    )
-    if (transition.type === 'reuse') {
-      reuseLive = existing
-      persistentSignature = candidateSignature
-    } else if (transition.type === 'update_model_in_session') {
-      reuseLive = existing
-      reuseModelUpdate = transition.model
-      persistentSignature = candidateSignature
-    } else {
-      const exited = await existing.close()
-      if (!exited) {
-        throw new AgentExecutionError(
-          'unknown_delivery',
-          'Previous Claude session did not exit before restarting.',
-          false,
+    if (!reuseLive && !existing.isClosed) {
+      if (existing.isIdle) {
+        const transition = decideClaudeSessionTransition(
+          existing.signature,
+          candidateSignature,
+          typeof existing.query?.setModel === 'function',
+        )
+        if (transition.type === 'reuse') {
+          reuseLive = existing
+          persistentSignature = candidateSignature
+        } else if (transition.type === 'update_model_in_session') {
+          reuseLive = existing
+          reuseModelUpdate = transition.model
+          persistentSignature = candidateSignature
+        } else if (expectedHandoff) {
+          throw new ClaudeHandoffUnavailableError(
+            'The original Claude background session settings changed before handoff. Your message was not sent.',
+          )
+        } else {
+          const exited = await existing.close()
+          if (signal.aborted) {
+            throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+          }
+          if (!exited) {
+            throw new ClaudeHandoffUnavailableError(
+              'Previous Claude session did not exit before restarting. Your message was not sent.',
+            )
+          }
+          persistentSignature = candidateSignature
+        }
+      } else {
+        throw new ClaudeHandoffUnavailableError(
+          'This Claude session is currently busy. Your message was not sent.',
         )
       }
+    } else if (!reuseLive && expectedHandoff) {
+      throw new ClaudeHandoffUnavailableError(
+        'The original Claude background session closed before handoff. Your message was not sent.',
+      )
+    } else if (!reuseLive) {
+      if (existing.isRetiring) {
+        const exited = await existing.close()
+        if (signal.aborted) {
+          throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
+        }
+        if (!exited) {
+          throw new ClaudeHandoffUnavailableError(
+            'Previous Claude session did not exit before restarting. Your message was not sent.',
+          )
+        }
+      }
       persistentSignature = candidateSignature
     }
-  } else if (!existing) {
+  } else {
     persistentSignature = candidateSignature
   }
 

@@ -861,6 +861,8 @@ describe('Claude persistent live session & slim wake lease', () => {
         (issue) => issue.phase === 'background_working',
       )
       expect(bgIssueDuringT3?.backgroundStop?.runId).toBe(run3.id)
+      // While Turn 3 foreground is actively streaming, the banner must honestly indicate queued send.
+      expect(bgIssueDuringT3?.reasonKey).toBe('conversation.background.strip_hint_queued')
 
       // User independently clicks Stop background WHILE Turn 3 is streaming -> stops ONLY bg-live-1 without aborting Turn 3!
       const stopResult = flow.stop({
@@ -896,6 +898,211 @@ describe('Claude persistent live session & slim wake lease', () => {
       await flow.dispose()
       db.close()
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('never spawns a second Claude Query when live background handoff eligibility drops before acquireClaudeLiveSession', async () => {
+    const harness = createControlledLiveHarness()
+    const querySpy = vi.fn(harness.query)
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: querySpy,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const run2Id = randomUUID()
+    try {
+      // Turn 1 spawns a background task, completes its root reply, then transitions to awaiting_wake
+      // (which revokes `backgroundHandoffHandler` while the live Query remains alive and busy).
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({
+            runId: run1Id,
+            sessionId,
+            nativeSessionId,
+            permissionMode: 'full',
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      expect(querySpy).toHaveBeenCalledTimes(1)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-race-1',
+        description: 'background check',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Turn 1 done',
+      } as SDKMessage)
+      await turn1
+      await vi.waitFor(() =>
+        expect(
+          adapter.canAcceptTurnWithLiveBackground({
+            sessionId,
+            cwd: '/tmp/pact-claude-live-test',
+            nativeSessionId,
+            model: 'claude-sonnet-5-5',
+            permissionMode: 'full',
+          }),
+        ).toBe(true),
+      )
+      // Background task completes and enters awaiting_wake -> revokes handoff eligibility while Query stays alive.
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-race-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+      } as unknown as SDKMessage)
+      await vi.waitFor(() =>
+        expect(
+          adapter.canAcceptTurnWithLiveBackground({
+            sessionId,
+            cwd: '/tmp/pact-claude-live-test',
+            nativeSessionId,
+            model: 'claude-sonnet-5-5',
+            permissionMode: 'full',
+          }),
+        ).toBe(false),
+      )
+
+      // Turn 2 arriving with expectedBackgroundHandoff MUST fail cleanly as confirmed unsent
+      // via ClaudeHandoffUnavailableError (zero second Query, zero unknown side effects, zero no_evidence).
+      const turn2Effects: string[] = []
+      const turn2Evidence: string[] = []
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              ...makeRunInput({
+                runId: run2Id,
+                sessionId,
+                nativeSessionId,
+                permissionMode: 'full',
+                host: {
+                  effects: {
+                    reportNativeEffects: (effect) => {
+                      turn2Effects.push(effect.state)
+                    },
+                  },
+                  lifecycle: {
+                    recordNativeEvidence: (evidence) => {
+                      turn2Evidence.push(evidence.kind)
+                    },
+                  },
+                },
+              }),
+              expectedBackgroundHandoff: {
+                runId: run1Id,
+                executorId: adapter.executorId,
+                nativeSessionId,
+                bindingGeneration: 1,
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        name: 'ClaudeHandoffUnavailableError',
+        kind: 'transient_transport',
+      })
+      expect(querySpy).toHaveBeenCalledTimes(1)
+      expect(turn2Effects).not.toContain('unknown')
+      expect(turn2Evidence).not.toContain('no_evidence')
+    } finally {
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      await adapter.dispose()
+    }
+  })
+
+  it('refuses to overwrite a retiring ClaudeLiveSession whose OS process has not exited yet', async () => {
+    vi.useFakeTimers()
+    const harness = createControlledLiveHarness()
+    const querySpy = vi.fn(harness.query)
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: querySpy,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    const sessionId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const run1Id = randomUUID()
+    const run2Id = randomUUID()
+    try {
+      // Turn 1 completes cleanly and parks idle; idle TTL expires so session begins closing,
+      // but OS child process delays exit past the 2s grace -> session stays `isRetiring`.
+      const turn1 = (async () => {
+        for await (const ev of adapter.run(
+          makeRunInput({ runId: run1Id, sessionId, nativeSessionId }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(harness.receivedPrompts).toHaveLength(1)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: run1Id,
+        result: 'Turn 1 complete',
+      } as SDKMessage)
+      await turn1
+
+      // Close the SDK stream on TTL close without emitting OS child exit so the session stays `isRetiring`.
+      harness.close.mockImplementationOnce(() => {
+        harness.closeStream()
+      })
+      // Expire idle TTL + 2s close wait without emitting child close -> enters isRetiring.
+      await vi.advanceTimersByTimeAsync(180_000 + 2_100)
+      expect(adapter.hasActiveResources()).toBe(true)
+
+      // Turn 2 must NOT overwrite the retiring live session or launch a second Query.
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            makeRunInput({ runId: run2Id, sessionId, nativeSessionId }),
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        name: 'ClaudeHandoffUnavailableError',
+        kind: 'transient_transport',
+      })
+      expect(querySpy).toHaveBeenCalledTimes(1)
+      expect(adapter.hasActiveResources()).toBe(true)
+
+      // Once late OS close arrives, retiring ownership releases cleanly.
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(adapter.hasActiveResources()).toBe(false)
+    } finally {
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      await adapter.dispose()
+      vi.useRealTimers()
     }
   })
 })

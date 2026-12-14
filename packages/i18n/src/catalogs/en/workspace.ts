@@ -368,6 +368,24 @@ export const enWorkspaceCatalog = {
   'side_chats.time.days_ago': '{count}d ago',
   'side_chats.worktree.missing': 'Worktree directory missing on disk: {path}',
   'side_chats.worktree.inherited': 'Inherited isolated worktree: {branch}\n{path}',
+  'side_chats.error.load_settings_failed': 'Could not load side chat settings.',
+  'side_chats.error.load_timeout': 'Couldn’t load side chats in time. Try again.',
+  'side_chats.error.load_failed': 'Side chats could not be loaded. Try again.',
+  'side_chats.error.page_budget': 'Side chat response exceeded its page byte budget.',
+  'side_chats.error.subscribe_failed': 'Could not subscribe to active sessions.',
+  'side_chats.error.source_unavailable': 'The source side chat is no longer available.',
+  'side_chats.error.parent_unavailable':
+    'The parent Session for this side chat is archived or unavailable.',
+  'side_chats.error.too_many_pending':
+    'Too many side chats have unconfirmed creations waiting for verification. Retry or wait for one to finish.',
+  'side_chats.error.create_unconfirmed': 'Side chat creation could not be confirmed.',
+  'side_chats.error.create_failed': 'Side chat could not be created.',
+  'side_chats.error.verify_previous_failed':
+    'Could not verify whether your previous side chat finished creating. Try again.',
+  'side_chats.warning.draft_conflict':
+    'Opened the side chat, but kept both drafts because the side chat already has text.',
+  'side_chats.warning.draft_memory_full':
+    'Opened the side chat, but your main draft was kept because draft memory is full.',
 
   // WorkspaceSearchModal
   'search.input_aria': 'Search sessions, messages, or files',

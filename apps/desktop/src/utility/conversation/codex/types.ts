@@ -109,7 +109,14 @@ export interface CodexAdapterRuntime {
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
   readonly ephemeralTerminalRunIds: Set<string>
   connection: CodexAppServerConnection | undefined
-  connectionStarting: { key: string; task: Promise<CodexAppServerConnection> } | undefined
+  connectionStarting:
+    | {
+        key: string
+        task: Promise<CodexAppServerConnection>
+        waiters: Set<symbol>
+        controller: AbortController
+      }
+    | undefined
   featureProbe: { stop: () => void; task: Promise<string[]> } | undefined
   closingConnection: Promise<void> | undefined
   processCwd: string | undefined
@@ -205,7 +212,7 @@ export interface CodexConnectionManagerPort {
     handled: Set<string>,
     items: Map<string, ApprovalItem>,
   ): Promise<void>
-  ensureConnection(cwd: string): Promise<CodexAppServerConnection>
+  ensureConnection(cwd: string, signal?: AbortSignal): Promise<CodexAppServerConnection>
   resolveTurnSpeed(
     connection: CodexAppServerConnection,
     requested: AgentRunInput['speed'],
@@ -259,6 +266,7 @@ export interface CodexConnectionManagerPort {
     cwd: string,
     storageRoot?: string,
     env?: NodeJS.ProcessEnv,
+    signal?: AbortSignal,
   ): Promise<{
     child: ChildProcessWithoutNullStreams
     close: (deadlineAt?: number) => Promise<void>
@@ -378,7 +386,10 @@ export const IDLE_CONNECTION_TIMEOUT_MS = 5 * 60 * 1000
 export const MAX_LOADED_THREADS = 8
 export const MAX_LOADED_THREAD_BYTES = 64 * 1024
 export const CODEX_INJECT_TARGET_BYTES = 768 * 1024
-export const CODEX_FEATURE_PROBE_TIMEOUT_MS = 2_000
+export const CODEX_FEATURE_PROBE_TIMEOUT_MS = process.platform === 'win32' ? 8_000 : 5_000
+export const CODEX_FEATURE_PROBE_RETRY_DELAY_MS = 250
+export const CODEX_FEATURE_PROBE_CACHE_TTL_MS = 10 * 60 * 1000
+export const CODEX_FEATURE_PROBE_CACHE_MAX_ENTRIES = 16
 export const CODEX_FEATURE_PROBE_EXIT_MS = 1_000
 export const CODEX_FEATURE_PROBE_BYTES = 64 * 1024
 const CODEX_FEATURE_PROBE_LINES = 256
@@ -393,6 +404,10 @@ export const CODEX_TITLE_TIMEOUT_MS = 2_000
 
 export function codexCapabilityError(message: string): AgentExecutionError {
   return new AgentExecutionError('runtime_incompatible', message, false)
+}
+
+export function codexCapabilityTimeoutError(message: string): AgentExecutionError {
+  return new AgentExecutionError('transient_transport', message, true)
 }
 
 export interface CodexRunConfiguration {

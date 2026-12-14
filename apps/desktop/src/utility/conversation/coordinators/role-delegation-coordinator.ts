@@ -738,7 +738,10 @@ export class RoleDelegationCoordinator {
         status: 'failed',
         declineReason: input.declineReason.slice(0, 160),
       },
-      input.swallowPublishError ? { swallowPublishError: true } : undefined,
+      {
+        ...(input.swallowPublishError ? { swallowPublishError: true } : {}),
+        ...(input.diagnosticReason === 'prep_timeout' ? { transientStartupFailure: true } : {}),
+      },
     )
     let patch = failed.patch
     if (!patch && input.publishFallbackPatch) {
@@ -1050,7 +1053,10 @@ export class RoleDelegationCoordinator {
 
   private settleDelegationAndObserveBreaker(
     input: Parameters<ConversationRuntimeCore['conversations']['settleDelegatedSpecialistRun']>[0],
-    options?: { readonly swallowPublishError?: boolean | undefined },
+    options?: {
+      readonly swallowPublishError?: boolean | undefined
+      readonly transientStartupFailure?: boolean | undefined
+    },
   ): {
     readonly updated: boolean
     readonly autoPaused: boolean
@@ -1070,11 +1076,23 @@ export class RoleDelegationCoordinator {
       settled.delegation &&
       (settled.delegation.status === 'completed' || settled.delegation.status === 'failed')
     ) {
+      const specialistRun = settled.delegation.specialistRunId
+        ? this.core.conversations.findRun(settled.delegation.specialistRunId)
+        : undefined
+      const transientStartupFailure =
+        settled.delegation.status === 'failed' &&
+        (options?.transientStartupFailure === true ||
+          (specialistRun?.failureKind === 'transient_transport' &&
+            this.isRunConfirmedUnstartedTerminal(specialistRun)))
       autoPaused = this.core.observeBreakerDelegationSettlement(
         settled.delegation.sessionId,
         settled.delegation.id,
         settled.delegation.targetRoleSlug,
         settled.delegation.status,
+        {
+          fanoutBatchId: settled.delegation.fanoutBatchId ?? specialistRun?.fanoutBatchId,
+          transientStartupFailure,
+        },
       )
     }
     return { updated: settled.updated, autoPaused, patch: settled.patch }

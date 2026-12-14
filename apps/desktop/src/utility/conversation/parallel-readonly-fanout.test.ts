@@ -42,6 +42,7 @@ interface TurnDirective {
   readonly delegates?: readonly DelegationCall[]
   readonly answer?: string
   readonly hold?: Promise<void>
+  readonly triggerBreakerLoopAfterHold?: boolean
   readonly onRun?: (input: AgentRunInput) => unknown
   readonly onStarted?: (input: AgentRunInput) => unknown
 }
@@ -134,6 +135,19 @@ async function* runMockAgent(
           else signal.addEventListener('abort', () => done(), { once: true })
         }),
       ])
+    }
+    if (directive?.triggerBreakerLoopAfterHold && !signal.aborted) {
+      for (let i = 1; i <= 6 && !signal.aborted; i += 1) {
+        yield {
+          agentId,
+          type: 'tool.started',
+          turnId: input.runId,
+          toolCallId: `${input.runId}:loop:${i}`,
+          toolName: 'read_file',
+          title: 'read_file',
+          argSignature: 'a'.repeat(64),
+        }
+      }
     }
     if (signal.aborted) {
       const isAutoPause =
@@ -1866,8 +1880,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         return {
           delegates: [
             { roleSlug: 'security', goal: 'Need user clarification', doneCriteria: 'd1' },
-            { roleSlug: 'advisor', goal: 'Fail 1', doneCriteria: 'd2' },
-            { roleSlug: 'advisor', goal: 'Fail 2', doneCriteria: 'd3' },
+            { roleSlug: 'advisor', goal: 'Loop breaker trigger', doneCriteria: 'd2' },
           ],
         }
       }
@@ -1882,9 +1895,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         }
       }
       return {
-        hold: allowAdvisorFail.promise.then(() => {
-          throw new Error('Advisor runtime failure')
-        }),
+        hold: allowAdvisorFail.promise,
+        triggerBreakerLoopAfterHold: true,
       }
     }
     expect((await f.flow.send(f.makeSendInput('Trigger B5 breaker', sessionD))).ok).toBe(true)
@@ -1897,7 +1909,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       },
       { timeout: 10_000 },
     )
-    // Now member 1 is deterministically parked in `pending_user`; trigger 2 advisor failures -> auto-pause!
+    // Now member 1 is deterministically parked in `pending_user`; trigger repeat_tool auto-pause!
     allowAdvisorFail.resolve()
     await f.waitForIdle()
     expect(leadDTurns).toBe(1)
@@ -2158,8 +2170,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           return {
             delegates: [
               { roleSlug: 'advisor', goal: 'Clarify while running', doneCriteria: 'c1' },
-              { roleSlug: 'security', goal: 'Fail sibling 1', doneCriteria: 'c2' },
-              { roleSlug: 'security', goal: 'Fail sibling 2', doneCriteria: 'c3' },
+              { roleSlug: 'security', goal: 'Trigger breaker loop', doneCriteria: 'c2' },
             ],
           }
         }
@@ -2171,13 +2182,12 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
             '<pact_needs_lead>{"question":"Which schema version should I validate?"}</pact_needs_lead>',
         }
       }
-      // Hold failing security siblings until the Lead clarification micro-turn is actively running!
+      // Hold looping security sibling until the Lead clarification micro-turn is actively running!
       return {
         hold: new Promise<void>((done) => {
           releaseFailSiblings.push(done)
-        }).then(() => {
-          throw new Error('simulated security failure')
         }),
+        triggerBreakerLoopAfterHold: true,
       }
     }
     expect((await f.flow.send(f.makeSendInput('Start C live clarify pause', sessionC))).ok).toBe(
@@ -2186,19 +2196,19 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     await vi.waitFor(
       () => {
         expect(cClarMicroTurnStarted).toBe(true)
-        expect(releaseFailSiblings.length).toBe(2)
+        expect(releaseFailSiblings.length).toBe(1)
       },
       { timeout: 10_000 },
     )
-    // Now trigger both sibling failures while the Lead clarification micro-turn is still active!
+    // Now trigger repeat_tool auto-pause while the Lead clarification micro-turn is still active!
     while (releaseFailSiblings.length > 0) releaseFailSiblings.shift()!()
     await vi.waitFor(
       () =>
         expect(
           f.db.conversationRepository
             .listDelegationsForSession(sessionC)
-            .filter((d) => d.status === 'failed').length,
-        ).toBe(2),
+            .filter((d) => d.status === 'failed' || d.status === 'cancelled').length,
+        ).toBeGreaterThanOrEqual(1),
       { timeout: 10_000 },
     )
     // Release the live clarification micro-turn -> it exits under breaker pause, cancels

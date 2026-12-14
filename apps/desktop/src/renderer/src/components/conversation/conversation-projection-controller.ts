@@ -32,6 +32,7 @@ import {
   closeRunArtifacts as closeWindowRunArtifacts,
   collectActiveProtectedSegmentKeys,
   conversationWindowStartOrder,
+  DEFAULT_MAX_WARM_WINDOW_BYTES,
   isRunResponseComplete,
   MAX_RESIDENT_ACTIVITY_SEGMENTS,
   mergeActivityPage,
@@ -41,6 +42,7 @@ import {
   mergeSentComments,
   nativeInputRequests,
   pruneResidentActivityState,
+  WarmWindowCache,
   windowFromPage,
   withCommentError,
   type ActivityBodySource,
@@ -66,6 +68,8 @@ export interface ConversationProjectionSnapshot {
   readonly window: ConversationWindow | undefined
   readonly readingPositionLost: boolean
   readonly readPending: boolean
+  readonly warmRefreshPending: boolean
+  readonly warmUnverified: boolean
   readonly loadingPage: boolean
   readonly loadingActivityKey: string | undefined
   readonly draftLimitExceeded: boolean
@@ -123,6 +127,10 @@ export interface ConversationProjectionControllerOptions extends ConversationPro
     | ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>)
     | undefined
   readonly clearTimeoutFn?: ((id: ReturnType<typeof setTimeout>) => void) | undefined
+  /** Bounded warm-window LRU capacity for instant re-entry (0 disables caching). */
+  readonly maxWarmWindows?: number | undefined
+  /** Maximum total estimated bytes retained across all warm windows. */
+  readonly maxWarmWindowBytes?: number | undefined
 }
 
 interface InitialPatchBuffer {
@@ -186,6 +194,17 @@ export class ConversationProjectionController {
   private readonly perfNow: () => number
   private readonly setTimeoutFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
   private readonly clearTimeoutFn: (id: ReturnType<typeof setTimeout>) => void
+  private readonly warmWindows: WarmWindowCache
+  private windowRestoredFromWarm = false
+  private warmWindowVerified = true
+  private windowCachedAt: number | undefined
+  private suppressStashForSessionId: string | undefined
+  private hiddenStaleSessionId: string | undefined
+  private warmGapFloor: { readonly incarnation: string; readonly sequence: number } | undefined
+  private warmGapResyncGeneration: number | undefined
+  private warmDestructiveSequence:
+    | { readonly incarnation: string; readonly sequence: number }
+    | undefined
   private callbacks: ConversationProjectionCallbacks
 
   private window: ConversationWindow | undefined
@@ -282,6 +301,11 @@ export class ConversationProjectionController {
     this.perfNow = options.perfNow ?? (options.now ? options.now : () => performance.now())
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms))
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((id) => globalThis.clearTimeout(id))
+    this.warmWindows = new WarmWindowCache(
+      Math.max(0, options.maxWarmWindows ?? 0),
+      Math.max(64 * 1024, options.maxWarmWindowBytes ?? DEFAULT_MAX_WARM_WINDOW_BYTES),
+      this.now,
+    )
     this.callbacks = {
       onNotice: options.onNotice,
       onErrorNotice: options.onErrorNotice,
@@ -386,8 +410,41 @@ export class ConversationProjectionController {
     }
   }
 
-  selectSession(nextSessionId: string | undefined): void {
+  evictWarmWindows(scope?: {
+    readonly sessionId?: string | undefined
+    readonly projectId?: string | undefined
+  }): void {
+    if (!scope || scope.projectId || !scope.sessionId) {
+      this.warmWindows.clear()
+      this.suppressStashForSessionId = this.sessionId
+      return
+    }
+    this.warmWindows.delete(scope.sessionId)
+    if (scope.sessionId === this.sessionId) {
+      this.suppressStashForSessionId = this.sessionId
+    }
+  }
+
+  selectSession(
+    nextSessionId: string | undefined,
+    options?: { readonly preserveOutgoing?: boolean | undefined },
+  ): void {
     if (nextSessionId === this.sessionId) return
+    const previousSessionId = this.sessionId
+    const allowStash =
+      options?.preserveOutgoing !== false &&
+      previousSessionId !== this.suppressStashForSessionId &&
+      previousSessionId !== this.hiddenStaleSessionId
+    this.suppressStashForSessionId = undefined
+    this.hiddenStaleSessionId = undefined
+    if (
+      allowStash &&
+      previousSessionId &&
+      this.window &&
+      this.window.view.sessionId === previousSessionId
+    ) {
+      this.warmWindows.set(previousSessionId, this.window, this.windowCachedAt ?? this.now())
+    }
     this.sessionId = nextSessionId
     if (this.initialPatches?.sessionId !== nextSessionId) {
       this.cancelActiveInitialRead()
@@ -405,10 +462,17 @@ export class ConversationProjectionController {
     this.lastActivityRestoreKey = undefined
     this.loadingArtifacts = undefined
     this.artifactError = undefined
-    this.window = undefined
+    const restoredWarm = nextSessionId ? this.warmWindows.take(nextSessionId) : undefined
+    this.window = restoredWarm?.window
     this.readingMessageId = undefined
     this.readingPositionLost = false
-    this.readPending = true
+    this.readPending = !restoredWarm
+    this.windowRestoredFromWarm = Boolean(restoredWarm)
+    this.warmWindowVerified = !restoredWarm
+    this.windowCachedAt = restoredWarm?.cachedAt
+    this.warmGapFloor = undefined
+    this.warmGapResyncGeneration = undefined
+    this.warmDestructiveSequence = undefined
     this.clearNativeInputDraftsInternal()
     this.loadingPage = false
     this.loadingActivityKey = undefined
@@ -514,7 +578,7 @@ export class ConversationProjectionController {
       }
     }, INITIAL_SYNC_TIMEOUT_MS)
     this.initialPatches = initialBuffer
-    this.readPending = true
+    this.readPending = !(this.window && this.window.view.sessionId === targetSessionId)
     this.gapRecoveryExhausted = false
     this.gapRecoveryBudget = undefined
     this.emit()
@@ -534,7 +598,11 @@ export class ConversationProjectionController {
       if (cancelled || expired) return
       expired = true
       rejectStopped(
-        new RpcError({ code: 'TIMEOUT', message: 'Reading messages timed out. Try again.' }),
+        new RpcError({
+          code: 'TIMEOUT',
+          message: 'Reading messages timed out. Try again.',
+          messageKey: 'conversation.error.read_timeout',
+        }),
       )
     }, INITIAL_SYNC_TIMEOUT_MS)
     const owner: ActiveInitialReadOwner = { generation, cancel: abortCancel, timer }
@@ -565,11 +633,19 @@ export class ConversationProjectionController {
         )
       } else if (this.callbacks.ensureSessionInterest) {
         if (!(await this.callbacks.ensureSessionInterest(targetSessionId ?? ''))) {
-          throw new Error('Could not subscribe to active sessions.')
+          throw new RpcError({
+            code: 'INTERNAL',
+            message: 'Could not subscribe to active sessions.',
+            messageKey: 'conversation.error.subscribe_failed',
+          })
         }
       } else if (this.callbacks.waitForInterest) {
         if (!(await this.callbacks.waitForInterest())) {
-          throw new Error('Could not subscribe to active sessions.')
+          throw new RpcError({
+            code: 'INTERNAL',
+            message: 'Could not subscribe to active sessions.',
+            messageKey: 'conversation.error.subscribe_failed',
+          })
         }
       }
       checkCurrent()
@@ -614,7 +690,13 @@ export class ConversationProjectionController {
     try {
       return await Promise.race([read(), stopped])
     } catch (error) {
-      if (this.initialPatches?.generation === generation) this.clearInitialPatches()
+      if (this.initialPatches?.generation === generation) {
+        this.clearInitialPatches()
+        if (this.windowRestoredFromWarm) {
+          this.windowRestoredFromWarm = false
+          this.emit()
+        }
+      }
       throw error
     } finally {
       if (owner.timer !== undefined) {
@@ -668,6 +750,7 @@ export class ConversationProjectionController {
       ) {
         this.clearInitialPatches()
         this.readPending = false
+        this.windowRestoredFromWarm = false
         this.emit()
         return
       }
@@ -681,10 +764,29 @@ export class ConversationProjectionController {
         // initial/reconnect read (anchored or unanchored); drop it even if observation matches.
         this.clearInitialPatches()
         this.readPending = false
+        this.windowRestoredFromWarm = false
         this.emit()
         return
       }
       this.lastAppliedInitialPage = { page, dataUpdatedAt, sessionId: this.sessionId }
+      if (
+        current &&
+        current.view.sessionId === page.sessionId &&
+        current.view.observation.incarnation === page.observation.incarnation &&
+        this.warmDestructiveSequence?.incarnation === page.observation.incarnation &&
+        page.observation.sequence < this.warmDestructiveSequence.sequence
+      ) {
+        // Never merge an older page over a newer applied deletion; request bounded resync instead.
+        this.clearInitialPatches()
+        this.readPending = false
+        this.windowRestoredFromWarm = false
+        this.gapRecoveryExhausted = false
+        this.gapRecoveryBudget = undefined
+        this.historyResyncToken += 1
+        this.gapRecoveryPending = true
+        this.emit()
+        return
+      }
       const next =
         current && current.view.sessionId === this.sessionId
           ? mergeMessagePage(
@@ -700,7 +802,31 @@ export class ConversationProjectionController {
       if (current && current.view.observation.incarnation !== next.view.observation.incarnation) {
         this.resetForIncarnationChange()
       }
+      const hadWarmGap = Boolean(this.warmGapFloor)
+      const warmGapStillUnresolved = Boolean(
+        this.warmGapFloor &&
+        (this.warmGapFloor.incarnation !== page.observation.incarnation ||
+          page.observation.sequence < this.warmGapFloor.sequence),
+      )
+      const warmGapCovered =
+        hadWarmGap &&
+        !warmGapStillUnresolved &&
+        this.warmGapResyncGeneration === this.resyncGeneration
+      this.warmGapFloor = warmGapStillUnresolved ? this.warmGapFloor : undefined
+      if (!warmGapStillUnresolved) this.warmGapResyncGeneration = undefined
+      if (
+        this.warmDestructiveSequence &&
+        (this.warmDestructiveSequence.incarnation !== page.observation.incarnation ||
+          page.observation.sequence >= this.warmDestructiveSequence.sequence)
+      ) {
+        this.warmDestructiveSequence = undefined
+      }
       this.readPending = false
+      this.windowRestoredFromWarm = false
+      this.warmWindowVerified =
+        !warmGapStillUnresolved && !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
+      if (this.warmWindowVerified) this.hiddenStaleSessionId = undefined
+      this.windowCachedAt = this.now()
       this.failedCommentBatchKey = undefined
       this.commitWindow(next)
       if (!pending || pending.patches.length === 0) {
@@ -714,16 +840,19 @@ export class ConversationProjectionController {
         // Replay buffered patches into the window only; external receipts and catalog notifications
         // were already dispatched once when each patch arrived.
         for (const patch of queuedPatches) this.applyPatchToProjection(patch)
-        if (overflowed) {
+        if (overflowed || warmGapStillUnresolved) {
+          this.warmWindowVerified = false
           this.gapRecoveryExhausted = false
           this.gapRecoveryBudget = undefined
           this.historyResyncToken += 1
           this.gapRecoveryPending = true
           this.emit()
         } else if (
-          pending.resyncGeneration === this.resyncGeneration &&
+          (pending.resyncGeneration === this.resyncGeneration || warmGapCovered) &&
           !Object.values(this.window?.messageMeta ?? {}).some((meta) => meta.bodyResync)
         ) {
+          this.warmWindowVerified = true
+          this.hiddenStaleSessionId = undefined
           if (this.gapRecoveryPending || this.gapRecoveryExhausted) {
             this.gapRecoveryPending = false
             this.gapRecoveryExhausted = false
@@ -733,6 +862,7 @@ export class ConversationProjectionController {
         } else {
           // A hidden gap may already have consumed the View token. Reuse its
           // recovery owner only when the resumed page has not repaired the gap.
+          this.warmWindowVerified = false
           this.gapRecoveryExhausted = false
           this.gapRecoveryBudget = undefined
           this.historyResyncToken += 1
@@ -808,7 +938,7 @@ export class ConversationProjectionController {
 
   handleIncomingEvent(patch: ConversationPatch): void {
     if (this.disposed) return
-    this.cachePatch(patch)
+    const applied = this.cachePatch(patch)
     const failure = patch.runs.at(-1)
     if (
       failure?.status === 'failed' &&
@@ -820,18 +950,42 @@ export class ConversationProjectionController {
         'The context was too large for the Agent. Your message was saved.',
       )
     }
-    void this.markSelectedRead(
-      patch.sessionId,
-      patch.messages.findLast(
-        (change) => change.message.role === 'assistant' && change.message.state === 'complete',
-      )?.message.sequence,
-    )
+    if (applied) {
+      const resident = this.window?.view.sessionId === patch.sessionId ? this.window : undefined
+      const readableSequence = resident
+        ? patch.messages.findLast((change) => {
+            if (change.message.role !== 'assistant' || change.message.state !== 'complete') {
+              return false
+            }
+            const visibleMessage = resident.view.messages.find((m) => m.id === change.message.id)
+            return Boolean(
+              visibleMessage &&
+              visibleMessage.role === 'assistant' &&
+              visibleMessage.state === 'complete' &&
+              !resident.messageMeta[visibleMessage.id]?.bodyResync,
+            )
+          })?.message.sequence
+        : patch.messages.findLast(
+            (change) => change.message.role === 'assistant' && change.message.state === 'complete',
+          )?.message.sequence
+      void this.markSelectedRead(patch.sessionId, readableSequence)
+    }
   }
 
-  cachePatch(patch: ConversationPatch): void {
-    if (this.disposed) return
+  cachePatch(patch: ConversationPatch): boolean {
+    if (this.disposed) return false
     this.dispatchPatchExternalSideEffects(patch)
-    this.applyPatchToProjection(patch)
+    if (patch.sessionId !== this.sessionId) {
+      this.warmWindows.delete(patch.sessionId)
+      return false
+    }
+    if (!this.projectionActive) {
+      // A hidden-but-selected session received unmerged updates: prevent stashing its stale window.
+      this.hiddenStaleSessionId = this.sessionId
+      this.warmWindows.delete(patch.sessionId)
+      return false
+    }
+    return this.applyPatchToProjection(patch)
   }
 
   private dispatchPatchExternalSideEffects(patch: ConversationPatch): void {
@@ -839,13 +993,13 @@ export class ConversationProjectionController {
     this.callbacks.onCatalogSessionPatch?.(patch.session)
   }
 
-  private applyPatchToProjection(patch: ConversationPatch): void {
-    if (this.disposed || !this.projectionActive) return
-    if (patch.sessionId !== this.sessionId) return
+  private applyPatchToProjection(patch: ConversationPatch): boolean {
+    if (this.disposed || !this.projectionActive) return false
+    if (patch.sessionId !== this.sessionId) return false
     const current = this.window
     if (!current || current.view.sessionId !== patch.sessionId) {
       const pending = this.initialPatches
-      if (!pending || pending.sessionId !== patch.sessionId || pending.overflow) return
+      if (!pending || pending.sessionId !== patch.sessionId || pending.overflow) return false
       const bytes = patchTextEncoder.encode(JSON.stringify(patch)).byteLength
       if (
         pending.patches.length === CONVERSATION_STREAM_BATCH_ITEMS ||
@@ -855,11 +1009,11 @@ export class ConversationProjectionController {
         pending.overflow = true
         pending.patches = []
         pending.bytes = 0
-        return
+        return false
       }
       pending.patches.push(patch)
       pending.bytes += bytes
-      return
+      return true
     }
     const baselineDraftsReady =
       this.draftsReadyRevision !== undefined &&
@@ -883,6 +1037,20 @@ export class ConversationProjectionController {
           this.draftsReadyRevision = patch.comments.revision
         }
       }
+      if (patch.removedMessageIds?.length) {
+        const previous = this.warmDestructiveSequence
+        const sameIncarnation = previous?.incarnation === patch.observation.incarnation
+        this.warmDestructiveSequence = {
+          incarnation: patch.observation.incarnation,
+          sequence: sameIncarnation
+            ? Math.max(previous.sequence, patch.observation.sequence)
+            : patch.observation.sequence,
+        }
+      }
+      if (!merged.resyncMessages && !this.gapRecoveryPending && !this.warmGapFloor) {
+        this.warmWindowVerified = true
+      }
+      this.windowCachedAt = this.now()
       this.commitWindow(merged.window)
     }
     if (merged.resyncMessages) {
@@ -892,6 +1060,17 @@ export class ConversationProjectionController {
       this.loadingActivityKey = undefined
       this.bodyRequestGeneration += 1
       this.expandedActivityBody = undefined
+      if (this.windowRestoredFromWarm) {
+        const previous = this.warmGapFloor
+        const sameIncarnation = previous?.incarnation === patch.observation.incarnation
+        this.warmGapFloor = {
+          incarnation: patch.observation.incarnation,
+          sequence: sameIncarnation
+            ? Math.max(previous.sequence, patch.observation.sequence)
+            : patch.observation.sequence,
+        }
+        this.warmGapResyncGeneration = this.resyncGeneration
+      }
       // Only signal the viewport consumer to start a new gap recovery when one is neither
       // actively running nor already exhausted (preventing automatic budget resets past 3 attempts).
       if (!this.gapRecoveryActive && !this.gapRecoveryExhausted) {
@@ -906,6 +1085,7 @@ export class ConversationProjectionController {
         void this.loadActivities(target.runId, target.segmentOrdinal, true)
       }
     }
+    return merged.applied
   }
 
   protectReading(messageId: string | undefined): void {
@@ -1406,14 +1586,46 @@ export class ConversationProjectionController {
         ) {
           return
         }
+        if (
+          resident.view.observation.incarnation === page.observation.incarnation &&
+          this.warmDestructiveSequence?.incarnation === page.observation.incarnation &&
+          page.observation.sequence < this.warmDestructiveSequence.sequence
+        ) {
+          if (effectiveDirection === 'around') continue
+          this.gapRecoveryExhausted = false
+          this.gapRecoveryBudget = undefined
+          this.historyResyncToken += 1
+          this.gapRecoveryPending = true
+          this.emit()
+          return
+        }
         const next = mergeMessagePage(resident, page, effectiveDirection)
+        const warmGapStillUnresolved = Boolean(
+          this.warmGapFloor &&
+          (page.observation.incarnation === this.warmGapFloor.incarnation
+            ? page.observation.sequence < this.warmGapFloor.sequence
+            : page.observation.incarnation === resident.view.observation.incarnation),
+        )
         const recovered =
           resyncGeneration === this.resyncGeneration &&
+          !warmGapStillUnresolved &&
           !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
         if (effectiveDirection === 'around' && recovered) {
+          this.warmGapFloor = undefined
+          this.warmGapResyncGeneration = undefined
+          this.warmWindowVerified = true
+          this.hiddenStaleSessionId = undefined
+          this.windowCachedAt = this.now()
           this.gapRecoveryPending = false
           this.gapRecoveryExhausted = false
           this.gapRecoveryBudget = undefined
+        }
+        if (
+          this.warmDestructiveSequence &&
+          (this.warmDestructiveSequence.incarnation !== page.observation.incarnation ||
+            page.observation.sequence >= this.warmDestructiveSequence.sequence)
+        ) {
+          this.warmDestructiveSequence = undefined
         }
         if (effectiveDirection === 'around') this.failedCommentBatchKey = undefined
         const incarnationChanged =
@@ -1448,6 +1660,15 @@ export class ConversationProjectionController {
         }
         this.commitWindow(next)
         this.callbacks.onCatalogSessionPatch?.(next.view.session)
+        if (effectiveDirection === 'around' && recovered) {
+          void this.markSelectedRead(
+            page.sessionId,
+            this.latestObservedCompleteAssistantSequence(
+              next,
+              page.header.latestCompleteAssistantSequence,
+            ),
+          )
+        }
         if (isGapRecoveryRun || incarnationChanged) {
           const activeSeen = new Set<string>()
           const activeList: Array<{ runId: string; ordinal: number; key: string }> = []
@@ -1732,6 +1953,11 @@ export class ConversationProjectionController {
     this.confirmedRead = undefined
     this.markedRead = undefined
     this.window = undefined
+    this.warmWindows.clear()
+    this.windowRestoredFromWarm = false
+    this.windowCachedAt = undefined
+    this.suppressStashForSessionId = undefined
+    this.hiddenStaleSessionId = undefined
     this.readingMessageId = undefined
     this.readingPositionLost = false
     this.readPending = true
@@ -1801,9 +2027,14 @@ export class ConversationProjectionController {
     headerSequence?: number,
   ): number | undefined {
     const windowLatestAssistantSeq = resident?.view.messages.findLast(
-      (message) => message.role === 'assistant' && message.state === 'complete',
+      (message) =>
+        message.role === 'assistant' &&
+        message.state === 'complete' &&
+        !resident.messageMeta[message.id]?.bodyResync,
     )?.sequence
-    const headerCandidate = headerSequence ?? resident?.latestCompleteAssistantSequence
+    const headerCandidate = this.gapRecoveryPending
+      ? undefined
+      : (headerSequence ?? resident?.latestCompleteAssistantSequence)
     if (headerCandidate !== undefined && windowLatestAssistantSeq !== undefined) {
       return Math.max(headerCandidate, windowLatestAssistantSeq)
     }
@@ -2183,6 +2414,8 @@ export class ConversationProjectionController {
       window: this.window,
       readingPositionLost: this.readingPositionLost,
       readPending: this.readPending,
+      warmRefreshPending: this.windowRestoredFromWarm,
+      warmUnverified: !this.warmWindowVerified,
       loadingPage: this.loadingPage,
       loadingActivityKey: this.loadingActivityKey,
       draftLimitExceeded: this.draftLimitExceeded,

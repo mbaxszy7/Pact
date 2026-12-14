@@ -598,6 +598,23 @@ export class SessionWorkspace {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
 
+    // Side Chat settings are frozen/immutable: return the persisted session snapshot directly
+    // without running CLI readiness probes or model-catalog discovery (zero-lag first open and
+    // zero consumption of the 4-scope settings editor cache).
+    if (context.value.session.parentSessionId && !input.requestedAgents) {
+      const checkedAt = new Date().toISOString()
+      return {
+        ok: true,
+        value: {
+          session: context.value.session,
+          modelCatalogs: {
+            claude: { agentId: 'claude', status: 'unavailable', models: [], checkedAt },
+            codex: { agentId: 'codex', status: 'unavailable', models: [], checkedAt },
+          },
+        },
+      }
+    }
+
     const requestedAgents =
       input.requestedAgents ?? resolveConfiguredAgents(context.value.session.settings)
     const prepared =

@@ -599,7 +599,7 @@ export class CodexTurnSession {
 
     try {
       const expectedRecovery = input.host?.recovery?.expected
-      connection = await this.runtime.connections.ensureConnection(input.cwd)
+      connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
       if (
         expectedRecovery &&
         (expectedRecovery.executorId !== connection.executorId ||
@@ -704,7 +704,7 @@ export class CodexTurnSession {
           connection,
           new Error('Codex connection reconnecting for MCP sandbox switch.'),
         )
-        connection = await this.runtime.connections.ensureConnection(input.cwd)
+        connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
         toolConfig = undefined
       }
       this.kernel.bindExecutor(connection.executorId)

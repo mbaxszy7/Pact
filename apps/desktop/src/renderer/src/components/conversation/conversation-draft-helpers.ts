@@ -149,6 +149,8 @@ export interface ConversationHistoryControls {
     | undefined
   expandedActivityBody?: ExpandedActivityBody | undefined
   loadMoreActivityBody: LoadMoreActivityBody
+  warmRefreshPending?: boolean | undefined
+  warmUnverified?: boolean | undefined
 }
 
 export interface ComposerTerminalAttachmentDraft extends TerminalAttachmentDraft {
@@ -494,6 +496,12 @@ export interface ConversationFlow {
     value: import('./composer-document').ComposerDocument,
     options?: { onConflict?: (() => void) | undefined },
   ): boolean
+  evictWarmWindows?:
+    | ((scope?: {
+        readonly sessionId?: string | undefined
+        readonly projectId?: string | undefined
+      }) => void)
+    | undefined
   clearSubmittedComposerDraft(
     targetSessionId: string,
     expectedRevision: number,

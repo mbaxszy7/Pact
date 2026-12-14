@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -361,23 +361,19 @@ describe('SideChatsPanel', () => {
 })
 
 describe('SideChatStage', () => {
-  it('animates push/pop directions with an inert outgoing snapshot layer cleared on timer expiry', () => {
-    vi.useFakeTimers()
-
+  it('animates push/pop directions on the active layer without cloning an outgoing DOM tree', () => {
     const view = render(
       <SideChatStage stageKey="list" depth={0}>
         <div>List view content</div>
       </SideChatStage>,
     )
 
-    const outgoing = view.container.querySelector<HTMLDivElement>('[data-stage-state="outgoing"]')!
+    expect(view.container.querySelector('[data-stage-state="outgoing"]')).toBeNull()
     const activeBefore = view.container.querySelector<HTMLDivElement>(
       '[data-stage-state="active"]',
     )!
-    expect(outgoing.hidden).toBe(true)
-    expect(outgoing.getAttribute('aria-hidden')).toBe('true')
-    expect(outgoing.hasAttribute('inert') || outgoing.inert).toBe(true)
     expect(activeBefore.dataset.animate).toBe('false')
+    expect(activeBefore.textContent).toContain('List view content')
 
     // Push: depth 0 -> 1
     view.rerender(
@@ -386,24 +382,11 @@ describe('SideChatStage', () => {
       </SideChatStage>,
     )
 
+    expect(view.container.querySelector('[data-stage-state="outgoing"]')).toBeNull()
     const activePush = view.container.querySelector<HTMLDivElement>('[data-stage-state="active"]')!
     expect(activePush.dataset.direction).toBe('1')
     expect(activePush.dataset.animate).toBe('true')
     expect(activePush.textContent).toContain('Detail view content')
-    expect(outgoing.hidden).toBe(false)
-    expect(outgoing.hasAttribute('inert') || outgoing.inert).toBe(true)
-    expect(outgoing.dataset.direction).toBe('-1')
-    expect(outgoing.textContent).toContain('List view content')
-
-    act(() => {
-      vi.advanceTimersByTime(179)
-    })
-    expect(outgoing.hidden).toBe(false)
-    act(() => {
-      vi.advanceTimersByTime(1)
-    })
-    expect(outgoing.hidden).toBe(true)
-    expect(outgoing.childNodes.length).toBe(0)
 
     // Pop: depth 1 -> 0
     view.rerender(
@@ -412,23 +395,11 @@ describe('SideChatStage', () => {
       </SideChatStage>,
     )
 
+    expect(view.container.querySelector('[data-stage-state="outgoing"]')).toBeNull()
     const activePop = view.container.querySelector<HTMLDivElement>('[data-stage-state="active"]')!
     expect(activePop.dataset.direction).toBe('-1')
     expect(activePop.dataset.animate).toBe('true')
-    expect(outgoing.hidden).toBe(false)
-    expect(outgoing.hasAttribute('inert') || outgoing.inert).toBe(true)
-    expect(outgoing.dataset.direction).toBe('1')
-    expect(outgoing.textContent).toContain('Detail view content')
-
-    act(() => {
-      vi.advanceTimersByTime(159)
-    })
-    expect(outgoing.hidden).toBe(false)
-    act(() => {
-      vi.advanceTimersByTime(1)
-    })
-    expect(outgoing.hidden).toBe(true)
-    expect(outgoing.childNodes.length).toBe(0)
+    expect(activePop.textContent).toContain('List view content')
   })
 })
 

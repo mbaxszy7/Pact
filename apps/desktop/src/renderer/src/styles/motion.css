@@ -217,17 +217,6 @@
     }
   }
 
-  @keyframes pact-side-chat-push-out {
-    from {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
-    to {
-      opacity: 0;
-      transform: translate3d(-12px, 0, 0);
-    }
-  }
-
   @keyframes pact-side-chat-pop-in {
     from {
       opacity: 0;
@@ -239,31 +228,12 @@
     }
   }
 
-  @keyframes pact-side-chat-pop-out {
-    from {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
-    to {
-      opacity: 0;
-      transform: translate3d(12px, 0, 0);
-    }
-  }
-
   .pact-side-chat-stage-layer[data-stage-state='active'][data-animate='true'][data-direction='1'] {
     animation: pact-side-chat-push-in 180ms var(--ease-silk-out) both;
   }
 
-  .pact-side-chat-stage-layer[data-stage-state='outgoing'][data-animate='true'][data-direction='-1'] {
-    animation: pact-side-chat-push-out 180ms var(--ease-silk-out) both;
-  }
-
   .pact-side-chat-stage-layer[data-stage-state='active'][data-animate='true'][data-direction='-1'] {
     animation: pact-side-chat-pop-in 160ms var(--ease-silk-out) both;
-  }
-
-  .pact-side-chat-stage-layer[data-stage-state='outgoing'][data-animate='true'][data-direction='1'] {
-    animation: pact-side-chat-pop-out 160ms var(--ease-silk-out) both;
   }
 
   @keyframes pact-side-chat-row-in {
@@ -551,11 +521,6 @@
     transform: none !important;
     animation: pact-reduced-fade-in 100ms ease-out both !important;
     animation-delay: 0ms !important;
-  }
-
-  .pact-side-chat-stage-layer[data-stage-state='outgoing'][data-animate='true'] {
-    transform: none !important;
-    animation: pact-reduced-fade-out 100ms ease-out both !important;
   }
 
   .group:hover .pact-side-chat-chevron,

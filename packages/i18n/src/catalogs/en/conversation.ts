@@ -146,14 +146,6 @@ export const enConversationCatalog = {
     'Skipped file change recording for this turn because changes exceed the 1 GiB snapshot budget. The Agent can continue, but these edits can’t be undone in Pact.',
   'conversation.run.recording.slots_busy_unavailable':
     'File change recording is temporarily unavailable because recording slots are busy. The Agent can continue, but these edits can’t be undone in Pact.',
-  'conversation.context_receipt.included': {
-    one: 'Included {count} earlier message',
-    other: 'Included {count} earlier messages',
-  },
-  'conversation.context_receipt.prepared': {
-    one: 'Prepared {count} earlier message',
-    other: 'Prepared {count} earlier messages',
-  },
   'conversation.context_mode.clean_on': 'No prior chat',
   'conversation.context_mode.clean_off': 'With prior chat',
   'conversation.context_mode.clean_on_note':
@@ -171,6 +163,14 @@ export const enConversationCatalog = {
   'conversation.fanout.running_title': 'Parallel checks running ({done}/{total} done)',
   'conversation.fanout.running_queued_meta': '· {running} running · {queued} queued',
   'conversation.fanout.done_title': 'Parallel checks complete ({total} specialists)',
+  'conversation.fanout.failed_title': 'Parallel checks failed ({total} specialists)',
+  'conversation.fanout.stopped_title': 'Parallel checks stopped ({total} specialists)',
+  'conversation.fanout.finished_title': 'Parallel checks finished ({summary})',
+  'conversation.fanout.summary_done': '{count} done',
+  'conversation.fanout.summary_failed': '{count} failed',
+  'conversation.fanout.summary_partial': '{count} partial',
+  'conversation.fanout.summary_blocked': '{count} blocked',
+  'conversation.fanout.summary_stopped': '{count} stopped',
   'conversation.fanout.collapse': 'Collapse',
   'conversation.fanout.expand': 'Details',
   'conversation.fanout.status.running': 'Running',
@@ -323,11 +323,6 @@ export const enConversationCatalog = {
   'conversation.handoff.copy': 'Copy handoff message',
   'conversation.handoff.from': '· from {label}',
   'conversation.speed.fast': 'Fast',
-  'conversation.speed.standard_speed': 'Standard speed',
-  'conversation.speed.native_speed': 'Native speed',
-  'conversation.speed.fast_requested': 'Fast requested',
-  'conversation.speed.standard_requested': 'Standard requested',
-  'conversation.speed.info_aria': 'Speed information',
 
   // AgentActivityList & LargeBodyPreview
   'conversation.activity.aria': 'Agent activity',
@@ -1463,6 +1458,8 @@ export const enConversationCatalog = {
     'Previous session unavailable · continued with prior context',
   'conversation.background.strip_hint':
     'Results will arrive automatically; you can still send a message now',
+  'conversation.background.strip_hint_queued':
+    'Results will arrive automatically; new messages will queue until it finishes',
   'conversation.background.stop_button': 'Stop background',
   'conversation.composer.send_again': 'Send again',
   'conversation.queue.paused_background_unconfirmed':
@@ -1477,6 +1474,9 @@ export const enConversationCatalog = {
   'conversation.activity.background_task.completed': 'Background task completed',
   'conversation.activity.background_task.failed': 'Background task failed',
   'conversation.activity.background_task.stopped': 'Background task stopped',
+  'conversation.error.read_timeout': 'Reading messages timed out. Try again.',
+  'conversation.error.subscribe_failed': 'Could not subscribe to session updates. Try again.',
+  'conversation.error.load_failed': 'Could not load conversation messages. Try again.',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

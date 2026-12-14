@@ -25,6 +25,7 @@ import { PACT_MCP_SERVER_NAMES } from '@pact/contracts'
 
 import {
   AgentExecutionError,
+  ClaudeHandoffUnavailableError,
   classifyAgentError,
   isUserStopCancellationError,
   NativeCapacityError,
@@ -118,13 +119,9 @@ export class ClaudeTurnSession {
   private readonly policy: ClaudeTurnPolicy
   private liveSession: ClaudeLiveSession | undefined
   private sdkHooksCache: Partial<Record<HookEvent, HookCallbackMatcher[]>> | undefined
-  private readonly sourceReader: ReturnType<
-    NonNullable<AgentRunInput['host']>['workflow'] extends infer W
-      ? W extends { sourceReader?: infer R }
-        ? () => R
-        : () => undefined
-      : () => undefined
-  >
+  private readonly sourceReader: NonNullable<
+    NonNullable<AgentRunInput['host']>['workflow']
+  >['sourceReader']
   private readonly hasSourceReader: boolean
   private readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
 
@@ -187,7 +184,7 @@ export class ClaudeTurnSession {
   private backgroundStopTask: Promise<void> | undefined
   private clearWakeTimer: (() => void) | undefined
   private clearWakeInterruptTimer: (() => void) | undefined
-  private lastNotifiedBackgroundWork: 'working' | 'stoppable' | undefined
+  private lastNotifiedBackgroundState: string | undefined
   private wakeDiagnosticCount = 0
   private wakeToolOverflow = false
   private nativeQueueCancellationSupported = false
@@ -561,8 +558,9 @@ export class ClaudeTurnSession {
 
   private notifyBackgroundWorkIfChanged(): void {
     const next = this.backgroundWork()
-    if (next === this.lastNotifiedBackgroundWork) return
-    this.lastNotifiedBackgroundWork = next
+    const key = `${next ?? ''}:${next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)}`
+    if (key === this.lastNotifiedBackgroundState) return
+    this.lastNotifiedBackgroundState = key
     try {
       this.input.host?.effects?.backgroundWorkChanged?.()
     } catch {
@@ -640,9 +638,7 @@ export class ClaudeTurnSession {
   private async handOffBackgroundToNextTurn(): Promise<ClaudeBackgroundHandoff | undefined> {
     if (!this.canHandOffBackground() || !this.drainTask) return undefined
     this.handoffRequested = true
-    const wake = this.drainWakeCallback
-    this.drainWakeCallback = undefined
-    wake?.()
+    this.wakeDrainLoop()
     await this.drainTask
     return this.handoffResult
   }
@@ -938,7 +934,7 @@ export class ClaudeTurnSession {
     const phaseBeforeStop = this.postTerminalPhase
     const hadPendingPermissionWait = this.permissionWait.waiting
     this.backgroundStopRequested = true
-    this.syncLiveBackgroundHandoff()
+    this.notifyBackgroundWorkIfChanged()
     this.cancelWakeTimers('wake')
     this.nativeWork.clearWakeCandidate()
     this.planCapture.clearPendingWakeDelegations()
@@ -1475,14 +1471,14 @@ export class ClaudeTurnSession {
 
   private startDrain(ownedIterator: AsyncIterator<SDKMessage>): Promise<void> {
     if (this.drainTask) return this.drainTask
-    this.syncLiveBackgroundHandoff()
+    this.notifyBackgroundWorkIfChanged()
     const drain = (async () => {
       let effectsKnown = false
       let readingNative = false
       let rootOutputTransferred = false
       try {
         while (true) {
-          this.syncLiveBackgroundHandoff()
+          this.notifyBackgroundWorkIfChanged()
           if (this.handoffRequested && this.canHandOffBackground()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           if (this.terminalKnown && !rootOutputTransferred) {
@@ -1490,7 +1486,7 @@ export class ClaudeTurnSession {
             await this.input.host?.lifecycle?.waitForRootOutput?.()
             this.answer.discardProjection()
             rootOutputTransferred = true
-            this.syncLiveBackgroundHandoff()
+            this.notifyBackgroundWorkIfChanged()
             if (this.handoffRequested && this.canHandOffBackground()) break
             if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           }
@@ -1540,7 +1536,7 @@ export class ClaudeTurnSession {
             // oxlint-disable-next-line no-await-in-loop -- One background body is durably sealed before reading the next SDK frame.
             await this.projector.backgroundReport(result.value)
           }
-          this.syncLiveBackgroundHandoff()
+          this.notifyBackgroundWorkIfChanged()
           if (this.handoffRequested && this.canHandOffBackground()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
         }
@@ -2278,11 +2274,8 @@ export class ClaudeTurnSession {
         !this.runtime.disposed &&
         isClaudeHookOnFailureUnsupportedError(error)
       ) {
-        // Legacy Claude Code CLIs (such as the documented minimum 2.1.272) do not
-        // advertise `hook_on_failure_supported: true` in `initialize`. The SDK held
-        // the user prompt behind `promptHold`, so no turn was delivered; cache the
-        // capability absence and retry once without `onFailure: "block"` while keeping
-        // the in-process fail-closed PreToolUse guard active.
+        // Legacy Claude Code CLIs (<= 2.1.272) lack `hook_on_failure_supported`; retry once
+        // without `onFailure: "block"` while keeping the in-process fail-closed PreToolUse guard.
         retryingHookCompatibility = true
         this.runtime.hookOnFailureSupported = false
         const failedSession = this.session
@@ -2345,14 +2338,13 @@ export class ClaudeTurnSession {
         signal: this.signal,
       })
       const { reuseLive, reuseModelUpdate, persistentSignature, handoff } = selection
+      if (!reuseLive && (this.signal.aborted || this.runtime.disposed))
+        throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
       if (handoff) {
         this.nativeWork.importHandoffState(handoff.workState)
         this.liveHandoffPendingRead = handoff.pendingRead
       }
-
-      if (reuseLive) {
-        this.nativeExecutorId = reuseLive.executorId
-      }
+      if (reuseLive) this.nativeExecutorId = reuseLive.executorId
       this.runtime.latestExecutorId = this.nativeExecutorId
       this.kernel.bindExecutor(this.nativeExecutorId)
       if (!this.permissionInput && !this.speedInput) {
@@ -2363,14 +2355,10 @@ export class ClaudeTurnSession {
           nativeSessionId: this.resolvedSessionId,
         }
       }
-
       if (reuseLive && persistentSignature) {
         yield* this.runReusedLiveSession(reuseLive, persistentSignature, reuseModelUpdate)
-      } else {
-        const retryWithoutHookBlock = yield* this.runSessionAttempt(0, persistentSignature)
-        if (retryWithoutHookBlock) {
-          yield* this.runSessionAttempt(1, persistentSignature)
-        }
+      } else if (yield* this.runSessionAttempt(0, persistentSignature)) {
+        yield* this.runSessionAttempt(1, persistentSignature)
       }
       if (this.terminalKnown) {
         const stopAbort = readRunStopAbortReason(this.signal)
@@ -2388,6 +2376,19 @@ export class ClaudeTurnSession {
       )
     } catch (error) {
       if (this.inputWithheldError) throw this.inputWithheldError
+      if (
+        (error instanceof ClaudeHandoffUnavailableError ||
+          error instanceof NativeInputWithheldError ||
+          (error instanceof AgentExecutionError &&
+            error.kind === 'user_stopped' &&
+            (this.signal.aborted || this.runtime.disposed))) &&
+        !this.deliveryAttempted &&
+        !this.session
+      ) {
+        this.nativeNotStarted = true
+        this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        throw error
+      }
       const failure = classifyAgentError(error)
       if (error instanceof PermissionModeRejectedError && !this.deliveryAttempted) {
         this.permissionRefused = true
@@ -2401,10 +2402,7 @@ export class ClaudeTurnSession {
       ) {
         this.nativeNotStarted = true
         this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
-        this.recordEvidence({
-          kind: 'missing',
-          source: 'native_error',
-        })
+        this.recordEvidence({ kind: 'missing', source: 'native_error' })
         throw new AgentExecutionError(
           'context_resume_failed',
           'Claude Code explicitly rejected the missing Native Session before this Turn started.',
@@ -2423,9 +2421,7 @@ export class ClaudeTurnSession {
           this.nativeNotStarted = true
           this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
           this.closeInput()
-          if (this.liveSession && !this.liveSession.isClosed) {
-            void this.liveSession.close()
-          }
+          if (this.liveSession && !this.liveSession.isClosed) void this.liveSession.close()
           if (this.actorObserved && !this.actorExited) {
             this.abortController.abort()
             if (!(await this.waitForActorExit(stopAbort))) {
@@ -2439,9 +2435,7 @@ export class ClaudeTurnSession {
           }
           return
         }
-        if (await this.awaitUserStopSettlement(stopAbort)) {
-          return
-        }
+        if (await this.awaitUserStopSettlement(stopAbort)) return
       }
       if (!this.terminalKnown && !this.permissionRefused && !this.nativeNotStarted)
         this.recordEvidence({
