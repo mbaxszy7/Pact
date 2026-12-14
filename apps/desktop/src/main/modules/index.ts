@@ -4,12 +4,14 @@ import type { MacSigningKind } from '../application-identity'
 import type { RendererTrust } from '../renderer-trust'
 import type { UtilityProcessClient } from '../utility-process/client'
 import type { AppearanceController } from './appearance/controller'
+import type { LocalTelemetryController } from './local-telemetry/controller'
 import type { LocaleController } from './locale/controller'
 import type { NativePresence } from './native-presence'
 
 import { registerAppearanceIpcHandlers } from './appearance/ipc'
 import { registerConversationIpcHandlers } from './conversation/ipc'
 import { registerFoundationIpcHandlers } from './foundation/ipc'
+import { registerLocalTelemetryIpcHandlers } from './local-telemetry/ipc'
 import { registerLocaleIpcHandlers } from './locale/ipc'
 import {
   createNativeLastExitNoticeStore,
@@ -43,6 +45,7 @@ export function registerDesktopModules(
   locale?: LocaleController,
   userDataDir?: string,
   macSigning?: MacSigningKind,
+  localTelemetry?: LocalTelemetryController,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
   const nativeLaunchSlot = new NativeLaunchSlot()
@@ -124,6 +127,7 @@ export function registerDesktopModules(
     registerSearchIpcHandlers(trust, workspaceClient),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
     registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors),
+    registerLocalTelemetryIpcHandlers(trust, localTelemetry),
   ]
 
   return () => {

@@ -65,6 +65,7 @@ export interface UtilityProcessStartOptions {
   migrationsFolder: string
   workspaceStorageRoot?: string
   simulateAppearanceWriteFailure?: boolean
+  localTelemetryEnabled?: boolean
   onExit?: () => void
   diagnostics?: Pick<DiagnosticLogs, 'identity' | 'record' | 'attachUtility' | 'acceptUtility'> &
     Partial<Pick<DiagnosticLogs, 'directory'>>
@@ -310,6 +311,7 @@ export class UtilityTransportCore {
                 : `terminal-win32-${process.arch}.exe`,
             )
           : '',
+        options.localTelemetryEnabled ? '1' : '0',
       ],
       { serviceName: 'Pact Utility Process' },
     )

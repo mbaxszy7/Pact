@@ -23,6 +23,8 @@ import {
 } from './modules/appearance/controller'
 import { ApplicationMenu } from './modules/application-menu'
 import { DiagnosticLogs } from './modules/diagnostics'
+import { loadLocalTelemetryConfig } from './modules/local-telemetry/config'
+import { LocalTelemetryController } from './modules/local-telemetry/controller'
 import { createLocaleController, type LocaleController } from './modules/locale/controller'
 import {
   createNativeLastExitNoticeStore,
@@ -56,6 +58,7 @@ let appearanceSettings: AppearanceController
 let localeSettings: LocaleController | undefined
 let unsubscribeLocaleShell: (() => void) | undefined
 let diagnostics: DiagnosticLogs | undefined
+let localTelemetry: LocalTelemetryController | undefined
 let lastExitNotice: NativeLastExitNoticeStore | undefined
 let applicationMenu: ApplicationMenu | undefined
 let applicationUpdates: ApplicationUpdates | undefined
@@ -171,22 +174,98 @@ async function bootstrap(): Promise<void> {
     paths.databaseFile !== ':memory:' &&
     !process.env.PACT_E2E_ROOT &&
     (app.isPackaged || process.env.NODE_ENV !== 'test')
+  const dataDir =
+    paths.databaseFile === ':memory:'
+      ? dirname(paths.workspaceStorageRoot)
+      : dirname(paths.databaseFile)
+  const logsDirectory = join(dataDir, 'logs', app.isPackaged ? 'production' : 'development')
   diagnostics = new DiagnosticLogs(
-    join(
-      paths.databaseFile === ':memory:'
-        ? dirname(paths.workspaceStorageRoot)
-        : dirname(paths.databaseFile),
-      'logs',
-      app.isPackaged ? 'production' : 'development',
-    ),
+    logsDirectory,
     rendererTrust,
     traffic?.collector('main-utility'),
     traffic?.collector('main-diagnostic-log'),
     { exclusiveDirectory: exclusiveDiagnosticsDirectory },
   )
+  const localTelemetryConfig = loadLocalTelemetryConfig(dataDir)
+  if (localTelemetryConfig) {
+    localTelemetry = new LocalTelemetryController({
+      config: localTelemetryConfig,
+      logsDir: logsDirectory,
+      databaseFile: paths.databaseFile,
+      appVersion: diagnostics.identity.appVersion,
+      getSessionState: (sessionId) =>
+        utilityClient.getLocalTelemetrySessionState?.({ sessionId }) ??
+        Promise.resolve({
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Local telemetry query is unavailable.' },
+        }),
+      resolveAgyExecutable: async () => {
+        // Always invoke disk-fingerprint-verified scoped readiness (never trust unverified cachedOnly).
+        const discovered = await utilityClient.getRuntimePreparation({
+          agentIds: ['agy'],
+          scopeAgents: ['agy'],
+        })
+        if (!discovered.ok) {
+          return {
+            ok: false as const,
+            reason: 'unavailable' as const,
+            detail: 'Antigravity CLI readiness service is unavailable.',
+          }
+        }
+        const agy = discovered.value.agents.find((entry) => entry.agentId === 'agy')
+        if (!agy || agy.enabled === false) {
+          return {
+            ok: false as const,
+            reason: 'disabled' as const,
+            detail: 'Antigravity CLI is disabled in Settings.',
+          }
+        }
+        if (agy.state !== 'ready' || agy.stale || !agy.executablePath) {
+          return {
+            ok: false as const,
+            reason: 'not_ready' as const,
+            detail: `Antigravity CLI is not ready (${agy.state}).`,
+          }
+        }
+        return { ok: true as const, executablePath: agy.executablePath }
+      },
+      getTargetWindow: () => {
+        const focused = BrowserWindow.getFocusedWindow()
+        if (focused && !focused.isDestroyed()) {
+          for (const trusted of rendererTrust.trustedWindows()) {
+            if (trusted.webContents === focused.webContents) return focused
+          }
+        }
+        for (const trusted of rendererTrust.trustedWindows()) {
+          const matched = BrowserWindow.getAllWindows().find(
+            (candidate) =>
+              !candidate.isDestroyed() && candidate.webContents === trusted.webContents,
+          )
+          if (matched) return matched
+        }
+        return undefined
+      },
+      sendToWindow: (window, channel, payload) => {
+        if (window.isDestroyed() || window.webContents.isDestroyed()) return
+        for (const trusted of rendererTrust.trustedWindows()) {
+          if (Object.is(trusted.webContents, window.webContents)) {
+            trusted.webContents.send(channel, payload)
+            return
+          }
+        }
+      },
+      broadcastToWindows: (channel, payload) => {
+        for (const trusted of rendererTrust.trustedWindows()) {
+          trusted.webContents.send(channel, payload)
+        }
+      },
+      recordDiagnostic: (event) => diagnostics?.record(event),
+    })
+  }
   lastExitNotice = createNativeLastExitNoticeStore(paths.databaseFile)
   utilityClient.start({
     ...paths,
+    localTelemetryEnabled: Boolean(localTelemetry),
     diagnostics,
     onExit: () => {
       if (!quitting && lastExitNotice) {
@@ -255,7 +334,7 @@ async function bootstrap(): Promise<void> {
   )
   applicationMenu = new ApplicationMenu(
     rendererTrust,
-    (locale) => diagnostics!.createMenuItem(locale),
+    (locale) => diagnostics!.createMenuItem(locale, localTelemetry?.createMenuItems(locale)),
     () => applicationUpdates?.openFromMenu(),
     localeSettings.getEffectiveLocale(),
   )
@@ -275,6 +354,7 @@ async function bootstrap(): Promise<void> {
     localeSettings,
     app.getPath('userData'),
     identity.macSigning,
+    localTelemetry,
   )
 
   app.on('browser-window-created', (_, window) => {
@@ -333,7 +413,9 @@ let quitNoticeTask: Promise<void> | undefined
 let quitCompletion: Promise<void> | undefined
 function finishQuit(): Promise<void> {
   quitCompletion ??= (async () => {
-    await utilityClient.settlement()
+    const settlement = utilityClient.settlement()
+    if (localTelemetry) await localTelemetry.waitForShutdown(5_000).catch(() => undefined)
+    await settlement
     if (quitNoticeTask) await quitNoticeTask.catch(() => undefined)
     try {
       await diagnostics?.close()
@@ -350,6 +432,7 @@ function finishQuit(): Promise<void> {
 // for late Renderer cleanup instead of treating native window closure as an IPC drain.
 app.once('will-quit', () => {
   unsubscribeLocaleShell?.()
+  localTelemetry?.dispose()
   applicationUpdates?.dispose()
   applicationMenu?.dispose()
   removeDesktopModules?.()
@@ -374,6 +457,7 @@ app.on('before-quit', (event) => {
     const accepted = await (nativePresence?.requestQuit() ?? Promise.resolve(true))
     if (!accepted) return
     quitting = true
+    localTelemetry?.beginShutdown()
     applicationUpdates?.stop()
     const openCount = utilityClient.trackedOpenTerminalCount?.() ?? 0
     const noticeTask = (async () => {

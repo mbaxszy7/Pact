@@ -169,3 +169,4 @@ export {
   extractReviewFindingsSearchFields,
   truncateUtf8Bytes,
 } from './search-index-mutations.js'
+export { readLocalTelemetrySessionState } from './local-telemetry-queries.js'

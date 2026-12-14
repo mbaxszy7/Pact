@@ -2,6 +2,7 @@ import { app, type MessagePortMain } from 'electron'
 import { join } from 'node:path'
 
 import {
+  LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS,
   nativeAttentionPageSchema,
   nativeJumpListSuppressionResultSchema,
   NATIVE_METADATA_TIMEOUT_MS,
@@ -51,6 +52,8 @@ import {
   type ImageWriteState,
   type ListSideChatsInput,
   type ListSideChatsPage,
+  type LocalTelemetrySessionState,
+  type LocalTelemetrySessionStateInput,
   type LoopBreakerActionInput,
   type LoopBreakerActionResult,
   type LocatedSessionNavigation,
@@ -582,6 +585,9 @@ export interface UtilityProcessClient {
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
+  getLocalTelemetrySessionState?(
+    input: LocalTelemetrySessionStateInput,
+  ): Promise<RpcResult<LocalTelemetrySessionState>>
   settlement(): Promise<void>
 }
 
@@ -2019,6 +2025,17 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
 
   // ── Private Helpers ─────────────────────────────────────────────────────
+  getLocalTelemetrySessionState(
+    input: LocalTelemetrySessionStateInput,
+  ): Promise<RpcResult<LocalTelemetrySessionState>> {
+    return this.transport.callResult(
+      { type: 'local-telemetry.session-state.request', input },
+      'local-telemetry.session-state.response',
+      LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS,
+      'Invalid local telemetry session state response.',
+    )
+  }
+
   private async sessionGroupMutation(
     request: SessionGroupMutationRequest,
   ): Promise<RpcResult<SessionGroupMutation>> {

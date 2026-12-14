@@ -40,6 +40,7 @@ import { useSideChatFlow } from './app/useSideChatFlow'
 import { useWorkspacePanels } from './app/useWorkspacePanels'
 import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
 import { useConversation } from './components/conversation/useConversation'
+import { LocalTelemetryOverlay } from './components/local-telemetry/LocalTelemetryOverlay'
 import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
 import { localizeAppError } from './components/runtime-preparation/runtime-cli-format'
@@ -902,6 +903,20 @@ function App(): React.JSX.Element {
       state={presence.nativeQuitState}
     />
   ) : null
+  const activeLocalTelemetrySessionId = remoteControl.isRemoteActive
+    ? null
+    : sideChatsTabVisible && activeSideChatId
+      ? activeSideChatId
+      : (selectedSessionId ?? null)
+  const renderWithLocalTelemetry = (screen: React.JSX.Element): React.JSX.Element => (
+    <>
+      {screen}
+      <LocalTelemetryOverlay
+        sessionId={activeLocalTelemetrySessionId}
+        suspended={Boolean(presence.nativeQuitState)}
+      />
+    </>
+  )
 
   const { preparation, readyAgentSet } = runtime
   useEffect(() => {
@@ -1011,11 +1026,11 @@ function App(): React.JSX.Element {
     !hostStatusFailed
 
   if (settingsPage !== 'updates' && awaitingInitialBootstrap) {
-    return (
+    return renderWithLocalTelemetry(
       <>
         <div className="h-full w-full bg-canvas" aria-busy="true" />
         {quitConfirmation}
-      </>
+      </>,
     )
   }
 
@@ -1026,7 +1041,7 @@ function App(): React.JSX.Element {
     (Boolean(runtime.preparationError) || hostStatusFailed)
 
   if (settingsPage !== 'updates' && showStartupLoadError) {
-    return (
+    return renderWithLocalTelemetry(
       <>
         <section className="flex h-full min-h-0 w-full flex-col bg-canvas text-primary">
           <header className="pact-titlebar h-12 shrink-0 bg-canvas">
@@ -1068,7 +1083,7 @@ function App(): React.JSX.Element {
         </section>
         {toastNotice}
         {quitConfirmation}
-      </>
+      </>,
     )
   }
 
@@ -1078,7 +1093,7 @@ function App(): React.JSX.Element {
     Boolean(preparation?.firstUse && !runtime.showFirstUseDefaults)
 
   if (settingsPage !== 'updates' && showOnboardingGate) {
-    return (
+    return renderWithLocalTelemetry(
       <>
         <RuntimePreparationView
           preparation={preparation}
@@ -1100,7 +1115,7 @@ function App(): React.JSX.Element {
         />
         {toastNotice}
         {quitConfirmation}
-      </>
+      </>,
     )
   }
 
@@ -1111,7 +1126,7 @@ function App(): React.JSX.Element {
     preparation?.firstUse &&
     runtime.showFirstUseDefaults
   ) {
-    return (
+    return renderWithLocalTelemetry(
       <>
         <DefaultSessionOnboardingView
           editorState={runtime.defaultSessionSettings.editorState}
@@ -1128,7 +1143,7 @@ function App(): React.JSX.Element {
         />
         {toastNotice}
         {quitConfirmation}
-      </>
+      </>,
     )
   }
 
@@ -1286,7 +1301,7 @@ function App(): React.JSX.Element {
       )
     : undefined
 
-  return (
+  return renderWithLocalTelemetry(
     <div className="relative h-full min-h-0">
       <div
         className="h-full min-h-0"
@@ -1862,7 +1877,7 @@ function App(): React.JSX.Element {
         </>
       ) : null}
       {quitConfirmation}
-    </div>
+    </div>,
   )
 }
 

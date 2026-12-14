@@ -143,6 +143,17 @@ import {
   type RuntimeHealth,
 } from './ipc-and-health.js'
 import {
+  localTelemetrySessionStateInputSchema,
+  localTelemetrySessionStateSchema,
+  type LocalTelemetryAnalysisEvent,
+  type LocalTelemetryCancelInput,
+  type LocalTelemetryCapturePrompt,
+  type LocalTelemetryRevealInput,
+  type LocalTelemetrySaveInput,
+  type LocalTelemetrySaveResult,
+  type LocalTelemetryStatus,
+} from './local-telemetry.js'
+import {
   localeSettingsSchema,
   localeUpdateInputSchema,
   type LocaleSnapshot,
@@ -1206,6 +1217,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: projectScriptRunInputSchema,
   }),
+  z.strictObject({
+    type: z.literal('local-telemetry.session-state.request'),
+    requestId: z.string().uuid(),
+    input: localTelemetrySessionStateInputSchema,
+  }),
 ])
 
 export type UtilityRequest = z.infer<typeof utilityRequestSchema>
@@ -1696,6 +1712,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(projectScriptRunResultSchema),
   }),
+  z.strictObject({
+    type: z.literal('local-telemetry.session-state.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(localTelemetrySessionStateSchema),
+  }),
 ])
 
 export type UtilityResponse = z.infer<typeof utilityResponseSchema>
@@ -2123,4 +2144,12 @@ export interface DesktopBridge {
   readRemoteHostCatalog?(
     input: RemoteControlDeviceIdInput,
   ): Promise<RpcResult<RemoteHostCatalogSnapshot>>
+  localTelemetry?: {
+    getStatus(): Promise<RpcResult<LocalTelemetryStatus>>
+    onCapturePrompt(listener: (prompt: LocalTelemetryCapturePrompt) => void): () => void
+    onAnalysisEvent(listener: (event: LocalTelemetryAnalysisEvent) => void): () => void
+    saveSnapshot(input: LocalTelemetrySaveInput): Promise<RpcResult<LocalTelemetrySaveResult>>
+    cancelCapture(input: LocalTelemetryCancelInput): Promise<RpcResult<{ cancelled: true }>>
+    revealPath(input: LocalTelemetryRevealInput): Promise<RpcResult<{ revealed: true }>>
+  }
 }

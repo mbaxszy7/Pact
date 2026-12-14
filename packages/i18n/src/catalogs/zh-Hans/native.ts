@@ -9,6 +9,8 @@ export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
   'native.menu.diagnostics': '诊断',
   'native.menu.debug_logging_30m': '调试日志（30 分钟）',
   'native.menu.open_logs_folder': '打开日志文件夹',
+  'native.menu.capture_snapshot': '记录现场快照…',
+  'native.menu.open_snapshots_folder': '打开快照文件夹',
 
   // Tray / Dock / JumpList / Overlay
   'native.presence.group.attention': '需要关注',

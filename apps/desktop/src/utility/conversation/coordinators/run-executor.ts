@@ -51,6 +51,11 @@ import {
   type NativeObservation,
 } from '../conversation-types'
 import { FrozenSourceReader } from '../frozen-source-reader'
+import {
+  emitLocalTelemetryRunSettled,
+  observeLocalTelemetryDelta,
+  observeLocalTelemetryExecutionStart,
+} from '../local-telemetry-tracker'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { RunOutputArchiver, type CompletedNativeReceipt } from '../run-output-archiver'
 import {
@@ -205,6 +210,10 @@ export class RunExecutor {
       abortController: new AbortController(),
     }
     this.core.activeExecutions.add(execution)
+    observeLocalTelemetryExecutionStart(
+      run,
+      () => this.core.activeExecutions.forSession(run.sessionId).length,
+    )
     execution.completion = work(execution)
       .catch((error: unknown) => {
         if (
@@ -354,6 +363,7 @@ export class RunExecutor {
             void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
           }
           if (!this.core.disposed && finished) {
+            emitLocalTelemetryRunSettled(finished)
             const effectiveWorkspaceError =
               workspaceFinalizeError ?? execution.deferredWorkspaceFinalizeError
             if (effectiveWorkspaceError !== undefined) {
@@ -959,6 +969,7 @@ export class RunExecutor {
         }
       },
       observeNormalizedDelta: (fact, archived) => {
+        observeLocalTelemetryDelta(run.id, fact)
         this.core.observeNormalizedDelta(ownerRef, fact, archived)
       },
       markInjectedCutoffs,
