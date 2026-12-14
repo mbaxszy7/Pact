@@ -10623,15 +10623,16 @@ describe('AgyAgentAdapter Round-2 final review regressions', () => {
       expect(results.toctouSrcText).toMatch(/revoked or superseded before execution/iu)
       expect(results.toctouRevErr).toBe(true)
       expect(results.toctouRevText).toMatch(/revoked or superseded before execution/iu)
-      expect(harness.responses.find((r) => r.id === 'perm-toctou-allow-src')?.result).toMatchObject(
-        { outcome: { optionId: 'allow' } },
-      )
+      // Same-chunk revocation cancels queued pre-write allow_once before the first byte writes!
+      expect(harness.responses.find((r) => r.id === 'perm-toctou-allow-src')?.result).toEqual({
+        outcome: { outcome: 'cancelled' },
+      })
       expect(
         harness.responses.find((r) => r.id === 'perm-toctou-revoke-src')?.result,
       ).toMatchObject({ outcome: { optionId: 'deny' } })
-      expect(harness.responses.find((r) => r.id === 'perm-toctou-allow-rev')?.result).toMatchObject(
-        { outcome: { optionId: 'allow' } },
-      )
+      expect(harness.responses.find((r) => r.id === 'perm-toctou-allow-rev')?.result).toEqual({
+        outcome: { outcome: 'cancelled' },
+      })
       expect(
         harness.responses.find((r) => r.id === 'perm-toctou-revoke-rev')?.result,
       ).toMatchObject({ outcome: { optionId: 'deny' } })

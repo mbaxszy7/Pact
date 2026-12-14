@@ -47,6 +47,7 @@ import {
   type AcpSessionDescriptor,
   type ActiveAgyRun,
   type AgyToolState,
+  type ValidatedAgyFrame,
 } from './types'
 
 export function parseAcpSessionDescriptor(
@@ -191,21 +192,34 @@ export function findAllowOnceOptionId(options: unknown): string | undefined {
 export function buildAgyPermissionCard(
   params: Record<string, unknown>,
   cwd: string,
+  validated?: ValidatedAgyFrame,
 ): {
   request: Omit<NativePermissionRequest, 'id' | 'createdAt'>
   responses: Map<string, object>
   allowDecisionIds: ReadonlySet<string>
 } {
   const toolCall = isPlainObject(params.toolCall) ? params.toolCall : {}
-  const toolName = asString(toolCall.name) ?? asString(toolCall.title) ?? 'tool'
+  const validatedToolName =
+    validated?.explicitToolName ??
+    (validated?.mcpWrapper?.kind === 'valid' ? validated.mcpWrapper.canonicalToolName : undefined)
+  const toolName =
+    validatedToolName ?? asString(toolCall.name) ?? asString(toolCall.title) ?? 'tool'
   const rawTitle = asString(toolCall.title) ?? `Antigravity wants to run ${toolName}`
   const title = safeNativePermissionText(rawTitle, 240) || 'Antigravity permission request'
 
-  const args = isPlainObject(toolCall.args)
-    ? toolCall.args
-    : isPlainObject(toolCall.rawInput)
-      ? toolCall.rawInput
-      : undefined
+  const validatedArgs =
+    validated?.mcpWrapper?.kind === 'valid'
+      ? validated.mcpWrapper.unwrappedArgs
+      : validated?.argsEvidence.kind === 'present'
+        ? validated.argsEvidence.args
+        : undefined
+  const args =
+    validatedArgs ??
+    (isPlainObject(toolCall.args)
+      ? toolCall.args
+      : isPlainObject(toolCall.rawInput)
+        ? toolCall.rawInput
+        : undefined)
   const detailLines: string[] = [`Tool: ${toolName}`]
   if (args) {
     const command = asString(args.CommandLine ?? args.command)
@@ -770,6 +784,7 @@ export class AgyTurnInteractionRouter {
         validated.tokens.hasConflictingTokens ||
         validated.toolCallIdInvalid ||
         validated.argsEvidence.kind === 'invalid_or_conflict' ||
+        validated.mcpWrapper?.kind === 'invalid' ||
         (validated.statusPresent &&
           (validated.statusInvalid ||
             validated.status === 'completed' ||
@@ -786,7 +801,7 @@ export class AgyTurnInteractionRouter {
     let permissionCardValid = false
     if (method === 'session/request_permission' && !permRequestInvalid) {
       try {
-        preBuiltPermissionCard = buildAgyPermissionCard(reqParams, canonicalCwd)
+        preBuiltPermissionCard = buildAgyPermissionCard(reqParams, canonicalCwd, validated)
         permissionCardValid = true
       } catch {
         permissionCardValid = false

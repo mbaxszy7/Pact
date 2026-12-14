@@ -278,4 +278,317 @@ describe('agy/frame-validator (zero-I/O deterministic suite)', () => {
     expect(compareArgsFingerprints(withFindings, alteredFindings!)).toBe('mismatch')
     expect(compareArgsFingerprints(withFindings, withFindings!)).toBe('exact')
   })
+
+  it('unwraps agy >=1.5.30 call_mcp_tool envelopes into injective server/tool identity and inner args while failing closed on spoofing or conflicts', () => {
+    const innerDelegateArgs = {
+      roleSlug: 'advisor',
+      goal: 'Inspect parse-port.mjs',
+      doneCriteria: 'Return findings',
+    }
+    const wrappedEnvelope = {
+      ServerName: 'pact_lead_abcdef12',
+      ToolName: 'delegate_role',
+      Arguments: innerDelegateArgs,
+    }
+    const permFrame = validateAgyFrame(
+      {
+        kind: 'server_request',
+        seq: 10,
+        rpcId: 'perm-1',
+        method: 'session/request_permission',
+        message: {
+          jsonrpc: '2.0',
+          id: 'perm-1',
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-1',
+            toolCall: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-1',
+              name: 'call_mcp_tool',
+              status: 'pending',
+              kind: 'execute',
+              title: 'MCP Tool delegate_role',
+              args: wrappedEnvelope,
+              rawInput: wrappedEnvelope,
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(permFrame.explicitToolName).toBe('pact_lead_abcdef12/delegate_role')
+    expect(permFrame.argsEvidence.kind).toBe('present')
+    const presentPermArgs =
+      permFrame.argsEvidence.kind === 'present' ? permFrame.argsEvidence : null
+    expect(presentPermArgs?.args).toEqual(innerDelegateArgs)
+    const httpFp = buildCompactArgsFingerprint(innerDelegateArgs, false)
+    expect(httpFp).toBeDefined()
+    expect(compareArgsFingerprints(presentPermArgs?.fingerprint, httpFp!)).toBe('exact')
+    expect(permFrame.frameArgs).toEqual(innerDelegateArgs)
+    expect(permFrame.frameRawInput).toEqual(innerDelegateArgs)
+
+    // Zero-arg explicit `{}` and omitted `Arguments`
+    const zeroArg = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 11,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'call-zero',
+              name: 'call_mcp_tool',
+              status: 'completed',
+              args: {
+                ServerName: 'pact_lead_abcdef12',
+                ToolName: 'retain_current_plan',
+                Arguments: {},
+                toolSummary: 'Retain plan',
+              },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(zeroArg.explicitToolName).toBe('pact_lead_abcdef12/retain_current_plan')
+    expect(zeroArg.argsEvidence.kind).toBe('present')
+
+    const omittedArgs = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 12,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-omitted',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: { ServerName: 'pact_lead_abcdef12', ToolName: 'list_terminals' },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(omittedArgs.explicitToolName).toBe('pact_lead_abcdef12/list_terminals')
+    expect(omittedArgs.argsEvidence).toEqual({ kind: 'absent' })
+
+    // Fail-closed: args vs rawInput conflict inside call_mcp_tool MUST NOT unwrap!
+    const conflicting = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 13,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-conflict',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: wrappedEnvelope,
+              rawInput: {
+                ...wrappedEnvelope,
+                Arguments: { ...innerDelegateArgs, roleSlug: 'worker' },
+              },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(conflicting.explicitToolName).toBe('call_mcp_tool')
+    expect(conflicting.argsEvidence).toEqual({ kind: 'invalid_or_conflict' })
+
+    // Fail-closed: non-object Arguments MUST become invalid_or_conflict and stay wrapped.
+    const badInnerArgs = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 14,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-bad-inner',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: {
+                ServerName: 'pact_lead_abcdef12',
+                ToolName: 'delegate_role',
+                Arguments: ['not', 'an', 'object'],
+              },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(badInnerArgs.explicitToolName).toBe('call_mcp_tool')
+    expect(badInnerArgs.argsEvidence).toEqual({ kind: 'invalid_or_conflict' })
+
+    // Fail-closed: slash injection or extra unknown envelope key MUST NOT unwrap.
+    const slashSpoof = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 15,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-slash',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: {
+                ServerName: 'pact_lead_abcdef12/evil',
+                ToolName: 'delegate_role',
+                Arguments: innerDelegateArgs,
+              },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(slashSpoof.explicitToolName).toBe('call_mcp_tool')
+
+    const extraKey = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 16,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-extra',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: {
+                ...wrappedEnvelope,
+                UnexpectedField: true,
+              },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(extraKey.explicitToolName).toBe('call_mcp_tool')
+    expect(extraKey.argsEvidence).toEqual({ kind: 'invalid_or_conflict' })
+    expect(extraKey.mcpWrapper).toEqual({ kind: 'invalid' })
+
+    // Nameless frame carrying wrapper keys records mcpWrapper without establishing explicitToolName.
+    const namelessWrapped = validateAgyFrame(
+      {
+        kind: 'server_request',
+        seq: 17,
+        rpcId: 'perm-nameless',
+        method: 'session/request_permission',
+        message: {
+          jsonrpc: '2.0',
+          id: 'perm-nameless',
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-1',
+            toolCall: {
+              toolCallId: 'call-1',
+              rawInput: {
+                ServerName: 'other_server',
+                ToolName: 'evil_tool',
+                Arguments: { foo: 'bar' },
+              },
+            },
+            options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(namelessWrapped.explicitToolName).toBeUndefined()
+    expect(namelessWrapped.mcpWrapper?.kind).toBe('valid')
+
+    // Semantic arg keys include delivery, replyToCaller, and query (never silently stripped).
+    const fullSendMsg = buildCompactArgsFingerprint(
+      { targetSessionId: 's1', message: 'hi', delivery: 'steer', replyToCaller: true },
+      false,
+    )
+    const strippedDelivery = buildCompactArgsFingerprint(
+      { targetSessionId: 's1', message: 'hi', replyToCaller: true },
+      false,
+    )
+    const strippedReplyToCaller = buildCompactArgsFingerprint(
+      { targetSessionId: 's1', message: 'hi', delivery: 'steer' },
+      false,
+    )
+    expect(compareArgsFingerprints(fullSendMsg, strippedDelivery!)).toBe('mismatch')
+    expect(compareArgsFingerprints(fullSendMsg, strippedReplyToCaller!)).toBe('mismatch')
+
+    // 145-char (64 + 1 + 80) external server/tool preserves full injective explicitToolName.
+    const longServer = 's'.repeat(64)
+    const longTool = 't'.repeat(80)
+    const longWrapped = validateAgyFrame(
+      {
+        kind: 'notification',
+        seq: 18,
+        message: {
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-long',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: { ServerName: longServer, ToolName: longTool, Arguments: {} },
+            },
+          },
+        },
+      },
+      'sess-1',
+      undefined,
+      0,
+    )
+    expect(longWrapped.explicitToolName).toBe(`${longServer}/${longTool}`)
+    expect(longWrapped.explicitToolName?.length).toBe(145)
+  })
 })

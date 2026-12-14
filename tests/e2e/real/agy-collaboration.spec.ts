@@ -582,7 +582,7 @@ async function runKeylessPortVerification(
   projectDirectory: string,
   options: { verifyFallback?: boolean } = {},
 ): Promise<{ passed: boolean; assertionFailure: boolean }> {
-  const configuredEnvDir = process.env['PACT_E2E_ENV_DIR'] ?? resolve(import.meta.dirname, 'env')
+  const configuredEnvDir = process.env['PACT_E2E_ENV_DIR'] ?? resolve(import.meta.dirname, '../env')
   const forbiddenPaths = [fixtureDir, configuredEnvDir]
 
   const baseTest = await runIsolatedKeylessProjectNode({

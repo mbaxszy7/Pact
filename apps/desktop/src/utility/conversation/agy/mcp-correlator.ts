@@ -291,6 +291,17 @@ export class McpCallCorrelator {
     return this.activeAcpToolCalls.get(toolCallId)?.toolName
   }
 
+  isCallAuthorizedOpen(toolCallId: string, expectedToolName: string): boolean {
+    if (this.closed || this.revoked) return false
+    const entry = this.activeAcpToolCalls.get(toolCallId)
+    return (
+      entry !== undefined &&
+      entry.lifecycle === 'open' &&
+      entry.toolName === expectedToolName &&
+      !this.retiredCallIdDigests.has(hashCallIdDigest(toolCallId))
+    )
+  }
+
   private computeAcpCallBytes(entry: ActiveAcpMcpCall): number {
     let bytes =
       AGY_MCP_TERMINAL_STUB_BYTES +

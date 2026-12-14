@@ -308,6 +308,13 @@ export class AgyRunMcpServer {
     return tool !== undefined ? `mcp_${this.serverName}_${tool}` : undefined
   }
 
+  isCallAuthorizedOpen(toolCallId: string, rawToolName: string): boolean {
+    const authorized = this.isAuthorizedMcpToolCallName(rawToolName)
+    return (
+      authorized !== undefined && this.correlator.isCallAuthorizedOpen(toolCallId, authorized.tool)
+    )
+  }
+
   observeNonPactCall(toolCallId: string | undefined, allCanonicalTokens: readonly string[]): void {
     this.correlator.observeNonPactCall(toolCallId, allCanonicalTokens)
   }
@@ -505,7 +512,7 @@ export class AgyRunMcpServer {
         `${prefix}propose_lead_session_action({ actionKind: "create_session"|"send_session_message"|"organize_session", targetLabel: string(1..200), draftInstruction: string(1..2400), targetSessionId?: uuid, targetProjectId?: uuid, crossProject?: boolean })`,
       )
     }
-    return `Registered Pact MCP tools on "${this.serverName}": ${contracts.join('; ')}. Call ONLY this turn's "${prefix}*" MCP tools directly using the contracts above (ignore any closed mcp_pact_* tools from earlier turns); never call read_file on <appDataDir>/mcp paths or run shell commands to inspect MCP directories.`
+    return `Registered Pact MCP tools on "${this.serverName}": ${contracts.join('; ')}. Call ONLY this turn's "${this.serverName}" MCP tools directly (either "${prefix}<tool>" or via call_mcp_tool with ServerName="${this.serverName}", ToolName="<tool>", and Arguments={...} using {} for zero-arg tools) using the contracts above (ignore any closed mcp_pact_* or pact_* tools from earlier turns); never call read_file on <appDataDir>/mcp paths or run shell commands to inspect MCP directories.`
   }
 
   isAuthorizedMcpToolCallName(rawToolName: string): { tool: string } | undefined {

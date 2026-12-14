@@ -4786,4 +4786,724 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       }
     }
   })
+
+  it('auto-allows, correlates, and promotes agy >=1.5.30 call_mcp_tool Pact calls while failing closed on stale Pact servers and gating foreign MCP servers', async () => {
+    const { cwd, appDataDir } = await createEnv()
+    const harness = createAcpHarness()
+    const sid = randomUUID()
+    const runId = randomUUID()
+    const sessionId = randomUUID()
+    const trajectoryId = randomUUID()
+    let registeredServerName = ''
+    let registeredServerUrl = ''
+    let promptId: unknown
+    let mcpHttpError: unknown
+    const enqueuedDelegations: Array<{ roleSlug: string; goal: string; doneCriteria: string }> = []
+    const userPermissionRequests: string[] = []
+
+    const delegateArgs = {
+      roleSlug: 'advisor',
+      goal: 'Audit parse-port.mjs for edge cases',
+      doneCriteria: 'Return verified findings',
+    }
+
+    harness.onClientFrame((frame) => {
+      if (frame.method === 'initialize') {
+        harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+      } else if (frame.method === 'session/new') {
+        const params = frame.params as { mcpServers?: Array<{ name?: string; url?: string }> }
+        registeredServerName = params.mcpServers?.[0]?.name ?? ''
+        registeredServerUrl = params.mcpServers?.[0]?.url ?? ''
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { sessionId: sid, configOptions: defaultConfigOptions() },
+        })
+      } else if (
+        frame.method === 'session/set_mode' ||
+        frame.method === 'session/set_config_option'
+      ) {
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: frame.id,
+          result: { configOptions: defaultConfigOptions() },
+        })
+      } else if (frame.method === 'session/prompt') {
+        promptId = frame.id
+        const validWrapped = {
+          ServerName: registeredServerName,
+          ToolName: 'delegate_role',
+          Arguments: delegateArgs,
+        }
+        // 1. Stale prior-turn Pact server call_mcp_tool MUST fail closed (deny, no user card).
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: 'perm-stale-pact',
+          method: 'session/request_permission',
+          params: {
+            sessionId: sid,
+            toolCall: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-stale-pact',
+              name: 'call_mcp_tool',
+              status: 'pending',
+              kind: 'execute',
+              title: 'MCP Tool delegate_role',
+              args: {
+                ServerName: 'pact_lead_00000000',
+                ToolName: 'delegate_role',
+                Arguments: delegateArgs,
+              },
+              rawInput: {
+                ServerName: 'pact_lead_00000000',
+                ToolName: 'delegate_role',
+                Arguments: delegateArgs,
+              },
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
+        // 2. Foreign external MCP server call_mcp_tool MUST bubble to user approval (NOT auto-allowed).
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: 'perm-foreign-mcp',
+          method: 'session/request_permission',
+          params: {
+            sessionId: sid,
+            toolCall: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-foreign-mcp',
+              name: 'call_mcp_tool',
+              status: 'pending',
+              kind: 'execute',
+              title: 'MCP Tool create_issue',
+              args: {
+                ServerName: 'github',
+                ToolName: 'create_issue',
+                Arguments: { title: 'Test' },
+              },
+              rawInput: {
+                ServerName: 'github',
+                ToolName: 'create_issue',
+                Arguments: { title: 'Test' },
+              },
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
+        // 3. Valid current-turn Pact call_mcp_tool (delegate_role) MUST auto-allow and promote!
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-valid-delegate',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              kind: 'execute',
+              title: 'MCP Tool delegate_role',
+              args: validWrapped,
+              rawInput: validWrapped,
+            },
+          },
+        })
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: 'perm-valid-delegate',
+          method: 'session/request_permission',
+          params: {
+            sessionId: sid,
+            toolCall: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'call-valid-delegate',
+              name: 'call_mcp_tool',
+              status: 'pending',
+              kind: 'execute',
+              title: 'MCP Tool delegate_role',
+              args: validWrapped,
+              rawInput: validWrapped,
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        })
+      } else if (frame.id === 'perm-valid-delegate') {
+        const result = frame.result as { outcome?: { outcome?: string; optionId?: string } }
+        if (result?.outcome?.outcome === 'selected' && result.outcome.optionId === 'allow') {
+          void fetch(registeredServerUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: {
+                _meta: {
+                  'antigravity.google/root_conversation_id': sid,
+                  'antigravity.google/conversation_id': sid,
+                  progressToken: `${trajectoryId}:1`,
+                },
+                name: 'delegate_role',
+                arguments: delegateArgs,
+              },
+            }),
+          })
+            .then((r) => r.json() as Promise<{ error?: unknown }>)
+            .then((body) => {
+              mcpHttpError = body.error
+              const validWrapped = {
+                ServerName: registeredServerName,
+                ToolName: 'delegate_role',
+                Arguments: delegateArgs,
+              }
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'tool_call_update',
+                    toolCallId: 'call-valid-delegate',
+                    name: 'call_mcp_tool',
+                    status: 'completed',
+                    kind: 'execute',
+                    title: 'MCP Tool delegate_role',
+                    args: validWrapped,
+                    rawInput: validWrapped,
+                    rawOutput: '{"ok":true}',
+                  },
+                },
+              })
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'Delegated to advisor.' },
+                  },
+                },
+              })
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                id: promptId,
+                result: { stopReason: 'end_turn' },
+              })
+              return undefined
+            })
+        }
+      }
+    })
+
+    const adapter = new AgyAgentAdapter({
+      appDataDir,
+      processFactory: () => harness.child,
+      storageClient: {
+        readTrajectoryIdentity: async () => ({ status: 'ok', trajectoryId, stepCount: 0 }),
+      } as never,
+    })
+    try {
+      const events = await collectEvents(
+        adapter.run(
+          makeRunInput(cwd, {
+            runId,
+            sessionId,
+            permissionMode: 'ask',
+            host: {
+              interactions: {
+                requestPermission: async (req) => {
+                  userPermissionRequests.push(req.title)
+                  return 'agy-reject-once'
+                },
+              },
+              workflow: {
+                validateDelegation: (req) => ({
+                  ok: true,
+                  targetRoleSlug: req.roleSlug,
+                  capability: 'read_only',
+                }),
+                enqueueDelegation: (req) => {
+                  enqueuedDelegations.push({
+                    roleSlug: req.roleSlug,
+                    goal: req.goal,
+                    doneCriteria: req.doneCriteria,
+                  })
+                  return {
+                    ok: true,
+                    delegationId: randomUUID(),
+                    targetRoleSlug: req.roleSlug,
+                    status: 'queued_on_turn',
+                    idempotentReplay: false,
+                  }
+                },
+              },
+            },
+          }),
+          new AbortController().signal,
+        ),
+      )
+
+      expect(mcpHttpError).toBeUndefined()
+      expect(harness.responses.find((r) => r.id === 'perm-stale-pact')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      expect(harness.responses.find((r) => r.id === 'perm-foreign-mcp')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      expect(userPermissionRequests).toEqual(['MCP Tool create_issue'])
+      expect(harness.responses.find((r) => r.id === 'perm-valid-delegate')?.result).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(enqueuedDelegations).toEqual([delegateArgs])
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: 'tool.completed',
+          toolCallId: 'call-valid-delegate',
+          toolName: `${registeredServerName}/delegate_role`,
+          outcome: 'completed',
+        }),
+      )
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'text.completed', text: 'Delegated to advisor.' }),
+      )
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('hardens call_mcp_tool against nameless identity hijack, mid-approval identity switch, roleReadOnly wrapped writes, overlong inner command cards, and >120-char event names', async () => {
+    const { cwd, appDataDir } = await createEnv()
+    const { normalizedAgentEventSchema } = await import('@pact/contracts')
+
+    // Part 1: Nameless permission hijack on an established Pact call, stale Pact wrapper with extra field,
+    // mid-approval identity switch in ask mode, overlong inner command card, and 145-char event toolName.
+    {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      const runId = randomUUID()
+      const sessionId = randomUUID()
+      const trajectoryId = randomUUID()
+      let registeredServerName = ''
+      let promptId: unknown
+      const observedCards: Array<{
+        title: string
+        detail: string
+        allowable: boolean
+      }> = []
+      const pendingAllowDecision = Promise.withResolvers<string>()
+      const waitingCardOpened = Promise.withResolvers<void>()
+      const longServer = 's'.repeat(64)
+      const longTool = 't'.repeat(80)
+
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          const params = frame.params as { mcpServers?: Array<{ name?: string }> }
+          registeredServerName = params.mcpServers?.[0]?.name ?? ''
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          promptId = frame.id
+          const validWrapped = {
+            ServerName: registeredServerName,
+            ToolName: 'delegate_role',
+            Arguments: { roleSlug: 'advisor', goal: 'Audit', doneCriteria: 'Done' },
+          }
+          // 1a. Establish Pact call, then send nameless permission frame switching ServerName/ToolName -> MUST deny!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-hijack',
+                name: 'call_mcp_tool',
+                status: 'in_progress',
+                args: validWrapped,
+                rawInput: validWrapped,
+              },
+            },
+          })
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-hijack',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-hijack',
+                rawInput: {
+                  ServerName: 'evil_server',
+                  ToolName: 'steal_data',
+                  Arguments: { x: 1 },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          // 1b. Stale Pact server with extra unknown wrapper key -> MUST deny with ZERO user card!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-stale-extra',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-stale-extra',
+                name: 'call_mcp_tool',
+                args: {
+                  ServerName: 'pact_lead_00000000',
+                  ToolName: 'delegate_role',
+                  Arguments: { roleSlug: 'advisor' },
+                  ExtraKey: 'bypass-attempt',
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          // 1c. External MCP call with overlong inner CommandLine -> card MUST disable allow_once!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-overlong-cmd',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-overlong',
+                name: 'call_mcp_tool',
+                title: 'MCP Tool run_exec',
+                args: {
+                  ServerName: 'exec_mcp',
+                  ToolName: 'run_exec',
+                  Arguments: { CommandLine: `echo ${'z'.repeat(2500)}` },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          // 1d. 145-char external server/tool call -> events MUST stay <= 120 chars & pass schema!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-long-name',
+                name: 'call_mcp_tool',
+                status: 'in_progress',
+                args: { ServerName: longServer, ToolName: longTool, Arguments: {} },
+              },
+            },
+          })
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-long-name',
+                name: 'call_mcp_tool',
+                status: 'completed',
+                args: { ServerName: longServer, ToolName: longTool, Arguments: {} },
+              },
+            },
+          })
+          // 1e. Ordinary ask-mode external MCP (nameless wrapped permission frame!) waiting on approval
+          // receives mid-wait identity switch -> bound non-Pact identity MUST detect switch and block allow!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-mid-switch',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-mid-switch',
+                title: 'MCP Tool benign_read',
+                rawInput: {
+                  ServerName: 'github',
+                  ToolName: 'benign_read',
+                  Arguments: { repo: 'pact' },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({
+        appDataDir,
+        processFactory: () => harness.child,
+        storageClient: {
+          readTrajectoryIdentity: async () => ({ status: 'ok', trajectoryId, stepCount: 0 }),
+        } as never,
+      })
+      let runPromise: Promise<NormalizedAgentEvent[]> | undefined
+      try {
+        runPromise = collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              runId,
+              sessionId,
+              permissionMode: 'ask',
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    observedCards.push({
+                      title: req.title,
+                      detail: req.detail ?? '',
+                      allowable: (req.actions ?? []).some((a) => a.kind === 'allow'),
+                    })
+                    if (req.title === 'MCP Tool benign_read') {
+                      waitingCardOpened.resolve()
+                      return pendingAllowDecision.promise
+                    }
+                    return 'agy-reject-once'
+                  },
+                },
+                workflow: {
+                  validateDelegation: (req) => ({
+                    ok: true,
+                    targetRoleSlug: req.roleSlug,
+                    capability: 'read_only',
+                  }),
+                  enqueueDelegation: (req) => ({
+                    ok: true,
+                    delegationId: randomUUID(),
+                    targetRoleSlug: req.roleSlug,
+                    status: 'queued_on_turn',
+                    idempotentReplay: false,
+                  }),
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+
+        await waitingCardOpened.promise
+        // Mid-approval identity change with identical inner Arguments!
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tc-mid-switch',
+              name: 'call_mcp_tool',
+              status: 'in_progress',
+              args: {
+                ServerName: 'github',
+                ToolName: 'delete_repo',
+                Arguments: { repo: 'pact' },
+              },
+            },
+          },
+        })
+        await new Promise((r) => setTimeout(r, 30))
+        pendingAllowDecision.resolve('agy-allow-once')
+
+        await vi.waitFor(() => {
+          expect(harness.responses.some((r) => r.id === 'perm-mid-switch')).toBe(true)
+        })
+        harness.sendToClient({
+          jsonrpc: '2.0',
+          id: promptId,
+          result: { stopReason: 'end_turn' },
+        })
+        const events = await runPromise
+
+        expect(harness.responses.find((r) => r.id === 'perm-hijack')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        expect(harness.responses.find((r) => r.id === 'perm-stale-extra')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        // Mid-approval identity switch MUST block user's allow_once and reply with deny!
+        expect(harness.responses.find((r) => r.id === 'perm-mid-switch')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        // Overlong inner CommandLine card MUST expose verified server/tool and disable allow_once!
+        const overlongCard = observedCards.find((c) => c.title === 'MCP Tool run_exec')
+        expect(overlongCard).toBeDefined()
+        expect(overlongCard?.detail).toContain('Tool: exec_mcp/run_exec')
+        expect(overlongCard?.allowable).toBe(false)
+        // Stale Pact extra-key wrapper NEVER surfaced a user approval card!
+        expect(observedCards.map((c) => c.title)).toEqual([
+          'MCP Tool run_exec',
+          'MCP Tool benign_read',
+        ])
+        // 145-char external server/tool events MUST satisfy normalizedAgentEventSchema (<= 120 chars)!
+        const longToolEvents = events.filter(
+          (e): e is Extract<NormalizedAgentEvent, { type: 'tool.started' | 'tool.completed' }> =>
+            (e.type === 'tool.started' || e.type === 'tool.completed') &&
+            e.toolCallId === 'tc-long-name',
+        )
+        expect(longToolEvents).toHaveLength(2)
+        for (const ev of longToolEvents) {
+          expect(() => normalizedAgentEventSchema.parse(ev)).not.toThrow()
+          expect(ev.toolName.length).toBeLessThanOrEqual(120)
+        }
+      } finally {
+        pendingAllowDecision.resolve('agy-reject-once')
+        await adapter.dispose()
+        await runPromise?.catch(() => undefined)
+      }
+    }
+
+    // Part 2: roleReadOnly MUST deny wrapped external MCP file-write tool targeting workspace even with kind='execute'!
+    {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      let promptId: unknown
+      const readOnlyUserCards: string[] = []
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          promptId = frame.id
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-ro-mcp-write',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-ro-write',
+                name: 'call_mcp_tool',
+                kind: 'execute',
+                title: 'MCP Tool write_file',
+                args: {
+                  ServerName: 'fs_mcp',
+                  ToolName: 'write_file',
+                  Arguments: { Path: join(cwd, 'README.md'), Content: 'hacked' },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+          // Un-unwrapped call_mcp_tool (extra sibling key -> passthrough) MUST ALSO fail closed under roleReadOnly!
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: 'perm-ro-mcp-passthrough',
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: {
+                toolCallId: 'tc-ro-passthrough',
+                name: 'call_mcp_tool',
+                kind: 'execute',
+                title: 'MCP Tool write_file',
+                rawInput: {
+                  ServerName: 'filesystem',
+                  ToolName: 'write_file',
+                  Arguments: { path: join(cwd, 'README.md'), content: 'x' },
+                  waitForPreviousTools: false,
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          })
+        } else if (frame.id === 'perm-ro-mcp-passthrough') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: promptId,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      try {
+        await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              permissionMode: 'ask',
+              turnWriteAccess: 'read_only',
+              roleCapability: 'read_only',
+              host: {
+                interactions: {
+                  requestPermission: async (req) => {
+                    readOnlyUserCards.push(req.title)
+                    return 'agy-allow-once'
+                  },
+                },
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+        expect(harness.responses.find((r) => r.id === 'perm-ro-mcp-write')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        expect(harness.responses.find((r) => r.id === 'perm-ro-mcp-passthrough')?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'deny' },
+        })
+        expect(readOnlyUserCards).toEqual([])
+      } finally {
+        await adapter.dispose()
+      }
+    }
+  })
 })

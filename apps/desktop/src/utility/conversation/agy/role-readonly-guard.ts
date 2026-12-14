@@ -161,8 +161,14 @@ export function classifyAgyFileOperation(input: {
   readonly observedFileEdit?: boolean | undefined
   readonly observedMoveOrRename?: boolean | undefined
 }): { readonly isMoveOrRename: boolean; readonly isFileEditTool: boolean } {
-  const isKnownMoveName = AGY_FILE_MOVE_NAME_RE.test(input.verifiedName)
-  const isKnownFileWriteName = AGY_FILE_WRITE_TOOL_NAMES.has(input.verifiedName)
+  const slashIdx = input.verifiedName.lastIndexOf('/')
+  const leafOperationName =
+    slashIdx >= 0 ? input.verifiedName.slice(slashIdx + 1) : input.verifiedName
+  const isKnownMoveName =
+    AGY_FILE_MOVE_NAME_RE.test(input.verifiedName) || AGY_FILE_MOVE_NAME_RE.test(leafOperationName)
+  const isKnownFileWriteName =
+    AGY_FILE_WRITE_TOOL_NAMES.has(input.verifiedName) ||
+    AGY_FILE_WRITE_TOOL_NAMES.has(leafOperationName)
   const isKnownFileEditKind =
     input.verifiedKind !== undefined && AGY_FILE_EDIT_KINDS.has(input.verifiedKind)
   const hasKnownNonFileKind =
@@ -295,21 +301,34 @@ export function accumulateAgyToolSecurityFacts(
   item: Record<string, unknown>,
   validated: ValidatedAgyFrame,
 ): void {
-  const explicitLower = (validated.explicitToolName ?? state.explicitToolName ?? '')
+  const explicitLower = (
+    validated.explicitToolName ??
+    (validated.mcpWrapper?.kind === 'valid' ? validated.mcpWrapper.canonicalToolName : undefined) ??
+    state.explicitToolName ??
+    ''
+  )
     .trim()
     .toLowerCase()
+  const effectiveArgsEvidence =
+    validated.mcpWrapper?.kind === 'valid'
+      ? validated.mcpWrapper.argsEvidence
+      : validated.argsEvidence
   const classifiedKind = classifyAgyToolKind(asString(item.kind))
   if (classifiedKind !== undefined) {
     state.observedKind = classifiedKind
   }
   const hasDiff = hasAgyDiffContent(item)
   const collected = collectAgyTargetPaths(item)
-  if (!collected.complete || validated.argsEvidence.kind === 'invalid_or_conflict') {
+  if (
+    !collected.complete ||
+    effectiveArgsEvidence.kind === 'invalid_or_conflict' ||
+    validated.mcpWrapper?.kind === 'invalid'
+  ) {
     state.observedTargetEvidenceIncomplete = true
   }
   const argSources = [
     item,
-    ...(validated.argsEvidence.kind === 'present' ? [validated.argsEvidence.args] : []),
+    ...(effectiveArgsEvidence.kind === 'present' ? [effectiveArgsEvidence.args] : []),
     ...(state.mergedArgs ? [state.mergedArgs] : []),
   ]
   const incomingPaths = [...collected.paths]
@@ -461,24 +480,33 @@ export function tryAccumulateAgyToolSecurityFacts(
   resizeToolStateBytes?: (state: AgyToolState, nextBytes: number) => void,
 ): boolean {
   const candidate: AgyToolState = { ...state }
-  if (validated.explicitToolNameInvalid) {
+  const effectiveName =
+    validated.explicitToolName ??
+    (validated.mcpWrapper?.kind === 'valid' ? validated.mcpWrapper.canonicalToolName : undefined)
+  const effectiveArgsEvidence =
+    validated.mcpWrapper?.kind === 'valid'
+      ? validated.mcpWrapper.argsEvidence
+      : validated.argsEvidence
+  if (validated.explicitToolNameInvalid || validated.mcpWrapper?.kind === 'invalid') {
     candidate.toolIdentityConflicted = true
+    candidate.denyPendingPermissions = true
   } else if (
-    validated.explicitToolName &&
+    effectiveName &&
     candidate.explicitToolName &&
-    candidate.explicitToolName !== validated.explicitToolName
+    candidate.explicitToolName !== effectiveName
   ) {
     candidate.toolIdentityConflicted = true
-  } else if (validated.explicitToolName && !candidate.explicitToolName) {
-    candidate.explicitToolName = validated.explicitToolName
+    candidate.denyPendingPermissions = true
+  } else if (effectiveName && !candidate.explicitToolName) {
+    candidate.explicitToolName = effectiveName
   }
-  if (validated.argsEvidence.kind === 'invalid_or_conflict') {
+  if (effectiveArgsEvidence.kind === 'invalid_or_conflict') {
     candidate.argsConflicted = true
     candidate.denyPendingPermissions = true
-  } else if (validated.argsEvidence.kind === 'present') {
+  } else if (effectiveArgsEvidence.kind === 'present') {
     const mergedFp = mergeArgsFingerprints(
       candidate.observedArgsFingerprint,
-      validated.argsEvidence.fingerprint,
+      effectiveArgsEvidence.fingerprint,
     )
     if (mergedFp.kind === 'conflict') {
       candidate.argsConflicted = true
@@ -524,6 +552,7 @@ export function isAgyToolStateDisallowedWorkspaceWrite(state: AgyToolState, cwd:
     return true
   }
   const verifiedName = (state.explicitToolName ?? '').trim().toLowerCase()
+  if (verifiedName === 'call_mcp_tool') return true
   const verifiedKind = state.observedKind
   const isMoveOrRename = Boolean(state.observedMoveOrRename)
   const isFileEditTool = Boolean(state.observedFileEdit) || isMoveOrRename
@@ -570,6 +599,7 @@ export function isAgyRoleReadOnlyDisallowedWorkspaceWrite(
     return true
   }
   const verifiedName = (exactToolName || existingTool?.explicitToolName || '').trim().toLowerCase()
+  if (verifiedName === 'call_mcp_tool') return true
   const verifiedKind = classifyAgyToolKind(asString(toolCall.kind)) ?? existingTool?.observedKind
   const hasDiff =
     hasAgyDiffContent(toolCall) ||
