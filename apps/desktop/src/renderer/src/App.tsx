@@ -41,6 +41,7 @@ import { useWorkspacePanels } from './app/useWorkspacePanels'
 import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
 import { useConversation } from './components/conversation/useConversation'
 import { LocalTelemetryOverlay } from './components/local-telemetry/LocalTelemetryOverlay'
+import { useLocalTelemetry } from './components/local-telemetry/useLocalTelemetry'
 import { NativeAttentionView } from './components/native-presence/NativeAttentionView'
 import { NativeQuitConfirmation } from './components/native-presence/NativeQuitConfirmation'
 import { localizeAppError } from './components/runtime-preparation/runtime-cli-format'
@@ -51,6 +52,7 @@ import {
 } from './components/runtime-preparation/RuntimePreparationView'
 import { AgentClisSettingsView } from './components/settings/agent-clis/AgentClisSettingsView'
 import { AppearanceSettingsView } from './components/settings/appearance/AppearanceSettingsView'
+import { LocalTelemetrySettingsView } from './components/settings/local-telemetry/LocalTelemetrySettingsView'
 import { RemoteControlSettingsView } from './components/settings/remote-control/RemoteControlSettingsView'
 import {
   DefaultSessionOnboardingView,
@@ -908,12 +910,18 @@ function App(): React.JSX.Element {
     : sideChatsTabVisible && activeSideChatId
       ? activeSideChatId
       : (selectedSessionId ?? null)
+  const localTelemetry = useLocalTelemetry(activeLocalTelemetrySessionId)
+  const effectiveSettingsPage: SettingsPage =
+    settingsPage === 'local-telemetry' && !localTelemetry.enabled
+      ? 'session-defaults'
+      : settingsPage
   const renderWithLocalTelemetry = (screen: React.JSX.Element): React.JSX.Element => (
     <>
       {screen}
       <LocalTelemetryOverlay
         sessionId={activeLocalTelemetrySessionId}
         suspended={Boolean(presence.nativeQuitState)}
+        telemetry={localTelemetry}
       />
     </>
   )
@@ -1362,11 +1370,13 @@ function App(): React.JSX.Element {
           remoteControlActive={Boolean(
             remoteControl.status?.relayConfigured && remoteControl.status?.hostEnabled,
           )}
+          localTelemetryEnabled={localTelemetry.enabled}
+          localTelemetryAnalyzingCount={localTelemetry.activeCount + localTelemetry.queuedCount}
           remoteControl={remoteControl}
           onSelectRemoteSession={selectRemoteSession}
           onStartRemoteSession={startRemoteSession}
           onSwitchToLocalHost={switchToLocalHost}
-          settingsPage={settingsPage}
+          settingsPage={effectiveSettingsPage}
           onOpenSettings={openSettingsPage}
           onOpenProjectDefaults={openProjectDefaults}
           onBackToApp={backToWorkspace}
@@ -1774,7 +1784,7 @@ function App(): React.JSX.Element {
             ) : undefined
           }
           settingsView={
-            settingsPage === 'updates' ? (
+            effectiveSettingsPage === 'updates' ? (
               <AboutUpdatesView
                 appInfo={runtime.appInfo}
                 state={updates.state}
@@ -1784,7 +1794,7 @@ function App(): React.JSX.Element {
                 onRetry={() => void updates.retry()}
                 onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
               />
-            ) : settingsPage === 'appearance' ? (
+            ) : effectiveSettingsPage === 'appearance' ? (
               <AppearanceSettingsView
                 settings={appearance.settings}
                 effective={appearance.snapshot?.effective}
@@ -1812,9 +1822,11 @@ function App(): React.JSX.Element {
                 onRetry={appearance.retry}
                 platform={runtime.appInfo?.platform}
               />
-            ) : settingsPage === 'remote-control' ? (
+            ) : effectiveSettingsPage === 'remote-control' ? (
               <RemoteControlSettingsView flow={remoteControl} />
-            ) : settingsPage === 'agent-clis' ? (
+            ) : effectiveSettingsPage === 'local-telemetry' && localTelemetry.enabled ? (
+              <LocalTelemetrySettingsView telemetry={localTelemetry} />
+            ) : effectiveSettingsPage === 'agent-clis' ? (
               <AgentClisSettingsView
                 localPreparation={runtime.localPreparation}
                 localLoading={runtime.localLoading}
@@ -1847,7 +1859,7 @@ function App(): React.JSX.Element {
                 onChooseExecutable={(agentId) => runtime.chooseRuntimeExecutable(agentId)}
                 onResetExecutablePath={(agentId) => runtime.resetRuntimeExecutablePath(agentId)}
               />
-            ) : settingsPage === 'session-defaults' ? (
+            ) : effectiveSettingsPage === 'session-defaults' ? (
               <DefaultSessionSettingsView
                 key={
                   runtime.defaultSessionSettings.editorState?.current?.updatedAt ??

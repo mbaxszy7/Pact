@@ -17,9 +17,17 @@ interface TrackedFanoutTiming {
   peakActiveCount: number
 }
 
+interface TrackedDirectFanoutBatch {
+  readonly sessionId: string
+  launchFinished: boolean
+  readonly activeRunIds: Set<string>
+  readonly settledStatuses: Map<string, string>
+}
+
 let enabled = false
 const runTimings = new Map<string, TrackedRunTiming>()
 const fanoutTimings = new Map<string, TrackedFanoutTiming>()
+const directFanoutBatches = new Map<string, TrackedDirectFanoutBatch>()
 const settledFanoutIds = new Set<string>()
 
 function evictOldestIfNeeded<K, V>(map: Map<K, V>, maxSize: number): void {
@@ -48,6 +56,7 @@ export function configureLocalTelemetryTracker(active: boolean): void {
   if (!active) {
     runTimings.clear()
     fanoutTimings.clear()
+    directFanoutBatches.clear()
     settledFanoutIds.clear()
   }
 }
@@ -73,14 +82,64 @@ export function noteLocalTelemetryFirstOutput(runId: string, now?: number): void
 }
 
 export function observeLocalTelemetryExecutionStart(
-  run: Pick<AgentRun, 'id' | 'fanoutBatchId'>,
+  run: Pick<AgentRun, 'id' | 'sessionId' | 'fanoutBatchId' | 'delegationId'>,
   getActiveSessionRunCount: () => number,
 ): void {
   if (!enabled) return
   noteLocalTelemetryRunStarted(run.id)
   if (run.fanoutBatchId) {
     noteLocalTelemetryFanoutActivity(run.fanoutBatchId, getActiveSessionRunCount())
+    if (!run.delegationId) {
+      let direct = directFanoutBatches.get(run.fanoutBatchId)
+      if (!direct) {
+        evictOldestIfNeeded(directFanoutBatches, MAX_TRACKED_FANOUT_BATCHES)
+        direct = {
+          sessionId: run.sessionId,
+          launchFinished: false,
+          activeRunIds: new Set(),
+          settledStatuses: new Map(),
+        }
+        directFanoutBatches.set(run.fanoutBatchId, direct)
+      }
+      direct.activeRunIds.add(run.id)
+    }
   }
+}
+
+export function noteLocalTelemetryDirectFanoutLaunchDone(
+  sessionId: string,
+  fanoutBatchId: string,
+  emit: (event: DiagnosticEvent) => void = recordDiagnostic,
+  now?: number,
+): void {
+  if (!enabled || settledFanoutIds.has(fanoutBatchId)) return
+  let direct = directFanoutBatches.get(fanoutBatchId)
+  if (!direct) {
+    evictOldestIfNeeded(directFanoutBatches, MAX_TRACKED_FANOUT_BATCHES)
+    direct = {
+      sessionId,
+      launchFinished: true,
+      activeRunIds: new Set(),
+      settledStatuses: new Map(),
+    }
+    directFanoutBatches.set(fanoutBatchId, direct)
+  } else {
+    direct.launchFinished = true
+  }
+  maybeSettleDirectFanoutBatch(fanoutBatchId, emit, now)
+}
+
+function maybeSettleDirectFanoutBatch(
+  fanoutBatchId: string,
+  emit: (event: DiagnosticEvent) => void = recordDiagnostic,
+  now?: number,
+): void {
+  const direct = directFanoutBatches.get(fanoutBatchId)
+  if (!direct || !direct.launchFinished || direct.activeRunIds.size > 0) return
+  directFanoutBatches.delete(fanoutBatchId)
+  if (direct.settledStatuses.size === 0) return
+  const siblings = [...direct.settledStatuses.values()].map((status) => ({ status }))
+  emitLocalTelemetryFanoutSettled(direct.sessionId, fanoutBatchId, siblings, emit, now)
 }
 
 export function observeLocalTelemetryDelta(
@@ -88,7 +147,19 @@ export function observeLocalTelemetryDelta(
   fact: { readonly type: string; readonly text?: string | undefined },
 ): void {
   if (!enabled) return
-  if (fact.type === 'text.delta' && typeof fact.text === 'string' && fact.text.length > 0) {
+  if (
+    ((fact.type === 'text.delta' ||
+      fact.type === 'reasoning.summary.delta' ||
+      fact.type === 'text.completed' ||
+      fact.type === 'reasoning.summary.completed') &&
+      typeof fact.text === 'string' &&
+      fact.text.length > 0) ||
+    fact.type === 'tool.started' ||
+    fact.type === 'collaboration.plan' ||
+    fact.type === 'collaboration.review' ||
+    fact.type === 'peer.assistance.requested' ||
+    fact.type === 'interaction.requested'
+  ) {
     noteLocalTelemetryFirstOutput(runId)
   }
 }
@@ -192,6 +263,48 @@ export function emitLocalTelemetryRunSettled(
         : {}),
     },
   })
+
+  if (run.fanoutBatchId && !run.delegationId && !settledFanoutIds.has(run.fanoutBatchId)) {
+    let direct = directFanoutBatches.get(run.fanoutBatchId)
+    if (!direct) {
+      evictOldestIfNeeded(directFanoutBatches, MAX_TRACKED_FANOUT_BATCHES)
+      direct = {
+        sessionId: run.sessionId,
+        launchFinished: false,
+        activeRunIds: new Set(),
+        settledStatuses: new Map(),
+      }
+      directFanoutBatches.set(run.fanoutBatchId, direct)
+    }
+    direct.activeRunIds.delete(run.id)
+    direct.settledStatuses.set(run.id, run.status === 'interrupted' ? 'cancelled' : run.status)
+    maybeSettleDirectFanoutBatch(run.fanoutBatchId, emit, now)
+  }
+}
+
+export function noteLocalTelemetryDirectFanoutPreExecFailure(
+  settledRunOrReader: AgentRun | (() => AgentRun | undefined) | undefined,
+  fallback?: { readonly sessionId: string; readonly fanoutBatchId?: string | null | undefined },
+  closeBatch = false,
+  emit: (event: DiagnosticEvent) => void = recordDiagnostic,
+  now?: number,
+): void {
+  if (!enabled) return
+  let settledRun: AgentRun | undefined
+  try {
+    settledRun =
+      typeof settledRunOrReader === 'function' ? settledRunOrReader() : settledRunOrReader
+  } catch {
+    settledRun = undefined
+  }
+  if (settledRun && settledRun.status === 'failed') {
+    emitLocalTelemetryRunSettled(settledRun, emit, now)
+  }
+  const batchId = settledRun?.fanoutBatchId ?? fallback?.fanoutBatchId
+  const sessionId = settledRun?.sessionId ?? fallback?.sessionId
+  if (closeBatch && sessionId && batchId) {
+    noteLocalTelemetryDirectFanoutLaunchDone(sessionId, batchId, emit, now)
+  }
 }
 
 export function noteLocalTelemetryFanoutActivity(

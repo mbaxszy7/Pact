@@ -3,9 +3,11 @@ import { ipcMain } from 'electron'
 import {
   IPC_CHANNELS,
   localTelemetryCancelInputSchema,
+  localTelemetryPrepareCaptureInputSchema,
   localTelemetryRevealInputSchema,
   localTelemetrySaveInputSchema,
   type LocalTelemetrySaveResult,
+  type LocalTelemetryStateSnapshot,
   type LocalTelemetryStatus,
   type RpcResult,
 } from '@pact/contracts'
@@ -35,6 +37,62 @@ export function registerLocalTelemetryIpcHandlers(
     }
     return { ok: true, value: controller.getStatus() }
   })
+
+  ipcMain.handle(
+    IPC_CHANNELS.localTelemetryGetState,
+    async (event): Promise<RpcResult<LocalTelemetryStateSnapshot>> => {
+      trust.assertTrustedMainFrame(event)
+      if (!controller) {
+        return {
+          ok: true,
+          value: {
+            enabled: false,
+            analysisEnabled: false,
+            activeCount: 0,
+            queuedCount: 0,
+            entries: [],
+          },
+        }
+      }
+      return { ok: true, value: await controller.getState() }
+    },
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.localTelemetryPrepareCapture,
+    (event, rawInput: unknown): RpcResult<{ prepared: boolean }> => {
+      trust.assertTrustedMainFrame(event)
+      if (!controller) return { ok: false, error: NOT_CONFIGURED_ERROR }
+      const parsed = localTelemetryPrepareCaptureInputSchema.safeParse(rawInput)
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Invalid capture preparation payload.' },
+        }
+      }
+      return controller.prepareCapture(parsed.data)
+    },
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.localTelemetryTriggerCapture,
+    async (event): Promise<RpcResult<{ triggered: boolean }>> => {
+      trust.assertTrustedMainFrame(event)
+      if (!controller) return { ok: false, error: NOT_CONFIGURED_ERROR }
+      const triggered = await controller.triggerCapture()
+      return { ok: true, value: { triggered } }
+    },
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.localTelemetryOpenFolder,
+    async (event): Promise<RpcResult<{ opened: boolean }>> => {
+      trust.assertTrustedMainFrame(event)
+      if (!controller) return { ok: false, error: NOT_CONFIGURED_ERROR }
+      const opened = await controller.openSnapshotsFolder()
+      return { ok: true, value: { opened } }
+    },
+  )
 
   ipcMain.handle(
     IPC_CHANNELS.localTelemetrySave,
@@ -86,6 +144,10 @@ export function registerLocalTelemetryIpcHandlers(
 
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.localTelemetryStatus)
+    ipcMain.removeHandler(IPC_CHANNELS.localTelemetryGetState)
+    ipcMain.removeHandler(IPC_CHANNELS.localTelemetryPrepareCapture)
+    ipcMain.removeHandler(IPC_CHANNELS.localTelemetryTriggerCapture)
+    ipcMain.removeHandler(IPC_CHANNELS.localTelemetryOpenFolder)
     ipcMain.removeHandler(IPC_CHANNELS.localTelemetrySave)
     ipcMain.removeHandler(IPC_CHANNELS.localTelemetryCancel)
     ipcMain.removeHandler(IPC_CHANNELS.localTelemetryReveal)

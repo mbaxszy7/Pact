@@ -8,6 +8,8 @@ import { LOCAL_TELEMETRY_MAX_RECENT_RUNS } from '@pact/contracts'
 import { PactDatabase, readLocalTelemetrySessionState } from './index.js'
 import {
   agentRuns,
+  collaborationInputs,
+  conversationBodyInputs,
   nativeAgentContexts,
   projects,
   roleDelegations,
@@ -217,6 +219,160 @@ describe('readLocalTelemetrySessionState', () => {
       expect(nullSession.recentRuns).toEqual([])
       expect(nullSession.unsettledRuns).toEqual([])
       expect(nullSession.nativeBindings).toEqual([])
+
+      // Verify static pause reasons, post-restart precedence over stale metadata, prototype-key safety,
+      // prep_timeout/handoff_failed decline decoding, and collaboration_inputs_pending_session index plan.
+      const queueSessionId = randomUUID()
+      db.drizzle
+        .insert(sessions)
+        .values({
+          id: queueSessionId,
+          projectId,
+          title: 'Paused Session',
+          status: 'paused',
+          queuePauseReason: 'Application restarted. Resume the queue when ready.',
+          settingsRevision: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+      const bodyInputId = randomUUID()
+      db.drizzle
+        .insert(conversationBodyInputs)
+        .values({
+          id: bodyInputId,
+          sessionId: queueSessionId,
+          clientMessageId: randomUUID(),
+          ownerKey: 'win-1',
+          purpose: 'input',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+      db.drizzle
+        .insert(collaborationInputs)
+        .values({
+          id: randomUUID(),
+          sessionId: queueSessionId,
+          anchorRunId: firstRunId,
+          inputId: bodyInputId,
+          metadataJson: JSON.stringify({
+            pauseReasonCode: 'cross_session_permission',
+            pauseReasonKey: 'conversation.queue.paused_cross_session_permission',
+          }),
+          digest: 'sha256-test',
+          actor: 'claude',
+          policy: 'next_round',
+          state: 'blocked',
+          queueState: 'paused',
+          createdAt: now,
+          deadline: now,
+        })
+        .run()
+
+      // Application restart reason in sessions.queuePauseReason MUST beat stale metadataJson!
+      expect(
+        readLocalTelemetrySessionState(db.drizzle, queueSessionId).session?.queuePauseReason,
+      ).toBe('application_restarted')
+
+      // Localized session pause text falls back to metadataJson pauseReasonKey when paused.
+      db.drizzle
+        .update(sessions)
+        .set({ queuePauseReason: '由较低权限会话接收，请确认后继续' })
+        .run()
+      expect(
+        readLocalTelemetrySessionState(db.drizzle, queueSessionId).session?.queuePauseReason,
+      ).toBe('cross_session_permission')
+
+      // Static stop reason maps to execution_stopped when metadata is absent; prototype names are redacted.
+      db.drizzle.delete(collaborationInputs).run()
+      db.drizzle
+        .update(sessions)
+        .set({
+          queuePauseReason: 'The execution was stopped. Resume the queued message when ready.',
+        })
+        .run()
+      expect(
+        readLocalTelemetrySessionState(db.drizzle, queueSessionId).session?.queuePauseReason,
+      ).toBe('execution_stopped')
+      db.drizzle.update(sessions).set({ queuePauseReason: '__proto__' }).run()
+      expect(
+        readLocalTelemetrySessionState(db.drizzle, queueSessionId).session?.queuePauseReason,
+      ).toBe('dynamic_error_redacted')
+
+      db.drizzle
+        .insert(roleDelegations)
+        .values([
+          {
+            id: randomUUID(),
+            sessionId: queueSessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-p1',
+            turnSequenceOrdinal: 1,
+            targetRoleId: 'role-p1',
+            targetRoleSlug: 'reviewer',
+            targetRoleDisplayName: 'Reviewer',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: 'g',
+            doneCriteria: 'd',
+            brief: 'b',
+            declineReason: 'prep_timeout',
+            status: 'failed',
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: randomUUID(),
+            sessionId: queueSessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-p2',
+            turnSequenceOrdinal: 2,
+            targetRoleId: 'role-p2',
+            targetRoleSlug: 'auditor',
+            targetRoleDisplayName: 'Auditor',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: 'g',
+            doneCriteria: 'd',
+            brief: 'b',
+            declineReason: 'handoff_failed: Worktree missing',
+            status: 'failed',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ])
+        .run()
+      const decodedDelegations = readLocalTelemetrySessionState(
+        db.drizzle,
+        queueSessionId,
+      ).recentDelegations
+      expect(
+        decodedDelegations
+          .map((d) => d.declineReason)
+          .toSorted((left, right) => (left ?? '').localeCompare(right ?? '')),
+      ).toEqual(['handoff_failed', 'prep_timeout'])
+
+      const pendingPlan = db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT ${collaborationInputs.queueState} AS queueState,
+               ${collaborationInputs.metadataJson} AS metadataJson
+        FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
+        WHERE ${collaborationInputs.sessionId} = ${queueSessionId}
+          AND ${collaborationInputs.state} IN ('accepted', 'blocked')
+        LIMIT 1
+      `)
+      expect(pendingPlan.map((row) => row.detail).join('\n')).toContain(
+        'collaboration_inputs_pending_session',
+      )
     } finally {
       db.close()
     }

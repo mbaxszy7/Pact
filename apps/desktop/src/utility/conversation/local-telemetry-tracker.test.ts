@@ -29,9 +29,14 @@ import {
   configureLocalTelemetryTracker,
   emitLocalTelemetryFanoutSettled,
   emitLocalTelemetryRunSettled,
+  noteLocalTelemetryDirectFanoutLaunchDone,
+  noteLocalTelemetryDirectFanoutPreExecFailure,
   noteLocalTelemetryFanoutActivity,
   noteLocalTelemetryFirstOutput,
   noteLocalTelemetryRunStarted,
+  observeLocalTelemetryDelta,
+  observeLocalTelemetryExecutionStart,
+  observeLocalTelemetrySettledFanoutBatches,
 } from './local-telemetry-tracker'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
@@ -181,6 +186,85 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       declinedCount: 0,
       cancelledCount: 2,
     })
+
+    // Direct multi-@role fanout records firstTokenMs from reasoning/tool deltas, includes committed pre-exec sibling failures,
+    // and never fabricates failed runTelemetry when the DB run is absent.
+    const directEmitted: DiagnosticEvent[] = []
+    const directBatchId = randomUUID()
+    const startedRun = makeSettledRun({ fanoutBatchId: directBatchId, delegationId: undefined })
+    const failedSibling = makeSettledRun({
+      fanoutBatchId: directBatchId,
+      delegationId: undefined,
+      status: 'failed',
+      dispatchPhase: 'not_sent',
+      nativeEffectsState: 'not_dispatched',
+    })
+    noteLocalTelemetryRunStarted(startedRun.id, 2000)
+    observeLocalTelemetryDelta(startedRun.id, { type: 'reasoning.summary.delta', text: 'thinking' })
+    observeLocalTelemetryExecutionStart(startedRun, () => 2)
+    noteLocalTelemetryDirectFanoutPreExecFailure(undefined, failedSibling, false, (event) =>
+      directEmitted.push(event),
+    )
+    expect(directEmitted).toEqual([])
+    noteLocalTelemetryDirectFanoutPreExecFailure(failedSibling, failedSibling, false, (event) =>
+      directEmitted.push(event),
+    )
+    emitLocalTelemetryRunSettled(startedRun, (event) => directEmitted.push(event), 4000)
+    noteLocalTelemetryDirectFanoutLaunchDone(startedRun.sessionId, directBatchId, (event) =>
+      directEmitted.push(event),
+    )
+
+    const directFanoutEvent = directEmitted.find((e) => e.fanoutTelemetry !== undefined)
+    expect(directFanoutEvent?.fanoutTelemetry).toMatchObject({
+      fanoutBatchId: directBatchId,
+      totalSiblings: 2,
+      completedCount: 1,
+      failedCount: 1,
+      declinedCount: 0,
+      cancelledCount: 0,
+    })
+    const startedRunEvent = directEmitted.find((e) => e.runId === startedRun.id)
+    expect(startedRunEvent?.runTelemetry?.firstTokenMs).toBeGreaterThanOrEqual(0)
+
+    // Delayed archive release: skipped while execution still active, emitted once once last execution drains!
+    const delayedArchiveBatchId = randomUUID()
+    let activeStillDraining = true
+    diagnosticHarness.recorded.length = 0
+    observeLocalTelemetrySettledFanoutBatches({
+      sessionId: startedRun.sessionId,
+      fanoutBatchIds: [delayedArchiveBatchId],
+      inactive: false,
+      listActiveExecutions: () =>
+        activeStillDraining ? [{ run: { fanoutBatchId: delayedArchiveBatchId } }] : [],
+      hasActivePreparation: () => false,
+      hasBatchDraining: () => false,
+      listSiblings: () => [{ status: 'cancelled' }, { status: 'cancelled' }],
+      isUnsettled: (s) => s.status !== 'completed' && s.status !== 'cancelled',
+    })
+    expect(diagnosticHarness.recorded.filter((e) => e.fanoutTelemetry !== undefined)).toHaveLength(
+      0,
+    )
+
+    activeStillDraining = false
+    observeLocalTelemetrySettledFanoutBatches({
+      sessionId: startedRun.sessionId,
+      fanoutBatchIds: [delayedArchiveBatchId],
+      inactive: false,
+      listActiveExecutions: () => [],
+      hasActivePreparation: () => false,
+      hasBatchDraining: () => false,
+      listSiblings: () => [{ status: 'cancelled' }, { status: 'cancelled' }],
+      isUnsettled: (s) => s.status !== 'completed' && s.status !== 'cancelled',
+    })
+    const delayedEvents = diagnosticHarness.recorded.filter(
+      (e) => e.fanoutTelemetry?.fanoutBatchId === delayedArchiveBatchId,
+    )
+    expect(delayedEvents).toHaveLength(1)
+    expect(delayedEvents[0]?.fanoutTelemetry).toMatchObject({
+      fanoutBatchId: delayedArchiveBatchId,
+      totalSiblings: 2,
+      cancelledCount: 2,
+    })
   })
 
   it('emits exactly one fanoutTelemetry summary without Lead resumption when Conversation.stop cancels an unlaunched batch', async () => {
@@ -320,6 +404,34 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       const stopDespiteTelemetryThrow = conversation.stop({ sessionId })
       expect(stopDespiteTelemetryThrow.ok).toBe(true)
       expect(spy).toHaveBeenCalledTimes(1)
+
+      // Lazy pre-exec failure reader: never invoked while telemetry disabled, and errors are caught when enabled.
+      let lazyReaderCalls = 0
+      configureLocalTelemetryTracker(false)
+      noteLocalTelemetryDirectFanoutPreExecFailure(
+        () => {
+          lazyReaderCalls += 1
+          throw new Error('should not query db while disabled')
+        },
+        { sessionId, fanoutBatchId: randomUUID() },
+        false,
+        (event) => diagnosticHarness.recorded.push(event),
+      )
+      expect(lazyReaderCalls).toBe(0)
+
+      configureLocalTelemetryTracker(true)
+      expect(() =>
+        noteLocalTelemetryDirectFanoutPreExecFailure(
+          () => {
+            lazyReaderCalls += 1
+            throw new Error('simulated pre-exec reader failure')
+          },
+          { sessionId, fanoutBatchId: randomUUID() },
+          false,
+          (event) => diagnosticHarness.recorded.push(event),
+        ),
+      ).not.toThrow()
+      expect(lazyReaderCalls).toBe(1)
     } finally {
       await conversation.dispose()
       await runtimePreparation.dispose()

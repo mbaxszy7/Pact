@@ -73,6 +73,10 @@ import {
   resolveSessionRoleConfig,
   writeChunkedConversationInput,
 } from '../conversation-types'
+import {
+  noteLocalTelemetryDirectFanoutLaunchDone,
+  noteLocalTelemetryDirectFanoutPreExecFailure,
+} from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import { resolveTerminalAttachments } from './terminal-attachment-resolver'
 
@@ -2224,6 +2228,11 @@ export class SendAndSteerCoordinator {
             'Execution failed to start.',
             'run_start_failed',
           )
+          noteLocalTelemetryDirectFanoutPreExecFailure(
+            () => this.core.conversations.findRun(started.run.id),
+            started.run,
+            true,
+          )
         }
         throw execError
       }
@@ -2240,11 +2249,9 @@ export class SendAndSteerCoordinator {
               ? Math.min(preSendFanoutThroughSequence, preUserSeq)
               : (preSendFanoutThroughSequence ?? preUserSeq)
           const fanoutController = new AbortController()
-          let sessionOwners = this.activeDirectFanouts.get(input.sessionId)
-          if (!sessionOwners) {
-            sessionOwners = new Set()
-            this.activeDirectFanouts.set(input.sessionId, sessionOwners)
-          }
+          const sessionOwners =
+            this.activeDirectFanouts.get(input.sessionId) ?? new Set<DirectFanoutOwner>()
+          this.activeDirectFanouts.set(input.sessionId, sessionOwners)
           const fanoutOwner: DirectFanoutOwner = {
             sessionId: input.sessionId,
             batchId: directFanoutBatchId,
@@ -2257,17 +2264,15 @@ export class SendAndSteerCoordinator {
             | { readonly kind: 'retry' }
             | { readonly kind: 'stopped' }
             | { readonly kind: 'failed' }
+          const isFanoutStopped = (): boolean =>
+            fanoutController.signal.aborted ||
+            this.core.disposed ||
+            this.core.gate.nativeQuitSealed()
           const launchSibling = async (
             siblingRole: SessionRole,
             takeSiblingSlot: () => AdapterSlotReservation | undefined,
           ): Promise<SiblingLaunchOutcome> => {
-            if (
-              fanoutController.signal.aborted ||
-              this.core.disposed ||
-              this.core.gate.nativeQuitSealed()
-            ) {
-              return { kind: 'stopped' }
-            }
+            if (isFanoutStopped()) return { kind: 'stopped' }
             if (
               this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
                 allowUnconfirmedHistory: true,
@@ -2288,13 +2293,7 @@ export class SendAndSteerCoordinator {
               effectiveContextMode,
               preSendActivityThroughSequence,
             )
-            if (
-              fanoutController.signal.aborted ||
-              this.core.disposed ||
-              this.core.gate.nativeQuitSealed()
-            ) {
-              return { kind: 'stopped' }
-            }
+            if (isFanoutStopped()) return { kind: 'stopped' }
             if (
               this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
                 allowUnconfirmedHistory: true,
@@ -2340,6 +2339,10 @@ export class SendAndSteerCoordinator {
             })
             this.core.publish(sibStarted.patch)
             if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(sibStarted.run)) {
+              noteLocalTelemetryDirectFanoutPreExecFailure(
+                () => this.core.conversations.findRun(sibStarted.run.id),
+                sibStarted.run,
+              )
               return { kind: 'failed' }
             }
             let handoffSlot: AdapterSlotReservation | undefined
@@ -2364,6 +2367,10 @@ export class SendAndSteerCoordinator {
                 'Parallel specialist execution failed to start.',
                 'direct_fanout_start_failed',
               )
+              noteLocalTelemetryDirectFanoutPreExecFailure(
+                () => this.core.conversations.findRun(sibStarted.run.id),
+                sibStarted.run,
+              )
               return { kind: 'failed' }
             }
           }
@@ -2374,13 +2381,7 @@ export class SendAndSteerCoordinator {
               siblingRole: SessionRole,
             ): Promise<AdapterSlotReservation | undefined> => {
               for (;;) {
-                if (
-                  fanoutController.signal.aborted ||
-                  this.core.disposed ||
-                  this.core.gate.nativeQuitSealed()
-                ) {
-                  return undefined
-                }
+                if (isFanoutStopped()) return undefined
                 this.core.recovery.preemptSilentNativeChecksForCapacity()
                 const available = Math.max(
                   0,
@@ -2436,12 +2437,11 @@ export class SendAndSteerCoordinator {
             } finally {
               const currentSet = this.activeDirectFanouts.get(input.sessionId)
               currentSet?.delete(fanoutOwner)
-              if (currentSet && currentSet.size === 0) {
+              if (currentSet && currentSet.size === 0)
                 this.activeDirectFanouts.delete(input.sessionId)
-              }
-              if (!this.core.disposed) {
-                this.core.collaboration.schedulePendingRoutedContinuations()
-              }
+              if (!this.core.disposed) this.core.collaboration.schedulePendingRoutedContinuations()
+              if (!this.core.disposed && !this.core.gate.nativeQuitSealed())
+                noteLocalTelemetryDirectFanoutLaunchDone(input.sessionId, directFanoutBatchId)
             }
           })()
         }
