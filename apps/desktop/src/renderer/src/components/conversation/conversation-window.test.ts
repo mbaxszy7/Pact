@@ -7,9 +7,14 @@ import type {
   ConversationMessage,
   ConversationPage,
   ConversationPatch,
+  RoleDelegationSummary,
 } from '@pact/contracts'
 
-import { CONVERSATION_WINDOW_MESSAGES, conversationPatchSchema } from '@pact/contracts'
+import {
+  CONVERSATION_WINDOW_MESSAGES,
+  conversationPatchSchema,
+  USER_SKIPPED_QUEUED_REASON,
+} from '@pact/contracts'
 
 import {
   activitySegmentKey,
@@ -1488,5 +1493,275 @@ describe('Conversation resident window', () => {
     }
     expect(wCap.view.fanoutBatches!.length).toBeLessThanOrEqual(12)
     expect(wCap.view.fanoutBatches!.some((b) => b.batchId === liveBatch.batchId)).toBe(true)
+  })
+
+  it('retains all 6 active fan-out sibling delegations across pageDelegations and 4-item patch updates, and prunes unstarted siblings after batch settles', () => {
+    const user = message(0)
+    const leadRunId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+
+    const makeSibling = (
+      ordinal: number,
+      status: RoleDelegationSummary['status'],
+      specialistRunId?: string,
+    ): RoleDelegationSummary => ({
+      id: `00000000-0000-4000-8000-00000000000${ordinal}`,
+      sessionId,
+      rootUserMessageId: user.id,
+      parentRunId: leadRunId,
+      fanoutBatchId: batchId,
+      turnSequenceOrdinal: ordinal,
+      targetRoleId: 'builtin:advisor',
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      status,
+      goal: `Check sibling #${ordinal}`,
+      doneCriteria: 'Done',
+      ...(specialistRunId ? { specialistRunId } : {}),
+      createdAt: timestamp,
+      updatedAt: `2026-09-26T00:00:0${ordinal}.000Z`,
+    })
+
+    const initialDelegations = [
+      makeSibling(1, 'queued_on_turn'),
+      makeSibling(2, 'queued_on_turn'),
+      makeSibling(3, 'queued_on_turn'),
+      makeSibling(4, 'queued_on_turn'),
+      makeSibling(5, 'queued_on_turn'),
+      makeSibling(6, 'queued_on_turn'),
+    ]
+
+    const p0 = page([user], { observationSequence: 1 })
+    p0.header.delegations = initialDelegations.slice(0, 4)
+    p0.pageDelegations = initialDelegations.slice(4)
+
+    const w0 = windowFromPage(p0)
+    expect(w0.view.delegations?.map((d) => d.id).toSorted()).toEqual(
+      initialDelegations.map((d) => d.id).toSorted(),
+    )
+
+    // Incremental patch only carries top 4 active delegations (e.g., #1-#4); siblings #5-#6 must remain retained while batch is active.
+    const w1 = mergeConversationPatch(w0, {
+      ...patch(2),
+      delegations: initialDelegations.slice(0, 4),
+    }).window
+    expect(w1.view.delegations?.map((d) => d.id).toSorted()).toEqual(
+      initialDelegations.map((d) => d.id).toSorted(),
+    )
+
+    // Once the batch settles (all terminal, zero active runs), unstarted siblings (`specialistRunId == null`) drop from resident delegations.
+    const settledPatchDelegations = initialDelegations
+      .slice(0, 4)
+      .map((d) => Object.assign({}, d, { status: 'cancelled' as const }))
+    const wSettled = mergeConversationPatch(w1, {
+      ...patch(3),
+      delegations: settledPatchDelegations,
+    }).window
+    const retainedIds = new Set((wSettled.view.delegations ?? []).map((d) => d.id))
+    expect(retainedIds.has(initialDelegations[4]!.id)).toBe(false)
+    expect(retainedIds.has(initialDelegations[5]!.id)).toBe(false)
+  })
+
+  it('evicts stale queued summary when member #5 moves to terminalPreStartDelegations, and evicts stale pending_user / old Run A when member #5 resumes Run B outside 4-item delegations (Astra R2 #1)', () => {
+    const user = message(0)
+    const leadRunId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+    const runAId = crypto.randomUUID()
+    const runBId = crypto.randomUUID()
+
+    const makeSib = (
+      ordinal: number,
+      status: RoleDelegationSummary['status'],
+      extra: Partial<RoleDelegationSummary> = {},
+    ): RoleDelegationSummary => ({
+      id: `00000000-0000-4000-8000-00000000010${ordinal}`,
+      sessionId,
+      rootUserMessageId: user.id,
+      parentRunId: leadRunId,
+      fanoutBatchId: batchId,
+      turnSequenceOrdinal: ordinal,
+      targetRoleId: 'builtin:advisor',
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      status,
+      goal: `Task #${ordinal}`,
+      doneCriteria: 'Done',
+      createdAt: timestamp,
+      updatedAt: `2026-09-26T00:01:0${ordinal}.000Z`,
+      ...extra,
+    })
+
+    // 1. Initial load: 6 queued siblings; user skips #5 -> terminalPreStartDelegations has #5 declined while #1..#4 remain in delegations.
+    const initial6 = Array.from({ length: 6 }, (_, i) => makeSib(i + 1, 'queued_on_turn'))
+    const p0 = page([user], { observationSequence: 1 })
+    p0.header.delegations = initial6.slice(0, 4)
+    p0.pageDelegations = initial6.slice(4)
+    const w0 = windowFromPage(p0)
+
+    const del5Skipped: RoleDelegationSummary = {
+      ...initial6[4]!,
+      status: 'declined',
+      declineReason: USER_SKIPPED_QUEUED_REASON,
+      updatedAt: '2026-09-26T00:02:00.000Z',
+    }
+    const wSkipped = mergeConversationPatch(w0, {
+      ...patch(2),
+      delegations: [{ ...initial6[0]!, status: 'running' }, ...initial6.slice(1, 4)],
+      terminalPreStartDelegations: [del5Skipped],
+    }).window
+    expect(wSkipped.view.delegations?.some((d) => d.id === del5Skipped.id)).toBe(false)
+    expect(wSkipped.view.delegations?.some((d) => d.id === initial6[5]!.id)).toBe(true)
+    expect(wSkipped.view.terminalPreStartDelegations?.some((d) => d.id === del5Skipped.id)).toBe(
+      true,
+    )
+
+    // Subsequent patch carrying only #1..#4 MUST NOT resurrect #5 as queued!
+    const wNextMember = mergeConversationPatch(wSkipped, {
+      ...patch(3),
+      delegations: [
+        { ...initial6[0]!, status: 'completed' },
+        { ...initial6[1]!, status: 'running' },
+        ...initial6.slice(2, 4),
+      ],
+    }).window
+    expect(wNextMember.view.delegations?.some((d) => d.id === del5Skipped.id)).toBe(false)
+    expect(wNextMember.view.terminalPreStartDelegations?.some((d) => d.id === del5Skipped.id)).toBe(
+      true,
+    )
+
+    // 2. Member #5 had pending_user on Run A, then is answered & falls out of 4-item patch.delegations when Run B starts.
+    const del5Pending: RoleDelegationSummary = makeSib(5, 'awaiting_approval', {
+      specialistRunId: runAId,
+      clarification: { status: 'pending_user', question: 'Confirm scope?' },
+      updatedAt: '2026-09-26T00:03:00.000Z',
+    })
+    const runA: AgentRun = {
+      id: runAId,
+      sessionId,
+      userMessageId: user.id,
+      agentId: 'codex',
+      roleId: 'builtin:advisor',
+      delegationId: del5Pending.id,
+      fanoutBatchId: batchId,
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-09-26T00:02:50.000Z',
+      updatedAt: '2026-09-26T00:03:00.000Z',
+    }
+    const pClar = page([user], { observationSequence: 1 })
+    pClar.header.delegations = [...initial6.slice(0, 3), del5Pending]
+    pClar.pageDelegations = [initial6[3]!, initial6[5]!]
+    pClar.runs = [runA]
+    const wClar = windowFromPage(pClar)
+    expect(
+      wClar.view.delegations?.find((d) => d.id === del5Pending.id)?.clarification?.status,
+    ).toBe('pending_user')
+
+    // Patch 2: 0 priority-0 items left (all answered/running), only #1..#4 returned in patch.delegations + Run B started.
+    const runB: AgentRun = {
+      ...runA,
+      id: runBId,
+      status: 'running',
+      createdAt: '2026-09-26T00:03:10.000Z',
+      updatedAt: '2026-09-26T00:03:10.000Z',
+    }
+    const wAnsweredAndRelaunched = mergeConversationPatch(wClar, {
+      ...patch(2),
+      delegations: initial6
+        .slice(0, 4)
+        .map((d) => Object.assign({}, d, { status: 'running' as const })),
+      runs: [runB],
+    }).window
+    const updatedDel5 = wAnsweredAndRelaunched.view.delegations?.find(
+      (d) => d.id === del5Pending.id,
+    )
+    expect(updatedDel5?.clarification).toBeUndefined()
+    expect(updatedDel5?.status).toBe('running')
+    expect(updatedDel5?.specialistRunId).toBe(runBId)
+
+    // 3. Astra R3 #2: Completed Run A after delegation was cancelled/failed MUST NOT revert terminal status
+    //    back to `completed`, and answered (`approved` with cleared specialistRunId) MUST NOT re-bind old Run A.
+    const del5CancelledAfterRunA: RoleDelegationSummary = {
+      ...del5Pending,
+      status: 'cancelled',
+      declineReason: 'loop_breaker_paused',
+      updatedAt: '2026-09-26T00:03:05.000Z',
+    }
+    const pCancelled = page([user], { observationSequence: 1 })
+    pCancelled.header.delegations = initial6.slice(0, 4)
+    pCancelled.pageDelegations = [del5CancelledAfterRunA]
+    pCancelled.runs = [runA]
+    const wCancelled = windowFromPage(pCancelled)
+    expect(
+      wCancelled.view.delegations?.find((d) => d.id === del5CancelledAfterRunA.id)?.status,
+    ).toBe('cancelled')
+
+    // Also via historical cache when runs-only delta arrives on Remote v1 (without fanoutBatch):
+    const wCancelledAfterDelta = mergeConversationPatch(wCancelled, {
+      ...patch(2),
+      runs: [runA],
+    }).window
+    expect(
+      wCancelledAfterDelta.view.delegations?.find((d) => d.id === del5CancelledAfterRunA.id)
+        ?.status,
+    ).toBe('cancelled')
+
+    // Answered -> `approved` with specialistRunId cleared awaiting slot must NOT re-bind old Run A.
+    const del5AnsweredAwaitingSlot: RoleDelegationSummary = makeSib(5, 'approved', {
+      clarification: {
+        status: 'answered',
+        question: 'Confirm scope?',
+        answer: 'Option A',
+        resolvedBy: 'user',
+      },
+      updatedAt: '2026-09-26T00:03:05.000Z',
+    })
+    const pAnswered = page([user], { observationSequence: 1 })
+    pAnswered.header.delegations = initial6.slice(0, 4)
+    pAnswered.pageDelegations = [del5AnsweredAwaitingSlot]
+    pAnswered.runs = [runA]
+    const wAnswered = windowFromPage(pAnswered)
+    const afterDeltaWhileWaiting = mergeConversationPatch(wAnswered, {
+      ...patch(2),
+      delegations: initial6.slice(0, 4),
+    }).window
+    const waitingEntry = afterDeltaWhileWaiting.view.delegations?.find(
+      (d) => d.id === del5AnsweredAwaitingSlot.id,
+    )
+    expect(waitingEntry?.status).toBe('approved')
+    expect(waitingEntry?.specialistRunId).toBeUndefined()
+    expect(waitingEntry?.clarification?.status).toBe('answered')
+
+    // 4. Astra R3 Adv #1: Single non-batch running delegation survives `runs`-only delta without losing goal.
+    const singleDel: RoleDelegationSummary = {
+      ...makeSib(1, 'running', { specialistRunId: runAId, goal: 'Inspect auth boundary' }),
+      fanoutBatchId: undefined,
+    }
+    const pSingle = page([user], { observationSequence: 1 })
+    pSingle.header.delegations = [singleDel]
+    pSingle.runs = [
+      { ...runA, delegationId: singleDel.id, fanoutBatchId: undefined, status: 'running' },
+    ]
+    const wSingle = windowFromPage(pSingle)
+    const wSingleDelta = mergeConversationPatch(wSingle, {
+      ...patch(2),
+      runs: [{ ...runA, delegationId: singleDel.id, fanoutBatchId: undefined, status: 'running' }],
+    }).window
+    const singleAfter = wSingleDelta.view.delegations?.find((d) => d.id === singleDel.id)
+    expect(singleAfter?.status).toBe('running')
+    expect(singleAfter?.goal).toBe('Inspect auth boundary')
   })
 })

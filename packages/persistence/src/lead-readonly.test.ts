@@ -3411,4 +3411,232 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
         .readOnlyUsed,
     ).toBe(0)
   }, 20_000)
+
+  it('hydrates all 6 active fan-out siblings into page.pageDelegations even when header.delegations is capped at 4', async () => {
+    const env6 = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const lead6 = beginLeadRun(env6.db, env6.sessionId, '6-member active fanout pagination')
+    const delegationIds: string[] = []
+    for (let idx = 1; idx <= 6; idx += 1) {
+      const enq = env6.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: env6.sessionId,
+        rootUserMessageId: lead6.userMessageId,
+        parentRunId: lead6.id,
+        nativeCallId: `batch6-call-${idx}`,
+        roleSlug: 'advisor',
+        goal: `Check item #${idx}`,
+        doneCriteria: `Done #${idx}`,
+      })
+      if (!enq.ok) throw new Error(`expected enqueue #${idx}`)
+      delegationIds.push(enq.delegationId)
+    }
+    completeRun(env6.db, env6.sessionId, lead6.id, 'claude', 'Queued 6 checks.')
+
+    const startedFirst = env6.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: delegationIds[0]!,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!startedFirst.ok) throw new Error('expected first delegation to start')
+
+    const page = env6.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env6.sessionId,
+    })
+    if (page.scope !== 'messages') throw new Error('expected messages page')
+    expect((page.header.delegations ?? []).length).toBeLessThanOrEqual(4)
+    const combinedIds = new Set([
+      ...(page.header.delegations ?? []).map((d) => d.id),
+      ...(page.pageDelegations ?? []).map((d) => d.id),
+    ])
+    for (const id of delegationIds) {
+      expect(combinedIds.has(id)).toBe(true)
+    }
+
+    // Also verify when 20 older settled delegations occupy pageDelegations alongside an active
+    // 16-member batch (4 in header + 12 queued), readPage prioritizes all 12 active siblings within 25 items!
+    const envCap = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    for (let oldIdx = 1; oldIdx <= 20; oldIdx += 1) {
+      const oldLead = beginLeadRun(envCap.db, envCap.sessionId, `Old check #${oldIdx}`, {
+        expectedCommentsRevision: oldIdx - 1,
+      })
+      const oldDel = envCap.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: envCap.sessionId,
+        rootUserMessageId: oldLead.userMessageId,
+        parentRunId: oldLead.id,
+        nativeCallId: `old-cap-${oldIdx}`,
+        roleSlug: 'advisor',
+        goal: `Old ${oldIdx}`,
+        doneCriteria: 'Done',
+      })
+      if (!oldDel.ok) throw new Error('expected old enqueue')
+      completeRun(envCap.db, envCap.sessionId, oldLead.id, 'claude', `Old lead #${oldIdx}`)
+      const oldSpec = envCap.db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: oldDel.delegationId,
+        authorization: { mode: 'auto', isGitRepo: false },
+      })
+      if (!oldSpec.ok) throw new Error('expected old spec start')
+      completeRun(envCap.db, envCap.sessionId, oldSpec.run.id, 'codex', `Old spec #${oldIdx}`)
+      envCap.db.conversationRepository.settleDelegatedSpecialistRun({
+        delegationId: oldDel.delegationId,
+        status: 'completed',
+        resultSummary: 'ok',
+      })
+      envCap.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: oldDel.delegationId,
+        yieldOnly: true,
+      })
+    }
+    const lead16 = beginLeadRun(envCap.db, envCap.sessionId, '16-member active batch', {
+      expectedCommentsRevision: 20,
+    })
+    const batch16Ids: string[] = []
+    for (let idx = 1; idx <= 16; idx += 1) {
+      const enq = envCap.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: envCap.sessionId,
+        rootUserMessageId: lead16.userMessageId,
+        parentRunId: lead16.id,
+        nativeCallId: `cap16-${idx}`,
+        roleSlug: 'advisor',
+        goal: `Active #${idx}`,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error(`expected cap16 #${idx}`)
+      batch16Ids.push(enq.delegationId)
+    }
+    completeRun(envCap.db, envCap.sessionId, lead16.id, 'claude', 'Running 16 checks.')
+
+    const capPage = envCap.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: envCap.sessionId,
+    })
+    if (capPage.scope !== 'messages') throw new Error('expected capPage')
+    expect((capPage.pageDelegations ?? []).length).toBeLessThanOrEqual(25)
+    const capVisibleIds = new Set([
+      ...(capPage.header.delegations ?? []).map((d) => d.id),
+      ...(capPage.pageDelegations ?? []).map((d) => d.id),
+    ])
+    for (const id of batch16Ids) {
+      expect(capVisibleIds.has(id)).toBe(true)
+    }
+
+    // 4. Astra R3 #1: Turn 1 had a 16-member completed parallel batch (`oldBatchId`) in `page.runs`,
+    //    followed by Turn 2 having an active 16-member parallel batch (`newBatchId`):
+    //    - latest readPage evicts `oldBatchId` entries cleanly inside the 25-item cap so all 16 `newBatchId` members survive;
+    //    - older-history pagination (beforeSequence targeting Turn 1) while Turn 2 has a running specialist
+    //      NEVER leaks `newBatchId` queued siblings into Turn 1's `pageDelegations`.
+    const envDualBatch = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const oldBatchLead = beginLeadRun(envDualBatch.db, envDualBatch.sessionId, 'Turn 1 16-batch', {
+      expectedCommentsRevision: 0,
+    })
+    const oldBatchIds: string[] = []
+    for (let idx = 1; idx <= 16; idx += 1) {
+      const enq = envDualBatch.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: envDualBatch.sessionId,
+        rootUserMessageId: oldBatchLead.userMessageId,
+        parentRunId: oldBatchLead.id,
+        nativeCallId: `old-b16-${idx}`,
+        roleSlug: 'advisor',
+        goal: `OldBatch #${idx}`,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error(`expected old-b16 #${idx}`)
+      oldBatchIds.push(enq.delegationId)
+    }
+    completeRun(
+      envDualBatch.db,
+      envDualBatch.sessionId,
+      oldBatchLead.id,
+      'claude',
+      'Turn 1 started.',
+    )
+    for (let idx = 0; idx < oldBatchIds.length; idx += 1) {
+      const id = oldBatchIds[idx]!
+      const started = envDualBatch.db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: id,
+        authorization: { mode: 'auto', isGitRepo: false },
+      })
+      if (!started.ok) throw new Error(`expected old spec start #${idx + 1}`)
+      completeRun(
+        envDualBatch.db,
+        envDualBatch.sessionId,
+        started.run.id,
+        'codex',
+        `Old #${idx + 1}`,
+      )
+      envDualBatch.db.conversationRepository.settleDelegatedSpecialistRun({
+        delegationId: id,
+        status: 'completed',
+        resultSummary: 'done',
+      })
+    }
+    const resumeOldLead = envDualBatch.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: oldBatchIds[0]!,
+    })
+    if (!resumeOldLead?.run) throw new Error('expected Turn 1 resume Lead')
+    completeRun(
+      envDualBatch.db,
+      envDualBatch.sessionId,
+      resumeOldLead.run.id,
+      'claude',
+      'Turn 1 synthesized.',
+    )
+
+    const newBatchLead = beginLeadRun(envDualBatch.db, envDualBatch.sessionId, 'Turn 2 16-batch', {
+      expectedCommentsRevision: 1,
+    })
+    const newBatchIds: string[] = []
+    for (let idx = 1; idx <= 16; idx += 1) {
+      const enq = envDualBatch.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: envDualBatch.sessionId,
+        rootUserMessageId: newBatchLead.userMessageId,
+        parentRunId: newBatchLead.id,
+        nativeCallId: `new-b16-${idx}`,
+        roleSlug: 'advisor',
+        goal: `NewBatch #${idx}`,
+        doneCriteria: 'Done',
+      })
+      if (!enq.ok) throw new Error(`expected new-b16 #${idx}`)
+      newBatchIds.push(enq.delegationId)
+    }
+    completeRun(
+      envDualBatch.db,
+      envDualBatch.sessionId,
+      newBatchLead.id,
+      'claude',
+      'Turn 2 running.',
+    )
+    const startedNewFirst = envDualBatch.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: newBatchIds[0]!,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!startedNewFirst.ok) throw new Error('expected new spec #1 start')
+
+    const latestDualPage = envDualBatch.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: envDualBatch.sessionId,
+    })
+    if (latestDualPage.scope !== 'messages') throw new Error('expected latestDualPage')
+    expect((latestDualPage.pageDelegations ?? []).length).toBeLessThanOrEqual(25)
+    const latestVisibleIds = new Set([
+      ...(latestDualPage.header.delegations ?? []).map((d) => d.id),
+      ...(latestDualPage.pageDelegations ?? []).map((d) => d.id),
+    ])
+    for (const id of newBatchIds) {
+      expect(latestVisibleIds.has(id)).toBe(true)
+    }
+
+    const turn2RootMsg = latestDualPage.messages.find(
+      (m) => m.message.id === newBatchLead.userMessageId,
+    )
+    if (!turn2RootMsg) throw new Error('expected Turn 2 root message')
+    const olderDualPage = envDualBatch.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: envDualBatch.sessionId,
+      beforeSequence: turn2RootMsg.message.sequence,
+    })
+    if (olderDualPage.scope !== 'messages') throw new Error('expected olderDualPage')
+    const olderPageDelIds = new Set((olderDualPage.pageDelegations ?? []).map((d) => d.id))
+    for (const queuedId of newBatchIds.slice(1)) {
+      expect(olderPageDelIds.has(queuedId)).toBe(false)
+    }
+  }, 20_000)
 })

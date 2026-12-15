@@ -23,6 +23,7 @@ import type {
 import type { Spake2ClientSession } from '@pact/remote-relay/crypto'
 
 import {
+  conversationPatchSchema,
   imageReadInputSchema,
   imageReadPartSchema,
   parsePairingCode,
@@ -75,7 +76,7 @@ import type { MacSigningKind } from '../../application-identity'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
-import { RemotePatchCoalescer } from './remote-patch-coalescer'
+import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
 import {
   createRemoteConnectionQuotaState,
   RemoteRpcExecutor,
@@ -142,20 +143,35 @@ function omitNeutralDoneFromUnknownArray(raw: unknown): unknown[] | undefined {
 /**
  * Omits neutral `outcomeKind: 'done'` on remote wire delegation summaries so older remote clients
  * with strict pre-`done` enum validation parse cleanly and render their existing neutral "Done"
- * fallback, while preserving explicit `'partial'` and `'blocked'` outcomes verbatim.
+ * fallback, while preserving explicit `'partial'` and `'blocked'` outcomes verbatim. When
+ * `fanoutWireSync` detects an authoritative `fanoutBatch` containing uncovered members or masked
+ * state transitions beyond Remote v1's 4-item patch limit, attaches a deduplicated `resync.messages`
+ * signal before stripping `fanoutBatch`.
  */
 export function sanitizeConversationPatchForRemoteWire(
   patch: ConversationPatch,
+  fanoutWireSync?: RemoteWireFanoutSyncTracker,
 ): ConversationPatch {
+  const needsResync = fanoutWireSync?.needsMessagesResyncForPatch(patch) ?? false
   const nextDelegations = omitNeutralDoneOutcome(patch.delegations)
   const nextTerminalPreStart = omitNeutralDoneOutcome(patch.terminalPreStartDelegations)
   const hasFanoutBatch = 'fanoutBatch' in patch && patch.fanoutBatch !== undefined
-  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) return patch
+  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch && !needsResync) return patch
   const { fanoutBatch: _omittedFanoutBatch, ...rest } = patch
   return {
     ...rest,
     ...(nextDelegations ? { delegations: nextDelegations } : {}),
     ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+    ...(needsResync && !patch.resync?.messages
+      ? {
+          resync: {
+            messages: true,
+            drafts: Boolean(patch.resync?.drafts),
+            activityRunIds: patch.resync?.activityRunIds ?? [],
+            ...(patch.resync?.progressStepsOmitted ? { progressStepsOmitted: true } : {}),
+          },
+        }
+      : {}),
   }
 }
 
@@ -173,7 +189,11 @@ export function hasCompactedPreStartBatchesUnrepresentableInRemoteV1(value: unkn
   )
 }
 
-export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unknown): unknown {
+export function sanitizeRemoteRpcValueForRemoteWire(
+  method: string,
+  value: unknown,
+  options?: { readonly fanoutWireSync?: RemoteWireFanoutSyncTracker | undefined },
+): unknown {
   if (!value || typeof value !== 'object') return value
   if (
     (method === 'provider-usage.get.request' || method === 'provider-usage.refresh.request') &&
@@ -263,6 +283,12 @@ export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unkno
     return nextValue
   }
   if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
+    if (options?.fanoutWireSync) {
+      const parsedPatch = conversationPatchSchema.safeParse(value)
+      if (parsedPatch.success) {
+        return sanitizeConversationPatchForRemoteWire(parsedPatch.data, options.fanoutWireSync)
+      }
+    }
     const nextDelegations = omitNeutralDoneFromUnknownArray(Reflect.get(value, 'delegations'))
     const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
       Reflect.get(value, 'terminalPreStartDelegations'),
@@ -324,6 +350,7 @@ interface ActivePeerSession {
   readonly reassembler: RemoteMessageReassembler
   readonly quota: RemoteConnectionQuotaState
   readonly coalescer: RemotePatchCoalescer
+  readonly fanoutWireSync: RemoteWireFanoutSyncTracker
   readonly interestedSessionIds: Set<string>
   readonly activeImagePrefetches: Set<string>
   confirmed: boolean
@@ -1965,6 +1992,7 @@ export class RemoteHostService {
         getBufferedBytes: () => this.hostWs?.bufferedAmount ?? 0,
         onEmitMessage: (msg) => this.sendEncryptedToPeer(peerId, msg),
       }),
+      fanoutWireSync: new RemoteWireFanoutSyncTracker(),
       interestedSessionIds: new Set<string>(),
       activeImagePrefetches: new Set<string>(),
       confirmed: false,
@@ -2104,7 +2132,22 @@ export class RemoteHostService {
         })
         return
       }
-      const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value)
+      if (method === 'conversation.get.request') {
+        const rawReqInput =
+          payload && payload['input'] !== undefined && typeof payload['input'] === 'object'
+            ? payload['input']
+            : payload
+        const isOlderHistoryPage = Boolean(
+          rawReqInput &&
+          typeof rawReqInput === 'object' &&
+          (Reflect.get(rawReqInput, 'beforeSequence') !== undefined ||
+            Reflect.get(rawReqInput, 'beforeDisplay') !== undefined),
+        )
+        peer.fanoutWireSync.recordMessagesPage(result.value, isOlderHistoryPage)
+      }
+      const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value, {
+        fanoutWireSync: peer.fanoutWireSync,
+      })
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',
         requestId,
@@ -2185,10 +2228,10 @@ export class RemoteHostService {
 
   private broadcastConversationPatch(patch: ConversationPatch, progress: boolean): void {
     if (this.peers.size === 0) return
-    const wirePatch = sanitizeConversationPatchForRemoteWire(patch)
     for (const peer of this.peers.values()) {
       if (!peer.confirmed) continue
       if (progress && !peer.interestedSessionIds.has(patch.sessionId)) continue
+      const wirePatch = sanitizeConversationPatchForRemoteWire(patch, peer.fanoutWireSync)
       peer.coalescer.enqueue(wirePatch, progress)
     }
   }

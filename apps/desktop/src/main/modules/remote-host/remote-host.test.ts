@@ -43,7 +43,7 @@ import {
   sanitizeConversationPatchForRemoteWire,
   sanitizeRemoteRpcValueForRemoteWire,
 } from './remote-host-service'
-import { RemotePatchCoalescer } from './remote-patch-coalescer'
+import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
 import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
 
 const UUID_SESSION = '11111111-1111-4111-8111-111111111111'
@@ -1202,5 +1202,294 @@ describe('B-P2 RemoteHost regression invariants', () => {
     )
     expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(18)
     expect(contractPatchMethods).toEqual(dispatchedPatchMethods)
+  })
+
+  it('signals deduplicated resync.messages on Remote Wire v1 when >4-member fanoutBatch omits members on an open peer, and clears once page syncs (Astra R2 #2)', () => {
+    const now = '2026-12-14T10:00:00.000Z'
+    let fakeNowMs = 1_000_000
+    const tracker = new RemoteWireFanoutSyncTracker({ now: () => fakeNowMs })
+
+    // Open remote client initially received an empty latest page (0 batch members yet).
+    tracker.recordMessagesPage(
+      {
+        scope: 'messages',
+        sessionId: UUID_SESSION,
+        header: { delegations: [] },
+        pageDelegations: [],
+        terminalPreStartDelegations: [],
+      },
+      false,
+    )
+
+    const batch16Id = '22222222-2222-4222-8222-222222222222'
+    const makeDel = (
+      idx: number,
+      status: RoleDelegationSummary['status'],
+    ): RoleDelegationSummary => ({
+      id: `11111111-1111-4111-8111-${String(idx).padStart(12, '0')}`,
+      sessionId: UUID_SESSION,
+      rootUserMessageId: UUID_MSG,
+      parentRunId: UUID_OWNER,
+      fanoutBatchId: batch16Id,
+      turnSequenceOrdinal: idx,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Chief Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      goal: `Goal #${idx}`,
+      doneCriteria: 'Done',
+      status,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const all16 = Array.from({ length: 16 }, (_, i) =>
+      makeDel(i + 1, i === 0 ? 'running' : 'queued_on_turn'),
+    )
+    const batch16 = {
+      batchId: batch16Id,
+      parentRunId: UUID_OWNER,
+      rootUserMessageId: UUID_MSG,
+      members: all16.map((d, idx) => ({
+        delegationId: d.id,
+        ordinal: idx + 1,
+        roleSlug: 'advisor',
+        agentId: 'codex' as const,
+        status: d.status,
+        goal: d.goal,
+        canSkip: idx > 0,
+      })),
+    }
+
+    const basePatch: ConversationPatch = {
+      version: 'conversation-patch-v1',
+      observation: { incarnation: UUID_OWNER, sequence: 10 },
+      sessionId: UUID_SESSION,
+      session: {
+        id: UUID_SESSION,
+        title: 'Wire 16',
+        titleSource: 'user',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: now,
+      },
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      delegations: all16.slice(0, 4),
+      fanoutBatch: batch16,
+    }
+
+    // 1. First push patch triggers resync.messages: true ONCE and strips fanoutBatch.
+    const wire1 = sanitizeConversationPatchForRemoteWire(basePatch, tracker)
+    expect('fanoutBatch' in wire1).toBe(false)
+    expect(wire1.resync?.messages).toBe(true)
+
+    // 2. Subsequent deltas for same uncovered batch within TTL MUST NOT spam resync.messages.
+    fakeNowMs += 500
+    const wire2 = sanitizeConversationPatchForRemoteWire(
+      { ...basePatch, observation: { incarnation: UUID_OWNER, sequence: 11 } },
+      tracker,
+    )
+    expect(wire2.resync?.messages).toBeUndefined()
+
+    // 3. Client completes resync getConversation; tracker records all 16 delivered IDs.
+    tracker.recordMessagesPage(
+      {
+        scope: 'messages',
+        sessionId: UUID_SESSION,
+        header: { delegations: all16.slice(0, 4) },
+        pageDelegations: all16.slice(4),
+      },
+      false,
+    )
+
+    // 4. Steady-state patch after reload no longer needs resync.
+    fakeNowMs += 20_000
+    const wire3 = sanitizeConversationPatchForRemoteWire(
+      { ...basePatch, observation: { incarnation: UUID_OWNER, sequence: 12 } },
+      tracker,
+    )
+    expect(wire3.resync?.messages).toBeUndefined()
+
+    // 5. Masked terminal transition on member #16 (declined outside top 4 & without run/preStart) re-triggers once.
+    const cancelled16 = {
+      ...batch16,
+      members: batch16.members.map((m, idx) =>
+        idx === 15
+          ? Object.assign({}, m, { status: 'declined' as const, skipped: true, canSkip: false })
+          : m,
+      ),
+    }
+    const wire4 = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.send.request',
+      {
+        ...basePatch,
+        observation: { incarnation: UUID_OWNER, sequence: 13 },
+        fanoutBatch: cancelled16,
+      },
+      { fanoutWireSync: tracker },
+    )
+    expect(conversationPatchSchema.parse(wire4).resync?.messages).toBe(true)
+
+    // 6. Astra R3 #3: Known 5th sibling entering `awaiting_approval` outside top 4 signals resync once,
+    //    and masked completion with `outcomeKind: 'blocked'` signals resync while neutral `'done'` does not.
+    fakeNowMs += 20_000
+    tracker.recordMessagesPage(
+      {
+        scope: 'messages',
+        sessionId: UUID_SESSION,
+        header: { delegations: all16.slice(0, 4) },
+        pageDelegations: all16.slice(4),
+      },
+      false,
+    )
+    const fourApprovals = all16
+      .slice(0, 4)
+      .map((d) => Object.assign({}, d, { status: 'awaiting_approval' as const }))
+    const batchMember5Approval = {
+      ...batch16,
+      members: batch16.members.map((m, idx) =>
+        idx < 5 ? Object.assign({}, m, { status: 'awaiting_approval' as const }) : m,
+      ),
+    }
+    const wireApproval5 = sanitizeConversationPatchForRemoteWire(
+      {
+        ...basePatch,
+        observation: { incarnation: UUID_OWNER, sequence: 14 },
+        delegations: fourApprovals,
+        fanoutBatch: batchMember5Approval,
+      },
+      tracker,
+    )
+    expect(wireApproval5.resync?.messages).toBe(true)
+
+    fakeNowMs += 20_000
+    const batchMember6Blocked = {
+      ...batchMember5Approval,
+      members: batchMember5Approval.members.map((m, idx) =>
+        idx === 5
+          ? Object.assign({}, m, { status: 'completed' as const, outcomeKind: 'blocked' as const })
+          : m,
+      ),
+    }
+    const wireBlocked6 = sanitizeConversationPatchForRemoteWire(
+      {
+        ...basePatch,
+        observation: { incarnation: UUID_OWNER, sequence: 15 },
+        delegations: fourApprovals,
+        fanoutBatch: batchMember6Blocked,
+      },
+      tracker,
+    )
+    expect(wireBlocked6.resync?.messages).toBe(true)
+
+    // Client reloads page acknowledging #5 awaiting_approval and #6 blocked; then neutral `done`
+    // completion on member #7 should NOT trigger an extra resync.
+    tracker.recordMessagesPage(
+      {
+        scope: 'messages',
+        sessionId: UUID_SESSION,
+        header: { delegations: fourApprovals },
+        pageDelegations: all16.slice(4).map((d, relIdx) =>
+          relIdx === 0
+            ? Object.assign({}, d, { status: 'awaiting_approval' as const })
+            : relIdx === 1
+              ? Object.assign({}, d, {
+                  status: 'completed' as const,
+                  outcomeKind: 'blocked' as const,
+                })
+              : d,
+        ),
+      },
+      false,
+    )
+    fakeNowMs += 20_000
+    const batchMember7Done = {
+      ...batchMember6Blocked,
+      members: batchMember6Blocked.members.map((m, idx) =>
+        idx === 6
+          ? Object.assign({}, m, { status: 'completed' as const, outcomeKind: 'done' as const })
+          : m,
+      ),
+    }
+    const wireDone7 = sanitizeConversationPatchForRemoteWire(
+      {
+        ...basePatch,
+        observation: { incarnation: UUID_OWNER, sequence: 16 },
+        delegations: fourApprovals,
+        fanoutBatch: batchMember7Done,
+      },
+      tracker,
+    )
+    expect(wireDone7.resync?.messages).toBeUndefined()
+
+    // 7. Astra R3 #4: Dual delivery of the exact same `(incarnation, sequence)` via push coalescer
+    //    and immediate `delegation.respond.request` RPC reply keeps `resync.messages: true` on BOTH
+    //    copies (both push-first and RPC-first), while sequence + 1 with same state deduplicates.
+    const respondPatchPushFirst: ConversationPatch = {
+      ...basePatch,
+      observation: { incarnation: UUID_OWNER, sequence: 17 },
+      delegations: fourApprovals,
+      fanoutBatch: {
+        ...batchMember7Done,
+        members: batchMember7Done.members.map((m, idx) =>
+          idx === 7
+            ? Object.assign({}, m, { status: 'awaiting_approval' as const, canSkip: false })
+            : m,
+        ),
+      },
+    }
+    const pushCopy = sanitizeConversationPatchForRemoteWire(respondPatchPushFirst, tracker)
+    const rpcCopyAfterPush = conversationPatchSchema.parse(
+      sanitizeRemoteRpcValueForRemoteWire('delegation.respond.request', respondPatchPushFirst, {
+        fanoutWireSync: tracker,
+      }),
+    )
+    expect(pushCopy.resync?.messages).toBe(true)
+    expect(rpcCopyAfterPush.resync?.messages).toBe(true)
+    const nextSeqPush = sanitizeConversationPatchForRemoteWire(
+      {
+        ...respondPatchPushFirst,
+        observation: { incarnation: UUID_OWNER, sequence: 18 },
+      },
+      tracker,
+    )
+    expect(nextSeqPush.resync?.messages).toBeUndefined()
+
+    // Now test RPC-first order on sequence 19 when member #9 enters pending_user.
+    const respondPatchRpcFirst: ConversationPatch = {
+      ...respondPatchPushFirst,
+      observation: { incarnation: UUID_OWNER, sequence: 19 },
+      delegations: fourApprovals,
+      fanoutBatch: {
+        ...respondPatchPushFirst.fanoutBatch!,
+        members: respondPatchPushFirst.fanoutBatch!.members.map((m, idx) =>
+          idx === 8 ? Object.assign({}, m, { clarificationStatus: 'pending_user' as const }) : m,
+        ),
+      },
+    }
+    const rpcCopyFirst = conversationPatchSchema.parse(
+      sanitizeRemoteRpcValueForRemoteWire('delegation.respond.request', respondPatchRpcFirst, {
+        fanoutWireSync: tracker,
+      }),
+    )
+    const pushCopyAfterRpc = sanitizeConversationPatchForRemoteWire(respondPatchRpcFirst, tracker)
+    expect(rpcCopyFirst.resync?.messages).toBe(true)
+    expect(pushCopyAfterRpc.resync?.messages).toBe(true)
+    const nextSeqRpc = sanitizeConversationPatchForRemoteWire(
+      {
+        ...respondPatchRpcFirst,
+        observation: { incarnation: UUID_OWNER, sequence: 20 },
+      },
+      tracker,
+    )
+    expect(nextSeqRpc.resync?.messages).toBeUndefined()
   })
 })

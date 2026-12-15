@@ -9,6 +9,7 @@ import type {
   ConversationPatch,
   ConversationSnapshot,
   FanoutBatchProjection,
+  FanoutMemberProjection,
   NativeAgentContext,
   NativeRebuildOperation,
   AgentRun,
@@ -30,6 +31,8 @@ import {
   CONVERSATION_WINDOW_MESSAGES,
   CONVERSATION_WORK_LOG_ITEMS,
   LEAD_ROLE_ID,
+  MAX_DELEGATION_PATCH_ITEMS,
+  USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 
 export interface ActivityBodySource {
@@ -151,6 +154,13 @@ const MAX_SESSION_CONTROL_ACTIONS = 128
 
 const MAX_HISTORICAL_DELEGATION_SUMMARIES = 50
 
+const TERMINAL_DELEGATION_STATUSES = new Set<RoleDelegationSummary['status']>([
+  'completed',
+  'failed',
+  'cancelled',
+  'declined',
+])
+
 const ACTIVE_RUN_STATUSES = new Set<ConversationSnapshot['runs'][number]['status']>([
   'starting',
   'running',
@@ -159,9 +169,13 @@ const ACTIVE_RUN_STATUSES = new Set<ConversationSnapshot['runs'][number]['status
 
 function isLiveDelegation(item: RoleDelegationSummary): boolean {
   return (
-    !isSettledHistoricalDelegation(item) ||
+    item.status === 'queued_on_turn' ||
+    item.status === 'awaiting_approval' ||
+    item.status === 'approved' ||
+    item.status === 'running' ||
     item.clarification?.status === 'pending_lead' ||
-    item.clarification?.status === 'pending_user'
+    item.clarification?.status === 'pending_user' ||
+    (item.resumeFailedAt != null && item.resumeLeadRunId == null)
   )
 }
 
@@ -287,29 +301,285 @@ function isSettledHistoricalDelegation(item: RoleDelegationSummary): boolean {
   )
 }
 
+function latestSpecialistRunsByDelegation(runs: readonly AgentRun[]): {
+  readonly byRunId: ReadonlyMap<string, AgentRun>
+  readonly latestByDelegationId: ReadonlyMap<string, AgentRun>
+} {
+  const byRunId = new Map<string, AgentRun>()
+  const latestByDelegationId = new Map<string, AgentRun>()
+  for (const run of runs) {
+    byRunId.set(run.id, run)
+    if (!run.delegationId || (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
+    const prior = latestByDelegationId.get(run.delegationId)
+    if (
+      !prior ||
+      run.createdAt > prior.createdAt ||
+      (run.createdAt === prior.createdAt && run.id > prior.id)
+    ) {
+      latestByDelegationId.set(run.delegationId, run)
+    }
+  }
+  return { byRunId, latestByDelegationId }
+}
+
+function stripPendingClarification(item: RoleDelegationSummary): RoleDelegationSummary {
+  const clarStatus = item.clarification?.status
+  if (clarStatus !== 'pending_user' && clarStatus !== 'pending_lead') return item
+  const { clarification: _drop, ...rest } = item
+  return rest
+}
+
+function promoteDelegationToActiveRun(
+  item: RoleDelegationSummary,
+  runId: string,
+): RoleDelegationSummary {
+  return { ...stripPendingClarification(item), status: 'running', specialistRunId: runId }
+}
+
+function reconcileResidentDelegationItem(
+  item: RoleDelegationSummary,
+  options: {
+    readonly fromHistoricalCache: boolean
+    readonly terminalPreStartIds: ReadonlySet<string>
+    readonly batchMembersById: ReadonlyMap<string, FanoutMemberProjection>
+    readonly priorityZeroSaturated: boolean
+    readonly runsById: ReadonlyMap<string, AgentRun>
+    readonly latestRunByDelegation: ReadonlyMap<string, AgentRun>
+  },
+): RoleDelegationSummary | undefined {
+  if (options.terminalPreStartIds.has(item.id)) return undefined
+  let current: RoleDelegationSummary = item
+
+  const member = options.batchMembersById.get(current.id)
+  if (member) {
+    let nextClar = current.clarification
+    if (nextClar) {
+      if (member.clarificationStatus === 'answered') {
+        nextClar =
+          nextClar.status === 'answered' ? nextClar : { ...nextClar, status: 'answered' as const }
+      } else if (
+        (nextClar.status === 'pending_user' || nextClar.status === 'pending_lead') &&
+        member.clarificationStatus !== nextClar.status
+      ) {
+        nextClar = undefined
+      }
+    }
+    const {
+      specialistRunId: _dropRun,
+      clarification: _dropClar,
+      outcomeKind: _dropOutcome,
+      declineReason: _dropDecline,
+      ...rest
+    } = current
+    const nextOutcome = member.outcomeKind ?? current.outcomeKind
+    const nextDecline = member.skipped ? USER_SKIPPED_QUEUED_REASON : current.declineReason
+    current = {
+      ...rest,
+      status: member.status,
+      ...(member.specialistRunId ? { specialistRunId: member.specialistRunId } : {}),
+      ...(nextClar ? { clarification: nextClar } : {}),
+      ...(nextOutcome ? { outcomeKind: nextOutcome } : {}),
+      ...(nextDecline ? { declineReason: nextDecline } : {}),
+    }
+    const latestRun = options.latestRunByDelegation.get(current.id)
+    if (
+      latestRun &&
+      ACTIVE_RUN_STATUSES.has(latestRun.status) &&
+      !TERMINAL_DELEGATION_STATUSES.has(member.status)
+    ) {
+      return promoteDelegationToActiveRun(current, latestRun.id)
+    }
+    return current
+  }
+
+  if (!options.fromHistoricalCache || TERMINAL_DELEGATION_STATUSES.has(current.status)) {
+    return current
+  }
+
+  if (
+    !options.priorityZeroSaturated &&
+    (current.status === 'awaiting_approval' || current.clarification?.status === 'pending_user')
+  ) {
+    const { specialistRunId: _dropRun, clarification: _dropClar, ...rest } = current
+    current = {
+      ...rest,
+      status: current.status === 'awaiting_approval' ? 'approved' : current.status,
+    }
+  }
+
+  const latestRun = options.latestRunByDelegation.get(current.id)
+  if (!latestRun) return current
+  if (ACTIVE_RUN_STATUSES.has(latestRun.status)) {
+    return promoteDelegationToActiveRun(current, latestRun.id)
+  }
+
+  if (item.clarification !== undefined) {
+    if (latestRun.createdAt <= item.updatedAt || latestRun.id === item.specialistRunId) {
+      return current
+    }
+  } else if (item.status === 'approved' && item.specialistRunId == null) {
+    if (latestRun.createdAt < item.updatedAt) return current
+  } else {
+    const explicitRun = current.specialistRunId
+      ? options.runsById.get(current.specialistRunId)
+      : undefined
+    const runSupersedes =
+      current.specialistRunId === latestRun.id ||
+      current.specialistRunId == null ||
+      latestRun.createdAt > current.updatedAt ||
+      (current.specialistRunId !== latestRun.id &&
+        (!explicitRun || latestRun.createdAt >= explicitRun.createdAt))
+    if (!runSupersedes) return current
+  }
+
+  const mappedStatus: RoleDelegationSummary['status'] =
+    latestRun.status === 'completed'
+      ? 'completed'
+      : latestRun.status === 'failed'
+        ? 'failed'
+        : 'cancelled'
+  const mappedOutcome =
+    current.outcomeKind ?? (latestRun.status === 'failed' ? ('blocked' as const) : undefined)
+  return {
+    ...stripPendingClarification(current),
+    status: mappedStatus,
+    specialistRunId: latestRun.id,
+    ...(mappedOutcome ? { outcomeKind: mappedOutcome } : {}),
+  }
+}
+
 /**
  * Merges live authoritative delegation summaries (`header.delegations` / `patch.delegations`)
- * with bounded settled historical summaries (`page.pageDelegations` + previously resident
- * settled summaries) for runs still present in the window, so older specialist outcomes/briefs/
- * dirty-paths remain intact beyond the 4-item live patch budget without keeping stale active items.
+ * with authoritative batch-sibling summaries (`page.pageDelegations` when newer) and bounded
+ * settled historical summaries for runs/batches still present in the window, evicting stale
+ * queued/clarification states superseded by pre-start terminals, batches, or newer specialist runs.
  */
 function mergeResidentDelegations(
   liveDelegations: readonly RoleDelegationSummary[] | undefined,
   historicalSources: ReadonlyArray<readonly RoleDelegationSummary[] | undefined>,
   retainedRunIds: ReadonlySet<string>,
+  options?: {
+    readonly authoritativePageDelegations?: readonly RoleDelegationSummary[] | undefined
+    readonly activeRuns?: readonly AgentRun[] | undefined
+    readonly allRuns?: readonly AgentRun[] | undefined
+    readonly terminalPreStartDelegations?: readonly RoleDelegationSummary[] | undefined
+    readonly fanoutBatches?: readonly FanoutBatchProjection[] | undefined
+    readonly isAuthoritativeLiveSet?: boolean | undefined
+    readonly isOlderPageMerge?: boolean | undefined
+  },
 ): RoleDelegationSummary[] | undefined {
-  const liveById = new Map<string, RoleDelegationSummary>()
-  for (const item of liveDelegations ?? []) {
-    liveById.set(item.id, item)
+  const terminalPreStartIds = new Set(
+    (options?.terminalPreStartDelegations ?? []).map((entry) => entry.id),
+  )
+  const batchMembersById = new Map<string, FanoutMemberProjection>()
+  const activeBatchIds = new Set<string>()
+  for (const batch of options?.fanoutBatches ?? []) {
+    if (isLiveFanoutBatch(batch)) activeBatchIds.add(batch.batchId)
+    for (const member of batch.members) {
+      batchMembersById.set(member.delegationId, member)
+    }
   }
-  const historicalById = new Map<string, RoleDelegationSummary>()
+  const { byRunId: runsById, latestByDelegationId: latestRunByDelegation } =
+    latestSpecialistRunsByDelegation(options?.allRuns ?? options?.activeRuns ?? [])
+
+  const liveById = new Map<string, RoleDelegationSummary>()
+  let priorityZeroLiveCount = 0
+  for (const item of liveDelegations ?? []) {
+    if (item.status === 'awaiting_approval' || item.clarification?.status === 'pending_user') {
+      priorityZeroLiveCount += 1
+    }
+    if (terminalPreStartIds.has(item.id)) continue
+    liveById.set(item.id, item)
+    if (item.fanoutBatchId && isLiveDelegation(item)) {
+      activeBatchIds.add(item.fanoutBatchId)
+    }
+  }
+  const priorityZeroSaturated =
+    !options?.isAuthoritativeLiveSet || priorityZeroLiveCount >= MAX_DELEGATION_PATCH_ITEMS
+
+  for (const run of options?.activeRuns ?? []) {
+    if (
+      run.fanoutBatchId &&
+      run.controlDisposition !== 'abandoned' &&
+      ['starting', 'running', 'recovering'].includes(run.status)
+    ) {
+      activeBatchIds.add(run.fanoutBatchId)
+    }
+  }
+
+  const pageCandidates: RoleDelegationSummary[] = []
+  for (const rawItem of options?.authoritativePageDelegations ?? []) {
+    if (liveById.has(rawItem.id)) continue
+    const reconciled = reconcileResidentDelegationItem(rawItem, {
+      fromHistoricalCache: false,
+      terminalPreStartIds,
+      batchMembersById,
+      priorityZeroSaturated: true,
+      runsById,
+      latestRunByDelegation,
+    })
+    if (!reconciled) continue
+    pageCandidates.push(reconciled)
+    if (reconciled.fanoutBatchId && isLiveDelegation(reconciled)) {
+      activeBatchIds.add(reconciled.fanoutBatchId)
+    }
+  }
+
+  const cachedCandidates: RoleDelegationSummary[] = []
+  const seenCandidateIds = new Set(pageCandidates.map((item) => item.id))
   for (const source of historicalSources) {
-    for (const item of source ?? []) {
-      if (liveById.has(item.id)) continue
-      if (!isSettledHistoricalDelegation(item)) continue
-      if (!item.specialistRunId || !retainedRunIds.has(item.specialistRunId)) continue
+    for (const rawItem of source ?? []) {
+      if (liveById.has(rawItem.id) || seenCandidateIds.has(rawItem.id)) continue
+      seenCandidateIds.add(rawItem.id)
+      const reconciled = reconcileResidentDelegationItem(rawItem, {
+        fromHistoricalCache: !options?.isOlderPageMerge,
+        terminalPreStartIds,
+        batchMembersById,
+        priorityZeroSaturated,
+        runsById,
+        latestRunByDelegation,
+      })
+      if (!reconciled) continue
+      cachedCandidates.push(reconciled)
+      if (
+        !options?.isAuthoritativeLiveSet &&
+        !options?.isOlderPageMerge &&
+        reconciled.fanoutBatchId &&
+        isLiveDelegation(reconciled)
+      ) {
+        activeBatchIds.add(reconciled.fanoutBatchId)
+      }
+    }
+  }
+
+  const historicalById = new Map<string, RoleDelegationSummary>()
+  for (const item of pageCandidates) {
+    if (
+      (item.fanoutBatchId && activeBatchIds.has(item.fanoutBatchId)) ||
+      (item.specialistRunId && retainedRunIds.has(item.specialistRunId))
+    ) {
       historicalById.set(item.id, item)
     }
+  }
+  for (const item of cachedCandidates) {
+    if (historicalById.has(item.id)) continue
+    const retainActiveBatchSibling = Boolean(
+      item.fanoutBatchId &&
+      activeBatchIds.has(item.fanoutBatchId) &&
+      (isLiveDelegation(item) ||
+        (item.specialistRunId != null && retainedRunIds.has(item.specialistRunId))),
+    )
+    const retainLiveSingleOnDelta =
+      !options?.isAuthoritativeLiveSet &&
+      !options?.isOlderPageMerge &&
+      !item.fanoutBatchId &&
+      isLiveDelegation(item)
+    const retainSettledHistory =
+      isSettledHistoricalDelegation(item) &&
+      item.specialistRunId != null &&
+      retainedRunIds.has(item.specialistRunId)
+    if (!retainLiveSingleOnDelta && !retainActiveBatchSibling && !retainSettledHistory) continue
+    historicalById.set(item.id, item)
   }
   const boundedHistorical = [...historicalById.values()]
     .toSorted(
@@ -896,6 +1166,15 @@ function installReply(
 export function windowFromPage(page: MessagePage): ConversationWindow {
   const initialRuns = uniqueRuns(page)
   const initialRunIds = new Set(initialRuns.map((run) => run.id))
+  const initialFanoutBatches = mergeFanoutBatches(
+    undefined,
+    page.fanoutBatches,
+    page.header.fanoutBatch,
+  )
+  const initialTerminalPreStart = mergeTerminalPreStartDelegations(
+    undefined,
+    page.terminalPreStartDelegations,
+  )
   return boundRunArtifacts(
     {
       view: {
@@ -910,16 +1189,16 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         nativeContexts: page.header.nativeContexts ?? [],
         pendingNativeInteractions: page.header.pendingNativeInteractions,
         rebuildOperations: page.header.rebuildOperations ?? [],
-        delegations: mergeResidentDelegations(
-          page.header.delegations,
-          [page.pageDelegations],
-          initialRunIds,
-        ),
-        fanoutBatches: mergeFanoutBatches(undefined, page.fanoutBatches, page.header.fanoutBatch),
-        terminalPreStartDelegations: mergeTerminalPreStartDelegations(
-          undefined,
-          page.terminalPreStartDelegations,
-        ),
+        delegations: mergeResidentDelegations(page.header.delegations, [], initialRunIds, {
+          authoritativePageDelegations: page.pageDelegations,
+          activeRuns: initialRuns,
+          allRuns: initialRuns,
+          terminalPreStartDelegations: initialTerminalPreStart,
+          fanoutBatches: initialFanoutBatches,
+          isAuthoritativeLiveSet: true,
+        }),
+        fanoutBatches: initialFanoutBatches,
+        terminalPreStartDelegations: initialTerminalPreStart,
         sessionControlActions: page.sessionControlActions
           ? mergeSessionControlActions(undefined, page.sessionControlActions)
           : undefined,
@@ -1120,6 +1399,21 @@ export function mergeMessagePage(
     : []
   const activitiesById = new Map(activities.map((activity) => [activity.id, activity]))
   const trimmed = bounded.trimmed
+  const pageRuns = [...runs.values()].filter((run) => runIds.has(run.id))
+  const nextPageFanoutBatches = mergeFanoutBatches(
+    sameIncarnation ? current.view.fanoutBatches : undefined,
+    page.fanoutBatches,
+    keepCurrentValues ? undefined : page.header.fanoutBatch,
+    runIds,
+    retainedIds,
+    keepCurrentValues,
+  )
+  const nextPageTerminalPreStart = mergeTerminalPreStartDelegations(
+    sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
+    page.terminalPreStartDelegations,
+    runIds,
+    retainedIds,
+  )
   return boundRunArtifacts(
     {
       bodyResyncObservation: sameIncarnation ? current.bodyResyncObservation : undefined,
@@ -1130,7 +1424,7 @@ export function mergeMessagePage(
         messages: retained,
         draftComments,
         activities,
-        runs: [...runs.values()].filter((run) => runIds.has(run.id)),
+        runs: pageRuns,
         nativeContexts: keepCurrentValues
           ? current.view.nativeContexts
           : (page.header.nativeContexts ?? current.view.nativeContexts),
@@ -1150,23 +1444,22 @@ export function mergeMessagePage(
           keepCurrentValues
             ? current.view.delegations
             : (page.header.delegations ?? current.view.delegations),
-          [sameIncarnation ? current.view.delegations : undefined, page.pageDelegations],
+          keepCurrentValues
+            ? [page.pageDelegations]
+            : [sameIncarnation ? current.view.delegations : undefined],
           runIds,
+          {
+            ...(keepCurrentValues ? {} : { authoritativePageDelegations: page.pageDelegations }),
+            activeRuns: pageRuns,
+            allRuns: pageRuns,
+            terminalPreStartDelegations: nextPageTerminalPreStart,
+            fanoutBatches: nextPageFanoutBatches,
+            isAuthoritativeLiveSet: !keepCurrentValues && page.header.delegations !== undefined,
+            isOlderPageMerge: keepCurrentValues,
+          },
         ),
-        fanoutBatches: mergeFanoutBatches(
-          sameIncarnation ? current.view.fanoutBatches : undefined,
-          page.fanoutBatches,
-          keepCurrentValues ? undefined : page.header.fanoutBatch,
-          runIds,
-          retainedIds,
-          keepCurrentValues,
-        ),
-        terminalPreStartDelegations: mergeTerminalPreStartDelegations(
-          sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
-          page.terminalPreStartDelegations,
-          runIds,
-          retainedIds,
-        ),
+        fanoutBatches: nextPageFanoutBatches,
+        terminalPreStartDelegations: nextPageTerminalPreStart,
         sessionControlActions: mergeSessionControlActions(
           sameIncarnation ? current.view.sessionControlActions : undefined,
           page.sessionControlActions,
@@ -2024,6 +2317,26 @@ export function mergeConversationPatch(
       })
     }
   }
+  const retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
+  const finalFanoutBatches = mergeFanoutBatches(
+    current.view.fanoutBatches,
+    undefined,
+    patch.fanoutBatch,
+    retainedRunIds,
+    retainedMessageIds,
+  )
+  const finalTerminalPreStart = mergeTerminalPreStartDelegations(
+    current.view.terminalPreStartDelegations,
+    patch.terminalPreStartDelegations,
+    retainedRunIds,
+    retainedMessageIds,
+  )
+  const shouldReconcileDelegations =
+    patch.delegations !== undefined ||
+    (current.view.delegations !== undefined &&
+      (patch.terminalPreStartDelegations !== undefined ||
+        patch.fanoutBatch !== undefined ||
+        patch.runs.some((run) => Boolean(run.delegationId))))
   const next: ConversationWindow = {
     ...current,
     bodyResyncObservation: gap ? patch.observation.sequence : current.bodyResyncObservation,
@@ -2035,27 +2348,22 @@ export function mergeConversationPatch(
       draftComments,
       commentsRevision,
       activities: prunedActivities.activities,
-      runs: [...runs.values()].filter((run) => retainedRunIds.has(run.id)),
+      runs: retainedRuns,
       nativeContexts: patch.nativeContexts ?? current.view.nativeContexts,
       pendingNativeInteractions:
         patch.pendingNativeInteractions ?? current.view.pendingNativeInteractions,
       rebuildOperations: patch.rebuildOperations ?? current.view.rebuildOperations,
-      delegations: patch.delegations
-        ? mergeResidentDelegations(patch.delegations, [current.view.delegations], retainedRunIds)
+      delegations: shouldReconcileDelegations
+        ? mergeResidentDelegations(patch.delegations, [current.view.delegations], retainedRunIds, {
+            activeRuns,
+            allRuns: retainedRuns,
+            terminalPreStartDelegations: finalTerminalPreStart,
+            fanoutBatches: finalFanoutBatches,
+            isAuthoritativeLiveSet: patch.delegations !== undefined,
+          })
         : current.view.delegations,
-      fanoutBatches: mergeFanoutBatches(
-        current.view.fanoutBatches,
-        undefined,
-        patch.fanoutBatch,
-        retainedRunIds,
-        retainedMessageIds,
-      ),
-      terminalPreStartDelegations: mergeTerminalPreStartDelegations(
-        current.view.terminalPreStartDelegations,
-        patch.terminalPreStartDelegations,
-        retainedRunIds,
-        retainedMessageIds,
-      ),
+      fanoutBatches: finalFanoutBatches,
+      terminalPreStartDelegations: finalTerminalPreStart,
       sessionControlActions: mergeSessionControlActions(
         current.view.sessionControlActions,
         patch.sessionControlActions,
