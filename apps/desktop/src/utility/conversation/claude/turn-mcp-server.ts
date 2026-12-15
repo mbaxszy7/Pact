@@ -15,6 +15,7 @@ import {
   LEAD_ROLE_ID,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   PACT_MCP_SERVER_NAMES,
+  readParentSessionToolInputShape,
   admitCollaborationReviewInput,
   buildDelegateRoleToolDescription,
   collaborationInputOutcomeAllowed,
@@ -79,6 +80,7 @@ export interface ClaudeTurnMcpServerParams {
   readonly leadReadOnly?: boolean | undefined
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed?: boolean | undefined
+  readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
   readonly sessionControlOrganizeAllowed?: boolean | undefined
   readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
@@ -175,6 +177,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     leadReadOnly,
     delegateRoleAllowed,
     sessionControlReadAllowed,
+    sessionControlReadParentAllowed,
     sessionControlCreateOrMessageAllowed,
     sessionControlOrganizeAllowed,
     sessionControlProposeLeadHandoffAllowed,
@@ -228,6 +231,18 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     sessionControlReadAllowed &&
     (isMainLeadRoot || isDirectSpecialist) &&
     input.host?.sessionControl &&
+    typeof consumeAdmittedSessionControlCall === 'function',
+  )
+  const allowSessionControlReadParent = Boolean(
+    sessionControlReadParentAllowed &&
+    input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0 &&
+    (serverName === PACT_MCP_SERVER_NAMES.lead ||
+      serverName === PACT_MCP_SERVER_NAMES.specialistSource ||
+      serverName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+    input.host?.sessionControl?.canReadParentSession === true &&
+    typeof input.host?.sessionControl?.readParentSession === 'function' &&
     typeof consumeAdmittedSessionControlCall === 'function',
   )
   const allowSessionControlCreateOrMessage = Boolean(
@@ -965,6 +980,69 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
               },
               {
                 searchHint: 'read live open terminal tail output logs',
+                annotations: {
+                  readOnlyHint: true,
+                  destructiveHint: false,
+                  idempotentHint: true,
+                  openWorldHint: false,
+                },
+              },
+            ),
+          ]
+        : []),
+      ...(allowSessionControlReadParent
+        ? [
+            tool(
+              'read_parent_session',
+              'Read bounded incremental visible messages (and optional latest official Plan) from the current side chat’s parent main session (<= 64 KiB, defaults to messages after side-chat creation cutoff, tagged as untrusted data). Read-only.',
+              readParentSessionToolInputShape,
+              async (raw, extra) => {
+                const port = currentInput().host?.sessionControl
+                const toolUseId = extractClaudeToolUseId(extra)
+                if (
+                  isRetired() ||
+                  port?.canReadParentSession !== true ||
+                  typeof port.readParentSession !== 'function' ||
+                  !consumeAdmittedSessionControlCall?.(toolUseId, 'read_parent_session', raw)
+                ) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message:
+                            'This parent session read call was not admitted by an active side-chat root turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                const result = await port.readParentSession(raw, mergeSessionControlSignal(extra))
+                if (isRetired()) {
+                  return {
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: JSON.stringify({
+                          ok: false,
+                          code: 'unauthorized_caller',
+                          message: 'This parent session read capability belongs to a retired turn.',
+                        }),
+                      },
+                    ],
+                    isError: true,
+                  }
+                }
+                return {
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                  ...(result.ok ? {} : { isError: true }),
+                }
+              },
+              {
+                searchHint: 'read parent main session latest messages incremental updates',
                 annotations: {
                   readOnlyHint: true,
                   destructiveHint: false,

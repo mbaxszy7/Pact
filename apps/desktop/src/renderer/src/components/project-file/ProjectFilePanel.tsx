@@ -68,6 +68,7 @@ interface ProjectFilePanelProps {
   platform?: string | undefined
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
+  backLabel?: string | undefined
   onExpandedChange: (expanded: boolean) => void
   onRetry: () => void
   onCreateComment: (
@@ -173,6 +174,7 @@ export function ProjectFilePanel({
   platform,
   onClose,
   onBackToSideChat,
+  backLabel,
   onExpandedChange,
   onRetry,
   onCreateComment,
@@ -259,7 +261,7 @@ export function ProjectFilePanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            {t('file.back_to_side_chat')}
+            {backLabel ?? t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}

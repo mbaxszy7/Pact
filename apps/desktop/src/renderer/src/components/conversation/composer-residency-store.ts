@@ -87,6 +87,7 @@ export interface ComposerResidencyTransport {
     clientImageId: string,
     file: File,
     signal: AbortSignal,
+    onProgress?: () => void,
   ): Promise<ConversationImage>
   chooseImages(input: { sessionId: string }): Promise<RpcResult<ConversationImage[]>>
   releaseImage(sessionId: string, imageId: string): void
@@ -105,8 +106,8 @@ export interface ComposerResidencyStoreOptions {
 }
 
 const DEFAULT_COMPOSER_TRANSPORT: ComposerResidencyTransport = {
-  uploadImage: (sessionId, clientImageId, file, signal) =>
-    uploadConversationImage(sessionId, clientImageId, file, signal),
+  uploadImage: (sessionId, clientImageId, file, signal, onProgress) =>
+    uploadConversationImage(sessionId, clientImageId, file, signal, onProgress),
   chooseImages: (input) => window.pact.chooseConversationImages(input),
   releaseImage: (sessionId, imageId) => releaseDraftImage(sessionId, imageId),
   releasePreparedInput: (sessionId, inputId) => releasePreparedInput(sessionId, inputId),
@@ -970,7 +971,18 @@ export class ComposerResidencyStore {
       const entry = entries[index]!
       const owner = this.imageUploads.get(entry.id)
       if (!owner) continue
-      const timer = this.setTimeoutFn(() => owner.controller.abort(), 10_000)
+      const INACTIVITY_TIMEOUT_MS = 35_000
+      const TOTAL_UPLOAD_CEILING_MS = 180_000
+      let inactivityTimer = this.setTimeoutFn(() => owner.controller.abort(), INACTIVITY_TIMEOUT_MS)
+      const ceilingTimer = this.setTimeoutFn(
+        () => owner.controller.abort(),
+        TOTAL_UPLOAD_CEILING_MS,
+      )
+      const resetInactivityTimer = (): void => {
+        if (this.disposed || owner.controller.signal.aborted) return
+        this.clearTimeoutFn(inactivityTimer)
+        inactivityTimer = this.setTimeoutFn(() => owner.controller.abort(), INACTIVITY_TIMEOUT_MS)
+      }
       try {
         // oxlint-disable-next-line no-await-in-loop -- Each file has one cancellable bounded upload; queued Files retain only their source handle.
         const image = await this.transport.uploadImage(
@@ -978,6 +990,7 @@ export class ComposerResidencyStore {
           entry.id,
           file,
           owner.controller.signal,
+          resetInactivityTimer,
         )
         if (
           this.disposed ||
@@ -1030,7 +1043,8 @@ export class ComposerResidencyStore {
           }
         }
       } finally {
-        this.clearTimeoutFn(timer)
+        this.clearTimeoutFn(inactivityTimer)
+        this.clearTimeoutFn(ceilingTimer)
         if (this.imageUploads.get(entry.id) === owner) this.imageUploads.delete(entry.id)
       }
     }

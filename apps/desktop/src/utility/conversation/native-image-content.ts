@@ -17,6 +17,7 @@ import { AgentExecutionError } from './agent-execution-error'
 export interface PromptCutoffSupplement {
   cutoffIds: string[]
   inlineTails: Array<{ cutoffId: string; text: string }>
+  canReadParentSession?: boolean | undefined
 }
 
 const promptCutoffSupplements = new WeakMap<AgentPromptEnvelope, PromptCutoffSupplement>()
@@ -25,7 +26,12 @@ export function setPromptCutoffSupplement(
   envelope: AgentPromptEnvelope,
   supplement: PromptCutoffSupplement | undefined,
 ): void {
-  if (!supplement || (supplement.cutoffIds.length === 0 && supplement.inlineTails.length === 0)) {
+  if (
+    !supplement ||
+    (supplement.cutoffIds.length === 0 &&
+      supplement.inlineTails.length === 0 &&
+      !supplement.canReadParentSession)
+  ) {
     promptCutoffSupplements.delete(envelope)
     return
   }
@@ -42,7 +48,12 @@ function buildCutoffSupplementSections(
   navigateCutoff?: CutoffSourceNavigator,
 ): string[] {
   const supplement = promptCutoffSupplements.get(envelope)
-  if (!supplement || (supplement.cutoffIds.length === 0 && supplement.inlineTails.length === 0)) {
+  if (
+    !supplement ||
+    (supplement.cutoffIds.length === 0 &&
+      supplement.inlineTails.length === 0 &&
+      !supplement.canReadParentSession)
+  ) {
     return []
   }
   const sections: string[] = []
@@ -70,6 +81,11 @@ function buildCutoffSupplementSections(
   }
   for (const tail of supplement.inlineTails) {
     if (tail.text) sections.push(tail.text)
+  }
+  if (supplement.canReadParentSession) {
+    sections.push(
+      'Parent session incremental read: Initial parent context is frozen at side-chat creation. Call read_parent_session only when the user asks about newer main-chat messages or latest parent progress.',
+    )
   }
   return sections
 }

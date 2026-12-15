@@ -157,13 +157,35 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     })
     expect(directSpecialistPort).toBeDefined()
 
-    // Blocked tiers
+    // Side-chat Lead gets a strictly scoped read_parent_session-only port (all other controls fail closed)
+    const sideChatLeadPort = broker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: true,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })
+    expect(sideChatLeadPort).toBeDefined()
+    expect(sideChatLeadPort?.canReadParentSession).toBe(true)
+    expect(sideChatLeadPort?.canCreateOrMessage).toBe(false)
+    expect(sideChatLeadPort?.canOrganize).toBe(false)
+    expect(sideChatLeadPort?.canProposeLeadHandoff).toBe(false)
+    expect(sideChatLeadPort?.proposeLeadSessionAction).toBeUndefined()
+    expect(await sideChatLeadPort!.listSessions({ limit: 5 })).toMatchObject({
+      ok: false,
+      code: 'unauthorized_caller',
+    })
+
+    // Blocked tiers (including delegated runs inside side chats)
     expect(
       broker.createPortForRun({
         sessionId: rootSessionId,
         runId: randomUUID(),
-        roleId: LEAD_ROLE_ID,
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
         subagentDepth: 0,
+        delegationId: randomUUID(),
         isSideChat: true,
         hasReviewTool: false,
         isTurnActive: () => true,
@@ -1581,17 +1603,23 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     )
     expect(leadAttempt).toMatchObject({ ok: false, code: 'unauthorized_caller' })
 
-    expect(
-      broker.createPortForRun({
-        sessionId: sideChatId,
-        runId: randomUUID(),
-        roleId: advisor.id,
-        isSideChat: true,
-        subagentDepth: 0,
-        hasReviewTool: false,
-        isTurnActive: () => true,
-      }),
-    ).toBeUndefined()
+    const sideChatAdvisorPort = broker.createPortForRun({
+      sessionId: sideChatId,
+      runId: randomUUID(),
+      roleId: advisor.id,
+      isSideChat: true,
+      subagentDepth: 0,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })
+    expect(sideChatAdvisorPort).toBeDefined()
+    expect(sideChatAdvisorPort?.canReadParentSession).toBe(true)
+    expect(sideChatAdvisorPort?.canProposeLeadHandoff).toBe(false)
+    expect(sideChatAdvisorPort?.proposeLeadSessionAction).toBeUndefined()
+    expect(await sideChatAdvisorPort!.listSessions({ limit: 5 })).toMatchObject({
+      ok: false,
+      code: 'unauthorized_caller',
+    })
 
     expect(
       broker.createPortForRun({
@@ -3078,5 +3106,109 @@ describe('SessionControlToolBroker (Step 3 read-only terminal MCP tools)', () =>
     // 6. Strictly read-only: zero terminal write/close methods on the port.
     expect('writeTerminal' in port).toBe(false)
     expect('closeTerminal' in port).toBe(false)
+  })
+
+  it('exposes read_parent_session strictly to side-chat Lead and direct roles and fails closed on main or retired turns', async () => {
+    const { db, rootSessionId } = await createDbFixture()
+    const broker = new SessionControlToolBroker({
+      sessions: db.sessionRepository,
+      conversations: db.conversationRepository,
+    })
+
+    // Create a side chat anchored at current main history, then append a new parent message.
+    const sideCreated = db.conversationRepository.createSideChat({
+      origin: 'btw',
+      operationId: randomUUID(),
+      parentSessionId: rootSessionId,
+    })
+    const postCutoffRun = db.conversationRepository.beginRun({
+      sessionId: rootSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Main thread follow-up after side chat opened',
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: 1,
+      expectedCommentsRevision: 0,
+    })
+    db.conversationRepository.applyEvent(rootSessionId, postCutoffRun.run.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId: 'native-parent-read',
+    })
+    db.conversationRepository.applyEvent(rootSessionId, postCutoffRun.run.id, {
+      agentId: 'claude',
+      type: 'turn.started',
+      turnId: 'turn-parent-read',
+    })
+    db.conversationRepository.applyEvent(rootSessionId, postCutoffRun.run.id, {
+      agentId: 'claude',
+      type: 'text.completed',
+      turnId: 'turn-parent-read',
+      outputId: 'out-parent-read',
+      text: 'Main thread incremental update body',
+    })
+    db.conversationRepository.applyEvent(rootSessionId, postCutoffRun.run.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'turn-parent-read',
+      outcome: 'completed',
+    })
+
+    // Main-session Lead port MUST NOT expose read_parent_session.
+    const mainLeadPort = broker.createPortForRun({
+      sessionId: rootSessionId,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+    expect(mainLeadPort.canReadParentSession).toBeFalsy()
+    expect(mainLeadPort.readParentSession).toBeUndefined()
+
+    // Both side-chat Lead and side-chat direct @advisor read incremental parent updates cleanly.
+    let active = true
+    const sideLeadPort = broker.createPortForRun({
+      sessionId: sideCreated.sideChat.id,
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: true,
+      hasReviewTool: false,
+      isTurnActive: () => active,
+    })!
+    const sideAdvisorPort = broker.createPortForRun({
+      sessionId: sideCreated.sideChat.id,
+      runId: randomUUID(),
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: true,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+    await Promise.all(
+      [sideLeadPort, sideAdvisorPort].map(async (sidePort) => {
+        const res = await sidePort.readParentSession!({})
+        expect(res.ok).toBe(true)
+        if (!res.ok) throw new Error(res.message)
+        expect(res.session.sessionId).toBe(rootSessionId)
+        expect(res.messages.map((m) => m.content)).toContain('Main thread incremental update body')
+        expect(await sidePort.readSession({ sessionId: rootSessionId })).toMatchObject({
+          ok: false,
+          code: 'unauthorized_caller',
+        })
+      }),
+    )
+
+    // Retired side-chat turn fails closed with unauthorized_caller.
+    active = false
+    expect(await sideLeadPort.readParentSession!({})).toMatchObject({
+      ok: false,
+      code: 'unauthorized_caller',
+    })
   })
 })

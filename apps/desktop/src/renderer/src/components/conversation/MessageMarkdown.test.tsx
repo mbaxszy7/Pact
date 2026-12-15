@@ -275,8 +275,8 @@ describe('MessageMarkdown code surfaces and typography', () => {
     )
 
     const paragraph = container.querySelector('p')
-    expect(paragraph?.className).toContain('leading-[1.64]')
-    expect(paragraph?.className).toContain('dark:leading-[1.68]')
+    expect(paragraph?.className).toContain('leading-[1.66]')
+    expect(paragraph?.className).toContain('dark:leading-[1.7]')
     const listItem = container.querySelector('li')
     expect(listItem?.className).toContain('leading-[1.64]')
     expect(listItem?.className).toContain('dark:leading-[1.68]')

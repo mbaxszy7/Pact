@@ -30,6 +30,7 @@ import {
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
+  readParentSessionToolInputSchema,
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
@@ -87,6 +88,7 @@ export interface ClaudePlanCaptureHost {
   readonly allowHookOnFailureBlock?: (() => boolean) | undefined
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed?: boolean | undefined
+  readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
   readonly sessionControlOrganizeAllowed?: boolean | undefined
   readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
@@ -164,6 +166,10 @@ function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   }
   if (toolName === 'read_session') {
     const parsed = readSessionToolInputSchema.safeParse(candidate)
+    return parsed.success ? parsed.data : candidate
+  }
+  if (toolName === 'read_parent_session') {
+    const parsed = readParentSessionToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
   }
   if (toolName === 'read_pact_logs') {
@@ -1678,6 +1684,7 @@ export class ClaudePlanCaptureCoordinator {
       allowReadOnlySubagents,
       delegateRoleAllowed,
       sessionControlReadAllowed,
+      sessionControlReadParentAllowed,
       sessionControlCreateOrMessageAllowed,
       sessionControlOrganizeAllowed,
       sessionControlProposeLeadHandoffAllowed,
@@ -1696,6 +1703,7 @@ export class ClaudePlanCaptureCoordinator {
       (effectiveReadOnly ||
         delegateRoleAllowed ||
         sessionControlReadAllowed ||
+        sessionControlReadParentAllowed ||
         sessionControlCreateOrMessageAllowed ||
         sessionControlOrganizeAllowed ||
         sessionControlProposeLeadHandoffAllowed)
@@ -1793,7 +1801,7 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
@@ -1811,11 +1819,13 @@ export class ClaudePlanCaptureCoordinator {
                     matchedTool === 'list_terminals' ||
                     matchedTool === 'read_terminal'
                       ? Boolean(sessionControlReadAllowed)
-                      : isProposeLeadHandoff
-                        ? Boolean(sessionControlProposeLeadHandoffAllowed)
-                        : matchedTool === 'organize_session'
-                          ? Boolean(sessionControlOrganizeAllowed)
-                          : Boolean(sessionControlCreateOrMessageAllowed)
+                      : matchedTool === 'read_parent_session'
+                        ? Boolean(sessionControlReadParentAllowed)
+                        : isProposeLeadHandoff
+                          ? Boolean(sessionControlProposeLeadHandoffAllowed)
+                          : matchedTool === 'organize_session'
+                            ? Boolean(sessionControlOrganizeAllowed)
+                            : Boolean(sessionControlCreateOrMessageAllowed)
                   const tierMatches = isWriteTool
                     ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
                       matchedServer === PACT_MCP_SERVER_NAMES.lead
@@ -1930,6 +1940,8 @@ export class ClaudePlanCaptureCoordinator {
                       allowDelegateRole: delegateRoleAllowed,
                       allowWorkflowInteraction: allowLeadInteractiveQuestions,
                       allowSessionControlRead: Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                      allowSessionControlReadParent:
+                        Boolean(sessionControlReadParentAllowed) && !hook.agent_id,
                       allowSessionControlCreateOrMessage:
                         Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
                       allowSessionControlOrganize:
@@ -2042,6 +2054,8 @@ export class ClaudePlanCaptureCoordinator {
                         allowWorkflowInteraction: allowLeadInteractiveQuestions,
                         allowSessionControlRead:
                           Boolean(sessionControlReadAllowed) && !hook.agent_id,
+                        allowSessionControlReadParent:
+                          Boolean(sessionControlReadParentAllowed) && !hook.agent_id,
                         allowSessionControlCreateOrMessage:
                           Boolean(sessionControlCreateOrMessageAllowed) && !hook.agent_id,
                         allowSessionControlOrganize:

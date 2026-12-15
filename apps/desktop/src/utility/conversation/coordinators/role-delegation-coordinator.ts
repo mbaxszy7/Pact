@@ -4,6 +4,7 @@ import type {
   AgentRun,
   ConversationPatch,
   RevokeDelegationPolicyInput,
+  RoleDelegationApprovalKind,
   RoleDelegationRespondInput,
   RpcResult,
   RuntimeAgentId,
@@ -11,7 +12,7 @@ import type {
 
 import {
   classifySpecialistOutcome,
-  DELEGATION_WRITE_MAX_LIMIT,
+  defaultLeadPermissionMode,
   LEAD_ROLE_ID,
   parseSpecialistNeedsLeadTag,
   requiredReadOnlyDelegationApproval,
@@ -19,7 +20,7 @@ import {
   resolveRoleById,
   stripSpecialistOutcomeTag,
 } from '@pact/contracts'
-import { RunOperationConflictError } from '@pact/persistence'
+import { resolveWriteDelegationApprovalKind, RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
@@ -2361,81 +2362,64 @@ export class RoleDelegationCoordinator {
         delegation.sessionId,
         delegation.rootUserMessageId,
       )
-      const policies = this.core.sessions.readDelegationPolicy(delegation.sessionId)
-
+      let requiredApproval: RoleDelegationApprovalKind | undefined
       if (delegation.capability === 'read_only') {
-        const requiredApproval = requiredReadOnlyDelegationApproval({
+        requiredApproval = requiredReadOnlyDelegationApproval({
           readOnlyUsed: quota.readOnlyUsed,
           limitDisabled: quota.limitDisabled,
         })
-        if (requiredApproval) {
-          this.recordDelegationDiagnostic({
-            phase: 'blocked',
-            level: 'info',
-            sessionId: delegation.sessionId,
-            runId: delegation.parentRunId,
-            delegationId: delegation.id,
-            agentId: delegation.targetAgentId,
-            stage: 'evaluate',
-            reason: 'approval_required',
-          })
-          const waiting = this.core.conversations.markDelegationAwaitingApproval(
-            delegation.id,
-            requiredApproval,
-          )
-          if (waiting) this.core.publish(waiting.patch)
-          return 'progressed'
-        }
-        // Hand off our already-acquired global slot directly to dispatch without any release gap.
-        const patch = await this.dispatchApprovedSpecialist(delegation.id, {
-          mode: 'auto',
-          isGitRepo: false,
-          inheritedSlot: evalSlot,
+      } else {
+        const policies = this.core.sessions.readDelegationPolicy(delegation.sessionId)
+        const liveSession =
+          this.core.sessions.find(delegation.sessionId) ?? readyPrepared.value.session
+        const leadPermissionMode =
+          liveSession.settings.lead.permissionMode ??
+          defaultLeadPermissionMode(liveSession.settings.lead.agentId)
+        const hasValidWriteGrant = policies.autoApproveWriteGrants.some(
+          (grant) =>
+            grant.roleId === delegation.targetRoleId &&
+            grant.definitionRevision === delegation.targetRoleRevision &&
+            grant.agentId === delegation.targetAgentId,
+        )
+        const parentRunPermissionMode = this.core.conversations.findRun(
+          delegation.parentRunId,
+        )?.permissionMode
+        requiredApproval = resolveWriteDelegationApprovalKind({
+          leadPermissionMode,
+          parentRunPermissionMode,
+          isGitRepo,
+          writeUsed: quota.writeUsed,
+          limitDisabled: quota.limitDisabled,
+          hasValidWriteGrant,
         })
-        if (patch !== undefined) return 'progressed'
-        const after = this.core.conversations.getRoleDelegation(delegation.id)
-        return !after || after.status !== 'queued_on_turn' ? 'stopped' : 'deferred'
       }
-
-      // Write-capable role policy (Invariants I11 & I12)
-      if (!isGitRepo) {
+      if (requiredApproval) {
+        this.recordDelegationDiagnostic({
+          phase: 'blocked',
+          level: 'info',
+          sessionId: delegation.sessionId,
+          runId: delegation.parentRunId,
+          delegationId: delegation.id,
+          agentId: delegation.targetAgentId,
+          stage: 'evaluate',
+          reason: 'approval_required',
+        })
         const waiting = this.core.conversations.markDelegationAwaitingApproval(
           delegation.id,
-          'write_non_git',
+          requiredApproval,
         )
         if (waiting) this.core.publish(waiting.patch)
         return 'progressed'
       }
-      if (quota.writeUsed >= DELEGATION_WRITE_MAX_LIMIT && !quota.limitDisabled) {
-        const waiting = this.core.conversations.markDelegationAwaitingApproval(
-          delegation.id,
-          'limit_write',
-        )
-        if (waiting) this.core.publish(waiting.patch)
-        return 'progressed'
-      }
-      const hasValidWriteGrant = policies.autoApproveWriteGrants.some(
-        (grant) =>
-          grant.roleId === delegation.targetRoleId &&
-          grant.definitionRevision === delegation.targetRoleRevision &&
-          grant.agentId === delegation.targetAgentId,
-      )
-      if (hasValidWriteGrant) {
-        const patch = await this.dispatchApprovedSpecialist(delegation.id, {
-          mode: 'auto',
-          isGitRepo: true,
-          inheritedSlot: evalSlot,
-        })
-        if (patch !== undefined) return 'progressed'
-        const after = this.core.conversations.getRoleDelegation(delegation.id)
-        return !after || after.status !== 'queued_on_turn' ? 'stopped' : 'deferred'
-      }
-      const waiting = this.core.conversations.markDelegationAwaitingApproval(
-        delegation.id,
-        'write_git',
-      )
-      if (waiting) this.core.publish(waiting.patch)
-      return 'progressed'
+      // Hand off our already-acquired global slot directly to dispatch without any release gap.
+      const patch = await this.dispatchApprovedSpecialist(delegation.id, {
+        mode: 'auto',
+        isGitRepo: delegation.capability === 'write' ? isGitRepo : false,
+        inheritedSlot: evalSlot,
+      })
+      if (patch !== undefined) return 'progressed'
+      const after = this.core.conversations.getRoleDelegation(delegation.id)
+      return !after || after.status !== 'queued_on_turn' ? 'stopped' : 'deferred'
     } finally {
       evalSlot.release()
     }

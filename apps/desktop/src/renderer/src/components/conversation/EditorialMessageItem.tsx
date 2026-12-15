@@ -14,7 +14,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react'
-import { memo, useState } from 'react'
+import { memo } from 'react'
 
 import type {
   AgentActivity,
@@ -54,6 +54,8 @@ import {
 } from './CollaborationReview'
 import {
   agentName,
+  canStopSpecialistIndividually,
+  formatElapsedDuration,
   formatMessageDateTime,
   formatMessageTime,
   hasRecordingWarning,
@@ -73,14 +75,13 @@ import {
   DelegationResumeRecoveryBar,
   outcomeBadgeMeta,
   ParallelFanoutCard,
-  ReadOnlyRepoChangedStrip,
   type ParallelFanoutEntry,
 } from './ParallelFanoutCard'
 import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
-import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
+import { formatCompactDuration } from './SessionUsageControl'
 import { SentTerminalAttachmentCards } from './TerminalAttachments'
 
 export interface ConversationTranscriptRow {
@@ -101,6 +102,7 @@ export interface EditorialMessageItemProps {
   row: ConversationTranscriptRow
   rows: readonly ConversationTranscriptRow[]
   suppressInlineActions?: boolean | undefined
+  suppressLeadHeader?: boolean | undefined
   turnFooterMessage?: ConversationViewProjection['messages'][number] | undefined
   turnActionsVisible?: boolean | undefined
   session: CollaborationSession
@@ -233,23 +235,6 @@ function formatDelegatedRoleCrestLabel(
   return t('conversation.role.specialist')
 }
 
-function formatElapsedDuration(
-  createdAt: string,
-  updatedAt: string,
-  t: I18nRuntime['t'],
-): string | undefined {
-  const start = Date.parse(createdAt)
-  const end = Date.parse(updatedAt)
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return undefined
-  const seconds = Math.max(1, Math.round((end - start) / 1000))
-  if (seconds < 60) return t('conversation.duration.seconds', { seconds })
-  const minutes = Math.floor(seconds / 60)
-  const remaining = seconds % 60
-  return remaining > 0
-    ? t('conversation.duration.minutes_seconds', { minutes, seconds: remaining })
-    : t('conversation.duration.minutes', { minutes })
-}
-
 function extractExpertRowSummary(
   delegationGoal: string | undefined,
   content: string,
@@ -294,11 +279,6 @@ function formatExpertRowMeta(
   }
   if (input.run) {
     const usage = input.run.usage
-    if (usage) {
-      const workTokens =
-        (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
-      if (workTokens > 0) parts.push(formatCompactTokens(workTokens))
-    }
     const elapsed =
       usage?.durationMs !== undefined && usage.durationMs > 0
         ? formatCompactDuration(usage.durationMs)
@@ -312,6 +292,7 @@ export function EditorialMessageItem({
   row,
   rows,
   suppressInlineActions = false,
+  suppressLeadHeader = false,
   turnFooterMessage,
   turnActionsVisible = false,
   session,
@@ -660,34 +641,22 @@ export function EditorialMessageItem({
           data-pact-expert-row={placeholderRun.roleSlug ?? placeholderRun.roleId ?? 'specialist'}
         >
           <DelegatedExpertRow
+            runId={placeholderRun.id}
             crestLabel={crestLabel}
+            stopSlug={
+              placeholderRun.roleSlug ??
+              matchingDelegation?.targetRoleSlug ??
+              placeholderRun.agentId
+            }
             agentId={placeholderRun.agentId}
             summary={summary}
             meta={meta}
             active={runActive}
-            defaultExpanded={false}
-          >
-            <RunWorkLog
-              runId={placeholderRun.id}
-              segmentOrdinal={placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0}
-              summary={placeholderRun.steerSummary?.workLogSummary}
-              startedAt={
-                placeholderRun.steerSummary?.workLogSummary?.startedAt ?? placeholderRun.createdAt
-              }
-              agentId={placeholderRun.agentId}
-              activities={
-                activitiesBySegment.get(
-                  activitySegmentKey(
-                    placeholderRun.id,
-                    placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0,
-                  ),
-                ) ?? []
-              }
-              active={runActive}
-              history={history}
-              onRead={onBeginDetailRead}
-            />
-          </DelegatedExpertRow>
+            selected={selectedSpecialistRunId === placeholderRun.id}
+            onSelect={onSelectSpecialistRun}
+            onStop={canStopSpecialistIndividually(placeholderRun) ? onStopSpecialistRun : undefined}
+            stopDisabled={disabled || recoveryLocked}
+          />
           {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
             <DelegationResumeRecoveryBar
               delegation={matchingDelegation}
@@ -715,19 +684,21 @@ export function EditorialMessageItem({
       >
         <div className="min-w-0 w-full">
           <div className="rounded-message px-0.5 py-0.5" data-pact-message-bubble>
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-              <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
-              <RunConfiguration run={placeholderRun} />
-              {placeholderRun.contextMode === 'clean_brief' ? (
-                <span
-                  data-pact-clean-brief-badge="assistant"
-                  className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
-                >
-                  <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
-                  {t('conversation.context_mode.fresh_view_badge')}
-                </span>
-              ) : null}
-            </div>
+            {suppressLeadHeader ? null : (
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+                <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
+                <RunConfiguration run={placeholderRun} />
+                {placeholderRun.contextMode === 'clean_brief' ? (
+                  <span
+                    data-pact-clean-brief-badge="assistant"
+                    className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+                  >
+                    <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                    {t('conversation.context_mode.fresh_view_badge')}
+                  </span>
+                ) : null}
+              </div>
+            )}
             <RunWorkLog
               runId={placeholderRun.id}
               segmentOrdinal={placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0}
@@ -1073,7 +1044,13 @@ export function EditorialMessageItem({
       t,
     )
     const meta = outcomeLabel ? [outcomeLabel, baseMeta].filter(Boolean).join(' · ') : baseMeta
-    const pinnedOpen = history.window?.sourceMessageId === message.id
+    const targetRunId = messageRun?.id ?? message.runId
+    const stopSlug =
+      message.roleSlug ??
+      messageRun?.roleSlug ??
+      matchingDelegation?.targetRoleSlug ??
+      resolvedAgentId ??
+      'specialist'
     return (
       <article
         tabIndex={-1}
@@ -1084,84 +1061,23 @@ export function EditorialMessageItem({
         ref={(element) => onRegisterMessageElement(message.id, element)}
       >
         <DelegatedExpertRow
+          runId={targetRunId}
           crestLabel={crestLabel}
+          stopSlug={stopSlug}
           agentId={resolvedAgentId}
           summary={summary}
           meta={meta}
           active={runActive}
-          defaultExpanded={pinnedOpen}
-          expandOnSignal={pinnedOpen}
-        >
-          {activityRunId && !runActive ? (
-            <RunWorkLog
-              runId={activityRunId}
-              segmentOrdinal={segmentOrdinal}
-              segmentOutcome={segmentOutcome}
-              summary={messageMeta?.workLogSummary}
-              agentId={resolvedAgentId}
-              activities={segmentActivities}
-              active={false}
-              history={history}
-              onRead={onBeginDetailRead}
-            />
-          ) : null}
-          {messageMeta?.oversized ? (
-            <LargeMessagePreview preview={messageMeta.oversized.preview} />
-          ) : cleanedSpecialistContent.trim() ? (
-            <MessageMarkdown
-              content={cleanedSpecialistContent}
-              streaming={message.state === 'streaming'}
-              onOpenProjectFile={onOpenProjectFile}
-              messageId={message.id}
-              onCreateComment={recoveryLocked || inputTakeover ? undefined : onCreateMessageComment}
-              onAskInSideChat={
-                !isSideChat && !messageMeta?.oversized && message.state !== 'streaming'
-                  ? onAskInSideChat
-                  : undefined
-              }
-              independentCheckRoleSlug={independentCheckRoleSlug}
-              onIndependentCheck={
-                !isSideChat &&
-                !recoveryLocked &&
-                !inputTakeover &&
-                !messageMeta?.oversized &&
-                message.state !== 'streaming'
-                  ? onIndependentCheck
-                  : undefined
-              }
-            />
-          ) : null}
-          {matchingDelegation?.repoModifiedPaths?.length ||
-          (matchingDelegation?.repoModifiedCount ?? 0) > 0 ? (
-            <div className="mt-2 overflow-hidden rounded-control border border-status-warning/35">
-              <ReadOnlyRepoChangedStrip
-                paths={matchingDelegation?.repoModifiedPaths ?? []}
-                totalCount={matchingDelegation?.repoModifiedCount}
-              />
-            </div>
-          ) : null}
-          {activityRunId && runActive ? (
-            <RunWorkLog
-              runId={activityRunId}
-              segmentOrdinal={segmentOrdinal}
-              summary={messageMeta?.workLogSummary}
-              startedAt={
-                messageMeta?.workLogSummary?.startedAt ?? messageRun?.createdAt ?? message.createdAt
-              }
-              agentId={resolvedAgentId}
-              activities={segmentActivities}
-              active
-              history={history}
-              onRead={onBeginDetailRead}
-            />
-          ) : null}
-          {messageRun && hasVisibleChanges(messageRun) && messageRun.workspaceChanges ? (
-            <div className="mt-2.5 border-t border-border pt-2.5">
-              {renderWorkspaceChanges(messageRun.workspaceChanges)}
-            </div>
-          ) : null}
-          {messageRun ? renderRecordingWarning(messageRun, t) : null}
-        </DelegatedExpertRow>
+          selected={Boolean(targetRunId && selectedSpecialistRunId === targetRunId)}
+          onSelect={targetRunId ? onSelectSpecialistRun : undefined}
+          onStop={
+            canStopSpecialistIndividually(messageRun) && targetRunId
+              ? onStopSpecialistRun
+              : undefined
+          }
+          stopDisabled={disabled || recoveryLocked}
+        />
+        {messageRun ? renderRecordingWarning(messageRun, t) : null}
         {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
           <DelegationResumeRecoveryBar
             delegation={matchingDelegation}
@@ -1188,6 +1104,12 @@ export function EditorialMessageItem({
   const speaker = isUser
     ? t('conversation.role.you')
     : (directRoleCrestLabel ?? t('conversation.role.lead'))
+  const isRepeatedLeadTurnHeader =
+    suppressLeadHeader &&
+    !isUser &&
+    !backgroundReport &&
+    !isCleanBriefMessage &&
+    resolvedRoleId === LEAD_ROLE_ID
 
   return (
     <article
@@ -1314,7 +1236,7 @@ export function EditorialMessageItem({
                   </div>
                 ) : null}
               </>
-            ) : (
+            ) : isRepeatedLeadTurnHeader ? null : (
               <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
                 <SpeakerCrest agentId={resolvedAgentId} label={directRoleCrestLabel} />
                 {backgroundReport ? (
@@ -1355,7 +1277,11 @@ export function EditorialMessageItem({
               />
             ) : null}
 
-            <div className={isUser ? '' : 'mt-2'}>
+            <div
+              className={
+                isUser || (isRepeatedLeadTurnHeader && !(activityRunId && !runActive)) ? '' : 'mt-2'
+              }
+            >
               {isUser && message.terminalAttachments?.length ? (
                 <SentTerminalAttachmentCards
                   attachments={message.terminalAttachments}
@@ -2120,63 +2046,86 @@ const WorkflowHandoffRow = memo(function WorkflowHandoffRow({
 })
 
 function DelegatedExpertRow({
+  runId,
   crestLabel,
+  stopSlug,
   agentId,
   summary,
   meta,
   active,
-  defaultExpanded,
-  expandOnSignal = false,
-  children,
+  selected,
+  onSelect,
+  onStop,
+  stopDisabled = false,
 }: {
+  runId?: string | undefined
   crestLabel: string
+  stopSlug: string
   agentId: RuntimeAgentId | undefined
   summary: string
   meta: string
   active: boolean
-  defaultExpanded: boolean
-  expandOnSignal?: boolean | undefined
-  children: React.ReactNode
+  selected: boolean
+  onSelect?: ((runId: string) => void) | undefined
+  onStop?: ((runId: string) => Promise<boolean> | void) | undefined
+  stopDisabled?: boolean | undefined
 }): React.JSX.Element {
-  const [expanded, setExpanded] = useState(defaultExpanded)
-  const [prevExpandSignal, setPrevExpandSignal] = useState(expandOnSignal)
-  if (expandOnSignal !== prevExpandSignal) {
-    setPrevExpandSignal(expandOnSignal)
-    if (expandOnSignal) setExpanded(true)
-  }
-  const isOpen = expanded
+  const { t } = useI18n()
+  const selectable = Boolean(runId && onSelect)
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-surface-raised">
+    <div
+      data-pact-specialist-row={runId}
+      className={`group/expert flex items-center gap-2 rounded-xl border px-3 py-2 transition-colors ${
+        selected
+          ? 'border-accent/45 bg-accent/[0.06] ring-1 ring-inset ring-accent/25'
+          : 'border-border bg-surface-raised hover:border-border-strong hover:bg-row-hover'
+      }`}
+    >
       <button
         type="button"
-        aria-expanded={isOpen}
-        onClick={() => setExpanded((current) => !current)}
-        className="flex w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+        disabled={!selectable}
+        aria-pressed={selectable ? selected : undefined}
+        onClick={() => {
+          if (runId && onSelect) onSelect(runId)
+        }}
+        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 text-left focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
       >
         <span className="flex min-w-0 items-center gap-2 text-caption">
-          <ChevronRight
-            aria-hidden="true"
-            className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${isOpen ? 'rotate-90' : ''}`}
-            strokeWidth={1.9}
-          />
           <SpeakerCrest agentId={agentId} label={crestLabel} compact />
           <span className="truncate text-secondary">{summary}</span>
         </span>
-        {meta ? (
-          <span className="inline-flex shrink-0 items-center gap-1.5 text-caption tabular-nums text-tertiary">
-            {active ? (
-              <LoaderCircle
-                aria-hidden="true"
-                className="size-3 animate-spin motion-reduce:animate-none"
-                strokeWidth={2}
-              />
-            ) : null}
-            <span>{meta}</span>
-          </span>
-        ) : null}
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-caption tabular-nums text-tertiary">
+          {active ? (
+            <LoaderCircle
+              aria-hidden="true"
+              className="size-3 animate-spin motion-reduce:animate-none"
+              strokeWidth={2}
+            />
+          ) : null}
+          {meta ? <span>{meta}</span> : null}
+          {selectable ? (
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-tertiary transition-transform duration-150 group-hover/expert:translate-x-0.5"
+              strokeWidth={1.9}
+            />
+          ) : null}
+        </span>
       </button>
-      {isOpen ? (
-        <div className="border-t border-border bg-surface px-3.5 py-3 text-body">{children}</div>
+      {active && runId && onStop ? (
+        <button
+          type="button"
+          disabled={stopDisabled}
+          title={t('conversation.fanout.stop_specialist_title', { slug: stopSlug })}
+          aria-label={t('conversation.fanout.stop_specialist_aria', { slug: stopSlug })}
+          onClick={(event) => {
+            event.stopPropagation()
+            void onStop(runId)
+          }}
+          className="pact-pressable grid size-6 shrink-0 cursor-pointer place-items-center rounded-control border border-border bg-surface text-secondary transition-colors hover:border-danger/40 hover:bg-status-danger-muted/60 hover:text-status-danger-foreground focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+        >
+          <Square aria-hidden="true" className="size-2.5 fill-current" />
+        </button>
       ) : null}
     </div>
   )

@@ -4,7 +4,6 @@ import {
   isValidElement,
   useCallback,
   useEffect,
-  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -13,6 +12,7 @@ import {
 } from 'react'
 
 import type {
+  AgentRun,
   CollaborationSession,
   CollaborationTask,
   AnchoredComment,
@@ -48,6 +48,7 @@ import type {
 } from '../../app/useWorkspacePanels'
 import type { ComposerDocument } from '../conversation/composer-document'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
+import type { SpecialistInteractionHandlers } from '../conversation/ConversationView'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
 import type { RichPreviewPayload } from '../conversation/rich-media/rich-media-types'
@@ -58,6 +59,7 @@ import type {
   ConversationHistoryControls,
   ConversationFlow,
 } from '../conversation/useConversation'
+import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWorkspaceChanges'
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
 
@@ -66,7 +68,8 @@ import {
   CheckpointRestoreModal,
   type CheckpointRestoreRequest,
 } from '../conversation/CheckpointRestoreModal'
-import { activitySegmentKey, nativeRecoveryTargets } from '../conversation/conversation-window'
+import { resolveActiveConversationRun } from '../conversation/conversation-view-helpers'
+import { nativeRecoveryTargets } from '../conversation/conversation-window'
 import { LinkedWorktreeDetailPanel } from '../conversation/LinkedWorktreeDetailPanel'
 import {
   RichPreviewInspectorPanel,
@@ -76,7 +79,12 @@ import {
   SkillDocumentPanel,
   type SkillDocumentPanelState,
 } from '../conversation/SkillDocumentPanel'
-import { SpecialistDetailPanel } from '../conversation/SpecialistDetailPanel'
+import {
+  formatSpecialistRoleLabel,
+  SpecialistInspectorPane,
+  type SpecialistSelectionOptions,
+} from '../conversation/SpecialistDetailPanel'
+import { useConversationWorkspaceChanges } from '../conversation/useConversationWorkspaceChanges'
 import { ProjectFilePanel } from '../project-file/ProjectFilePanel'
 import {
   WorkspaceChangesPanel,
@@ -371,34 +379,6 @@ interface InspectorSyncSignals {
   inspectionResetToken: number
 }
 
-function SpecialistInspectorPane({
-  canLoadActivities,
-  runId,
-  segmentOrdinal,
-  incarnation,
-  conversationHistory,
-  children,
-}: {
-  readonly canLoadActivities: boolean
-  readonly runId: string
-  readonly segmentOrdinal: number
-  readonly incarnation: string | undefined
-  readonly conversationHistory: WorkspaceViewProps['conversationHistory']
-  readonly children: ReactNode
-}): React.JSX.Element {
-  const acquireActivities = useEffectEvent((targetRunId: string, targetSegment: number) => {
-    void conversationHistory.loadActivities(targetRunId, targetSegment, false)
-    return () => {
-      conversationHistory.setActivityReading?.(targetRunId, false, targetSegment)
-    }
-  })
-  useEffect(() => {
-    if (!canLoadActivities || !incarnation) return undefined
-    return acquireActivities(runId, segmentOrdinal)
-  }, [canLoadActivities, runId, segmentOrdinal, incarnation])
-  return <>{children}</>
-}
-
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
@@ -435,8 +415,55 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [planHost, setPlanHost] = useState<HTMLDivElement | null>(null)
   const [requestedTab, setRequestedTab] = useState<ContextInspectorTab>('plan')
   const [inspectedSpecialist, setInspectedSpecialist] = useState<
-    { readonly sessionId: string; readonly runId: string } | undefined
+    | ({ readonly sessionId: string; readonly runId: string } & SpecialistSelectionOptions)
+    | undefined
   >()
+  const [specialistReturnOrigin, setSpecialistReturnOrigin] = useState<
+    | {
+        readonly sessionId: string
+        readonly runId: string
+        readonly roleLabel: string
+        readonly targetKind: 'changes'
+        readonly changeSetId: string
+      }
+    | {
+        readonly sessionId: string
+        readonly runId: string
+        readonly roleLabel: string
+        readonly targetKind: 'file'
+        readonly filePath: string
+      }
+    | undefined
+  >()
+  const [pendingSpecialistChangesOrigin, setPendingSpecialistChangesOrigin] = useState<
+    | {
+        readonly sessionId: string
+        readonly runId: string
+        readonly roleLabel: string
+        readonly changeSetId: string
+      }
+    | undefined
+  >()
+  const [specialistSelectionEpoch, setSpecialistSelectionEpoch] = useState(0)
+  const specialistSelectionEpochRef = useRef(0)
+  useLayoutEffect(() => {
+    specialistSelectionEpochRef.current = specialistSelectionEpoch
+  }, [specialistSelectionEpoch])
+  const [specialistInteractions, setSpecialistInteractions] = useState<
+    SpecialistInteractionHandlers | undefined
+  >()
+  const handleRegisterSpecialistInteractions = useCallback(
+    (next: SpecialistInteractionHandlers | undefined): void => {
+      setSpecialistInteractions((prev) =>
+        prev?.createMessageComment === next?.createMessageComment &&
+        prev?.independentCheckRoleSlug === next?.independentCheckRoleSlug &&
+        prev?.onIndependentCheck === next?.onIndependentCheck
+          ? prev
+          : next,
+      )
+    },
+    [],
+  )
   const [inspectedLinkedAction, setInspectedLinkedAction] = useState<
     { readonly sessionId: string; readonly actionId: string } | undefined
   >()
@@ -567,8 +594,22 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       ? props.conversation?.runs.find((run) => run.id === inspectedSpecialist.runId)
       : undefined
   const activeSpecialistRunId = activeSpecialistRun?.id
+  const activeSpecialistMessage = activeSpecialistRun
+    ? ((inspectedSpecialist?.messageId
+        ? props.conversation?.messages.find(
+            (candidate) =>
+              candidate.id === inspectedSpecialist.messageId &&
+              candidate.runId === activeSpecialistRun.id,
+          )
+        : undefined) ??
+      props.conversation?.messages.findLast(
+        (candidate) => candidate.role === 'assistant' && candidate.runId === activeSpecialistRun.id,
+      ))
+    : undefined
   const activeSpecialistSegmentOrdinal =
-    activeSpecialistRun?.steerSummary?.activeSegmentOrdinal ?? 0
+    activeSpecialistMessage?.segmentOrdinal ??
+    activeSpecialistRun?.steerSummary?.activeSegmentOrdinal ??
+    0
   const activeSpecialistIncarnation = activeSpecialistRun
     ? props.conversation?.observation.incarnation
     : undefined
@@ -694,12 +735,42 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       setUncommittedChangesSessionId(undefined)
     }
     if (sessionChanged || overlayClosed || inspectionReset) {
+      setSpecialistSelectionEpoch((n) => n + 1)
       setInspectedSpecialist(undefined)
+      setSpecialistReturnOrigin(undefined)
+      setPendingSpecialistChangesOrigin(undefined)
       setInspectedLinkedAction(undefined)
     }
     if (changesRequested) {
+      if (
+        pendingSpecialistChangesOrigin &&
+        pendingSpecialistChangesOrigin.sessionId === sessionId &&
+        props.workspaceChangesPanel?.changeSetId === pendingSpecialistChangesOrigin.changeSetId
+      ) {
+        setSpecialistReturnOrigin({
+          ...pendingSpecialistChangesOrigin,
+          targetKind: 'changes',
+        })
+        setPendingSpecialistChangesOrigin(undefined)
+      } else {
+        setSpecialistReturnOrigin((current) =>
+          current?.targetKind === 'changes' &&
+          props.workspaceChangesPanel?.changeSetId === current.changeSetId
+            ? current
+            : undefined,
+        )
+      }
       setRequestedTab('changes')
     } else if (fileRequested) {
+      setPendingSpecialistChangesOrigin(undefined)
+      setSpecialistReturnOrigin((current) =>
+        current?.targetKind === 'file' &&
+        !props.skillDocumentPanel &&
+        !props.richPreviewPanel &&
+        props.projectFilePanel?.target.path === current.filePath
+          ? current
+          : undefined,
+      )
       setRequestedTab('file')
     } else if (props.sideChatsOpen && sideChatRequested) {
       setRequestedTab('sidechats')
@@ -1160,6 +1231,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }, [])
 
   const openPlan = useCallback((): void => {
+    setSpecialistSelectionEpoch((n) => n + 1)
+    setPendingSpecialistChangesOrigin(undefined)
     setPlanPane((current) => (current ? { ...current, open: true } : current))
     setRequestedTab('plan')
   }, [])
@@ -1251,8 +1324,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   } = props
 
   const closeInspector = useCallback((): void => {
+    setSpecialistSelectionEpoch((n) => n + 1)
     setUncommittedChangesSessionId(undefined)
     setInspectedSpecialist(undefined)
+    setSpecialistReturnOrigin(undefined)
+    setPendingSpecialistChangesOrigin(undefined)
     setInspectedLinkedAction(undefined)
     setPlanPane((current) => (current ? { ...current, open: false, expanded: false } : current))
     onInspectorNavigate?.()
@@ -1261,22 +1337,132 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   }, [onSessionSettingsOpenChange, onInspectorNavigate, onInspectorStateChange, effectiveActiveTab])
 
   const handleSelectSpecialistRun = useCallback(
-    (runId: string): void => {
+    (runId: string, options?: SpecialistSelectionOptions): void => {
       if (!selectedSession) return
+      setSpecialistSelectionEpoch((n) => n + 1)
       onInspectorNavigate?.()
+      setSpecialistReturnOrigin(undefined)
+      setPendingSpecialistChangesOrigin(undefined)
       setInspectedLinkedAction(undefined)
-      setInspectedSpecialist({ sessionId: selectedSession.id, runId })
+      setInspectedSpecialist({
+        sessionId: selectedSession.id,
+        runId,
+        ...(options?.messageId ? { messageId: options.messageId } : {}),
+        ...(options?.navigation ? { navigation: options.navigation } : {}),
+        ...(options?.onNavigationApplied
+          ? { onNavigationApplied: options.onNavigationApplied }
+          : {}),
+      })
       setRequestedTab('specialist')
       onInspectorStateChange?.({ open: true, activeTab: 'specialist' })
     },
     [selectedSession, onInspectorNavigate, onInspectorStateChange],
   )
 
+  const rememberSpecialistFileOrigin = useCallback(
+    (run: AgentRun, filePath: string): void => {
+      if (!selectedSession) return
+      setPendingSpecialistChangesOrigin(undefined)
+      setSpecialistReturnOrigin({
+        sessionId: selectedSession.id,
+        runId: run.id,
+        roleLabel: formatSpecialistRoleLabel(run),
+        targetKind: 'file',
+        filePath,
+      })
+    },
+    [selectedSession],
+  )
+
+  const { onOpenWorkspaceChanges, onOpenProjectFile, onPrepareWorkspaceChanges } = props
+  const latestMainRun = props.conversationHistory.window?.latestRun
+  const activeWorkspaceChangesRun = resolveActiveConversationRun(props.conversation, latestMainRun)
+  const isChangesTabActive = isInspectorOpen && effectiveActiveTab === 'changes'
+  const sharedActiveWorkspaceDiff = isChangesTabActive
+    ? (props.activeWorkspaceDiff ??
+      (props.workspaceChangesPanel
+        ? {
+            sessionId: props.workspaceChangesPanel.sessionId,
+            changeSetId: props.workspaceChangesPanel.changeSetId,
+            path: props.workspaceChangesPanel.path,
+          }
+        : undefined))
+    : undefined
+  const sharedActiveWorkspaceFilePath = isChangesTabActive
+    ? (props.activeWorkspaceFilePath ??
+      (selectedSession && props.workspaceChangesPanel?.sessionId === selectedSession.id
+        ? props.workspaceChangesPanel.path
+        : undefined))
+    : undefined
+  const { renderWorkspaceChanges: sharedRenderWorkspaceChanges } = useConversationWorkspaceChanges({
+    enabled: Boolean(
+      selectedSession && !props.settingsPage && !creatingProject && !props.projectDefaultsView,
+    ),
+    sessionId: selectedSession?.id ?? '',
+    isSideChat: Boolean(selectedSession?.parentSessionId),
+    visible: Boolean(
+      selectedSession &&
+      !props.settingsPage &&
+      !creatingProject &&
+      !props.projectDefaultsView &&
+      (props.conversationVisible ||
+        (activeSpecialistRun && isInspectorOpen && effectiveActiveTab === 'specialist')),
+    ),
+    snapshot: props.conversation,
+    latestChangesRun: latestMainRun,
+    hasNewerHistory: Boolean(props.conversationHistory.window?.hasNewer),
+    activeRun: activeWorkspaceChangesRun,
+    activeWorkspaceDiff: sharedActiveWorkspaceDiff,
+    activeWorkspaceFilePath: sharedActiveWorkspaceFilePath,
+    onUndoWorkspaceChanges: handleUndoWorkspaceChangesWithRefresh,
+    onUndoWorkspaceFile: handleUndoWorkspaceFileWithRefresh,
+    onRequestRestoreCheckpoint: handleRequestRestoreCheckpoint,
+    onPrepareWorkspaceChanges,
+    onOpenWorkspaceChanges,
+    onNotice,
+  })
+
+  const activeSpecialistBackOrigin =
+    !isSideChatPreview &&
+    specialistReturnOrigin &&
+    selectedSession &&
+    specialistReturnOrigin.sessionId === selectedSession.id &&
+    Boolean(props.conversation?.runs.some((run) => run.id === specialistReturnOrigin.runId))
+      ? specialistReturnOrigin
+      : undefined
+  const activeSpecialistChangesBackOrigin =
+    activeSpecialistBackOrigin?.targetKind === 'changes' &&
+    props.workspaceChangesPanel?.changeSetId === activeSpecialistBackOrigin.changeSetId
+      ? activeSpecialistBackOrigin
+      : undefined
+  const activeSpecialistFileBackOrigin =
+    activeSpecialistBackOrigin?.targetKind === 'file' &&
+    !props.skillDocumentPanel &&
+    !props.richPreviewPanel &&
+    props.projectFilePanel?.target.path === activeSpecialistBackOrigin.filePath
+      ? activeSpecialistBackOrigin
+      : undefined
+  const handleBackToSpecialist = useCallback((): void => {
+    if (!activeSpecialistBackOrigin) return
+    setSpecialistSelectionEpoch((n) => n + 1)
+    setInspectedSpecialist({
+      sessionId: activeSpecialistBackOrigin.sessionId,
+      runId: activeSpecialistBackOrigin.runId,
+    })
+    setRequestedTab('specialist')
+    setSpecialistReturnOrigin(undefined)
+    setPendingSpecialistChangesOrigin(undefined)
+    onInspectorNavigate?.()
+    onInspectorStateChange?.({ open: true, activeTab: 'specialist' })
+  }, [activeSpecialistBackOrigin, onInspectorNavigate, onInspectorStateChange])
+
   const handleInspectLinkedWorktree = useCallback(
     (action: import('@pact/contracts').SessionControlActionSummary): void => {
       if (!selectedSession) return
+      setSpecialistSelectionEpoch((n) => n + 1)
       onInspectorNavigate?.()
       setInspectedSpecialist(undefined)
+      setPendingSpecialistChangesOrigin(undefined)
       setInspectedLinkedAction({ sessionId: selectedSession.id, actionId: action.id })
       setRequestedTab('worktree')
       onInspectorStateChange?.({ open: true, activeTab: 'worktree' })
@@ -1322,6 +1508,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   const handleSelectInspectorTab = useCallback(
     (tab: ContextInspectorTab): void => {
+      if (tab !== 'specialist') {
+        setSpecialistSelectionEpoch((n) => n + 1)
+        setPendingSpecialistChangesOrigin(undefined)
+      }
       setRequestedTab(tab)
       onInspectorNavigate?.()
       onInspectorStateChange?.({ open: true, activeTab: tab })
@@ -1392,7 +1582,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         platform={props.platform}
         expanded={props.projectFilePanelExpanded}
         onClose={closeInspector}
-        onBackToSideChat={props.onBackToSideChat}
+        onBackToSideChat={
+          activeSpecialistChangesBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
+        }
+        backLabel={
+          activeSpecialistChangesBackOrigin
+            ? t('file.back_to_specialist', { role: activeSpecialistChangesBackOrigin.roleLabel })
+            : undefined
+        }
+        isSideChatPreview={isSideChatPreview}
         onExpandedChange={props.onProjectFilePanelExpandedChange}
         onSelectFile={
           state
@@ -1476,7 +1674,14 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           worktreeId={selectedSession.worktree?.id}
           platform={props.platform}
           onClose={closeInspector}
-          onBackToSideChat={props.onBackToSideChat}
+          onBackToSideChat={
+            activeSpecialistFileBackOrigin ? handleBackToSpecialist : props.onBackToSideChat
+          }
+          backLabel={
+            activeSpecialistFileBackOrigin
+              ? t('file.back_to_specialist', { role: activeSpecialistFileBackOrigin.roleLabel })
+              : undefined
+          }
           onExpandedChange={props.onProjectFilePanelExpandedChange}
           onRetry={props.onRetryProjectFile}
           onCreateComment={props.onCreateFileComment}
@@ -1503,12 +1708,65 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         loading={props.sessionSettingsLoading}
         saving={props.savingSessionSettings}
         error={props.sessionError}
+        isGitProject={selectedProject?.kind === 'git'}
+        liveLeadPermissionMode={selectedSession.settings.lead.permissionMode}
         onClose={closeInspector}
         onRetry={() => props.onRetrySessionSettings(selectedSession.id)}
         onSave={(settings) => props.onSaveSessionSettings(selectedSession.id, settings)}
         onRevokeDelegationPolicy={props.onRevokeDelegationPolicy}
       />
     ) : undefined
+
+  let specialistPanelNode: ReactNode
+  if (activeSpecialistRun) {
+    const specialistRun = activeSpecialistRun
+    const specialistClickEpoch = specialistSelectionEpoch
+    specialistPanelNode = (
+      <SpecialistInspectorPane
+        key={specialistRun.id}
+        canLoadActivities={activeSpecialistCanLoad}
+        run={specialistRun}
+        message={activeSpecialistMessage}
+        segmentOrdinal={activeSpecialistSegmentOrdinal}
+        incarnation={activeSpecialistIncarnation}
+        conversation={props.conversation}
+        conversationHistory={props.conversationHistory}
+        navigation={inspectedSpecialist?.navigation}
+        onNavigationApplied={inspectedSpecialist?.onNavigationApplied}
+        disabled={!props.agentActionsEnabled || props.stoppingMessage}
+        renderWorkspaceChanges={(changeSet) =>
+          sharedRenderWorkspaceChanges(changeSet, {
+            allowRestore: false,
+            onOpenChanges: (changeSetId, path, expectedGeneration, revision) => {
+              if (specialistSelectionEpochRef.current !== specialistClickEpoch) return
+              if (selectedSession) {
+                setPendingSpecialistChangesOrigin({
+                  sessionId: selectedSession.id,
+                  runId: specialistRun.id,
+                  roleLabel: formatSpecialistRoleLabel(specialistRun),
+                  changeSetId,
+                })
+              }
+              onOpenWorkspaceChanges(changeSetId, path, expectedGeneration, revision)
+            },
+          })
+        }
+        onClose={() => {
+          setSpecialistSelectionEpoch((n) => n + 1)
+          setInspectedSpecialist(undefined)
+        }}
+        onOpenProjectFile={(target) => {
+          rememberSpecialistFileOrigin(specialistRun, target.path)
+          onOpenProjectFile(target)
+        }}
+        onCreateComment={specialistInteractions?.createMessageComment}
+        onAskInSideChat={!selectedSession?.parentSessionId ? props.onAskInSideChat : undefined}
+        independentCheckRoleSlug={specialistInteractions?.independentCheckRoleSlug}
+        onIndependentCheck={specialistInteractions?.onIndependentCheck}
+        onStopSpecialist={props.onStopSpecialistRun}
+      />
+    )
+  }
 
   const embeddedSideChatsPanel = useMemo<ReactNode>(() => {
     if (!props.sideChatsPanel) return undefined
@@ -1667,6 +1925,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                         canShowUncommittedChanges &&
                         selectedSession
                       ) {
+                        setSpecialistReturnOrigin(undefined)
                         setUncommittedChangesSessionId(selectedSession.id)
                       }
                       handleSelectInspectorTab('changes')
@@ -1831,47 +2090,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               filePanel={filePanelNode}
               settingsPanel={settingsPanelNode}
               specialistResetKey={activeSpecialistRun?.id}
-              specialistPanel={
-                activeSpecialistRun ? (
-                  <SpecialistInspectorPane
-                    key={activeSpecialistRun.id}
-                    canLoadActivities={activeSpecialistCanLoad}
-                    runId={activeSpecialistRun.id}
-                    segmentOrdinal={activeSpecialistSegmentOrdinal}
-                    incarnation={activeSpecialistIncarnation}
-                    conversationHistory={props.conversationHistory}
-                  >
-                    <SpecialistDetailPanel
-                      run={activeSpecialistRun}
-                      message={props.conversation?.messages.findLast(
-                        (candidate) =>
-                          candidate.role === 'assistant' &&
-                          candidate.runId === activeSpecialistRun.id,
-                      )}
-                      delegation={props.conversation?.delegations?.find(
-                        (candidate) =>
-                          candidate.specialistRunId === activeSpecialistRun.id ||
-                          (activeSpecialistRun.delegationId !== undefined &&
-                            candidate.id === activeSpecialistRun.delegationId),
-                      )}
-                      activities={(props.conversation?.activities ?? []).filter(
-                        (activity) => activity.runId === activeSpecialistRun.id,
-                      )}
-                      activitiesLoading={
-                        props.conversationHistory.loadingActivityKey ===
-                        activitySegmentKey(
-                          activeSpecialistRun.id,
-                          activeSpecialistRun.steerSummary?.activeSegmentOrdinal ?? 0,
-                        )
-                      }
-                      disabled={!props.agentActionsEnabled || props.stoppingMessage}
-                      onClose={() => setInspectedSpecialist(undefined)}
-                      onOpenProjectFile={props.onOpenProjectFile}
-                      onStopSpecialist={props.onStopSpecialistRun}
-                    />
-                  </SpecialistInspectorPane>
-                ) : undefined
-              }
+              specialistPanel={specialistPanelNode}
               worktreeResetKey={activeLinkedAction?.id}
               worktreePanel={
                 activeLinkedAction ? (
@@ -1921,6 +2140,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             isChangesActive={isInspectorOpen && effectiveActiveTab === 'changes'}
             onRegisterShowCurrentPlan={registerShowCurrentPlan}
             onRegisterCanAttachTerminal={registerCanAttachTerminal}
+            onRegisterSpecialistInteractions={handleRegisterSpecialistInteractions}
+            sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
             onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
             onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
             onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
@@ -2024,6 +2245,8 @@ function WorkspaceContentWithTerminals({
   isChangesActive,
   onRegisterShowCurrentPlan,
   onRegisterCanAttachTerminal,
+  onRegisterSpecialistInteractions,
+  sharedRenderWorkspaceChanges,
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
@@ -2050,6 +2273,8 @@ function WorkspaceContentWithTerminals({
   isChangesActive: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
   onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
+  onRegisterSpecialistInteractions: (handlers: SpecialistInteractionHandlers | undefined) => void
+  sharedRenderWorkspaceChanges: RenderWorkspaceChangesFn
   onRequestRestoreCheckpoint: (
     checkpointId: string,
     options?: { fromForkedDivider?: boolean },
@@ -2078,7 +2303,9 @@ function WorkspaceContentWithTerminals({
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
   selectedSpecialistRunId?: string | undefined
-  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  onSelectSpecialistRun?:
+    | ((runId: string, options?: SpecialistSelectionOptions) => void)
+    | undefined
   selectedLinkedActionId?: string | undefined
   onInspectLinkedWorktree?:
     | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
@@ -2151,6 +2378,8 @@ function WorkspaceContentWithTerminals({
               terminalMaximized={activeTerminalMaximized}
               onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
               onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
+              onRegisterSpecialistInteractions={onRegisterSpecialistInteractions}
+              sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
               projectTerminals={activeProjectTerminals}
               onFocusTerminal={activeProjectId ? handleFocusTerminal : undefined}
               onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}

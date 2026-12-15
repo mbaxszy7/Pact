@@ -4977,8 +4977,9 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
 
     expect(leadArticle).not.toBeNull()
     expect(leadArticle!.querySelector('[data-pact-message-actions]')).toBeNull()
-    expect(leadLi?.className).toBe('pb-2.5')
-    expect(preStartLi?.className).toBe('pb-2.5')
+    expect(leadLi?.className).toBe('pb-3')
+    expect(preStartLi?.className).toBe('pb-2')
+    expect(fanoutLi?.className).toBe('pb-4')
     expect(leadLi?.dataset.pactTurnKey).toBeTruthy()
     expect(preStartLi?.dataset.pactTurnKey).toBe(leadLi?.dataset.pactTurnKey)
     expect(fanoutLi?.dataset.pactTurnKey).toBe(leadLi?.dataset.pactTurnKey)
@@ -5401,5 +5402,202 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     await waitFor(() => {
       expect(onRespondRoleDelegation).toHaveBeenCalledWith(singleDelId, 'retry_resume')
     })
+  })
+
+  it('opens single delegated specialist in right inspector without inline prose/tokens/stop, suppresses duplicate same-turn Lead headers, and uses pb-8 before new user turns', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = '2026-12-15T06:00:00.000Z'
+    const userMsg1Id = crypto.randomUUID()
+    const userMsg2Id = crypto.randomUUID()
+    const leadMsg1Id = crypto.randomUUID()
+    const leadMsg2Id = crypto.randomUUID()
+    const bgMsgId = crypto.randomUUID()
+    const specMsgId = crypto.randomUUID()
+    const leadRun1Id = crypto.randomUUID()
+    const leadRun2Id = crypto.randomUUID()
+    const specRunId = crypto.randomUUID()
+    const delId = crypto.randomUUID()
+    const coderRoleId = crypto.randomUUID()
+    const onSelectSpecialistRun = vi.fn<(runId: string) => void>()
+
+    base.onSelectSpecialistRun = onSelectSpecialistRun
+    base.onStopSpecialistRun = vi.fn<() => Promise<boolean>>().mockResolvedValue(true)
+    base.snapshot!.messages = [
+      {
+        id: userMsg1Id,
+        sessionId,
+        role: 'user',
+        content: 'Fix login redirect',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsg1Id,
+        sessionId,
+        runId: leadRun1Id,
+        role: 'assistant',
+        agentId: 'codex',
+        content: 'Delegating patch to @coder.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: specMsgId,
+        sessionId,
+        runId: specRunId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'INLINE_PROSE_MUST_STAY_IN_INSPECTOR',
+        contentRevision: 1,
+        state: 'streaming',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsg2Id,
+        sessionId,
+        runId: leadRun2Id,
+        role: 'assistant',
+        agentId: 'codex',
+        content: 'Synthesizing @coder result.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 4,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: bgMsgId,
+        sessionId,
+        sourceMessageId: leadMsg2Id,
+        role: 'assistant',
+        agentId: 'codex',
+        content: 'Background task finished cleanly.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 5,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: userMsg2Id,
+        sessionId,
+        role: 'user',
+        content: 'Next turn prompt',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 6,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: leadRun1Id,
+        sessionId,
+        userMessageId: userMsg1Id,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: specRunId,
+        sessionId,
+        userMessageId: userMsg1Id,
+        agentId: 'claude',
+        roleId: coderRoleId,
+        roleSlug: 'coder',
+        roleDisplayName: 'Coder',
+        roleCapability: 'write',
+        delegationId: delId,
+        status: 'running',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        usage: { inputTokens: 120_000, outputTokens: 8_000 },
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadRun2Id,
+        sessionId,
+        userMessageId: userMsg1Id,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.delegations = [
+      {
+        id: delId,
+        sessionId,
+        rootUserMessageId: userMsg1Id,
+        parentRunId: leadRun1Id,
+        turnSequenceOrdinal: 1,
+        targetRoleId: coderRoleId,
+        targetRoleSlug: 'coder',
+        targetRoleDisplayName: 'Coder',
+        targetRoleRevision: 1,
+        targetAgentId: 'claude',
+        capability: 'write',
+        turnWriteAccess: 'write',
+        status: 'running',
+        specialistRunId: specRunId,
+        goal: 'Patch login redirect handler',
+        doneCriteria: 'Redirect fixed',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const specRow = view.container.querySelector<HTMLElement>(
+      `[data-pact-specialist-row="${specRunId}"]`,
+    )
+    expect(specRow).not.toBeNull()
+    expect(view.container.textContent).not.toContain('INLINE_PROSE_MUST_STAY_IN_INSPECTOR')
+    expect(specRow!.textContent).not.toMatch(/128k|tokens/iu)
+    expect(specRow!.querySelector('button[aria-label*="Stop @"]')).toBeNull()
+
+    const triggerBtn = specRow!.querySelector<HTMLButtonElement>('button')!
+    expect(triggerBtn.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(triggerBtn)
+    expect(onSelectSpecialistRun).toHaveBeenCalledWith(specRunId)
+
+    view.rerender(<ConversationView {...base} selectedSpecialistRunId={specRunId} />)
+    expect(
+      view.container
+        .querySelector(`[data-pact-specialist-row="${specRunId}"] button`)
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true')
+
+    const leadArticle1 = view.container.querySelector(`[data-pact-message-id="${leadMsg1Id}"]`)!
+    const leadArticle2 = view.container.querySelector(`[data-pact-message-id="${leadMsg2Id}"]`)!
+    const bgArticle = view.container.querySelector(`[data-pact-message-id="${bgMsgId}"]`)!
+    expect(leadArticle1.textContent).toContain('Lead')
+    expect(leadArticle2.textContent).not.toContain('Lead')
+    expect(bgArticle.textContent).toContain('Lead')
+    expect(bgArticle.closest('li')?.className).toBe('pb-8')
   })
 })

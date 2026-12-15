@@ -27,8 +27,14 @@ import {
   collaborationAvailableActions,
   defaultBuiltInAdvisorRole,
   deriveCollaborationDecision,
+  hasAnyWritableParticipant,
+  isActiveRunEffectivelyReadOnly,
 } from '@pact/contracts'
-import { PactDatabase, HandoffTooLargeError } from '@pact/persistence'
+import {
+  PactDatabase,
+  HandoffTooLargeError,
+  resolveWriteDelegationApprovalKind,
+} from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
@@ -1014,23 +1020,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     ).toBe(true)
     await nonGit.waitForIdle()
 
-    // Part B: Git repo -> write_git, unified 4D session write permission inheritance, double-click idempotency, 6-edit limit, and role-edit invalidation
+    // Part B: Git repo under 'ask' -> write_git prompt, double-click idempotency, allow_session 6-edit limit,
+    // role-edit grant invalidation, plus 'full' auto-approval inheriting 'full' across CLIs up to the 6-edit limit.
     harness.runs.length = 0
     const gitFix = await createDelegationFixture({
       leadAgent: 'codex',
       advisorAgent: 'claude',
       extraRoles: [frontendRole],
       gitRepo: true,
-    })
-    // Enable 'full' session permission mode on Lead (codex); under 4D unified session permission,
-    // writable @frontend (even cross-CLI on 'claude') inherits 'full' after delegation approval.
-    const initialSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
-    gitFix.db.sessionRepository.savePermission({
-      sessionId: gitFix.sessionId,
-      agentId: 'codex',
-      mode: 'full',
-      expectedRevision: initialSession.settingsRevision,
-      confirmedFullAccess: true,
     })
 
     let writeCalls = 0
@@ -1076,7 +1073,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(rA.ok).toBe(true)
     expect(rB.ok).toBe(true)
 
-    // With allow_session granted, edits 1..6 auto-run and edit #7 hits DELEGATION_WRITE_MAX_LIMIT=6 -> pauses in 'limit_write'!
+    // With allow_session granted under 'ask', edits 1..6 auto-run and edit #7 hits DELEGATION_WRITE_MAX_LIMIT=6 -> pauses in 'limit_write'!
     await vi.waitFor(
       () => {
         const pending = gitFix.db.conversationRepository.findPendingDelegationForSession(
@@ -1092,12 +1089,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       .find(gitFix.sessionId)!
       .settings.roles.find((r) => r.slug === 'frontend')!.id
 
-    // Verify 4D unified session write permission: writable @frontend inherits session 'full'
-    // uniformly across CLIs after explicit write delegation approval (while read-only roles stay 'ask').
-    const frontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
-    expect(frontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT)
-    for (const run of frontendRuns) {
-      expect(run.permissionMode).toBe('full')
+    const defaultFrontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
+    expect(defaultFrontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT)
+    for (const run of defaultFrontendRuns) {
+      expect(run.permissionMode).toBe('native')
     }
 
     // Editing @frontend while w7 is awaiting_approval MUST invalidate BOTH write grant AND pending card!
@@ -1145,6 +1140,48 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(staleRes).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     await gitFix.waitForIdle()
     expect(harness.runs).toHaveLength(countBeforeStale)
+
+    // Part B2: Under 'full' session permission mode on Lead (codex), writable @frontend (cross-CLI on 'claude')
+    // auto-approves edits 1..6 without any allow_session grant, inherits 'full', and still hits 'limit_write' on #7.
+    const latestSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
+    gitFix.db.sessionRepository.savePermission({
+      sessionId: gitFix.sessionId,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: latestSession.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    harness.runs.length = 0
+    writeCalls = 0
+    expect((await gitFix.flow.send(gitFix.makeSendInput('Refactor UI under full'))).ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        const pending = gitFix.db.conversationRepository.findPendingDelegationForSession(
+          gitFix.sessionId,
+        )
+        expect(pending?.status).toBe('awaiting_approval')
+        expect(pending?.approvalKind).toBe('limit_write')
+      },
+      { timeout: 10_000 },
+    )
+    const fullFrontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
+    expect(fullFrontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT)
+    for (const run of fullFrontendRuns) {
+      expect(run.permissionMode).toBe('full')
+    }
+    const fullW7 = gitFix.db.conversationRepository.findPendingDelegationForSession(
+      gitFix.sessionId,
+    )!
+    expect(
+      (
+        await gitFix.flow.respondRoleDelegation({
+          sessionId: gitFix.sessionId,
+          delegationId: fullW7.id,
+          decision: 'decline',
+        })
+      ).ok,
+    ).toBe(true)
+    await gitFix.waitForIdle()
   }, 20_000)
 
   it('handles offline custom-role CLI fallback (I13), Lead-only Steer, Stop never auto-resuming Lead, and suggestedPaths traversal containment (I15)', async () => {
@@ -3254,5 +3291,150 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       holdAgy.resolve()
       harness.handler = undefined
     }
+  })
+
+  it('enforces resolveWriteDelegationApprovalKind matrix, parentRunPermissionMode non-loosening, and hasAnyWritableParticipant writability', () => {
+    // 1. Full access: auto-approves Git & non-Git within 6-edit limit, caps 7th unless limitDisabled.
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+        isGitRepo: true,
+        writeUsed: 5,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+        isGitRepo: true,
+        writeUsed: DELEGATION_WRITE_MAX_LIMIT,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('limit_write')
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+        isGitRepo: false,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+        isGitRepo: false,
+        writeUsed: DELEGATION_WRITE_MAX_LIMIT,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_non_git')
+
+    // 2. Auto: auto-approves Git within limit, prompts non-Git.
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'auto',
+        parentRunPermissionMode: 'auto',
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'auto',
+        parentRunPermissionMode: 'auto',
+        isGitRepo: false,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_non_git')
+
+    // 3. parentRunPermissionMode tightening vs non-retroactive loosening:
+    //    - Live downgrade (parentRun='full', live='ask') tightens immediately -> prompts write_git.
+    //    - Live upgrade (parentRun='ask', live='full') does NOT loosen an already-started 'ask' run -> prompts write_git.
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'ask',
+        parentRunPermissionMode: 'full',
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_git')
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'ask',
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('write_git')
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'ask',
+        parentRunPermissionMode: 'ask',
+        isGitRepo: true,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: true,
+      }),
+    ).toBeUndefined()
+
+    // 4. Unified writability across Read-only Lead + active writable role vs retired/side-chat.
+    const activeWriteRole = { capability: 'write' as const, retiredAt: null }
+    const retiredWriteRole = { capability: 'write' as const, retiredAt: '2026-12-15T00:00:00.000Z' }
+    expect(
+      hasAnyWritableParticipant({
+        lead: { capability: 'read_only' },
+        roles: [activeWriteRole],
+      }),
+    ).toBe(true)
+    expect(
+      hasAnyWritableParticipant(
+        { lead: { capability: 'read_only' }, roles: [activeWriteRole] },
+        { isSideChat: true },
+      ),
+    ).toBe(false)
+    expect(
+      hasAnyWritableParticipant({
+        lead: { capability: 'read_only' },
+        roles: [retiredWriteRole],
+      }),
+    ).toBe(false)
+    expect(
+      isActiveRunEffectivelyReadOnly({
+        turnWriteAccess: 'read_only',
+        roleId: LEAD_ROLE_ID,
+        sessionReadOnly: false,
+      }),
+    ).toBe(false)
+    expect(
+      isActiveRunEffectivelyReadOnly({
+        turnWriteAccess: 'read_only',
+        roleId: LEAD_ROLE_ID,
+        collaborationStage: 'plan',
+        sessionReadOnly: false,
+      }),
+    ).toBe(true)
+    expect(
+      isActiveRunEffectivelyReadOnly({
+        turnWriteAccess: 'read_only',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        delegationId: randomUUID(),
+        sessionReadOnly: false,
+      }),
+    ).toBe(true)
   })
 })

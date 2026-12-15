@@ -642,6 +642,9 @@ export class CodexTurnSession {
         scPort?.canCreateOrMessage && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
         scPort?.canOrganize && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
         scPort?.canProposeLeadHandoff && roleId !== LEAD_ROLE_ID && !isSideChat ? '1' : '0',
+        scPort?.canReadParentSession && isSideChat && !input.delegationId && subagentDepth === 0
+          ? '1'
+          : '0',
       ].join('')
       const computeDelegateRoleDescription = (nativeRootSupported: boolean): string | undefined =>
         nativeRootSupported &&
@@ -801,11 +804,16 @@ export class CodexTurnSession {
               : undefined,
           sessionControl:
             this.runtime.nativeSourceContextSupported &&
-            !isSideChat &&
             !input.delegationId &&
             subagentDepth === 0 &&
-            (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-              mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)
+            ((!isSideChat &&
+              (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+                mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)) ||
+              (isSideChat &&
+                input.host?.sessionControl?.canReadParentSession === true &&
+                (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+                  mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
+                  mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)))
               ? input.host?.sessionControl
               : undefined,
           requireNativeTurnRoot: this.runtime.nativeSourceContextSupported,

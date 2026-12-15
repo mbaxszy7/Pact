@@ -1,4 +1,4 @@
-import type { AgentCollaborationSourceCapability } from '@pact/agent-runtime'
+import type { AgentCollaborationSourceCapability, RunSessionControlPort } from '@pact/agent-runtime'
 
 import {
   COLLABORATION_DISPLAY_TEXT_RULES,
@@ -9,11 +9,15 @@ import {
   collaborationOpenPlanPublishAllowed,
   collaborationActor,
   collaborationPlanRetentionAllowed,
+  hasAnyWritableParticipant,
   isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   SESSION_CONTROL_READ_TOOL_NAMES,
+  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
+  type SessionSettings,
 } from '@pact/contracts'
 
 const LEGACY_SOURCE_DESCRIPTION =
@@ -527,6 +531,7 @@ export function collaborationToolAllowed(
     readonly allowDelegateRole?: boolean | undefined
     readonly allowWorkflowInteraction?: boolean | undefined
     readonly allowSessionControlRead?: boolean | undefined
+    readonly allowSessionControlReadParent?: boolean | undefined
     readonly allowSessionControlCreateOrMessage?: boolean | undefined
     readonly allowSessionControlOrganize?: boolean | undefined
     readonly allowSessionControlProposeLeadHandoff?: boolean | undefined
@@ -545,6 +550,7 @@ export function collaborationToolAllowed(
     'retain_current_plan',
     ...(options.allowDelegateRole ? ['delegate_role'] : []),
     ...(options.allowSessionControlRead ? SESSION_CONTROL_READ_TOOL_NAMES : []),
+    ...(options.allowSessionControlReadParent ? SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES : []),
     ...(options.allowSessionControlCreateOrMessage && ownServer === 'pact_lead'
       ? ['create_session', 'send_session_message']
       : []),
@@ -557,6 +563,7 @@ export function collaborationToolAllowed(
   ]
   const hasDeferredSessionControlTools = Boolean(
     options.allowSessionControlRead ||
+    options.allowSessionControlReadParent ||
     options.allowSessionControlCreateOrMessage ||
     options.allowSessionControlOrganize ||
     options.allowSessionControlProposeLeadHandoff,
@@ -565,5 +572,74 @@ export function collaborationToolAllowed(
     builtInAllowed.includes(name) ||
     (hasDeferredSessionControlTools && name === 'ToolSearch') ||
     mcpAllowed.some((tool) => name === `mcp__${ownServer}__${tool}`)
+  )
+}
+
+export function collaborationReviewOrInputCommand(
+  task: CollaborationTask | undefined,
+  authorization?: CollaborationTurnAuthorization,
+): boolean {
+  return (
+    collaborationReviewMode(task, authorization) ||
+    collaborationInputResultAllowed(task, authorization)
+  )
+}
+
+const denyNonSideChatSessionControlTool = async () => ({
+  ok: false as const,
+  code: 'unauthorized_caller' as const,
+  message: 'Only read_parent_session is authorized inside side chats.',
+})
+
+/** Builds a fail-closed side-chat RunSessionControlPort exposing strictly `readParentSession`. */
+export function createSideChatParentReadPort(
+  readParentSession: NonNullable<RunSessionControlPort['readParentSession']>,
+): RunSessionControlPort {
+  return {
+    canCreateOrMessage: false,
+    canOrganize: false,
+    canProposeLeadHandoff: false,
+    canReadParentSession: true,
+    listSessions: denyNonSideChatSessionControlTool,
+    readSession: denyNonSideChatSessionControlTool,
+    readPactLogs: denyNonSideChatSessionControlTool,
+    listTerminals: denyNonSideChatSessionControlTool,
+    readTerminal: denyNonSideChatSessionControlTool,
+    readParentSession,
+  }
+}
+
+export function isSessionEffectivelyReadOnly(session: {
+  readonly parentSessionId?: string | null | undefined
+  readonly settings: Pick<SessionSettings, 'lead' | 'roles'>
+}): boolean {
+  return !hasAnyWritableParticipant(session.settings, {
+    isSideChat: Boolean(session.parentSessionId),
+  })
+}
+
+export function isLeadSessionControlReadOnlySource(input: {
+  readonly effectiveTurnWriteAccess: 'read_only' | 'write'
+  readonly effectiveRoleCapability: 'read_only' | 'write'
+  readonly effectiveRoleId: string
+  readonly effectiveSubagentDepth: number
+  readonly isSideChat: boolean
+  readonly strictFrozenReadOnly: boolean
+  readonly roles: SessionSettings['roles']
+}): boolean {
+  if (
+    input.effectiveTurnWriteAccess !== 'read_only' &&
+    input.effectiveRoleCapability !== 'read_only'
+  ) {
+    return false
+  }
+  return !(
+    input.effectiveRoleId === LEAD_ROLE_ID &&
+    input.effectiveSubagentDepth === 0 &&
+    !input.strictFrozenReadOnly &&
+    hasAnyWritableParticipant(
+      { lead: { capability: 'read_only' }, roles: input.roles },
+      { isSideChat: input.isSideChat },
+    )
   )
 }

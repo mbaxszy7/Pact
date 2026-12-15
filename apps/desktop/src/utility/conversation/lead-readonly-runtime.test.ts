@@ -609,29 +609,18 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       },
     )
     expect((await f.flow.send(f.makeSendInput('Create foo.ts via coder'))).ok).toBe(true)
-    const pending = await vi.waitFor(
+
+    // Under leadPermissionMode='full', @coder write delegation auto-approves immediately without awaiting_approval.
+    // Wait until specialist is actively running, then downgrade Lead to read_only!
+    await vi.waitFor(
       () => {
-        const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-        expect(p?.status).toBe('awaiting_approval')
-        return p!
+        expect(harness.runs.some((r) => r.roleSlug === 'coder')).toBe(true)
       },
       { timeout: 5_000 },
     )
     expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: pending.id,
-          decision: 'allow_once',
-          expectedApprovalKind: 'write_git',
-        })
-      ).ok,
-    ).toBe(true)
-
-    // Wait until specialist is actively running, then downgrade Lead to read_only!
-    await vi.waitFor(() => {
-      expect(harness.runs.some((r) => r.roleSlug === 'coder')).toBe(true)
-    })
+      f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)?.status,
+    ).not.toBe('awaiting_approval')
     const cur = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(f.sessionId, {
       lead: { ...cur.settings.lead, capability: 'read_only' },
@@ -689,22 +678,9 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       { answer: 'Resumed after bar.ts.' },
     )
     expect((await f.flow.send(f.makeSendInput('Create bar.ts'))).ok).toBe(true)
-    const p2 = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
+    await vi.waitFor(() => expect(harness.runs.some((r) => r.roleSlug === 'coder')).toBe(true), {
+      timeout: 5_000,
     })
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: p2.id,
-          decision: 'allow_once',
-          expectedApprovalKind: 'write_git',
-        })
-      ).ok,
-    ).toBe(true)
-    await vi.waitFor(() => expect(harness.runs.some((r) => r.roleSlug === 'coder')).toBe(true))
     // Enqueue a Lead follow-up while Lead is still read_only
     expect((await f.flow.send(f.makeSendInput('Follow-up queued as read-only'))).ok).toBe(true)
     expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeTruthy()
@@ -803,24 +779,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       ).ok,
     ).toBe(true)
 
-    const del1 = await vi.waitFor(
-      () => {
-        const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-        expect(p?.status).toBe('awaiting_approval')
-        return p!
-      },
-      { timeout: 5_000 },
-    )
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: del1.id,
-          decision: 'allow_session',
-          expectedApprovalKind: 'write_git',
-        })
-      ).ok,
-    ).toBe(true)
+    // Under leadPermissionMode='full' in a Git repo, both @coder write delegations auto-approve cleanly.
     await f.waitForIdle()
 
     // Both specialist delegations completed, and Lead stayed read_only on every turn:

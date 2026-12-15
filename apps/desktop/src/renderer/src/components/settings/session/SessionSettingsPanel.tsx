@@ -12,6 +12,7 @@ import {
   type RevokeDelegationPolicyInput,
   type RuntimeAgentId,
   type RuntimePreparation,
+  type SessionPermissionMode,
   type SessionSettings,
   type SessionSettingsEditorState,
 } from '@pact/contracts'
@@ -36,6 +37,8 @@ interface SessionSettingsPanelProps {
   loading: boolean
   saving: boolean
   error?: string | undefined
+  isGitProject?: boolean | undefined
+  liveLeadPermissionMode?: SessionPermissionMode | undefined
   onClose: () => void
   onRetry: () => void
   onSave: (settings: DefaultSessionSettings) => void
@@ -142,6 +145,8 @@ export function SessionSettingsPanel({
   loading,
   saving,
   error,
+  isGitProject = true,
+  liveLeadPermissionMode,
   onClose,
   onRetry,
   onSave,
@@ -174,10 +179,14 @@ export function SessionSettingsPanel({
             : []
         })
       : []
-  const hasReadOnlyAutoApprove = Boolean(!isSideChat && liveSession?.autoApproveReadOnlyDelegations)
+  const savedLeadPermissionMode =
+    liveLeadPermissionMode ?? editorState?.session.settings.lead.permissionMode
+  const visibleWriteGrants =
+    savedLeadPermissionMode === 'full' || (savedLeadPermissionMode === 'auto' && isGitProject)
+      ? []
+      : activeWriteGrants
   const hasDelegationLimitDisabled = Boolean(!isSideChat && liveSession?.delegationLimitDisabled)
-  const hasActiveSessionApprovals =
-    hasReadOnlyAutoApprove || hasDelegationLimitDisabled || activeWriteGrants.length > 0
+  const hasActiveSessionApprovals = hasDelegationLimitDisabled || visibleWriteGrants.length > 0
   const revokePolicy = (
     key: string,
     input: Omit<RevokeDelegationPolicyInput, 'sessionId'>,
@@ -361,34 +370,6 @@ export function SessionSettingsPanel({
                   </p>
                 </div>
                 <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
-                  {hasReadOnlyAutoApprove ? (
-                    <li
-                      data-session-approval-item="read_only_auto_approve"
-                      className="flex items-center justify-between gap-3 px-3 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate text-caption font-medium text-primary">
-                          {t('session_settings.approvals_ro_title')}
-                        </p>
-                        <p className="truncate text-caption text-secondary">
-                          {t('session_settings.approvals_ro_desc')}
-                        </p>
-                      </div>
-                      {onRevokeDelegationPolicy ? (
-                        <button
-                          type="button"
-                          disabled={sessionRevoking}
-                          aria-label={t('session_settings.approvals_ro_reset_aria')}
-                          onClick={() => revokePolicy('ro', { kind: 'read_only_auto_approve' })}
-                          className="pact-pressable h-7 shrink-0 cursor-pointer rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
-                        >
-                          {revokingPolicyKey === `${liveSession?.id}:ro`
-                            ? t('common.resetting')
-                            : t('common.reset')}
-                        </button>
-                      ) : null}
-                    </li>
-                  ) : null}
                   {hasDelegationLimitDisabled ? (
                     <li
                       data-session-approval-item="delegation_limit_disabled"
@@ -419,7 +400,7 @@ export function SessionSettingsPanel({
                       ) : null}
                     </li>
                   ) : null}
-                  {activeWriteGrants.map((grant) => (
+                  {visibleWriteGrants.map((grant) => (
                     <li
                       key={grant.roleId}
                       data-session-approval-item={`write:${grant.slug}`}

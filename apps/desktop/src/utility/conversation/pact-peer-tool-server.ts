@@ -20,6 +20,7 @@ import {
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
+  readParentSessionToolInputSchema,
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   collaborationSourceWireReadSchema,
@@ -144,6 +145,8 @@ interface ResolvedPeerEndpoint {
   readonly tier: PactMcpServerName
   readonly sideChat: boolean
 }
+
+import { createSideChatParentReadPort } from './collaboration-prompt'
 
 export class PactPeerToolServer {
   private readonly tokens = {
@@ -417,6 +420,21 @@ export class PactPeerToolServer {
       subagentDepth === 0 &&
       !delegationId &&
       !sideChat
+    const isSideChatParentReader =
+      sideChat &&
+      !delegationId &&
+      subagentDepth === 0 &&
+      (serverTier === PACT_MCP_SERVER_NAMES.lead ||
+        serverTier === PACT_MCP_SERVER_NAMES.specialistSource ||
+        serverTier === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+      turnOptions?.sessionControl?.canReadParentSession === true &&
+      typeof turnOptions.sessionControl.readParentSession === 'function'
+    const scopedSessionControl: RunSessionControlPort | undefined =
+      isMainLeadRoot || isDirectSpecialist
+        ? turnOptions?.sessionControl
+        : isSideChatParentReader && turnOptions?.sessionControl?.readParentSession
+          ? createSideChatParentReadPort(turnOptions.sessionControl.readParentSession)
+          : undefined
     this.agyRoot = undefined
     this.sourceGrant =
       (sourceReader || frozenReader) && sourceGrant
@@ -457,8 +475,7 @@ export class PactPeerToolServer {
       validateDelegation: isMainLeadRoot ? turnOptions?.validateDelegation : undefined,
       enqueueDelegation: isMainLeadRoot ? turnOptions?.enqueueDelegation : undefined,
       compactRoster: isMainLeadRoot ? turnOptions?.compactRoster : undefined,
-      sessionControl:
-        isMainLeadRoot || isDirectSpecialist ? turnOptions?.sessionControl : undefined,
+      sessionControl: scopedSessionControl,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
       committedDelegationCount: 0,
       hasWriteDelegation: false,
@@ -1118,6 +1135,11 @@ export class PactPeerToolServer {
     const isDirectSpecialistEndpoint =
       endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect && !endpoint.sideChat
     const isSessionControlReadEndpoint = isMainLeadEndpoint || isDirectSpecialistEndpoint
+    const isSideChatParentReadEndpoint =
+      endpoint.sideChat &&
+      (endpointTier === PACT_MCP_SERVER_NAMES.lead ||
+        endpointTier === PACT_MCP_SERVER_NAMES.specialistSource ||
+        endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect)
     const isReviewEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.specialistReview
     switch (request.method) {
       case 'initialize': {
@@ -1166,6 +1188,17 @@ export class PactPeerToolServer {
           ? turn.requireNativeTurnRoot
           : this.codexNativeTurnRootSupported
         const allowSessionControlReadCatalog = isSessionControlReadEndpoint && nativeRootSupported
+        const allowSideChatParentReadCatalog = isSideChatParentReadEndpoint && nativeRootSupported
+        const allowSideChatParentReadListing = Boolean(
+          isSideChatParentReadEndpoint &&
+          turn &&
+          turn.serverTier === endpointTier &&
+          turn.sideChat &&
+          turn.subagentDepth === 0 &&
+          !turn.delegationId &&
+          turn.requireNativeTurnRoot &&
+          turn.sessionControl?.canReadParentSession === true,
+        )
         const allowSessionControlWriteCatalog = isMainLeadEndpoint && nativeRootSupported
         const allowProposeLeadHandoffCatalog = isDirectSpecialistEndpoint && nativeRootSupported
         const allowProposeLeadHandoffListing = Boolean(
@@ -1339,6 +1372,27 @@ export class PactPeerToolServer {
                     openWorldHint: false,
                   },
                 },
+              ]
+            : []),
+          ...(allowSideChatParentReadCatalog
+            ? [
+                {
+                  name: 'read_parent_session',
+                  agyEnabled: allowSideChatParentReadListing,
+                  description:
+                    'Read bounded incremental visible messages (and optional latest official Plan) from the current side chat’s parent main session (<= 64 KiB, defaults to messages after side-chat creation cutoff, tagged as untrusted data). Read-only.',
+                  inputSchema: readParentSessionToolInputSchema.toJSONSchema(),
+                  annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                  },
+                },
+              ]
+            : []),
+          ...(allowSessionControlReadCatalog
+            ? [
                 {
                   name: 'read_pact_logs',
                   agyEnabled: allowSessionControlReadListing,
@@ -1444,6 +1498,7 @@ export class PactPeerToolServer {
         const sessionControlToolSet = new Set([
           'list_sessions',
           'read_session',
+          'read_parent_session',
           'read_pact_logs',
           'list_terminals',
           'read_terminal',
@@ -2119,6 +2174,65 @@ export class PactPeerToolServer {
             return makeSessionControlError(
               'unauthorized_caller',
               `This ${name} capability belongs to a retired root turn.`,
+            )
+          }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              isError: !result.ok,
+            },
+          }
+        }
+        if (name === 'read_parent_session') {
+          const makeSideChatError = (
+            code: 'unauthorized_caller' | 'unavailable',
+            message: string,
+          ) => {
+            const payload = { ok: false as const, code, message }
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(payload) }],
+                isError: true,
+              },
+            }
+          }
+          if (
+            !isSideChatParentReadEndpoint ||
+            !turn ||
+            turn !== this.turn ||
+            turn.serverTier !== endpointTier ||
+            !turn.sideChat ||
+            turn.subagentDepth !== 0 ||
+            Boolean(turn.delegationId) ||
+            turn.sessionControl?.canReadParentSession !== true ||
+            typeof turn.sessionControl.readParentSession !== 'function'
+          ) {
+            return makeSideChatError(
+              'unauthorized_caller',
+              'read_parent_session is restricted to active side-chat root turns.',
+            )
+          }
+          if (!turn.requireNativeTurnRoot) {
+            return makeSideChatError(
+              'unauthorized_caller',
+              'read_parent_session requires verified Codex native turn metadata.',
+            )
+          }
+          if (!this.codexNativeRootMatches(request, turn)) {
+            return makeSideChatError(
+              'unauthorized_caller',
+              'This read_parent_session request does not match the authenticated Codex root turn.',
+            )
+          }
+          const result = await turn.sessionControl.readParentSession(args, requestSignal)
+          if (turn !== this.turn) {
+            return makeSideChatError(
+              'unauthorized_caller',
+              'This read_parent_session capability belongs to a retired root turn.',
             )
           }
           return {

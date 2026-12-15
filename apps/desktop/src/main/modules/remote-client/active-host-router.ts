@@ -6,6 +6,8 @@ import type {
   CollaborationSession,
   ConversationImage,
   ConversationPatch,
+  ImageWriteInput,
+  ImageWriteState,
   RemoteActiveHostContext,
   RemoteAddedHost,
   RemoteAllowedRpcMethod,
@@ -29,7 +31,9 @@ import {
 import {
   IMAGE_IO_BYTES,
   IMAGE_ORIGINAL_WORK_BYTES,
+  imageWriteInputSchema,
   imageWriteStateSchema,
+  REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS,
 } from '@pact/contracts/images'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
@@ -236,6 +240,10 @@ export class ActiveHostRouter {
   private readonly catalogPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
   private readonly remoteHostCatalogListeners = new Set<(event: RemoteHostCatalogEvent) => void>()
   private readonly emittedRemoteSessionSignatures = new Map<string, string>()
+  private readonly remoteImageSessions = new Map<string, RemoteImageSession>()
+  private transportConnectionEpoch = 0
+  private legacySingleChunkEpoch: number | undefined
+  private appendBatchConfirmedEpoch: number | undefined
   private readonly runtimePreparationInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -823,8 +831,42 @@ export class ActiveHostRouter {
         }
 
         if (key === 'chooseConversationImages') {
-          return (sessionId: string, filePaths: string[]) =>
-            uploadLocalImageFiles(transport, sessionId, filePaths)
+          return (sessionId: string, filePaths: string[]) => {
+            const epoch = this.transportConnectionEpoch
+            const batchState: RemoteBatchProbeState = {
+              singleChunk: this.legacySingleChunkEpoch === epoch,
+              batchConfirmed: this.appendBatchConfirmedEpoch === epoch,
+            }
+            const isEpochAlive = (): boolean =>
+              !this.disposed &&
+              this.activeTransport === transport &&
+              this.transportConnectionEpoch === epoch
+            return uploadLocalImageFiles(
+              transport,
+              sessionId,
+              filePaths,
+              batchState,
+              isEpochAlive,
+              () => {
+                if (isEpochAlive()) this.legacySingleChunkEpoch = epoch
+              },
+              () => {
+                if (isEpochAlive()) this.appendBatchConfirmedEpoch = epoch
+              },
+              (imageId) => {
+                if (isEpochAlive()) {
+                  this.recordSealedRemoteImage(sessionId, imageId, transport, epoch)
+                }
+              },
+              (imageId) => {
+                this.deleteRemoteImageSession(`${sessionId}:${imageId}`)
+              },
+            )
+          }
+        }
+
+        if (key === 'writeConversationImage') {
+          return (input: ImageWriteInput) => this.writeRemoteConversationImage(transport, input)
         }
 
         if (key === 'resolveCommentSource') {
@@ -927,6 +969,12 @@ export class ActiveHostRouter {
       clientIdentity,
       onStateChange: (state, latencyMs) => {
         if (this.activeTransport !== transport) return
+        if (state !== 'connected') {
+          this.transportConnectionEpoch += 1
+          this.legacySingleChunkEpoch = undefined
+          this.appendBatchConfirmedEpoch = undefined
+          this.clearAllRemoteImageSessions()
+        }
         this.hostService.setTransportStatus({
           hostId: target.hostId,
           connectionState: state,
@@ -1031,7 +1079,302 @@ export class ActiveHostRouter {
     }, 250)
   }
 
+  private deleteRemoteImageSession(bufferKey: string): RemoteImageSession | undefined {
+    const existing = this.remoteImageSessions.get(bufferKey)
+    if (!existing) return undefined
+    if (existing.timer) {
+      clearTimeout(existing.timer)
+      existing.timer = undefined
+    }
+    this.remoteImageSessions.delete(bufferKey)
+    return existing
+  }
+
+  private clearAllRemoteImageSessions(): void {
+    for (const session of this.remoteImageSessions.values()) {
+      if (session.timer) clearTimeout(session.timer)
+    }
+    this.remoteImageSessions.clear()
+  }
+
+  private releaseExpiredOrEvictedImageSession(session: RemoteImageSession): void {
+    if (session.phase === 'sealed') return
+    if (
+      this.disposed ||
+      this.activeTransport !== session.transport ||
+      this.transportConnectionEpoch !== session.connectionEpoch
+    ) {
+      return
+    }
+    void session.transport
+      .call(
+        'conversation.image.write.request',
+        { input: { type: 'release', sessionId: session.sessionId, imageId: session.imageId } },
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+      )
+      .catch(() => undefined)
+  }
+
+  private evictOldestRemoteImageSessions(): void {
+    while (this.remoteImageSessions.size >= MAX_REMOTE_IMAGE_SESSIONS) {
+      const oldestKey = this.remoteImageSessions.keys().next().value
+      if (!oldestKey) break
+      const evicted = this.deleteRemoteImageSession(oldestKey)
+      if (evicted) this.releaseExpiredOrEvictedImageSession(evicted)
+    }
+  }
+
+  private armRemoteImageSessionTimer(session: RemoteImageSession, bufferKey: string): void {
+    if (session.timer) clearTimeout(session.timer)
+    session.timer = setTimeout(() => {
+      if (this.remoteImageSessions.get(bufferKey) !== session) return
+      session.timer = undefined
+      this.remoteImageSessions.delete(bufferKey)
+      this.releaseExpiredOrEvictedImageSession(session)
+    }, IMAGE_UPLOAD_BUFFER_TTL_MS)
+    session.timer.unref()
+  }
+
+  private markRemoteImageSessionFailed(session: RemoteImageSession, bufferKey: string): void {
+    if (this.remoteImageSessions.get(bufferKey) !== session) return
+    session.chunks.length = 0
+    session.phase = 'failed'
+    this.armRemoteImageSessionTimer(session, bufferKey)
+  }
+
+  private recordSealedRemoteImage(
+    sessionId: string,
+    imageId: string,
+    transport: RemoteClientTransport,
+    connectionEpoch: number,
+  ): void {
+    const key = `${sessionId}:${imageId}`
+    this.deleteRemoteImageSession(key)
+    this.evictOldestRemoteImageSessions()
+    this.remoteImageSessions.set(key, {
+      transport,
+      connectionEpoch,
+      sessionId,
+      imageId,
+      phase: 'sealed',
+      startOffset: 0,
+      nextOffset: 0,
+      chunks: [],
+    })
+  }
+
+  private async writeRemoteConversationImage(
+    transport: RemoteClientTransport,
+    rawInput: ImageWriteInput,
+  ): Promise<RpcResult<ImageWriteState>> {
+    const parsed = imageWriteInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation image write input.' },
+      }
+    }
+    const data = parsed.data
+    const epoch = this.transportConnectionEpoch
+    const isEpochAlive = (): boolean =>
+      !this.disposed &&
+      this.activeTransport === transport &&
+      this.transportConnectionEpoch === epoch
+
+    if (!isEpochAlive()) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
+      }
+    }
+
+    if (data.type === 'begin') {
+      const res = await transport.call(
+        'conversation.image.write.request',
+        { input: data },
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+      )
+      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
+      if (!checked.ok) return checked
+      if (!isEpochAlive()) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
+        }
+      }
+      const key = `${data.sessionId}:${checked.value.imageId}`
+      this.deleteRemoteImageSession(key)
+      this.evictOldestRemoteImageSessions()
+      const session: RemoteImageSession = {
+        transport,
+        connectionEpoch: epoch,
+        sessionId: data.sessionId,
+        imageId: checked.value.imageId,
+        phase: 'uploading',
+        startOffset: checked.value.offset,
+        nextOffset: checked.value.offset,
+        chunks: [],
+      }
+      this.remoteImageSessions.set(key, session)
+      this.armRemoteImageSessionTimer(session, key)
+      return checked
+    }
+
+    const bufferKey = `${data.sessionId}:${data.imageId}`
+    const session = this.remoteImageSessions.get(bufferKey)
+    const sessionMatchesEpoch = Boolean(
+      session && session.transport === transport && session.connectionEpoch === epoch,
+    )
+
+    if (data.type === 'release') {
+      if (!session || !sessionMatchesEpoch) {
+        return { ok: true, value: { imageId: data.imageId, offset: 0, ready: false } }
+      }
+      session.chunks.length = 0
+      const res = await transport.call(
+        'conversation.image.write.request',
+        { input: data },
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+      )
+      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
+      if (checked.ok || !isEpochAlive()) {
+        if (this.remoteImageSessions.get(bufferKey) === session) {
+          this.deleteRemoteImageSession(bufferKey)
+        }
+      } else {
+        this.markRemoteImageSessionFailed(session, bufferKey)
+      }
+      return checked
+    }
+
+    if (!session || !sessionMatchesEpoch || session.phase !== 'uploading') {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Image upload session expired or host connection changed.',
+        },
+      }
+    }
+
+    const batchState: RemoteBatchProbeState = {
+      singleChunk: this.legacySingleChunkEpoch === epoch,
+      batchConfirmed: this.appendBatchConfirmedEpoch === epoch,
+    }
+    const markLegacy = (): void => {
+      if (isEpochAlive()) this.legacySingleChunkEpoch = epoch
+    }
+    const markBatchConfirmed = (): void => {
+      if (isEpochAlive()) this.appendBatchConfirmedEpoch = epoch
+    }
+    const flushBuffered = async (
+      startOffset: number,
+      chunks: readonly string[],
+    ): Promise<RpcResult<ImageWriteState>> => {
+      const flushed = await flushImageChunks(
+        transport,
+        session.sessionId,
+        session.imageId,
+        startOffset,
+        chunks,
+        batchState,
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        markLegacy,
+        markBatchConfirmed,
+      )
+      if (!flushed.ok) {
+        this.markRemoteImageSessionFailed(session, bufferKey)
+        return flushed
+      }
+      if (
+        !isEpochAlive() ||
+        this.remoteImageSessions.get(bufferKey) !== session ||
+        session.phase !== 'uploading'
+      ) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
+        }
+      }
+      return flushed
+    }
+
+    if (data.type === 'seal') {
+      const pendingChunks = session.chunks.splice(0)
+      const pendingStartOffset = session.startOffset
+      if (pendingChunks.length > 0) {
+        const flushed = await flushBuffered(pendingStartOffset, pendingChunks)
+        if (!flushed.ok) return flushed
+      }
+      const res = await transport.call(
+        'conversation.image.write.request',
+        { input: data },
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+      )
+      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
+      if (!checked.ok || !checked.value.ready) {
+        if (isEpochAlive() && this.remoteImageSessions.get(bufferKey) === session) {
+          this.markRemoteImageSessionFailed(session, bufferKey)
+        }
+        return checked
+      }
+      if (isEpochAlive() && this.remoteImageSessions.get(bufferKey) === session) {
+        if (session.timer) {
+          clearTimeout(session.timer)
+          session.timer = undefined
+        }
+        session.phase = 'sealed'
+      }
+      return checked
+    }
+
+    const chunkBytes = decodedBase64ByteLength(data.data)
+    if (chunkBytes <= 0) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Empty image chunk payload.' } }
+    }
+    this.armRemoteImageSessionTimer(session, bufferKey)
+
+    if (session.chunks.length > 0 && session.nextOffset !== data.offset) {
+      const priorChunks = session.chunks.splice(0)
+      const priorStart = session.startOffset
+      session.startOffset = data.offset
+      const flushed = await flushBuffered(priorStart, priorChunks)
+      if (!flushed.ok) return flushed
+    }
+
+    if (session.chunks.length === 0) {
+      session.startOffset = data.offset
+    }
+    session.chunks.push(data.data)
+    session.nextOffset = data.offset + chunkBytes
+
+    if (session.chunks.length < remoteBatchLimitFor(batchState)) {
+      return {
+        ok: true,
+        value: {
+          imageId: data.imageId,
+          offset: session.nextOffset,
+          ready: false,
+        },
+      }
+    }
+
+    const batchChunks = session.chunks.splice(0)
+    const batchStart = session.startOffset
+    session.startOffset = session.nextOffset
+    const flushed = await flushBuffered(batchStart, batchChunks)
+    if (!flushed.ok) return flushed
+    session.startOffset = flushed.value.offset
+    session.nextOffset = flushed.value.offset
+    this.armRemoteImageSessionTimer(session, bufferKey)
+    return flushed
+  }
+
   private disposeTransport(): void {
+    this.transportConnectionEpoch += 1
+    this.legacySingleChunkEpoch = undefined
+    this.appendBatchConfirmedEpoch = undefined
+    this.clearAllRemoteImageSessions()
     if (this.remoteReadinessInvalidationTimer) {
       clearTimeout(this.remoteReadinessInvalidationTimer)
       this.remoteReadinessInvalidationTimer = undefined
@@ -1065,31 +1408,251 @@ export class ActiveHostRouter {
 }
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
+const IMAGE_UPLOAD_BUFFER_TTL_MS = 60_000
+const IMAGE_UPLOAD_STEP_TIMEOUT_MS = 35_000
+const IMAGE_UPLOAD_TOTAL_CEILING_MS = 180_000
+const MAX_REMOTE_IMAGE_SESSIONS = 64
+const REMOTE_IMAGE_UPLOAD_PROBE_CHUNKS = 2
+
+interface RemoteImageSession {
+  readonly transport: RemoteClientTransport
+  readonly connectionEpoch: number
+  readonly sessionId: string
+  readonly imageId: string
+  phase: 'uploading' | 'failed' | 'sealed'
+  startOffset: number
+  nextOffset: number
+  readonly chunks: string[]
+  timer?: ReturnType<typeof setTimeout> | undefined
+}
+
+interface RemoteBatchProbeState {
+  singleChunk: boolean
+  batchConfirmed: boolean
+}
+
+function remoteBatchLimitFor(state: RemoteBatchProbeState): number {
+  if (state.singleChunk) return 1
+  return state.batchConfirmed
+    ? REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS
+    : REMOTE_IMAGE_UPLOAD_PROBE_CHUNKS
+}
+
+function parseImageWriteStateReply(
+  res: RpcResult<unknown>,
+  fallbackMessage: string,
+): RpcResult<ImageWriteState> {
+  if (!res.ok) return res
+  const checked = imageWriteStateSchema.safeParse(res.value)
+  return checked.success
+    ? { ok: true, value: checked.data }
+    : { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: fallbackMessage } }
+}
+
+function decodedBase64ByteLength(base64: string): number {
+  const len = base64.length
+  if (len === 0) return 0
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((len * 3) / 4) - padding)
+}
+
+async function flushSingleImageChunksSequentially(
+  transport: RemoteClientTransport,
+  sessionId: string,
+  imageId: string,
+  startOffset: number,
+  chunks: readonly string[],
+  stepTimeoutMs: number | (() => number),
+): Promise<RpcResult<ImageWriteState>> {
+  let cursor = startOffset
+  let lastState: ImageWriteState | undefined
+  const step = async (index: number): Promise<RpcResult<ImageWriteState>> => {
+    if (index >= chunks.length) {
+      return lastState
+        ? { ok: true, value: lastState }
+        : {
+            ok: false,
+            error: { code: 'VALIDATION', message: 'Empty image upload batch.' },
+          }
+    }
+    const timeoutMs = typeof stepTimeoutMs === 'function' ? stepTimeoutMs() : stepTimeoutMs
+    if (timeoutMs <= 0) {
+      return {
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
+      }
+    }
+    const chunk = chunks[index]!
+    const res = await transport.call(
+      'conversation.image.write.request',
+      { input: { type: 'append', sessionId, imageId, offset: cursor, data: chunk } },
+      timeoutMs,
+    )
+    const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
+    if (!checked.ok) return checked
+    const stepBytes = decodedBase64ByteLength(chunk)
+    if (checked.value.offset !== cursor + stepBytes || checked.value.ready) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
+      }
+    }
+    cursor = checked.value.offset
+    lastState = checked.value
+    return step(index + 1)
+  }
+  return step(0)
+}
+
+async function flushImageChunks(
+  transport: RemoteClientTransport,
+  sessionId: string,
+  imageId: string,
+  startOffset: number,
+  chunks: readonly string[],
+  batchState: RemoteBatchProbeState,
+  stepTimeoutMs: number | (() => number),
+  onLegacyFallback?: () => void,
+  onBatchConfirmed?: () => void,
+): Promise<RpcResult<ImageWriteState>> {
+  if (chunks.length === 0) {
+    return { ok: false, error: { code: 'VALIDATION', message: 'Empty image upload batch.' } }
+  }
+  if (chunks.length === 1 || batchState.singleChunk) {
+    return flushSingleImageChunksSequentially(
+      transport,
+      sessionId,
+      imageId,
+      startOffset,
+      chunks,
+      stepTimeoutMs,
+    )
+  }
+  const timeoutMs = typeof stepTimeoutMs === 'function' ? stepTimeoutMs() : stepTimeoutMs
+  if (timeoutMs <= 0) {
+    return {
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
+    }
+  }
+  const res = await transport.call(
+    'conversation.image.write.request',
+    { input: { type: 'append_batch', sessionId, imageId, offset: startOffset, chunks } },
+    timeoutMs,
+  )
+  if (!res.ok && res.error.code === 'VALIDATION') {
+    batchState.singleChunk = true
+    onLegacyFallback?.()
+    return flushSingleImageChunksSequentially(
+      transport,
+      sessionId,
+      imageId,
+      startOffset,
+      chunks,
+      stepTimeoutMs,
+    )
+  }
+  const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
+  if (!checked.ok) return checked
+  const expectedBytes = chunks.reduce((sum, chunk) => sum + decodedBase64ByteLength(chunk), 0)
+  if (checked.value.offset !== startOffset + expectedBytes || checked.value.ready) {
+    return {
+      ok: false,
+      error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
+    }
+  }
+  batchState.batchConfirmed = true
+  onBatchConfirmed?.()
+  return checked
+}
 
 async function uploadSingleLocalImage(
   transport: RemoteClientTransport,
   sessionId: string,
   filePath: string,
+  batchState: RemoteBatchProbeState,
+  isEpochAlive: () => boolean,
+  onLegacyFallback: () => void,
+  onBatchConfirmed: () => void,
+  onSealedImage: (imageId: string) => void,
 ): Promise<RpcResult<ConversationImage>> {
   const ext = extname(filePath).toLowerCase()
   if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
     return { ok: false, error: { code: 'VALIDATION', message: 'Use a PNG, JPEG, or WebP image.' } }
   }
+  const deadlineAt = performance.now() + IMAGE_UPLOAD_TOTAL_CEILING_MS
+  const nextStepTimeout = (): number =>
+    Math.min(IMAGE_UPLOAD_STEP_TIMEOUT_MS, Math.ceil(deadlineAt - performance.now()))
+  let timedOut = false
   let handle: Awaited<ReturnType<typeof open>> | undefined
+  let activeFileOp: Promise<unknown> | undefined
   let imageId: string | undefined
+
+  const raceFileOp = async <T>(op: Promise<T>): Promise<RpcResult<T>> => {
+    const remaining = nextStepTimeout()
+    if (timedOut || remaining <= 0) {
+      timedOut = true
+      void op.catch(() => undefined)
+      return {
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    activeFileOp = op.catch(() => undefined)
+    try {
+      const winner = await Promise.race([
+        op.then((value) => ({ timedOut: false as const, value })),
+        new Promise<{ timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), remaining)
+          timer.unref()
+        }),
+      ])
+      if (winner.timedOut) {
+        timedOut = true
+        void op.catch(() => undefined)
+        return {
+          ok: false,
+          error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
+        }
+      }
+      activeFileOp = undefined
+      return { ok: true, value: winner.value }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   const releaseIfStarted = async (): Promise<void> => {
     if (!imageId) return
     const id = imageId
     imageId = undefined
+    if (!isEpochAlive()) return
     await transport
-      .call('conversation.image.write.request', {
-        input: { type: 'release', sessionId, imageId: id },
-      })
+      .call(
+        'conversation.image.write.request',
+        { input: { type: 'release', sessionId, imageId: id } },
+        IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+      )
       .catch(() => undefined)
   }
   try {
-    handle = await open(filePath, 'r')
-    const stat = await handle.stat()
+    const openPromise = open(filePath, 'r')
+    void openPromise.then(
+      (opened) => {
+        if (timedOut) {
+          void opened.close().catch(() => undefined)
+        }
+        return undefined
+      },
+      () => undefined,
+    )
+    const opened = await raceFileOp(openPromise)
+    if (!opened.ok) return opened
+    handle = opened.value
+    const statRes = await raceFileOp(handle.stat())
+    if (!statRes.ok) return statRes
+    const stat = statRes.value
     if (!stat.isFile() || stat.size <= 0) {
       return {
         ok: false,
@@ -1105,83 +1668,172 @@ async function uploadSingleLocalImage(
         },
       }
     }
-    const beginRes = await transport.call('conversation.image.write.request', {
-      input: {
-        type: 'begin',
-        sessionId,
-        clientImageId: randomUUID(),
-        name: basename(filePath) || 'image.png',
+    const beginTimeout = nextStepTimeout()
+    if (timedOut || beginTimeout <= 0 || !isEpochAlive()) {
+      return {
+        ok: false,
+        error: {
+          code: !isEpochAlive() ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+          message: !isEpochAlive()
+            ? 'Remote host connection changed.'
+            : 'Image upload took too long. Try again.',
+        },
+      }
+    }
+    const beginRes = await transport.call(
+      'conversation.image.write.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId,
+          clientImageId: randomUUID(),
+          name: basename(filePath) || 'image.png',
+        },
       },
-    })
-    if (!beginRes.ok) return beginRes
-    const begun = imageWriteStateSchema.safeParse(beginRes.value)
-    if (!begun.success || begun.data.offset !== 0 || begun.data.ready) {
+      beginTimeout,
+    )
+    const begun = parseImageWriteStateReply(beginRes, 'Couldn’t start adding this image.')
+    if (!begun.ok) return begun
+    if (begun.value.offset !== 0 || begun.value.ready) {
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t start adding this image.' },
       }
     }
-    imageId = begun.data.imageId
+    imageId = begun.value.imageId
     const buf = Buffer.allocUnsafe(Math.min(IMAGE_IO_BYTES, stat.size))
-
-    const sendNextChunk = async (offset: number): Promise<RpcResult<true>> => {
-      if (offset >= stat.size) return { ok: true, value: true }
-      const toRead = Math.min(buf.length, stat.size - offset)
-      const { bytesRead } = await handle!.read(buf, 0, toRead, offset)
+    const readBatchChunks = async (
+      cursor: number,
+      chunks: string[],
+    ): Promise<RpcResult<{ readonly chunks: string[]; readonly nextOffset: number }>> => {
+      const batchLimit = remoteBatchLimitFor(batchState)
+      if (cursor >= stat.size || chunks.length >= batchLimit) {
+        return { ok: true, value: { chunks, nextOffset: cursor } }
+      }
+      if (timedOut || !isEpochAlive()) {
+        return {
+          ok: false,
+          error: {
+            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
+            message: timedOut
+              ? 'Image upload took too long. Try again.'
+              : 'Remote host connection changed.',
+          },
+        }
+      }
+      const toRead = Math.min(buf.length, stat.size - cursor)
+      const readRes = await raceFileOp(handle!.read(buf, 0, toRead, cursor))
+      if (!readRes.ok) return readRes
+      if (timedOut || !isEpochAlive()) {
+        return {
+          ok: false,
+          error: {
+            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
+            message: timedOut
+              ? 'Image upload took too long. Try again.'
+              : 'Remote host connection changed.',
+          },
+        }
+      }
+      const { bytesRead } = readRes.value
       if (bytesRead <= 0) {
         return {
           ok: false,
           error: { code: 'VALIDATION', message: 'Image file changed while uploading.' },
         }
       }
-      const appendRes = await transport.call('conversation.image.write.request', {
-        input: {
-          type: 'append',
-          sessionId,
-          imageId: imageId!,
-          offset,
-          data: buf.subarray(0, bytesRead).toString('base64'),
-        },
-      })
+      chunks.push(buf.subarray(0, bytesRead).toString('base64'))
+      return readBatchChunks(cursor + bytesRead, chunks)
+    }
+
+    const sendNextBatch = async (offset: number): Promise<RpcResult<true>> => {
+      if (offset >= stat.size) return { ok: true, value: true }
+      if (timedOut || !isEpochAlive()) {
+        return {
+          ok: false,
+          error: {
+            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
+            message: timedOut
+              ? 'Image upload took too long. Try again.'
+              : 'Remote host connection changed.',
+          },
+        }
+      }
+      const batchRead = await readBatchChunks(offset, [])
+      if (!batchRead.ok) return batchRead
+      if (timedOut || !isEpochAlive()) {
+        return {
+          ok: false,
+          error: {
+            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
+            message: timedOut
+              ? 'Image upload took too long. Try again.'
+              : 'Remote host connection changed.',
+          },
+        }
+      }
+      const { chunks, nextOffset } = batchRead.value
+      const appendRes = await flushImageChunks(
+        transport,
+        sessionId,
+        imageId!,
+        offset,
+        chunks,
+        batchState,
+        nextStepTimeout,
+        onLegacyFallback,
+        onBatchConfirmed,
+      )
       if (!appendRes.ok) return appendRes
-      const appended = imageWriteStateSchema.safeParse(appendRes.value)
-      if (!appended.success || appended.data.offset !== offset + bytesRead || appended.data.ready) {
+      if (appendRes.value.offset !== nextOffset || appendRes.value.ready) {
         return {
           ok: false,
           error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
         }
       }
-      return sendNextChunk(offset + bytesRead)
+      return sendNextBatch(nextOffset)
     }
 
-    const appendedAll = await sendNextChunk(0)
+    const appendedAll = await sendNextBatch(0)
     if (!appendedAll.ok) {
       await releaseIfStarted()
       return appendedAll
     }
 
-    const sealRes = await transport.call('conversation.image.write.request', {
-      input: { type: 'seal', sessionId, imageId },
-    })
-    if (!sealRes.ok) {
+    const sealTimeout = nextStepTimeout()
+    if (timedOut || sealTimeout <= 0 || !isEpochAlive()) {
       await releaseIfStarted()
-      return sealRes
+      return {
+        ok: false,
+        error: {
+          code: !isEpochAlive() ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+          message: !isEpochAlive()
+            ? 'Remote host connection changed.'
+            : 'Image upload took too long. Try again.',
+        },
+      }
     }
-    const sealed = imageWriteStateSchema.safeParse(sealRes.value)
-    if (
-      !sealed.success ||
-      !sealed.data.ready ||
-      !sealed.data.image ||
-      sealed.data.image.id !== imageId
-    ) {
+    const sealRes = await transport.call(
+      'conversation.image.write.request',
+      { input: { type: 'seal', sessionId, imageId } },
+      sealTimeout,
+    )
+    const sealed = parseImageWriteStateReply(sealRes, 'Couldn’t attach this image.')
+    if (!sealed.ok) {
+      await releaseIfStarted()
+      return sealed
+    }
+    if (!sealed.value.ready || !sealed.value.image || sealed.value.image.id !== imageId) {
       await releaseIfStarted()
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t attach this image.' },
       }
     }
+    const sealedImage = sealed.value.image
     imageId = undefined
-    return { ok: true, value: sealed.data.image }
+    onSealedImage(sealedImage.id)
+    return { ok: true, value: sealedImage }
   } catch (error) {
     await releaseIfStarted()
     return {
@@ -1192,7 +1844,14 @@ async function uploadSingleLocalImage(
       },
     }
   } finally {
-    await handle?.close().catch(() => undefined)
+    if (handle) {
+      const closeHandle = () => handle!.close().catch(() => undefined)
+      if (activeFileOp) {
+        void activeFileOp.then(closeHandle, closeHandle)
+      } else {
+        await closeHandle()
+      }
+    }
   }
 }
 
@@ -1200,6 +1859,12 @@ async function uploadLocalImageFiles(
   transport: RemoteClientTransport,
   sessionId: string,
   filePaths: readonly string[],
+  batchState: RemoteBatchProbeState,
+  isEpochAlive: () => boolean,
+  onLegacyFallback: () => void,
+  onBatchConfirmed: () => void,
+  onSealedImage: (imageId: string) => void,
+  onReleasedImage: (imageId: string) => void,
 ): Promise<RpcResult<ConversationImage[]>> {
   if (filePaths.length === 0) return { ok: true, value: [] }
   if (filePaths.length > REMOTE_HOST_MAX_UPLOAD_IMAGES) {
@@ -1214,17 +1879,33 @@ async function uploadLocalImageFiles(
   const uploaded: ConversationImage[] = []
   const runAt = async (index: number): Promise<RpcResult<ConversationImage[]>> => {
     if (index >= filePaths.length) return { ok: true, value: uploaded }
-    const res = await uploadSingleLocalImage(transport, sessionId, filePaths[index]!)
+    const res = await uploadSingleLocalImage(
+      transport,
+      sessionId,
+      filePaths[index]!,
+      batchState,
+      isEpochAlive,
+      onLegacyFallback,
+      onBatchConfirmed,
+      onSealedImage,
+    )
     if (!res.ok) {
-      await Promise.all(
-        uploaded.map((img) =>
-          transport
-            .call('conversation.image.write.request', {
-              input: { type: 'release', sessionId, imageId: img.id },
-            })
-            .catch(() => undefined),
-        ),
-      )
+      if (isEpochAlive()) {
+        await Promise.all(
+          uploaded.map(async (img) => {
+            const rel = await transport
+              .call(
+                'conversation.image.write.request',
+                { input: { type: 'release', sessionId, imageId: img.id } },
+                IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+              )
+              .catch(() => undefined)
+            if (rel?.ok || !isEpochAlive()) {
+              onReleasedImage(img.id)
+            }
+          }),
+        )
+      }
       return res
     }
     uploaded.push(res.value)

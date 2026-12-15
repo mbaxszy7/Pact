@@ -7,12 +7,18 @@ import type {
   TerminalSummary,
 } from '@pact/contracts'
 
+import type {
+  ConversationViewProps,
+  SpecialistInteractionHandlers,
+} from '../conversation/ConversationView'
+import type { SpecialistSelectionOptions } from '../conversation/SpecialistDetailPanel'
+import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWorkspaceChanges'
 import type { WorktreeDeliveryController } from '../project-file/WorktreeDeliveryModals'
 import type { ActiveWorkspaceDiffTarget, WorkspaceViewProps } from './WorkspaceView'
 
 import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
-import { ConversationView, type ConversationViewProps } from '../conversation/ConversationView'
+import { ConversationView } from '../conversation/ConversationView'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { RemoteComposerConnectionNotice } from './RemoteWorkspaceBanner'
 import { SessionCreationView } from './SessionCreationView'
@@ -31,6 +37,8 @@ function WorkspaceContent({
   terminalMaximized,
   onRegisterShowCurrentPlan,
   onRegisterCanAttachTerminal,
+  onRegisterSpecialistInteractions,
+  sharedRenderWorkspaceChanges,
   projectTerminals,
   onFocusTerminal,
   onRequestRestoreCheckpoint,
@@ -52,6 +60,10 @@ function WorkspaceContent({
   terminalMaximized: boolean
   onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
   onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
+  onRegisterSpecialistInteractions?:
+    | ((handlers: SpecialistInteractionHandlers | undefined) => void)
+    | undefined
+  sharedRenderWorkspaceChanges?: RenderWorkspaceChangesFn | undefined
   projectTerminals?: readonly TerminalSummary[] | undefined
   onFocusTerminal?: ((terminalId: string) => void) | undefined
   onRequestRestoreCheckpoint: (
@@ -72,7 +84,9 @@ function WorkspaceContent({
     restoreFocusRef: React.RefObject<HTMLButtonElement | null>
   }
   selectedSpecialistRunId?: string | undefined
-  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  onSelectSpecialistRun?:
+    | ((runId: string, options?: SpecialistSelectionOptions) => void)
+    | undefined
   selectedLinkedActionId?: string | undefined
   onInspectLinkedWorktree?: ((action: SessionControlActionSummary) => void) | undefined
   worktreeDelivery?: WorktreeDeliveryController | undefined
@@ -146,6 +160,8 @@ function WorkspaceContent({
                 showPlanHeaderButton={false}
                 onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
                 onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
+                onRegisterSpecialistInteractions={onRegisterSpecialistInteractions}
+                sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
                 onPlanAvailable={planPane.onAvailable}
                 onOpenPlan={planPane.onOpen}
                 onClosePlan={planPane.onClose}

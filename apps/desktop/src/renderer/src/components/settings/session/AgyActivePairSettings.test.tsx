@@ -756,7 +756,10 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
       .fn<(input: { kind: string; roleId?: string | undefined }) => Promise<boolean>>()
       .mockResolvedValue(true)
 
-    const { container } = render(
+    const renderPanels = (props?: {
+      readonly isGitProject?: boolean | undefined
+      readonly liveLeadPermissionMode?: 'ask' | 'auto' | 'full' | undefined
+    }) => (
       <>
         <SessionHeader
           session={session}
@@ -777,6 +780,8 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
           runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
           loading={false}
           saving={false}
+          isGitProject={props?.isGitProject}
+          liveLeadPermissionMode={props?.liveLeadPermissionMode}
           onClose={vi.fn<() => void>()}
           onRetry={vi.fn<() => void>()}
           onSave={vi.fn<() => void>()}
@@ -796,24 +801,21 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
           onRetry={vi.fn<() => void>()}
           onOpenProjectFile={vi.fn<() => void>()}
         />
-      </>,
+      </>
+    )
+
+    const { container, rerender } = render(
+      renderPanels({ isGitProject: true, liveLeadPermissionMode: 'ask' }),
     )
 
     // SessionHeader stays clean — zero policy badges.
     expect(container.querySelector('[data-session-policy-pill]')).toBeNull()
 
-    // SessionSettingsPanel exposes all 3 active approvals with Reset buttons.
+    // SessionSettingsPanel omits obsolete read-only consultation approvals and exposes limit + per-role write grants under 'ask'.
     const approvalsRegion = screen.getByRole('region', { name: 'Active session approvals' })
-    expect(within(approvalsRegion).getByText('Read-only consultations')).toBeTruthy()
+    expect(within(approvalsRegion).queryByText('Read-only consultations')).toBeNull()
     expect(within(approvalsRegion).getByText('Per-message delegation limit')).toBeTruthy()
     expect(within(approvalsRegion).getByText('@frontend file edits')).toBeTruthy()
-
-    fireEvent.click(
-      within(approvalsRegion).getByRole('button', {
-        name: 'Reset read-only consultation auto-approval',
-      }),
-    )
-    await waitFor(() => expect(onRevoke).toHaveBeenCalledWith({ kind: 'read_only_auto_approve' }))
 
     fireEvent.click(
       within(approvalsRegion).getByRole('button', {
@@ -835,6 +837,27 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
         roleId: frontendRoleId,
       }),
     )
+
+    // Under 'full' (or 'auto' on a Git project), per-role write grants are redundant and hidden while delegation limit stays visible.
+    rerender(renderPanels({ isGitProject: true, liveLeadPermissionMode: 'full' }))
+    const fullRegion = screen.getByRole('region', { name: 'Active session approvals' })
+    expect(within(fullRegion).getByText('Per-message delegation limit')).toBeTruthy()
+    expect(within(fullRegion).queryByText('@frontend file edits')).toBeNull()
+
+    rerender(renderPanels({ isGitProject: true, liveLeadPermissionMode: 'auto' }))
+    expect(
+      within(screen.getByRole('region', { name: 'Active session approvals' })).queryByText(
+        '@frontend file edits',
+      ),
+    ).toBeNull()
+
+    // Under 'auto' on a non-Git directory, per-role write grants still govern writes and remain visible.
+    rerender(renderPanels({ isGitProject: false, liveLeadPermissionMode: 'auto' }))
+    expect(
+      within(screen.getByRole('region', { name: 'Active session approvals' })).getByText(
+        '@frontend file edits',
+      ),
+    ).toBeTruthy()
 
     // CurrentPlanPanel renders pure status without CLI vendor prefix and zero approval footer.
     const planRegion = screen.getByRole('region', { name: 'Current plan' })

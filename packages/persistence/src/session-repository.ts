@@ -6,6 +6,8 @@ import type {
   DefaultSessionSettings,
   ListSessionsToolInput,
   ListSessionsToolResult,
+  ReadParentSessionToolInput,
+  ReadParentSessionToolResult,
   ReadSessionToolInput,
   ReadSessionToolResult,
   SessionRole,
@@ -96,6 +98,7 @@ import {
   syncWorktreeSearchDocTx,
 } from './search-index-mutations.js'
 import {
+  queryParentSessionIncrementalRead,
   querySessionControlList,
   querySessionControlRead,
   supersedePendingLeadHandoffProposalsTx,
@@ -1826,6 +1829,12 @@ export class SessionRepository {
 
   readForSessionControl(input: ReadSessionToolInput): ReadSessionToolResult | undefined {
     return querySessionControlRead(this.database, input)
+  }
+
+  readParentForSideChat(
+    input: ReadParentSessionToolInput & { readonly sideChatSessionId: string },
+  ): ReadParentSessionToolResult | undefined {
+    return queryParentSessionIncrementalRead(this.database, input)
   }
 
   countAllChildSideChats(sessionId: string): number {

@@ -929,11 +929,57 @@ function canShareAssistantTurnGroup(
   return ownerRoleId === candidateRoleId && ownerAgentId === candidateAgentId
 }
 
+export function canStopSpecialistIndividually(run: AgentRun | undefined): boolean {
+  return Boolean(
+    run &&
+    ['starting', 'running', 'recovering'].includes(run.status) &&
+    run.controlDisposition !== 'abandoned' &&
+    run.fanoutBatchId &&
+    run.turnWriteAccess === 'read_only',
+  )
+}
+
+export function resolveActiveConversationRun(
+  snapshot: import('./conversation-window').ConversationViewProjection | undefined,
+  latestRun: AgentRun | undefined,
+): AgentRun | undefined {
+  const newestActiveSnapshotRun = [...(snapshot?.runs ?? [])]
+    .toReversed()
+    .find(
+      (run) =>
+        run.controlDisposition !== 'abandoned' &&
+        ['starting', 'running', 'recovering'].includes(run.status),
+    )
+  const candidate = newestActiveSnapshotRun ?? latestRun
+  if (
+    !candidate ||
+    candidate.controlDisposition === 'abandoned' ||
+    !['starting', 'running', 'recovering'].includes(candidate.status)
+  ) {
+    return undefined
+  }
+  const roleId = candidate.roleId ?? LEAD_ROLE_ID
+  if (
+    candidate.rolePersistence !== 'ephemeral_cold' &&
+    (snapshot?.nativeContexts ?? []).some(
+      (context) =>
+        context.agentId === candidate.agentId &&
+        (context.roleId ?? LEAD_ROLE_ID) === roleId &&
+        context.continuationState &&
+        !['responding', 'waiting_user'].includes(context.continuationState),
+    )
+  ) {
+    return undefined
+  }
+  return candidate
+}
+
 export interface TranscriptTurnFooterPlacement {
   readonly turnKey?: string | undefined
   readonly suppressInlineActions: boolean
   readonly footerMessage?: import('@pact/contracts').ConversationMessage | undefined
   readonly hasBottomHoverActions: boolean
+  readonly suppressLeadHeader?: boolean | undefined
 }
 
 export function buildTurnFooterPlacements(
@@ -948,6 +994,7 @@ export function buildTurnFooterPlacements(
   let groupStart = -1
   let ownerIndex = -1
   let ownerMessage: import('@pact/contracts').ConversationMessage | undefined
+  let seenLeadAgentInTurn: RuntimeAgentId | undefined
 
   const flushGroup = (groupEnd: number): void => {
     if (groupStart < 0 || groupEnd < groupStart) return
@@ -958,13 +1005,16 @@ export function buildTurnFooterPlacements(
       return
     }
     if (groupStart === groupEnd) {
+      const suppressLeadHeader = placements[groupStart]?.suppressLeadHeader ? true : undefined
       placements[groupStart] = {
         suppressInlineActions: false,
         hasBottomHoverActions: true,
+        ...(suppressLeadHeader ? { suppressLeadHeader: true } : {}),
       }
     } else {
       const turnKey = rows[groupStart]!.key
       for (let index = groupStart; index <= groupEnd; index += 1) {
+        const suppressLeadHeader = placements[index]?.suppressLeadHeader ? true : undefined
         if (index === groupEnd) {
           placements[index] =
             index === ownerIndex
@@ -972,18 +1022,21 @@ export function buildTurnFooterPlacements(
                   turnKey,
                   suppressInlineActions: false,
                   hasBottomHoverActions: true,
+                  ...(suppressLeadHeader ? { suppressLeadHeader: true } : {}),
                 }
               : {
                   turnKey,
                   suppressInlineActions: false,
                   footerMessage: ownerMessage,
                   hasBottomHoverActions: true,
+                  ...(suppressLeadHeader ? { suppressLeadHeader: true } : {}),
                 }
         } else {
           placements[index] = {
             turnKey,
             suppressInlineActions: isSubstantiveAssistantRow(rows[index]!, runsById),
             hasBottomHoverActions: false,
+            ...(suppressLeadHeader ? { suppressLeadHeader: true } : {}),
           }
         }
       }
@@ -998,6 +1051,7 @@ export function buildTurnFooterPlacements(
     const { message } = row
     if (message?.role === 'user') {
       flushGroup(index - 1)
+      seenLeadAgentInTurn = undefined
       placements[index] = {
         suppressInlineActions: false,
         hasBottomHoverActions: !message.workflowHandoff,
@@ -1006,6 +1060,7 @@ export function buildTurnFooterPlacements(
     }
     if (message?.role === 'system') {
       flushGroup(index - 1)
+      seenLeadAgentInTurn = undefined
       placements[index] = {
         suppressInlineActions: false,
         hasBottomHoverActions: false,
@@ -1014,11 +1069,36 @@ export function buildTurnFooterPlacements(
     }
     if (message && isConversationBackgroundReport(message)) {
       flushGroup(index - 1)
+      seenLeadAgentInTurn = undefined
       placements[index] = {
         suppressInlineActions: false,
         hasBottomHoverActions: true,
       }
       continue
+    }
+
+    // Track repeated same-agent Lead headers across the turn (including Lead placeholder rows).
+    if (
+      !row.fanout &&
+      !row.preStartDelegation &&
+      !row.postSteerTailRun &&
+      !row.key.startsWith('changes:')
+    ) {
+      const rowRun = message?.runId ? runsById.get(message.runId) : row.run
+      const rowRoleId = message?.roleId ?? rowRun?.roleId ?? LEAD_ROLE_ID
+      const rowAgentId = message?.agentId ?? rowRun?.agentId
+      const isCleanBrief =
+        message?.contextMode === 'clean_brief' || rowRun?.contextMode === 'clean_brief'
+      if (rowRoleId === LEAD_ROLE_ID && rowAgentId && !isCleanBrief) {
+        if (seenLeadAgentInTurn === rowAgentId) {
+          placements[index] = {
+            ...placements[index]!,
+            suppressLeadHeader: true,
+          }
+        } else {
+          seenLeadAgentInTurn = rowAgentId
+        }
+      }
     }
 
     if (isSubstantiveAssistantRow(row, runsById)) {
@@ -1047,6 +1127,36 @@ export function buildTurnFooterPlacements(
   return placements
 }
 
+export function formatElapsedDuration(
+  createdAt: string,
+  updatedAt: string,
+  t: I18nRuntime['t'],
+): string | undefined {
+  const start = Date.parse(createdAt)
+  const end = Date.parse(updatedAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return undefined
+  const seconds = Math.max(1, Math.round((end - start) / 1000))
+  if (seconds < 60) return t('conversation.duration.seconds', { seconds })
+  const minutes = Math.floor(seconds / 60)
+  const remaining = seconds % 60
+  return remaining > 0
+    ? t('conversation.duration.minutes_seconds', { minutes, seconds: remaining })
+    : t('conversation.duration.minutes', { minutes })
+}
+
+function isDelegationClusterRow(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow | undefined,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  if (!row) return false
+  return Boolean(
+    row.fanout ||
+    row.preStartDelegation ||
+    row.postSteerTailRun ||
+    isDelegatedSpecialistRow(row, runsById),
+  )
+}
+
 export function transcriptRowSpacing(
   row: import('./EditorialMessageItem').ConversationTranscriptRow,
   nextRow: import('./EditorialMessageItem').ConversationTranscriptRow | undefined,
@@ -1066,12 +1176,12 @@ export function transcriptRowSpacing(
   // Clear round boundary: generous breathing room before the next user turn.
   if (nextIsUser) {
     if (isUser) return 'pb-5'
-    return hasHoverSlot ? 'pb-9' : 'pb-11'
+    return hasHoverSlot ? 'pb-8' : 'pb-9'
   }
 
   // User prompt coupled cleanly to the first assistant response of the same round.
   if (isUser) {
-    return row.message?.workflowHandoff ? 'pb-3' : 'pb-2'
+    return row.message?.workflowHandoff ? 'pb-4' : 'pb-5'
   }
 
   // System dividers keep neutral editorial rhythm.
@@ -1079,21 +1189,24 @@ export function transcriptRowSpacing(
     return 'pb-4'
   }
 
-  // Same-turn cluster (Lead ↔ delegated Role rows ↔ fanout / pre-start / file changes).
-  if (row.fanout || row.preStartDelegation || row.postSteerTailRun) {
-    return hasHoverSlot ? 'pb-3' : 'pb-2.5'
-  }
+  const currentIsDelegationBlock = isDelegationClusterRow(row, runsById)
+  const nextIsDelegationBlock = isDelegationClusterRow(nextRow, runsById)
 
-  const isSpecialist = isDelegatedSpecialistRow(row, runsById)
-  const nextIsSpecialist = isDelegatedSpecialistRow(nextRow, runsById)
-  if (isSpecialist && nextIsSpecialist) {
+  // Peer specialist/fanout cards remain tightly grouped.
+  if (currentIsDelegationBlock && nextIsDelegationBlock) {
     return 'pb-2'
   }
-  if (isSpecialist) {
-    return hasHoverSlot ? 'pb-3' : 'pb-2.5'
+
+  // Delegation handback separates role execution from Lead's next phase.
+  if (currentIsDelegationBlock && !nextIsDelegationBlock) {
+    return 'pb-6'
   }
-  if (hasHoverSlot) {
+
+  // Lead dispatch triggers sit compactly above the delegated Role row.
+  if (!currentIsDelegationBlock && nextIsDelegationBlock) {
     return 'pb-3'
   }
-  return 'pb-2.5'
+
+  // Same-speaker Lead segments.
+  return hasHoverSlot ? 'pb-3.5' : 'pb-3'
 }

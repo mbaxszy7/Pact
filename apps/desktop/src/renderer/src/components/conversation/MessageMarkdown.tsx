@@ -619,13 +619,13 @@ function createMarkdownComponents(
       <h3 className="mb-1 mt-3 text-body font-semibold leading-[1.42]">{children}</h3>
     ),
     p: ({ children }) => (
-      <p className="my-2 leading-[1.64] text-pretty first:mt-0 last:mb-0 dark:leading-[1.68]">
+      <p className="my-[11px] leading-[1.66] text-pretty first:mt-0 last:mb-0 dark:leading-[1.7]">
         {children}
       </p>
     ),
-    ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
+    ul: ({ children }) => <ul className="my-[11px] list-disc space-y-[7px] pl-5">{children}</ul>,
     ol: ({ children, start }) => (
-      <ol start={start} className="my-2 list-decimal space-y-1 pl-5">
+      <ol start={start} className="my-[11px] list-decimal space-y-[7px] pl-5">
         {children}
       </ol>
     ),
@@ -659,7 +659,7 @@ function createMarkdownComponents(
     },
     code: ({ className, children }) => (
       <code
-        className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[1px] font-mono text-[0.88em] text-code-foreground ring-1 ring-inset ring-code-border ${className ?? ''}`.trim()}
+        className={`box-decoration-clone rounded-[5px] bg-code-surface px-[5px] py-[0.5px] font-mono text-[0.87em] text-code-foreground ring-1 ring-inset ring-code-border/50 ${className ?? ''}`.trim()}
       >
         {children}
       </code>
