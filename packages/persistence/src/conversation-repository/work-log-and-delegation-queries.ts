@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'dri
 
 import {
   buildBoundedFanoutBatchProjection,
+  CONVERSATION_PAGE_ITEMS,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
   MAX_PAGE_FANOUT_BATCHES,
@@ -9,6 +10,7 @@ import {
   normalizeDelegationOutcomeKind,
   USER_SKIPPED_QUEUED_REASON,
   writeApprovalGrantSchema,
+  type ConversationPage,
   type ConversationSnapshot,
   type FanoutBatchProjection,
   type RoleDelegationSummary,
@@ -778,4 +780,135 @@ export function projectFanoutBatchesForIds(
     if (item) projected.push(item)
   }
   return projected
+}
+
+/**
+ * Hydrates missing sibling summaries of active fan-out batches (and page-resident batches)
+ * into `page.pageDelegations` under `CONVERSATION_PAGE_ITEMS` + `fitsPage(page)` bounds so
+ * Remote Wire v1 (`fanoutBatches` stripped, `header.delegations` capped at 4) still observes
+ * full multi-member batches on `latest` and `around` reads without leaking header batches into
+ * older history pages. Prioritizes active-batch siblings inside the 25-item cap when older
+ * settled delegations fill `page.pageDelegations`.
+ */
+export function attachFittedActiveBatchPageDelegations(
+  database: PactDrizzleDatabase,
+  sessionId: string,
+  page: Extract<ConversationPage, { scope: 'messages' }>,
+  options: {
+    readonly activeFanoutBatchId?: string | undefined
+    readonly isOlderHistoryPage?: boolean | undefined
+    readonly timelineBatchIds?: readonly string[] | undefined
+    readonly headerDelegationIds: ReadonlySet<string>
+    readonly admittedPageDelegationIds: Set<string>
+    readonly fitsPage: (candidate: ConversationPage) => boolean
+  },
+): void {
+  const emittedPreStartIds = new Set(
+    (page.terminalPreStartDelegations ?? []).map((entry) => entry.id),
+  )
+  const priorityActiveBatchIds = options.isOlderHistoryPage
+    ? []
+    : [
+        ...new Set([
+          ...(options.activeFanoutBatchId ? [options.activeFanoutBatchId] : []),
+          ...(page.header.delegations ?? []).flatMap((entry) =>
+            entry.fanoutBatchId ? [entry.fanoutBatchId] : [],
+          ),
+          ...page.runs.flatMap((run) =>
+            run.fanoutBatchId && ACTIVE_RUN_STATUSES.has(run.status) ? [run.fanoutBatchId] : [],
+          ),
+        ]),
+      ].slice(0, MAX_PAGE_FANOUT_BATCHES)
+  const prioritySet = new Set(priorityActiveBatchIds)
+  const secondaryBatchIds = [
+    ...new Set((options.timelineBatchIds ?? []).filter((id) => !prioritySet.has(id))),
+  ].slice(0, Math.max(0, MAX_PAGE_FANOUT_BATCHES - priorityActiveBatchIds.length))
+  if (priorityActiveBatchIds.length === 0 && secondaryBatchIds.length === 0) return
+
+  const fetchMissingSiblingIds = (batchIds: readonly string[]): string[] => {
+    if (batchIds.length === 0) return []
+    return database
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.sessionId, sessionId),
+          inArray(roleDelegations.fanoutBatchId, batchIds),
+        ),
+      )
+      .orderBy(
+        asc(roleDelegations.turnSequenceOrdinal),
+        asc(roleDelegations.createdAt),
+        asc(roleDelegations.id),
+      )
+      .limit(MAX_PAGE_FANOUT_BATCHES * MAX_READ_ONLY_DELEGATIONS_PER_TURN)
+      .all()
+      .map((row) => row.id)
+      .filter(
+        (id) =>
+          !options.headerDelegationIds.has(id) &&
+          !options.admittedPageDelegationIds.has(id) &&
+          !emittedPreStartIds.has(id),
+      )
+  }
+
+  const prioritySiblingIds = fetchMissingSiblingIds(priorityActiveBatchIds)
+  if (prioritySiblingIds.length > 0) {
+    const prioritySummaries = readDelegationSummariesByIds(database, sessionId, prioritySiblingIds)
+    for (const id of prioritySiblingIds) {
+      const summary = prioritySummaries.get(id)
+      if (!summary) continue
+      const prior = page.pageDelegations ? [...page.pageDelegations] : undefined
+      if ((page.pageDelegations?.length ?? 0) < CONVERSATION_PAGE_ITEMS) {
+        page.pageDelegations = [...(prior ?? []), summary]
+        if (!options.fitsPage(page)) {
+          if (prior) page.pageDelegations = prior
+          else delete page.pageDelegations
+          break
+        }
+        options.admittedPageDelegationIds.add(id)
+        continue
+      }
+      if (!prior) break
+      let evictIndex = -1
+      for (let i = prior.length - 1; i >= 0; i -= 1) {
+        const entry = prior[i]!
+        if (!entry.fanoutBatchId || !prioritySet.has(entry.fanoutBatchId)) {
+          evictIndex = i
+          break
+        }
+      }
+      if (evictIndex < 0) break
+      const evicted = prior[evictIndex]!
+      page.pageDelegations = [
+        ...prior.slice(0, evictIndex),
+        ...prior.slice(evictIndex + 1),
+        summary,
+      ]
+      if (!options.fitsPage(page)) {
+        page.pageDelegations = prior
+        break
+      }
+      options.admittedPageDelegationIds.delete(evicted.id)
+      options.admittedPageDelegationIds.add(id)
+    }
+  }
+
+  if ((page.pageDelegations?.length ?? 0) >= CONVERSATION_PAGE_ITEMS) return
+  const secondarySiblingIds = fetchMissingSiblingIds(secondaryBatchIds)
+  if (secondarySiblingIds.length === 0) return
+  const secondarySummaries = readDelegationSummariesByIds(database, sessionId, secondarySiblingIds)
+  for (const id of secondarySiblingIds) {
+    if ((page.pageDelegations?.length ?? 0) >= CONVERSATION_PAGE_ITEMS) break
+    const summary = secondarySummaries.get(id)
+    if (!summary) continue
+    const prior = page.pageDelegations ? [...page.pageDelegations] : undefined
+    page.pageDelegations = [...(prior ?? []), summary]
+    if (!options.fitsPage(page)) {
+      if (prior) page.pageDelegations = prior
+      else delete page.pageDelegations
+      break
+    }
+    options.admittedPageDelegationIds.add(id)
+  }
 }

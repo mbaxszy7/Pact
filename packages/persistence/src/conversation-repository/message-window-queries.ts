@@ -139,6 +139,7 @@ import {
 import {
   activeDelegationSummaries,
   activeFanoutBatchProjection,
+  attachFittedActiveBatchPageDelegations,
   projectFanoutBatchesForIds,
   projectSessionDelegationPolicy,
   readDelegationSummariesByIds,
@@ -1501,6 +1502,9 @@ export function readPage(
         ),
       )
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
+    const timelineBatchIds = page.runs.flatMap((run) =>
+      run.fanoutBatchId ? [run.fanoutBatchId] : [],
+    )
     for (const liveRow of liveSupplementRuns) {
       if (runIds.has(liveRow.id) || page.runs.length >= CONVERSATION_PAGE_ITEMS) continue
       const summary = toRun(repo, liveRow, workLogSummaries)
@@ -1531,11 +1535,21 @@ export function readPage(
       runIds.add(liveRow.id)
       if (addedDelegationId) admittedPageDelegationIds.add(addedDelegationId)
     }
+    attachFittedActiveBatchPageDelegations(repo.database, input.sessionId, page, {
+      activeFanoutBatchId: activeFanoutBatch?.batchId,
+      isOlderHistoryPage: input.beforeSequence !== undefined || input.beforeDisplay !== undefined,
+      timelineBatchIds,
+      headerDelegationIds,
+      admittedPageDelegationIds,
+      fitsPage,
+    })
     attachFittedSessionControlActions(repo.database, input.sessionId, page, fitsPage)
     const supplementalBatchIds = [
       ...new Set([
         ...page.runs.flatMap((run) => (run.fanoutBatchId ? [run.fanoutBatchId] : [])),
-        ...(page.pageDelegations ?? []).flatMap((d) => (d.fanoutBatchId ? [d.fanoutBatchId] : [])),
+        ...(!page.hasNewer
+          ? (page.pageDelegations ?? []).flatMap((d) => (d.fanoutBatchId ? [d.fanoutBatchId] : []))
+          : []),
       ]),
     ].filter((id) => !admittedFanoutBatchIds.has(id))
     for (const batchId of supplementalBatchIds) {

@@ -13,15 +13,26 @@ import {
   type WheelEvent,
 } from 'react'
 
-import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
+import type {
+  AgentRun,
+  ConversationDisplayOrder,
+  ConversationMessage,
+  FanoutBatchProjection,
+  FanoutMemberProjection,
+  MessageCommentAnchor,
+  RoleDelegationStatus,
+  RoleDelegationSummary,
+} from '@pact/contracts'
 
 import {
+  buildBoundedFanoutBatchProjection,
   compareConversationDisplayOrder,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   conversationMessageOrder,
   isLeadProgressEligible,
   LEAD_ROLE_ID,
+  USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
@@ -52,6 +63,7 @@ export interface UseConversationTranscriptVirtualizerOptions {
   readonly visible: boolean
   readonly loading: boolean
   readonly isSideChat?: boolean | undefined
+  readonly workflowRestartPaused?: boolean | undefined
   readonly snapshot: ConversationViewProjection | undefined
   readonly history: ConversationHistoryControls
   readonly activeRun: AgentRun | undefined
@@ -78,6 +90,7 @@ export function useConversationTranscriptVirtualizer(
     visible,
     loading,
     isSideChat = false,
+    workflowRestartPaused = false,
     snapshot,
     history,
     activeRun,
@@ -294,9 +307,20 @@ export function useConversationTranscriptVirtualizer(
         run.fanoutBatchId,
       )
 
+    const lastAssistantMessageByRunId = new Map<string, ConversationMessage>()
+    for (const message of snapshot?.messages ?? []) {
+      if (message.role === 'assistant' && message.runId) {
+        lastAssistantMessageByRunId.set(message.runId, message)
+      }
+    }
+
     const fanoutGroups = new Map<string, AgentRun[]>()
     const latestRunByDelegation = new Map<string, AgentRun>()
+    const runsByRootUserMessage = new Map<string, AgentRun[]>()
     for (const run of snapshot?.runs ?? []) {
+      const rootRuns = runsByRootUserMessage.get(run.userMessageId) ?? []
+      rootRuns.push(run)
+      runsByRootUserMessage.set(run.userMessageId, rootRuns)
       if ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
       if (run.delegationId) {
         const prior = latestRunByDelegation.get(run.delegationId)
@@ -324,45 +348,375 @@ export function useConversationTranscriptVirtualizer(
     >()
     const groupedRunToBatch = new Map<string, string>()
     const groupedDelegationIds = new Set<string>()
-    const delegationsById = new Map(
-      [...(snapshot?.terminalPreStartDelegations ?? []), ...(snapshot?.delegations ?? [])].map(
-        (item) => [item.id, item] as const,
-      ),
-    )
+    const delegationsById = new Map<string, RoleDelegationSummary>()
+    for (const item of snapshot?.delegations ?? []) {
+      delegationsById.set(item.id, item)
+    }
+    for (const item of snapshot?.terminalPreStartDelegations ?? []) {
+      const existing = delegationsById.get(item.id)
+      if (
+        !existing ||
+        (item.specialistRunId == null &&
+          (item.status === 'failed' || item.status === 'declined' || item.status === 'cancelled') &&
+          (existing.specialistRunId == null || item.updatedAt >= existing.updatedAt))
+      ) {
+        delegationsById.set(item.id, item)
+      }
+    }
 
-    // 1. Delegated read-only batches driven by durable FanoutBatchProjection (shows running +
-    // queued + skipped + settled members in persisted ordinal order even when only a subset has
-    // spawned Runs).
-    for (const batch of snapshot?.fanoutBatches ?? []) {
-      if (batch.members.length < 2) continue
-      const entries: ParallelFanoutEntry[] = batch.members.map((member) => {
-        groupedDelegationIds.add(member.delegationId)
-        const specialistRun =
-          (member.specialistRunId ? runsById.get(member.specialistRunId) : undefined) ??
-          latestRunByDelegation.get(member.delegationId)
-        const validRun =
-          specialistRun && (specialistRun.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-            ? specialistRun
-            : undefined
-        if (validRun) groupedRunToBatch.set(validRun.id, batch.batchId)
-        const canonicalMsg = validRun
-          ? (snapshot?.messages ?? []).findLast(
-              (candidate) => candidate.role === 'assistant' && candidate.runId === validRun.id,
+    const delegationsByBatchId = new Map<string, RoleDelegationSummary[]>()
+    for (const delegation of delegationsById.values()) {
+      if (!delegation.fanoutBatchId) continue
+      const list = delegationsByBatchId.get(delegation.fanoutBatchId) ?? []
+      list.push(delegation)
+      delegationsByBatchId.set(delegation.fanoutBatchId, list)
+    }
+
+    const resolveBoundSpecialistRun = (
+      delegationId: string,
+      explicitRunId: string | null | undefined,
+      status: RoleDelegationSummary['status'],
+      rawDelegation: RoleDelegationSummary | undefined,
+      fromAuthoritativeBatch: boolean,
+    ): AgentRun | undefined => {
+      const explicitRaw = explicitRunId ? runsById.get(explicitRunId) : undefined
+      const explicit =
+        explicitRaw && (explicitRaw.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+          ? explicitRaw
+          : undefined
+      const latest = latestRunByDelegation.get(delegationId)
+      if (
+        status === 'cancelled' ||
+        status === 'declined' ||
+        status === 'failed' ||
+        status === 'completed'
+      ) {
+        return explicit ?? (status === 'completed' ? latest : undefined)
+      }
+      if (latest && ['starting', 'running', 'recovering'].includes(latest.status)) {
+        return latest
+      }
+      if (
+        fromAuthoritativeBatch &&
+        !explicitRunId &&
+        (status === 'queued_on_turn' || status === 'approved')
+      ) {
+        return undefined
+      }
+      if (rawDelegation?.clarification != null) {
+        if (
+          status === 'awaiting_approval' &&
+          rawDelegation.clarification.status === 'pending_user'
+        ) {
+          return explicit ?? latest
+        }
+        return latest &&
+          latest.createdAt > rawDelegation.updatedAt &&
+          latest.id !== rawDelegation.specialistRunId
+          ? latest
+          : undefined
+      }
+      if (!explicitRunId && status === 'approved') {
+        return latest && (!rawDelegation || latest.createdAt >= rawDelegation.updatedAt)
+          ? latest
+          : undefined
+      }
+      if (explicit && latest) {
+        if (
+          latest.createdAt > explicit.createdAt ||
+          (latest.createdAt === explicit.createdAt && latest.id >= explicit.id)
+        ) {
+          return latest
+        }
+        return explicit
+      }
+      return latest ?? explicit
+    }
+
+    // 1. Collect authoritative `FanoutBatchProjection` entries and synthesize Remote Wire v1
+    // fallbacks from merged `delegations` + `terminalPreStartDelegations` + batch `runs` when
+    // `fanoutBatches` is omitted, ensuring >4-member batches never drop active runs or entries.
+    const authoritativeBatches = (snapshot?.fanoutBatches ?? []).filter(
+      (batch) => batch.members.length >= 2,
+    )
+    const authoritativeBatchIds = new Set(authoritativeBatches.map((batch) => batch.batchId))
+    const effectiveFanoutBatches: FanoutBatchProjection[] = [...authoritativeBatches]
+
+    const fallbackBatchIds = new Set<string>(delegationsByBatchId.keys())
+    for (const batchId of authoritativeBatchIds) fallbackBatchIds.delete(batchId)
+    for (const [batchId, batchRuns] of fanoutGroups) {
+      if (
+        !authoritativeBatchIds.has(batchId) &&
+        batchRuns.some((run) => Boolean(run.delegationId))
+      ) {
+        fallbackBatchIds.add(batchId)
+      }
+    }
+
+    const resolveRunMappedDelegationStatus = (run: AgentRun): RoleDelegationStatus => {
+      if (run.status === 'completed') return 'completed'
+      if (run.status === 'failed') return 'failed'
+      if (run.status === 'interrupted') return 'cancelled'
+      return 'running'
+    }
+
+    for (const batchId of fallbackBatchIds) {
+      const summaryDelegations = [...(delegationsByBatchId.get(batchId) ?? [])].toSorted(
+        (left, right) =>
+          left.turnSequenceOrdinal - right.turnSequenceOrdinal ||
+          left.createdAt.localeCompare(right.createdAt) ||
+          left.id.localeCompare(right.id),
+      )
+
+      const firstDelegation = summaryDelegations[0]
+      const batchRuns = fanoutGroups.get(batchId) ?? []
+      const firstDelegatedRun = batchRuns.find((run) => Boolean(run.delegationId))
+      const inferredRootUserId =
+        firstDelegation?.rootUserMessageId ?? firstDelegatedRun?.userMessageId
+      // Bind strictly to explicit parentRunId when present so another same-root Lead turn cannot alias it.
+      const inferredParentLead = firstDelegation
+        ? runsById.get(firstDelegation.parentRunId)
+        : inferredRootUserId
+          ? (runsByRootUserMessage.get(inferredRootUserId) ?? []).find(
+              (run) =>
+                (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && !isSilentClarificationLeadRun(run),
             )
           : undefined
-        const matchingDelegation = delegationsById.get(member.delegationId)
+      const parentRunId = firstDelegation?.parentRunId ?? inferredParentLead?.id
+      const rootUserMessageId = inferredRootUserId
+      if (!parentRunId || !rootUserMessageId) continue
+
+      const parentRun = runsById.get(parentRunId) ?? inferredParentLead
+      // Exclude silent Lead clarification micro-turns on the same delegation chain so sibling
+      // queued checks keep Skip parity with SQLite `isLeadRunSupersededTx`.
+      const hasSubsequentLeadRun = Boolean(
+        parentRun &&
+        (runsByRootUserMessage.get(rootUserMessageId) ?? []).some(
+          (run) =>
+            run.id !== parentRun.id &&
+            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+            !isSilentClarificationLeadRun(run) &&
+            (run.createdAt > parentRun.createdAt ||
+              (run.createdAt === parentRun.createdAt && run.id > parentRun.id)),
+        ),
+      )
+      // Remote Wire v1 omits nativeCallId / resumeClaimedAt, so require settled/not_dispatched
+      // parent effects and no workflow restart pause before advertising canSkip.
+      const parentReadyForSkip =
+        parentRun !== undefined &&
+        parentRun.status === 'completed' &&
+        parentRun.controlDisposition !== 'abandoned' &&
+        (parentRun.nativeEffectsState === 'settled' ||
+          parentRun.nativeEffectsState === 'not_dispatched') &&
+        !workflowRestartPaused &&
+        !hasSubsequentLeadRun
+
+      const seenBatchDelegationIds = new Set<string>()
+      const members: (Omit<FanoutMemberProjection, 'goal'> & {
+        readonly goal?: string | null | undefined
+      })[] = []
+      let maxOrdinal = 0
+
+      for (const delegation of summaryDelegations) {
+        seenBatchDelegationIds.add(delegation.id)
+        if (delegation.turnSequenceOrdinal > maxOrdinal) maxOrdinal = delegation.turnSequenceOrdinal
+        const validRun = resolveBoundSpecialistRun(
+          delegation.id,
+          delegation.specialistRunId,
+          delegation.status,
+          delegation,
+          false,
+        )
+        let status = delegation.status
+        let outcomeKind = delegation.outcomeKind ?? undefined
+        let supersededByRun = false
+        if (validRun) {
+          const runIsActive = ['starting', 'running', 'recovering'].includes(validRun.status)
+          const pendingClarification =
+            delegation.clarification?.status === 'pending_user' ||
+            delegation.clarification?.status === 'pending_lead'
+          const newerPostClarificationRun =
+            validRun.createdAt > delegation.updatedAt && delegation.specialistRunId !== validRun.id
+          const awaitingPostClarificationSlot =
+            delegation.status === 'approved' &&
+            delegation.specialistRunId == null &&
+            !runIsActive &&
+            delegation.clarification?.status === 'answered'
+          const supersedesSummary =
+            runIsActive ||
+            newerPostClarificationRun ||
+            (!pendingClarification &&
+              !awaitingPostClarificationSlot &&
+              (delegation.specialistRunId === validRun.id ||
+                (delegation.specialistRunId == null &&
+                  delegation.clarification?.status !== 'answered') ||
+                validRun.createdAt > delegation.updatedAt ||
+                (delegation.specialistRunId != null && delegation.specialistRunId !== validRun.id)))
+          if (
+            supersedesSummary &&
+            (delegation.status === 'queued_on_turn' ||
+              delegation.status === 'awaiting_approval' ||
+              delegation.status === 'approved' ||
+              delegation.status === 'running')
+          ) {
+            status = resolveRunMappedDelegationStatus(validRun)
+            if (validRun.status === 'failed') outcomeKind ??= 'blocked'
+            supersededByRun = true
+          }
+        }
+        const isTerminal =
+          status === 'cancelled' ||
+          status === 'completed' ||
+          status === 'declined' ||
+          status === 'failed'
+        const rawClarStatus = delegation.clarification?.status
+        const clarificationStatus =
+          (isTerminal || supersededByRun) &&
+          (rawClarStatus === 'pending_lead' || rawClarStatus === 'pending_user')
+            ? undefined
+            : rawClarStatus
+        const skipped =
+          status === 'declined' && delegation.declineReason === USER_SKIPPED_QUEUED_REASON
+        const awaitingSlotAfterAnswer =
+          status === 'approved' && !validRun && delegation.specialistRunId == null
+        const hasHistoricalAttempt =
+          !awaitingSlotAfterAnswer && (validRun !== undefined || delegation.specialistRunId != null)
+        const canSkip =
+          parentReadyForSkip &&
+          delegation.capability === 'read_only' &&
+          delegation.turnWriteAccess === 'read_only' &&
+          (status === 'queued_on_turn' || status === 'approved') &&
+          !hasHistoricalAttempt &&
+          clarificationStatus === undefined &&
+          delegation.resumeLeadRunId == null &&
+          !delegation.resumeFailedAt
+        const activeOrBoundRunId =
+          validRun &&
+          (status !== 'approved' || ['starting', 'running', 'recovering'].includes(validRun.status))
+            ? validRun.id
+            : (delegation.specialistRunId ?? undefined)
+        members.push({
+          delegationId: delegation.id,
+          ordinal: delegation.turnSequenceOrdinal,
+          roleSlug: delegation.targetRoleSlug,
+          agentId: delegation.targetAgentId,
+          status,
+          goal: delegation.goal,
+          canSkip,
+          ...(activeOrBoundRunId ? { specialistRunId: activeOrBoundRunId } : {}),
+          ...(clarificationStatus ? { clarificationStatus } : {}),
+          ...(outcomeKind ? { outcomeKind } : {}),
+          ...(skipped ? { skipped: true } : {}),
+        })
+      }
+
+      const missingRunDelegations = batchRuns
+        .filter((run) => run.delegationId && !seenBatchDelegationIds.has(run.delegationId))
+        .toSorted((left, right) =>
+          left.createdAt === right.createdAt
+            ? left.id.localeCompare(right.id)
+            : left.createdAt.localeCompare(right.createdAt),
+        )
+      let extraIndex = 0
+      for (const run of missingRunDelegations) {
+        if (!run.delegationId || seenBatchDelegationIds.has(run.delegationId)) continue
+        seenBatchDelegationIds.add(run.delegationId)
+        const latest = latestRunByDelegation.get(run.delegationId) ?? run
+        extraIndex += 1
+        members.push({
+          delegationId: run.delegationId,
+          ordinal: maxOrdinal + extraIndex,
+          roleSlug: latest.roleSlug ?? 'advisor',
+          agentId: latest.agentId,
+          status: resolveRunMappedDelegationStatus(latest),
+          specialistRunId: latest.id,
+          canSkip: false,
+          ...(latest.status === 'failed' ? { outcomeKind: 'blocked' as const } : {}),
+        })
+      }
+
+      const projected = buildBoundedFanoutBatchProjection({
+        batchId,
+        parentRunId,
+        rootUserMessageId,
+        members,
+      })
+      if (projected && projected.members.length >= 2) {
+        effectiveFanoutBatches.push(projected)
+      }
+    }
+
+    for (const batch of effectiveFanoutBatches) {
+      const fromAuthoritativeBatch = authoritativeBatchIds.has(batch.batchId)
+      const representedDelegationIds = new Set<string>()
+      const entries: ParallelFanoutEntry[] = batch.members.map((member) => {
+        groupedDelegationIds.add(member.delegationId)
+        representedDelegationIds.add(member.delegationId)
+        const rawDelegation = delegationsById.get(member.delegationId)
+        const validRun = resolveBoundSpecialistRun(
+          member.delegationId,
+          member.specialistRunId,
+          member.status,
+          rawDelegation,
+          fromAuthoritativeBatch,
+        )
+        if (validRun) groupedRunToBatch.set(validRun.id, batch.batchId)
+        const canonicalMsg = validRun ? lastAssistantMessageByRunId.get(validRun.id) : undefined
+        const effectiveDelegation = rawDelegation
+          ? (() => {
+              const {
+                specialistRunId: _dropRun,
+                clarification: _dropClar,
+                outcomeKind: _dropOutcome,
+                declineReason: _dropDecline,
+                ...rest
+              } = rawDelegation
+              const nextRunId = validRun?.id ?? member.specialistRunId
+              const nextClar = (() => {
+                if (!rawDelegation.clarification) return undefined
+                if (member.clarificationStatus === 'answered') {
+                  return rawDelegation.clarification.status === 'answered'
+                    ? rawDelegation.clarification
+                    : { ...rawDelegation.clarification, status: 'answered' as const }
+                }
+                if (rawDelegation.clarification.status === member.clarificationStatus) {
+                  return rawDelegation.clarification
+                }
+                if (
+                  rawDelegation.clarification.status === 'answered' &&
+                  member.status === 'running'
+                ) {
+                  return rawDelegation.clarification
+                }
+                return undefined
+              })()
+              const nextOutcome = member.outcomeKind ?? rawDelegation.outcomeKind
+              const nextDecline = member.skipped
+                ? USER_SKIPPED_QUEUED_REASON
+                : rawDelegation.declineReason
+              return {
+                ...rest,
+                status: member.status,
+                ...(nextRunId ? { specialistRunId: nextRunId } : {}),
+                ...(nextClar ? { clarification: nextClar } : {}),
+                ...(nextOutcome ? { outcomeKind: nextOutcome } : {}),
+                ...(nextDecline ? { declineReason: nextDecline } : {}),
+              }
+            })()
+          : undefined
         return {
           key: member.delegationId,
           run: validRun,
           message: canonicalMsg,
-          delegation: matchingDelegation,
+          delegation: effectiveDelegation,
           member,
         }
       })
-      // Also attach any other non-Lead runs belonging to this batchId (e.g. clarification retries)
-      // so none leak out as stray transcript bubbles.
+      // Attach any clarification/retry runs belonging only to represented delegations in this batch.
       for (const batchRun of fanoutGroups.get(batch.batchId) ?? []) {
-        groupedRunToBatch.set(batchRun.id, batch.batchId)
+        if (batchRun.delegationId && representedDelegationIds.has(batchRun.delegationId)) {
+          groupedRunToBatch.set(batchRun.id, batch.batchId)
+        }
       }
       groupedFanoutBatches.set(batch.batchId, {
         batchId: batch.batchId,
@@ -372,8 +726,7 @@ export function useConversationTranscriptVirtualizer(
       })
     }
 
-    // 2. Direct multi-@role batches (and remote v1 fallback without FanoutBatchProjection) keep
-    // Run-based grouping intact.
+    // 2. Direct multi-@role batches (without RoleDelegation records) keep Run-based grouping intact.
     for (const [batchId, batchRuns] of fanoutGroups) {
       if (groupedFanoutBatches.has(batchId) || batchRuns.length < 2) continue
       const ordered = batchRuns.toSorted((left, right) =>
@@ -383,9 +736,7 @@ export function useConversationTranscriptVirtualizer(
       )
       const entries: ParallelFanoutEntry[] = ordered.map((run) => {
         groupedRunToBatch.set(run.id, batchId)
-        const canonicalMsg = (snapshot?.messages ?? []).findLast(
-          (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
-        )
+        const canonicalMsg = lastAssistantMessageByRunId.get(run.id)
         const matchingDelegation = snapshot?.delegations?.find(
           (candidate) =>
             candidate.specialistRunId === run.id ||
@@ -745,6 +1096,7 @@ export function useConversationTranscriptVirtualizer(
     snapshot?.runs,
     history.window?.runArtifacts,
     isSideChat,
+    workflowRestartPaused,
     runsById,
   ])
 

@@ -1088,6 +1088,14 @@ export function ConversationView({
     void lookupRecovery()
   }, [onNotice, onRequestRestoreCheckpoint, recoveringWorkspace, session.id, t])
 
+  const workflowRestartPaused = Boolean(
+    unfinishedTask &&
+    !unfinishedTask.ending &&
+    unfinishedTask.status !== 'complete' &&
+    unfinishedTask.automation === 'paused' &&
+    unfinishedTask.pauseReason === 'restart',
+  )
+
   const {
     transcriptRef,
     transcriptContentRef,
@@ -1123,6 +1131,7 @@ export function ConversationView({
     visible,
     loading,
     isSideChat,
+    workflowRestartPaused,
     snapshot,
     history,
     activeRun,
