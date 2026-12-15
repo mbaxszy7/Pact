@@ -95,16 +95,17 @@ export const zhHansFoundationCatalog: LocaleCatalog<FoundationCatalog> = {
   'local_telemetry.privacy_summary':
     '仅存本机 · 按需关联完整运行日志 · 结构化元数据不含正文与凭证（截图若含敏感画面可点 × 移除）',
   'local_telemetry.save_only': '仅保存快照',
-  'local_telemetry.save_and_analyze': '保存并用 Antigravity 分析',
+  'local_telemetry.save_and_analyze': '保存并用 {agent} 分析',
   'local_telemetry.saving': '正在保存快照…',
   'local_telemetry.toast.saved': '现场快照已保存（共 {count} 张截图）。',
-  'local_telemetry.toast.analyzing': '快照已保存，Antigravity 正在后台结合仓库与日志分析…',
+  'local_telemetry.toast.analyzing': '快照已保存，{agent} 正在后台结合仓库与日志分析…',
   'local_telemetry.toast.analyzing_hint':
     '关闭此提示不会中断分析；可随时在「设置 → 本地诊断快照」查看进度，完成后会自动提醒。',
-  'local_telemetry.toast.queued': '快照已保存，已加入后台分析队列，前一项完成后将自动开始分析…',
+  'local_telemetry.toast.queued':
+    '快照已保存，已加入 {agent} 后台分析队列，前一项完成后将自动开始分析…',
   'local_telemetry.toast.close_keep_background': '关闭，保持后台分析',
   'local_telemetry.toast.analysis_busy': '快照已保存，当前已有另一项后台分析在运行。',
-  'local_telemetry.toast.analysis_done': 'Antigravity 分析报告已生成（耗时 {seconds} 秒）。',
+  'local_telemetry.toast.analysis_done': '{agent} 分析报告已生成（耗时 {seconds} 秒）。',
   'local_telemetry.toast.analysis_failed': '快照已保存，但后台分析未能完成。',
   'local_telemetry.toast.analysis_timeout': '快照已保存，但后台分析超时。',
   'local_telemetry.toast.open_folder': '打开目录',
@@ -114,16 +115,16 @@ export const zhHansFoundationCatalog: LocaleCatalog<FoundationCatalog> = {
   'local_telemetry.error.quota_exceeded':
     '本次快照大小超出本机配额上限（maxTotalMb），请删减附图或调大配置上限。',
   'local_telemetry.analysis_error.repo_unavailable': '配置的分析代码仓库目录不可用或路径不安全。',
-  'local_telemetry.analysis_error.cli_disabled': 'Antigravity CLI 当前在设置中已禁用。',
+  'local_telemetry.analysis_error.cli_disabled': '{agent} CLI 当前在设置中已禁用。',
   'local_telemetry.analysis_error.cli_not_ready':
-    'Antigravity CLI 当前尚未就绪，请在设置中确认状态后重试。',
-  'local_telemetry.analysis_error.cli_unavailable': 'Antigravity CLI 就绪检查服务暂不可用。',
+    '{agent} CLI 当前尚未就绪，请在设置中确认状态后重试。',
+  'local_telemetry.analysis_error.cli_unavailable': '{agent} CLI 就绪检查服务暂不可用。',
   'local_telemetry.analysis_error.storage_budget_exceeded':
     '写入分析报告将超出 maxTotalMb 存储配额，已为你保留基础现场快照。',
-  'local_telemetry.analysis_error.output_too_large': 'Antigravity 输出超过 512 KiB 报告大小上限。',
-  'local_telemetry.analysis_error.invalid_output': 'Antigravity CLI 返回了无法识别或残缺的响应。',
-  'local_telemetry.analysis_error.spawn_failed': '无法启动 Antigravity CLI。',
-  'local_telemetry.analysis_error.cli_execution_failed': 'Antigravity CLI 执行出错退出。',
+  'local_telemetry.analysis_error.output_too_large': '{agent} 输出超过 512 KiB 报告大小上限。',
+  'local_telemetry.analysis_error.invalid_output': '{agent} CLI 返回了无法识别或残缺的响应。',
+  'local_telemetry.analysis_error.spawn_failed': '无法启动 {agent} CLI。',
+  'local_telemetry.analysis_error.cli_execution_failed': '{agent} CLI 执行出错退出。',
   'local_telemetry.analysis_error.queue_full':
     '后台分析排队已满（最多 8 项），已保留基础现场快照。',
   'local_telemetry.analysis_error.write_failed': '无法将分析文件写入磁盘。',

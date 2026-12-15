@@ -33,7 +33,7 @@ import {
 import { createNativeTranslator } from '@pact/i18n/native'
 
 import { readRecentDiagnosticLogs } from '../diagnostic-log-reader'
-import { LocalTelemetryAnalyzer, type AgyExecutableResolution } from './analyzer'
+import { LocalTelemetryAnalyzer, type LocalTelemetryAnalyzerOptions } from './analyzer'
 import {
   resolveSafeOutputDirectoryAsync,
   toLocalTelemetryStatus,
@@ -88,7 +88,7 @@ export interface LocalTelemetryControllerOptions {
   readonly getSessionState: (
     sessionId: string | null,
   ) => Promise<RpcResult<LocalTelemetrySessionState>>
-  readonly resolveAgyExecutable?: (() => Promise<AgyExecutableResolution>) | undefined
+  readonly resolveAnalysisExecutable?: LocalTelemetryAnalyzerOptions['resolveAnalysisExecutable']
   readonly getTargetWindow: () => CaptureTargetWindow | undefined
   readonly sendToWindow: (window: CaptureTargetWindow, channel: string, payload: unknown) => void
   readonly broadcastToWindows: (channel: string, payload: unknown) => void
@@ -545,7 +545,7 @@ export class LocalTelemetryController {
     this.analyzer =
       options.analyzer ??
       new LocalTelemetryAnalyzer({
-        resolveAgyExecutable: options.resolveAgyExecutable,
+        resolveAnalysisExecutable: options.resolveAnalysisExecutable,
         reserveCommitBytes: (snapshotId, additionalBytes) =>
           this.reserveAnalysisBytes(snapshotId, additionalBytes),
         onEvent: (event: LocalTelemetryAnalysisEvent) => {
@@ -635,16 +635,8 @@ export class LocalTelemetryController {
       const { activeCount, queuedCount } = this.analyzer.getCounts()
 
       return localTelemetryStateSnapshotSchema.parse({
-        enabled: true,
-        analysisEnabled: this.options.config.analysis.enabled,
-        shortcut: this.options.config.shortcut,
+        ...this.getStatus(),
         outputDir: this.options.config.outputDir,
-        ...(this.options.config.analysis.enabled
-          ? {
-              analysisModel: this.options.config.analysis.model,
-              analysisRepoDir: this.options.config.analysis.repoDir,
-            }
-          : {}),
         activeCount,
         queuedCount,
         entries,
@@ -1334,7 +1326,10 @@ export class LocalTelemetryController {
       windowHeight: height,
       analysisEnabled: this.options.config.analysis.enabled,
       ...(this.options.config.analysis.enabled
-        ? { analysisModel: this.options.config.analysis.model }
+        ? {
+            analysisAgent: this.options.config.analysis.agent,
+            analysisModel: this.options.config.analysis.model,
+          }
         : {}),
     })
 

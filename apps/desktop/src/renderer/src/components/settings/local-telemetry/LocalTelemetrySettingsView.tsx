@@ -9,7 +9,11 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import type { LocalTelemetryAnalysisEntry, LocalTelemetryAnalysisErrorCode } from '@pact/contracts'
+import {
+  agentDisplayName,
+  type LocalTelemetryAnalysisEntry,
+  type LocalTelemetryAnalysisErrorCode,
+} from '@pact/contracts'
 
 import type { LocalTelemetryFlow } from '../../local-telemetry/useLocalTelemetry'
 
@@ -79,7 +83,12 @@ export function LocalTelemetrySettingsView({ telemetry }: Props): React.JSX.Elem
     }
     if (entry.status === 'failed' || entry.status === 'timeout') {
       if (entry.errorMessage) return entry.errorMessage
-      if (entry.errorCode) return t(ANALYSIS_ERROR_KEYS[entry.errorCode])
+      if (entry.errorCode)
+        return t(ANALYSIS_ERROR_KEYS[entry.errorCode], {
+          agent: agentDisplayName(
+            stateSnapshot?.analysisAgent ?? telemetry.status?.analysisAgent ?? 'agy',
+          ),
+        })
       return t('local_telemetry.settings.status.failed')
     }
     return t('local_telemetry.settings.meta_saved')

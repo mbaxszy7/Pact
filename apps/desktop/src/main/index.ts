@@ -199,35 +199,35 @@ async function bootstrap(): Promise<void> {
           ok: false,
           error: { code: 'RUNTIME_UNAVAILABLE', message: 'Local telemetry query is unavailable.' },
         }),
-      resolveAgyExecutable: async () => {
+      resolveAnalysisExecutable: async (agentId) => {
         // Always invoke disk-fingerprint-verified scoped readiness (never trust unverified cachedOnly).
         const discovered = await utilityClient.getRuntimePreparation({
-          agentIds: ['agy'],
-          scopeAgents: ['agy'],
+          agentIds: [agentId],
+          scopeAgents: [agentId],
         })
         if (!discovered.ok) {
           return {
             ok: false as const,
             reason: 'unavailable' as const,
-            detail: 'Antigravity CLI readiness service is unavailable.',
+            detail: 'Analysis CLI readiness service is unavailable.',
           }
         }
-        const agy = discovered.value.agents.find((entry) => entry.agentId === 'agy')
-        if (!agy || agy.enabled === false) {
+        const cli = discovered.value.agents.find((entry) => entry.agentId === agentId)
+        if (!cli || cli.enabled === false) {
           return {
             ok: false as const,
             reason: 'disabled' as const,
-            detail: 'Antigravity CLI is disabled in Settings.',
+            detail: 'Analysis CLI is disabled in Settings.',
           }
         }
-        if (agy.state !== 'ready' || agy.stale || !agy.executablePath) {
+        if (cli.state !== 'ready' || cli.stale || !cli.executablePath) {
           return {
             ok: false as const,
             reason: 'not_ready' as const,
-            detail: `Antigravity CLI is not ready (${agy.state}).`,
+            detail: `Analysis CLI is not ready (${cli.state}).`,
           }
         }
-        return { ok: true as const, executablePath: agy.executablePath }
+        return { ok: true as const, executablePath: cli.executablePath }
       },
       getTargetWindow: () => {
         const focused = BrowserWindow.getFocusedWindow()
