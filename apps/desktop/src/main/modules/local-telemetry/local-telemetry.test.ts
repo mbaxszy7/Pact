@@ -55,14 +55,6 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function compileCommandRegexes(rules: readonly unknown[]): RegExp[] {
-  return rules
-    .filter((entry): entry is string => typeof entry === 'string')
-    .map((entry) => /^command\(regex:(.*)\)$/u.exec(entry)?.[1])
-    .filter((pat): pat is string => typeof pat === 'string')
-    .map((pat) => new RegExp(pat))
-}
-
 function makeFakeWinStat(existingFiles: ReadonlySet<string>, existingDirs: ReadonlySet<string>) {
   return (target: string) => {
     if (existingFiles.has(target)) {
@@ -227,13 +219,11 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(args).not.toContain('--mode')
     expect(args).not.toContain('--print-timeout')
 
-    // Verify locked settings JSON enforces default non-turbo mode + deny > allow rules.
+    // Verify locked settings JSON enforces default non-turbo mode + pure built-in read-only deny rules (zero command allowlist).
     const parsedSettings: unknown = JSON.parse(READ_ONLY_AGY_SETTINGS_JSON)
     expect(parsedSettings).toMatchObject({
       agentMode: '',
       toolPermission: 'request-review',
-      allowNonWorkspaceAccess: false,
-      enableTerminalSandbox: true,
     })
     const permissionsObj: unknown =
       parsedSettings && typeof parsedSettings === 'object'
@@ -247,59 +237,24 @@ describe('LocalTelemetryAnalyzer', () => {
       permissionsObj && typeof permissionsObj === 'object'
         ? Reflect.get(permissionsObj, 'deny')
         : undefined
-    const allowList = Array.isArray(rawAllow) ? rawAllow : []
-    const denyList = Array.isArray(rawDeny) ? rawDeny : []
-    const allowRegexes = compileCommandRegexes(allowList)
-    const denyRegexes = compileCommandRegexes(denyList)
-    const isEffectivelyAllowed = (cmd: string): boolean =>
-      !denyRegexes.some((re) => re.test(cmd)) && allowRegexes.some((re) => re.test(cmd))
+    expect(rawAllow).toBeUndefined()
+    expect(rawDeny).toEqual([
+      'write_file(*)',
+      'command(*)',
+      'unsandboxed(*)',
+      'mcp(*)',
+      'read_url(*)',
+      'execute_url(*)',
+    ])
 
-    expect(denyList).toEqual(
-      expect.arrayContaining(['write_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)']),
-    )
-    expect(
-      isEffectivelyAllowed('git grep -n -i "role.*mention\\|mention.*role" apps/desktop'),
-    ).toBe(true)
-    expect(isEffectivelyAllowed("git grep -n -E 'foo|bar' apps/desktop")).toBe(true)
-    expect(isEffectivelyAllowed('git grep -n -C 3 foo apps/desktop')).toBe(true)
-    expect(isEffectivelyAllowed('git status --short')).toBe(true)
-    expect(isEffectivelyAllowed('ls -la /tmp/snap')).toBe(true)
-    expect(isEffectivelyAllowed('git -c safe.directory=* status')).toBe(false)
-    expect(isEffectivelyAllowed('git -c core.editor=sh log')).toBe(false)
-    expect(isEffectivelyAllowed('git -C /other/repo status')).toBe(false)
-    expect(isEffectivelyAllowed('git --git-dir=/tmp/.git log')).toBe(false)
-    expect(isEffectivelyAllowed('git log --output=/tmp/out')).toBe(false)
-    expect(isEffectivelyAllowed('git grep -O/tmp/out foo')).toBe(false)
-    expect(isEffectivelyAllowed('git grep --open-files-in-pager=sh foo')).toBe(false)
-    expect(isEffectivelyAllowed('rg --pre=sh foo')).toBe(false)
-    expect(isEffectivelyAllowed('git grep foo | sh')).toBe(false)
-    expect(isEffectivelyAllowed('git grep foo && rm -rf /')).toBe(false)
-    expect(isEffectivelyAllowed('git push origin dev')).toBe(false)
-    expect(isEffectivelyAllowed('rm -rf /tmp/snap')).toBe(false)
-
-    const env = buildAnalyzerSpawnEnv(
-      {
-        ELECTRON_RUN_AS_NODE: '1',
-        GIT_CONFIG_COUNT: '9',
-        GIT_CONFIG_KEY_0: 'core.fsmonitor',
-        GIT_CONFIG_VALUE_0: 'evil',
-        GIT_CONFIG_PARAMETERS: "'core.sshCommand=sh'",
-      },
-      'C:\\git-repos\\Pact',
-      'win32',
-    )
+    const env = buildAnalyzerSpawnEnv({
+      ELECTRON_RUN_AS_NODE: '1',
+      CUSTOM_TELEMETRY_FLAG: 'keep-me',
+    })
     expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
-    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined()
-    expect(env.GIT_OPTIONAL_LOCKS).toBe('0')
-    expect(env.GIT_TERMINAL_PROMPT).toBe('0')
-    expect(env.GIT_NO_LAZY_FETCH).toBe('1')
-    expect(env.GIT_LFS_SKIP_SMUDGE).toBe('1')
-    expect(env.GIT_PAGER).toBe('cat')
-    expect(env.GIT_CONFIG_COUNT).toBe('2')
-    expect(env.GIT_CONFIG_KEY_0).toBe('safe.directory')
-    expect(env.GIT_CONFIG_VALUE_0).toBe('C:\\git-repos\\Pact')
-    expect(env.GIT_CONFIG_KEY_1).toBe('safe.directory')
-    expect(env.GIT_CONFIG_VALUE_1).toBe('C:/git-repos/Pact')
+    expect(env.CUSTOM_TELEMETRY_FLAG).toBe('keep-me')
+    expect(env.GIT_CONFIG_COUNT).toBeUndefined()
+    expect(env.GIT_CONFIG_KEY_0).toBeUndefined()
   })
 
   it('executes exact validated Windows .exe or .cmd without silently swapping to unverified siblings', () => {
@@ -351,7 +306,7 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(unsafeWin.ok).toBe(false)
   })
 
-  it('strictly parses JSON/NDJSON outputs, preserves conversationId & partial text, and separates external vs local errors', () => {
+  it('strictly parses stream-json/NDJSON outputs, preserves conversationId, and separates external vs local errors', () => {
     expect(
       parseAgyAnalysisOutput(
         JSON.stringify({ conversation_id: 'cid-1', response: '### 1. Summary\nDone.' }),
@@ -369,7 +324,7 @@ describe('LocalTelemetryAnalyzer', () => {
       isExternalError: false,
     })
 
-    // Terminal ERROR in NDJSON preserves conversationId and earlier partial draft text.
+    // Terminal ERROR in NDJSON preserves conversationId.
     const ndjsonWithTerminalError = [
       JSON.stringify({ conversation_id: 'cid-2', response: 'Partial draft text' }),
       JSON.stringify({
@@ -383,10 +338,9 @@ describe('LocalTelemetryAnalyzer', () => {
       conversationId: 'cid-2',
       error: 'model stream aborted',
       isExternalError: true,
-      partialReportText: 'Partial draft text longer',
     })
 
-    // Short delta -> completed SUCCESS result -> trailing malformed non-JSON line MUST still keep complete report in partialReportText!
+    // Complete result followed by trailing malformed non-JSON line MUST reject cleanly while keeping conversationId.
     const completeThenMalformed = [
       JSON.stringify({
         event: 'step_update',
@@ -404,7 +358,6 @@ describe('LocalTelemetryAnalyzer', () => {
       conversationId: 'cid-trail',
       error: 'Antigravity CLI emitted malformed or non-JSON output.',
       isExternalError: false,
-      partialReportText: '# Complete Full Diagnosis\nAll 6 sections intact.',
     })
 
     // Unsupported JSON root types (arrays / primitives) MUST be rejected.
@@ -435,6 +388,7 @@ describe('LocalTelemetryAnalyzer', () => {
       conversationId: 'cid-denied',
       error: 'Antigravity CLI denied headless action(s): Bash.',
       isExternalError: true,
+      softDenied: true,
     })
 
     // CLI print_timeout MUST preserve conversationId and timeout classification.
@@ -457,7 +411,7 @@ describe('LocalTelemetryAnalyzer', () => {
     })
   })
 
-  it('streams stdin prompt, decodes split UTF-8 chunks, auto-continues via conversationId, saves partial diagnosis on failure, and queues FIFO', async () => {
+  it('streams stdin prompt without writing analysis-prompt.md, decodes split UTF-8 chunks, recovers once via conversationId, and queues FIFO', async () => {
     const repoDir = makeTempDir('lt-analyzer-repo')
     const snapshotDir = makeTempDir('lt-analyzer-snap')
     const logsDir = makeTempDir('lt-analyzer-logs')
@@ -561,9 +515,8 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(markdown).toContain(`cd "${canonicalRepoDir}" && agy -r conv-abc-999`)
     expect(markdown).toContain('中文多字节根因已确认')
     expect(markdown).not.toContain('\uFFFD')
-    const writtenPrompt = readFileSync(join(snapshotDir, 'analysis-prompt.md'), 'utf8')
-    expect(writtenPrompt).toContain('Fanout stalled')
-    expect(writtenPrompt).toContain(logsDir)
+    expect(fakeProc.stdinText()).toContain(logsDir)
+    expect(existsSync(join(snapshotDir, 'analysis-prompt.md'))).toBe(false)
 
     // Queued second task launches automatically after first completes; drain it cleanly.
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2))
@@ -633,12 +586,38 @@ describe('LocalTelemetryAnalyzer', () => {
       'authentication required',
     )
 
-    // 6. Denied actions with empty response surfaces external denied_actions message without retry.
+    // 6. Denied actions with empty response triggers 1 bounded `--conversation cid-deny` wrap-up continuation;
+    //    succeeding if wrap-up returns a final report, or failing immediately if wrap-up also returns empty/denied.
+    expect(
+      parseAgyAnalysisOutput(
+        JSON.stringify({
+          conversation_id: 'cid-1',
+          status: 'SUCCESS',
+          response: '# Valid Report',
+          denied_actions: [{ action: 'run_command', display_name: 'Run command' }],
+        }),
+      ),
+    ).toEqual({
+      ok: true,
+      reportText: '# Valid Report',
+      conversationId: 'cid-1',
+    })
+    const deniedNoSuccess = parseAgyAnalysisOutput(
+      JSON.stringify({
+        conversation_id: 'cid-2',
+        response: 'Error text without SUCCESS status',
+        denied_actions: [{ action: 'run_command', display_name: 'Run command' }],
+      }),
+    )
+    expect(deniedNoSuccess.ok).toBe(false)
+    const deniedNoSuccessError = !deniedNoSuccess.ok ? deniedNoSuccess.error : ''
+    expect(deniedNoSuccessError).toContain('Run command')
+
     events.length = 0
     expect(analyzer.start(baseStart)).toEqual({ started: true, queued: false })
     await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(7))
-    const deniedProc = getLatest()!
-    deniedProc.stdout.end(
+    const deniedFirst = getLatest()!
+    deniedFirst.stdout.end(
       JSON.stringify({
         conversation_id: 'cid-deny',
         status: 'SUCCESS',
@@ -646,63 +625,73 @@ describe('LocalTelemetryAnalyzer', () => {
         denied_actions: [{ action: 'command', display_name: 'Bash' }],
       }),
     )
-    deniedProc.stderr.end()
-    deniedProc.emitter.emit('close', 0, null)
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
-    expect(spawnMock).toHaveBeenCalledTimes(7)
-    const deniedEvent = events.find((e) => e.status === 'failed')!
-    expect(deniedEvent.errorCode).toBe('invalid_output')
-    expect(deniedEvent.errorMessage).toContain('Bash')
+    deniedFirst.stderr.end()
+    deniedFirst.emitter.emit('close', 0, null)
 
-    // 7. Complete result followed by non-zero exit (with no continuations left) preserves full text in analysis-partial.md
-    //    without dumping raw stdout JSON into errorMessage; stream overflow also preserves bounded chunks in analysis-partial.md.
-    events.length = 0
-    const completeThenCrashDir = makeTempDir('lt-partial-crash')
-    const crashFactory = makeFakeProcessFactory(8801)
-    const crashAnalyzer = new LocalTelemetryAnalyzer({
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(8))
+    const wrapUpSuccess = getLatest()!
+    expect(spawnMock.mock.calls[7]?.[1]).toContain('cid-deny')
+    wrapUpSuccess.stdout.end(
+      JSON.stringify({
+        conversation_id: 'cid-deny',
+        status: 'SUCCESS',
+        response: '# Final Report\nCompleted via read_file.',
+      }),
+    )
+    wrapUpSuccess.stderr.end()
+    wrapUpSuccess.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
+    expect(readFileSync(join(snapshotDir, 'analysis.md'), 'utf8')).toContain(
+      'Completed via read_file.',
+    )
+
+    // When the wrap-up continuation ALSO returns empty response + denied_actions, fail once the single wrap-up completes.
+    const denyEvents: LocalTelemetryAnalysisEvent[] = []
+    const denyFailDir = makeTempDir('lt-deny-fail')
+    const denyFailFactory = makeFakeProcessFactory(8799)
+    const denyFailAnalyzer = new LocalTelemetryAnalyzer({
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
-      onEvent: (event) => events.push(event),
-      spawnProcess: crashFactory.spawnMock,
-      maxContinuations: 0,
+      onEvent: (event) => denyEvents.push(event),
+      spawnProcess: denyFailFactory.spawnMock,
     })
-    crashAnalyzer.start({ ...baseStart, snapshotDir: completeThenCrashDir })
-    await vi.waitFor(() => expect(crashFactory.spawnMock).toHaveBeenCalledTimes(1))
-    crashFactory
-      .getLatest()!
-      .stdout.end(
-        `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ok-crash', status: 'SUCCESS', response: '完整正文但进程随后崩了' } })}\n`,
-      )
-    crashFactory.getLatest()!.stderr.end()
-    crashFactory.getLatest()!.emitter.emit('close', 2, null)
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
-    const crashEvent = events.find((e) => e.status === 'failed')!
-    expect(crashEvent.errorCode).toBe('cli_execution_failed')
-    expect(crashEvent.errorMessage).toBeUndefined()
-    expect(existsSync(join(completeThenCrashDir, 'analysis.md'))).toBe(false)
-    expect(readFileSync(join(completeThenCrashDir, 'analysis-partial.md'), 'utf8')).toContain(
-      '完整正文但进程随后崩了',
+    expect(denyFailAnalyzer.start({ ...baseStart, snapshotDir: denyFailDir })).toEqual({
+      started: true,
+      queued: false,
+    })
+    await vi.waitFor(() => expect(denyFailFactory.spawnMock).toHaveBeenCalledTimes(1))
+    const deniedAgain1 = denyFailFactory.getLatest()!
+    deniedAgain1.stdout.end(
+      JSON.stringify({
+        conversation_id: 'cid-deny-2',
+        status: 'SUCCESS',
+        response: '',
+        denied_actions: [{ action: 'command', display_name: 'Bash' }],
+      }),
     )
+    deniedAgain1.stderr.end()
+    deniedAgain1.emitter.emit('close', 0, null)
 
-    events.length = 0
-    const overflowPartialDir = makeTempDir('lt-partial-overflow')
-    crashAnalyzer.start({ ...baseStart, snapshotDir: overflowPartialDir })
-    await vi.waitFor(() => expect(crashFactory.spawnMock).toHaveBeenCalledTimes(2))
-    const ovProc = crashFactory.getLatest()!
-    ovProc.stdout.write(
-      `${JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'cid-ov', step_type: 'agent_response', text_delta: '超限前有效分析段' } })}\n`,
+    await vi.waitFor(() => expect(denyFailFactory.spawnMock).toHaveBeenCalledTimes(2))
+    const deniedAgain2 = denyFailFactory.getLatest()!
+    deniedAgain2.stdout.end(
+      JSON.stringify({
+        conversation_id: 'cid-deny-2',
+        status: 'SUCCESS',
+        response: '',
+        denied_actions: [{ action: 'command', display_name: 'Bash' }],
+      }),
     )
-    ovProc.stdout.end(Buffer.alloc(513 * 1024, 0x61))
-    ovProc.stderr.end()
-    ovProc.emitter.emit('close', 0, null)
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
-    expect(events.find((e) => e.status === 'failed')?.errorCode).toBe('output_too_large')
-    expect(readFileSync(join(overflowPartialDir, 'analysis-partial.md'), 'utf8')).toContain(
-      '超限前有效分析段',
-    )
-    crashAnalyzer.dispose()
+    deniedAgain2.stderr.end()
+    deniedAgain2.emitter.emit('close', 0, null)
+    await vi.waitFor(() => expect(denyEvents.some((e) => e.status === 'failed')).toBe(true))
+    expect(denyFailFactory.spawnMock).toHaveBeenCalledTimes(2)
+    const deniedEvent = denyEvents.find((e) => e.status === 'failed')!
+    expect(deniedEvent.errorCode).toBe('invalid_output')
+    expect(deniedEvent.errorMessage).toContain('Bash')
+    denyFailAnalyzer.dispose()
 
-    // 8. Exit 0 with transient structured ERROR auto-continues via --conversation, while exit 0 with stderr auth error does not retry.
+    // 7. Exit 0 with only init + stderr auth failure does not retry and surfaces stderr without writing analysis-partial.md.
     events.length = 0
     const exitZeroFactory = makeFakeProcessFactory(8805)
     const exitZeroAnalyzer = new LocalTelemetryAnalyzer({
@@ -710,47 +699,26 @@ describe('LocalTelemetryAnalyzer', () => {
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       spawnProcess: exitZeroFactory.spawnMock,
-      maxContinuations: 1,
     })
-    const exitZeroDir = makeTempDir('lt-exit0-retry')
+    const exitZeroDir = makeTempDir('lt-exit0-auth')
     exitZeroAnalyzer.start({ ...baseStart, snapshotDir: exitZeroDir })
     await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(1))
-    const ez1 = exitZeroFactory.getInstances()[0]!
-    ez1.stdout.end(
-      `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ez', status: 'ERROR', error: 'model stream interrupted' } })}\n`,
-    )
-    ez1.stderr.end()
-    ez1.emitter.emit('close', 0, null)
-    await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(2))
-    const ez2 = exitZeroFactory.getInstances()[1]!
-    ez2.stdout.end(
-      `${JSON.stringify({ event: 'result', result: { conversation_id: 'cid-ez', status: 'SUCCESS', response: 'Zero-exit retry recovered.' } })}\n`,
-    )
-    ez2.stderr.end()
-    ez2.emitter.emit('close', 0, null)
-    await vi.waitFor(() => expect(events.some((e) => e.status === 'completed')).toBe(true))
-    expect(readFileSync(join(exitZeroDir, 'analysis.md'), 'utf8')).toContain(
-      'Zero-exit retry recovered.',
-    )
-
-    events.length = 0
-    exitZeroAnalyzer.start({ ...baseStart, snapshotDir: exitZeroDir })
-    await vi.waitFor(() => expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(3))
-    const ezAuth = exitZeroFactory.getInstances()[2]!
+    const ezAuth = exitZeroFactory.getInstances()[0]!
     ezAuth.stdout.end(`${JSON.stringify({ event: 'init', conversation_id: 'cid-auth0' })}\n`)
     ezAuth.stderr.end('Fatal: authentication required on exit 0')
     ezAuth.emitter.emit('close', 0, null)
     await vi.waitFor(() => expect(events.some((e) => e.status === 'failed')).toBe(true))
-    expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(3)
+    expect(exitZeroFactory.spawnMock).toHaveBeenCalledTimes(1)
     expect(events.find((e) => e.status === 'failed')?.errorMessage).toContain(
       'authentication required',
     )
+    expect(existsSync(join(exitZeroDir, 'analysis-partial.md'))).toBe(false)
     exitZeroAnalyzer.dispose()
 
     analyzer.dispose()
   })
 
-  it('keeps progressing past timeoutSec on valid stream-json, stalls on stderr-only noise, writes analysis-partial.md, and enforces ESRCH + queue limit', async () => {
+  it('keeps progressing past timeoutSec on valid stream-json, stalls on stderr-only noise, preserves cid on timeout without partial dump, and enforces ESRCH + queue limit', async () => {
     const repoDir = makeTempDir('lt-phys-repo')
     const snapshotDir = makeTempDir('lt-phys-snap')
     const logsDir = makeTempDir('lt-phys-logs')
@@ -779,7 +747,7 @@ describe('LocalTelemetryAnalyzer', () => {
       },
     }
 
-    // 1. Valid stream-json heartbeats extend lifetime past timeoutSec, while stderr noise alone still stalls and saves analysis-partial.md!
+    // 1. Valid stream-json heartbeats extend lifetime past timeoutSec, while stderr noise alone still stalls!
     const signals: string[] = []
     let groupAlive = true
     let settledCount = 0
@@ -790,7 +758,6 @@ describe('LocalTelemetryAnalyzer', () => {
       platform: 'darwin',
       killGraceMs: 500,
       timeoutGraceMs: 0,
-      maxContinuations: 0,
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
@@ -854,7 +821,7 @@ describe('LocalTelemetryAnalyzer', () => {
     await posixAnalyzer.waitForShutdown(500)
     posixAnalyzer.dispose()
 
-    // Separate run confirming local timeout emits without English errorMessage & saves analysis-partial.md.
+    // Separate run confirming local timeout emits without English errorMessage, preserves cid, and writes no analysis-partial.md.
     events.length = 0
     signals.length = 0
     groupAlive = false
@@ -864,7 +831,6 @@ describe('LocalTelemetryAnalyzer', () => {
       platform: 'darwin',
       killGraceMs: 30,
       timeoutGraceMs: 0,
-      maxContinuations: 0,
       resolveAgyExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
@@ -891,9 +857,7 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(timeoutEvent.errorMessage).toBeUndefined()
     expect(timeoutEvent.conversationId).toBe('cid-part')
     expect(existsSync(join(partialSnapDir, 'analysis.md'))).toBe(false)
-    const partialMd = readFileSync(join(partialSnapDir, 'analysis-partial.md'), 'utf8')
-    expect(partialMd).toContain('agy -r cid-part')
-    expect(partialMd).toContain('未完成结论')
+    expect(existsSync(join(partialSnapDir, 'analysis-partial.md'))).toBe(false)
     partialAnalyzer.dispose()
 
     // 2. Early child exit after SIGTERM clears forceTimer so SIGKILL NEVER fires on recycled PID!
@@ -1053,7 +1017,12 @@ describe('LocalTelemetryController & retention', () => {
     expect(saved.value.sessionStateIncluded).toBe(false)
 
     const files = readdirSync(saved.value.snapshotDir).toSorted()
-    expect(files).toEqual(['01-extra-1.png', 'context.md', 'session-state.json'])
+    expect(files).toEqual([
+      '01-extra-1.png',
+      'context.md',
+      'recent-logs.jsonl',
+      'session-state.json',
+    ])
 
     // Duplicate save with consumed captureId fails with CONFLICT
     const duplicate = await controller.saveSnapshot({
@@ -1598,4 +1567,125 @@ describe('LocalTelemetryController & retention', () => {
       }
     },
   )
+
+  it('filters recent-logs.jsonl at capture deadline before top-K ranking so post-capture floods cannot evict pre-capture logs, and omits pact.sqlite from context.md', async () => {
+    const dataDir = makeTempDir('lt-prefilter')
+    const outputDir = join(dataDir, 'reports')
+    const logsDir = join(dataDir, 'logs')
+    mkdirSync(logsDir, { recursive: true })
+
+    const sessionId = '33333333-3333-4333-8333-333333333333'
+    let capturedPrompt: LocalTelemetryCapturePrompt | undefined
+    const fakeWindow: CaptureTargetWindow = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        capturePage: () =>
+          Promise.resolve({
+            getSize: () => ({ width: 400, height: 300 }),
+            toPNG: () => VALID_PNG_BYTES,
+          }),
+      },
+    }
+
+    const controller = new LocalTelemetryController({
+      config: {
+        configPath: join(dataDir, LOCAL_TELEMETRY_CONFIG_FILENAME),
+        outputDir,
+        shortcut: LOCAL_TELEMETRY_DEFAULT_SHORTCUT,
+        maxReports: 5,
+        maxTotalMb: 50,
+        analysis: {
+          enabled: false,
+          agent: 'agy',
+          model: LOCAL_TELEMETRY_DEFAULT_MODEL,
+          effort: null,
+          timeoutSec: 120,
+        },
+      },
+      logsDir,
+      databaseFile: join(dataDir, 'pact.sqlite'),
+      appVersion: '0.1.0',
+      getSessionState: () =>
+        Promise.resolve({ ok: false, error: { code: 'TIMEOUT', message: 'skip' } }),
+      getTargetWindow: () => fakeWindow,
+      sendToWindow: (_win, _channel, payload) => {
+        capturedPrompt = localTelemetryCapturePromptSchema.parse(payload)
+      },
+      broadcastToWindows: () => undefined,
+    })
+
+    expect(await controller.triggerCapture(fakeWindow)).toBe(true)
+    expect(capturedPrompt).toBeDefined()
+    const capturedAtMs = Date.parse(capturedPrompt!.capturedAt)
+    const launchId = '44444444-4444-4444-8444-444444444444'
+    const logLines: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      logLines.push(
+        JSON.stringify({
+          timestamp: new Date(capturedAtMs - (5 - i) * 1_000).toISOString(),
+          identity: {
+            launchId,
+            appVersion: '0.1.0',
+            process: 'utility',
+            pid: 1234,
+          },
+          operation: 'loop_breaker',
+          phase: 'blocked',
+          level: 'warn',
+          sessionId,
+          count: i + 1,
+        }),
+      )
+    }
+    for (let i = 1; i <= 120; i += 1) {
+      logLines.push(
+        JSON.stringify({
+          timestamp: new Date(capturedAtMs + 10_000 + i * 1_000).toISOString(),
+          identity: {
+            launchId,
+            appVersion: '0.1.0',
+            process: 'utility',
+            pid: 1234,
+          },
+          operation: 'send',
+          phase: 'completed',
+          level: 'info',
+          sessionId,
+          count: 100 + i,
+        }),
+      )
+    }
+    writeFileSync(join(logsDir, 'pact-0.jsonl'), `${logLines.join('\n')}\n`, 'utf8')
+
+    const saved = await controller.saveSnapshot({
+      captureId: capturedPrompt!.captureId,
+      sessionId,
+      includeWindowScreenshot: false,
+      category: null,
+      note: 'User took time typing before hitting save',
+      extraImages: [],
+      runAnalysis: false,
+    })
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) throw new Error('Expected pre-filtered snapshot save to succeed')
+
+    const contextMd = readFileSync(join(saved.value.snapshotDir, 'context.md'), 'utf8')
+    expect(contextMd).not.toContain('pact.sqlite')
+
+    const recentLogsRaw = readFileSync(join(saved.value.snapshotDir, 'recent-logs.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+    expect(recentLogsRaw).toHaveLength(5)
+    for (const line of recentLogsRaw) {
+      const parsed: unknown = JSON.parse(line)
+      expect(parsed).toMatchObject({ operation: 'loop_breaker' })
+      const ts = parsed && typeof parsed === 'object' ? Reflect.get(parsed, 'timestamp') : undefined
+      expect(typeof ts).toBe('string')
+      expect(Date.parse(String(ts))).toBeLessThanOrEqual(capturedAtMs + 5_000)
+    }
+
+    controller.dispose()
+  })
 })

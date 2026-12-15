@@ -26,15 +26,18 @@ function matchesFilter(
   record: DiagnosticRecord,
   input: DiagnosticLogReadInput,
   sinceMs: number | undefined,
+  untilMs: number | undefined,
 ): boolean {
   if (input.sessionId !== undefined && record.sessionId !== input.sessionId) return false
   if (input.runId !== undefined && record.runId !== input.runId) return false
   if (input.agentId !== undefined && record.agentId !== input.agentId) return false
   if (input.level !== undefined && record.level !== input.level) return false
   if (input.operation !== undefined && record.operation !== input.operation) return false
-  if (sinceMs !== undefined) {
+  if (sinceMs !== undefined || untilMs !== undefined) {
     const ts = Date.parse(record.timestamp)
-    if (!Number.isFinite(ts) || ts < sinceMs) return false
+    if (!Number.isFinite(ts)) return false
+    if (sinceMs !== undefined && ts < sinceMs) return false
+    if (untilMs !== undefined && ts > untilMs) return false
   }
   return true
 }
@@ -74,6 +77,7 @@ export async function readRecentDiagnosticLogs(
   directory: string | undefined,
   rawInput: unknown,
   signal?: AbortSignal,
+  options?: { readonly untilMs?: number | undefined },
 ): Promise<DiagnosticLogReadResult> {
   if (signal?.aborted) {
     return {
@@ -100,6 +104,8 @@ export async function readRecentDiagnosticLogs(
 
   const input = parsed.data
   const sinceMs = input.since !== undefined ? Date.parse(input.since) : undefined
+  const untilMs =
+    options?.untilMs !== undefined && Number.isFinite(options.untilMs) ? options.untilMs : undefined
   if (Date.now() >= input.deadlineAt) {
     return { ok: false, code: 'TIMEOUT', message: 'Diagnostic log read timed out.' }
   }
@@ -227,7 +233,7 @@ export async function readRecentDiagnosticLogs(
     }
     const validated = diagnosticRecordSchema.safeParse(parsedJson)
     if (!validated.success) return
-    if (!matchesFilter(validated.data, input, sinceMs)) return
+    if (!matchesFilter(validated.data, input, sinceMs, untilMs)) return
 
     totalMatched += 1
     const parsedTs = Date.parse(validated.data.timestamp)

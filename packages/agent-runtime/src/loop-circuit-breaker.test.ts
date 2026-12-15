@@ -505,4 +505,194 @@ describe('LoopCircuitBreaker', () => {
     expect(secondDistinctBatch.state.reason).toBe('repeat_delegation_failure')
     expect(secondDistinctBatch.state.repeatCount).toBe(2)
   })
+
+  it('deduplicates same-wave parallel tool errors, isolates pre-reset/compaction-exempt calls, handles interrupts, and tracks lastAlert history', () => {
+    const t0 = 1_700_200_000_000
+    const breaker = new LoopCircuitBreaker()
+
+    // (a) 5 concurrent tools launched in the same wave all failing advance error count at most once.
+    for (let i = 1; i <= 5; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-wave',
+        toolCallId: `w1-t${i}`,
+        roleSlug: 'aide',
+        toolName: 'bash',
+        args: { idx: i },
+        nowMs: t0 + i * 10,
+      })
+    }
+    for (let i = 1; i <= 5; i += 1) {
+      const decision = breaker.onToolError({
+        runId: 'run-wave',
+        toolCallId: `w1-t${i}`,
+        roleSlug: 'aide',
+        toolName: 'bash',
+        nowMs: t0 + 100 + i * 10,
+      })
+      expect(decision.state.status).toBe('healthy')
+    }
+
+    // Subsequent distinct failed waves reach warning at 3 and paused_for_user at 5.
+    const failWave = (wave: number, waveTs: number) => {
+      breaker.onToolCall({
+        runId: 'run-wave',
+        toolCallId: `w${wave}-t1`,
+        roleSlug: 'aide',
+        toolName: 'bash',
+        args: { wave },
+        nowMs: waveTs,
+      })
+      return breaker.onToolError({
+        runId: 'run-wave',
+        toolCallId: `w${wave}-t1`,
+        roleSlug: 'aide',
+        toolName: 'bash',
+        nowMs: waveTs + 50,
+      })
+    }
+
+    expect(failWave(2, t0 + 1_000).state.status).toBe('healthy')
+    const w3 = failWave(3, t0 + 2_000)
+    expect(w3.state.status).toBe('warning')
+    expect(w3.state.reason).toBe('repeat_error')
+    expect(w3.state.roleSlug).toBe('aide')
+    expect(w3.state.repeatCount).toBe(3)
+    expect(breaker.getLastAlert()).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_error',
+      roleSlug: 'aide',
+      toolName: 'bash',
+      repeatCount: 3,
+      updatedAt: new Date(t0 + 2_050).toISOString(),
+    })
+
+    expect(failWave(4, t0 + 3_000).state.status).toBe('warning')
+    const w5 = failWave(5, t0 + 4_000)
+    expect(w5.state.status).toBe('paused_for_user')
+    expect(w5.state.reason).toBe('repeat_error')
+    expect(w5.state.repeatCount).toBe(5)
+
+    // Steer clears active alert and stamps clearedAt on getLastAlert().
+    const steered = breaker.onUserPromptOrSteer(t0 + 5_000)
+    expect(steered.state.status).toBe('healthy')
+    expect(breaker.getLastAlert()).toMatchObject({
+      reason: 'repeat_error',
+      roleSlug: 'aide',
+      repeatCount: 5,
+      clearedAt: new Date(t0 + 5_000).toISOString(),
+    })
+
+    // (b) Tools started BEFORE Steer, compaction end, or during postCompactGraceMs MUST NOT
+    //     advance consecutiveErrorCount when failing after reset/grace ends.
+    const isoBreaker = new LoopCircuitBreaker()
+    for (let i = 1; i <= 5; i += 1) {
+      isoBreaker.onToolCall({
+        runId: 'run-iso',
+        toolCallId: `pre-steer-${i}`,
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { i },
+        nowMs: t0 + i * 10,
+      })
+    }
+    isoBreaker.onUserPromptOrSteer(t0 + 1_000)
+    for (let i = 1; i <= 5; i += 1) {
+      expect(
+        isoBreaker.onToolError({
+          runId: 'run-iso',
+          toolCallId: `pre-steer-${i}`,
+          roleSlug: 'lead',
+          toolName: 'bash',
+          nowMs: t0 + 2_000 + i * 100,
+        }).state.status,
+      ).toBe('healthy')
+    }
+
+    for (let i = 1; i <= 5; i += 1) {
+      isoBreaker.onToolCall({
+        runId: 'run-iso',
+        toolCallId: `pre-compact-${i}`,
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { pc: i },
+        nowMs: t0 + 10_000 + i * 10,
+      })
+    }
+    const compactEndTs = t0 + 11_000
+    isoBreaker.onCompactionEnd(compactEndTs, 'run-iso')
+    for (let i = 1; i <= 5; i += 1) {
+      isoBreaker.onToolCall({
+        runId: 'run-iso',
+        toolCallId: `grace-${i}`,
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { g: i },
+        nowMs: compactEndTs + i * 1_000,
+      })
+    }
+    const afterGraceTs =
+      compactEndTs + DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY.postCompactGraceMs + 5_000
+    for (let i = 1; i <= 5; i += 1) {
+      expect(
+        isoBreaker.onToolError({
+          runId: 'run-iso',
+          toolCallId: `pre-compact-${i}`,
+          roleSlug: 'lead',
+          toolName: 'bash',
+          nowMs: afterGraceTs + i * 100,
+        }).state.status,
+      ).toBe('healthy')
+      expect(
+        isoBreaker.onToolError({
+          runId: 'run-iso',
+          toolCallId: `grace-${i}`,
+          roleSlug: 'lead',
+          toolName: 'bash',
+          nowMs: afterGraceTs + 1_000 + i * 100,
+        }).state.status,
+      ).toBe('healthy')
+    }
+    // Verify consecutiveErrorCount is still 0 (first real post-grace error + 1 more stay healthy, 3rd warns).
+    for (let i = 1; i <= 2; i += 1) {
+      isoBreaker.onToolCall({
+        runId: 'run-iso',
+        toolCallId: `real-${i}`,
+        roleSlug: 'lead',
+        toolName: 'bash',
+        args: { r: i },
+        nowMs: afterGraceTs + 5_000 + i * 100,
+      })
+      expect(
+        isoBreaker.onToolError({
+          runId: 'run-iso',
+          toolCallId: `real-${i}`,
+          roleSlug: 'lead',
+          toolName: 'bash',
+          nowMs: afterGraceTs + 5_050 + i * 100,
+        }).state.status,
+      ).toBe('healthy')
+    }
+
+    // (c) onToolInterrupted frees tracking without counting as an error.
+    isoBreaker.onToolCall({
+      runId: 'run-iso',
+      toolCallId: 'interrupted-1',
+      roleSlug: 'lead',
+      toolName: 'bash',
+      args: { intr: 1 },
+      nowMs: afterGraceTs + 10_000,
+    })
+    isoBreaker.onToolInterrupted('run-iso', 'interrupted-1')
+    // Follow-up error carrying same ID cannot borrow an old/cleared wave and still increments once (3rd warns).
+    expect(isoBreaker.getState(afterGraceTs + 10_100).status).toBe('healthy')
+    const thirdReal = isoBreaker.onToolError({
+      runId: 'run-iso',
+      toolCallId: 'interrupted-1',
+      roleSlug: 'lead',
+      toolName: 'bash',
+      nowMs: afterGraceTs + 10_200,
+    })
+    expect(thirdReal.state.status).toBe('warning')
+    expect(thirdReal.state.repeatCount).toBe(3)
+  })
 })

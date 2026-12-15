@@ -9,14 +9,18 @@ import {
   LOCAL_TELEMETRY_MAX_IMAGE_BYTES,
   LOCAL_TELEMETRY_MAX_WINDOW_CAPTURE_BYTES,
   LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS,
+  SESSION_CONTROL_LOGS_MAX_BYTES,
+  SESSION_CONTROL_LOGS_MAX_ROWS,
   localTelemetryCapturePromptSchema,
   localTelemetrySaveResultSchema,
   localTelemetryStateSnapshotSchema,
   type DiagnosticEvent,
+  type DiagnosticRecord,
   type LocalTelemetryAnalysisEntry,
   type LocalTelemetryAnalysisEvent,
   type LocalTelemetryExtraImageInput,
   type LocalTelemetryPrepareCaptureInput,
+  type LocalTelemetryRemoteViewInput,
   type LocalTelemetryRevealInput,
   type LocalTelemetrySaveInput,
   type LocalTelemetrySaveResult,
@@ -28,6 +32,7 @@ import {
 } from '@pact/contracts'
 import { createNativeTranslator } from '@pact/i18n/native'
 
+import { readRecentDiagnosticLogs } from '../diagnostic-log-reader'
 import { LocalTelemetryAnalyzer, type AgyExecutableResolution } from './analyzer'
 import {
   resolveSafeOutputDirectoryAsync,
@@ -39,6 +44,10 @@ const PENDING_CAPTURE_TTL_MS = 10 * 60 * 1000
 const OWNED_SNAPSHOT_DIR_PATTERN =
   /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{3}_[a-f0-9]{4})?_[a-f0-9]{8}$/u
 const PRUNE_CONCURRENCY = 4
+const RECENT_LOGS_WINDOW_BEFORE_MS = 15 * 60_000
+const RECENT_LOGS_WINDOW_AFTER_MS = 5_000
+const RECENT_LOGS_MAX_BYTES = 64 * 1024
+const RECENT_LOGS_READ_TIMEOUT_MS = 1_500
 let snapshotOrderCounter = 0
 
 interface PendingCapture {
@@ -147,11 +156,12 @@ const COMPACT_SESSION_ARRAY_KEYS = new Set([
   'unsettledRuns',
   'nativeBindings',
   'recentDelegations',
+  'recentFailedActivities',
 ])
 
 /**
- * Formats `session-state.json` as valid JSON with each run/binding/delegation item on a single line
- * so up to 20 runs + 20 unsettled + 16 bindings + 32 delegations stay readable in one `read_file` call.
+ * Formats `session-state.json` as valid JSON with each run/binding/delegation/activity item on a single
+ * line so bounded state arrays stay readable in one `read_file` call.
  */
 export function formatCompactSessionStateJson(payload: unknown): string {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -191,8 +201,14 @@ function buildSessionStateDigest(state: LocalTelemetrySessionState): string {
       `- Session: status=${state.session.status}, needsAttention=${state.session.needsAttention}, queueEnabled=${state.session.queueEnabled}${state.session.queuePauseReason ? `, queuePauseReason=${state.session.queuePauseReason}` : ''}`,
     )
   }
+  if (state.loopBreaker) {
+    const lb = state.loopBreaker
+    lines.push(
+      `- LoopBreaker: status=${lb.status}, autoPause=${lb.autoPauseEnabled}${lb.reason ? `, reason=${lb.reason}` : ''}${lb.roleSlug ? `, role=@${lb.roleSlug}` : ''}${lb.toolName ? `, tool=${lb.toolName}` : ''}${lb.repeatCount != null ? `, count=${lb.repeatCount}` : ''}${lb.lastAlert ? `, lastAlert=${lb.lastAlert.status}/${lb.lastAlert.reason ?? 'none'}@${lb.lastAlert.updatedAt}${lb.lastAlert.clearedAt ? `->cleared@${lb.lastAlert.clearedAt}` : ''}` : ''}`,
+    )
+  }
   lines.push(
-    `- Recent runs: ${state.recentRuns.length}, Recent delegations: ${state.recentDelegations.length}`,
+    `- Recent runs: ${state.recentRuns.length}, Recent delegations: ${state.recentDelegations.length}, Failed activities: ${state.recentFailedActivities.length}`,
   )
   for (const run of state.recentRuns.slice(0, 3)) {
     lines.push(
@@ -202,6 +218,11 @@ function buildSessionStateDigest(state: LocalTelemetrySessionState): string {
   for (const del of state.recentDelegations.slice(0, 3)) {
     lines.push(
       `  - Delegation ${del.id.slice(0, 8)}: @${del.targetRoleSlug} (${del.targetAgentId}), status=${del.status}${del.declineReason ? `, decline=${del.declineReason}` : ''}`,
+    )
+  }
+  for (const act of state.recentFailedActivities.slice(0, 4)) {
+    lines.push(
+      `  - Failed activity ${act.id.slice(0, 8)} (run ${act.runId.slice(0, 8)}): agent=${act.agentId}, kind=${act.kind}, tool=${act.toolName ?? 'unknown'}, status=${act.status}, seq=${act.sequence}, at=${act.createdAt}`,
     )
   }
   return lines.join('\n')
@@ -386,6 +407,80 @@ export async function pruneOwnedSnapshotDirectories(
   return { remainingCount, totalBytes, deletedNames }
 }
 
+async function extractBoundedRecentLogsJsonl(
+  logsDir: string,
+  capturedAt: string,
+  sessionId: string | null,
+  signal?: AbortSignal,
+): Promise<{ readonly included: boolean; readonly count: number; readonly content: string }> {
+  const parsedCapturedMs = Date.parse(capturedAt)
+  const anchorMs = Number.isFinite(parsedCapturedMs) ? parsedCapturedMs : Date.now()
+  const since = new Date(anchorMs - RECENT_LOGS_WINDOW_BEFORE_MS).toISOString()
+  const upperMs = anchorMs + RECENT_LOGS_WINDOW_AFTER_MS
+  const deadlineAt = Date.now() + RECENT_LOGS_READ_TIMEOUT_MS
+  const baseQuery = {
+    since,
+    limit: SESSION_CONTROL_LOGS_MAX_ROWS,
+    maxBytes: SESSION_CONTROL_LOGS_MAX_BYTES,
+    deadlineAt,
+  }
+  const [generalResult, sessionResult] = await Promise.all([
+    readRecentDiagnosticLogs(logsDir, baseQuery, signal, { untilMs: upperMs }).catch(() => ({
+      ok: false as const,
+      code: 'IO' as const,
+      message: 'Failed to read logs.',
+    })),
+    sessionId
+      ? readRecentDiagnosticLogs(logsDir, { ...baseQuery, sessionId }, signal, {
+          untilMs: upperMs,
+        }).catch(() => ({
+          ok: false as const,
+          code: 'IO' as const,
+          message: 'Failed to read session logs.',
+        }))
+      : Promise.resolve(undefined),
+  ])
+  if (!generalResult.ok && (!sessionResult || !sessionResult.ok)) {
+    return { included: false, count: 0, content: '' }
+  }
+  const mergedEntries: DiagnosticRecord[] = [
+    ...(generalResult.ok ? generalResult.entries : []),
+    ...(sessionResult?.ok ? sessionResult.entries : []),
+  ]
+  const seen = new Set<string>()
+  const dated: Array<{ readonly tsMs: number; readonly line: string }> = []
+  for (const entry of mergedEntries) {
+    const tsMs = Date.parse(entry.timestamp)
+    if (!Number.isFinite(tsMs) || tsMs > upperMs) continue
+    const line = JSON.stringify(entry)
+    if (seen.has(line)) continue
+    seen.add(line)
+    dated.push({ tsMs, line })
+  }
+  dated.sort((left, right) => left.tsMs - right.tsMs || left.line.localeCompare(right.line))
+  const selectedReversed: string[] = []
+  let totalBytes = 0
+  for (let idx = dated.length - 1; idx >= 0; idx -= 1) {
+    const row = `${dated[idx]!.line}\n`
+    const rowBytes = Buffer.byteLength(row, 'utf8')
+    if (totalBytes + rowBytes > RECENT_LOGS_MAX_BYTES) break
+    selectedReversed.push(row)
+    totalBytes += rowBytes
+  }
+  selectedReversed.reverse()
+  return {
+    included: true,
+    count: selectedReversed.length,
+    content: selectedReversed.join(''),
+  }
+}
+
+function formatRemoteViewSummary(remoteView: LocalTelemetryRemoteViewInput): string {
+  const host = remoteView.hostLabel ?? remoteView.hostKey
+  const remoteSession = remoteView.remoteSessionId ?? 'none'
+  return `Remote host \`${host}\` (remote session ID: \`${remoteSession}\`; local \`session-state.json\` reflects host-local runtime only)`
+}
+
 function buildContextMarkdown(input: {
   readonly snapshotId: string
   readonly capturedAt: string
@@ -393,25 +488,33 @@ function buildContextMarkdown(input: {
   readonly platform: string
   readonly arch: string
   readonly sessionId: string | null
+  readonly remoteView?: LocalTelemetryRemoteViewInput | undefined
   readonly category: LocalTelemetrySaveInput['category']
   readonly note: string
   readonly screenshotFiles: readonly string[]
   readonly logsDir: string
-  readonly databaseFile: string
   readonly sessionStateIncluded: boolean
   readonly sessionStateCapturedAt?: string | undefined
+  readonly recentLogsIncluded: boolean
+  readonly recentLogsCount: number
 }): string {
+  const remoteViewSummary = input.remoteView ? formatRemoteViewSummary(input.remoteView) : undefined
   return [
     `# Pact Incident Snapshot (${input.snapshotId})`,
     '',
     `- **Captured At (UTC)**: ${input.capturedAt}`,
     `- **App Version**: ${input.appVersion}`,
     `- **Platform**: ${input.platform} (${input.arch})`,
-    `- **Active Session ID**: ${input.sessionId ?? 'none'}`,
+    ...(remoteViewSummary
+      ? [
+          `- **Active View**: ${remoteViewSummary}`,
+          `- **Active Local Session ID**: ${input.sessionId ?? 'none'}`,
+        ]
+      : [`- **Active Session ID**: ${input.sessionId ?? 'none'}`]),
     `- **Category**: ${input.category ?? 'unspecified'}`,
-    `- **Live Logs Directory**: \`${input.logsDir}\``,
-    `- **Database File (read-only reference)**: \`${input.databaseFile}\``,
-    `- **Session State Included**: ${input.sessionStateIncluded ? (input.sessionStateCapturedAt ? `yes (\`session-state.json\`, captured ${input.sessionStateCapturedAt})` : 'yes (`session-state.json`)') : 'no (unavailable or timed out)'}`,
+    `- **Live Logs Directory**: \`${input.logsDir}\` (read via built-in \`read_file\` only if wider history beyond \`recent-logs.jsonl\` is required)`,
+    `- **Recent Logs Extracted**: ${input.recentLogsIncluded ? `yes (\`recent-logs.jsonl\`, ${input.recentLogsCount} entries in capture window)` : 'no (unavailable)'}`,
+    `- **Session State Included**: ${input.sessionStateIncluded ? (input.sessionStateCapturedAt ? `yes (\`session-state.json\`, captured ${input.sessionStateCapturedAt}; curated SQLite metadata export, direct database access disabled)` : 'yes (`session-state.json`; curated SQLite metadata export, direct database access disabled)') : 'no (unavailable or timed out)'}`,
     '',
     '## Screenshots',
     ...(input.screenshotFiles.length > 0
@@ -436,6 +539,7 @@ export class LocalTelemetryController {
   private captureSeq = 0
   private shuttingDown = false
   private disposed = false
+  private readonly lifecycleAbortController = new AbortController()
 
   constructor(private readonly options: LocalTelemetryControllerOptions) {
     this.analyzer =
@@ -715,21 +819,31 @@ export class LocalTelemetryController {
       // Reuse session state frozen at capture instant; if prepareCapture ran and failed/mismatched,
       // do not spoof a later DB snapshot. Direct callers without prepareCapture retain bounded fetch.
       const sessionId = input.sessionId ?? null
-      let sessionStateResult: RpcResult<LocalTelemetrySessionState>
+      const recentLogsPromise = extractBoundedRecentLogsJsonl(
+        this.options.logsDir,
+        pending.capturedAt,
+        sessionId,
+        this.lifecycleAbortController.signal,
+      )
+      let sessionStatePromise: Promise<RpcResult<LocalTelemetrySessionState>>
       if (pending.preparedRequested) {
-        sessionStateResult =
+        sessionStatePromise =
           pending.sessionStateCapture && pending.sessionStateCapture.sessionId === sessionId
-            ? await pending.sessionStateCapture.promise
-            : {
+            ? pending.sessionStateCapture.promise
+            : Promise.resolve({
                 ok: false,
                 error: {
                   code: 'CONFLICT',
                   message: 'Frozen capture session state is unavailable.',
                 },
-              }
+              })
       } else {
-        sessionStateResult = await this.fetchSessionStateBounded(sessionId)
+        sessionStatePromise = this.fetchSessionStateBounded(sessionId)
       }
+      const [sessionStateResult, recentLogs] = await Promise.all([
+        sessionStatePromise,
+        recentLogsPromise,
+      ])
 
       return await this.enqueueStorageOp(async (): Promise<RpcResult<LocalTelemetrySaveResult>> => {
         if (this.disposed || this.shuttingDown) {
@@ -777,6 +891,9 @@ export class LocalTelemetryController {
           const sessionStateDigest = sessionStateResult.ok
             ? buildSessionStateDigest(sessionStateResult.value)
             : undefined
+          const remoteViewSummary = input.remoteView
+            ? formatRemoteViewSummary(input.remoteView)
+            : undefined
           const contextMd = buildContextMarkdown({
             snapshotId,
             capturedAt: pending.capturedAt,
@@ -784,22 +901,28 @@ export class LocalTelemetryController {
             platform: process.platform,
             arch: process.arch,
             sessionId,
+            remoteView: input.remoteView,
             category: input.category ?? null,
             note: input.note,
             screenshotFiles,
             logsDir: this.options.logsDir,
-            databaseFile: this.options.databaseFile,
             sessionStateIncluded,
             ...(sessionStateResult.ok
               ? { sessionStateCapturedAt: sessionStateResult.value.capturedAt }
               : {}),
+            recentLogsIncluded: recentLogs.included,
+            recentLogsCount: recentLogs.count,
           })
 
           // Verify exact actual base snapshot size + protected dirs fit within maxTotalMb before creating directory.
+          const recentLogsBytes = recentLogs.included
+            ? Buffer.byteLength(recentLogs.content, 'utf8')
+            : 0
           const actualBaseBytes =
             (includeWindowPng && pending.pngBuffer ? pending.pngBuffer.length : 0) +
             decodedExtras.reduce((sum, item) => sum + item.buffer.length, 0) +
             Buffer.byteLength(sessionStateJson, 'utf8') +
+            recentLogsBytes +
             Buffer.byteLength(contextMd, 'utf8')
           const existingOwned = await inspectOwnedSnapshotDirectories(safeOutputDir)
           const protectedDirs = this.collectProtectedDirNames()
@@ -840,6 +963,14 @@ export class LocalTelemetryController {
               encoding: 'utf8',
               mode: 0o600,
             }),
+            ...(recentLogs.included
+              ? [
+                  writeFile(join(snapshotDir, 'recent-logs.jsonl'), recentLogs.content, {
+                    encoding: 'utf8',
+                    mode: 0o600,
+                  }),
+                ]
+              : []),
             writeFile(join(snapshotDir, 'context.md'), contextMd, {
               encoding: 'utf8',
               mode: 0o600,
@@ -899,6 +1030,9 @@ export class LocalTelemetryController {
               note: input.note,
               screenshotFiles,
               sessionStateIncluded,
+              recentLogsIncluded: recentLogs.included,
+              recentLogsCount: recentLogs.count,
+              ...(remoteViewSummary ? { remoteViewSummary } : {}),
               ...(sessionStateDigest ? { sessionStateDigest } : {}),
               analysis: this.options.config.analysis,
             })
@@ -1027,6 +1161,9 @@ export class LocalTelemetryController {
 
   beginShutdown(): void {
     this.shuttingDown = true
+    if (!this.lifecycleAbortController.signal.aborted) {
+      this.lifecycleAbortController.abort()
+    }
     this.clearPendingCapture()
     this.analyzer.beginShutdown()
   }
@@ -1051,6 +1188,9 @@ export class LocalTelemetryController {
 
   dispose(): void {
     this.disposed = true
+    if (!this.lifecycleAbortController.signal.aborted) {
+      this.lifecycleAbortController.abort()
+    }
     this.clearPendingCapture()
     this.analyzer.dispose()
   }
@@ -1065,9 +1205,9 @@ export class LocalTelemetryController {
   }
 
   /**
-   * Serialized byte reservation gate for analysis outputs (`analysis-prompt.md`, `analysis-partial.md`,
-   * and `analysis.md`). Prunes older unprotected snapshots first to make room, accounts for
-   * in-flight reservations across queued writes, and returns an idempotent release callback once committed.
+   * Serialized byte reservation gate for analysis outputs (`analysis-settings.json` and `analysis.md`).
+   * Prunes older unprotected snapshots first to make room, accounts for in-flight reservations
+   * across queued writes, and returns an idempotent release callback once committed.
    */
   private reserveAnalysisBytes(
     snapshotId: string,

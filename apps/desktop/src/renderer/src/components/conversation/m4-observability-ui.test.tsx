@@ -288,6 +288,66 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     expect(stopBtn).toBeTruthy()
     if (stopBtn) fireEvent.click(stopBtn)
     expect(onStop).toHaveBeenCalledTimes(2)
+
+    // Specialist role prefix (`@aide · ...`) renders for specialist runs, while Lead omits `@lead`.
+    rerender(
+      <LoopBreakerBar
+        sessionId="11111111-1111-4111-8111-111111111111"
+        state={{
+          status: 'warning',
+          autoPauseEnabled: false,
+          reason: 'repeat_tool',
+          roleSlug: 'aide',
+          toolName: 'bash',
+          repeatCount: 4,
+        }}
+        responseInProgress
+        stopping={false}
+        onSteer={onSteer}
+        onStop={onStop}
+        onRespond={onRespond}
+      />,
+    )
+    expect(screen.getByText('@aide · Repeated bash (4x)')).toBeTruthy()
+
+    rerender(
+      <LoopBreakerBar
+        sessionId="11111111-1111-4111-8111-111111111111"
+        state={{
+          status: 'warning',
+          autoPauseEnabled: false,
+          reason: 'repeat_error',
+          roleSlug: 'aide',
+          repeatCount: 3,
+        }}
+        responseInProgress
+        stopping={false}
+        onSteer={onSteer}
+        onStop={onStop}
+        onRespond={onRespond}
+      />,
+    )
+    expect(screen.getByText('@aide · Repeated errors (3x)')).toBeTruthy()
+
+    rerender(
+      <LoopBreakerBar
+        sessionId="11111111-1111-4111-8111-111111111111"
+        state={{
+          status: 'warning',
+          autoPauseEnabled: false,
+          reason: 'repeat_error',
+          roleSlug: 'lead',
+          repeatCount: 3,
+        }}
+        responseInProgress
+        stopping={false}
+        onSteer={onSteer}
+        onStop={onStop}
+        onRespond={onRespond}
+      />,
+    )
+    expect(screen.getByText('Repeated errors (3x)')).toBeTruthy()
+    expect(screen.queryByText(/@lead/u)).toBeNull()
   })
 
   it('4B: yields optimistic loopBreaker override on same-ms healthy patch and utility restart undefined', async () => {
