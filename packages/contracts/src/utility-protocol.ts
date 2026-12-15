@@ -9,6 +9,7 @@ import type {
   RemoteControlSasConfirmInput,
   RemoteControlSidebarOrderInput,
   RemoteControlStatus,
+  RemoteControlTerminalAccessInput,
   RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
   RemoteRelaySettingsInput,
@@ -409,12 +410,18 @@ import {
 } from './skills.js'
 import {
   MAX_TOTAL_TERMINALS,
+  terminalClaimControlInputSchema,
+  terminalClaimControlResultSchema,
   terminalCloseInputSchema,
   terminalCloseResultSchema,
   terminalCreateInputSchema,
   terminalListInputSchema,
   terminalListResultSchema,
   terminalOutputEventSchema,
+  terminalReleaseRemoteControlInputSchema,
+  terminalReleaseRemoteControlResultSchema,
+  terminalRemoteViewInputSchema,
+  terminalRemoteViewResultSchema,
   terminalResizeInputSchema,
   terminalResizeResultSchema,
   terminalSnapshotInputSchema,
@@ -425,8 +432,11 @@ import {
   terminalVisibilityResultSchema,
   terminalWriteInputSchema,
   terminalWriteResultSchema,
+  type RemoteTerminalCapabilities,
   type TerminalAckOutputInput,
   type TerminalAckOutputResult,
+  type TerminalClaimControlInput,
+  type TerminalClaimControlResult,
   type TerminalCloseInput,
   type TerminalCloseResult,
   type TerminalCreateInput,
@@ -436,6 +446,8 @@ import {
   type TerminalOutputEvent,
   type TerminalReleaseProjectViewsInput,
   type TerminalReleaseProjectViewsResult,
+  type TerminalRemoteViewInput,
+  type TerminalRemoteViewResult,
   type TerminalResizeInput,
   type TerminalResizeResult,
   type TerminalSnapshotInput,
@@ -1133,11 +1145,13 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('terminal.list.request'),
     requestId: z.string().uuid(),
     input: terminalListInputSchema,
+    ownerKey: z.string().uuid().optional(),
   }),
   z.strictObject({
     type: z.literal('terminal.create.request'),
     requestId: z.string().uuid(),
     input: terminalCreateInputSchema,
+    ownerKey: z.string().uuid().optional(),
   }),
   z.strictObject({
     type: z.literal('terminal.visibility.request'),
@@ -1148,11 +1162,13 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('terminal.write.request'),
     requestId: z.string().uuid(),
     input: terminalWriteInputSchema,
+    ownerKey: z.string().uuid().optional(),
   }),
   z.strictObject({
     type: z.literal('terminal.resize.request'),
     requestId: z.string().uuid(),
     input: terminalResizeInputSchema,
+    ownerKey: z.string().uuid().optional(),
   }),
   z.strictObject({
     type: z.literal('terminal.close.request'),
@@ -1163,6 +1179,23 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('terminal.snapshot.request'),
     requestId: z.string().uuid(),
     input: terminalSnapshotInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('terminal.remote-view.request'),
+    requestId: z.string().uuid(),
+    input: terminalRemoteViewInputSchema,
+    ownerKey: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.claim-control.request'),
+    requestId: z.string().uuid(),
+    input: terminalClaimControlInputSchema,
+    ownerKey: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.release-remote-control.request'),
+    requestId: z.string().uuid(),
+    input: terminalReleaseRemoteControlInputSchema,
   }),
   z.strictObject({
     type: z.literal('workspace-search.query.request'),
@@ -1218,6 +1251,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('project-scripts.run.request'),
     requestId: z.string().uuid(),
     input: projectScriptRunInputSchema,
+    ownerKey: z.string().uuid().optional(),
   }),
   z.strictObject({
     type: z.literal('local-telemetry.session-state.request'),
@@ -1658,6 +1692,21 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     type: z.literal('terminal.snapshot.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(terminalSnapshotResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.remote-view.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(terminalRemoteViewResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.claim-control.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(terminalClaimControlResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('terminal.release-remote-control.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(terminalReleaseRemoteControlResultSchema),
   }),
   z.strictObject({
     type: z.literal('workspace-search.query.response'),
@@ -2101,6 +2150,13 @@ export interface DesktopBridge {
   resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>>
   closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>>
   readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>>
+  readRemoteTerminalView?(
+    input: TerminalRemoteViewInput,
+  ): Promise<RpcResult<TerminalRemoteViewResult>>
+  getRemoteTerminalCapabilities?(): Promise<RpcResult<RemoteTerminalCapabilities>>
+  claimTerminalControl?(
+    input: TerminalClaimControlInput,
+  ): Promise<RpcResult<TerminalClaimControlResult>>
   consumeTerminalLastExitNotice(): Promise<RpcResult<TerminalLastExitNotice | null>>
   onTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   onTerminalState(listener: (event: TerminalStateEvent) => void): () => void
@@ -2130,6 +2186,9 @@ export interface DesktopBridge {
   clearRemoteRelaySettings?(): Promise<RpcResult<RemoteControlStatus>>
   setRemoteHostEnabled?(
     input: RemoteControlHostEnabledInput,
+  ): Promise<RpcResult<RemoteControlStatus>>
+  setRemoteTerminalAccess?(
+    input: RemoteControlTerminalAccessInput,
   ): Promise<RpcResult<RemoteControlStatus>>
   startRemotePairing?(): Promise<RpcResult<RemoteControlStatus>>
   cancelRemotePairing?(): Promise<RpcResult<RemoteControlStatus>>

@@ -25,6 +25,8 @@ import {
   terminalPortDetachMessageSchema,
   terminalPortRevokedEventSchema,
   type RpcResult,
+  type TerminalClaimControlInput,
+  type TerminalClaimControlResult,
   type TerminalCloseInput,
   type TerminalCloseResult,
   type TerminalCreateInput,
@@ -35,7 +37,12 @@ import {
   type TerminalPortAttachResponse,
   type TerminalPortRevokedEvent,
   type TerminalQuitSummaryRow,
+  type TerminalReleaseRemoteControlInput,
+  type TerminalReleaseRemoteControlResult,
+  type TerminalRemoteViewInput,
+  type TerminalRemoteViewResult,
   type TerminalResizeInput,
+  type TerminalResizeResult,
   type TerminalSnapshotInput,
   type TerminalSnapshotResult,
   type TerminalStateEvent,
@@ -86,6 +93,7 @@ const MAX_CLOSED_TERMINAL_TOMBSTONES = 256
 const MAX_IN_FLIGHT_FEEDS_PER_TERMINAL = 2
 const MAX_INPUT_STREAMS_PER_TERMINAL = 32
 const DEFAULT_DIRECT_SUBSCRIPTION_STALL_MS = 10_000
+const LOCAL_CONTROLLER_OWNER_KEY = 'local'
 
 export interface TerminalDirectPortLike {
   postMessage(message: unknown): void
@@ -119,6 +127,8 @@ interface QueuedOutputSlice {
 
 interface ManagedTerminalEntry {
   summary: TerminalSummary
+  controllerOwnerKey: string
+  controllerGeneration: number
   helper: TerminalHelperClient
   startupPromise?: Promise<void> | undefined
   startupAbort?: AbortController | undefined
@@ -266,6 +276,10 @@ export class TerminalManager {
   private readonly activeByProject = new Map<string, string>()
   private readonly projectArchiveLockCounts = new Map<string, number>()
   private readonly worktreeArchiveLockCounts = new Map<string, number>()
+  private readonly activeRemoteScriptTokens = new Set<{
+    readonly ownerKey: string
+    revoked: boolean
+  }>()
   private readonly recentCreates = new Map<
     string,
     { projectId: string; promise: Promise<RpcResult<TerminalSummary>>; expiresAt: number }
@@ -286,7 +300,32 @@ export class TerminalManager {
 
   constructor(private readonly options: TerminalManagerOptions) {}
 
-  list(input: TerminalListInput): RpcResult<TerminalListResult> {
+  private projectSummaryForCaller(
+    entry: ManagedTerminalEntry,
+    callerOwnerKey?: string,
+  ): TerminalSummary {
+    if (!callerOwnerKey || callerOwnerKey === LOCAL_CONTROLLER_OWNER_KEY) {
+      return entry.summary
+    }
+    const { remoteControlled: _ignored, ...base } = entry.summary
+    return {
+      ...base,
+      controlRole: entry.controllerOwnerKey === callerOwnerKey ? 'controller' : 'observer',
+    }
+  }
+
+  private setEntryController(entry: ManagedTerminalEntry, nextOwnerKey: string): boolean {
+    if (entry.controllerOwnerKey === nextOwnerKey) return false
+    entry.controllerOwnerKey = nextOwnerKey
+    entry.controllerGeneration += 1
+    const { remoteControlled: _prev, ...rest } = entry.summary
+    entry.summary =
+      nextOwnerKey === LOCAL_CONTROLLER_OWNER_KEY ? rest : { ...rest, remoteControlled: true }
+    this.emitStateUpsert(entry.summary)
+    return true
+  }
+
+  list(input: TerminalListInput, ownerKey?: string): RpcResult<TerminalListResult> {
     if (this.disposed) {
       return {
         ok: false,
@@ -296,7 +335,7 @@ export class TerminalManager {
     const projectTerminals = [...this.terminals.values()]
       .filter((entry) => entry.summary.projectId === input.projectId)
       .toSorted((a, b) => a.summary.index - b.summary.index)
-      .map((entry) => entry.summary)
+      .map((entry) => this.projectSummaryForCaller(entry, ownerKey))
 
     const recordedActive = this.activeByProject.get(input.projectId)
     const activeTerminalId =
@@ -314,15 +353,23 @@ export class TerminalManager {
     }
   }
 
-  create(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>> {
+  create(input: TerminalCreateInput, ownerKey?: string): Promise<RpcResult<TerminalSummary>> {
     this.pruneRecentCreates()
-    const dedupeKey = `${input.projectId}:${input.requestId}`
+    const caller = ownerKey ?? LOCAL_CONTROLLER_OWNER_KEY
+    const dedupeKey = `${caller}:${input.projectId}:${input.requestId}`
     const existingRequest = this.recentCreates.get(dedupeKey)
     if (existingRequest) {
       return existingRequest.promise
     }
 
-    const work = this.createInternal(input)
+    const work = this.createInternal(input, { ownerKey: caller }).then((result) => {
+      if (!result.ok) return result
+      const live = this.terminals.get(result.value.id)
+      return {
+        ok: true as const,
+        value: live ? this.projectSummaryForCaller(live, caller) : result.value,
+      }
+    })
     if (this.recentCreates.size >= MAX_RECENT_CREATES) {
       const oldestKey = this.recentCreates.keys().next().value
       if (oldestKey !== undefined) this.recentCreates.delete(oldestKey)
@@ -337,7 +384,10 @@ export class TerminalManager {
 
   private createInternal(
     input: TerminalCreateInput,
-    internalOptions?: { readonly reserveForScript?: boolean | undefined },
+    internalOptions?: {
+      readonly reserveForScript?: boolean | undefined
+      readonly ownerKey?: string | undefined
+    },
   ): Promise<RpcResult<TerminalSummary>> {
     if (this.disposed || this.options.isQuitSealed()) {
       return Promise.resolve({
@@ -431,6 +481,7 @@ export class TerminalManager {
     const rows = clampInt(input.rows ?? DEFAULT_ROWS, MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS)
     const defaultTitle = input.title?.trim() || `Terminal ${index}`
 
+    const initialController = internalOptions?.ownerKey ?? LOCAL_CONTROLLER_OWNER_KEY
     const summary: TerminalSummary = {
       id: terminalId,
       projectId: input.projectId,
@@ -454,6 +505,7 @@ export class TerminalManager {
       seq: 0,
       inputEpoch: 1,
       inputModes: { bracketedPaste: false, applicationCursor: false },
+      ...(initialController !== LOCAL_CONTROLLER_OWNER_KEY ? { remoteControlled: true } : {}),
     }
 
     const helper = new TerminalHelperClient({
@@ -559,6 +611,8 @@ export class TerminalManager {
     const startupAbort = new AbortController()
     const entry: ManagedTerminalEntry = {
       summary,
+      controllerOwnerKey: initialController,
+      controllerGeneration: 1,
       helper,
       startupAbort,
       visible: false,
@@ -650,7 +704,12 @@ export class TerminalManager {
             { cause: dirError },
           )
         }
-        throw dirError
+        throw new Error(
+          targetResolution.worktreeId
+            ? 'Worktree directory is unavailable on disk.'
+            : 'Project directory is unavailable on disk.',
+          { cause: dirError },
+        )
       }
       checkStillAdmitted()
 
@@ -1013,7 +1072,78 @@ export class TerminalManager {
     )
   }
 
-  write(input: TerminalWriteInput): RpcResult<{ written: true; acceptedSeq: number }> {
+  claimControl(
+    input: TerminalClaimControlInput,
+    ownerKey?: string,
+  ): RpcResult<TerminalClaimControlResult> {
+    if (this.disposed || this.options.isQuitSealed()) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Pact is exiting; terminal control is unavailable.' },
+      }
+    }
+    const entry = this.terminals.get(input.terminalId)
+    if (!entry || entry.closingPromise || entry.summary.state === 'closing') {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Terminal session was not found.' },
+      }
+    }
+    if (entry.scriptDispatchInFlight) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Terminal is busy starting a quick script.' },
+      }
+    }
+    const caller = ownerKey ?? LOCAL_CONTROLLER_OWNER_KEY
+    if (entry.controllerOwnerKey === caller) {
+      return {
+        ok: true,
+        value: { claimed: true, terminal: this.projectSummaryForCaller(entry, caller) },
+      }
+    }
+    if (input.onlyIfUncontested) {
+      const canClaimUncontested =
+        caller !== LOCAL_CONTROLLER_OWNER_KEY &&
+        entry.controllerOwnerKey === LOCAL_CONTROLLER_OWNER_KEY &&
+        !entry.visible
+      if (!canClaimUncontested) {
+        return {
+          ok: true,
+          value: { claimed: false, terminal: this.projectSummaryForCaller(entry, caller) },
+        }
+      }
+    }
+    this.setEntryController(entry, caller)
+    return {
+      ok: true,
+      value: { claimed: true, terminal: this.projectSummaryForCaller(entry, caller) },
+    }
+  }
+
+  releaseRemoteControl(
+    input: TerminalReleaseRemoteControlInput,
+  ): RpcResult<TerminalReleaseRemoteControlResult> {
+    for (const token of this.activeRemoteScriptTokens) {
+      if (input.ownerKey === undefined || token.ownerKey === input.ownerKey) {
+        token.revoked = true
+      }
+    }
+    let released = 0
+    for (const entry of this.terminals.values()) {
+      if (entry.controllerOwnerKey === LOCAL_CONTROLLER_OWNER_KEY) continue
+      if (input.ownerKey !== undefined && entry.controllerOwnerKey !== input.ownerKey) continue
+      if (this.setEntryController(entry, LOCAL_CONTROLLER_OWNER_KEY)) {
+        released += 1
+      }
+    }
+    return { ok: true, value: { released } }
+  }
+
+  write(
+    input: TerminalWriteInput,
+    ownerKey?: string,
+  ): RpcResult<{ written: true; acceptedSeq: number }> {
     const entry = this.terminals.get(input.terminalId)
     if (!entry) {
       return {
@@ -1043,6 +1173,17 @@ export class TerminalManager {
       return {
         ok: false,
         error: { code: 'CONFLICT', message: 'Terminal is busy starting a quick script.' },
+      }
+    }
+    const caller = ownerKey ?? LOCAL_CONTROLLER_OWNER_KEY
+    if (entry.controllerOwnerKey !== caller) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Another device currently controls this terminal. Take over control before typing.',
+        },
       }
     }
     if (input.expectedEpoch !== entry.summary.inputEpoch) {
@@ -1088,7 +1229,10 @@ export class TerminalManager {
     return { ok: true, value: { written: true, acceptedSeq: input.chunkSeq } }
   }
 
-  async resize(input: TerminalResizeInput): Promise<RpcResult<{ resized: true }>> {
+  async resize(
+    input: TerminalResizeInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalResizeResult>> {
     const entry = this.terminals.get(input.terminalId)
     if (!entry) {
       return {
@@ -1096,10 +1240,29 @@ export class TerminalManager {
         error: { code: 'CONFLICT', message: 'Terminal session was not found.' },
       }
     }
+    const caller = ownerKey ?? LOCAL_CONTROLLER_OWNER_KEY
+    if (entry.controllerOwnerKey !== caller) {
+      if (caller === LOCAL_CONTROLLER_OWNER_KEY) {
+        return { ok: true, value: { resized: false } }
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message:
+            'Another device currently controls this terminal. Take over control before resizing.',
+        },
+      }
+    }
+    const prevCols = entry.summary.cols
+    const prevRows = entry.summary.rows
     const cols = clampInt(input.cols, MIN_TERMINAL_COLS, MAX_TERMINAL_COLS)
     const rows = clampInt(input.rows, MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS)
     entry.summary = { ...entry.summary, cols, rows }
     entry.helper.resize(cols, rows)
+    if (caller !== LOCAL_CONTROLLER_OWNER_KEY && (prevCols !== cols || prevRows !== rows)) {
+      this.emitStateUpsert(entry.summary)
+    }
     if (!entry.workerCreated) {
       return { ok: true, value: { resized: true } }
     }
@@ -1112,9 +1275,19 @@ export class TerminalManager {
       })
       return { ok: true, value: { resized: true } }
     } catch {
+      if (
+        this.terminals.get(input.terminalId) === entry &&
+        !entry.closingPromise &&
+        entry.summary.state !== 'closing'
+      ) {
+        this.emitStateUpsert(entry.summary)
+      }
       return {
         ok: false,
-        error: { code: 'INTERNAL', message: 'Failed to resize terminal buffer.' },
+        error: {
+          code: 'UNCERTAIN',
+          message: 'Terminal PTY resized, but display buffer sync could not be confirmed.',
+        },
       }
     }
   }
@@ -1198,10 +1371,67 @@ export class TerminalManager {
     }
   }
 
-  private scriptExecutionHost(): TerminalScriptExecutionHost<ManagedTerminalEntry> {
+  async readRemoteView(
+    input: TerminalRemoteViewInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalRemoteViewResult>> {
+    const entry = this.terminals.get(input.terminalId)
+    if (!entry || entry.summary.projectId !== input.projectId) {
+      return {
+        ok: false,
+        error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
+      }
+    }
+    const epochMatched =
+      input.expectedInputEpoch === undefined ||
+      input.expectedInputEpoch === entry.summary.inputEpoch
+    try {
+      const rawReply = await this.requestWorker('remote-view', {
+        type: 'remote-view',
+        terminalId: input.terminalId,
+        ...(epochMatched && input.fromSeq !== undefined ? { fromSeq: input.fromSeq } : {}),
+        ...(epochMatched && input.snapshotVersion !== undefined
+          ? { snapshotVersion: input.snapshotVersion }
+          : {}),
+        ...(epochMatched && input.offset !== undefined ? { offset: input.offset } : {}),
+        ...(epochMatched && input.expectedCols !== undefined
+          ? { expectedCols: input.expectedCols }
+          : {}),
+        ...(epochMatched && input.expectedRows !== undefined
+          ? { expectedRows: input.expectedRows }
+          : {}),
+      })
+      const result = parseWorkerRemoteViewReply(rawReply, entry.summary)
+      if (!result) {
+        return {
+          ok: false,
+          error: { code: 'INTERNAL', message: 'Invalid terminal worker remote view response.' },
+        }
+      }
+      // Pure observer invariant: never mutate `entry.summary`, visibility, or local backpressure.
+      const projectedTerminal = this.projectSummaryForCaller(
+        { ...entry, summary: result.terminal },
+        ownerKey,
+      )
+      return { ok: true, value: { ...result, terminal: projectedTerminal } }
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: 'INTERNAL',
+          message: error instanceof Error ? error.message : 'Could not read remote terminal view.',
+        },
+      }
+    }
+  }
+
+  private scriptExecutionHost(options?: {
+    readonly isCallerAuthorized?: (() => boolean) | undefined
+  }): TerminalScriptExecutionHost<ManagedTerminalEntry> {
     return {
       isDisposed: () => this.disposed,
       isQuitSealed: () => this.options.isQuitSealed(),
+      ...(options?.isCallerAuthorized ? { isCallerAuthorized: options.isCallerAuthorized } : {}),
       projectCatalog: this.options.projectCatalog,
       isProjectArchiveLocked: (projectId) => this.isProjectArchiveLocked(projectId),
       isWorktreeArchiveLocked: (worktreeId) => this.isWorktreeArchiveLocked(worktreeId),
@@ -1217,8 +1447,8 @@ export class TerminalManager {
       terminals: this.terminals,
       activeByProject: this.activeByProject,
       workerRequestTimeoutMs: WORKER_REQUEST_TIMEOUT_MS,
-      createForScript: (createInput) =>
-        this.createInternal(createInput, { reserveForScript: true }),
+      createForScript: (createInput, ownerKey) =>
+        this.createInternal(createInput, { reserveForScript: true, ownerKey }),
       emitStateUpsert: (summary) => this.emitStateUpsert(summary),
       shutdownEntry: (entry, shutdownOptions) => this.shutdownEntry(entry, shutdownOptions),
       requestWorkerTail: (terminalId, maxBytes) =>
@@ -1234,7 +1464,35 @@ export class TerminalManager {
    * Authoritative, single-owner script execution path for Project Quick Scripts.
    */
   async runScriptCommand(input: RunScriptCommandInput): Promise<RpcResult<RunScriptCommandResult>> {
-    return runTerminalScriptCommand(this.scriptExecutionHost(), input)
+    const token =
+      input.ownerKey && input.ownerKey !== LOCAL_CONTROLLER_OWNER_KEY
+        ? { ownerKey: input.ownerKey, revoked: false }
+        : undefined
+    if (token) this.activeRemoteScriptTokens.add(token)
+    let result: RpcResult<RunScriptCommandResult>
+    try {
+      result = await runTerminalScriptCommand(
+        this.scriptExecutionHost({
+          isCallerAuthorized: () => !token?.revoked,
+        }),
+        input,
+      )
+    } finally {
+      if (token) this.activeRemoteScriptTokens.delete(token)
+    }
+    if (!result.ok || !input.ownerKey) return result
+    const live = this.terminals.get(result.value.terminal.id)
+    if (!live) return result
+    return {
+      ok: true,
+      value: {
+        ...result.value,
+        terminal: this.projectSummaryForCaller(
+          { ...live, summary: result.value.terminal },
+          input.ownerKey,
+        ),
+      },
+    }
   }
 
   private resolveTailWaiters(entry: ManagedTerminalEntry, forceAll = false): void {
@@ -1966,6 +2224,7 @@ export class TerminalManager {
       | Omit<Extract<TerminalWorkerRequest, { type: 'feed' }>, 'id'>
       | Omit<Extract<TerminalWorkerRequest, { type: 'resize' }>, 'id'>
       | Omit<Extract<TerminalWorkerRequest, { type: 'snapshot' }>, 'id'>
+      | Omit<Extract<TerminalWorkerRequest, { type: 'remote-view' }>, 'id'>
       | Omit<Extract<TerminalWorkerRequest, { type: 'tail' }>, 'id'>
       | Omit<Extract<TerminalWorkerRequest, { type: 'destroy' }>, 'id'>,
   ): Promise<unknown> {
@@ -2073,6 +2332,98 @@ function parseWorkerSnapshotReply(
       kind: 'snapshot',
       terminal,
       snapshotVersion,
+      cols,
+      rows,
+      offset,
+      totalBytes,
+      text,
+      nextOffset,
+      inputModes,
+    }
+  }
+
+  return undefined
+}
+
+function parseWorkerRemoteViewReply(
+  raw: unknown,
+  currentSummary: TerminalSummary,
+): TerminalRemoteViewResult | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const kind = Reflect.get(raw, 'kind')
+  const inputModes = parseInputModes(Reflect.get(raw, 'inputModes'))
+  const cols = Reflect.get(raw, 'cols')
+  const rows = Reflect.get(raw, 'rows')
+  if (!inputModes || typeof cols !== 'number' || typeof rows !== 'number') return undefined
+
+  if (kind === 'unchanged') {
+    const seq = Reflect.get(raw, 'seq')
+    if (typeof seq !== 'number') return undefined
+    const terminal: TerminalSummary = { ...currentSummary, cols, rows, seq, inputModes }
+    return { kind: 'unchanged', terminal, seq }
+  }
+
+  if (kind === 'delta') {
+    const fromSeq = Reflect.get(raw, 'fromSeq')
+    const toSeq = Reflect.get(raw, 'toSeq')
+    const hasMore = Reflect.get(raw, 'hasMore')
+    const rawChunks = Reflect.get(raw, 'chunks')
+    if (
+      typeof fromSeq !== 'number' ||
+      typeof toSeq !== 'number' ||
+      typeof hasMore !== 'boolean' ||
+      !Array.isArray(rawChunks)
+    ) {
+      return undefined
+    }
+    const chunks = rawChunks.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const seq = Reflect.get(item, 'seq')
+      const previousSeq = Reflect.get(item, 'previousSeq')
+      const data = Reflect.get(item, 'data')
+      return typeof seq === 'number' && typeof previousSeq === 'number' && typeof data === 'string'
+        ? [{ seq, previousSeq, data }]
+        : []
+    })
+    const terminal: TerminalSummary = {
+      ...currentSummary,
+      cols,
+      rows,
+      seq: Math.max(currentSummary.seq, toSeq),
+      inputModes,
+    }
+    return { kind: 'delta', terminal, fromSeq, toSeq, hasMore, chunks }
+  }
+
+  if (kind === 'snapshot') {
+    const snapshotVersion = Reflect.get(raw, 'snapshotVersion')
+    const seq = Reflect.get(raw, 'seq')
+    const offset = Reflect.get(raw, 'offset')
+    const totalBytes = Reflect.get(raw, 'totalBytes')
+    const text = Reflect.get(raw, 'text')
+    const nextOffset = Reflect.get(raw, 'nextOffset')
+    if (
+      typeof snapshotVersion !== 'number' ||
+      typeof seq !== 'number' ||
+      typeof offset !== 'number' ||
+      typeof totalBytes !== 'number' ||
+      typeof text !== 'string' ||
+      (nextOffset !== null && typeof nextOffset !== 'number')
+    ) {
+      return undefined
+    }
+    const terminal: TerminalSummary = {
+      ...currentSummary,
+      cols,
+      rows,
+      seq: Math.max(currentSummary.seq, seq),
+      inputModes,
+    }
+    return {
+      kind: 'snapshot',
+      terminal,
+      snapshotVersion,
+      seq,
       cols,
       rows,
       offset,

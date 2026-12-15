@@ -10,6 +10,7 @@ import type {
   RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
   RemoteRelaySettingsInput,
+  RemoteTerminalAccessMode,
   RpcResult,
   SessionCatalogChange,
   SessionGroupMutation,
@@ -418,6 +419,7 @@ export interface RemoteControlFlow {
   readonly saveRelay: (input: RemoteRelaySettingsInput) => Promise<boolean>
   readonly clearRelay: () => Promise<boolean>
   readonly setHostEnabled: (enabled: boolean) => Promise<boolean>
+  readonly setTerminalAccess: (access: RemoteTerminalAccessMode) => Promise<boolean>
   readonly startPairing: () => Promise<boolean>
   readonly cancelPairing: () => Promise<void>
   readonly confirmPairingSas: (sasCode: string) => Promise<boolean>
@@ -1262,6 +1264,12 @@ export function useRemoteControl(options?: {
       runAction(
         window.pact.setRemoteHostEnabled
           ? () => window.pact.setRemoteHostEnabled!({ enabled })
+          : undefined,
+      ),
+    setTerminalAccess: (access) =>
+      runAction(
+        window.pact.setRemoteTerminalAccess
+          ? () => window.pact.setRemoteTerminalAccess!({ access })
           : undefined,
       ),
     startPairing: () =>

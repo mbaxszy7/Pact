@@ -33,6 +33,7 @@ import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-e
 import { ActiveHostRouter, REMOTE_WORKSPACE_RPC_METHODS } from './active-host-router'
 import {
   REMOTE_MEDIA_TIMEOUT_METHODS,
+  REMOTE_MUTATION_METHODS,
   REMOTE_SEND_TIMEOUT_METHODS,
   RemoteClientTransport,
 } from './remote-client-transport'
@@ -1645,5 +1646,91 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
 
     router.dispose()
     hostService.dispose()
+  })
+
+  it('provides local terminal capabilities fallback and routes remote terminal read RPCs over E2EE', async () => {
+    const localUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const dir = await makeTempDir()
+    const hostService = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: localUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'Local',
+    })
+    const router = new ActiveHostRouter(localUtility, hostService)
+    try {
+      const localCaps = await router.createRoutedWorkspaceClient().getRemoteTerminalCapabilities?.()
+      expect(localCaps).toEqual({
+        ok: true,
+        value: {
+          version: 1,
+          access: 'interactive',
+          canView: true,
+          canControl: true,
+          canRunSavedScripts: true,
+        },
+      })
+      expect(REMOTE_WORKSPACE_RPC_METHODS.getRemoteTerminalCapabilities).toEqual({
+        rpc: 'terminal.capabilities.request',
+        wrapInput: false,
+      })
+      expect(REMOTE_WORKSPACE_RPC_METHODS.readRemoteTerminalView).toEqual({
+        rpc: 'terminal.remote-view.request',
+        wrapInput: true,
+      })
+      expect(REMOTE_WORKSPACE_RPC_METHODS.listTerminals).toEqual({
+        rpc: 'terminal.list.request',
+        wrapInput: true,
+      })
+      expect('readTerminalSnapshot' in REMOTE_WORKSPACE_RPC_METHODS).toBe(false)
+      expect(REMOTE_MUTATION_METHODS.has('terminal.claim-control.request')).toBe(true)
+      expect(REMOTE_MUTATION_METHODS.has('terminal.resize.request')).toBe(true)
+      expect(REMOTE_MUTATION_METHODS.has('terminal.write.request')).toBe(true)
+
+      // Lease-bound interactive terminal RPCs fail fast while transport is reconnecting/offline instead of replaying onto a new session.
+      const clientIdentity = generateDeviceIdentity()
+      const hostIdentity = generateDeviceIdentity()
+      const disconnectedTransport = new RemoteClientTransport({
+        relayUrl: 'wss://relay.example.invalid/ws',
+        relayToken: 'test-token',
+        clientIdentity,
+        host: {
+          hostId: hostIdentity.deviceId,
+          name: 'OfflineHost',
+          platform: 'darwin',
+          ed25519PublicKey: hostIdentity.ed25519PublicKey,
+          x25519PublicKey: hostIdentity.x25519PublicKey,
+          pairedAt: '2026-12-15T06:00:00.000Z',
+        },
+        onStateChange: () => undefined,
+        onConversationPatch: () => undefined,
+        onSessionCatalogPush: () => undefined,
+      })
+      try {
+        const startedAt = Date.now()
+        for (const method of [
+          'terminal.claim-control.request',
+          'terminal.create.request',
+          'terminal.write.request',
+          'terminal.resize.request',
+          'terminal.close.request',
+          'project-scripts.run.request',
+        ] as const) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Verify each terminal mutation fails fast sequentially.
+          const res = await disconnectedTransport.call(method, { input: {} }, 5_000)
+          expect(res).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+        }
+        expect(Date.now() - startedAt).toBeLessThan(1_000)
+      } finally {
+        disconnectedTransport.dispose()
+      }
+    } finally {
+      router.dispose()
+      hostService.dispose()
+    }
   })
 })

@@ -266,6 +266,18 @@
     font-size: var(--text-caption);
   }
 
+  .pact-terminal-takeover-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.4375rem 0.875rem;
+    border-bottom: 1px solid var(--pact-border);
+    background: color-mix(in srgb, var(--pact-status-info-muted) 62%, var(--pact-surface-raised));
+    color: var(--pact-text-primary);
+    font-size: var(--text-caption);
+  }
+
   .pact-terminal-viewport {
     position: relative;
     flex: 1 1 0%;

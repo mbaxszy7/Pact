@@ -11,6 +11,7 @@ import {
   sessionPageCursorSchema,
   sessionPageScopeSchema,
 } from './runtime-and-sessions.js'
+import { remoteTerminalAccessModeSchema } from './terminal.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
 export const REMOTE_PROTOCOL_VERSION = 1 as const
@@ -294,6 +295,13 @@ export const remoteControlHostEnabledInputSchema = z.strictObject({
 })
 export type RemoteControlHostEnabledInput = z.infer<typeof remoteControlHostEnabledInputSchema>
 
+export const remoteControlTerminalAccessInputSchema = z.strictObject({
+  access: remoteTerminalAccessModeSchema,
+})
+export type RemoteControlTerminalAccessInput = z.infer<
+  typeof remoteControlTerminalAccessInputSchema
+>
+
 export const remoteControlSasConfirmInputSchema = z.strictObject({
   sasCode: remoteSasCodeSchema,
 })
@@ -359,6 +367,7 @@ export const remoteControlStatusSchema = z.strictObject({
   relayConnected: z.boolean(),
   relayErrorCode: remoteRelayErrorCodeSchema.optional(),
   hostEnabled: z.boolean(),
+  terminalAccess: remoteTerminalAccessModeSchema.optional(),
   hostDeviceId: remoteDeviceIdSchema.optional(),
   hostDeviceName: remoteDeviceNameSchema.optional(),
   hostPlatform: remoteDevicePlatformSchema,
@@ -750,10 +759,17 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'provider-usage.get.request',
   'provider-usage.refresh.request',
   'provider-usage.cancel.request',
+  'terminal.capabilities.request',
   'terminal.list.request',
-  'terminal.snapshot.request',
+  'terminal.remote-view.request',
+  'terminal.claim-control.request',
+  'terminal.create.request',
+  'terminal.write.request',
+  'terminal.resize.request',
+  'terminal.close.request',
   'terminal.tail.request',
   'project-scripts.list.request',
+  'project-scripts.run.request',
 ] as const
 
 export type RemoteAllowedRpcMethod = (typeof REMOTE_ALLOWED_RPC_METHOD_LIST)[number]
@@ -803,6 +819,13 @@ const REMOTE_TOP_LEVEL_OWNER_KEY_METHODS = new Set<string>([
   'conversation.image.read.request',
   'conversation.send.request',
   'side-chat.sync-main.request',
+  'terminal.list.request',
+  'terminal.remote-view.request',
+  'terminal.claim-control.request',
+  'terminal.create.request',
+  'terminal.write.request',
+  'terminal.resize.request',
+  'project-scripts.run.request',
 ])
 
 const REMOTE_INPUT_OWNER_ID_METHODS = new Set<string>([

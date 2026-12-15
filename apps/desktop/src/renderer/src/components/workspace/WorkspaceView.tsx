@@ -29,14 +29,9 @@ import type {
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
+  SkillSelection,
   TerminalSummary,
   WorkspaceSearchHit,
-} from '@pact/contracts'
-
-import {
-  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
-  MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
-  type SkillSelection,
 } from '@pact/contracts'
 
 import type { RemoteControlFlow } from '../../app/useRemoteControl'
@@ -105,6 +100,8 @@ import {
 import { focusTerminalView } from '../terminal/terminal-view-cache'
 import { TerminalPanel } from '../terminal/TerminalPanel'
 import {
+  useRemoteTerminalAccess,
+  useTerminalComposerActions,
   useWorkspaceTerminals,
   type TerminalScriptRunInfo,
   type WorkspaceTerminalsState,
@@ -390,12 +387,11 @@ interface InspectorSyncSignals {
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
+  const remoteCatalogProjects = props.remoteControl?.remoteCatalog?.projects
   const visibleSessions = remoteActive
     ? (props.remoteControl?.remoteCatalog?.sessions ?? [])
     : props.sessions
-  const visibleProjects = remoteActive
-    ? (props.remoteControl?.remoteCatalog?.projects ?? [])
-    : props.projects
+  const visibleProjects = remoteActive ? (remoteCatalogProjects ?? []) : props.projects
   const selectedSession = visibleSessions.find(
     (session) => session.id === props.selectedSessionId && session.status !== 'archived',
   )
@@ -474,7 +470,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [manageScriptsProjectId, setManageScriptsProjectId] = useState<string | undefined>()
-  const [fixingErrorTerminalId, setFixingErrorTerminalId] = useState<string | undefined>()
   const searchButtonRef = useRef<HTMLButtonElement>(null)
 
   const runsChangesSignature = useMemo(
@@ -919,159 +914,65 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     })
   }, [])
 
-  const localScopedProjectId = remoteActive ? undefined : activeProject?.id
-  const workspaceTerminals = useWorkspaceTerminals(
-    localScopedProjectId,
-    restoreFocusAfterTerminalCollapse,
-  )
-  const terminalsByProjectRef = useRef(workspaceTerminals.terminalsByProject)
-  useLayoutEffect(() => {
-    terminalsByProjectRef.current = workspaceTerminals.terminalsByProject
-  }, [workspaceTerminals.terminalsByProject])
-  const projectScripts = useProjectScripts(localScopedProjectId)
-  const runningScriptRef = useRef(false)
-  const fixingErrorRef = useRef(false)
-  const selectedSessionIdRef = useRef(selectedSession?.id)
-  useLayoutEffect(() => {
-    selectedSessionIdRef.current = selectedSession?.id
-  }, [selectedSession?.id])
+  const remoteTerminalAccess = useRemoteTerminalAccess({
+    remoteActive,
+    activeHostKey: props.remoteControl?.activeHostKey ?? 'local',
+    connectionState: props.remoteControl?.activeHost?.connectionState,
+    conversationComposerTerminals: props.conversationComposerTerminals,
+    onRemoveConversationTerminalAttachment: props.onRemoveConversationTerminalAttachment,
+    selectedSessionId: selectedSession?.id,
+  })
+  const {
+    canView: remoteTerminalCanView,
+    canRunSavedScripts: remoteTerminalCanRunSavedScripts,
+    readOnly: remoteTerminalReadOnly,
+    scopeKey: remoteTerminalScopeKey,
+    handlePermissionDenied: handleRemoteTerminalPermissionDenied,
+  } = remoteTerminalAccess
 
-  const { onNotice, onAddConversationTerminalAttachment } = props
+  const localScopedProjectId = remoteActive ? undefined : activeProject?.id
+  const terminalScopedProjectId = remoteActive
+    ? remoteTerminalCanView
+      ? activeProject?.id
+      : undefined
+    : activeProject?.id
+  const scriptsScopedProjectId = remoteActive
+    ? remoteTerminalCanRunSavedScripts
+      ? activeProject?.id
+      : undefined
+    : activeProject?.id
+  const workspaceTerminals = useWorkspaceTerminals(
+    terminalScopedProjectId,
+    restoreFocusAfterTerminalCollapse,
+    {
+      remoteMode: remoteActive,
+      readOnly: remoteTerminalReadOnly,
+      scopeKey: remoteTerminalScopeKey,
+      onPermissionDenied: handleRemoteTerminalPermissionDenied,
+    },
+  )
+  const projectScripts = useProjectScripts(scriptsScopedProjectId, remoteTerminalScopeKey)
   const canEditConversationComposer = Boolean(
     selectedSession &&
     props.agentActionsEnabled &&
     (props.conversation?.sessionIssues?.inputGate ?? 'read_only') !== 'read_only',
   )
-
-  const handleRunProjectScript = async (script: ProjectScript): Promise<void> => {
-    if (runningScriptRef.current) return
-    runningScriptRef.current = true
-    projectScripts.setRunningScriptId(script.id)
-    try {
-      const result = await workspaceTerminals.runProjectScript(script.projectId, script.id, {
-        sessionId: selectedSession?.projectId === script.projectId ? selectedSession.id : undefined,
-        target: 'session_workspace',
-      })
-      if (!result.ok) {
-        onNotice(result.message || t('scripts.error.run_failed'))
-        return
-      }
-      projectScripts.applyRunSuccess(result.value.script)
-    } finally {
-      runningScriptRef.current = false
-      projectScripts.setRunningScriptId(undefined)
-    }
-  }
-
-  const handleFixTerminalError = useCallback(
-    async (terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo): Promise<void> => {
-      const targetSessionId = selectedSession?.id
-      if (
-        !targetSessionId ||
-        fixingErrorRef.current ||
-        !onAddConversationTerminalAttachment ||
-        typeof window.pact?.readTerminalTail !== 'function'
-      ) {
-        return
-      }
-      if (!canAttachTerminalRef.current?.()) {
-        onNotice(t('scripts.error.draft_locked'))
-        return
-      }
-      const startNavEpoch = workspaceTerminals.getProjectNavEpoch(terminal.projectId)
-      fixingErrorRef.current = true
-      setFixingErrorTerminalId(terminal.id)
-      try {
-        const result = await window.pact.readTerminalTail({
-          terminalId: terminal.id,
-          maxBytes: MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
-        })
-        if (!result.ok) {
-          onNotice(result.error.message || t('scripts.error.read_tail_failed'))
-          return
-        }
-        if (selectedSessionIdRef.current !== targetSessionId) return
-        if (!canAttachTerminalRef.current?.()) {
-          onNotice(t('scripts.error.draft_locked'))
-          return
-        }
-        const latestTerminal =
-          terminalsByProjectRef.current[terminal.projectId]?.find(
-            (item) => item.id === terminal.id,
-          ) ?? terminal
-        const terminalTitle = latestTerminal.defaultTitleIndex
-          ? t('placeholder.terminal', { index: String(latestTerminal.defaultTitleIndex) })
-          : latestTerminal.title
-        const command =
-          scriptRun?.command ||
-          latestTerminal.foregroundCommand ||
-          latestTerminal.lastCommand ||
-          undefined
-        const outcome = onAddConversationTerminalAttachment(
-          {
-            terminalId: latestTerminal.id,
-            title: terminalTitle,
-            ...(latestTerminal.defaultTitleIndex
-              ? { defaultTitleIndex: latestTerminal.defaultTitleIndex }
-              : {}),
-            cwd: latestTerminal.cwd,
-            ...(latestTerminal.worktreeBranch !== undefined
-              ? { worktreeBranch: latestTerminal.worktreeBranch }
-              : {}),
-            ...(command ? { command } : {}),
-            state: latestTerminal.state,
-            exitCode: result.value.exitCode ?? latestTerminal.exitCode ?? null,
-            inputEpoch: latestTerminal.inputEpoch,
-            capturedText: result.value.text,
-            capturedTruncated: result.value.truncated,
-            capturedAt: new Date().toISOString(),
-            tailStatus: 'ready',
-          },
-          targetSessionId,
-        )
-        if (outcome === 'limit') {
-          onNotice(
-            t('conversation.terminal.max_attached', { max: MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE }),
-          )
-          return
-        }
-        if (outcome === 'locked') {
-          onNotice(t('scripts.error.draft_locked'))
-          return
-        }
-        const navEpochMatches =
-          workspaceTerminals.getProjectNavEpoch(terminal.projectId) === startNavEpoch
-        if (navEpochMatches) {
-          workspaceTerminals.unmaximizeIfCurrent(terminal.projectId, startNavEpoch)
-          window.requestAnimationFrame(() => {
-            if (
-              selectedSessionIdRef.current !== targetSessionId ||
-              workspaceTerminals.getProjectNavEpoch(terminal.projectId) !== startNavEpoch
-            ) {
-              return
-            }
-            const composer = document.querySelector<HTMLElement>('.pact-composer-editor')
-            if (
-              composer &&
-              composer.isConnected &&
-              !composer.closest('[hidden]') &&
-              !composer.closest('[inert]')
-            ) {
-              composer.focus({ preventScroll: true })
-            }
-          })
-        }
-      } catch {
-        onNotice(t('scripts.error.read_tail_failed'))
-      } finally {
-        fixingErrorRef.current = false
-        setFixingErrorTerminalId((curr) => (curr === terminal.id ? undefined : curr))
-      }
-    },
-    [onAddConversationTerminalAttachment, onNotice, selectedSession?.id, t, workspaceTerminals],
-  )
+  const { fixingErrorTerminalId, handleRunProjectScript, handleFixTerminalError } =
+    useTerminalComposerActions({
+      selectedSessionId: selectedSession?.id,
+      selectedSessionProjectId: selectedSession?.projectId,
+      remoteActive,
+      workspaceTerminals,
+      projectScripts,
+      canAttachTerminalRef,
+      onAddConversationTerminalAttachment: props.onAddConversationTerminalAttachment,
+      onRemotePermissionDenied: handleRemoteTerminalPermissionDenied,
+      onNotice: props.onNotice,
+      t,
+    })
 
   const manageScriptsOpen = Boolean(
+    !remoteActive &&
     activeProject &&
     manageScriptsProjectId === activeProject.id &&
     !props.settingsPage &&
@@ -1079,16 +980,21 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     !props.projectDefaultsView,
   )
 
+  const terminalProjects = useMemo(
+    () =>
+      remoteActive ? (remoteTerminalCanView ? (remoteCatalogProjects ?? []) : []) : props.projects,
+    [props.projects, remoteActive, remoteCatalogProjects, remoteTerminalCanView],
+  )
   useEffect(() => {
-    const activeProjectIds = new Set(props.projects.map((p) => p.id))
+    const activeProjectIds = new Set(terminalProjects.map((p) => p.id))
     for (const cachedProjectId of Object.keys(workspaceTerminals.terminalsByProject)) {
       if (!activeProjectIds.has(cachedProjectId)) {
         workspaceTerminals.disposeProject(cachedProjectId)
       }
     }
-  }, [props.projects, workspaceTerminals])
+  }, [terminalProjects, workspaceTerminals])
 
-  const activeTerminalProjectId = remoteActive ? undefined : activeProject?.id
+  const activeTerminalProjectId = terminalScopedProjectId
   const activeTerminalList = activeTerminalProjectId
     ? (workspaceTerminals.terminalsByProject[activeTerminalProjectId] ?? [])
     : []
@@ -1421,7 +1327,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     onRequestRestoreCheckpoint: handleRequestRestoreCheckpoint,
     onPrepareWorkspaceChanges,
     onOpenWorkspaceChanges,
-    onNotice,
+    onNotice: props.onNotice,
   })
 
   const activeSpecialistBackOrigin =
@@ -1964,18 +1870,20 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                     activeTerminalProjectId ? handleToggleActiveProjectTerminal : undefined
                   }
                   terminalButtonRef={terminalButtonRef}
-                  projectScripts={activeTerminalProjectId ? projectScripts.scripts : undefined}
-                  primaryScript={activeTerminalProjectId ? projectScripts.primaryScript : undefined}
-                  runningScriptId={projectScripts.runningScriptId}
+                  projectScripts={scriptsScopedProjectId ? projectScripts.scripts : undefined}
+                  primaryScript={scriptsScopedProjectId ? projectScripts.primaryScript : undefined}
+                  runningScriptId={
+                    scriptsScopedProjectId ? projectScripts.runningScriptId : undefined
+                  }
                   nativePresentationSuspended={props.nativePresentationSuspended}
                   onRunProjectScript={
-                    activeTerminalProjectId
+                    scriptsScopedProjectId
                       ? (script) => void handleRunProjectScript(script)
                       : undefined
                   }
                   onOpenManageScripts={
-                    activeTerminalProjectId
-                      ? () => setManageScriptsProjectId(activeTerminalProjectId)
+                    localScopedProjectId
+                      ? () => setManageScriptsProjectId(localScopedProjectId)
                       : undefined
                   }
                 />
@@ -2143,10 +2051,21 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             onRequestRestoreCheckpoint={handleRequestRestoreCheckpoint}
             onUndoWorkspaceChanges={handleUndoWorkspaceChangesWithRefresh}
             onUndoWorkspaceFile={handleUndoWorkspaceFileWithRefresh}
+            terminalProjects={terminalProjects}
+            activeTerminalProjectId={activeTerminalProjectId}
+            terminalReadOnly={remoteTerminalReadOnly}
+            remoteTerminalScopeKey={remoteActive ? remoteTerminalScopeKey : undefined}
+            onRemoteTerminalPermissionDenied={
+              remoteActive ? handleRemoteTerminalPermissionDenied : undefined
+            }
             workspaceTerminals={workspaceTerminals}
             projectScripts={projectScripts}
-            onRunProjectScript={(script) => void handleRunProjectScript(script)}
-            onOpenManageScripts={(projectId) => setManageScriptsProjectId(projectId)}
+            onRunProjectScript={
+              scriptsScopedProjectId ? (script) => void handleRunProjectScript(script) : undefined
+            }
+            onOpenManageScripts={
+              localScopedProjectId ? (projectId) => setManageScriptsProjectId(projectId) : undefined
+            }
             onFixTerminalError={
               canEditConversationComposer
                 ? (terminal, scriptRun) => void handleFixTerminalError(terminal, scriptRun)
@@ -2248,6 +2167,11 @@ function WorkspaceContentWithTerminals({
   onRequestRestoreCheckpoint,
   onUndoWorkspaceChanges,
   onUndoWorkspaceFile,
+  terminalProjects,
+  activeTerminalProjectId,
+  terminalReadOnly,
+  remoteTerminalScopeKey,
+  onRemoteTerminalPermissionDenied,
   workspaceTerminals,
   projectScripts,
   onRunProjectScript,
@@ -2279,10 +2203,15 @@ function WorkspaceContentWithTerminals({
   ) => void
   onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
+  terminalProjects: Project[]
+  activeTerminalProjectId?: string | undefined
+  terminalReadOnly: boolean
+  remoteTerminalScopeKey?: string | undefined
+  onRemoteTerminalPermissionDenied?: ((source?: 'view' | 'control') => void) | undefined
   workspaceTerminals: WorkspaceTerminalsState
   projectScripts: ProjectScriptsController
-  onRunProjectScript: (script: ProjectScript) => void
-  onOpenManageScripts: (projectId: string) => void
+  onRunProjectScript?: ((script: ProjectScript) => void) | undefined
+  onOpenManageScripts?: ((projectId: string) => void) | undefined
   onFixTerminalError?:
     | ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void)
     | undefined
@@ -2311,7 +2240,7 @@ function WorkspaceContentWithTerminals({
   worktreeDelivery?: WorktreeDeliveryController | undefined
   onArchiveAndCleanWorktree: () => void
 }): ReactNode {
-  const activeProjectId = activeProject?.id
+  const activeProjectId = activeTerminalProjectId
   const activeUi = activeProjectId ? workspaceTerminals.uiByProject[activeProjectId] : undefined
   const activeTerminalVisible = Boolean(
     activeProjectId &&
@@ -2324,7 +2253,7 @@ function WorkspaceContentWithTerminals({
   const activeTerminalMaximized = Boolean(activeTerminalVisible && activeUi?.maximized)
   const mountedProjectIds = useMemo(() => {
     const ids = new Set<string>()
-    for (const project of props.projects) {
+    for (const project of terminalProjects) {
       if (
         workspaceTerminals.uiByProject[project.id]?.open ||
         (workspaceTerminals.terminalsByProject[project.id]?.length ?? 0) > 0
@@ -2333,7 +2262,7 @@ function WorkspaceContentWithTerminals({
       }
     }
     return [...ids]
-  }, [props.projects, workspaceTerminals.uiByProject, workspaceTerminals.terminalsByProject])
+  }, [terminalProjects, workspaceTerminals.uiByProject, workspaceTerminals.terminalsByProject])
 
   const activeTerminalOpenRef = useRef(activeTerminalVisible)
   useLayoutEffect(() => {
@@ -2467,12 +2396,26 @@ function WorkspaceContentWithTerminals({
             }
             onManualInput={(terminalId) => workspaceTerminals.clearTerminalScriptRun(terminalId)}
             nativePresentationSuspended={props.nativePresentationSuspended}
-            scripts={isCurrentProject ? projectScripts.scripts : undefined}
-            primaryScript={isCurrentProject ? projectScripts.primaryScript : undefined}
-            runningScriptId={isCurrentProject ? projectScripts.runningScriptId : undefined}
-            onRunScript={isCurrentProject ? onRunProjectScript : undefined}
+            scripts={
+              isCurrentProject && !terminalReadOnly && onRunProjectScript
+                ? projectScripts.scripts
+                : undefined
+            }
+            primaryScript={
+              isCurrentProject && !terminalReadOnly && onRunProjectScript
+                ? projectScripts.primaryScript
+                : undefined
+            }
+            runningScriptId={
+              isCurrentProject && !terminalReadOnly && onRunProjectScript
+                ? projectScripts.runningScriptId
+                : undefined
+            }
+            onRunScript={isCurrentProject && !terminalReadOnly ? onRunProjectScript : undefined}
             onOpenManageScripts={
-              isCurrentProject ? () => onOpenManageScripts(projectId) : undefined
+              isCurrentProject && !terminalReadOnly && onOpenManageScripts
+                ? () => onOpenManageScripts(projectId)
+                : undefined
             }
             activeScriptRun={
               activeTerminalForProject
@@ -2490,6 +2433,21 @@ function WorkspaceContentWithTerminals({
                 : undefined
             }
             fixingError={Boolean(fixingErrorTerminalId)}
+            readOnly={terminalReadOnly}
+            remoteScopeKey={remoteTerminalScopeKey}
+            onRemoteSummaryUpdated={
+              remoteTerminalScopeKey
+                ? (summary) => workspaceTerminals.updateRemoteTerminalSummary(summary)
+                : undefined
+            }
+            onRemotePermissionDenied={onRemoteTerminalPermissionDenied}
+            onTakeOverControl={(terminalId) =>
+              void workspaceTerminals.claimControl(projectId, terminalId)
+            }
+            takingOverControl={Boolean(
+              activeTerminalForProject &&
+              workspaceTerminals.claimingTerminalId === activeTerminalForProject.id,
+            )}
           />
         )
       })}

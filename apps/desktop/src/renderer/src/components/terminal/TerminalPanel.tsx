@@ -72,6 +72,12 @@ interface TerminalPanelProps {
   onFixError?: ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void) | undefined
   onAttachContext?: ((terminal: TerminalSummary) => void) | undefined
   fixingError?: boolean | undefined
+  readOnly?: boolean | undefined
+  remoteScopeKey?: string | undefined
+  onRemoteSummaryUpdated?: ((summary: TerminalSummary) => void) | undefined
+  onRemotePermissionDenied?: ((source?: 'view' | 'control') => void) | undefined
+  onTakeOverControl?: ((terminalId: string) => void) | undefined
+  takingOverControl?: boolean | undefined
 }
 
 function prefersReducedMotion(): boolean {
@@ -149,6 +155,12 @@ export function TerminalPanel({
   onFixError,
   onAttachContext,
   fixingError = false,
+  readOnly = false,
+  remoteScopeKey,
+  onRemoteSummaryUpdated,
+  onRemotePermissionDenied,
+  onTakeOverControl,
+  takingOverControl = false,
 }: TerminalPanelProps): React.JSX.Element {
   const { t } = useI18n()
   const panelRef = useRef<HTMLElement>(null)
@@ -179,7 +191,10 @@ export function TerminalPanel({
   const activeTerminalIdRef = useRef(activeTerminalId)
   const activeSummaryRef = useRef(activeTerminal)
   const onInputErrorRef = useRef(onInputError)
+  const tRef = useRef(t)
   const onManualInputRef = useRef(onManualInput)
+  const onRemoteSummaryUpdatedRef = useRef(onRemoteSummaryUpdated)
+  const onRemotePermissionDeniedRef = useRef(onRemotePermissionDenied)
   const prevSnapshotRef = useRef<{
     visible: boolean
     maximized: boolean
@@ -198,8 +213,20 @@ export function TerminalPanel({
     activeTerminalIdRef.current = activeTerminalId
     activeSummaryRef.current = activeTerminal
     onInputErrorRef.current = onInputError
+    tRef.current = t
     onManualInputRef.current = onManualInput
-  }, [visible, activeTerminalId, activeTerminal, onInputError, onManualInput])
+    onRemoteSummaryUpdatedRef.current = onRemoteSummaryUpdated
+    onRemotePermissionDeniedRef.current = onRemotePermissionDenied
+  }, [
+    visible,
+    activeTerminalId,
+    activeTerminal,
+    onInputError,
+    t,
+    onManualInput,
+    onRemoteSummaryUpdated,
+    onRemotePermissionDenied,
+  ])
 
   const popoversSuspended = !visible || nativePresentationSuspended
   useEffect(() => {
@@ -215,24 +242,54 @@ export function TerminalPanel({
   useLayoutEffect(() => {
     const summary = activeSummaryRef.current
     if (!visible || !activeTerminalId || !summary) return undefined
-    attachTerminalViewToSlot(summary, slotRef.current, platform, {
-      onInputReady: () => {
-        if (visibleRef.current && activeTerminalIdRef.current === activeTerminalId) {
-          fitAndResizeTerminalView(activeTerminalId)
-          focusTerminalView(activeTerminalId)
-        }
+    attachTerminalViewToSlot(
+      summary,
+      slotRef.current,
+      platform,
+      {
+        onInputReady: () => {
+          if (visibleRef.current && activeTerminalIdRef.current === activeTerminalId) {
+            const live = activeSummaryRef.current
+            const interactiveHere = remoteScopeKey
+              ? !readOnly && live?.controlRole === 'controller'
+              : !live?.remoteControlled
+            if (interactiveHere) {
+              fitAndResizeTerminalView(activeTerminalId)
+              focusTerminalView(activeTerminalId)
+            }
+          }
+        },
+        onInputError: (notice) => {
+          if (!notice) {
+            onInputErrorRef.current(activeTerminalId, undefined)
+            return
+          }
+          const message =
+            notice.kind === 'message'
+              ? notice.message
+              : notice.code === 'buffer_limit'
+                ? tRef.current('terminal.input_error.buffer_limit')
+                : notice.code === 'epoch_changed'
+                  ? tRef.current('terminal.input_error.epoch_changed')
+                  : tRef.current('terminal.input_error.unavailable')
+          onInputErrorRef.current(activeTerminalId, message)
+        },
+        onManualInput: () => {
+          onManualInputRef.current?.(activeTerminalId)
+        },
+        onRemoteSummaryUpdated: (updated) => {
+          onRemoteSummaryUpdatedRef.current?.(updated)
+        },
+        onRemotePermissionDenied: (source) => {
+          onRemotePermissionDeniedRef.current?.(source)
+        },
       },
-      onInputError: (message) => {
-        onInputErrorRef.current(activeTerminalId, message)
-      },
-      onManualInput: () => {
-        onManualInputRef.current?.(activeTerminalId)
-      },
-    })
+      remoteScopeKey ? { scopeKey: remoteScopeKey, readOnly } : undefined,
+    )
     return () => {
       detachTerminalView(activeTerminalId)
     }
-  }, [visible, activeTerminalId, platform])
+  }, [visible, activeTerminalId, platform, readOnly, remoteScopeKey])
 
   // Smooth height + opacity Open/Collapse and FLIP maximize transitions with zero post-fade flash.
   useLayoutEffect(() => {
@@ -445,7 +502,9 @@ export function TerminalPanel({
       resizeRafRef.current = window.requestAnimationFrame(() => {
         resizeRafRef.current = undefined
         if (panelRef.current?.getAttribute('data-animating') === 'true') return
-        fitAndResizeTerminalView(activeTerminalId)
+        if (!readOnly) {
+          fitAndResizeTerminalView(activeTerminalId)
+        }
         if (panelRef.current) {
           prevSnapshotRef.current.rect = panelRef.current.getBoundingClientRect()
           prevSnapshotRef.current.sheetRect = sheetFrameRef.current?.getBoundingClientRect() ?? null
@@ -461,7 +520,7 @@ export function TerminalPanel({
         resizeRafRef.current = undefined
       }
     }
-  }, [visible, activeTerminalId])
+  }, [visible, activeTerminalId, readOnly])
 
   // Track container dimensions cleanly and clamp height smoothly if window shrinks down to 720x520 minimum.
   useEffect(() => {
@@ -579,6 +638,26 @@ export function TerminalPanel({
         activeTerminal.state === 'running' &&
         !activeTerminal.hasActiveChild)),
   )
+  const canTakeOverTerminalState = Boolean(
+    activeTerminal &&
+    activeTerminal.state !== 'exited' &&
+    activeTerminal.state !== 'closing' &&
+    activeTerminal.state !== 'error',
+  )
+  const showRemoteObserverTakeover = Boolean(
+    !readOnly &&
+    remoteScopeKey &&
+    canTakeOverTerminalState &&
+    activeTerminal?.controlRole === 'observer' &&
+    onTakeOverControl,
+  )
+  const showLocalRemoteControlledTakeover = Boolean(
+    !remoteScopeKey &&
+    canTakeOverTerminalState &&
+    activeTerminal?.remoteControlled &&
+    onTakeOverControl,
+  )
+  const showTakeoverBar = showRemoteObserverTakeover || showLocalRemoteControlledTakeover
 
   return (
     <section
@@ -719,43 +798,47 @@ export function TerminalPanel({
                         ) : null}
                         <span className="sr-only">{statusAriaLabel(tab, t)}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="pact-terminal-tab-close"
-                        aria-label={t('terminal.tab.close', { title: tabTitle })}
-                        title={t('terminal.tab.close', { title: tabTitle })}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          onRequestCloseTab(tab.id)
-                        }}
-                      >
-                        <X aria-hidden="true" className="size-3" strokeWidth={2} />
-                      </button>
+                      {!readOnly ? (
+                        <button
+                          type="button"
+                          className="pact-terminal-tab-close"
+                          aria-label={t('terminal.tab.close', { title: tabTitle })}
+                          title={t('terminal.tab.close', { title: tabTitle })}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            onRequestCloseTab(tab.id)
+                          }}
+                        >
+                          <X aria-hidden="true" className="size-3" strokeWidth={2} />
+                        </button>
+                      ) : null}
                     </div>
                   )
                 })}
               </div>
-              <button
-                type="button"
-                className="pact-terminal-icon-btn"
-                aria-label={
-                  activeWorktreeBranch
-                    ? t('terminal.new_in_worktree_aria', { branch: activeWorktreeBranch })
-                    : t('terminal.new')
-                }
-                title={
-                  !canAddMore
-                    ? t('terminal.max_tabs', { max: MAX_TERMINALS_PER_PROJECT })
-                    : activeWorktreeBranch
-                      ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
+              {!readOnly ? (
+                <button
+                  type="button"
+                  className="pact-terminal-icon-btn"
+                  aria-label={
+                    activeWorktreeBranch
+                      ? t('terminal.new_in_worktree_aria', { branch: activeWorktreeBranch })
                       : t('terminal.new')
-                }
-                disabled={busy || !canAddMore}
-                onClick={onCreateTab}
-              >
-                <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
-              </button>
-              {activeWorktreeBranch && onCreateMainTab ? (
+                  }
+                  title={
+                    !canAddMore
+                      ? t('terminal.max_tabs', { max: MAX_TERMINALS_PER_PROJECT })
+                      : activeWorktreeBranch
+                        ? t('terminal.new_in_worktree_title', { branch: activeWorktreeBranch })
+                        : t('terminal.new')
+                  }
+                  disabled={busy || !canAddMore}
+                  onClick={onCreateTab}
+                >
+                  <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
+                </button>
+              ) : null}
+              {!readOnly && activeWorktreeBranch && onCreateMainTab ? (
                 <>
                   <button
                     type="button"
@@ -827,6 +910,14 @@ export function TerminalPanel({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {readOnly ? (
+                <span
+                  data-terminal-readonly-badge
+                  className="inline-flex h-[22px] shrink-0 items-center rounded-pill bg-status-info-muted px-2 text-[11.5px] font-medium text-status-info-foreground"
+                >
+                  {t('terminal.remote.readonly_badge')}
+                </span>
+              ) : null}
               {canShowFixError && activeTerminal && onFixError ? (
                 <button
                   type="button"
@@ -872,7 +963,9 @@ export function TerminalPanel({
                   <span>{t('conversation.terminal.attach_context')}</span>
                 </button>
               ) : null}
-              {onRunScript && onOpenManageScripts ? (
+              {!readOnly &&
+              onRunScript &&
+              (onOpenManageScripts || (scripts && scripts.length > 0)) ? (
                 <ProjectScriptsSplitButton
                   projectId={projectId}
                   scripts={scripts ?? []}
@@ -912,7 +1005,7 @@ export function TerminalPanel({
             </div>
           </div>
 
-          {pendingClose ? (
+          {pendingClose && !readOnly ? (
             <div
               className="pact-terminal-confirm-strip"
               role="alertdialog"
@@ -956,6 +1049,25 @@ export function TerminalPanel({
             </div>
           ) : null}
 
+          {showTakeoverBar && activeTerminal && onTakeOverControl ? (
+            <div data-terminal-takeover-bar className="pact-terminal-takeover-strip">
+              <output className="min-w-0 truncate">
+                {showRemoteObserverTakeover
+                  ? t('terminal.remote.host_active_hint')
+                  : t('terminal.remote.peer_active_hint')}
+              </output>
+              <button
+                type="button"
+                data-terminal-takeover-btn
+                disabled={takingOverControl}
+                onClick={() => onTakeOverControl(activeTerminal.id)}
+                className="pact-pressable h-6 shrink-0 cursor-pointer rounded-control border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-primary transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-60"
+              >
+                {t('terminal.remote.take_over')}
+              </button>
+            </div>
+          ) : null}
+
           {activeBannerError ? (
             <div className="pact-terminal-alert" role="alert">
               <span className="min-w-0 truncate text-danger">{activeBannerError}</span>
@@ -981,7 +1093,11 @@ export function TerminalPanel({
               <div ref={slotRef} className="pact-terminal-slot" />
             ) : (
               <div className="flex h-full items-center justify-center text-caption text-secondary">
-                {busy ? t('terminal.starting_shell') : t('terminal.empty_hint')}
+                {busy
+                  ? t('terminal.starting_shell')
+                  : readOnly
+                    ? t('terminal.remote.empty_readonly')
+                    : t('terminal.empty_hint')}
               </div>
             )}
           </div>

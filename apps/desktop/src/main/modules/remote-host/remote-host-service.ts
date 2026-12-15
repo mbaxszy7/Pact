@@ -15,6 +15,7 @@ import type {
   RemotePairingSessionState,
   RemoteRelayErrorCode,
   RemoteRelaySettingsInput,
+  RemoteTerminalAccessMode,
   RoleDelegationSummary,
   RpcResult,
   RuntimePreparationInvalidatedEvent,
@@ -80,6 +81,8 @@ import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patc
 import {
   createRemoteConnectionQuotaState,
   RemoteRpcExecutor,
+  sanitizeConversationPageTerminalAttachmentsForRemoteWire,
+  sanitizeConversationPatchTerminalAttachmentsForRemoteWire,
   type RemoteConnectionQuotaState,
 } from './remote-rpc-executor'
 
@@ -156,9 +159,11 @@ export function sanitizeConversationPatchForRemoteWire(
   const nextDelegations = omitNeutralDoneOutcome(patch.delegations)
   const nextTerminalPreStart = omitNeutralDoneOutcome(patch.terminalPreStartDelegations)
   const hasFanoutBatch = 'fanoutBatch' in patch && patch.fanoutBatch !== undefined
-  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch && !needsResync) return patch
+  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch && !needsResync) {
+    return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(patch)
+  }
   const { fanoutBatch: _omittedFanoutBatch, ...rest } = patch
-  return {
+  return sanitizeConversationPatchTerminalAttachmentsForRemoteWire({
     ...rest,
     ...(nextDelegations ? { delegations: nextDelegations } : {}),
     ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
@@ -172,7 +177,7 @@ export function sanitizeConversationPatchForRemoteWire(
           },
         }
       : {}),
-  }
+  })
 }
 
 /**
@@ -226,7 +231,9 @@ export function sanitizeRemoteRpcValueForRemoteWire(
     return snapshot
   }
   if (method === 'conversation.get.request') {
-    if (Reflect.get(value, 'scope') !== 'messages') return value
+    if (Reflect.get(value, 'scope') !== 'messages') {
+      return sanitizeConversationPageTerminalAttachmentsForRemoteWire(value)
+    }
     const rawHeader: unknown = Reflect.get(value, 'header')
     const nextHeaderDelegations =
       rawHeader && typeof rawHeader === 'object'
@@ -256,7 +263,7 @@ export function sanitizeRemoteRpcValueForRemoteWire(
       !hasPageFanoutBatches &&
       !hasCompactedFlag
     ) {
-      return value
+      return sanitizeConversationPageTerminalAttachmentsForRemoteWire(value)
     }
     const nextValue = Object.fromEntries(
       Object.entries(value).filter(
@@ -280,7 +287,7 @@ export function sanitizeRemoteRpcValueForRemoteWire(
     }
     if (nextPageDelegations) nextValue.pageDelegations = nextPageDelegations
     if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
-    return nextValue
+    return sanitizeConversationPageTerminalAttachmentsForRemoteWire(nextValue)
   }
   if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
     if (options?.fanoutWireSync) {
@@ -294,13 +301,15 @@ export function sanitizeRemoteRpcValueForRemoteWire(
       Reflect.get(value, 'terminalPreStartDelegations'),
     )
     const hasFanoutBatch = 'fanoutBatch' in value && Reflect.get(value, 'fanoutBatch') !== undefined
-    if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) return value
+    if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) {
+      return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(value)
+    }
     const nextValue = Object.fromEntries(
       Object.entries(value).filter(([key]) => !(hasFanoutBatch && key === 'fanoutBatch')),
     )
     if (nextDelegations) nextValue.delegations = nextDelegations
     if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
-    return nextValue
+    return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(nextValue)
   }
   return value
 }
@@ -454,6 +463,7 @@ export class RemoteHostService {
     }
 
     this.rpcExecutor = new RemoteRpcExecutor(this.utilityClient, {
+      getTerminalAccess: () => this.store.getSnapshot().terminalAccess,
       onRemoteInterestsUpdated: async (connOwnerKey, sessionIds) => {
         const peer = [...this.peers.values()].find((p) => p.connOwnerKey === connOwnerKey)
         if (!peer) {
@@ -578,6 +588,7 @@ export class RemoteHostService {
       relayConnected: this.relayConnected,
       ...(this.relayErrorCode ? { relayErrorCode: this.relayErrorCode } : {}),
       hostEnabled: snap.hostEnabled,
+      terminalAccess: snap.terminalAccess,
       hostDeviceId: snap.hostDeviceId,
       hostDeviceName: snap.hostDeviceName,
       hostPlatform: snap.hostPlatform,
@@ -703,6 +714,21 @@ export class RemoteHostService {
       }
     }
     return { ok: true, value: this.getStatus() }
+  }
+
+  setTerminalAccess(access: RemoteTerminalAccessMode): RpcResult<RemoteControlStatus> {
+    const persisted = this.store.setTerminalAccess(access)
+    this.rpcExecutor.notifyTerminalAccessChanged()
+    if (this.store.getSnapshot().terminalAccess !== 'interactive') {
+      this.rpcExecutor.releaseAllInteractiveControllers()
+    }
+    this.emitStatus()
+    return persisted
+      ? { ok: true, value: this.getStatus() }
+      : {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Failed to save remote terminal access.' },
+        }
   }
 
   setHostEnabled(enabled: boolean): RpcResult<RemoteControlStatus> {
@@ -2425,14 +2451,10 @@ export class RemoteHostService {
     const peer = this.peers.get(peerId)
     if (!peer) return
     this.peers.delete(peerId)
-    if (peer.unconfirmedTimer) {
-      clearTimeout(peer.unconfirmedTimer)
-      peer.unconfirmedTimer = undefined
-    }
-    if (peer.readinessRetryTimer) {
-      clearTimeout(peer.readinessRetryTimer)
-      peer.readinessRetryTimer = undefined
-    }
+    if (peer.unconfirmedTimer) clearTimeout(peer.unconfirmedTimer)
+    if (peer.readinessRetryTimer) clearTimeout(peer.readinessRetryTimer)
+    peer.unconfirmedTimer = undefined
+    peer.readinessRetryTimer = undefined
     peer.pendingReadinessInvalidation = undefined
     peer.activeImagePrefetches.clear()
     peer.coalescer.dispose()
@@ -2443,41 +2465,32 @@ export class RemoteHostService {
   }
 
   private teardownAllPeers(): void {
-    for (const peerId of Array.from(this.peers.keys())) {
-      this.teardownPeer(peerId)
-    }
+    for (const peerId of Array.from(this.peers.keys())) this.teardownPeer(peerId)
   }
 
   private syncMergedRemoteInterests(): Promise<RpcResult<{ ready: true }>> {
     const unique = [...new Set([...this.remoteInterestsByOwner.values()].flat())]
-    if (this.onRemoteInterestsChanged) {
-      return this.onRemoteInterestsChanged(unique)
-    }
-    return Promise.resolve({ ok: true, value: { ready: true } })
+    return this.onRemoteInterestsChanged
+      ? this.onRemoteInterestsChanged(unique)
+      : Promise.resolve({ ok: true, value: { ready: true } })
   }
 
   private updatePowerSaveState(): void {
     const hasConfirmedPeer = [...this.peers.values()].some((p) => p.confirmed)
     const shouldHold = !this.disposed && this.store.getSnapshot().hostEnabled && hasConfirmedPeer
-    if (shouldHold && this.powerSaveBlockerId < 0) {
-      this.powerSaveBlockerId = this.powerSave.start()
-    } else if (!shouldHold && this.powerSaveBlockerId >= 0) {
-      this.releasePowerSave()
-    }
+    if (shouldHold && this.powerSaveBlockerId < 0) this.powerSaveBlockerId = this.powerSave.start()
+    else if (!shouldHold && this.powerSaveBlockerId >= 0) this.releasePowerSave()
   }
 
   private releasePowerSave(): void {
-    if (this.powerSaveBlockerId >= 0) {
-      this.powerSave.stop(this.powerSaveBlockerId)
-      this.powerSaveBlockerId = -1
-    }
+    if (this.powerSaveBlockerId < 0) return
+    this.powerSave.stop(this.powerSaveBlockerId)
+    this.powerSaveBlockerId = -1
   }
 
   private emitStatus(): void {
     if (this.disposed) return
     const status = this.getStatus()
-    for (const listener of this.listeners) {
-      listener(status)
-    }
+    for (const listener of this.listeners) listener(status)
   }
 }

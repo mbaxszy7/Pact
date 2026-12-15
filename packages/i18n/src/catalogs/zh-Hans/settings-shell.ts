@@ -559,6 +559,16 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
     other: '已开启 · {count} 台在线',
   },
   'remote_control.host.e2ee_badge': '端到端加密',
+  'remote_control.host.terminal_title': '远程终端权限',
+  'remote_control.host.terminal_default': '默认',
+  'remote_control.host.terminal_mode.off': '关闭',
+  'remote_control.host.terminal_mode.readonly': '只读',
+  'remote_control.host.terminal_mode.interactive': '允许交互',
+  'remote_control.host.terminal_desc.off': '不向远程设备公开终端列表、画面或 @terminal 引用。',
+  'remote_control.host.terminal_desc.readonly':
+    '远程设备可查看实时输出、复制日志并用 @terminal 引用报错，不可输入命令或运行脚本。',
+  'remote_control.host.terminal_desc.interactive':
+    '远程设备可新建和关闭终端、输入命令，并运行项目已保存的脚本。',
   'remote_control.host.pair_title': '通过配对码授权其他电脑',
   'remote_control.host.pair_desc': '生成一次性配对码，在另一台电脑「添加远程设备」时输入即可配对。',
   'remote_control.host.show_code': '生成配对码',

@@ -1687,4 +1687,508 @@ describe('B-P2 RemoteHost regression invariants', () => {
     expect(quota.uploadedBytes).toBe(baseUsed)
     expect(quota.activeClientImages.size).toBe(0)
   })
+
+  it('enforces Host terminalAccess (off vs readonly), CWD projection, conversation.send attachment guard, single-in-flight, and wire-byte token bucket', async () => {
+    const projectId = '55555555-5555-4555-8555-555555555555'
+    const terminalId = '66666666-6666-4666-8666-666666666666'
+    const terminalWtId = '77777777-7777-4777-8777-777777777777'
+    const hostRoot = '/Users/secret-owner/repos/pact-web'
+
+    let accessMode: 'off' | 'readonly' | 'interactive' = 'readonly'
+    let resolveDelayedView: (() => void) | undefined
+    let viewPayloadSize = 32
+
+    const makeHostSummary = (id: string, cwd: string, worktreeBranch?: string | null) => ({
+      id,
+      projectId,
+      index: 1,
+      title: 'vitest',
+      shell: 'zsh',
+      cwd,
+      ...(worktreeBranch !== undefined ? { worktreeBranch } : {}),
+      state: 'running' as const,
+      hasActiveChild: false,
+      childCount: 0,
+      cols: 100,
+      rows: 24,
+      seq: 3,
+      inputEpoch: 1,
+      inputModes: { bracketedPaste: false, applicationCursor: false },
+    })
+
+    const sendConversationMessage = vi.fn<UtilityProcessClient['sendConversationMessage']>(
+      async () => ({
+        ok: true,
+        value: makePatch(1, 'replace', 1, 'ok'),
+      }),
+    )
+
+    const utility = stubUtilityClient({
+      getProjectCatalog: async () => ({
+        ok: true,
+        value: {
+          projects: [
+            {
+              id: projectId,
+              name: 'pact-web',
+              directoryPath: hostRoot,
+              kind: 'git',
+              createdAt: '2026-12-10T00:00:00.000Z',
+              available: true,
+            },
+          ],
+          recentDirectoryPath: hostRoot,
+        },
+      }),
+      listTerminals: async () => ({
+        ok: true,
+        value: {
+          projectId,
+          terminals: [
+            makeHostSummary(terminalId, `${hostRoot}/apps/web`),
+            makeHostSummary(terminalWtId, '/Users/secret-owner/wt/feat', 'feat/remote'),
+          ],
+          activeTerminalId: terminalId,
+        },
+      }),
+      readRemoteTerminalView: async () => {
+        if (resolveDelayedView) {
+          await new Promise<void>((done) => {
+            const finish = resolveDelayedView
+            resolveDelayedView = () => {
+              finish?.()
+              done()
+            }
+          })
+        }
+        return {
+          ok: true,
+          value: {
+            kind: 'snapshot' as const,
+            terminal: makeHostSummary(terminalId, hostRoot),
+            snapshotVersion: 3,
+            seq: 3,
+            cols: 100,
+            rows: 24,
+            offset: 0,
+            totalBytes: viewPayloadSize,
+            text: 'x'.repeat(viewPayloadSize),
+            nextOffset: null,
+            inputModes: { bracketedPaste: false, applicationCursor: false },
+          },
+        }
+      },
+      readTerminalTail: async () => ({
+        ok: true,
+        value: {
+          terminalId,
+          text: 'AssertionError',
+          truncated: false,
+          exitCode: 1,
+        },
+      }),
+      sendConversationMessage,
+    })
+
+    const executor = new RemoteRpcExecutor(utility, {
+      getTerminalAccess: () => accessMode,
+    })
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // 1. Readonly capabilities + CWD sanitization (no absolute Host path leaked).
+    const capsReadonly = await executor.execute('terminal.capabilities.request', {}, quota)
+    expect(capsReadonly).toEqual({
+      ok: true,
+      value: {
+        version: 1,
+        access: 'readonly',
+        canView: true,
+        canControl: false,
+        canRunSavedScripts: false,
+      },
+    })
+    const listRes = await executor.execute('terminal.list.request', { input: { projectId } }, quota)
+    expect(listRes).toMatchObject({
+      ok: true,
+      value: {
+        terminals: [{ cwd: 'apps/web' }, { cwd: 'worktree:feat/remote' }],
+      },
+    })
+    expect(JSON.stringify(listRes)).not.toContain('secret-owner')
+
+    // 2. Switching to 'off' blocks capabilities canView, terminal.* reads, AND conversation.send with terminalAttachments.
+    accessMode = 'off'
+    const capsOff = await executor.execute('terminal.capabilities.request', {}, quota)
+    expect(capsOff).toEqual({
+      ok: true,
+      value: {
+        version: 1,
+        access: 'off',
+        canView: false,
+        canControl: false,
+        canRunSavedScripts: false,
+      },
+    })
+    expect(
+      await executor.execute('terminal.list.request', { input: { projectId } }, quota),
+    ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(
+      await executor.execute(
+        'terminal.remote-view.request',
+        { input: { projectId, terminalId } },
+        quota,
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(
+      await executor.execute('terminal.tail.request', { input: { terminalId } }, quota),
+    ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    const sendWithTermOff = await executor.execute(
+      'conversation.send.request',
+      {
+        input: {
+          sessionId: UUID_SESSION,
+          clientMessageId: UUID_MSG,
+          content: 'fix this',
+          expectedCommentsRevision: 0,
+          terminalAttachments: [
+            {
+              terminalId,
+              title: 'vitest',
+              cwd: '.',
+              state: 'exited',
+              exitCode: 1,
+              capturedText: 'fail',
+              capturedTruncated: false,
+              capturedAt: '2026-12-10T00:00:00.000Z',
+            },
+          ],
+        },
+      },
+      quota,
+    )
+    expect(sendWithTermOff).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(sendConversationMessage).not.toHaveBeenCalled()
+
+    // 3. Per-connOwnerKey single-in-flight guard rejects overlapping remote-view from the same connection.
+    accessMode = 'readonly'
+    resolveDelayedView = () => undefined
+    const firstRead = executor.execute(
+      'terminal.remote-view.request',
+      { input: { projectId, terminalId } },
+      quota,
+    )
+    const overlappingRead = await executor.execute(
+      'terminal.remote-view.request',
+      { input: { projectId, terminalId } },
+      quota,
+    )
+    expect(overlappingRead).toMatchObject({ ok: false, error: { code: 'AGENT_CAPACITY' } })
+    resolveDelayedView()
+    resolveDelayedView = undefined
+    const firstSettled = await firstRead
+    expect(firstSettled.ok).toBe(true)
+
+    // 4. Host-wide 512 KiB burst wire-byte token bucket enforces real negative debt (no zero clamp).
+    viewPayloadSize = 30 * 1024
+    let throttled = false
+    for (let i = 0; i < 20; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential burst draining token bucket.
+      const res = await executor.execute(
+        'terminal.remote-view.request',
+        { input: { projectId, terminalId } },
+        quota,
+      )
+      if (!res.ok && res.error.code === 'AGENT_CAPACITY') {
+        throttled = true
+        break
+      }
+    }
+    expect(throttled).toBe(true)
+
+    // 5. In-flight terminal read fails closed when Host narrows terminalAccess to 'off' mid-flight.
+    const scriptId = '99999999-9999-4999-8999-999999999991'
+    const createReqId = '99999999-9999-4999-8999-999999999992'
+    const freshExecutor = new RemoteRpcExecutor(
+      stubUtilityClient({
+        getProjectCatalog: async () => ({
+          ok: true,
+          value: {
+            projects: [
+              {
+                id: projectId,
+                name: 'Pact',
+                directoryPath: hostRoot,
+                kind: 'git',
+                createdAt: '2026-12-10T00:00:00.000Z',
+                available: true,
+              },
+            ],
+            recentDirectoryPath: hostRoot,
+          },
+        }),
+        readRemoteTerminalView: async () => {
+          await new Promise<void>((done) => {
+            resolveDelayedView = done
+          })
+          return {
+            ok: true,
+            value: {
+              kind: 'snapshot' as const,
+              terminal: makeHostSummary(terminalId, hostRoot),
+              snapshotVersion: 4,
+              seq: 4,
+              cols: 100,
+              rows: 24,
+              offset: 0,
+              totalBytes: 4,
+              text: 'hi\r\n',
+              nextOffset: null,
+              inputModes: { bracketedPaste: false, applicationCursor: false },
+            },
+          }
+        },
+        readTerminalTail: async () => ({
+          ok: true,
+          value: { terminalId, text: 'ok', truncated: false, exitCode: 0 },
+        }),
+        createTerminal: async () => ({
+          ok: false,
+          error: {
+            code: 'CONTEXT_UNAVAILABLE',
+            message: `ENOENT: no such file or directory, realpath '/work/custom-root/project'`,
+          },
+        }),
+        runProjectScript: async () => ({
+          ok: true,
+          value: {
+            script: {
+              id: scriptId,
+              projectId,
+              name: 'Build',
+              command: 'pnpm build',
+              icon: 'build',
+              sortOrder: 0,
+              lastUsedAt: null,
+              createdAt: '2026-12-10T00:00:00.000Z',
+              updatedAt: '2026-12-10T00:00:00.000Z',
+            },
+            terminal: makeHostSummary(terminalId, hostRoot),
+            reusedTerminal: false,
+          },
+        }),
+      }),
+      { getTerminalAccess: () => accessMode },
+    )
+    accessMode = 'readonly'
+    resolveDelayedView = () => undefined
+    const inFlightView = freshExecutor.execute(
+      'terminal.remote-view.request',
+      { input: { projectId, terminalId } },
+      quota,
+    )
+    // Shared single-in-flight read gate also blocks concurrent terminal.tail.request from same connection.
+    const overlappingTail = await freshExecutor.execute(
+      'terminal.tail.request',
+      { input: { terminalId } },
+      quota,
+    )
+    expect(overlappingTail).toMatchObject({ ok: false, error: { code: 'AGENT_CAPACITY' } })
+    accessMode = 'off'
+    freshExecutor.notifyTerminalAccessChanged()
+    resolveDelayedView()
+    await expect(inFlightView).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'PERMISSION_DENIED' },
+    })
+
+    // 6. Interactive remote script requires expectedUpdatedAt; Host absolute paths in errors & persisted terminalAttachments are scrubbed.
+    accessMode = 'interactive'
+    freshExecutor.notifyTerminalAccessChanged()
+    const missingVersionRes = await freshExecutor.execute(
+      'project-scripts.run.request',
+      { input: { projectId, scriptId } },
+      quota,
+    )
+    expect(missingVersionRes).toMatchObject({ ok: false, error: { code: 'VALIDATION' } })
+    const validScriptRes = await freshExecutor.execute(
+      'project-scripts.run.request',
+      {
+        input: {
+          projectId,
+          scriptId,
+          expectedUpdatedAt: '2026-12-10T00:00:00.000Z',
+        },
+      },
+      quota,
+    )
+    expect(validScriptRes).toMatchObject({ ok: true, value: { terminal: { cwd: '.' } } })
+
+    const scrubbedErr = await freshExecutor.execute(
+      'terminal.create.request',
+      { input: { projectId, requestId: createReqId } },
+      quota,
+    )
+    expect(scrubbedErr).toMatchObject({
+      ok: false,
+      error: {
+        code: 'CONTEXT_UNAVAILABLE',
+        message: 'Terminal operation failed on the host computer.',
+      },
+    })
+    expect(JSON.stringify(scrubbedErr)).not.toContain('custom-root')
+
+    // Post-commit narrowing to 'off' while projecting projectRoot returns UNCERTAIN (never PERMISSION_DENIED) without leaking terminal summary.
+    let releaseCatalogForCommit!: () => void
+    const postCommitExecutor = new RemoteRpcExecutor(
+      stubUtilityClient({
+        getProjectCatalog: async () => {
+          await new Promise<void>((done) => {
+            releaseCatalogForCommit = done
+          })
+          return {
+            ok: true,
+            value: {
+              projects: [
+                {
+                  id: projectId,
+                  name: 'Pact',
+                  directoryPath: hostRoot,
+                  kind: 'git',
+                  createdAt: '2026-12-10T00:00:00.000Z',
+                  available: true,
+                },
+              ],
+              recentDirectoryPath: hostRoot,
+            },
+          }
+        },
+        runProjectScript: async () => ({
+          ok: true,
+          value: {
+            script: {
+              id: scriptId,
+              projectId,
+              name: 'Build',
+              command: 'pnpm build',
+              icon: 'build',
+              sortOrder: 0,
+              lastUsedAt: null,
+              createdAt: '2026-12-10T00:00:00.000Z',
+              updatedAt: '2026-12-10T00:00:00.000Z',
+            },
+            terminal: makeHostSummary(terminalId, hostRoot),
+            reusedTerminal: false,
+          },
+        }),
+      }),
+      { getTerminalAccess: () => accessMode },
+    )
+    accessMode = 'interactive'
+    postCommitExecutor.notifyTerminalAccessChanged()
+    const committedScriptPromise = postCommitExecutor.execute(
+      'project-scripts.run.request',
+      {
+        input: {
+          projectId,
+          scriptId,
+          expectedUpdatedAt: '2026-12-10T00:00:00.000Z',
+        },
+      },
+      quota,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    accessMode = 'off'
+    postCommitExecutor.notifyTerminalAccessChanged()
+    releaseCatalogForCommit()
+    const committedOffRes = await committedScriptPromise
+    expect(committedOffRes).toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
+    expect(JSON.stringify(committedOffRes)).not.toContain('secret-owner')
+
+    // Removed legacy terminal.snapshot.request is rejected on remote wire.
+    expect(
+      await freshExecutor.execute('terminal.snapshot.request', { input: { terminalId } }, quota),
+    ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // Persisted terminalAttachments[].cwd in ConversationPage (messages / queued-input / rebuild-input) and ConversationPatch are sanitized.
+    const rawAttachment = {
+      terminalId,
+      title: 'vitest',
+      cwd: `${hostRoot}/apps/web`,
+      state: 'running' as const,
+      exitCode: null,
+      truncated: false,
+      capturedAt: '2026-12-10T00:00:00.000Z',
+      excerpt: 'ok',
+    }
+    const rawWorktreeAttachment = {
+      ...rawAttachment,
+      cwd: '/Users/secret-owner/worktrees/feat',
+      worktreeBranch: 'feat/remote',
+    }
+    const sanitizedPage = sanitizeRemoteRpcValueForRemoteWire('conversation.get.request', {
+      scope: 'messages',
+      messages: [
+        {
+          kind: 'complete',
+          message: {
+            id: UUID_MSG,
+            role: 'user',
+            terminalAttachments: [rawAttachment, rawWorktreeAttachment],
+          },
+        },
+      ],
+    })
+    expect(JSON.stringify(sanitizedPage)).not.toContain('secret-owner')
+    expect(sanitizedPage).toMatchObject({
+      messages: [
+        {
+          message: {
+            terminalAttachments: [{ cwd: '.' }, { cwd: 'worktree:feat/remote' }],
+          },
+        },
+      ],
+    })
+    const sanitizedQueued = sanitizeRemoteRpcValueForRemoteWire('conversation.get.request', {
+      scope: 'queued-input',
+      terminalAttachments: [rawAttachment],
+    })
+    expect(sanitizedQueued).toMatchObject({ terminalAttachments: [{ cwd: '.' }] })
+    const sanitizedPatch = sanitizeConversationPatchForRemoteWire({
+      version: 'conversation-patch-v1',
+      sessionId: UUID_SESSION,
+      observation: { incarnation: UUID_OWNER, sequence: 1 },
+      session: {
+        id: UUID_SESSION,
+        title: 'S',
+        titleSource: 'user',
+        status: 'idle',
+        hasUnread: false,
+        updatedAt: '2026-12-10T00:00:00.000Z',
+        activity: { state: 'idle' },
+      },
+      messages: [
+        {
+          mode: 'metadata',
+          hasComments: false,
+          message: {
+            id: UUID_MSG,
+            sessionId: UUID_SESSION,
+            role: 'user',
+            createdAt: '2026-12-10T00:00:00.000Z',
+            updatedAt: '2026-12-10T00:00:00.000Z',
+            contentRevision: 1,
+            state: 'complete',
+            sequence: 1,
+            terminalAttachments: [rawAttachment],
+          },
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(JSON.stringify(sanitizedPatch)).not.toContain('secret-owner')
+    expect(sanitizedPatch.messages[0]?.message.terminalAttachments?.[0]?.cwd).toBe('.')
+  })
 })

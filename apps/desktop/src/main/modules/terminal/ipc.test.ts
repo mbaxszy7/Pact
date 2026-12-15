@@ -472,4 +472,252 @@ describe('registerTerminalIpcHandlers (MessagePort broker & revocation)', () => 
     expect(sender.listenerCount('did-start-navigation')).toBe(0)
     fx.dispose()
   })
+
+  it('splits local vs remote terminal IPC cleanly, fails closed on remote writes/subscriptions, and suppresses local broadcasts while remote is active', async () => {
+    harness.handlers.clear()
+    const trust = createRendererTrust({ isPackaged: true })
+    const projectId = randomUUID()
+    const terminalId = randomUUID()
+    const summary = makeSummary(terminalId, projectId)
+    let remoteActive = true
+
+    const outputListeners = new Set<(event: TerminalOutputEvent) => void>()
+    const stateListeners = new Set<(event: unknown) => void>()
+    const localList = vi.fn<UtilityProcessClient['listTerminals']>(async () => ({
+      ok: true,
+      value: { projectId, terminals: [summary], activeTerminalId: terminalId },
+    }))
+    const remoteList = vi.fn<UtilityProcessClient['listTerminals']>(async () => ({
+      ok: true,
+      value: { projectId, terminals: [{ ...summary, cwd: '.' }], activeTerminalId: terminalId },
+    }))
+    const remoteReadView = vi.fn<NonNullable<UtilityProcessClient['readRemoteTerminalView']>>(
+      async () => ({
+        ok: true,
+        value: { kind: 'unchanged', terminal: { ...summary, cwd: '.' }, seq: 1 },
+      }),
+    )
+    const remoteCaps = vi.fn<
+      NonNullable<
+        import('../remote-client/workspace-rpc-client.js').WorkspaceRpcClient['getRemoteTerminalCapabilities']
+      >
+    >(async () => ({
+      ok: true as const,
+      value: {
+        version: 1 as const,
+        access: 'readonly' as const,
+        canView: true,
+        canControl: false,
+        canRunSavedScripts: false,
+      },
+    }))
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double for UtilityProcessClient.
+    const utilityClient = {
+      getTrackedTerminal: () => summary,
+      listTerminals: localList,
+      writeTerminal: vi.fn<UtilityProcessClient['writeTerminal']>(async () => ({
+        ok: true,
+        value: { written: true, acceptedSeq: 0 },
+      })),
+      subscribeTerminalOutput: (listener: (event: TerminalOutputEvent) => void) => {
+        outputListeners.add(listener)
+        return () => outputListeners.delete(listener)
+      },
+      subscribeTerminalState: (listener: (event: unknown) => void) => {
+        stateListeners.add(listener)
+        return () => stateListeners.delete(listener)
+      },
+      subscribeTerminalPortRevoked: () => () => undefined,
+      subscribeUtilityExit: () => () => undefined,
+    } as unknown as UtilityProcessClient
+
+    const remoteCreate = vi.fn<() => Promise<{ ok: true; value: TerminalSummary }>>(async () => ({
+      ok: true,
+      value: { ...summary, cwd: '.' },
+    }))
+    const remoteClaim = vi.fn<
+      () => Promise<{ ok: true; value: { claimed: boolean; terminal: TerminalSummary } }>
+    >(async () => ({
+      ok: true,
+      value: { claimed: true, terminal: { ...summary, cwd: '.', controlRole: 'controller' } },
+    }))
+    const remoteWrite = vi.fn<
+      () => Promise<{ ok: true; value: { written: true; acceptedSeq: number } }>
+    >(async () => ({
+      ok: true,
+      value: { written: true, acceptedSeq: 0 },
+    }))
+    const remoteResize = vi.fn<() => Promise<{ ok: true; value: { resized: boolean } }>>(
+      async () => ({ ok: true, value: { resized: true } }),
+    )
+    const remoteClose = vi.fn<
+      () => Promise<{ ok: true; value: { terminalId: string; closed: boolean } }>
+    >(async () => ({
+      ok: true,
+      value: { terminalId, closed: true },
+    }))
+    const remoteRunScript = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true,
+      value: {
+        script: {
+          id: randomUUID(),
+          projectId,
+          name: 'Test',
+          command: 'pnpm test',
+          icon: 'test',
+          sortOrder: 0,
+          lastUsedAt: null,
+          createdAt: '2026-12-10T00:00:00.000Z',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        },
+        terminal: { ...summary, cwd: '.' },
+        reusedTerminal: false,
+      },
+    }))
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double for WorkspaceRpcClient.
+    const workspaceClient = {
+      listTerminals: remoteList,
+      readRemoteTerminalView: remoteReadView,
+      getRemoteTerminalCapabilities: remoteCaps,
+      createTerminal: remoteCreate,
+      claimTerminalControl: remoteClaim,
+      writeTerminal: remoteWrite,
+      resizeTerminal: remoteResize,
+      closeTerminal: remoteClose,
+      runProjectScript: remoteRunScript,
+    } as unknown as import('../remote-client/workspace-rpc-client.js').WorkspaceRpcClient
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal store double.
+    const lastExitNotice = {
+      consume: vi.fn<() => Promise<null>>(async () => null),
+    } as unknown as NativeLastExitNoticeStore
+
+    const dispose = registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice, {
+      workspaceClient,
+      isRemoteActive: () => remoteActive,
+    })
+
+    const sentIpc: Array<{ channel: string; payload: unknown }> = []
+    const sender = Object.assign(new EventEmitter(), {
+      id: 999,
+      mainFrame: { url: 'app://bundle/index.html', isDestroyed: () => false },
+      getURL: () => 'app://bundle/index.html',
+      isDestroyed: () => false,
+      isCrashed: () => false,
+      send: (channel: string, payload: unknown) => {
+        sentIpc.push({ channel, payload })
+      },
+    })
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal BrowserWindow test double.
+    const fakeWindow = {
+      webContents: sender,
+      isDestroyed: () => false,
+      once: () => undefined,
+    } as unknown as Electron.BrowserWindow
+    trust.registerWindow(fakeWindow)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal TrustedIpcEvent test double.
+    const event = { sender, senderFrame: sender.mainFrame } as unknown as TrustedIpcEvent
+
+    try {
+      // Remote active: reads route to workspaceClient; mutations/subscriptions fail closed.
+      const capsRes = await harness.handlers.get(IPC_CHANNELS.terminalRemoteCapabilities)!(event)
+      expect(capsRes).toMatchObject({ ok: true, value: { access: 'readonly', canView: true } })
+
+      const listRes = await harness.handlers.get(IPC_CHANNELS.terminalList)!(event, { projectId })
+      expect(listRes).toMatchObject({ ok: true, value: { terminals: [{ cwd: '.' }] } })
+      expect(remoteList).toHaveBeenCalledTimes(1)
+      expect(localList).not.toHaveBeenCalled()
+
+      const viewRes = await harness.handlers.get(IPC_CHANNELS.terminalReadRemoteView)!(event, {
+        projectId,
+        terminalId,
+      })
+      expect(viewRes).toMatchObject({ ok: true, value: { kind: 'unchanged' } })
+      expect(remoteReadView).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalCreate)!(event, {
+          projectId,
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ ok: true, value: { cwd: '.' } })
+      expect(remoteCreate).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalClaimControl)!(event, { terminalId }),
+      ).toMatchObject({ ok: true, value: { claimed: true } })
+      expect(remoteClaim).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalWrite)!(event, {
+          terminalId,
+          streamId: randomUUID(),
+          chunkSeq: 0,
+          expectedEpoch: 1,
+          data: 'ls\r',
+        }),
+      ).toMatchObject({ ok: true, value: { written: true, acceptedSeq: 0 } })
+      expect(remoteWrite).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalResize)!(event, {
+          terminalId,
+          cols: 90,
+          rows: 30,
+        }),
+      ).toMatchObject({ ok: true, value: { resized: true } })
+      expect(remoteResize).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalClose)!(event, {
+          terminalId,
+          force: false,
+        }),
+      ).toMatchObject({ ok: true, value: { closed: true } })
+      expect(remoteClose).toHaveBeenCalledTimes(1)
+
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.projectScriptRun)!(event, {
+          projectId,
+          scriptId: randomUUID(),
+          expectedUpdatedAt: '2026-12-10T00:00:00.000Z',
+        }),
+      ).toMatchObject({ ok: true, value: { reusedTerminal: false } })
+      expect(remoteRunScript).toHaveBeenCalledTimes(1)
+
+      // Local-only subscriptions and local pinned snapshot reads MUST fail closed while remote is active.
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalSubscribe)!(event, {
+          terminalId,
+          subscriptionId: randomUUID(),
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+      expect(
+        await harness.handlers.get(IPC_CHANNELS.terminalReadSnapshot)!(event, {
+          terminalId,
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+      // Local utility broadcasts are suppressed while remote is active.
+      for (const listener of stateListeners) {
+        listener({ kind: 'upsert', terminal: summary })
+      }
+      expect(sentIpc).toHaveLength(0)
+
+      // Switching back to local routes reads back to local utilityClient & resumes local state broadcasts.
+      remoteActive = false
+      const localListRes = await harness.handlers.get(IPC_CHANNELS.terminalList)!(event, {
+        projectId,
+      })
+      expect(localListRes).toMatchObject({ ok: true })
+      expect(localList).toHaveBeenCalledTimes(1)
+      for (const listener of stateListeners) {
+        listener({ kind: 'upsert', terminal: summary })
+      }
+      expect(sentIpc).toHaveLength(1)
+    } finally {
+      dispose()
+    }
+  })
 })

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { realpath } from 'node:fs/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ProjectCatalogRepository } from '@pact/persistence'
@@ -19,6 +20,7 @@ import { TerminalManager, type TerminalDirectPortLike } from './terminal-manager
 interface FakeWorkerHandle {
   readonly posted: unknown[]
   terminated: boolean
+  postMessage(packet: { id: number; type: string }): void
   emit(event: string, ...args: unknown[]): boolean
 }
 
@@ -85,14 +87,33 @@ class FakeUtilityPort extends EventEmitter implements TerminalDirectPortLike {
 async function createTerminalManagerHarness(options?: {
   directSubscriptionStallMs?: number
   delayedShutdown?: () => Promise<void>
+  projectDirectoryPath?: string
 }) {
   workerHarness.latestWorker = undefined
   const outputEvents: TerminalOutputEvent[] = []
   const stateEvents: unknown[] = []
   const portControlMessages: Array<TerminalPortAttachResponse | TerminalPortRevokedEvent> = []
+  const terminalId = randomUUID()
+  const projectId = randomUUID()
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal repository stub for direct-port tests.
   const projectCatalog = {
-    find: vi.fn<() => undefined>(() => undefined),
+    find: vi.fn<
+      (
+        id: string,
+      ) =>
+        | { id: string; name: string; directoryPath: string; kind: 'git'; createdAt: string }
+        | undefined
+    >((id) =>
+      options?.projectDirectoryPath && id === projectId
+        ? {
+            id: projectId,
+            name: 'Repo',
+            directoryPath: options.projectDirectoryPath,
+            kind: 'git',
+            createdAt: '2026-12-10T00:00:00.000Z',
+          }
+        : undefined,
+    ),
   } as unknown as ProjectCatalogRepository
   const manager = new TerminalManager({
     projectCatalog,
@@ -103,8 +124,6 @@ async function createTerminalManagerHarness(options?: {
     isQuitSealed: () => false,
   })
 
-  const terminalId = randomUUID()
-  const projectId = randomUUID()
   const pauseOutput = vi.fn<() => void>()
   const resumeOutput = vi.fn<() => void>()
   const shutdown = vi.fn<
@@ -399,6 +418,194 @@ describe('TerminalManager direct MessagePort data plane & backpressure', () => {
     })
     expect(fx.entry.visible).toBe(true)
     expect(fx.entry.rendererRetained).toBe(true)
+
+    await fx.manager.dispose()
+  })
+
+  it('keeps readRemoteView strictly pure-observer, checks projectId, and resets cursors on inputEpoch mismatch', async () => {
+    const fx = await createTerminalManagerHarness()
+    const beforeSummary = { ...fx.entry.summary }
+    const beforeVisible = fx.entry.visible
+    const beforeRetained = fx.entry.rendererRetained
+    const origPostMessage = fx.worker.postMessage.bind(fx.worker)
+    let lastRemotePacket: unknown
+    fx.worker.postMessage = (packet: { id: number; type: string }) => {
+      if (packet.type === 'remote-view') {
+        lastRemotePacket = packet
+        queueMicrotask(() => {
+          fx.worker.emit('message', {
+            type: 'reply',
+            id: packet.id,
+            ok: true,
+            value: {
+              kind: 'unchanged',
+              seq: 9,
+              cols: 120,
+              rows: 40,
+              inputModes: { bracketedPaste: true, applicationCursor: false },
+            },
+          })
+        })
+        return
+      }
+      origPostMessage(packet)
+    }
+
+    // Wrong projectId is rejected cleanly before touching worker.
+    const wrongProject = await fx.manager.readRemoteView({
+      projectId: randomUUID(),
+      terminalId: fx.terminalId,
+    })
+    expect(wrongProject).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    expect(lastRemotePacket).toBeUndefined()
+
+    // Mismatched expectedInputEpoch strips fromSeq/snapshotVersion/offset so worker returns full snapshot.
+    const mismatchRes = await fx.manager.readRemoteView({
+      projectId: fx.projectId,
+      terminalId: fx.terminalId,
+      expectedInputEpoch: fx.entry.summary.inputEpoch + 5,
+      fromSeq: 3,
+      snapshotVersion: 3,
+      offset: 100,
+      expectedCols: 80,
+      expectedRows: 24,
+    })
+    expect(mismatchRes.ok).toBe(true)
+    expect(lastRemotePacket).toEqual({
+      id: expect.any(Number),
+      type: 'remote-view',
+      terminalId: fx.terminalId,
+    })
+
+    // Pure observer invariant: entry.summary, visibility, and backpressure are completely untouched.
+    expect(fx.entry.summary).toEqual(beforeSummary)
+    expect(fx.entry.visible).toBe(beforeVisible)
+    expect(fx.entry.rendererRetained).toBe(beforeRetained)
+
+    // Matching expectedInputEpoch forwards cursor fields cleanly.
+    const matchRes = await fx.manager.readRemoteView({
+      projectId: fx.projectId,
+      terminalId: fx.terminalId,
+      expectedInputEpoch: fx.entry.summary.inputEpoch,
+      fromSeq: 4,
+      expectedCols: 80,
+      expectedRows: 24,
+    })
+    expect(matchRes.ok).toBe(true)
+    expect(lastRemotePacket).toMatchObject({
+      type: 'remote-view',
+      terminalId: fx.terminalId,
+      fromSeq: 4,
+      expectedCols: 80,
+      expectedRows: 24,
+    })
+
+    await fx.manager.dispose()
+  })
+
+  it('requires explicit claimControl before local write when remote holds control and aborts remote script start on revocation', async () => {
+    const projectDir = await realpath(process.cwd())
+    const fx = await createTerminalManagerHarness({ projectDirectoryPath: projectDir })
+    const remoteOwner = randomUUID()
+    const writeSpy = vi.spyOn(fx.entry.helper, 'writeInput').mockReturnValue(true)
+
+    const claimed = fx.manager.claimControl({ terminalId: fx.terminalId }, remoteOwner)
+    expect(claimed).toMatchObject({
+      ok: true,
+      value: { claimed: true, terminal: { controlRole: 'controller' } },
+    })
+
+    // Local write MUST NOT implicitly steal control back from remote peer.
+    const staleLocalWrite = fx.manager.write({
+      terminalId: fx.terminalId,
+      streamId: randomUUID(),
+      chunkSeq: 0,
+      expectedEpoch: fx.entry.summary.inputEpoch,
+      data: 'stale-local\r',
+    })
+    expect(staleLocalWrite).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+    expect(writeSpy).not.toHaveBeenCalled()
+
+    // Explicit local claimControl restores local controller ownership so local writes succeed.
+    expect(fx.manager.claimControl({ terminalId: fx.terminalId })).toMatchObject({
+      ok: true,
+      value: { claimed: true },
+    })
+    expect(
+      fx.manager.write({
+        terminalId: fx.terminalId,
+        streamId: randomUUID(),
+        chunkSeq: 0,
+        expectedEpoch: fx.entry.summary.inputEpoch,
+        data: 'echo ok\r',
+      }),
+    ).toMatchObject({ ok: true, value: { written: true, acceptedSeq: 0 } })
+    expect(writeSpy).toHaveBeenCalledTimes(1)
+
+    // Remote script start revoked while awaiting realpath/createForScript MUST abort with PERMISSION_DENIED without writing.
+    writeSpy.mockClear()
+    const scriptPromise = fx.manager.runScriptCommand({
+      projectId: fx.projectId,
+      title: 'Test',
+      ownerKey: remoteOwner,
+      resolveCommand: () => ({ ok: true, value: 'pnpm test' }),
+    })
+    fx.manager.releaseRemoteControl({ ownerKey: remoteOwner })
+    const scriptRes = await scriptPromise
+    expect(scriptRes).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    expect(writeSpy).not.toHaveBeenCalled()
+
+    // claimControl rejects taking over a terminal while scriptDispatchInFlight is true.
+    fx.entry.scriptDispatchInFlight = true
+    expect(fx.manager.claimControl({ terminalId: fx.terminalId }, remoteOwner)).toMatchObject({
+      ok: false,
+      error: { code: 'CONFLICT' },
+    })
+    fx.entry.scriptDispatchInFlight = false
+
+    // resize returns UNCERTAIN (not INTERNAL) when worker sync fails after PTY helper.resize already ran.
+    const origPostMessage = fx.worker.postMessage.bind(fx.worker)
+    fx.worker.postMessage = (packet: { id: number; type: string }) => {
+      if (packet.type === 'resize') {
+        queueMicrotask(() => {
+          fx.worker.emit('message', {
+            type: 'reply',
+            id: packet.id,
+            ok: false,
+            error: 'worker resize failed',
+          })
+        })
+        return
+      }
+      origPostMessage(packet)
+    }
+    const resizeRes = await fx.manager.resize({ terminalId: fx.terminalId, cols: 110, rows: 32 })
+    expect(resizeRes).toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
+
+    // If a terminal is closed while worker resize is in flight and resize rejects later,
+    // no upsert state event may resurrect the removed terminal.
+    let rejectPendingResize!: () => void
+    fx.worker.postMessage = (packet: { id: number; type: string }) => {
+      if (packet.type === 'resize') {
+        rejectPendingResize = () => {
+          fx.worker.emit('message', {
+            type: 'reply',
+            id: packet.id,
+            ok: false,
+            error: 'worker terminated after close',
+          })
+        }
+        return
+      }
+      origPostMessage(packet)
+    }
+    const pendingResize = fx.manager.resize({ terminalId: fx.terminalId, cols: 95, rows: 28 })
+    await fx.manager.close({ terminalId: fx.terminalId, force: true })
+    const eventCountAfterClose = fx.stateEvents.length
+    rejectPendingResize()
+    const resizeAfterClose = await pendingResize
+    expect(resizeAfterClose).toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
+    expect(fx.stateEvents.slice(eventCountAfterClose)).toHaveLength(0)
 
     await fx.manager.dispose()
   })

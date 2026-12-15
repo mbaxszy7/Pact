@@ -11,6 +11,7 @@ import {
   remoteControlSasConfirmInputSchema,
   remoteControlSidebarOrderInputSchema,
   remoteControlStatusSchema,
+  remoteControlTerminalAccessInputSchema,
   remoteHostCatalogEventSchema,
   remoteHostCatalogSnapshotSchema,
   remoteRelaySettingsInputSchema,
@@ -60,6 +61,13 @@ export function registerRemoteControlIpcHandlers(
     const parsed = remoteControlHostEnabledInputSchema.safeParse(rawInput)
     if (!parsed.success) return invalidInput('Invalid host toggle input.')
     return validateStatusOutput(service.setHostEnabled(parsed.data.enabled))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.remoteControlSetTerminalAccess, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = remoteControlTerminalAccessInputSchema.safeParse(rawInput)
+    if (!parsed.success) return invalidInput('Invalid remote terminal access mode.')
+    return validateStatusOutput(service.setTerminalAccess(parsed.data.access))
   })
 
   ipcMain.handle(IPC_CHANNELS.remoteControlStartPairing, async (event) => {
@@ -173,6 +181,7 @@ export function registerRemoteControlIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlSaveRelay)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlClearRelay)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlSetHostEnabled)
+    ipcMain.removeHandler(IPC_CHANNELS.remoteControlSetTerminalAccess)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlStartPairing)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlCancelPairing)
     ipcMain.removeHandler(IPC_CHANNELS.remoteControlConfirmPairingSas)

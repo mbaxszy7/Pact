@@ -188,6 +188,34 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
     ],
   }
 
+  const remoteTerminalId = randomUUID()
+  let remoteTerminalController: string = 'local'
+  let remoteTerminalSeq = 2
+  let remoteTerminalOutput = 'REMOTE_TERMINAL_E2EE_OUTPUT_OK\r\n'
+  const buildRemoteTerminalSummary = (ownerKey?: string) => ({
+    id: remoteTerminalId,
+    projectId: remoteProjectId,
+    index: 1,
+    title: 'vitest',
+    shell: 'zsh',
+    cwd: peerRepoDir,
+    state: 'running' as const,
+    hasActiveChild: false,
+    childCount: 0,
+    exitCode: null,
+    cols: 100,
+    rows: 24,
+    seq: remoteTerminalSeq,
+    inputEpoch: 1,
+    inputModes: { bracketedPaste: false, applicationCursor: false },
+    ...(ownerKey
+      ? {
+          controlRole:
+            remoteTerminalController === ownerKey ? ('controller' as const) : ('observer' as const),
+        }
+      : {}),
+  })
+
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Loopback peer host test double implements the UtilityProcessClient RPC surface backed by a real PactDatabase.
   const fakeRemoteUtility = new Proxy(
     {
@@ -215,6 +243,63 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
       getConversation: async (
         input: Parameters<typeof peerDb.conversationRepository.readPage>[0],
       ) => callPeer(() => peerDb.conversationRepository.readPage(input)),
+      listTerminals: async (input: { projectId: string }, ownerKey?: string) => ({
+        ok: true as const,
+        value: {
+          projectId: input.projectId,
+          terminals:
+            input.projectId === remoteProjectId ? [buildRemoteTerminalSummary(ownerKey)] : [],
+          activeTerminalId: input.projectId === remoteProjectId ? remoteTerminalId : null,
+        },
+      }),
+      readRemoteTerminalView: async (_input: unknown, ownerKey?: string) => ({
+        ok: true as const,
+        value: {
+          kind: 'snapshot' as const,
+          terminal: buildRemoteTerminalSummary(ownerKey),
+          snapshotVersion: remoteTerminalSeq,
+          seq: remoteTerminalSeq,
+          cols: 100,
+          rows: 24,
+          offset: 0,
+          totalBytes: Buffer.byteLength(remoteTerminalOutput, 'utf8'),
+          text: remoteTerminalOutput,
+          nextOffset: null,
+          inputModes: { bracketedPaste: false, applicationCursor: false },
+        },
+      }),
+      claimTerminalControl: async (_input: unknown, ownerKey?: string) => {
+        if (ownerKey) remoteTerminalController = ownerKey
+        return {
+          ok: true as const,
+          value: { claimed: true, terminal: buildRemoteTerminalSummary(ownerKey) },
+        }
+      },
+      writeTerminal: async (input: { data: string }, ownerKey?: string) => {
+        if (ownerKey && remoteTerminalController !== ownerKey) {
+          return {
+            ok: false as const,
+            error: { code: 'CONFLICT' as const, message: 'Another device controls this terminal.' },
+          }
+        }
+        remoteTerminalSeq += 1
+        remoteTerminalOutput += input.data
+        return { ok: true as const, value: { written: true as const, acceptedSeq: 0 } }
+      },
+      resizeTerminal: async () => ({ ok: true as const, value: { resized: true } }),
+      releaseRemoteTerminalControl: async () => {
+        remoteTerminalController = 'local'
+        return { ok: true as const, value: { released: 1 } }
+      },
+      readTerminalTail: async () => ({
+        ok: true as const,
+        value: {
+          terminalId: remoteTerminalId,
+          text: remoteTerminalOutput.trim(),
+          truncated: false,
+          exitCode: null,
+        },
+      }),
       getProviderUsage: async (input?: { provider?: 'codex' | 'claude' | 'agy' }) => {
         const provider = input?.provider ?? 'codex'
         const used = provider === 'codex' ? 28 : 40
@@ -376,6 +461,82 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
     await expect(usagePopover).toContainText('72% left', { timeout: 15_000 })
     await expect(usagePopover).not.toContainText('18% left')
     await page.keyboard.press('Escape')
+
+    // 3.5. Remote read-only Terminal panel opens over E2EE, renders sanitized remote output,
+    //      shows Read-only badge with hidden write controls, and hides cleanly when Host sets Off.
+    const remoteTerminalBtn = page.getByRole('button', { name: 'Terminal', exact: true })
+    await expect(remoteTerminalBtn).toBeVisible({ timeout: 15_000 })
+    await remoteTerminalBtn.click()
+    await expect(page.locator('[data-terminal-readonly-badge]')).toContainText('Read-only')
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(() =>
+            [...document.querySelectorAll('.xterm-rows')]
+              .map((el) => el.textContent ?? '')
+              .join(''),
+          ),
+        { timeout: 15_000 },
+      )
+      .toContain('REMOTE_TERMINAL_E2EE_OUTPUT_OK')
+    await expect(page.locator('.pact-terminal-tab-close')).toHaveCount(0)
+
+    // Verify Host CWD was sanitized to '.' over E2EE (never leaks peerRepoDir).
+    const listedRemote = await page.evaluate(async (pid) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      return bridge.listTerminals({ projectId: pid })
+    }, remoteProjectId)
+    expect(listedRemote.ok).toBe(true)
+    if (listedRemote.ok) {
+      expect(listedRemote.value.terminals).toHaveLength(1)
+      expect(listedRemote.value.terminals[0]?.cwd).toBe('.')
+      expect(JSON.stringify(listedRemote.value)).not.toContain(peerRepoDir)
+    }
+
+    // Host switches terminalAccess to 'interactive' -> Client drops Read-only badge, claims control, and sends input over E2EE.
+    expect(peerHost.setTerminalAccess('interactive').ok).toBe(true)
+    await expect(page.locator('[data-terminal-readonly-badge]')).toHaveCount(0, { timeout: 15_000 })
+    const claimRes = await page.evaluate(async (tid) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      return bridge.claimTerminalControl!({ terminalId: tid })
+    }, remoteTerminalId)
+    expect(claimRes.ok).toBe(true)
+    const writeRes = await page.evaluate(
+      async ({ tid, streamId }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        return bridge.writeTerminal({
+          terminalId: tid,
+          streamId,
+          chunkSeq: 0,
+          expectedEpoch: 1,
+          data: 'INTERACTIVE_E2EE_OK\r\n',
+        })
+      },
+      { tid: remoteTerminalId, streamId: randomUUID() },
+    )
+    expect(writeRes).toMatchObject({ ok: true, value: { written: true } })
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(() =>
+            [...document.querySelectorAll('.xterm-rows')]
+              .map((el) => el.textContent ?? '')
+              .join(''),
+          ),
+        { timeout: 15_000 },
+      )
+      .toContain('INTERACTIVE_E2EE_OK')
+
+    // Host narrows interactive -> readonly -> Client restores Read-only badge cleanly.
+    expect(peerHost.setTerminalAccess('readonly').ok).toBe(true)
+    await expect(page.locator('[data-terminal-readonly-badge]')).toContainText('Read-only', {
+      timeout: 15_000,
+    })
+
+    // Host switches terminalAccess to 'off' -> Client hides panel and toggle button cleanly.
+    expect(peerHost.setTerminalAccess('off').ok).toBe(true)
+    await expect(page.locator('[data-terminal-readonly-badge]')).toHaveCount(0, { timeout: 15_000 })
+    await expect(remoteTerminalBtn).toHaveCount(0, { timeout: 15_000 })
 
     // 4. Switch back to Local Work Session -> Usage immediately returns to "This computer" (18% left), zero remote 72% bleed.
     await page.getByRole('button', { name: 'Local Work Session', exact: true }).click()

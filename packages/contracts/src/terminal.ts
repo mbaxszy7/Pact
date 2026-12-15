@@ -71,6 +71,8 @@ export const terminalSummarySchema = z.strictObject({
   seq: z.number().int().nonnegative(),
   inputEpoch: z.number().int().positive(),
   inputModes: terminalInputModesSchema,
+  remoteControlled: z.boolean().optional(),
+  controlRole: z.enum(['controller', 'observer']).optional(),
 })
 export type TerminalSummary = z.infer<typeof terminalSummarySchema>
 
@@ -191,7 +193,7 @@ export const terminalResizeInputSchema = z.strictObject({
 export type TerminalResizeInput = z.infer<typeof terminalResizeInputSchema>
 
 export const terminalResizeResultSchema = z.strictObject({
-  resized: z.literal(true),
+  resized: z.boolean(),
 })
 export type TerminalResizeResult = z.infer<typeof terminalResizeResultSchema>
 
@@ -257,6 +259,96 @@ export const terminalSnapshotResultSchema = z.discriminatedUnion('kind', [
     ),
 ])
 export type TerminalSnapshotResult = z.infer<typeof terminalSnapshotResultSchema>
+
+export const remoteTerminalAccessModeSchema = z.enum(['off', 'readonly', 'interactive'])
+export type RemoteTerminalAccessMode = z.infer<typeof remoteTerminalAccessModeSchema>
+
+export const remoteTerminalCapabilitiesSchema = z.strictObject({
+  version: z.literal(1),
+  access: remoteTerminalAccessModeSchema,
+  canView: z.boolean(),
+  canControl: z.boolean(),
+  canRunSavedScripts: z.boolean(),
+})
+export type RemoteTerminalCapabilities = z.infer<typeof remoteTerminalCapabilitiesSchema>
+
+export const terminalClaimControlInputSchema = z.strictObject({
+  terminalId: z.string().uuid(),
+  onlyIfUncontested: z.boolean().optional(),
+})
+export type TerminalClaimControlInput = z.infer<typeof terminalClaimControlInputSchema>
+
+export const terminalClaimControlResultSchema = z.strictObject({
+  claimed: z.boolean(),
+  terminal: terminalSummarySchema,
+})
+export type TerminalClaimControlResult = z.infer<typeof terminalClaimControlResultSchema>
+
+export const terminalReleaseRemoteControlInputSchema = z.strictObject({
+  ownerKey: z.string().uuid().optional(),
+})
+export type TerminalReleaseRemoteControlInput = z.infer<
+  typeof terminalReleaseRemoteControlInputSchema
+>
+
+export const terminalReleaseRemoteControlResultSchema = z.strictObject({
+  released: z.number().int().nonnegative(),
+})
+export type TerminalReleaseRemoteControlResult = z.infer<
+  typeof terminalReleaseRemoteControlResultSchema
+>
+
+export const terminalRemoteViewInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  terminalId: z.string().uuid(),
+  expectedInputEpoch: z.number().int().positive().optional(),
+  expectedCols: z.number().int().min(MIN_TERMINAL_COLS).max(MAX_TERMINAL_COLS).optional(),
+  expectedRows: z.number().int().min(MIN_TERMINAL_ROWS).max(MAX_TERMINAL_ROWS).optional(),
+  fromSeq: z.number().int().nonnegative().optional(),
+  snapshotVersion: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+})
+export type TerminalRemoteViewInput = z.infer<typeof terminalRemoteViewInputSchema>
+
+export const terminalRemoteViewResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('unchanged'),
+    terminal: terminalSummarySchema,
+    seq: z.number().int().nonnegative(),
+  }),
+  z
+    .strictObject({
+      kind: z.literal('delta'),
+      terminal: terminalSummarySchema,
+      fromSeq: z.number().int().nonnegative(),
+      toSeq: z.number().int().nonnegative(),
+      hasMore: z.boolean(),
+      chunks: z.array(terminalDeltaChunkSchema).max(256),
+    })
+    .refine(
+      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      'Remote terminal delta catch-up exceeds IPC budget.',
+    ),
+  z
+    .strictObject({
+      kind: z.literal('snapshot'),
+      terminal: terminalSummarySchema,
+      snapshotVersion: z.number().int().nonnegative(),
+      seq: z.number().int().nonnegative(),
+      cols: z.number().int().min(MIN_TERMINAL_COLS).max(MAX_TERMINAL_COLS),
+      rows: z.number().int().min(MIN_TERMINAL_ROWS).max(MAX_TERMINAL_ROWS),
+      offset: z.number().int().nonnegative(),
+      totalBytes: z.number().int().nonnegative(),
+      text: z.string(),
+      nextOffset: z.number().int().nonnegative().nullable(),
+      inputModes: terminalInputModesSchema,
+    })
+    .refine(
+      (value) => utf8Bytes(JSON.stringify(value)) <= 48 * 1024,
+      'Remote terminal snapshot page exceeds IPC budget.',
+    ),
+])
+export type TerminalRemoteViewResult = z.infer<typeof terminalRemoteViewResultSchema>
 
 export const terminalOutputEventSchema = z
   .strictObject({

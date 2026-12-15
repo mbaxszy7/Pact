@@ -114,6 +114,7 @@ export type ProjectScriptPackageJsonPreviewResult = z.infer<
 export const projectScriptRunInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   scriptId: z.string().uuid(),
+  expectedUpdatedAt: z.string().datetime().optional(),
   sessionId: z.string().uuid().optional(),
   target: z.enum(['session_workspace', 'main_directory']).optional(),
   cols: z.number().int().min(2).max(400).optional(),

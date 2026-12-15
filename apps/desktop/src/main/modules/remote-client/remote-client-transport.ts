@@ -27,6 +27,8 @@ import {
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
   projectNameChangeSchema,
+  projectScriptRunResultSchema,
+  projectScriptsListResultSchema,
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
@@ -37,6 +39,7 @@ import {
   remoteEncryptedAppMessageSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
+  remoteTerminalCapabilitiesSchema,
   sessionCatalogChangeSchema,
   sessionCatalogPageSchema,
   sessionCreationStateSchema,
@@ -47,6 +50,14 @@ import {
   sessionGroupPageSchema,
   sessionMembershipSchema,
   sessionPageSchema,
+  terminalClaimControlResultSchema,
+  terminalCloseResultSchema,
+  terminalListResultSchema,
+  terminalRemoteViewResultSchema,
+  terminalResizeResultSchema,
+  terminalSummarySchema,
+  terminalTailReadResultSchema,
+  terminalWriteResultSchema,
   validateRemoteRelayUrl,
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
@@ -78,6 +89,14 @@ const MAX_UPLOAD_PACING_WAIT_MS = 60_000
 const REMOTE_PACED_UPLOAD_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'conversation.image.write.request',
   'conversation.input.request',
+])
+const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'terminal.claim-control.request',
+  'terminal.create.request',
+  'terminal.write.request',
+  'terminal.resize.request',
+  'terminal.close.request',
+  'project-scripts.run.request',
 ])
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
@@ -183,6 +202,12 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'worktree-delivery.commit.request',
   'worktree-delivery.squash-merge.request',
   'worktree-delivery.undo-merge.request',
+  'terminal.claim-control.request',
+  'terminal.create.request',
+  'terminal.write.request',
+  'terminal.resize.request',
+  'terminal.close.request',
+  'project-scripts.run.request',
 ])
 
 type ResponseValidator = {
@@ -265,6 +290,17 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'conversation.image.read.request': imageReadPartSchema,
   'conversation.get.request': conversationPageSchema,
   ...SIDEBAR_RESPONSE_VALIDATORS,
+  'terminal.capabilities.request': remoteTerminalCapabilitiesSchema,
+  'terminal.list.request': terminalListResultSchema,
+  'terminal.claim-control.request': terminalClaimControlResultSchema,
+  'terminal.create.request': terminalSummarySchema,
+  'terminal.write.request': terminalWriteResultSchema,
+  'terminal.resize.request': terminalResizeResultSchema,
+  'terminal.close.request': terminalCloseResultSchema,
+  'terminal.remote-view.request': terminalRemoteViewResultSchema,
+  'terminal.tail.request': terminalTailReadResultSchema,
+  'project-scripts.list.request': projectScriptsListResultSchema,
+  'project-scripts.run.request': projectScriptRunResultSchema,
   ...Object.fromEntries(
     REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
   ),
@@ -509,6 +545,19 @@ export class RemoteClientTransport {
       }
     }
 
+    if (
+      REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method) &&
+      (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host is currently offline or reconnecting.',
+        },
+      }
+    }
+
     if (this.state !== 'connected' || !this.channel) {
       const waitBudget = Math.min(8_000, Math.max(0, Math.ceil(deadlineAt - performance.now())))
       const ready = await this.waitUntilConnected(waitBudget)
@@ -549,7 +598,10 @@ export class RemoteClientTransport {
       }
     }
 
-    if (isPacedUpload && this.socketEpoch !== callEpoch) {
+    if (
+      (isPacedUpload || REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method)) &&
+      (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
+    ) {
       return {
         ok: false,
         error: {

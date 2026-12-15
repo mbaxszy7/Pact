@@ -1,3 +1,5 @@
+import type { RemoteTerminalCapabilities, RpcResult } from '@pact/contracts'
+
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 /**
@@ -7,9 +9,9 @@ import type { UtilityProcessClient } from '../../utility-process/client'
  * Permanently local-only owners (native tray/quit/notification lifecycle on `NativePresence`,
  * `prepareNativeQuit` / Cmd+Q, `Appearance`, `Locale`, `ApplicationUpdates`, `DiagnosticLogs`,
  * `addProjectDirectory`, `openProjectDirectory`, `updateRuntimeExecutablePath`,
- * `terminal.create/write/resize`, `externalEditor.*`, and `RemoteHostService`) are intentionally
- * excluded and ALWAYS stay bound to `localUtilityClient`, whereas session resolution and two-phase
- * session deletion support explicit `targetHostKey` routing for paired devices.
+ * `projectScripts.save/delete/reorder`, `externalEditor.*`, and `RemoteHostService`) are
+ * intentionally excluded and ALWAYS stay bound to `localUtilityClient`, whereas session resolution
+ * and two-phase session deletion support explicit `targetHostKey` routing for paired devices.
  */
 export type WorkspaceRpcClient = Pick<
   UtilityProcessClient,
@@ -103,6 +105,7 @@ export type WorkspaceRpcClient = Pick<
   | 'readProjectFile'
   | 'readProjectImage'
   | 'listProjectScripts'
+  | 'runProjectScript'
   | 'searchWorkspace'
   | 'searchWorkspaceFiles'
   | 'listSessionCheckpoints'
@@ -120,8 +123,15 @@ export type WorkspaceRpcClient = Pick<
   | 'cancelProviderUsage'
   | 'releaseProviderUsageOwner'
   | 'listTerminals'
-  | 'readTerminalSnapshot'
+  | 'createTerminal'
+  | 'writeTerminal'
+  | 'resizeTerminal'
+  | 'closeTerminal'
+  | 'claimTerminalControl'
+  | 'readRemoteTerminalView'
   | 'readTerminalTail'
   | 'subscribeConversation'
   | 'subscribeSessionCatalogPush'
->
+> & {
+  getRemoteTerminalCapabilities?(): Promise<RpcResult<RemoteTerminalCapabilities>>
+}

@@ -47,6 +47,7 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 import type { RemoteHostService } from '../remote-host/remote-host-service'
+import type { WorkspaceRpcClient } from './workspace-rpc-client'
 
 import { RemoteClientTransport } from './remote-client-transport'
 
@@ -118,14 +119,14 @@ const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'setRuntimeAgentEnabled',
   'resetRuntimeExecutablePath',
   'saveDefaultSessionSettings',
-  'createTerminal',
   'writeTerminalInput',
-  'resizeTerminal',
-  'closeTerminal',
   'ackTerminalOutput',
   'subscribeTerminal',
   'unsubscribeTerminal',
-  'runProjectScript',
+  'saveProjectScript',
+  'deleteProjectScript',
+  'reorderProjectScripts',
+  'previewPackageJsonScripts',
   'stopProjectScript',
   'openInExternalEditor',
   'detectExternalEditors',
@@ -224,6 +225,7 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   readProjectFile: { rpc: 'project-file.read.request', wrapInput: true },
   readProjectImage: { rpc: 'project-image.read.request', wrapInput: true },
   listProjectScripts: { rpc: 'project-scripts.list.request', wrapInput: true },
+  runProjectScript: { rpc: 'project-scripts.run.request', wrapInput: true },
   searchWorkspace: { rpc: 'workspace-search.query.request', wrapInput: true },
   searchWorkspaceFiles: { rpc: 'workspace-search.files.request', wrapInput: true },
   listSessionCheckpoints: { rpc: 'session-checkpoints.list.request', wrapInput: true },
@@ -245,6 +247,15 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   getProviderUsage: { rpc: 'provider-usage.get.request', wrapInput: true },
   refreshProviderUsage: { rpc: 'provider-usage.refresh.request', wrapInput: true },
   cancelProviderUsage: { rpc: 'provider-usage.cancel.request', wrapInput: true },
+  getRemoteTerminalCapabilities: { rpc: 'terminal.capabilities.request', wrapInput: false },
+  listTerminals: { rpc: 'terminal.list.request', wrapInput: true },
+  claimTerminalControl: { rpc: 'terminal.claim-control.request', wrapInput: true },
+  createTerminal: { rpc: 'terminal.create.request', wrapInput: true },
+  writeTerminal: { rpc: 'terminal.write.request', wrapInput: true },
+  resizeTerminal: { rpc: 'terminal.resize.request', wrapInput: true },
+  closeTerminal: { rpc: 'terminal.close.request', wrapInput: true },
+  readRemoteTerminalView: { rpc: 'terminal.remote-view.request', wrapInput: true },
+  readTerminalTail: { rpc: 'terminal.tail.request', wrapInput: true },
 }
 
 const MAX_REMOTE_SESSION_SIGNATURES = 256
@@ -1069,7 +1080,8 @@ export class ActiveHostRouter {
    * (conversation, search, provider-usage, workspace diffs/files/sessions).
    * Permanently local modules receive `localUtility` directly and NEVER pass through this router.
    */
-  createRoutedWorkspaceClient(): UtilityProcessClient {
+  createRoutedWorkspaceClient(): UtilityProcessClient &
+    Pick<WorkspaceRpcClient, 'getRemoteTerminalCapabilities'> {
     return new Proxy(this.localUtility, {
       get: (target, prop, receiver) => {
         if (prop === 'subscribeConversation') {
@@ -1098,6 +1110,27 @@ export class ActiveHostRouter {
         }
 
         const key = typeof prop === 'string' ? prop : ''
+
+        if (key === 'getRemoteTerminalCapabilities') {
+          if (this.activeHostId === null) {
+            return async () => ({
+              ok: true as const,
+              value: {
+                version: 1 as const,
+                access: 'interactive' as const,
+                canView: true,
+                canControl: true,
+                canRunSavedScripts: true,
+              },
+            })
+          }
+          const transport = this.activeTransport
+          if (!transport) {
+            return async (): Promise<RpcResult<never>> =>
+              unavailable('Remote host is not connected.')
+          }
+          return () => transport.call('terminal.capabilities.request')
+        }
 
         if (key === 'getRuntimePreparation') {
           return async (

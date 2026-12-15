@@ -477,7 +477,10 @@ export class ProjectScriptsService {
    * command execution) and treats `lastUsedAt` persistence as best-effort after PTY commit so
    * already-submitted commands are never masked by metadata errors.
    */
-  async runScript(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>> {
+  async runScript(
+    input: ProjectScriptRunInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<ProjectScriptRunResult>> {
     if (this.options.isClosing?.()) {
       return {
         ok: false,
@@ -497,6 +500,18 @@ export class ProjectScriptsService {
         error: { code: 'CONTEXT_UNAVAILABLE', message: 'Saved project script was not found.' },
       }
     }
+    if (
+      input.expectedUpdatedAt !== undefined &&
+      initialScript.updatedAt !== input.expectedUpdatedAt
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'This quick script changed on the host. Refresh and try again.',
+        },
+      }
+    }
 
     const execution = await this.options.terminals.runScriptCommand({
       projectId: input.projectId,
@@ -505,6 +520,7 @@ export class ProjectScriptsService {
       title: initialScript.name,
       ...(input.cols !== undefined ? { cols: input.cols } : {}),
       ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      ...(ownerKey ? { ownerKey } : {}),
       resolveCommand: () => {
         const live = this.options.scripts.find(input.projectId, input.scriptId)
         if (
