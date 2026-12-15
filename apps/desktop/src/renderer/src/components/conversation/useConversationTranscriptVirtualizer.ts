@@ -61,6 +61,9 @@ import {
   selectedTextRange,
 } from './message-selection'
 
+const TIMELINE_JUMP_TOP_OFFSET_PX = 28
+const TIMELINE_ANCHOR_PROBE_OFFSET_PX = TIMELINE_JUMP_TOP_OFFSET_PX + 12
+
 export interface ConversationTimelineAnchor {
   readonly userMessageId?: string | undefined
   readonly sequence?: number | undefined
@@ -1222,6 +1225,7 @@ export function useConversationTranscriptVirtualizer(
     measureElement: (element, entry) =>
       entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height,
     scrollMargin: listOffset,
+    scrollPaddingStart: TIMELINE_JUMP_TOP_OFFSET_PX,
     rangeExtractor: useCallback(
       (range) => {
         const indexes = new Set(pinnedIndexes.slice(0, CONVERSATION_WINDOW_MESSAGES))
@@ -2157,7 +2161,10 @@ export function useConversationTranscriptVirtualizer(
         return
       }
       const items = virtualizer.getVirtualItems()
-      const anchorItem = items.find((item) => item.end > scrollElement.scrollTop + 28) ?? items[0]
+      const anchorItem =
+        items.find(
+          (item) => item.end > scrollElement.scrollTop + TIMELINE_ANCHOR_PROBE_OFFSET_PX,
+        ) ?? items[0]
       if (!anchorItem) return
       const row = rows[anchorItem.index]
       if (!row) return

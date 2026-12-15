@@ -1758,7 +1758,7 @@ export function ConversationView({
           // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex
           tabIndex={0}
           aria-label={t('conversation.transcript.aria')}
-          className="min-h-0 flex-1 overflow-auto px-section pt-5 pb-8 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+          className="min-h-0 flex-1 overflow-auto px-section pt-7 pb-8 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
           style={{ overflowAnchor: 'none' }}
           onFocusCapture={handleTranscriptFocusCapture}
           onBlurCapture={handleTranscriptBlurCapture}
