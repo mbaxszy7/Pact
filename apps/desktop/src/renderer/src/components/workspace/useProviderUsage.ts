@@ -33,12 +33,22 @@ function createIdleSnapshots(): Record<ProviderUsageProvider, ProviderUsageSnaps
 
 export function isUsageSnapshotStale(snapshot: ProviderUsageSnapshot, nowMs: number): boolean {
   if (snapshot.status === 'stale') return true
-  if (snapshot.status !== 'ready' && snapshot.status !== 'partial') return false
+  if (
+    snapshot.status !== 'ready' &&
+    snapshot.status !== 'partial' &&
+    snapshot.status !== 'loading' &&
+    snapshot.status !== 'busy' &&
+    snapshot.status !== 'cancelling'
+  ) {
+    return false
+  }
   const checkedAtMs = snapshot.checkedAt ? Date.parse(snapshot.checkedAt) : Number.NaN
   if (Number.isFinite(checkedAtMs) && nowMs - checkedAtMs > STALE_AFTER_MS) return true
-  const windows: Array<ProviderUsageWindow | null> = snapshot.pools?.length
-    ? snapshot.pools.flatMap((pool) => [pool.fiveHour, pool.sevenDay])
-    : [snapshot.fiveHour, snapshot.sevenDay]
+  const windows: Array<ProviderUsageWindow | null> = [
+    snapshot.fiveHour,
+    snapshot.sevenDay,
+    ...(snapshot.pools?.flatMap((pool) => [pool.fiveHour, pool.sevenDay]) ?? []),
+  ]
   for (const window of windows) {
     if (!window?.resetsAt) continue
     const resetsMs = Date.parse(window.resetsAt)
@@ -187,16 +197,19 @@ export function useProviderUsage(
           baseline.identityConfirmed &&
           (baseline.fiveHour ||
             baseline.sevenDay ||
+            baseline.extraUsage ||
             Boolean(baseline.pools?.some((pool) => pool.fiveHour || pool.sevenDay)))
-        const { pools: _previousPools, ...baselineWithoutPools } = baseline
+        const { pools, extraUsage, ...baselineWithoutUsageDetails } = baseline
         return {
           ...current,
           [provider]: {
-            ...baselineWithoutPools,
-            status: 'loading',
+            ...baselineWithoutUsageDetails,
+            status: retainWindows && baseline.status === 'stale' ? 'stale' : 'loading',
             fiveHour: retainWindows ? baseline.fiveHour : null,
             sevenDay: retainWindows ? baseline.sevenDay : null,
-            ...(retainWindows && baseline.pools ? { pools: baseline.pools } : {}),
+            checkedAt: retainWindows ? baseline.checkedAt : null,
+            ...(retainWindows && pools ? { pools } : {}),
+            ...(retainWindows && extraUsage ? { extraUsage } : {}),
             message: undefined,
           },
         }
@@ -228,11 +241,15 @@ export function useProviderUsage(
             }
           } else {
             setSnapshots((current) => {
-              const { pools: _previousPools, ...previousWithoutPools } = current[provider]
+              const {
+                pools: _previousPools,
+                extraUsage: _previousExtraUsage,
+                ...previousWithoutUsageDetails
+              } = current[provider]
               return {
                 ...current,
                 [provider]: {
-                  ...previousWithoutPools,
+                  ...previousWithoutUsageDetails,
                   status: 'unavailable',
                   fiveHour: null,
                   sevenDay: null,
@@ -256,11 +273,15 @@ export function useProviderUsage(
           setRefreshing((current) => ({ ...current, [provider]: false }))
           setNowMs(Date.now())
           setSnapshots((current) => {
-            const { pools: _previousPools, ...previousWithoutPools } = current[provider]
+            const {
+              pools: _previousPools,
+              extraUsage: _previousExtraUsage,
+              ...previousWithoutUsageDetails
+            } = current[provider]
             return {
               ...current,
               [provider]: {
-                ...previousWithoutPools,
+                ...previousWithoutUsageDetails,
                 status: 'unavailable',
                 fiveHour: null,
                 sevenDay: null,
@@ -388,6 +409,8 @@ export function useProviderUsage(
         snapshot.cooldownUntil,
         snapshot.fiveHour?.resetsAt,
         snapshot.sevenDay?.resetsAt,
+        ...(snapshot.pools?.flatMap((pool) => [pool.fiveHour?.resetsAt, pool.sevenDay?.resetsAt]) ??
+          []),
       ]) {
         if (!timestamp) continue
         const targetMs = Date.parse(timestamp)

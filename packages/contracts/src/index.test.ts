@@ -409,6 +409,7 @@ describe('foundation contracts', () => {
 
 import {
   AGENTS,
+  PROVIDER_USAGE_SNAPSHOT_BYTES,
   RUNTIME_MINIMUM_VERSIONS,
   agentDisplayName,
   agentRunSchema,
@@ -420,12 +421,101 @@ import {
   nativeInitializationWitnessSchema,
   otherAgent,
   pactSessionEntryPrimary,
+  providerUsageExtraUsageSchema,
   providerUsageProviderSchema,
+  providerUsageSnapshotSchema,
   resolveLegacyCompatibleTaskStageRoles,
   runEffectiveExecutionSettingsSchema,
   sessionSettingsSchema,
   unsentBoundaryMatchesProvider,
 } from './index.js'
+
+describe('provider usage Extra Usage contracts', () => {
+  const snapshot = {
+    provider: 'claude',
+    revision: 1,
+    status: 'partial',
+    fiveHour: null,
+    sevenDay: null,
+    checkedAt: '2026-12-15T12:00:00.000Z',
+    cooldownUntil: null,
+    identityConfirmed: true,
+  }
+  const extraUsage = {
+    enabled: true,
+    usedMinor: 5310,
+    limitMinor: 10_000,
+    usedPercent: 53,
+    currency: 'USD',
+    decimalPlaces: 2,
+  }
+
+  it.each([
+    extraUsage,
+    { ...extraUsage, currency: 'JPY', decimalPlaces: 0, usedMinor: 0, limitMinor: 1 },
+    {
+      ...extraUsage,
+      decimalPlaces: 4,
+      usedMinor: null,
+      limitMinor: null,
+      usedPercent: null,
+      limitReached: true,
+    },
+  ])('accepts valid Extra Usage data for $currency with $decimalPlaces decimal places', (extra) => {
+    expect(providerUsageExtraUsageSchema.parse(extra)).toStrictEqual(extra)
+    const withExtra = { ...snapshot, extraUsage: extra }
+    expect(providerUsageSnapshotSchema.parse(withExtra)).toStrictEqual(withExtra)
+  })
+
+  it.each([
+    { currency: 'usd' },
+    { currency: 'EURO' },
+    { currency: 'US1' },
+    { decimalPlaces: -1 },
+    { decimalPlaces: 5 },
+    { decimalPlaces: 1.5 },
+    { usedMinor: -1 },
+    { usedMinor: 1.5 },
+    { usedMinor: 1_000_000_000_001 },
+    { limitMinor: -1 },
+    { limitMinor: 0 },
+    { limitMinor: 1_000_000_000_001 },
+    { usedPercent: -1 },
+    { usedPercent: 101 },
+    { limitReached: 'true' },
+  ])('rejects invalid Extra Usage fields %j at both validation layers', (invalid) => {
+    const extra = { ...extraUsage, ...invalid }
+    expect(providerUsageExtraUsageSchema.safeParse(extra).success).toBe(false)
+    expect(providerUsageSnapshotSchema.safeParse({ ...snapshot, extraUsage: extra }).success).toBe(
+      false,
+    )
+  })
+
+  it('accepts older snapshots with no extraUsage field', () => {
+    expect(providerUsageSnapshotSchema.parse(snapshot)).toStrictEqual(snapshot)
+  })
+
+  it('enforces the snapshot byte limit on otherwise valid multibyte data', () => {
+    const params = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const withParams = (value: string) => ({
+      ...snapshot,
+      extraUsage,
+      messageParams: Object.fromEntries(params.map((key) => [key, value])),
+    })
+    const ascii = withParams('\u0000x'.repeat(128))
+    const multibyte = withParams('\u0000界'.repeat(128))
+    const serialized = JSON.stringify(multibyte)
+
+    expect(providerUsageSnapshotSchema.safeParse(ascii).success).toBe(true)
+    expect(serialized.length).toBeLessThanOrEqual(PROVIDER_USAGE_SNAPSHOT_BYTES)
+    expect(new TextEncoder().encode(serialized).byteLength).toBeGreaterThan(
+      PROVIDER_USAGE_SNAPSHOT_BYTES,
+    )
+    expect(providerUsageSnapshotSchema.safeParse(multibyte).error?.issues).toEqual([
+      expect.objectContaining({ message: 'Provider usage snapshot exceeds its byte limit.' }),
+    ])
+  })
+})
 
 describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
   it('defines AGENTS, minimum versions, display labels, and 2-or-3 unique agent readiness', () => {

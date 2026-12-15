@@ -9,6 +9,7 @@ import type { ConversationPatch, RemoteEncryptedAppMessage, RpcResult } from '@p
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   conversationPatchSchema,
+  providerUsageSnapshotSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_MAX_FRAME_BYTES,
   remoteEncryptedAppMessageSchema,
@@ -16,6 +17,7 @@ import {
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   validateRemoteWorkspaceRelativePath,
+  type ProviderUsageSnapshot,
   type RoleDelegationSummary,
 } from '@pact/contracts'
 import { createRemoteRelayServer } from '@pact/remote-relay'
@@ -121,6 +123,65 @@ function makePatch(
     activityStates: [],
   }
 }
+
+describe.each(['provider-usage.get.request', 'provider-usage.refresh.request'])(
+  'Remote v1 %s',
+  (method) => {
+    const snapshot = {
+      provider: 'claude',
+      revision: 3,
+      status: 'partial',
+      fiveHour: null,
+      sevenDay: null,
+      checkedAt: '2026-12-15T12:00:00.000Z',
+      cooldownUntil: null,
+      identityConfirmed: true,
+    } satisfies ProviderUsageSnapshot
+    const extraUsage = {
+      enabled: true,
+      usedMinor: 5310,
+      limitMinor: null,
+      usedPercent: null,
+      currency: 'USD',
+      decimalPlaces: 2,
+    }
+    const fiveHour = { usedPercent: 25, resetsAt: '2026-12-15T16:00:00.000Z' }
+    const sevenDay = { usedPercent: 45, resetsAt: '2026-12-21T12:00:00.000Z' }
+    const pools = [
+      { id: 'all-models', label: 'All models', fiveHour, sevenDay },
+      { id: 'fable', label: 'Fable', fiveHour: null, sevenDay: { ...sevenDay, usedPercent: 65 } },
+    ]
+
+    it.each([
+      { status: 'ready', fiveHour, sevenDay, pools },
+      { status: 'partial', fiveHour: null, sevenDay: null, pools: pools.slice(1) },
+    ] satisfies Partial<ProviderUsageSnapshot>[])(
+      'preserves quota windows for a $status snapshot while stripping spend',
+      (quota) => {
+        const legacy = { ...snapshot, ...quota }
+        const local = providerUsageSnapshotSchema.parse({ ...legacy, extraUsage })
+        const remote = sanitizeRemoteRpcValueForRemoteWire(method, local)
+
+        expect(remote).toStrictEqual(legacy)
+        expect(local.extraUsage).toStrictEqual(extraUsage)
+      },
+    )
+
+    it.each(['partial', 'stale'] as const)(
+      'projects an Extra Usage-only %s snapshot as no plan limits',
+      (status) => {
+        const local = providerUsageSnapshotSchema.parse({ ...snapshot, status, extraUsage })
+
+        expect(sanitizeRemoteRpcValueForRemoteWire(method, local)).toStrictEqual({
+          ...snapshot,
+          status: 'not_applicable',
+          message: 'No plan limits',
+        })
+        expect(local).toMatchObject({ status, extraUsage })
+      },
+    )
+  },
+)
 
 describe('B-P2 RemoteHost regression invariants', () => {
   it('keeps chunked E2EE Base64 frames <= 512 KiB for 400 KiB and 2 MiB payloads', () => {

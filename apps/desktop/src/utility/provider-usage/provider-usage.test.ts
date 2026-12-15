@@ -8,6 +8,7 @@ import type { RuntimePreparation as RuntimePreparationSnapshot } from '@pact/con
 
 import { PactDatabase } from '@pact/persistence'
 
+import * as nativeInfoProbe from '../native-info-probe.js'
 import { OwnedProcessGroup } from '../owned-process-group.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { ProviderUsage, remainingFractionToUsedPercent } from './provider-usage.js'
@@ -653,6 +654,165 @@ describe('remainingFractionToUsedPercent formula', () => {
     expect(remainingFractionToUsedPercent(-0.25)).toBe(100)
     expect(remainingFractionToUsedPercent(Number.NaN)).toBeNull()
     expect(remainingFractionToUsedPercent(undefined)).toBeNull()
+  })
+})
+
+describe('ProviderUsage Claude quota and spend snapshots', () => {
+  type ClaudeQuery = Parameters<nativeInfoProbe.ClaudeInfoProbeRequest<unknown>['inspect']>[0]
+  const extraUsage = {
+    enabled: true,
+    usedMinor: 5310,
+    limitMinor: null,
+    usedPercent: null,
+    currency: 'USD',
+    decimalPlaces: 2,
+  }
+  const extraUsageLimits = {
+    extra_usage: { is_enabled: true, used_credits: 5310, monthly_limit: null, utilization: null },
+  }
+  const fiveHour = { usedPercent: 17, resetsAt: '2026-12-15T16:00:00.000Z' }
+  const sevenDay = { usedPercent: 40, resetsAt: '2026-12-21T12:00:00.000Z' }
+  const multiPoolLimits = {
+    ...extraUsageLimits,
+    five_hour: { utilization: fiveHour.usedPercent, resets_at: fiveHour.resetsAt },
+    seven_day: { utilization: sevenDay.usedPercent, resets_at: sevenDay.resetsAt },
+    model_scoped: [{ display_name: 'Fable', utilization: 65, resets_at: sevenDay.resetsAt }],
+  }
+
+  function mockClaudeQuery(
+    rateLimits = extraUsageLimits,
+    account: Awaited<ReturnType<ClaudeQuery['accountInfo']>> = { email: 'usage@example.test' },
+  ) {
+    const query: Pick<
+      ClaudeQuery,
+      'accountInfo' | 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET'
+    > = {
+      accountInfo: vi.fn<ClaudeQuery['accountInfo']>().mockResolvedValue(account),
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: vi
+        .fn<ClaudeQuery['usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET']>()
+        .mockResolvedValue({
+          subscription_type: 'max',
+          rate_limits_available: true,
+          rate_limits: rateLimits,
+          session: {
+            total_cost_usd: 0,
+            total_api_duration_ms: 0,
+            total_duration_ms: 0,
+            total_lines_added: 0,
+            total_lines_removed: 0,
+            model_usage: {},
+          },
+          behaviors: null,
+        }),
+    }
+    vi.spyOn(nativeInfoProbe, 'runClaudeInfoProbe').mockImplementation(({ inspect }) =>
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Claude usage inspection needs only the two information methods.
+      inspect(query as ClaudeQuery, { withTimeout: (operation) => operation }),
+    )
+    return vi.mocked(query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET)
+  }
+
+  async function createClaudeUsageFixture() {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-15T12:00:00.000Z'))
+    const { usage } = await createUsageFixture()
+    const ownerId = crypto.randomUUID()
+    return {
+      usage,
+      refresh: () => usage.refresh({ provider: 'claude', ownerId, requestId: crypto.randomUUID() }),
+    }
+  }
+
+  it('retains Claude multi-pool windows and Extra Usage as stale after a same-account refresh failure', async () => {
+    const { usage, refresh } = await createClaudeUsageFixture()
+    const probeUsage = mockClaudeQuery(multiPoolLimits)
+    const pools = [
+      {
+        id: 'all-models',
+        label: 'All models',
+        category: 'primary',
+        ordinal: 1,
+        fiveHour,
+        sevenDay,
+      },
+      {
+        id: 'fable',
+        label: 'Fable',
+        category: 'model',
+        ordinal: 2,
+        fiveHour: null,
+        sevenDay: { ...sevenDay, usedPercent: 65 },
+      },
+    ]
+    const details = {
+      fiveHour,
+      sevenDay,
+      pools,
+      extraUsage,
+      identityConfirmed: true,
+      checkedAt: new Date().toISOString(),
+    }
+    expect(await refresh()).toMatchObject({ ok: true, value: { ...details, status: 'ready' } })
+    expect(usage.read('claude')).toMatchObject({ ok: true, value: { ...details, status: 'ready' } })
+
+    vi.setSystemTime(Date.now() + 31_000)
+    probeUsage.mockRejectedValueOnce(new Error('Limits probe failed'))
+    expect(await refresh()).toMatchObject({ ok: true, value: { ...details, status: 'stale' } })
+    expect(probeUsage).toHaveBeenCalledTimes(2)
+    expect(usage.read('claude')).toMatchObject({ ok: true, value: { ...details, status: 'stale' } })
+  })
+
+  it('publishes and caches an Extra Usage-only partial snapshot', async () => {
+    const { usage, refresh } = await createClaudeUsageFixture()
+    mockClaudeQuery()
+    const expected = {
+      ok: true,
+      value: {
+        status: 'partial',
+        fiveHour: null,
+        sevenDay: null,
+        extraUsage,
+        identityConfirmed: true,
+      },
+    }
+
+    expect(await refresh()).toMatchObject(expected)
+    const cached = usage.read('claude')
+    expect(cached).toMatchObject(expected)
+    expect(cached).not.toHaveProperty('value.pools')
+  })
+
+  it('withholds cached windows and Extra Usage without a confirmed identity in concurrent projections', async () => {
+    const { usage, refresh } = await createClaudeUsageFixture()
+    const probeUsage = mockClaudeQuery(multiPoolLimits, { subscriptionType: 'max' })
+    const initial = await refresh()
+    expect(initial).toMatchObject({
+      ok: true,
+      value: { status: 'ready', fiveHour, sevenDay, extraUsage, identityConfirmed: false },
+    })
+    expect(initial).toHaveProperty('value.pools.1.id', 'fable')
+
+    vi.setSystemTime(Date.now() + 31_000)
+    const pendingReply = Promise.withResolvers<void>()
+    probeUsage.mockImplementationOnce(async () => {
+      await pendingReply.promise
+      throw new Error('Limits probe failed')
+    })
+    const pending = refresh()
+    try {
+      const read = usage.read('claude')
+      const concurrent = await refresh()
+      const hidden = { fiveHour: null, sevenDay: null, checkedAt: null, identityConfirmed: false }
+      expect(read).toMatchObject({ ok: true, value: { ...hidden, status: 'loading' } })
+      expect(concurrent).toMatchObject({ ok: true, value: { ...hidden, status: 'busy' } })
+      for (const result of [read, concurrent]) {
+        expect(result).not.toHaveProperty('value.pools')
+        expect(result).not.toHaveProperty('value.extraUsage')
+      }
+    } finally {
+      pendingReply.resolve()
+      await pending
+    }
   })
 })
 

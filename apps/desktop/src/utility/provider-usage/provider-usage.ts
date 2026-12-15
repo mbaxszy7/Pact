@@ -9,6 +9,7 @@ import {
   MAX_PROVIDER_USAGE_POOLS,
   providerUsageSnapshotSchema,
   type ProviderUsageCancelResult,
+  type ProviderUsageExtraUsage,
   type ProviderUsagePool,
   type ProviderUsageProvider,
   type ProviderUsageSnapshot,
@@ -32,6 +33,7 @@ import {
   resolveTrustedWindowsCmdExe,
 } from '../runtime-preparation/agy-acp-probe'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
+import { parseClaudeRateLimits } from './claude-usage-parser'
 
 const ALL_USAGE_PROVIDERS: readonly ProviderUsageProvider[] = ['codex', 'claude', 'agy']
 const MAX_CONCURRENT_APP_PROBES = 2
@@ -57,6 +59,7 @@ interface ConfirmedUsageWindows {
   readonly fiveHour: ProviderUsageWindow | null
   readonly sevenDay: ProviderUsageWindow | null
   readonly pools?: readonly ProviderUsagePool[] | undefined
+  readonly extraUsage?: ProviderUsageExtraUsage | undefined
   readonly checkedAt: string
   readonly checkedAtMs: number
   readonly message?: string
@@ -98,6 +101,7 @@ interface ProbeOutcome {
   fiveHour: ProviderUsageWindow | null
   sevenDay: ProviderUsageWindow | null
   pools?: readonly ProviderUsagePool[] | undefined
+  extraUsage?: ProviderUsageExtraUsage | undefined
   identityConfirmed: boolean
   identityDigest: string | null
   message?: string
@@ -880,7 +884,10 @@ export class ProviderUsage {
 
       const hasUsableWindows =
         (outcome.status === 'ready' || outcome.status === 'partial') &&
-        (outcome.fiveHour !== null || outcome.sevenDay !== null)
+        (outcome.fiveHour !== null ||
+          outcome.sevenDay !== null ||
+          outcome.pools?.length ||
+          outcome.extraUsage)
 
       const checkedAtMs = Date.now()
       const checkedAt = new Date(checkedAtMs).toISOString()
@@ -899,6 +906,7 @@ export class ProviderUsage {
           fiveHour: outcome.fiveHour,
           sevenDay: outcome.sevenDay,
           ...(outcome.pools ? { pools: outcome.pools } : {}),
+          ...(outcome.extraUsage ? { extraUsage: outcome.extraUsage } : {}),
           checkedAt,
           checkedAtMs,
           ...(outcome.message ? { message: outcome.message } : {}),
@@ -911,6 +919,7 @@ export class ProviderUsage {
             fiveHour: outcome.fiveHour,
             sevenDay: outcome.sevenDay,
             ...(outcome.pools ? { pools: [...outcome.pools] } : {}),
+            ...(outcome.extraUsage ? { extraUsage: outcome.extraUsage } : {}),
             checkedAt,
             identityConfirmed: stableIdentityDigest !== null,
             ...(outcome.message ? { message: outcome.message } : {}),
@@ -1337,33 +1346,18 @@ export class ProviderUsage {
           }
         }
 
-        const rawFive = usage.rate_limits.five_hour
-        const rawSeven = usage.rate_limits.seven_day
-        const fiveHourPercent = rawFive ? clampPercent(rawFive.utilization) : null
-        const sevenDayPercent = rawSeven ? clampPercent(rawSeven.utilization) : null
-
-        const fiveHour: ProviderUsageWindow | null =
-          fiveHourPercent !== null
-            ? {
-                usedPercent: fiveHourPercent,
-                resetsAt: normalizeIsoTimestamp(rawFive?.resets_at),
-              }
-            : null
-        const sevenDay: ProviderUsageWindow | null =
-          sevenDayPercent !== null
-            ? {
-                usedPercent: sevenDayPercent,
-                resetsAt: normalizeIsoTimestamp(rawSeven?.resets_at),
-              }
-            : null
-
+        const rateLimits = parseClaudeRateLimits(usage.rate_limits)
+        const { fiveHour, sevenDay, pools, extraUsage } = rateLimits
         const status: ProviderUsageStatus =
-          fiveHour && sevenDay ? 'ready' : fiveHour || sevenDay ? 'partial' : 'unavailable'
+          fiveHour && sevenDay
+            ? 'ready'
+            : fiveHour || sevenDay || pools?.length || extraUsage
+              ? 'partial'
+              : 'unavailable'
 
         return {
           status,
-          fiveHour,
-          sevenDay,
+          ...rateLimits,
           identityConfirmed,
           identityDigest,
           ...(status === 'unavailable' ? { message: 'Unavailable' } : {}),
@@ -2149,6 +2143,7 @@ export class ProviderUsage {
         fiveHour: slot.windows.fiveHour,
         sevenDay: slot.windows.sevenDay,
         ...(slot.windows.pools ? { pools: [...slot.windows.pools] } : {}),
+        ...(slot.windows.extraUsage ? { extraUsage: slot.windows.extraUsage } : {}),
         checkedAt: slot.windows.checkedAt,
         identityConfirmed: true,
         ...(slot.windows.message ? { message: slot.windows.message } : {}),
@@ -2172,14 +2167,19 @@ export class ProviderUsage {
     const slot = this.slots[provider]
     const currentConfigKey = this.runtimePreparation.providerConfigurationKey(provider)
     const windows =
-      slot.windows && slot.windows.configKey === currentConfigKey ? slot.windows : undefined
+      slot.windows &&
+      slot.windows.identityDigest !== null &&
+      slot.windows.configKey === currentConfigKey
+        ? slot.windows
+        : undefined
     return this.buildSnapshot(provider, {
       status,
       fiveHour: windows?.fiveHour ?? null,
       sevenDay: windows?.sevenDay ?? null,
       ...(windows?.pools ? { pools: [...windows.pools] } : {}),
+      ...(windows?.extraUsage ? { extraUsage: windows.extraUsage } : {}),
       checkedAt: windows?.checkedAt ?? null,
-      identityConfirmed: Boolean(windows?.identityDigest),
+      identityConfirmed: windows !== undefined,
       ...(message ? { message } : {}),
     })
   }
@@ -2227,6 +2227,7 @@ export class ProviderUsage {
         fiveHour: windows.fiveHour,
         sevenDay: windows.sevenDay,
         ...(windows.pools ? { pools: [...windows.pools] } : {}),
+        ...(windows.extraUsage ? { extraUsage: windows.extraUsage } : {}),
         checkedAt: windows.checkedAt,
         identityConfirmed: windows.identityDigest !== null,
         ...(windows.message ? { message: windows.message } : {}),
