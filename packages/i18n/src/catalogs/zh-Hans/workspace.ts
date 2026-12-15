@@ -92,6 +92,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.dissolved_group': '已解散分组「{name}」',
   'nav.group_updated': '会话分组已更新',
   'nav.group_created': '会话分组已创建',
+  'nav.group_conflict': '该设备上的会话分组已变更，请核对最新列表后重试。',
+  'nav.group_write_failed': '无法保存会话分组更改，请重试。',
   'nav.session_pinned': '会话已置顶',
   'nav.session_unpinned': '已取消置顶',
   'nav.session_id_copied': '已复制会话 ID',

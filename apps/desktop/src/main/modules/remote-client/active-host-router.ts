@@ -19,7 +19,14 @@ import type {
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPage,
   SessionCatalogPushEvent,
+  SessionGroup,
+  SessionGroupPage,
+  SessionGroupPageCursor,
+  SessionPage,
+  SessionPageCursor,
+  SessionPageScope,
 } from '@pact/contracts'
+import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import {
   isConfirmedHardRuntimeFailure,
@@ -27,6 +34,8 @@ import {
   REMOTE_HOST_MAX_UPLOAD_IMAGES,
   runtimePreparationSchema,
   sessionCatalogPageSchema,
+  sessionGroupPageSchema,
+  sessionPageSchema,
 } from '@pact/contracts'
 import {
   IMAGE_IO_BYTES,
@@ -41,7 +50,10 @@ import type { RemoteHostService } from '../remote-host/remote-host-service'
 
 import { RemoteClientTransport } from './remote-client-transport'
 
-/** Sidebar local catalog queries and local-sidebar organization actions ALWAYS stay bound to local Utility. */
+/**
+ * Sidebar local catalog queries, project defaults, and archive/delete/organization actions ALWAYS
+ * default to local Utility unless an explicit `targetHostKey: 'remote:<32hex>'` directs them to a remote host.
+ */
 const ALWAYS_LOCAL_SIDEBAR_METHODS = new Set<string>([
   'getProjectCatalog',
   'getSessionCatalog',
@@ -50,28 +62,62 @@ const ALWAYS_LOCAL_SIDEBAR_METHODS = new Set<string>([
   'getSessionGroup',
   'getSessionMembership',
   'locateSessionNavigation',
+  'getProjectSessionDefaultsEditorState',
+  'saveProjectSessionDefaults',
+  'resetProjectSessionDefaults',
+  'renameProject',
+  'archiveProject',
+  'restoreProject',
   'setSessionPinned',
   'createSessionGroup',
   'updateSessionGroup',
   'moveSessionGroup',
   'dissolveSessionGroup',
   'setSessionGroup',
+  'setSessionSidebarHidden',
+  'prepareWorkspaceArchive',
+  'readWorkspaceArchive',
+  'cancelWorkspaceArchive',
+  'prepareSessionCreation',
+  'createSession',
+  'getSessionCreationState',
+  'archiveSession',
+  'restoreSession',
+  'prepareDeleteSession',
+  'confirmDeleteSession',
+  'resolveNativeSession',
 ])
+
+const REMOTE_TARGET_HOST_KEY_RE = /^remote:[a-f0-9]{32}$/u
+
+function samePageScope(left: SessionPageScope, right: SessionPageScope): boolean {
+  return (
+    left.kind === right.kind &&
+    (left.kind !== 'group' || (right.kind === 'group' && left.groupId === right.groupId))
+  )
+}
+
+function unavailable(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message } }
+}
+
+function superseded(): RpcResult<never> {
+  return unavailable('Remote host connection was superseded.')
+}
+
+function skewConflict(): RpcResult<never> {
+  return {
+    ok: false,
+    error: { code: 'CONFLICT', message: 'Remote session catalog changed while loading. Retry.' },
+  }
+}
 
 const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'addProjectDirectory',
-  'archiveProject',
-  'restoreProject',
   'updateRuntimeExecutablePath',
   'setRuntimeAgentEnabled',
   'resetRuntimeExecutablePath',
   'saveDefaultSessionSettings',
-  'saveProjectSessionDefaults',
-  'resetProjectSessionDefaults',
-  'confirmDeleteSession',
-  'prepareWorkspaceArchive',
-  'readWorkspaceArchive',
-  'cancelWorkspaceArchive',
   'createTerminal',
   'writeTerminalInput',
   'resizeTerminal',
@@ -98,8 +144,27 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
     rpc: 'project-session-defaults.get.request',
     wrapInput: true,
   },
+  saveProjectSessionDefaults: { rpc: 'project-session-defaults.save.request', wrapInput: true },
+  resetProjectSessionDefaults: { rpc: 'project-session-defaults.reset.request', wrapInput: true },
   readProjectContext: { rpc: 'project-context.read.request', wrapInput: true },
+  renameProject: { rpc: 'project-catalog.rename.request', wrapInput: true },
+  archiveProject: { rpc: 'project-catalog.archive.request', wrapInput: true },
+  restoreProject: { rpc: 'project-catalog.restore.request', wrapInput: true },
   listProjectWorktrees: { rpc: 'project-worktrees.list.request', wrapInput: true },
+  prepareWorkspaceArchive: { rpc: 'workspace-archive.prepare.request', wrapInput: true },
+  readWorkspaceArchive: { rpc: 'workspace-archive.read.request', wrapInput: true },
+  cancelWorkspaceArchive: { rpc: 'workspace-archive.cancel.request', wrapInput: true },
+  resolveNativeSession: { rpc: 'native-session.resolve.request', wrapInput: true },
+  getSessionPage: { rpc: 'session-page.get.request', wrapInput: true },
+  getSessionGroups: { rpc: 'session-groups.get.request', wrapInput: true },
+  getSessionGroup: { rpc: 'session-group.get.request', wrapInput: true },
+  getSessionMembership: { rpc: 'session-membership.get.request', wrapInput: true },
+  locateSessionNavigation: { rpc: 'session-navigation.locate.request', wrapInput: true },
+  createSessionGroup: { rpc: 'session-group.create.request', wrapInput: true },
+  updateSessionGroup: { rpc: 'session-group.update.request', wrapInput: true },
+  moveSessionGroup: { rpc: 'session-group.move.request', wrapInput: true },
+  dissolveSessionGroup: { rpc: 'session-group.dissolve.request', wrapInput: true },
+  setSessionGroup: { rpc: 'session-group.set.request', wrapInput: true },
   getSessionCreationState: { rpc: 'session-creation.state.request', wrapInput: true },
   prepareSessionCreation: { rpc: 'session-creation.prepare.request', wrapInput: true },
   createSession: { rpc: 'session.create.request', wrapInput: true },
@@ -107,7 +172,10 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   markSessionRead: { rpc: 'session.mark-read.request', wrapInput: true },
   archiveSession: { rpc: 'session.archive.request', wrapInput: true },
   restoreSession: { rpc: 'session.restore.request', wrapInput: true },
+  prepareDeleteSession: { rpc: 'session.delete.prepare.request', wrapInput: true },
+  confirmDeleteSession: { rpc: 'session.delete.confirm.request', wrapInput: true },
   setSessionSidebarHidden: { rpc: 'session-sidebar-hidden.set.request', wrapInput: true },
+  setSessionPinned: { rpc: 'session-pin.set.request', wrapInput: true },
   getSessionSettings: { rpc: 'session-settings.get.request', wrapInput: true },
   saveSessionSettings: { rpc: 'session-settings.save.request', wrapInput: true },
   saveSessionPermission: { rpc: 'session-permission.save.request', wrapInput: true },
@@ -116,7 +184,6 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   getConversation: { rpc: 'conversation.get.request', wrapInput: true },
   sendConversationMessage: { rpc: 'conversation.send.request', wrapInput: true },
   writeConversationInput: { rpc: 'conversation.input.request', wrapInput: true },
-  writeConversationImage: { rpc: 'conversation.image.write.request', wrapInput: true },
   stopConversation: { rpc: 'conversation.stop.request', wrapInput: true },
   resolveReturnedInput: { rpc: 'conversation.returned-input.request', wrapInput: true },
   getSessionUsage: { rpc: 'conversation.usage.get.request', wrapInput: true },
@@ -207,6 +274,7 @@ function remoteSessionMetadataSignature(session: ConversationPatch['session']): 
 
 export interface ActiveHostRouterOptions {
   readonly onInterestsResyncNeeded?: (() => void) | undefined
+  readonly recordDiagnostic?: ((event: DiagnosticEvent) => void) | undefined
 }
 
 /**
@@ -228,6 +296,7 @@ export class ActiveHostRouter {
   private readonly localUtility: UtilityProcessClient
   private readonly hostService: RemoteHostService
   private readonly onInterestsResyncNeeded: (() => void) | undefined
+  private readonly recordDiagnostic: ((event: DiagnosticEvent) => void) | undefined
 
   private activeTransport: RemoteClientTransport | undefined
   private activeHostId: string | null = null
@@ -266,6 +335,7 @@ export class ActiveHostRouter {
     this.localUtility = localUtility
     this.hostService = hostService
     this.onInterestsResyncNeeded = options?.onInterestsResyncNeeded
+    this.recordDiagnostic = options?.recordDiagnostic
 
     this.unsubscribeLocalConversation = this.localUtility.subscribeConversation(
       (patch, progress) => {
@@ -394,30 +464,15 @@ export class ActiveHostRouter {
    * without disturbing an active local workspace (`activeHostId === null`).
    */
   async readRemoteHostCatalog(hostId: string): Promise<RpcResult<RemoteHostCatalogSnapshot>> {
-    if (this.disposed) {
-      return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'Router disposed.' } }
-    }
+    if (this.disposed) return unavailable('Router disposed.')
     const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
     if (!target) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Remote device not found.' } }
     }
-    if (!snap.relayUrl) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Relay server is not configured.' },
-      }
-    }
-    if (!unlocked) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote credentials could not be unlocked.',
-        },
-      }
-    }
+    if (!snap.relayUrl) return unavailable('Relay server is not configured.')
+    if (!unlocked) return unavailable('Remote credentials could not be unlocked.')
 
     // V1 single active remote connection: if currently viewing Host A and user expands Host B,
     // cleanly reset active workspace back to local before swapping the single WSS transport to B.
@@ -432,10 +487,7 @@ export class ActiveHostRouter {
       transport = this.openSingleTransport(target, snap.relayUrl, snap.relayToken, snap.identity)
       await transport.waitUntilConnected(8_000)
       if (epoch !== this.activationEpoch || this.disposed || this.activeTransport !== transport) {
-        return {
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-        }
+        return superseded()
       }
     }
 
@@ -449,20 +501,10 @@ export class ActiveHostRouter {
       expectedTransport.call('project-catalog.get.request'),
       expectedTransport.call('runtime-preparation.get.request', { input: {} }),
     ])
-    if (!isStillCurrent()) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-      }
-    }
+    if (!isStillCurrent()) return superseded()
     if (!projectsRes.ok) return projectsRes
     const parsedProjects = projectCatalogStateSchema.safeParse(projectsRes.value)
-    if (!parsedProjects.success) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Invalid remote project catalog.' },
-      }
-    }
+    if (!parsedProjects.success) return unavailable('Invalid remote project catalog.')
 
     let readyAgents: RuntimeAgentId[] | undefined
     if (prepRes.ok) {
@@ -475,73 +517,393 @@ export class ActiveHostRouter {
     }
 
     const projects = parsedProjects.data.projects.slice(0, 64)
-    const sessions: CollaborationSession[] = []
-    const seenSessionIds = new Set<string>()
     const MAX_TOTAL_SESSIONS = 256
-    const MAX_PAGES_PER_PROJECT = 8
+    const MAX_TOTAL_GROUPS = 256
+    const INITIAL_GROUP_PAGES_PER_PROJECT = 4
+    const INITIAL_PINNED_PAGES_PER_PROJECT = 3
+    const INITIAL_SCOPE_PAGES = 8
 
-    for (const project of projects) {
-      if (sessions.length >= MAX_TOTAL_SESSIONS) break
-      let cursor: SessionCatalogPage['nextCursor']
-      let lastCursorKey: string | undefined
-      for (let page = 0; page < MAX_PAGES_PER_PROJECT; page += 1) {
-        if (!isStillCurrent()) {
-          return {
-            ok: false,
-            error: {
-              code: 'RUNTIME_UNAVAILABLE',
-              message: 'Remote host connection was superseded.',
-            },
-          }
-        }
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded per-project cursor pagination.
-        const pageRes = await expectedTransport.call('session-catalog.get.request', {
-          input: cursor ? { projectId: project.id, cursor } : { projectId: project.id },
+    type ProjectReadStage = {
+      projectId: string
+      isStub: boolean
+      groupRevision: number | undefined
+      catalogRevision: number | undefined
+      groups: SessionGroup[]
+      pinnedSessions: CollaborationSession[]
+      bodySessions: CollaborationSession[]
+      nextGroupCursor: SessionGroupPageCursor | undefined
+      nextSessionCursors: SessionPageCursor[]
+      unloadedScopes: Array<{ projectId: string; scope: SessionPageScope }>
+    }
+
+    let totalGroupsCount = 0
+    let totalSessionsCount = 0
+
+    const readProjectGroupsAndPinned = async (
+      projectId: string,
+      maxGroupSlots: number,
+      maxPinnedSlots: number,
+    ): Promise<ProjectReadStage | 'skew' | RpcResult<never>> => {
+      const stage: ProjectReadStage = {
+        projectId,
+        isStub: false,
+        groupRevision: undefined,
+        catalogRevision: undefined,
+        groups: [],
+        pinnedSessions: [],
+        bodySessions: [],
+        nextGroupCursor: undefined,
+        nextSessionCursors: [],
+        unloadedScopes: [],
+      }
+      const seenGroups = new Set<string>()
+      let groupCursor: SessionGroupPage['nextCursor']
+      let lastGroupKey: string | undefined
+      for (let gPage = 0; gPage < INITIAL_GROUP_PAGES_PER_PROJECT; gPage += 1) {
+        if (stage.groups.length >= maxGroupSlots) break
+        if (!isStillCurrent()) return superseded()
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded per-project group cursor pagination.
+        const groupsRes = await expectedTransport.call('session-groups.get.request', {
+          input: groupCursor ? { projectId, cursor: groupCursor } : { projectId },
         })
-        if (!isStillCurrent()) {
-          return {
-            ok: false,
-            error: {
-              code: 'RUNTIME_UNAVAILABLE',
-              message: 'Remote host connection was superseded.',
-            },
+        if (!isStillCurrent()) return superseded()
+        if (!groupsRes.ok) {
+          if (gPage === 0 && groupsRes.error.message.startsWith('stub')) {
+            stage.isStub = true
+            break
           }
+          if (groupsRes.error.code === 'CONFLICT') return 'skew'
+          return groupsRes
         }
-        if (!pageRes.ok) return pageRes
-        const parsedPage = sessionCatalogPageSchema.safeParse(pageRes.value)
-        if (!parsedPage.success) {
-          return {
-            ok: false,
-            error: { code: 'RUNTIME_UNAVAILABLE', message: 'Invalid remote session catalog page.' },
-          }
+        const parsedGroups = sessionGroupPageSchema.safeParse(groupsRes.value)
+        if (!parsedGroups.success || parsedGroups.data.projectId !== projectId) {
+          return unavailable('Invalid remote session groups page.')
         }
-        for (const item of parsedPage.data.sessions) {
-          if (sessions.length >= MAX_TOTAL_SESSIONS) break
-          if (!seenSessionIds.has(item.id)) {
-            seenSessionIds.add(item.id)
-            sessions.push(item)
-          }
-        }
-        const nextCursor = parsedPage.data.nextCursor
-        const nextCursorKey = nextCursor ? JSON.stringify(nextCursor) : undefined
         if (
-          !nextCursor ||
-          nextCursorKey === lastCursorKey ||
-          sessions.length >= MAX_TOTAL_SESSIONS
+          stage.groupRevision !== undefined &&
+          parsedGroups.data.revision !== stage.groupRevision
         ) {
+          return 'skew'
+        }
+        stage.groupRevision = parsedGroups.data.revision
+        let stoppedAtSlotCap = false
+        for (const g of parsedGroups.data.groups) {
+          if (stage.groups.length >= maxGroupSlots) {
+            stoppedAtSlotCap = true
+            break
+          }
+          if (!seenGroups.has(g.id)) {
+            seenGroups.add(g.id)
+            stage.groups.push(g)
+          }
+        }
+        if (stoppedAtSlotCap) {
+          const lastGroup = stage.groups[stage.groups.length - 1]
+          if (lastGroup) {
+            stage.nextGroupCursor = {
+              projectId,
+              revision: stage.groupRevision,
+              direction: 'older',
+              position: lastGroup.position,
+              id: lastGroup.id,
+            }
+          }
           break
         }
-        cursor = nextCursor
-        lastCursorKey = nextCursorKey
+        const nextGroupCursor = parsedGroups.data.nextCursor
+        const nextGroupKey = nextGroupCursor ? JSON.stringify(nextGroupCursor) : undefined
+        if (!nextGroupCursor || nextGroupKey === lastGroupKey) break
+        if (stage.groups.length >= maxGroupSlots || gPage === INITIAL_GROUP_PAGES_PER_PROJECT - 1) {
+          stage.nextGroupCursor = nextGroupCursor
+          break
+        }
+        groupCursor = nextGroupCursor
+        lastGroupKey = nextGroupKey
+      }
+
+      if (maxPinnedSlots <= 0) {
+        stage.unloadedScopes.push({ projectId, scope: { kind: 'pinned' } })
+        return stage
+      }
+
+      const seenPinned = new Set<string>()
+      const pinnedScope: SessionPageScope = { kind: 'pinned' }
+      let pinnedCursor: SessionPage['nextCursor']
+      let lastPinnedKey: string | undefined
+      for (let page = 0; page < INITIAL_PINNED_PAGES_PER_PROJECT; page += 1) {
+        if (stage.pinnedSessions.length >= maxPinnedSlots) break
+        if (!isStillCurrent()) return superseded()
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded pinned session cursor read.
+        const res = await expectedTransport.call('session-page.get.request', {
+          input: pinnedCursor
+            ? { projectId, scope: pinnedScope, cursor: pinnedCursor }
+            : { projectId, scope: pinnedScope },
+        })
+        if (!isStillCurrent()) return superseded()
+        if (!res.ok) {
+          if (page === 0 && res.error.message.startsWith('stub')) {
+            stage.isStub = true
+            return stage
+          }
+          if (res.error.code === 'CONFLICT') return 'skew'
+          return res
+        }
+        const parsed = sessionPageSchema.safeParse(res.value)
+        if (
+          !parsed.success ||
+          parsed.data.projectId !== projectId ||
+          !samePageScope(parsed.data.scope, pinnedScope)
+        ) {
+          return unavailable('Invalid remote session page.')
+        }
+        if (
+          (stage.groupRevision !== undefined &&
+            parsed.data.groupRevision !== stage.groupRevision) ||
+          (stage.catalogRevision !== undefined && parsed.data.revision !== stage.catalogRevision)
+        ) {
+          return 'skew'
+        }
+        stage.groupRevision = parsed.data.groupRevision
+        stage.catalogRevision = parsed.data.revision
+        let stoppedMidPage = false
+        for (const item of parsed.data.sessions) {
+          if (stage.pinnedSessions.length >= maxPinnedSlots) {
+            stoppedMidPage = true
+            break
+          }
+          if (!seenPinned.has(item.id)) {
+            seenPinned.add(item.id)
+            stage.pinnedSessions.push(item)
+          }
+        }
+        if (stoppedMidPage) {
+          stage.unloadedScopes.push({ projectId, scope: pinnedScope })
+          break
+        }
+        const nextCursor = parsed.data.nextCursor
+        const nextKey = nextCursor ? JSON.stringify(nextCursor) : undefined
+        if (!nextCursor || nextKey === lastPinnedKey) break
+        if (
+          stage.pinnedSessions.length >= maxPinnedSlots ||
+          page === INITIAL_PINNED_PAGES_PER_PROJECT - 1
+        ) {
+          stage.nextSessionCursors.push(nextCursor)
+          break
+        }
+        pinnedCursor = nextCursor
+        lastPinnedKey = nextKey
+      }
+      return stage
+    }
+
+    const readProjectBodyScopes = async (
+      stage: ProjectReadStage,
+      maxBodySlots: number,
+    ): Promise<'ok' | 'skew' | RpcResult<never>> => {
+      if (stage.isStub) {
+        let cursor: SessionCatalogPage['nextCursor']
+        let lastCursorKey: string | undefined
+        const seenBody = new Set<string>()
+        for (let page = 0; page < INITIAL_SCOPE_PAGES; page += 1) {
+          if (stage.bodySessions.length >= maxBodySlots) break
+          if (!isStillCurrent()) return superseded()
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded stub fallback pagination.
+          const pageRes = await expectedTransport.call('session-catalog.get.request', {
+            input: cursor ? { projectId: stage.projectId, cursor } : { projectId: stage.projectId },
+          })
+          if (!isStillCurrent()) return superseded()
+          if (!pageRes.ok) return pageRes
+          const parsedPage = sessionCatalogPageSchema.safeParse(pageRes.value)
+          if (!parsedPage.success) return unavailable('Invalid remote session catalog page.')
+          for (const item of parsedPage.data.sessions) {
+            if (stage.bodySessions.length >= maxBodySlots) break
+            if (!seenBody.has(item.id)) {
+              seenBody.add(item.id)
+              stage.bodySessions.push(item)
+            }
+          }
+          const nextCursor = parsedPage.data.nextCursor
+          const nextCursorKey = nextCursor ? JSON.stringify(nextCursor) : undefined
+          if (
+            !nextCursor ||
+            nextCursorKey === lastCursorKey ||
+            stage.bodySessions.length >= maxBodySlots
+          ) {
+            break
+          }
+          cursor = nextCursor
+          lastCursorKey = nextCursorKey
+        }
+        return 'ok'
+      }
+
+      const scopes: SessionPageScope[] = [
+        ...stage.groups.map((g): SessionPageScope => ({ kind: 'group', groupId: g.id })),
+        { kind: 'ungrouped' },
+      ]
+      const seenIds = new Set(stage.pinnedSessions.map((s) => s.id))
+
+      for (const scope of scopes) {
+        if (stage.bodySessions.length >= maxBodySlots) {
+          stage.unloadedScopes.push({ projectId: stage.projectId, scope })
+          continue
+        }
+        let pageCursor: SessionPage['nextCursor']
+        let lastKey: string | undefined
+        for (let page = 0; page < INITIAL_SCOPE_PAGES; page += 1) {
+          if (stage.bodySessions.length >= maxBodySlots) {
+            if (pageCursor) stage.nextSessionCursors.push(pageCursor)
+            else stage.unloadedScopes.push({ projectId: stage.projectId, scope })
+            break
+          }
+          if (!isStillCurrent()) return superseded()
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded per-scope cursor read.
+          const res = await expectedTransport.call('session-page.get.request', {
+            input: pageCursor
+              ? { projectId: stage.projectId, scope, cursor: pageCursor }
+              : { projectId: stage.projectId, scope },
+          })
+          if (!isStillCurrent()) return superseded()
+          if (!res.ok) {
+            if (res.error.code === 'CONFLICT') return 'skew'
+            return res
+          }
+          const parsed = sessionPageSchema.safeParse(res.value)
+          if (
+            !parsed.success ||
+            parsed.data.projectId !== stage.projectId ||
+            !samePageScope(parsed.data.scope, scope)
+          ) {
+            return unavailable('Invalid remote session page.')
+          }
+          if (
+            (stage.groupRevision !== undefined &&
+              parsed.data.groupRevision !== stage.groupRevision) ||
+            (stage.catalogRevision !== undefined && parsed.data.revision !== stage.catalogRevision)
+          ) {
+            return 'skew'
+          }
+          stage.groupRevision = parsed.data.groupRevision
+          stage.catalogRevision = parsed.data.revision
+          let stoppedMidPage = false
+          for (const item of parsed.data.sessions) {
+            if (stage.bodySessions.length >= maxBodySlots) {
+              stoppedMidPage = true
+              break
+            }
+            if (!seenIds.has(item.id)) {
+              seenIds.add(item.id)
+              stage.bodySessions.push(item)
+            }
+          }
+          if (stoppedMidPage) {
+            if (pageCursor) stage.nextSessionCursors.push(pageCursor)
+            else stage.unloadedScopes.push({ projectId: stage.projectId, scope })
+            break
+          }
+          const nextCursor = parsed.data.nextCursor
+          const nextKey = nextCursor ? JSON.stringify(nextCursor) : undefined
+          if (!nextCursor || nextKey === lastKey) break
+          if (stage.bodySessions.length >= maxBodySlots || page === INITIAL_SCOPE_PAGES - 1) {
+            stage.nextSessionCursors.push(nextCursor)
+            break
+          }
+          pageCursor = nextCursor
+          lastKey = nextKey
+        }
+      }
+      return 'ok'
+    }
+
+    const stages: ProjectReadStage[] = []
+    for (const project of projects) {
+      let stageResult: ProjectReadStage | 'skew' | RpcResult<never> = 'skew'
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded 2-attempt consistent Stage 1 read.
+        stageResult = await readProjectGroupsAndPinned(
+          project.id,
+          Math.max(0, MAX_TOTAL_GROUPS - totalGroupsCount),
+          Math.max(0, MAX_TOTAL_SESSIONS - totalSessionsCount),
+        )
+        if (stageResult !== 'skew') break
+      }
+      if (stageResult === 'skew') return skewConflict()
+      if ('ok' in stageResult) return stageResult
+      totalGroupsCount += stageResult.groups.length
+      totalSessionsCount += stageResult.pinnedSessions.length
+      stages.push(stageResult)
+    }
+
+    for (let idx = 0; idx < stages.length; idx += 1) {
+      let stage = stages[idx]!
+      const remainingBodySlots = Math.max(0, MAX_TOTAL_SESSIONS - totalSessionsCount)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Sequential bounded Stage 2 read per project.
+      const bodyOutcome = await readProjectBodyScopes(stage, remainingBodySlots)
+      if (typeof bodyOutcome === 'object') return bodyOutcome
+      if (bodyOutcome === 'skew') {
+        totalGroupsCount -= stage.groups.length
+        totalSessionsCount -= stage.pinnedSessions.length
+        // Bounded atomic re-read of this project so groups, pinned, and body share one exact revision.
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Single atomic retry on mid-project revision skew.
+        const retriedStage = await readProjectGroupsAndPinned(
+          stage.projectId,
+          Math.max(0, MAX_TOTAL_GROUPS - totalGroupsCount),
+          Math.max(0, MAX_TOTAL_SESSIONS - totalSessionsCount),
+        )
+        if (retriedStage === 'skew') return skewConflict()
+        if ('ok' in retriedStage) return retriedStage
+        totalGroupsCount += retriedStage.groups.length
+        totalSessionsCount += retriedStage.pinnedSessions.length
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Single atomic retry body read.
+        const retriedBody = await readProjectBodyScopes(
+          retriedStage,
+          Math.max(0, MAX_TOTAL_SESSIONS - totalSessionsCount),
+        )
+        if (retriedBody === 'skew') return skewConflict()
+        if (typeof retriedBody === 'object') return retriedBody
+        stage = retriedStage
+        stages[idx] = retriedStage
+      }
+      totalSessionsCount += stage.bodySessions.length
+    }
+
+    const sessions: CollaborationSession[] = []
+    const groups: SessionGroup[] = []
+    const groupRevisions: Record<string, number> = {}
+    const nextSessionCursors: SessionPageCursor[] = []
+    const unloadedSessionScopes: Array<{ projectId: string; scope: SessionPageScope }> = []
+    const nextGroupCursors: SessionGroupPageCursor[] = []
+    const seenSessionIds = new Set<string>()
+    const seenGroupIds = new Set<string>()
+
+    for (const stage of stages) {
+      if (stage.groupRevision !== undefined) {
+        groupRevisions[stage.projectId] = stage.groupRevision
+      }
+      for (const g of stage.groups) {
+        if (groups.length < MAX_TOTAL_GROUPS && !seenGroupIds.has(g.id)) {
+          seenGroupIds.add(g.id)
+          groups.push(g)
+        }
+      }
+      for (const s of [...stage.pinnedSessions, ...stage.bodySessions]) {
+        if (sessions.length < MAX_TOTAL_SESSIONS && !seenSessionIds.has(s.id)) {
+          seenSessionIds.add(s.id)
+          sessions.push(s)
+        }
+      }
+      if (stage.nextGroupCursor && nextGroupCursors.length < 64) {
+        nextGroupCursors.push(stage.nextGroupCursor)
+      }
+      for (const c of stage.nextSessionCursors) {
+        if (nextSessionCursors.length < 256) nextSessionCursors.push(c)
+      }
+      for (const u of stage.unloadedScopes) {
+        if (unloadedSessionScopes.length < 256) unloadedSessionScopes.push(u)
       }
     }
 
-    if (!isStillCurrent()) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-      }
-    }
+    if (!isStillCurrent()) return superseded()
 
     return {
       ok: true,
@@ -552,6 +914,11 @@ export class ActiveHostRouter {
         connectionState: expectedTransport.getState(),
         projects,
         sessions,
+        groups,
+        groupRevisions,
+        ...(nextSessionCursors.length > 0 ? { nextSessionCursors } : {}),
+        ...(unloadedSessionScopes.length > 0 ? { unloadedSessionScopes } : {}),
+        ...(nextGroupCursors.length > 0 ? { nextGroupCursors } : {}),
         ...(readyAgents ? { readyAgents } : {}),
       },
     }
@@ -601,10 +968,10 @@ export class ActiveHostRouter {
         }
   }
 
-  private async readRemoteRuntimePreparation(
+  private async ensureTransportForHost(
     hostId: string,
-    forwardedInput?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
-  ): ReturnType<UtilityProcessClient['getRuntimePreparation']> {
+    allowSwitch = false,
+  ): Promise<RpcResult<RemoteClientTransport>> {
     if (this.disposed) {
       return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'Router disposed.' } }
     }
@@ -623,13 +990,17 @@ export class ActiveHostRouter {
     let transport = this.activeTransport
     if (!transport || transport.host.hostId !== hostId || !this.isTransportReusable(transport)) {
       if (this.activeHostId !== null && this.activeHostId !== hostId) {
-        return {
-          ok: false,
-          error: {
-            code: 'RUNTIME_UNAVAILABLE',
-            message: 'Remote host is not connected.',
-          },
+        if (!allowSwitch) {
+          return {
+            ok: false,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE',
+              message: 'Remote host is not connected.',
+            },
+          }
         }
+        this.activationEpoch += 1
+        this.resetToLocalSync()
       }
       const epoch = ++this.activationEpoch
       transport = this.openSingleTransport(target, snap.relayUrl, snap.relayToken, snap.identity)
@@ -641,13 +1012,50 @@ export class ActiveHostRouter {
         }
       }
     }
-    const expectedTransport = transport
+    return { ok: true, value: transport }
+  }
+
+  private async callRemoteHostMethod(
+    hostId: string,
+    rpc: RemoteAllowedRpcMethod,
+    payload?: Record<string, unknown>,
+  ): Promise<RpcResult<unknown>> {
+    const ensured = await this.ensureTransportForHost(hostId, true)
+    if (!ensured.ok) return ensured
+    const expectedTransport = ensured.value
+    const result = await expectedTransport.call(rpc, payload)
+    const stillCurrent =
+      !this.disposed &&
+      this.activeTransport === expectedTransport &&
+      this.hostService.store.getSnapshot().addedHosts.some((h) => h.hostId === hostId)
+    if (!stillCurrent) {
+      if (!result.ok && result.error.code === 'UNCERTAIN') {
+        return result
+      }
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
+      }
+    }
+    return result
+  }
+
+  private async readRemoteRuntimePreparation(
+    hostId: string,
+    forwardedInput?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
+  ): ReturnType<UtilityProcessClient['getRuntimePreparation']> {
+    const ensured = await this.ensureTransportForHost(hostId)
+    if (!ensured.ok) return ensured
+    const expectedTransport = ensured.value
     const result = await this.callRemoteRuntimePreparation(expectedTransport, forwardedInput)
     const stillCurrent =
       !this.disposed &&
       this.activeTransport === expectedTransport &&
       this.hostService.store.getSnapshot().addedHosts.some((h) => h.hostId === hostId)
     if (!stillCurrent) {
+      if (!result.ok && result.error.code === 'UNCERTAIN') {
+        return result
+      }
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
@@ -706,7 +1114,7 @@ export class ActiveHostRouter {
               if (targetHostKey === 'local') {
                 return target.getRuntimePreparation(forwardedInput)
               }
-              if (!targetHostKey.startsWith('remote:')) {
+              if (!REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)) {
                 return {
                   ok: false,
                   error: { code: 'VALIDATION', message: 'Invalid runtime target host.' },
@@ -770,11 +1178,77 @@ export class ActiveHostRouter {
           }
         }
 
-        // Local sidebar catalog queries ALWAYS run against local Utility so local projects/sessions
-        // stay intact and usable even while a remote session is open or reconnecting.
+        // Local sidebar catalog queries ALWAYS run against local Utility unless an explicit
+        // `targetHostKey` ('local' | 'remote:<hostId>') directs the call to a specific owning host.
+        const localFn: unknown = Reflect.get(target, prop, receiver)
+        const mapped = REMOTE_WORKSPACE_RPC_METHODS[key]
+        if (typeof localFn === 'function' && mapped) {
+          return (...args: unknown[]) => {
+            const [firstArg, ...restArgs] = args
+            if (
+              firstArg &&
+              typeof firstArg === 'object' &&
+              !Array.isArray(firstArg) &&
+              'targetHostKey' in firstArg
+            ) {
+              const record: Record<string, unknown> = { ...firstArg }
+              const targetHostKey = record.targetHostKey
+              if (targetHostKey !== undefined) {
+                delete record.targetHostKey
+                if (targetHostKey === 'local') {
+                  return Reflect.apply(localFn, target, [record, ...restArgs])
+                }
+                if (
+                  typeof targetHostKey === 'string' &&
+                  REMOTE_TARGET_HOST_KEY_RE.test(targetHostKey)
+                ) {
+                  const targetHostId = targetHostKey.slice('remote:'.length)
+                  if (
+                    (key === 'prepareSessionCreation' || key === 'createSession') &&
+                    this.activeHostId !== targetHostId
+                  ) {
+                    return Promise.resolve({
+                      ok: false,
+                      error: {
+                        code: 'CONFLICT',
+                        message: 'Active host changed before session creation started.',
+                      },
+                    })
+                  }
+                  return this.callRemoteHostMethod(
+                    targetHostId,
+                    mapped.rpc,
+                    mapped.wrapInput ? { input: record } : undefined,
+                  )
+                }
+                return Promise.resolve({
+                  ok: false,
+                  error: { code: 'VALIDATION', message: 'Invalid target host.' },
+                })
+              }
+            }
+            if (this.activeHostId === null || ALWAYS_LOCAL_SIDEBAR_METHODS.has(key)) {
+              return Reflect.apply(localFn, target, args)
+            }
+            const transport = this.activeTransport
+            if (!transport) {
+              return Promise.resolve({
+                ok: false,
+                error: {
+                  code: 'RUNTIME_UNAVAILABLE',
+                  message: 'Remote host is not connected.',
+                },
+              })
+            }
+            if (!mapped.wrapInput || firstArg === undefined) {
+              return transport.call(mapped.rpc)
+            }
+            return transport.call(mapped.rpc, { input: firstArg })
+          }
+        }
+
         if (this.activeHostId === null || ALWAYS_LOCAL_SIDEBAR_METHODS.has(key)) {
-          const val: unknown = Reflect.get(target, prop, receiver)
-          return typeof val === 'function' ? val.bind(target) : val
+          return typeof localFn === 'function' ? localFn.bind(target) : localFn
         }
 
         // CRITICAL INVARIANT: remote disconnect/errors MUST NEVER restart local Utility or recover local organization.
@@ -793,6 +1267,12 @@ export class ActiveHostRouter {
         }
 
         if (UNSUPPORTED_REMOTELY_METHODS.has(key)) {
+          this.recordDiagnostic?.({
+            operation: 'ipc',
+            phase: 'blocked',
+            level: 'warn',
+            code: 'PERMISSION_DENIED',
+          })
           return async (): Promise<RpcResult<never>> => ({
             ok: false,
             error: {
@@ -886,17 +1366,13 @@ export class ActiveHostRouter {
             transport.call('skill-document.cancel.request', { input: { requestId } })
         }
 
-        const mapped = REMOTE_WORKSPACE_RPC_METHODS[key]
-        if (mapped) {
-          return (firstArg?: unknown) => {
-            if (!mapped.wrapInput || firstArg === undefined) {
-              return transport.call(mapped.rpc)
-            }
-            return transport.call(mapped.rpc, { input: firstArg })
-          }
-        }
-
         // Fail closed for any unrecognized non-whitelisted method while remote is active.
+        this.recordDiagnostic?.({
+          operation: 'ipc',
+          phase: 'blocked',
+          level: 'warn',
+          code: 'PERMISSION_DENIED',
+        })
         return async (): Promise<RpcResult<never>> => ({
           ok: false,
           error: {

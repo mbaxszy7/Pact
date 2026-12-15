@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { titlePlaceholderKindSchema } from './locale.js'
+import { targetHostKeySchema } from './runtime-and-sessions.js'
 export type NativeResultSchema<Value> = z.ZodType<Value>
 
 export const NATIVE_MENU_ITEMS = 5
@@ -51,7 +52,10 @@ export const nativeAttentionPageSchema = z.strictObject({
   total: z.number().int().nonnegative(),
   nextCursor: nativeAttentionCursorSchema.optional(),
 })
-export const nativeSessionResolveInputSchema = z.strictObject({ sessionId: z.string().uuid() })
+export const nativeSessionResolveInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
+})
 export const nativeSessionOpenInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   openingId: z.string().uuid(),

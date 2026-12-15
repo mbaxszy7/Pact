@@ -309,6 +309,11 @@ export class NativePresence {
   private readonly windowsBadgeCache = new Map<string, Electron.NativeImage>()
   private readError = false
   private locale: SupportedUiLocale = 'en'
+  private remoteSessionResolver:
+    | ((
+        input: Parameters<UtilityProcessClient['resolveNativeSession']>[0],
+      ) => ReturnType<UtilityProcessClient['resolveNativeSession']>)
+    | undefined
   private readonly removePresenceSubscription: () => void
 
   constructor(
@@ -1200,13 +1205,44 @@ export class NativePresence {
     for (const window of this.trust.trustedWindows()) window.webContents.send(channel, value)
   }
 
+  setRemoteSessionResolver(
+    resolver?: (
+      input: Parameters<UtilityProcessClient['resolveNativeSession']>[0],
+    ) => ReturnType<UtilityProcessClient['resolveNativeSession']>,
+  ): void {
+    this.remoteSessionResolver = resolver
+  }
+
   private registerIpc(): void {
     ipcMain.handle(IPC_CHANNELS.nativeSessionResolve, (event, raw: unknown) => {
       this.trust.assertTrustedMainFrame(event)
+      if (this.isClosing()) {
+        return unavailable('This session can’t be opened right now.')
+      }
       const parsed = nativeSessionResolveInputSchema.safeParse(raw)
-      return parsed.success && !this.isClosing()
-        ? this.utility.resolveNativeSession(parsed.data)
-        : unavailable('This session can’t be opened right now.')
+      if (!parsed.success) {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          'targetHostKey' in raw &&
+          (raw as Record<string, unknown>).targetHostKey !== undefined
+        ) {
+          return { ok: false, error: { code: 'VALIDATION', message: 'Invalid target host.' } }
+        }
+        return unavailable('This session can’t be opened right now.')
+      }
+      if (parsed.data.targetHostKey?.startsWith('remote:')) {
+        return this.remoteSessionResolver
+          ? this.remoteSessionResolver(parsed.data)
+          : {
+              ok: false,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE',
+                message: 'Remote host routing is unavailable.',
+              },
+            }
+      }
+      return this.utility.resolveNativeSession({ sessionId: parsed.data.sessionId })
     })
     ipcMain.handle(IPC_CHANNELS.nativeSessionOpened, (event, raw: unknown) => {
       this.trust.assertTrustedMainFrame(event)

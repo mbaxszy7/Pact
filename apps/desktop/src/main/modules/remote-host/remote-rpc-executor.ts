@@ -31,12 +31,16 @@ import {
   nativeInputReadSchema,
   nativeInputRespondSchema,
   nativePermissionRespondInputSchema,
+  nativeSessionResolveInputSchema,
+  projectArchiveInputSchema,
   projectContextInputSchema,
   projectFileReadInputSchema,
   projectImageReadInputSchema,
   projectNameChangeSchema,
   projectScriptsListInputSchema,
   projectSessionDefaultsGetInputSchema,
+  projectSessionDefaultsResetInputSchema,
+  projectSessionDefaultsSaveInputSchema,
   projectWorktreeListInputSchema,
   providerUsageReadInputSchema,
   providerUsageUtilityCancelInputSchema,
@@ -57,6 +61,8 @@ import {
   sessionCreateInputSchema,
   sessionCreationPrepareInputSchema,
   sessionCreationStateInputSchema,
+  sessionDeleteConfirmInputSchema,
+  sessionDeletePrepareInputSchema,
   sessionDiffFileReadInputSchema,
   sessionDiffReadInputSchema,
   sessionForkInputSchema,
@@ -85,6 +91,8 @@ import {
   updateSessionGroupInputSchema,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
+  workspaceArchiveOperationInputSchema,
+  workspaceArchivePrepareInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -322,11 +330,19 @@ function parseUuid(value: unknown): string | undefined {
   return typeof value === 'string' && UUID_RE.test(value) ? value : undefined
 }
 
-function extractInputPayload(payload: Record<string, unknown>): unknown {
-  if (payload.input !== undefined) return payload.input
-  if (!('ownerKey' in payload)) return payload
-  const { ownerKey: _omittedOwnerKey, ...rest } = payload
+function stripTargetHostKey(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !('targetHostKey' in raw)) {
+    return raw
+  }
+  const { targetHostKey: _omittedTargetHostKey, ...rest } = raw as Record<string, unknown>
   return rest
+}
+
+function extractInputPayload(payload: Record<string, unknown>): unknown {
+  if (payload.input !== undefined) return stripTargetHostKey(payload.input)
+  if (!('ownerKey' in payload)) return stripTargetHostKey(payload)
+  const { ownerKey: _omittedOwnerKey, ...rest } = payload
+  return stripTargetHostKey(rest)
 }
 
 /**
@@ -430,6 +446,22 @@ export class RemoteRpcExecutor {
         const res = await this.utilityClient.getProjectSessionDefaultsEditorState(parsed.data)
         return res.ok ? { ok: true, value: sanitizeModelCatalogsForRemote(res.value) } : res
       }
+      case 'project-session-defaults.save.request': {
+        const parsed = projectSessionDefaultsSaveInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project defaults save input.')
+        return (
+          this.utilityClient.saveProjectSessionDefaults?.(parsed.data) ??
+          unavailable('Project defaults save is unavailable.')
+        )
+      }
+      case 'project-session-defaults.reset.request': {
+        const parsed = projectSessionDefaultsResetInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project defaults reset input.')
+        return (
+          this.utilityClient.resetProjectSessionDefaults?.(parsed.data) ??
+          unavailable('Project defaults reset is unavailable.')
+        )
+      }
       case 'project-catalog.get.request':
         return this.utilityClient.getProjectCatalog()
       case 'project-context.read.request': {
@@ -443,6 +475,42 @@ export class RemoteRpcExecutor {
         return parsed.success
           ? this.utilityClient.renameProject(parsed.data)
           : invalid('Invalid project rename input.')
+      }
+      case 'project-catalog.archive.request': {
+        const parsed = projectArchiveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.archiveProject(parsed.data)
+          : invalid('Invalid project archive input.')
+      }
+      case 'project-catalog.restore.request': {
+        const parsed = projectArchiveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.restoreProject(parsed.data)
+          : invalid('Invalid project restore input.')
+      }
+      case 'workspace-archive.prepare.request': {
+        const parsed = workspaceArchivePrepareInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.prepareWorkspaceArchive(parsed.data)
+          : invalid('Invalid workspace archive prepare input.')
+      }
+      case 'workspace-archive.read.request': {
+        const parsed = workspaceArchiveOperationInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readWorkspaceArchive(parsed.data)
+          : invalid('Invalid workspace archive read input.')
+      }
+      case 'workspace-archive.cancel.request': {
+        const parsed = workspaceArchiveOperationInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.cancelWorkspaceArchive(parsed.data)
+          : invalid('Invalid workspace archive cancel input.')
+      }
+      case 'native-session.resolve.request': {
+        const parsed = nativeSessionResolveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.resolveNativeSession(parsed.data)
+          : invalid('Invalid native session resolve input.')
       }
       case 'project-worktrees.list.request': {
         const parsed = projectWorktreeListInputSchema.safeParse(inputRaw)
@@ -559,6 +627,22 @@ export class RemoteRpcExecutor {
         return parsed.success
           ? this.utilityClient.restoreSession(parsed.data)
           : invalid('Invalid restore session input.')
+      }
+      case 'session.delete.prepare.request': {
+        const parsed = sessionDeletePrepareInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid prepare delete session input.')
+        return (
+          this.utilityClient.prepareDeleteSession?.(parsed.data) ??
+          unavailable('Delete session preparation is unavailable.')
+        )
+      }
+      case 'session.delete.confirm.request': {
+        const parsed = sessionDeleteConfirmInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid confirm delete session input.')
+        return (
+          this.utilityClient.confirmDeleteSession?.(parsed.data) ??
+          unavailable('Delete session confirmation is unavailable.')
+        )
       }
       case 'session-sidebar-hidden.set.request': {
         const parsed = sessionSidebarHiddenInputSchema.safeParse(inputRaw)

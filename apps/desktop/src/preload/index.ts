@@ -553,9 +553,14 @@ const bridge: DesktopBridge = {
       : { ok: false, error: { code: 'INTERNAL', message: 'Invalid folder open response.' } }
   },
   chooseAndAddProject: () => invoke(IPC_CHANNELS.projectCatalogChooseAndAdd),
-  archiveProject: (projectId, operationId) =>
-    invoke(IPC_CHANNELS.projectCatalogArchive, projectId, operationId),
-  restoreProject: (projectId) => invoke(IPC_CHANNELS.projectCatalogRestore, projectId),
+  archiveProject: (projectId, operationId, targetHostKey) =>
+    targetHostKey !== undefined
+      ? invoke(IPC_CHANNELS.projectCatalogArchive, projectId, operationId, targetHostKey)
+      : invoke(IPC_CHANNELS.projectCatalogArchive, projectId, operationId),
+  restoreProject: (projectId, targetHostKey) =>
+    targetHostKey !== undefined
+      ? invoke(IPC_CHANNELS.projectCatalogRestore, projectId, targetHostKey)
+      : invoke(IPC_CHANNELS.projectCatalogRestore, projectId),
   renameProject: async (input) => {
     const result = rpcResultSchema(projectNameChangeSchema).safeParse(
       await invoke(IPC_CHANNELS.projectCatalogRename, input),
@@ -578,18 +583,31 @@ const bridge: DesktopBridge = {
   moveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupMove, input),
   dissolveSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupDissolve, input),
   setSessionGroup: (input) => invoke(IPC_CHANNELS.sessionGroupSet, input),
-  prepareSessionCreation: (projectId, requestedAgents) =>
-    requestedAgents !== undefined
-      ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, requestedAgents)
-      : invoke(IPC_CHANNELS.sessionCreationPrepare, projectId),
+  prepareSessionCreation: (projectId, requestedAgents, targetHostKey) =>
+    targetHostKey !== undefined
+      ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, requestedAgents, targetHostKey)
+      : requestedAgents !== undefined
+        ? invoke(IPC_CHANNELS.sessionCreationPrepare, projectId, requestedAgents)
+        : invoke(IPC_CHANNELS.sessionCreationPrepare, projectId),
   createSession: (input) => invoke(IPC_CHANNELS.sessionCreate, input),
   renameSession: (input) => invoke(IPC_CHANNELS.sessionRename, input),
   markSessionRead: (input) => invoke(IPC_CHANNELS.sessionMarkRead, input),
-  archiveSession: (sessionId, operationId, worktreeDisposition) =>
-    worktreeDisposition !== undefined
-      ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
-      : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
-  restoreSession: (sessionId) => invoke(IPC_CHANNELS.sessionRestore, sessionId),
+  archiveSession: (sessionId, operationId, worktreeDisposition, targetHostKey) =>
+    targetHostKey !== undefined
+      ? invoke(
+          IPC_CHANNELS.sessionArchive,
+          sessionId,
+          operationId,
+          worktreeDisposition,
+          targetHostKey,
+        )
+      : worktreeDisposition !== undefined
+        ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
+        : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
+  restoreSession: (sessionId, targetHostKey) =>
+    targetHostKey !== undefined
+      ? invoke(IPC_CHANNELS.sessionRestore, sessionId, targetHostKey)
+      : invoke(IPC_CHANNELS.sessionRestore, sessionId),
   prepareDeleteSession: async (input) => {
     const result = rpcResultSchema(sessionDeletePreviewSchema).safeParse(
       await invoke(IPC_CHANNELS.sessionDeletePrepare, input),

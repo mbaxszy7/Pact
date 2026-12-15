@@ -126,6 +126,7 @@ type SessionPinOutcome =
 export interface SessionCreateOptions {
   saveAsProjectDefaults?: boolean | undefined
   confirmedFullAccess?: boolean | undefined
+  targetHostKey?: string | undefined
 }
 
 export interface SessionWorkspaceFlow {
@@ -164,7 +165,10 @@ export interface SessionWorkspaceFlow {
   setGroup(
     input: Omit<SetSessionGroupInput, 'expectedRevision'>,
   ): Promise<SessionGroupMutation | undefined>
-  prepareCreation(projectId: string): Promise<DefaultSessionSettingsEditorState | undefined>
+  prepareCreation(
+    projectId: string,
+    targetHostKey?: string,
+  ): Promise<DefaultSessionSettingsEditorState | undefined>
   create(
     projectId: string,
     settings: DefaultSessionSettings,
@@ -179,8 +183,13 @@ export interface SessionWorkspaceFlow {
     sessionId: string,
     operationId?: string,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
+    targetHostKey?: string,
   ): Promise<boolean>
-  restore(sessionId: string): Promise<CollaborationSession | undefined>
+  restore(
+    sessionId: string,
+    targetHostKey?: string,
+    onErrorCode?: (code: string) => void,
+  ): Promise<CollaborationSession | undefined>
   bindWorktree(
     input: SessionWorktreeBindInput,
     onError?: (message: string) => void,
@@ -189,7 +198,11 @@ export interface SessionWorkspaceFlow {
     sessionId: string,
     onError?: (message: string) => void,
   ): Promise<SessionWorktreeMutationResult | undefined>
-  setSidebarHidden(sessionId: string, hidden: boolean): Promise<CollaborationSession>
+  setSidebarHidden(
+    sessionId: string,
+    hidden: boolean,
+    targetHostKey?: string,
+  ): Promise<CollaborationSession>
   loadSettings(sessionId: string): Promise<SessionSettingsEditorState | undefined>
   saveSettings(
     sessionId: string,
@@ -201,8 +214,16 @@ export interface SessionWorkspaceFlow {
 export interface SessionWorkspaceRemoteRouting {
   readonly isRemoteActive: boolean
   readonly activeHostKey: string
-  readonly onRemoteSessionChange: (session: CollaborationSession) => void
-  readonly onRemoteSessionDeleted: (sessionId: string) => void
+  readonly onRemoteSessionChange: (session: CollaborationSession, targetHostId?: string) => void
+  readonly onRemoteCatalogChange?: (
+    change: SessionCatalogChange,
+    targetHostId?: string,
+    options?: { readonly allowInsert?: boolean | undefined },
+  ) => void
+  readonly onRemoteSessionDeleted: (sessionId: string, targetHostId?: string) => void
+  readonly onRemoteProjectDefaultsSaved?: (hostId: string, projectId: string) => void
+  readonly getRemoteGroupRevision?: (hostId: string, projectId: string) => number | undefined
+  readonly onRefreshRemoteCatalog?: (hostId: string) => Promise<unknown>
 }
 
 export function useSessionWorkspace(
@@ -223,11 +244,18 @@ export function useSessionWorkspace(
     remoteRoutingRef.current = remoteRouting
   }, [remoteRouting])
   const currentHostKey = (): string => remoteRoutingRef.current?.activeHostKey ?? 'local'
-  const applyCatalogChange = (change: SessionCatalogChange, originHostKey?: string): void => {
+  const applyCatalogChange = (
+    change: SessionCatalogChange,
+    originHostKey?: string,
+    options?: { readonly allowInsert?: boolean | undefined },
+  ): void => {
     const targetHostKey = originHostKey ?? currentHostKey()
     if (targetHostKey.startsWith('remote:')) {
-      if (remoteRoutingRef.current?.activeHostKey === targetHostKey) {
-        remoteRoutingRef.current.onRemoteSessionChange(change.session)
+      const targetHostId = targetHostKey.slice('remote:'.length)
+      if (remoteRoutingRef.current?.onRemoteCatalogChange) {
+        remoteRoutingRef.current.onRemoteCatalogChange(change, targetHostId, options)
+      } else {
+        remoteRoutingRef.current?.onRemoteSessionChange(change.session, targetHostId)
       }
       return
     }
@@ -676,11 +704,19 @@ export function useSessionWorkspace(
 
   const prepareCreation = async (
     projectId: string,
+    targetHostKey?: string,
   ): Promise<DefaultSessionSettingsEditorState | undefined> => {
     setActionError(undefined)
+    const isRemote = Boolean(targetHostKey?.startsWith('remote:'))
     try {
-      const prepared = unwrapRpcResult(await window.pact.prepareSessionCreation(projectId))
-      queryClient.setQueryData(sessionWorkspaceQueryKeys.creation(projectId), prepared)
+      const prepared = unwrapRpcResult(
+        targetHostKey !== undefined
+          ? await window.pact.prepareSessionCreation(projectId, undefined, targetHostKey)
+          : await window.pact.prepareSessionCreation(projectId),
+      )
+      if (!isRemote) {
+        queryClient.setQueryData(sessionWorkspaceQueryKeys.creation(projectId), prepared)
+      }
       return prepared
     } catch (error) {
       setActionError(
@@ -702,20 +738,39 @@ export function useSessionWorkspace(
     writePending.current = true
     setCreating(true)
     setActionError(undefined)
-    const originHostKey = currentHostKey()
+    const originHostKey = options?.targetHostKey ?? 'local'
+    const isRemoteTarget = originHostKey.startsWith('remote:')
+    const remoteHostId = isRemoteTarget ? originHostKey.slice('remote:'.length) : undefined
     const sessionId = crypto.randomUUID()
     try {
-      const expectedGroupRevision = groupId
-        ? getCache()?.navigation?.projects[projectId]?.revision
-        : undefined
-      if (groupId && expectedGroupRevision === undefined)
-        throw new Error('Load the group before creating a Session.')
+      let expectedGroupRevision: number | undefined
+      if (groupId) {
+        if (isRemoteTarget && remoteHostId) {
+          expectedGroupRevision = remoteRoutingRef.current?.getRemoteGroupRevision?.(
+            remoteHostId,
+            projectId,
+          )
+          if (expectedGroupRevision === undefined) {
+            const page = await window.pact.getSessionGroups({
+              projectId,
+              targetHostKey: originHostKey,
+            })
+            if (page.ok) expectedGroupRevision = page.value.revision
+          }
+        } else {
+          expectedGroupRevision = getCache()?.navigation?.projects[projectId]?.revision
+        }
+        if (expectedGroupRevision === undefined) {
+          throw new Error('Load the group before creating a Session.')
+        }
+      }
       const result = await window.pact.createSession({
         projectId,
         sessionId,
         settings,
         groupId,
         expectedGroupRevision,
+        ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
         ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
         ...(options?.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
         ...(worktree ? { worktree } : {}),
@@ -727,13 +782,24 @@ export function useSessionWorkspace(
           throw new RpcError(result.error)
         const state = await waitForReadback(async () => {
           const value = unwrapRpcResult(
-            await window.pact.getSessionCreationState({ projectId, sessionId }),
+            await window.pact.getSessionCreationState({
+              projectId,
+              sessionId,
+              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+            }),
           )
           return value.state === 'pending' ? undefined : value
         }, originHostKey)
         if (state.state !== 'present') {
-          if (groupId && result.error.code === 'CONFLICT')
-            await loadGroups({ projectId, aroundGroupId: groupId }).catch(() => false)
+          if (groupId && result.error.code === 'CONFLICT') {
+            if (isRemoteTarget && remoteHostId) {
+              await remoteRoutingRef.current
+                ?.onRefreshRemoteCatalog?.(remoteHostId)
+                .catch(() => undefined)
+            } else {
+              await loadGroups({ projectId, aroundGroupId: groupId }).catch(() => false)
+            }
+          }
           throw new RpcError(result.error)
         }
         if (state.session.id !== sessionId || state.session.projectId !== projectId)
@@ -745,14 +811,16 @@ export function useSessionWorkspace(
           session: state.session,
         }
       }
-      applyCatalogChange(change, originHostKey)
+      applyCatalogChange(change, originHostKey, { allowInsert: true })
       if (options?.saveAsProjectDefaults) {
-        if (!originHostKey.startsWith('remote:')) {
+        if (isRemoteTarget && remoteHostId) {
+          remoteRoutingRef.current?.onRemoteProjectDefaultsSaved?.(remoteHostId, projectId)
+        } else {
           void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+          void queryClient.invalidateQueries({
+            queryKey: sessionWorkspaceQueryKeys.creation(projectId),
+          })
         }
-        void queryClient.invalidateQueries({
-          queryKey: sessionWorkspaceQueryKeys.creation(projectId),
-        })
       }
       if (change.session.worktree && worktree?.mode === 'new' && onWorktreeNotice) {
         const notice = formatWorktreeEnvSkipNotice(change.skippedEnvSymlinks)
@@ -1051,26 +1119,42 @@ export function useSessionWorkspace(
     sessionId: string,
     operationId?: string,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
+    targetHostKey?: string,
   ): Promise<boolean> => {
     if (archivingSessionId) return false
-    const originHostKey = currentHostKey()
+    const originHostKey = targetHostKey ?? currentHostKey()
+    const remoteHostKey = originHostKey.startsWith('remote:') ? originHostKey : undefined
+    const callArchive = () =>
+      remoteHostKey !== undefined
+        ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition, remoteHostKey)
+        : worktreeDisposition
+          ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
+          : window.pact.archiveSession(sessionId, operationId)
     setArchivingSessionId(sessionId)
     setActionError(undefined)
     try {
-      let result = await (worktreeDisposition
-        ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
-        : window.pact.archiveSession(sessionId, operationId))
+      let result = await callArchive()
       if (!result.ok && result.error.code === 'UNCERTAIN' && operationId) {
-        const receipt = await window.pact.readWorkspaceArchive({ operationId })
-        // Only a durable success permits the same-nonce catalog read, never another Stop.
-        if (receipt.ok && receipt.value.state === 'archived')
-          result = await (worktreeDisposition
-            ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
-            : window.pact.archiveSession(sessionId, operationId))
+        const receipt = await window.pact.readWorkspaceArchive({
+          operationId,
+          ...(remoteHostKey !== undefined ? { targetHostKey: remoteHostKey } : {}),
+        })
+        // Only a durable success matching this operation and session permits the same-nonce catalog read, never another Stop.
+        if (
+          receipt.ok &&
+          receipt.value.state === 'archived' &&
+          receipt.value.preview.operationId === operationId &&
+          receipt.value.preview.scope.kind === 'session' &&
+          receipt.value.preview.scope.sessionId === sessionId
+        ) {
+          result = await callArchive()
+        }
       }
       const change = unwrapRpcResult(result)
       applyCatalogChange(change, originHostKey)
-      queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(sessionId) })
+      if (!remoteHostKey || currentHostKey() === remoteHostKey) {
+        queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(sessionId) })
+      }
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be archived.')
@@ -1120,14 +1204,23 @@ export function useSessionWorkspace(
     }
   }
 
-  const restore = async (sessionId: string): Promise<CollaborationSession | undefined> => {
+  const restore = async (
+    sessionId: string,
+    targetHostKey?: string,
+    onErrorCode?: (code: string) => void,
+  ): Promise<CollaborationSession | undefined> => {
     if (restoringSessionId) return undefined
-    const originHostKey = currentHostKey()
+    const originHostKey = targetHostKey ?? currentHostKey()
+    const remoteHostKey = originHostKey.startsWith('remote:') ? originHostKey : undefined
     setRestoringSessionId(sessionId)
     setActionError(undefined)
     try {
-      const change = unwrapRpcResult(await window.pact.restoreSession(sessionId))
-      applyCatalogChange(change, originHostKey)
+      const res = await (remoteHostKey !== undefined
+        ? window.pact.restoreSession(sessionId, remoteHostKey)
+        : window.pact.restoreSession(sessionId))
+      if (!res.ok) onErrorCode?.(res.error.code)
+      const change = unwrapRpcResult(res)
+      applyCatalogChange(change, originHostKey, { allowInsert: true })
       return change.session
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Session could not be restored.')
@@ -1140,13 +1233,20 @@ export function useSessionWorkspace(
   const setSidebarHidden = async (
     sessionId: string,
     hidden: boolean,
+    targetHostKey?: string,
   ): Promise<CollaborationSession> => {
     if (writePending.current) throw new Error('Another Session organization change is pending.')
-    const originHostKey = currentHostKey()
+    const originHostKey = targetHostKey ?? currentHostKey()
+    const remoteHostKey = originHostKey.startsWith('remote:') ? originHostKey : undefined
     writePending.current = true
     setWritingOrganization(true)
     const read = async (): Promise<SessionCatalogChange> =>
-      unwrapRpcResult(await window.pact.resolveNativeSession({ sessionId }))
+      unwrapRpcResult(
+        await window.pact.resolveNativeSession({
+          sessionId,
+          ...(remoteHostKey !== undefined ? { targetHostKey: remoteHostKey } : {}),
+        }),
+      )
     const matches = (change: SessionCatalogChange): boolean =>
       change.session.id === sessionId && Boolean(change.session.sidebarHidden) === hidden
     try {
@@ -1155,9 +1255,15 @@ export function useSessionWorkspace(
       if (change.session.id !== sessionId) throw new Error('The Session could not be verified.')
       const priorGroupId =
         change.session.groupId ??
-        getCache()?.sessions.find((item) => item.id === sessionId)?.groupId
+        (!remoteHostKey
+          ? getCache()?.sessions.find((item) => item.id === sessionId)?.groupId
+          : undefined)
       if (!matches(change)) {
-        const saved = await window.pact.setSessionSidebarHidden({ sessionId, hidden })
+        const saved = await window.pact.setSessionSidebarHidden({
+          sessionId,
+          hidden,
+          ...(remoteHostKey !== undefined ? { targetHostKey: remoteHostKey } : {}),
+        })
         if (!saved.ok && saved.error.code === 'UNCERTAIN') {
           change = await read()
           if (!matches(change)) throw new RpcError(saved.error)
@@ -1170,12 +1276,13 @@ export function useSessionWorkspace(
         const prior = await groupDetail({
           projectId: change.session.projectId,
           groupId: priorGroupId,
+          ...(remoteHostKey !== undefined ? { targetHostKey: remoteHostKey } : {}),
         })
         if (prior.revision !== change.groupRevision)
           throw new Error('The saved Session group could not be verified.')
         if (!prior.exists) change = { ...change, dissolvedGroupId: priorGroupId }
       }
-      applyCatalogChange(change, originHostKey)
+      applyCatalogChange(change, originHostKey, { allowInsert: !hidden })
       return change.session
     } finally {
       writePending.current = false

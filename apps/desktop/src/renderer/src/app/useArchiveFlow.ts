@@ -1,8 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query'
 
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 
 import type {
+  CollaborationSession,
   Project,
   SessionDeletePreview,
   SessionWorktreeArchiveDisposition,
@@ -46,6 +47,7 @@ export interface ArchiveFlow {
     scope: WorkspaceArchiveScope,
     resultId?: string,
     defaultWorktreeDisposition?: SessionWorktreeArchiveDisposition,
+    targetHostKey?: string,
   ) => Promise<void>
   confirmArchive: (worktreeDisposition?: SessionWorktreeArchiveDisposition) => Promise<void>
   closeArchive: () => void
@@ -55,7 +57,7 @@ export interface ArchiveFlow {
   removeFromSidebar: () => Promise<void>
   dismissArchiveResults: (id?: string) => void
   restoreArchived: (result: ArchiveResult) => Promise<void>
-  requestDeleteSession: (sessionId: string) => Promise<void>
+  requestDeleteSession: (sessionId: string, targetHostKey?: string) => Promise<void>
   confirmDeleteSession: (worktreeDisposition?: SessionWorktreeArchiveDisposition) => Promise<void>
   closeDeleteSession: () => void
 }
@@ -88,39 +90,44 @@ export function useArchiveFlow({
   showWarning: (message: string) => void
   showError: (message: string) => void
   purgeSideChatCaches: (scope: { sessionId?: string; projectId?: string }) => void
-  onSessionArchived: (sessionId: string, projectId: string) => void
-  onProjectArchived: (projectId: string) => void
-  onProjectRestored: (projectId: string) => void
+  onSessionArchived: (sessionId: string, projectId: string, hostKey: string) => void
+  onProjectArchived: (projectId: string, hostKey: string) => void
+  onProjectRestored: (projectId: string, hostKey: string) => void
   remoteContext?: {
     readonly activeHostKey: string
     readonly isRemoteActive: boolean
+    readonly remoteHostId?: string | undefined
     readonly remoteProjects: readonly Project[]
-    readonly onRemoteSessionDeleted: (sessionId: string) => void
+    readonly remoteSessions: readonly CollaborationSession[]
+    readonly onRemoteSessionDeleted: (
+      deletion:
+        | string
+        | {
+            readonly sessionId: string
+            readonly projectId: string
+            readonly dissolvedGroupId?: string | null | undefined
+            readonly groupRevision?: number | undefined
+          },
+      hostId?: string,
+    ) => void
+    readonly onRemoteProjectsChanged: (hostId: string, projects: readonly Project[]) => void
+    readonly onRefreshRemoteCatalog?: (hostId: string) => Promise<unknown>
   }
 }): ArchiveFlow {
   const { t, tKey } = useI18n()
   const [archiveResults, setArchiveResults] = useState<ArchiveResult[]>([])
   const archiveResultsRef = useRef<ArchiveResult[]>([])
-  const lastArchiveHostKeyRef = useRef(remoteContext?.activeHostKey ?? 'local')
-  useEffect(() => {
-    const nextHostKey = remoteContext?.activeHostKey ?? 'local'
-    if (lastArchiveHostKeyRef.current !== nextHostKey) {
-      lastArchiveHostKeyRef.current = nextHostKey
-      archiveResultsRef.current = archiveResultsRef.current.filter(
-        (entry) => entry.state === 'unresolved',
-      )
-      setArchiveResults(archiveResultsRef.current)
-    }
-  }, [remoteContext?.activeHostKey])
   const [archiveAction, setArchiveAction] = useState<ArchiveAction>()
   const [archiveResultId, setArchiveResultId] = useState<string>()
   const [archivePreview, setArchivePreview] = useState<WorkspaceArchivePreview>()
+  const [archiveTargetHostKey, setArchiveTargetHostKey] = useState<string>('local')
   const [archiveDefaultWorktreeDisposition, setArchiveDefaultWorktreeDisposition] =
     useState<SessionWorktreeArchiveDisposition>()
   const [archiveReceipt, setArchiveReceipt] = useState<WorkspaceArchiveReceipt>()
   const [archiveError, setArchiveError] = useState<string>()
   const [archiveStopping, setArchiveStopping] = useState(false)
   const [deletePreview, setDeletePreview] = useState<SessionDeletePreview>()
+  const [deleteTargetHostKey, setDeleteTargetHostKey] = useState<string>('local')
   const [deleteError, setDeleteError] = useState<string>()
   const [deleteBusy, setDeleteBusy] = useState(false)
   const archiveBusyRef = useRef(false)
@@ -128,56 +135,104 @@ export function useArchiveFlow({
 
   const archiveSession = async (
     sessionId: string,
+    hostKey: string,
     operationId?: string,
     prepared?: WorkspaceArchivePreview,
     selectionEpoch = userSelectionEpochRef.current,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<boolean> => {
+    const isRemote = hostKey.startsWith('remote:')
+    const sourceSessions = isRemote
+      ? (remoteContext?.remoteSessions ?? [])
+      : (sessionWorkspace.catalog?.sessions ?? [])
     const session =
-      sessionWorkspace.catalog?.sessions.find((item) => item.id === sessionId) ??
+      sourceSessions.find((item) => item.id === sessionId) ??
       (prepared?.scope.kind === 'session' && prepared.scope.sessionId === sessionId
         ? { id: sessionId, title: prepared.title, projectId: prepared.projectId }
         : undefined)
-    if (!session || !(await sessionWorkspace.archive(sessionId, operationId, worktreeDisposition)))
+    if (
+      !session ||
+      !(await sessionWorkspace.archive(sessionId, operationId, worktreeDisposition, hostKey))
+    )
       return false
-    purgeSideChatCaches({ sessionId })
+    if (hostKey === (remoteContext?.activeHostKey ?? 'local')) {
+      purgeSideChatCaches({ sessionId })
+    }
     if (selectionEpoch !== userSelectionEpochRef.current) return true
-    onSessionArchived(sessionId, session.projectId)
+    onSessionArchived(sessionId, session.projectId, hostKey)
     return true
   }
 
   const archiveProject = async (
     projectId: string,
+    hostKey: string,
     operationId?: string,
     prepared?: WorkspaceArchivePreview,
     selectionEpoch = userSelectionEpochRef.current,
   ): Promise<boolean> => {
+    if (hostKey.startsWith('remote:')) {
+      const hostId = hostKey.slice('remote:'.length)
+      const project =
+        remoteContext?.remoteProjects.find((item) => item.id === projectId) ??
+        (prepared?.scope.kind === 'project' && prepared.scope.projectId === projectId
+          ? { id: projectId, name: prepared.title }
+          : undefined)
+      if (!project) return false
+      let result = await window.pact.archiveProject(projectId, operationId, hostKey)
+      if (!result.ok && result.error.code === 'UNCERTAIN' && operationId) {
+        const receipt = await window.pact.readWorkspaceArchive({
+          operationId,
+          targetHostKey: hostKey,
+        })
+        if (
+          receipt.ok &&
+          receipt.value.state === 'archived' &&
+          receipt.value.preview.operationId === operationId &&
+          receipt.value.preview.scope.kind === 'project' &&
+          receipt.value.preview.scope.projectId === projectId
+        ) {
+          result = await window.pact.archiveProject(projectId, operationId, hostKey)
+        }
+      }
+      if (!result.ok) return false
+      remoteContext?.onRemoteProjectsChanged(hostId, result.value.projects)
+      if (hostKey === (remoteContext?.activeHostKey ?? 'local')) {
+        purgeSideChatCaches({ projectId })
+      }
+      if (selectionEpoch !== userSelectionEpochRef.current) return true
+      onProjectArchived(projectId, hostKey)
+      return true
+    }
     const project =
       projectCatalog.catalog?.projects.find((item) => item.id === projectId) ??
       (prepared?.scope.kind === 'project' && prepared.scope.projectId === projectId
         ? { id: projectId, name: prepared.title }
         : undefined)
     if (!project || !(await projectCatalog.archive(projectId, operationId))) return false
-    purgeSideChatCaches({ projectId })
+    if (hostKey === (remoteContext?.activeHostKey ?? 'local')) {
+      purgeSideChatCaches({ projectId })
+    }
     if (selectionEpoch !== userSelectionEpochRef.current) return true
-    onProjectArchived(projectId)
+    onProjectArchived(projectId, hostKey)
     return true
   }
 
   const completeArchive = (
     item: WorkspaceArchivePreview,
+    hostKey: string,
     selectionEpoch = userSelectionEpochRef.current,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<boolean> =>
     item.scope.kind === 'session'
       ? archiveSession(
           item.scope.sessionId,
+          hostKey,
           item.operationId,
           item,
           selectionEpoch,
           worktreeDisposition,
         )
-      : archiveProject(item.scope.projectId, item.operationId, item, selectionEpoch)
+      : archiveProject(item.scope.projectId, hostKey, item.operationId, item, selectionEpoch)
 
   // This ref is the synchronous admission view of the same App-owned result projection.
   const updateArchiveResults = (update: (current: ArchiveResult[]) => ArchiveResult[]): void => {
@@ -211,6 +266,7 @@ export function useArchiveFlow({
     receipt: WorkspaceArchiveReceipt,
     inDialog: boolean,
     selectionEpoch: number,
+    hostKey: string,
   ): Promise<void> => {
     const receiptTarget =
       receipt.preview.scope.kind === 'session'
@@ -243,6 +299,7 @@ export function useArchiveFlow({
       id,
       item: archiveItem(item),
       state,
+      hostKey,
       preview: item,
       receipt,
       ...(state === 'archived' && worktreeRemoved ? { worktreeRemoved: true as const } : {}),
@@ -251,10 +308,14 @@ export function useArchiveFlow({
     })
     if (state === 'archived') {
       // Only durable success permits this idempotent catalog read; it never repeats Stop.
-      if (!(await completeArchive(item, selectionEpoch))) {
+      if (!(await completeArchive(item, hostKey, selectionEpoch))) {
         setArchiveActionError(id, 'Archived, but the sidebar couldn’t refresh. Reload to update.')
-        sessionWorkspace.retry()
-        projectCatalog.retry()
+        if (hostKey.startsWith('remote:')) {
+          void remoteContext?.onRefreshRemoteCatalog?.(hostKey.slice('remote:'.length))
+        } else {
+          sessionWorkspace.retry()
+          projectCatalog.retry()
+        }
       }
       if (inDialog) {
         setArchivePreview(undefined)
@@ -269,6 +330,7 @@ export function useArchiveFlow({
   const runArchive = async (
     id: string,
     item: WorkspaceArchivePreview,
+    hostKey: string,
     selectionEpoch = userSelectionEpochRef.current,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
   ): Promise<void> => {
@@ -278,11 +340,12 @@ export function useArchiveFlow({
     setArchiveAction({ id, kind: 'archiving' })
     setArchiveError(undefined)
     try {
-      if (await completeArchive(item, selectionEpoch, worktreeDisposition)) {
+      if (await completeArchive(item, hostKey, selectionEpoch, worktreeDisposition)) {
         recordArchiveResult({
           id,
           item: archiveItem(item),
           state: 'archived',
+          hostKey,
           preview: item,
           ...(worktreeDisposition === 'remove' && item.worktree
             ? { worktreeRemoved: true as const }
@@ -292,9 +355,12 @@ export function useArchiveFlow({
         archiveBusyRef.current = false
       } else {
         const receipt = unwrapRpcResult(
-          await window.pact.readWorkspaceArchive({ operationId: item.operationId }),
+          await window.pact.readWorkspaceArchive({
+            operationId: item.operationId,
+            ...(hostKey !== 'local' ? { targetHostKey: hostKey } : {}),
+          }),
         )
-        await acceptArchiveReceipt(id, item, receipt, true, selectionEpoch)
+        await acceptArchiveReceipt(id, item, receipt, true, selectionEpoch, hostKey)
       }
     } catch {
       const message =
@@ -303,6 +369,7 @@ export function useArchiveFlow({
         id,
         item: archiveItem(item),
         state: 'unresolved',
+        hostKey,
         preview: item,
         message,
       })
@@ -325,7 +392,10 @@ export function useArchiveFlow({
       (!archiveReceipt || archiveReceipt.state === 'prepared')
     )
       void window.pact
-        .cancelWorkspaceArchive({ operationId: archivePreview.operationId })
+        .cancelWorkspaceArchive({
+          operationId: archivePreview.operationId,
+          ...(archiveTargetHostKey !== 'local' ? { targetHostKey: archiveTargetHostKey } : {}),
+        })
         .catch(() => undefined)
     setArchivePreview(undefined)
     setArchiveDefaultWorktreeDisposition(undefined)
@@ -338,6 +408,7 @@ export function useArchiveFlow({
   const checkArchiveResult = async (result: ArchiveResult, inDialog = false): Promise<void> => {
     if ((!inDialog && archiveBusyRef.current) || archiveStoppingRef.current || !result.preview)
       return
+    const hostKey = result.hostKey ?? 'local'
     const selectionEpoch = userSelectionEpochRef.current
     archiveStoppingRef.current = true
     archiveBusyRef.current = true
@@ -346,9 +417,19 @@ export function useArchiveFlow({
     if (inDialog) setArchiveStopping(true)
     try {
       const receipt = unwrapRpcResult(
-        await window.pact.readWorkspaceArchive({ operationId: result.preview.operationId }),
+        await window.pact.readWorkspaceArchive({
+          operationId: result.preview.operationId,
+          ...(hostKey !== 'local' ? { targetHostKey: hostKey } : {}),
+        }),
       )
-      await acceptArchiveReceipt(result.id, result.preview, receipt, inDialog, selectionEpoch)
+      await acceptArchiveReceipt(
+        result.id,
+        result.preview,
+        receipt,
+        inDialog,
+        selectionEpoch,
+        hostKey,
+      )
     } catch {
       const message = 'Couldn’t check status. Try Check status again.'
       setArchiveActionError(result.id, message)
@@ -365,11 +446,41 @@ export function useArchiveFlow({
     scope: WorkspaceArchiveScope,
     resultId?: string,
     defaultWorktreeDisposition?: SessionWorktreeArchiveDisposition,
+    targetHostKey?: string,
   ): Promise<void> => {
     if (archiveBusyRef.current) return
+    const resolvedHostKey =
+      targetHostKey ??
+      (() => {
+        if (scope.kind === 'session') {
+          if (sessionWorkspace.catalog?.sessions.some((s) => s.id === scope.sessionId)) {
+            return 'local'
+          }
+          if (
+            remoteContext?.remoteHostId &&
+            remoteContext.remoteSessions.some((s) => s.id === scope.sessionId)
+          ) {
+            return `remote:${remoteContext.remoteHostId}`
+          }
+        } else {
+          if (projectCatalog.catalog?.projects.some((p) => p.id === scope.projectId)) {
+            return 'local'
+          }
+          if (
+            remoteContext?.remoteHostId &&
+            remoteContext.remoteProjects.some((p) => p.id === scope.projectId)
+          ) {
+            return `remote:${remoteContext.remoteHostId}`
+          }
+        }
+        return remoteContext?.isRemoteActive ? remoteContext.activeHostKey : 'local'
+      })()
     const targetId = scope.kind === 'session' ? scope.sessionId : scope.projectId
     const existing = archiveResultsRef.current.find(
-      (result) => result.item.kind === scope.kind && result.item.id === targetId,
+      (result) =>
+        (result.hostKey ?? 'local') === resolvedHostKey &&
+        result.item.kind === scope.kind &&
+        result.item.id === targetId,
     )
     if (existing?.state === 'unresolved') {
       await checkArchiveResult(existing)
@@ -388,12 +499,14 @@ export function useArchiveFlow({
       return
     }
     const id = existing?.id ?? resultId ?? crypto.randomUUID()
+    const isRemote = resolvedHostKey.startsWith('remote:')
     const fallback: ArchivedItem | undefined =
       scope.kind === 'session'
         ? (() => {
-            const session = sessionWorkspace.catalog?.sessions.find(
-              (item) => item.id === scope.sessionId,
-            )
+            const sourceSessions = isRemote
+              ? (remoteContext?.remoteSessions ?? [])
+              : (sessionWorkspace.catalog?.sessions ?? [])
+            const session = sourceSessions.find((item) => item.id === scope.sessionId)
             return session
               ? {
                   kind: 'session' as const,
@@ -404,9 +517,10 @@ export function useArchiveFlow({
               : undefined
           })()
         : (() => {
-            const project = projectCatalog.catalog?.projects.find(
-              (item) => item.id === scope.projectId,
-            )
+            const sourceProjects = isRemote
+              ? (remoteContext?.remoteProjects ?? [])
+              : (projectCatalog.catalog?.projects ?? [])
+            const project = sourceProjects.find((item) => item.id === scope.projectId)
             return project
               ? { kind: 'project' as const, id: project.id, title: project.name }
               : undefined
@@ -418,13 +532,18 @@ export function useArchiveFlow({
     const selectionEpoch = userSelectionEpochRef.current
     archiveBusyRef.current = true
     setArchiveResultId(id)
+    setArchiveTargetHostKey(resolvedHostKey)
     setArchiveDefaultWorktreeDisposition(defaultWorktreeDisposition)
     setArchiveAction({ id, kind: 'preparing' })
     setArchiveReceipt(undefined)
     setArchiveError(undefined)
     try {
       const prepared = unwrapRpcResult(
-        await window.pact.prepareWorkspaceArchive({ operationId: crypto.randomUUID(), scope }),
+        await window.pact.prepareWorkspaceArchive({
+          operationId: crypto.randomUUID(),
+          scope,
+          ...(resolvedHostKey !== 'local' ? { targetHostKey: resolvedHostKey } : {}),
+        }),
       )
       setArchivePreview(prepared)
       if (prepared.blockedReason)
@@ -432,18 +551,25 @@ export function useArchiveFlow({
           id,
           item: archiveItem(prepared),
           state: 'failed',
+          hostKey: resolvedHostKey,
           preview: prepared,
           message: prepared.blockedReason,
         })
       else if (!prepared.tasks.length && !prepared.worktree)
-        await runArchive(id, prepared, selectionEpoch)
+        await runArchive(id, prepared, resolvedHostKey, selectionEpoch)
     } catch (error) {
       const message =
         error instanceof Error && error.message.length <= 2048
           ? error.message
           : 'Couldn’t prepare archive. Review the item and try again.'
       if (fallback || existing)
-        recordArchiveResult({ id, item: fallback ?? existing!.item, state: 'failed', message })
+        recordArchiveResult({
+          id,
+          item: fallback ?? existing!.item,
+          state: 'failed',
+          hostKey: resolvedHostKey,
+          message,
+        })
       else showError(message)
       setArchivePreview(undefined)
       archiveBusyRef.current = false
@@ -459,6 +585,7 @@ export function useArchiveFlow({
     await runArchive(
       archiveResultId,
       archivePreview,
+      archiveTargetHostKey,
       userSelectionEpochRef.current,
       worktreeDisposition,
     )
@@ -473,9 +600,10 @@ export function useArchiveFlow({
     if (!archivePreview || archiveStoppingRef.current) return
     const scope = archivePreview.scope
     const id = archiveResultId
+    const hostKey = archiveTargetHostKey
     const defaultDisposition = archiveDefaultWorktreeDisposition
     closeArchive()
-    void requestArchive(scope, id, defaultDisposition)
+    void requestArchive(scope, id, defaultDisposition, hostKey)
   }
 
   const removeFromSidebar = async (): Promise<void> => {
@@ -489,12 +617,13 @@ export function useArchiveFlow({
       archiveStoppingRef.current
     )
       return
+    const hostKey = result.hostKey ?? archiveTargetHostKey
     archiveStoppingRef.current = true
     setArchiveStopping(true)
     setArchiveAction({ id: result.id, kind: 'removing' })
     let removed = false
     try {
-      await sessionWorkspace.setSidebarHidden(scope.sessionId, true)
+      await sessionWorkspace.setSidebarHidden(scope.sessionId, true, hostKey)
       updateArchiveResults((current) => [
         { ...result, sidebarRemoved: true },
         ...current.filter((entry) => entry.id !== result.id),
@@ -531,33 +660,61 @@ export function useArchiveFlow({
     )
       return
     const item = result.item
+    const hostKey = result.hostKey ?? 'local'
+    const isRemote = hostKey.startsWith('remote:')
+    const targetRemoteHostId = isRemote ? hostKey.slice('remote:'.length) : undefined
     const restoreError = result.sidebarRemoved
       ? 'Could not confirm that the Session is back in the sidebar. Try Undo again.'
       : 'Could not confirm the restore. Try Undo again to check its saved state.'
-    const activeProjects = remoteContext?.isRemoteActive
-      ? remoteContext.remoteProjects
+    const canVerifyProjectsLocally =
+      !isRemote ||
+      (targetRemoteHostId !== undefined && remoteContext?.remoteHostId === targetRemoteHostId)
+    const owningProjects = isRemote
+      ? (remoteContext?.remoteProjects ?? [])
       : (projectCatalog.catalog?.projects ?? [])
     if (
       item.kind === 'session' &&
-      !activeProjects.some((project) => project.id === item.projectId)
+      canVerifyProjectsLocally &&
+      !owningProjects.some((project) => project.id === item.projectId)
     ) {
       setArchiveActionError(result.id, 'Restore or re-add its Project first, then try Undo again.')
       return
     }
+    const currentHostKey = remoteContext?.activeHostKey ?? 'local'
     const selectionEpoch =
-      item.kind === 'project' ? beginUserSelection() : userSelectionEpochRef.current
+      item.kind === 'project' && hostKey === currentHostKey
+        ? beginUserSelection()
+        : userSelectionEpochRef.current
     archiveBusyRef.current = true
     setArchiveAction({ id: result.id, kind: 'restoring' })
     setArchiveActionError(result.id)
+    let restoreConflict = false
     try {
       const restored =
         item.kind === 'session'
           ? result.sidebarRemoved
-            ? await sessionWorkspace.setSidebarHidden(item.id, false)
-            : await sessionWorkspace.restore(item.id)
-          : await projectCatalog.restore(item.id)
+            ? await sessionWorkspace.setSidebarHidden(item.id, false, hostKey)
+            : await sessionWorkspace.restore(item.id, hostKey, (code) => {
+                if (code === 'CONFLICT') restoreConflict = true
+              })
+          : isRemote && targetRemoteHostId
+            ? await (async () => {
+                const res = await window.pact.restoreProject(item.id, hostKey)
+                if (!res.ok) return false
+                remoteContext?.onRemoteProjectsChanged(targetRemoteHostId, res.value.projects)
+                if (remoteContext?.remoteHostId === targetRemoteHostId) {
+                  void remoteContext?.onRefreshRemoteCatalog?.(targetRemoteHostId)
+                }
+                return true
+              })()
+            : await projectCatalog.restore(item.id)
       if (!restored) {
-        setArchiveActionError(result.id, restoreError)
+        setArchiveActionError(
+          result.id,
+          restoreConflict
+            ? 'Restore or re-add its Project first, then try Undo again.'
+            : restoreError,
+        )
         return
       }
       updateArchiveResults((current) =>
@@ -570,11 +727,11 @@ export function useArchiveFlow({
       )
       if (selectionEpoch !== userSelectionEpochRef.current) return
       if (item.kind === 'session') {
-        if (!remoteContext?.isRemoteActive) {
+        if (!isRemote && !remoteContext?.isRemoteActive) {
           requestSessionLocation(item.projectId, item.id)
         }
       } else {
-        onProjectRestored(item.id)
+        onProjectRestored(item.id, hostKey)
       }
       if (!archiveResultsRef.current.length) settingsButtonRef.current?.focus()
     } catch {
@@ -585,14 +742,26 @@ export function useArchiveFlow({
     }
   }
 
-  const requestDeleteSession = async (sessionId: string): Promise<void> => {
+  const requestDeleteSession = async (sessionId: string, targetHostKey?: string): Promise<void> => {
     if (archiveBusyRef.current || typeof window.pact?.prepareDeleteSession !== 'function') return
+    const resolvedHostKey =
+      targetHostKey ??
+      (sessionWorkspace.catalog?.sessions.some((s) => s.id === sessionId)
+        ? 'local'
+        : remoteContext?.remoteHostId &&
+            remoteContext.remoteSessions.some((s) => s.id === sessionId)
+          ? `remote:${remoteContext.remoteHostId}`
+          : remoteContext?.isRemoteActive
+            ? remoteContext.activeHostKey
+            : 'local')
     archiveBusyRef.current = true
     setDeleteError(undefined)
+    setDeleteTargetHostKey(resolvedHostKey)
     try {
       const result = await window.pact.prepareDeleteSession({
         operationId: crypto.randomUUID(),
         sessionId,
+        ...(resolvedHostKey !== 'local' ? { targetHostKey: resolvedHostKey } : {}),
       })
       if (!result.ok) {
         const localized = result.error.messageKey
@@ -613,7 +782,10 @@ export function useArchiveFlow({
     if (archiveStoppingRef.current) return
     if (deletePreview) {
       void window.pact
-        .cancelWorkspaceArchive({ operationId: deletePreview.operationId })
+        .cancelWorkspaceArchive({
+          operationId: deletePreview.operationId,
+          ...(deleteTargetHostKey !== 'local' ? { targetHostKey: deleteTargetHostKey } : {}),
+        })
         .catch(() => undefined)
     }
     setDeletePreview(undefined)
@@ -631,6 +803,7 @@ export function useArchiveFlow({
     )
       return
     const preview = deletePreview
+    const hostKey = deleteTargetHostKey
     const selectionEpoch = userSelectionEpochRef.current
     archiveStoppingRef.current = true
     setDeleteBusy(true)
@@ -639,6 +812,7 @@ export function useArchiveFlow({
       const result = await window.pact.confirmDeleteSession({
         operationId: preview.operationId,
         sessionId: preview.sessionId,
+        ...(hostKey !== 'local' ? { targetHostKey: hostKey } : {}),
         ...(worktreeDisposition ? { worktreeDisposition } : {}),
       })
       if (!result.ok) {
@@ -646,14 +820,22 @@ export function useArchiveFlow({
           ? tKey(result.error.messageKey, result.error.messageParams)
           : undefined
         setDeleteError(localized || result.error.message || t('delete_session.error.confirm'))
-        if (result.error.code === 'UNCERTAIN') {
+        if (result.error.code === 'UNCERTAIN' && hostKey === 'local') {
           sessionWorkspace.retry()
         }
         return
       }
       const receipt = result.value
-      if (remoteContext?.isRemoteActive) {
-        remoteContext.onRemoteSessionDeleted(receipt.sessionId)
+      if (hostKey.startsWith('remote:')) {
+        remoteContext?.onRemoteSessionDeleted(
+          {
+            sessionId: receipt.sessionId,
+            projectId: receipt.projectId,
+            dissolvedGroupId: receipt.dissolvedGroupId,
+            groupRevision: receipt.groupRevision,
+          },
+          hostKey.slice('remote:'.length),
+        )
       } else {
         removeDeletedSession(queryClient, {
           sessionId: receipt.sessionId,
@@ -664,20 +846,29 @@ export function useArchiveFlow({
           revision: receipt.revision,
         })
       }
-      queryClient.removeQueries({ queryKey: conversationQueryKeys.session(receipt.sessionId) })
-      queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(receipt.sessionId) })
-      purgeSideChatCaches({ sessionId: receipt.sessionId })
+      if (hostKey === (remoteContext?.activeHostKey ?? 'local')) {
+        queryClient.removeQueries({ queryKey: conversationQueryKeys.session(receipt.sessionId) })
+        queryClient.removeQueries({
+          queryKey: sessionWorkspaceQueryKeys.settings(receipt.sessionId),
+        })
+        purgeSideChatCaches({ sessionId: receipt.sessionId })
+      }
       // Permanent deletion never enters ArchiveNotice undo history; drop any stale notice for this session.
       updateArchiveResults((current) =>
         current.filter(
-          (entry) => !(entry.item.kind === 'session' && entry.item.id === receipt.sessionId),
+          (entry) =>
+            !(
+              (entry.hostKey ?? 'local') === hostKey &&
+              entry.item.kind === 'session' &&
+              entry.item.id === receipt.sessionId
+            ),
         ),
       )
       setDeletePreview(undefined)
       setDeleteError(undefined)
       archiveBusyRef.current = false
       if (selectionEpoch === userSelectionEpochRef.current) {
-        onSessionArchived(receipt.sessionId, receipt.projectId)
+        onSessionArchived(receipt.sessionId, receipt.projectId, hostKey)
       }
       showToast(t('delete_session.toast.deleted'))
     } catch {

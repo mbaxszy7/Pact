@@ -15,6 +15,7 @@ import {
   runtimeAgentIdSchema,
   sessionActivitySchema,
   sessionStatusSchema,
+  targetHostKeySchema,
 } from './runtime-and-sessions.js'
 import {
   sessionWorktreeArchiveDispositionSchema,
@@ -759,6 +760,7 @@ export type ResolveLeadHandoffProposalInput = z.infer<typeof resolveLeadHandoffP
 export const sessionDeletePrepareInputSchema = z.strictObject({
   operationId: z.uuid(),
   sessionId: z.uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionDeletePrepareInput = z.infer<typeof sessionDeletePrepareInputSchema>
 
@@ -783,6 +785,7 @@ export const sessionDeleteConfirmInputSchema = z.strictObject({
   operationId: z.uuid(),
   sessionId: z.uuid(),
   worktreeDisposition: sessionWorktreeArchiveDispositionSchema.optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionDeleteConfirmInput = z.infer<typeof sessionDeleteConfirmInputSchema>
 

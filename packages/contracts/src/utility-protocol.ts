@@ -1885,8 +1885,12 @@ export interface DesktopBridge {
   readProjectContext(input: ProjectContextInput): Promise<RpcResult<ProjectContext>>
   openProjectDirectory(input: ProjectContextInput): Promise<RpcResult<{ opened: true }>>
   chooseAndAddProject(): Promise<RpcResult<ProjectCatalogState>>
-  archiveProject(projectId: string, operationId?: string): Promise<RpcResult<ProjectCatalogState>>
-  restoreProject(projectId: string): Promise<RpcResult<ProjectCatalogState>>
+  archiveProject(
+    projectId: string,
+    operationId?: string,
+    targetHostKey?: string,
+  ): Promise<RpcResult<ProjectCatalogState>>
+  restoreProject(projectId: string, targetHostKey?: string): Promise<RpcResult<ProjectCatalogState>>
   renameProject(input: ProjectNameChange): Promise<RpcResult<ProjectNameChange>>
   getSessionCatalog(
     projectId: string,
@@ -1911,6 +1915,7 @@ export interface DesktopBridge {
   prepareSessionCreation(
     projectId: string,
     requestedAgents?: RequestedAgentsInput,
+    targetHostKey?: string,
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>>
   createSession(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>>
   renameSession(input: SessionRenameInput): Promise<RpcResult<SessionCatalogChange>>
@@ -1919,8 +1924,12 @@ export interface DesktopBridge {
     sessionId: string,
     operationId?: string,
     worktreeDisposition?: SessionWorktreeArchiveDisposition,
+    targetHostKey?: string,
   ): Promise<RpcResult<SessionCatalogChange>>
-  restoreSession(sessionId: string): Promise<RpcResult<SessionCatalogChange>>
+  restoreSession(
+    sessionId: string,
+    targetHostKey?: string,
+  ): Promise<RpcResult<SessionCatalogChange>>
   prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
   confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
   listProjectWorktrees?(

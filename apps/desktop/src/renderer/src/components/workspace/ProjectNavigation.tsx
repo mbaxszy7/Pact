@@ -3,11 +3,6 @@ import {
   Archive,
   ChevronDown,
   ChevronUp,
-  CircleAlert,
-  CircleCheck,
-  CirclePause,
-  Check,
-  Copy,
   FolderClosed,
   FolderOpen,
   FolderPlus,
@@ -16,16 +11,9 @@ import {
   MessageSquare,
   MoreHorizontal,
   Pin,
-  PinOff,
   Plus,
-  Pencil,
-  RefreshCw,
-  Reply,
   Search,
   Settings,
-  SlidersHorizontal,
-  Trash2,
-  X,
 } from 'lucide-react'
 import {
   useCallback,
@@ -37,14 +25,12 @@ import {
   useRef,
   useState,
 } from 'react'
-import { createPortal } from 'react-dom'
 
 import type {
   CollaborationSession,
   Project,
   ProjectNameChange,
   RpcResult,
-  SessionActivity,
   SessionGroup,
   SessionGroupPlacement,
   SessionGroupColor,
@@ -53,14 +39,7 @@ import type {
   SessionPageInput,
 } from '@pact/contracts'
 
-import {
-  MAX_AGENT_RUN_ATTEMPTS,
-  PROJECT_NAME_LIMIT,
-  SESSION_GROUP_COLORS,
-  SESSION_GROUP_NAME_LIMIT,
-  projectNameChangeSchema,
-  sessionGroupNameSchema,
-} from '@pact/contracts'
+import { sessionGroupNameSchema } from '@pact/contracts'
 
 import type { RemoteControlFlow } from '../../app/useRemoteControl'
 import type { SettingsPage } from './SettingsNavigation'
@@ -74,6 +53,7 @@ import {
   orderTopLevelPeers,
   RemoteSidebarListItem,
   usePeerReorderDrag,
+  useRemoteSidebarController,
   type RemoteSidebarNavRow,
 } from './RemoteSidebarPeers'
 import { PINNED, scopeKey, UNGROUPED } from './session-catalog-cache'
@@ -84,6 +64,17 @@ import {
   type DropTarget,
   type NavigationDropRow,
 } from './session-navigation-drag'
+import {
+  ProjectInlineRenameForm,
+  SessionActivityIndicator,
+  SIDEBAR_ACTION_CLASS as ACTION,
+  SidebarDissolveGroupDialog,
+  SidebarGroupEditorPortal,
+  SidebarGroupMenuItems,
+  SidebarMenuPortal,
+  SidebarProjectMenuItems,
+  SidebarSessionMenuItems,
+} from './sidebar-row-primitives'
 // oxlint-disable-next-line import/no-unassigned-import -- Scoped navigation styles.
 import './session-navigation.css'
 
@@ -114,10 +105,12 @@ interface ProjectNavigationProps {
   settingsButtonRef: React.RefObject<HTMLButtonElement | null>
   onOpenSearch?: (() => void) | undefined
   onAddProject: () => void
-  onArchiveProject: (projectId: string) => void
+  onArchiveProject: (projectId: string, targetHostKey?: string) => void
   onRenameProject: (projectId: string, name: string) => Promise<RpcResult<ProjectNameChange>>
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
-  onOpenProjectDefaults?: ((projectId: string) => void) | undefined
+  onOpenProjectDefaults?:
+    | ((projectId: string, options?: { targetHostKey?: string }) => void)
+    | undefined
   onPinNotice?: ((message: string) => void) | undefined
   onCopyNotice?: ((message: string) => void) | undefined
   onRetrySessions: () => void
@@ -127,13 +120,20 @@ interface ProjectNavigationProps {
     options?: { forceForm?: boolean | undefined },
   ) => void
   onSelectSession: (sessionId: string) => void
-  onArchiveSession: (sessionId: string) => void
-  onDeleteSession?: ((sessionId: string) => void) | undefined
+  onArchiveSession: (sessionId: string, options?: { targetHostKey?: string }) => void
+  onDeleteSession?: ((sessionId: string, targetHostKey?: string) => void) | undefined
   remoteControl?: RemoteControlFlow | undefined
   onSelectRemoteSession?:
     | ((hostId: string, projectId: string, sessionId: string) => void)
     | undefined
-  onStartRemoteSession?: ((hostId: string, projectId: string) => void) | undefined
+  onStartRemoteSession?:
+    | ((
+        hostId: string,
+        projectId: string,
+        groupId?: string,
+        options?: { forceForm?: boolean },
+      ) => void)
+    | undefined
 }
 
 type ReadRow =
@@ -198,43 +198,6 @@ interface MenuState {
   page?: SessionGroupPage
   pending?: boolean
   error?: string
-}
-
-const ACTION =
-  'grid size-7 shrink-0 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:opacity-55'
-const MENU_ITEM =
-  'flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-caption text-primary transition-colors duration-150 hover:bg-surface-muted focus:bg-surface-muted disabled:opacity-50'
-const MENU_ITEM_DANGER =
-  'flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-caption text-danger transition-colors duration-150 hover:bg-danger-muted focus:bg-danger-muted disabled:opacity-50'
-
-function anchoredOverlayStyle(
-  anchor: HTMLElement,
-  preferredWidth: number,
-  preferredHeight: number,
-  point?: { x: number; y: number },
-): React.CSSProperties {
-  const width = Math.min(preferredWidth, window.innerWidth - 16)
-  if (point) {
-    const below = window.innerHeight - point.y - 12
-    const above = point.y - 12
-    const openAbove = below < preferredHeight && above > below
-    return {
-      width,
-      maxHeight: Math.max(0, openAbove ? above : below),
-      left: Math.max(8, Math.min(point.x, window.innerWidth - width - 8)),
-      ...(openAbove ? { bottom: window.innerHeight - point.y + 4 } : { top: point.y + 4 }),
-    }
-  }
-  const bounds = anchor.getBoundingClientRect()
-  const below = window.innerHeight - bounds.bottom - 12
-  const above = bounds.top - 12
-  const openAbove = below < preferredHeight && above > below
-  return {
-    width,
-    maxHeight: Math.max(0, openAbove ? above : below),
-    left: Math.max(8, Math.min(bounds.right - width, window.innerWidth - width - 8)),
-    ...(openAbove ? { bottom: window.innerHeight - bounds.top + 4 } : { top: bounds.bottom + 4 }),
-  }
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -308,21 +271,7 @@ export function ProjectNavigation({
   const menuRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<HTMLFormElement>(null)
   const editorInput = useRef<HTMLInputElement>(null)
-  const dissolveDialog = useRef<HTMLDialogElement>(null)
-  const cancelDissolve = useRef<HTMLButtonElement>(null)
-  const dissolveHeadingId = useId()
-  const dissolveDescriptionId = useId()
   const editorAnchor = editor?.anchor
-  useLayoutEffect(() => {
-    if (editorAnchor) editorInput.current?.focus({ preventScroll: true })
-  }, [editorAnchor])
-  useLayoutEffect(() => {
-    if (!dissolving) return undefined
-    const dialog = dissolveDialog.current
-    dialog?.showModal()
-    cancelDissolve.current?.focus()
-    return () => dialog?.close()
-  }, [dissolving])
   const highlightTimer = useRef<number | undefined>(undefined)
   const pendingFocus = useRef<string | undefined>(undefined)
   const scrollFocusIndex = useRef<number | undefined>(undefined)
@@ -538,6 +487,30 @@ export function ProjectNavigation({
 
   const expandedRemoteHostId = remoteControl?.expandedRemoteHostId
   const remoteCatalog = remoteControl?.remoteCatalog
+  const remoteSidebar = useRemoteSidebarController({
+    remoteControl,
+    quickCreatingProjectId,
+    archivingProjectId,
+    archivingSessionId,
+    onToggleCollapseKey: (collapseKey) => {
+      setCollapsedProjects((current) => {
+        const next = new Set(current)
+        if (next.has(collapseKey)) next.delete(collapseKey)
+        else next.add(collapseKey)
+        return next
+      })
+    },
+    onStartRemoteSession,
+    onOpenProjectDefaults,
+    onArchiveProject,
+    onDeleteSession,
+    onCopyNotice,
+    onNotice: onPinNotice,
+    onWillOpenOverlay: () => {
+      setMenu(undefined)
+      setEditor(undefined)
+    },
+  })
 
   const rows = useMemo(() => {
     const entities = new Map(sessions.map((session) => [session.id, session]))
@@ -545,7 +518,13 @@ export function ProjectNavigation({
     for (const peer of orderedPeers) {
       if (peer.kind === 'remote') {
         const remoteRows: RemoteSidebarNavRow[] = []
-        appendRemoteHostRows(remoteRows, peer.host, expandedRemoteHostId, remoteCatalog)
+        appendRemoteHostRows(
+          remoteRows,
+          peer.host,
+          expandedRemoteHostId,
+          remoteCatalog,
+          collapsedProjects,
+        )
         result.push(...remoteRows)
         continue
       }
@@ -796,10 +775,11 @@ export function ProjectNavigation({
       const row = rows[index]
       if (row?.kind === 'project') return row.afterGroups ? 48 : 40
       if (row?.kind === 'remote-host') return 40
-      if (row?.kind === 'remote-project') return 30
-      if (row?.kind === 'remote-session' || row?.kind === 'remote-status') return 34
-      if (row?.kind === 'group') return 44
-      if (row?.kind === 'pin-divider') return 9
+      if (row?.kind === 'remote-project') return 34
+      if (row?.kind === 'group' || row?.kind === 'remote-group') return 44
+      if (row?.kind === 'pin-divider' || row?.kind === 'remote-pin-divider') return 9
+      if (row?.kind === 'remote-session') return row.group ? 32 : 34
+      if (row?.kind === 'remote-status') return 34
       return row && 'group' in row && row.group ? 32 : 34
     },
     overscan: 6,
@@ -1117,437 +1097,185 @@ export function ProjectNavigation({
 
   const renderMenu = (state: MenuState) => {
     const { target, anchor } = state
-    const item = (label: string, action: () => void, disabled = busy) => (
-      <button
-        type="button"
-        role="menuitem"
-        className={MENU_ITEM}
-        disabled={disabled}
-        onClick={action}
-      >
-        {label}
-      </button>
-    )
     let content: React.ReactNode
     if (target.kind === 'project') {
       const projectActionsPending = Boolean(
         renamingProjectId || archivingProjectId || quickCreatingProjectId,
       )
-      const archivingThisProject = archivingProjectId === target.project.id
       content = (
-        <>
-          {target.project.hasCustomSessionDefaults ? (
-            <button
-              type="button"
-              role="menuitem"
-              className={MENU_ITEM}
-              disabled={busy || Boolean(quickCreatingProjectId)}
-              onClick={() => {
-                closeMenu(false)
-                onStartSession(target.project.id, undefined, { forceForm: true })
-              }}
-            >
-              <Plus
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-tertiary"
-                strokeWidth={1.8}
-              />
-              <span className="min-w-0 flex-1 truncate">{t('nav.menu.new_session_custom')}</span>
-            </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            disabled={busy}
-            onClick={() => {
-              closeMenu(false)
-              setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
-            }}
-          >
-            <FolderPlus
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-tertiary"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1 truncate">{t('nav.menu.new_session_group')}</span>
-          </button>
-          {onOpenProjectDefaults ? (
-            <button
-              type="button"
-              role="menuitem"
-              className={MENU_ITEM}
-              disabled={busy}
-              onClick={() => {
-                closeMenu(false)
-                onOpenProjectDefaults(target.project.id)
-              }}
-            >
-              <SlidersHorizontal
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-tertiary"
-                strokeWidth={1.75}
-              />
-              <span className="min-w-0 flex-1 truncate">{t('nav.menu.project_defaults')}</span>
-              {target.project.hasCustomSessionDefaults ? (
-                <span className="shrink-0 rounded-full bg-status-info-muted px-1.5 py-0.5 text-[10.5px] font-medium text-status-info-foreground">
-                  {t('nav.menu.project_defaults_customized')}
-                </span>
-              ) : null}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            disabled={projectActionsPending}
-            onClick={() => {
-              closeMenu(false)
-              setEditingProjectId(target.project.id)
-            }}
-          >
-            <Pencil
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-tertiary"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1 truncate">{t('nav.project.edit_title')}</span>
-          </button>
-          <hr className="my-1 border-0 border-t border-border" />
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM_DANGER}
-            disabled={projectActionsPending}
-            onClick={() => {
-              closeMenu(false)
+        <SidebarProjectMenuItems
+          project={target.project}
+          busy={busy}
+          actionsPending={projectActionsPending}
+          archiving={archivingProjectId === target.project.id}
+          showCustomNewSession={Boolean(target.project.hasCustomSessionDefaults)}
+          disableNewSessionCustom={Boolean(quickCreatingProjectId)}
+          onNewSessionCustom={() => {
+            closeMenu(false)
+            onStartSession(target.project.id, undefined, { forceForm: true })
+          }}
+          onNewGroup={() => {
+            closeMenu(false)
+            setEditor({ anchor, projectId: target.project.id, name: '', color: 'gray' })
+          }}
+          onOpenProjectDefaults={
+            onOpenProjectDefaults
+              ? () => {
+                  closeMenu(false)
+                  if (remoteControl) {
+                    onOpenProjectDefaults(target.project.id, { targetHostKey: 'local' })
+                  } else {
+                    onOpenProjectDefaults(target.project.id)
+                  }
+                }
+              : undefined
+          }
+          onRename={() => {
+            closeMenu(false)
+            setEditingProjectId(target.project.id)
+          }}
+          onArchive={() => {
+            closeMenu(false)
+            if (remoteControl) {
+              onArchiveProject(target.project.id, 'local')
+            } else {
               onArchiveProject(target.project.id)
-            }}
-          >
-            {archivingThisProject ? (
-              <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
-            ) : (
-              <Archive aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-            )}
-            <span className="min-w-0 flex-1 truncate">
-              {archivingThisProject
-                ? t('nav.project.archiving_title')
-                : t('nav.project.archive_title')}
-            </span>
-          </button>
-        </>
+            }
+          }}
+        />
       )
     } else if (target.kind === 'group') {
       const group = target.group
-      const edit = (): void => {
-        closeMenu(false)
-        setEditor({
-          anchor,
-          projectId: group.projectId,
-          id: group.id,
-          name: group.name,
-          color: group.color,
-        })
-      }
       const page = navigation?.projects[group.projectId]?.groups
       content = (
-        <>
-          {item(t('nav.menu.rename_or_color'), edit)}
-          {item(t('nav.menu.new_session_in_group'), () => {
+        <SidebarGroupMenuItems
+          busy={busy}
+          canMoveUp={group.position > 0}
+          canMoveDown={Boolean(page?.nextCursor || page?.groups.at(-1)?.id !== group.id)}
+          onEdit={() => {
+            closeMenu(false)
+            setEditor({
+              anchor,
+              projectId: group.projectId,
+              id: group.id,
+              name: group.name,
+              color: group.color,
+            })
+          }}
+          onNewSessionInGroup={() => {
             closeMenu(false)
             onStartSession(group.projectId, group.id)
-          })}
-          {item(
-            t('nav.menu.move_up'),
-            () => {
-              closeMenu(false)
-              void moveGroup(group, { direction: 'up' }, true)
-            },
-            busy || group.position === 0,
-          )}
-          {item(
-            t('nav.menu.move_down'),
-            () => {
-              closeMenu(false)
-              void moveGroup(group, { direction: 'down' }, true)
-            },
-            busy || (!page?.nextCursor && page?.groups.at(-1)?.id === group.id),
-          )}
-          {item(t('nav.menu.dissolve_group'), () => {
+          }}
+          onMoveUp={() => {
+            closeMenu(false)
+            void moveGroup(group, { direction: 'up' }, true)
+          }}
+          onMoveDown={() => {
+            closeMenu(false)
+            void moveGroup(group, { direction: 'down' }, true)
+          }}
+          onDissolve={() => {
             closeMenu(false)
             setDissolve({ phase: 'confirming', group })
-          })}
-        </>
+          }}
+        />
       )
     } else {
       const session = target.session
       const input = { projectId: session.projectId }
-      const choices = state.page?.groups ?? []
-      const openPicker = (): void => {
-        void pickGroups(state, input)
-      }
-      content = state.picker ? (
-        <>
-          {session.groupId
-            ? item(t('nav.menu.move_out_of_group'), () => {
-                closeMenu(false)
-                void moveSession(session, null, true)
-              })
-            : item(t('nav.menu.new_group_with_session'), () => {
-                closeMenu(false)
-                setEditor({
-                  anchor,
-                  projectId: session.projectId,
-                  sessionId: session.id,
-                  name: '',
-                  color: 'gray',
-                })
-              })}
-          {state.pending && (
-            <p className="px-2 py-1 text-caption text-secondary">{t('nav.loading_groups')}</p>
-          )}
-          {state.error && item(t('nav.could_not_load_groups_retry'), openPicker, false)}
-          {state.page?.previousCursor &&
-            item(
-              t('nav.load_earlier_groups'),
-              () => void pickGroups(state, { ...input, cursor: state.page?.previousCursor }),
-              state.pending,
-            )}
-          {choices.map((group) => (
-            <button
-              key={group.id}
-              type="button"
-              role="menuitem"
-              className={MENU_ITEM}
-              disabled={busy || group.id === session.groupId}
-              title={group.name}
-              onClick={(event) => {
-                closeMenu(false)
-                void moveSession(session, group.id, event.detail === 0)
-              }}
-            >
-              <span
-                className="pact-nav-group-dot size-2 shrink-0 rounded-pill"
-                data-group-color={group.color}
-              />
-              <span className="min-w-0 flex-1 truncate">{group.name}</span>
-            </button>
-          ))}
-          {state.page?.nextCursor &&
-            item(
-              t('nav.load_more_groups'),
-              () => void pickGroups(state, { ...input, cursor: state.page?.nextCursor }),
-              state.pending,
-            )}
-        </>
-      ) : (
-        <>
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            disabled={busy}
-            onClick={() => {
-              closeMenu(false)
-              void togglePinSession(session)
-            }}
-          >
-            {session.pinnedAt ? (
-              <PinOff
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-tertiary"
-                strokeWidth={1.75}
-              />
-            ) : (
-              <Pin
-                aria-hidden="true"
-                className="size-3.5 shrink-0 text-tertiary"
-                strokeWidth={1.75}
-              />
-            )}
-            <span className="min-w-0 flex-1 truncate">
-              {session.pinnedAt ? t('nav.menu.unpin_session') : t('nav.menu.pin_session')}
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            disabled={busy}
-            onClick={openPicker}
-          >
-            <FolderClosed
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-tertiary"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1 truncate">{t('nav.menu.move_to_group')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM}
-            disabled={busy}
-            onClick={() => {
-              closeMenu(false)
-              void copySessionId(session)
-            }}
-          >
-            <Copy
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-tertiary"
-              strokeWidth={1.75}
-            />
-            <span className="min-w-0 flex-1 truncate">{t('nav.menu.copy_session_id')}</span>
-          </button>
-          {onDeleteSession ? (
-            <>
-              <hr className="my-1 border-0 border-t border-border" />
-              <button
-                type="button"
-                role="menuitem"
-                className={MENU_ITEM_DANGER}
-                disabled={busy}
-                onClick={() => {
+      content = (
+        <SidebarSessionMenuItems
+          session={session}
+          busy={busy}
+          picker={Boolean(state.picker)}
+          groups={state.page?.groups ?? []}
+          pickerPending={state.pending}
+          pickerError={Boolean(state.error)}
+          hasPreviousGroups={Boolean(state.page?.previousCursor)}
+          hasNextGroups={Boolean(state.page?.nextCursor)}
+          onTogglePin={() => {
+            closeMenu(false)
+            void togglePinSession(session)
+          }}
+          onOpenPicker={() => void pickGroups(state, input)}
+          onMoveOutOfGroup={() => {
+            closeMenu(false)
+            void moveSession(session, null, true)
+          }}
+          onNewGroupWithSession={() => {
+            closeMenu(false)
+            setEditor({
+              anchor,
+              projectId: session.projectId,
+              sessionId: session.id,
+              name: '',
+              color: 'gray',
+            })
+          }}
+          onSelectGroup={(groupId, fromKeyboard) => {
+            closeMenu(false)
+            void moveSession(session, groupId, fromKeyboard)
+          }}
+          onLoadPreviousGroups={
+            state.page?.previousCursor
+              ? () => void pickGroups(state, { ...input, cursor: state.page?.previousCursor })
+              : undefined
+          }
+          onLoadNextGroups={
+            state.page?.nextCursor
+              ? () => void pickGroups(state, { ...input, cursor: state.page?.nextCursor })
+              : undefined
+          }
+          onRetryGroups={() => void pickGroups(state, input)}
+          onCopySessionId={() => {
+            closeMenu(false)
+            void copySessionId(session)
+          }}
+          onDeletePermanently={
+            onDeleteSession
+              ? () => {
                   closeMenu(false)
-                  onDeleteSession(session.id)
-                }}
-              >
-                <Trash2 aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="min-w-0 flex-1 truncate">{t('nav.menu.delete_permanently')}</span>
-              </button>
-            </>
-          ) : null}
-        </>
+                  if (remoteControl) {
+                    onDeleteSession(session.id, 'local')
+                  } else {
+                    onDeleteSession(session.id)
+                  }
+                }
+              : undefined
+          }
+        />
       )
     }
-    return createPortal(
-      <div
+    return (
+      <SidebarMenuPortal
         id={menuButtonId}
-        ref={menuRef}
-        role="menu"
-        tabIndex={-1}
-        aria-label={t('nav.actions_aria')}
-        className={`fixed z-50 max-h-60 overflow-auto rounded-panel border border-border bg-menu-surface p-1 shadow-popover ${state.picker ? 'space-y-1' : ''}`}
-        style={anchoredOverlayStyle(anchor, 242, 240, state.point)}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            closeMenu(true)
-            return
-          }
-          if (event.key === 'Tab') {
-            closeMenu(true)
-            return
-          }
-          const buttons = [
-            ...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'),
-          ]
-          if (!buttons.length) return
-          const index = buttons.findIndex((button) => button === document.activeElement)
-          const next =
-            event.key === 'ArrowDown'
-              ? (index + 1) % buttons.length
-              : event.key === 'ArrowUp'
-                ? (index - 1 + buttons.length) % buttons.length
-                : event.key === 'Home'
-                  ? 0
-                  : event.key === 'End'
-                    ? buttons.length - 1
-                    : undefined
-          if (next !== undefined) {
-            event.preventDefault()
-            buttons[next]?.focus()
-          }
-        }}
+        menuRef={menuRef}
+        anchor={anchor}
+        point={state.point}
+        picker={state.picker}
+        onClose={closeMenu}
       >
         {content}
-      </div>,
-      document.body,
+      </SidebarMenuPortal>
     )
   }
 
-  const renderEditor = (state: GroupEditorState) =>
-    createPortal(
-      // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Escape closes the editor from any form control.
-      <form
-        ref={editorRef}
-        className="fixed z-50 overflow-auto rounded-panel border border-border bg-menu-surface px-3 pt-3 shadow-popover"
-        style={anchoredOverlayStyle(state.anchor, 262, 168)}
-        aria-label={state.id ? t('nav.group_editor.edit_aria') : t('nav.group_editor.new_aria')}
-        aria-busy={busy}
-        onSubmit={(event) => {
-          event.preventDefault()
-          void saveEditor()
-        }}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' && !busy) {
-            event.preventDefault()
-            event.stopPropagation()
-            closeEditor(true)
-          }
-        }}
-      >
-        <input
-          className="h-9 w-full min-w-0 rounded-control border border-border bg-surface px-2.5 text-body text-primary caret-focus placeholder:text-secondary focus-visible:border-focus focus-visible:outline-offset-0"
-          ref={editorInput}
-          aria-label={t('nav.group_editor.name_aria')}
-          aria-invalid={Boolean(state.error)}
-          maxLength={SESSION_GROUP_NAME_LIMIT}
-          placeholder={t('nav.group_editor.name_placeholder')}
-          value={state.name}
-          disabled={busy}
-          onChange={(event) => setEditor({ ...state, name: event.target.value, error: undefined })}
-        />
-        {state.error && (
-          <p className="mt-1 text-caption text-danger" role="alert">
-            {state.error}
-          </p>
-        )}
-        <fieldset
-          className="my-2 grid min-w-0 grid-cols-9"
-          aria-label={t('nav.group_editor.color_aria')}
-        >
-          {SESSION_GROUP_COLORS.map((color) => {
-            const label = t(`nav.color.${color}`)
-            return (
-              <button
-                className="pact-group-color-choice hover:bg-surface-muted disabled:opacity-55"
-                type="button"
-                key={color}
-                data-group-color={color}
-                aria-label={label}
-                title={label}
-                aria-pressed={state.color === color}
-                onClick={() => setEditor({ ...state, color })}
-                disabled={busy}
-              >
-                <span aria-hidden="true" />
-              </button>
-            )
-          })}
-        </fieldset>
-        <div className="-mx-3 flex items-center justify-end gap-2 border-t border-border px-3 py-2">
-          <button
-            type="button"
-            className="rounded-control px-2.5 py-1.5 text-caption text-secondary hover:bg-surface-muted"
-            disabled={busy}
-            onClick={() => closeEditor(true)}
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1.5 rounded-control bg-surface-inverse px-2.5 py-1.5 text-caption font-medium text-inverse disabled:opacity-55"
-            disabled={busy}
-          >
-            {busy && <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />}
-            {state.id ? t('nav.group_editor.save_changes') : t('nav.group_editor.create_group')}
-          </button>
-        </div>
-      </form>,
-      document.body,
-    )
+  const renderEditor = (state: GroupEditorState) => (
+    <SidebarGroupEditorPortal
+      editorRef={editorRef}
+      inputRef={editorInput}
+      anchor={state.anchor}
+      isEdit={Boolean(state.id)}
+      name={state.name}
+      color={state.color}
+      error={state.error}
+      busy={busy}
+      onNameChange={(name) => setEditor({ ...state, name, error: undefined })}
+      onColorChange={(color) => setEditor({ ...state, color })}
+      onSubmit={() => void saveEditor()}
+      onCancel={closeEditor}
+    />
+  )
 
   return (
     <div className="flex h-full min-h-72 flex-col p-group" data-pact-surface>
@@ -1593,45 +1321,12 @@ export function ProjectNavigation({
         </div>
       </div>
       {dissolving && (
-        <dialog
-          ref={dissolveDialog}
-          className="pact-dissolve-confirmation max-w-[26rem] bg-surface-raised text-primary shadow-dialog"
-          aria-labelledby={dissolveHeadingId}
-          aria-describedby={dissolveDescriptionId}
-          onCancel={(event) => {
-            event.preventDefault()
-            closeDissolve()
-          }}
-        >
-          <div className="min-h-0 overflow-y-auto p-section">
-            <h2
-              id={dissolveHeadingId}
-              className="text-subtitle font-medium [overflow-wrap:anywhere]"
-            >
-              {t('nav.dissolve.title', { name: dissolving.name })}
-            </h2>
-            <p id={dissolveDescriptionId} className="mt-2 text-body text-secondary">
-              {t('nav.dissolve.desc')}
-            </p>
-          </div>
-          <div className="flex shrink-0 justify-end gap-group border-t border-border px-section py-group">
-            <button
-              ref={cancelDissolve}
-              type="button"
-              className="h-9 rounded-control px-panel text-body font-medium text-secondary hover:bg-surface-muted hover:text-primary"
-              onClick={closeDissolve}
-            >
-              {t('common.cancel')}
-            </button>
-            <button
-              type="button"
-              className="h-9 rounded-control bg-danger-muted px-panel text-body font-medium text-danger hover:brightness-95"
-              onClick={() => void confirmDissolve(dissolving)}
-            >
-              {t('nav.dissolve.confirm')}
-            </button>
-          </div>
-        </dialog>
+        <SidebarDissolveGroupDialog
+          groupName={dissolving.name}
+          busy={busy}
+          onCancel={closeDissolve}
+          onConfirm={() => void confirmDissolve(dissolving)}
+        />
       )}
       {/* Events delegate to the real navigation buttons. */}
       {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
@@ -1651,6 +1346,7 @@ export function ProjectNavigation({
           }
           if (menu) closeMenu(false)
           if (editorAnchor) closeEditor(false)
+          remoteSidebar.closeOverlays()
         }}
         onClickCapture={(event) => {
           if (drag.suppressClick()) {
@@ -1664,15 +1360,29 @@ export function ProjectNavigation({
           const index = Number(
             event.target.closest('[data-nav-index]')?.getAttribute('data-nav-index'),
           )
+          const findFocusable = (start: number, step: 1 | -1): number | undefined => {
+            for (let i = start; i >= 0 && i < rows.length; i += step) {
+              const r = rows[i]
+              if (
+                r &&
+                r.kind !== 'pin-divider' &&
+                r.kind !== 'remote-pin-divider' &&
+                r.kind !== 'remote-status'
+              ) {
+                return i
+              }
+            }
+            return undefined
+          }
           const next =
             event.key === 'ArrowDown'
-              ? Math.min(index + 1, rows.length - 1)
+              ? findFocusable(index + 1, 1)
               : event.key === 'ArrowUp'
-                ? Math.max(index - 1, 0)
+                ? findFocusable(index - 1, -1)
                 : event.key === 'Home'
-                  ? 0
+                  ? findFocusable(0, 1)
                   : event.key === 'End'
-                    ? rows.length - 1
+                    ? findFocusable(rows.length - 1, -1)
                     : undefined
           if (next === undefined || !rows[next]) return
           event.preventDefault()
@@ -1688,7 +1398,10 @@ export function ProjectNavigation({
             if (
               row.kind === 'remote-host' ||
               row.kind === 'remote-project' ||
+              row.kind === 'remote-pin-divider' ||
+              row.kind === 'remote-group' ||
               row.kind === 'remote-session' ||
+              row.kind === 'remote-page' ||
               row.kind === 'remote-status'
             ) {
               return (
@@ -1698,9 +1411,14 @@ export function ProjectNavigation({
                   attributes={attributes}
                   remoteControl={remoteControl}
                   selectedSessionId={selectedSessionId}
+                  quickCreatingProjectId={quickCreatingProjectId}
+                  archivingProjectId={archivingProjectId}
+                  archivingSessionId={archivingSessionId}
                   peerDrag={peerDrag}
+                  controller={remoteSidebar}
                   onSelectRemoteSession={onSelectRemoteSession}
                   onStartRemoteSession={onStartRemoteSession}
+                  onArchiveSession={onArchiveSession}
                 />
               )
             }
@@ -1859,7 +1577,7 @@ export function ProjectNavigation({
                 session.titlePlaceholderKind,
                 t,
               )
-              const selected = selectedSessionId === session.id
+              const selected = !remoteControl?.isRemoteActive && selectedSessionId === session.id
               const hasIndicator =
                 session.activity.state !== 'idle' || (!selected && session.hasUnread)
               return (
@@ -1967,7 +1685,7 @@ export function ProjectNavigation({
                       aria-label={t('nav.session.archive_aria', { title: sessionTitle })}
                       title={t('nav.session.archive_title')}
                       disabled={archivingSessionId === session.id}
-                      onClick={() => onArchiveSession(session.id)}
+                      onClick={() => onArchiveSession(session.id, { targetHostKey: 'local' })}
                     >
                       {archivingSessionId === session.id ? (
                         <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
@@ -2053,6 +1771,7 @@ export function ProjectNavigation({
 
       {menu && renderMenu(menu)}
       {editor && renderEditor(editor)}
+      {remoteSidebar.overlays}
       <div className="min-w-0 text-caption">
         {loading && projects.length > 0 && (
           <output className="block px-2 text-tertiary">{t('nav.loading_sessions')}</output>
@@ -2141,141 +1860,6 @@ interface ProjectNavigationHeaderProps {
   onFinishEditing: () => void
   onStartSession: () => void
   menuButton: React.ReactNode
-}
-
-function ProjectInlineRenameForm({
-  project,
-  saving,
-  actionsPending,
-  onRename,
-  onCancel,
-}: {
-  project: Project
-  saving: boolean
-  actionsPending: boolean
-  onRename: (name: string) => Promise<RpcResult<ProjectNameChange>>
-  onCancel: () => void
-}): React.JSX.Element {
-  const { t } = useI18n()
-  const [draft, setDraft] = useState(project.name)
-  const [error, setError] = useState<string>()
-  const inputRef = useRef<HTMLInputElement>(null)
-  const savePending = useRef(false)
-  const errorId = useId()
-
-  useLayoutEffect(() => {
-    inputRef.current?.focus({ preventScroll: true })
-    inputRef.current?.select()
-  }, [])
-
-  const handleEditorKeyDown = (
-    event: React.KeyboardEvent<HTMLInputElement | HTMLButtonElement>,
-  ): void => {
-    if (event.key === 'Escape' && !saving && !savePending.current) {
-      event.preventDefault()
-      onCancel()
-    }
-    // IME confirmation must not submit the Project name.
-    if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault()
-  }
-
-  const save = async (): Promise<void> => {
-    if (actionsPending || savePending.current) return
-    const parsed = projectNameChangeSchema.safeParse({ projectId: project.id, name: draft })
-    if (!parsed.success) {
-      setError(
-        draft.trim()
-          ? t('nav.project.name_too_long', { limit: PROJECT_NAME_LIMIT })
-          : t('nav.project.name_empty'),
-      )
-      inputRef.current?.focus()
-      return
-    }
-    if (parsed.data.name === project.name) {
-      onCancel()
-      return
-    }
-    savePending.current = true
-    setError(undefined)
-    try {
-      const result = await onRename(parsed.data.name)
-      if (result.ok) onCancel()
-      else {
-        setError(result.error.message)
-        inputRef.current?.focus()
-      }
-    } catch {
-      setError(t('nav.project.name_save_failed'))
-      inputRef.current?.focus()
-    } finally {
-      savePending.current = false
-    }
-  }
-
-  return (
-    <form
-      className="relative flex h-8 min-w-0 flex-1 items-center gap-0.5 rounded-control border border-focus bg-surface-raised p-px focus-within:outline-2 focus-within:outline-focus focus-within:outline-offset-1"
-      aria-label={t('nav.project.rename_aria', { name: project.name })}
-      aria-busy={saving}
-      onSubmit={(event) => {
-        event.preventDefault()
-        void save()
-      }}
-    >
-      <input
-        ref={inputRef}
-        className="h-full min-w-0 flex-1 rounded-control bg-transparent px-1.5 text-ui text-primary caret-focus focus-visible:outline-none"
-        aria-label={t('nav.project.name_aria')}
-        aria-invalid={Boolean(error)}
-        aria-describedby={error ? errorId : undefined}
-        autoComplete="off"
-        spellCheck={false}
-        maxLength={PROJECT_NAME_LIMIT}
-        readOnly={saving}
-        value={draft}
-        onKeyDown={handleEditorKeyDown}
-        onChange={(event) => {
-          setDraft(event.target.value)
-          setError(undefined)
-        }}
-      />
-      <button
-        className="grid size-7 shrink-0 place-items-center rounded-control bg-focus/10 text-focus transition-colors duration-150 hover:bg-focus/20 disabled:cursor-wait disabled:opacity-55"
-        type="submit"
-        aria-label={t('nav.project.save_name_aria')}
-        title={t('nav.project.save_name_title')}
-        disabled={actionsPending}
-        onKeyDown={handleEditorKeyDown}
-      >
-        {saving ? (
-          <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.75} />
-        ) : (
-          <Check aria-hidden="true" className="size-4" strokeWidth={1.75} />
-        )}
-      </button>
-      <button
-        className="grid size-7 shrink-0 place-items-center rounded-control text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary disabled:cursor-wait disabled:opacity-55"
-        type="button"
-        aria-label={t('nav.project.cancel_rename_aria')}
-        title={t('nav.project.cancel_rename_title')}
-        disabled={saving}
-        onKeyDown={handleEditorKeyDown}
-        onClick={onCancel}
-      >
-        <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-      </button>
-      {error ? (
-        <p
-          id={errorId}
-          role="alert"
-          className="absolute left-0 right-0 top-full z-20 mt-1 flex items-start gap-1.5 rounded-control border border-border bg-surface-raised px-2 py-1.5 text-caption text-danger"
-        >
-          <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>{error}</span>
-        </p>
-      ) : null}
-    </form>
-  )
 }
 
 function ProjectNavigationHeader({
@@ -2395,94 +1979,5 @@ function ProjectNavigationHeader({
         {menuButton}
       </div>
     </div>
-  )
-}
-
-function SessionActivityIndicator({
-  activity,
-  hasUnread,
-  selected,
-}: {
-  activity: SessionActivity
-  hasUnread: boolean
-  selected: boolean
-}): React.JSX.Element | null {
-  const { t } = useI18n()
-  const layoutClass =
-    'pointer-events-none absolute right-2 top-1/2 grid size-6 shrink-0 -translate-y-1/2 place-items-center transition-opacity duration-150 group-hover/session:opacity-0 group-focus-within/session:opacity-0 group-data-[menu-open=true]/session:opacity-0 [@media(hover:none)]:right-[3.75rem] [@media(hover:none)]:opacity-100 [@media(hover:none)]:group-hover/session:opacity-100 [@media(hover:none)]:group-focus-within/session:opacity-100'
-  if (activity.state === 'idle') {
-    if (selected || !hasUnread) return null
-    const newReply = t('nav.activity.new_reply')
-    return (
-      <output className={layoutClass} aria-label={newReply} title={newReply}>
-        <span aria-hidden="true" className="size-1.5 rounded-pill bg-focus" />
-      </output>
-    )
-  }
-  const agentName =
-    activity.agentId === 'claude'
-      ? 'Claude Code'
-      : activity.agentId === 'codex'
-        ? 'Codex'
-        : activity.agentId === 'agy'
-          ? 'Antigravity'
-          : t('nav.activity.agent_generic')
-  const details = {
-    agent_working: {
-      label: t('nav.activity.working', { agent: agentName }),
-      className: 'text-status-ready-foreground',
-      icon: <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.8} />,
-    },
-    recovering: {
-      label: activity.attemptCount
-        ? t('nav.activity.recovering_attempt', {
-            agent: agentName,
-            attempt: activity.attemptCount,
-            max: MAX_AGENT_RUN_ATTEMPTS,
-          })
-        : t('nav.activity.recovering', { agent: agentName }),
-      className: 'text-status-warning-foreground',
-      icon: (
-        <RefreshCw
-          aria-hidden="true"
-          className="session-activity-spin size-3.5"
-          strokeWidth={1.8}
-        />
-      ),
-    },
-    waiting_for_user: {
-      label: t('nav.activity.waiting_for_user'),
-      className: 'text-status-info-foreground',
-      icon: <Reply aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
-    },
-    error: {
-      label: t('nav.activity.error', { agent: agentName }),
-      className: 'text-status-danger-foreground',
-      icon: <CircleAlert aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
-    },
-    interrupted: {
-      label: t('nav.activity.interrupted', { agent: agentName }),
-      className: 'text-status-warning-foreground',
-      icon: <CirclePause aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
-    },
-    paused: {
-      label: t('nav.activity.paused'),
-      className: 'text-status-warning-foreground',
-      icon: <CirclePause aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
-    },
-    completed: {
-      label: t('nav.activity.completed'),
-      className: 'text-status-ready-foreground',
-      icon: <CircleCheck aria-hidden="true" className="size-3.5" strokeWidth={1.8} />,
-    },
-  }[activity.state]
-  return (
-    <output
-      className={`${layoutClass} ${details.className}`}
-      aria-label={details.label}
-      title={details.label}
-    >
-      {details.icon}
-    </output>
   )
 }

@@ -153,6 +153,7 @@ export class DefaultSessionSettings {
   private readonly unconfirmedAgyProbeDirs = new Set<string>()
   private readonly catalogReads = new Map<string, InFlightCatalogRead>()
   private readonly completedCatalogs = new Map<string, CachedEditorStateEntry>()
+  private readonly projectDefaultsEpochs = new Map<string, number>()
   private nextSubscriberSeq = 1
   private disposed = false
   private disposal: Promise<void> | undefined
@@ -358,11 +359,23 @@ export class DefaultSessionSettings {
     return { ok: true, value: { validated: true } }
   }
 
+  private bumpProjectDefaultsEpoch(projectId: string): number {
+    const next = (this.projectDefaultsEpochs.get(projectId) ?? 0) + 1
+    this.projectDefaultsEpochs.delete(projectId)
+    this.projectDefaultsEpochs.set(projectId, next)
+    if (this.projectDefaultsEpochs.size > 256) {
+      const oldest = this.projectDefaultsEpochs.keys().next().value
+      if (oldest !== undefined) this.projectDefaultsEpochs.delete(oldest)
+    }
+    return next
+  }
+
   async saveProjectDefaults(
     input: ProjectSessionDefaultsSaveInput,
     workingDirectory: string,
   ): Promise<RpcResult<ProjectSessionDefaultsState>> {
     try {
+      const mutationEpoch = this.bumpProjectDefaultsEpoch(input.projectId)
       const saveDeadlineAt = Date.now() + OPERATION_TIMEOUT_MS
       const validated = await this.validateBeforeSave(
         input.settings,
@@ -375,6 +388,15 @@ export class DefaultSessionSettings {
         },
       )
       if (!validated.ok) return validated
+      if (this.projectDefaultsEpochs.get(input.projectId) !== mutationEpoch) {
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Project default session settings changed while validating. Reload and retry.',
+          },
+        }
+      }
 
       const savedState = this.repository.saveProjectOverride(input.projectId, input.settings, {
         confirmedFullAccess: input.confirmedFullAccess,
@@ -400,6 +422,7 @@ export class DefaultSessionSettings {
 
   resetProjectDefaults(projectId: string): RpcResult<ProjectSessionDefaultsState> {
     try {
+      this.bumpProjectDefaultsEpoch(projectId)
       const state = this.repository.resetProjectOverride(projectId)
       this.invalidateAutoCatalogCache()
       return { ok: true, value: state }

@@ -6,6 +6,7 @@ import {
   titlePlaceholderKindSchema,
   type ErrorMessageParams,
 } from './locale.js'
+import { targetHostKeySchema } from './runtime-and-sessions.js'
 import { workspaceArchiveWorktreeInfoSchema } from './session-worktrees.js'
 import { MAX_TOTAL_TERMINALS, terminalQuitSummaryRowSchema } from './terminal.js'
 
@@ -25,10 +26,12 @@ export type WorkspaceArchiveScope = z.infer<typeof workspaceArchiveScopeSchema>
 export const workspaceArchivePrepareInputSchema = z.strictObject({
   operationId: z.string().uuid(),
   scope: workspaceArchiveScopeSchema,
+  targetHostKey: targetHostKeySchema,
 })
 export type WorkspaceArchivePrepareInput = z.infer<typeof workspaceArchivePrepareInputSchema>
 export const workspaceArchiveOperationInputSchema = z.strictObject({
   operationId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type WorkspaceArchiveOperationInput = z.infer<typeof workspaceArchiveOperationInputSchema>
 

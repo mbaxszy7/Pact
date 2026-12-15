@@ -97,6 +97,9 @@ export const enWorkspaceCatalog = {
   'nav.dissolved_group': 'Dissolved {name}',
   'nav.group_updated': 'Session group updated',
   'nav.group_created': 'Session group created',
+  'nav.group_conflict':
+    'Session groups changed on this device. Review the updated list and try again.',
+  'nav.group_write_failed': 'Couldn’t save Session group changes. Try again.',
   'nav.session_pinned': 'Session pinned',
   'nav.session_unpinned': 'Session unpinned',
   'nav.session_id_copied': 'Session ID copied',

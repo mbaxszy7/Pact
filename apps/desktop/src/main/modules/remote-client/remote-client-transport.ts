@@ -21,9 +21,14 @@ import {
   appErrorSchema,
   conversationPageSchema,
   conversationPatchSchema,
+  defaultSessionSettingsEditorStateSchema,
   imageReadPartSchema,
+  locatedSessionNavigationSchema,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
+  projectNameChangeSchema,
+  projectSessionDefaultsEditorStateSchema,
+  projectSessionDefaultsStateSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
@@ -32,8 +37,19 @@ import {
   remoteEncryptedAppMessageSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
+  sessionCatalogChangeSchema,
   sessionCatalogPageSchema,
+  sessionCreationStateSchema,
+  sessionDeletePreviewSchema,
+  sessionDeleteReceiptSchema,
+  sessionGroupDetailSchema,
+  sessionGroupMutationSchema,
+  sessionGroupPageSchema,
+  sessionMembershipSchema,
+  sessionPageSchema,
   validateRemoteRelayUrl,
+  workspaceArchivePreviewSchema,
+  workspaceArchiveReceiptSchema,
 } from '@pact/contracts'
 import {
   computeSessionTranscriptHash,
@@ -82,7 +98,17 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
 
 export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'conversation.send.request',
+  'project-session-defaults.get.request',
+  'project-session-defaults.save.request',
+  'project-session-defaults.reset.request',
+  'project-catalog.archive.request',
+  'project-catalog.restore.request',
+  'workspace-archive.prepare.request',
+  'workspace-archive.cancel.request',
   'session.create.request',
+  'session.archive.request',
+  'session.delete.prepare.request',
+  'session.delete.confirm.request',
   'session.fork.request',
   'session-creation.prepare.request',
   'session-checkpoints.restore.request',
@@ -101,7 +127,13 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
  * response MUST settle as `UNCERTAIN` so callers verify durable state rather than assuming non-delivery.
  */
 export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'project-session-defaults.save.request',
+  'project-session-defaults.reset.request',
   'project-catalog.rename.request',
+  'project-catalog.archive.request',
+  'project-catalog.restore.request',
+  'workspace-archive.prepare.request',
+  'workspace-archive.cancel.request',
   'session-group.create.request',
   'session-group.update.request',
   'session-group.move.request',
@@ -112,6 +144,8 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'session.mark-read.request',
   'session.archive.request',
   'session.restore.request',
+  'session.delete.prepare.request',
+  'session.delete.confirm.request',
   'session-sidebar-hidden.set.request',
   'session-pin.set.request',
   'session-settings.save.request',
@@ -155,12 +189,82 @@ type ResponseValidator = {
   safeParse: (value: unknown) => { success: true; data: unknown } | { success: false }
 }
 
+type SidebarValidatedRemoteRpcMethod =
+  | 'project-session-defaults.get.request'
+  | 'project-session-defaults.save.request'
+  | 'project-session-defaults.reset.request'
+  | 'project-catalog.get.request'
+  | 'project-catalog.rename.request'
+  | 'project-catalog.archive.request'
+  | 'project-catalog.restore.request'
+  | 'workspace-archive.prepare.request'
+  | 'workspace-archive.read.request'
+  | 'workspace-archive.cancel.request'
+  | 'native-session.resolve.request'
+  | 'session-catalog.get.request'
+  | 'session-page.get.request'
+  | 'session-groups.get.request'
+  | 'session-group.get.request'
+  | 'session-membership.get.request'
+  | 'session-navigation.locate.request'
+  | 'session-creation.state.request'
+  | 'session-creation.prepare.request'
+  | 'session-group.create.request'
+  | 'session-group.update.request'
+  | 'session-group.move.request'
+  | 'session-group.dissolve.request'
+  | 'session-group.set.request'
+  | 'session.create.request'
+  | 'session.rename.request'
+  | 'session.mark-read.request'
+  | 'session.archive.request'
+  | 'session.restore.request'
+  | 'session.delete.prepare.request'
+  | 'session.delete.confirm.request'
+  | 'session-sidebar-hidden.set.request'
+  | 'session-pin.set.request'
+
+const SIDEBAR_RESPONSE_VALIDATORS: Record<SidebarValidatedRemoteRpcMethod, ResponseValidator> = {
+  'project-session-defaults.get.request': projectSessionDefaultsEditorStateSchema,
+  'project-session-defaults.save.request': projectSessionDefaultsStateSchema,
+  'project-session-defaults.reset.request': projectSessionDefaultsStateSchema,
+  'project-catalog.get.request': projectCatalogStateSchema,
+  'project-catalog.rename.request': projectNameChangeSchema,
+  'project-catalog.archive.request': projectCatalogStateSchema,
+  'project-catalog.restore.request': projectCatalogStateSchema,
+  'workspace-archive.prepare.request': workspaceArchivePreviewSchema,
+  'workspace-archive.read.request': workspaceArchiveReceiptSchema,
+  'workspace-archive.cancel.request': workspaceArchiveReceiptSchema,
+  'native-session.resolve.request': sessionCatalogChangeSchema,
+  'session-catalog.get.request': sessionCatalogPageSchema,
+  'session-page.get.request': sessionPageSchema,
+  'session-groups.get.request': sessionGroupPageSchema,
+  'session-group.get.request': sessionGroupDetailSchema,
+  'session-membership.get.request': sessionMembershipSchema,
+  'session-navigation.locate.request': locatedSessionNavigationSchema,
+  'session-creation.state.request': sessionCreationStateSchema,
+  'session-creation.prepare.request': defaultSessionSettingsEditorStateSchema,
+  'session-group.create.request': sessionGroupMutationSchema,
+  'session-group.update.request': sessionGroupMutationSchema,
+  'session-group.move.request': sessionGroupMutationSchema,
+  'session-group.dissolve.request': sessionGroupMutationSchema,
+  'session-group.set.request': sessionGroupMutationSchema,
+  'session.create.request': sessionCatalogChangeSchema,
+  'session.rename.request': sessionCatalogChangeSchema,
+  'session.mark-read.request': sessionCatalogChangeSchema,
+  'session.archive.request': sessionCatalogChangeSchema,
+  'session.restore.request': sessionCatalogChangeSchema,
+  'session.delete.prepare.request': sessionDeletePreviewSchema,
+  'session.delete.confirm.request': sessionDeleteReceiptSchema,
+  'session-sidebar-hidden.set.request': sessionCatalogChangeSchema,
+  'session-pin.set.request': sessionCatalogChangeSchema,
+}
+
 const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   'native-input.read.request': nativeInteractionDetailsSchema,
   'conversation.image.read.request': imageReadPartSchema,
   'conversation.get.request': conversationPageSchema,
-  'project-catalog.get.request': projectCatalogStateSchema,
-  'session-catalog.get.request': sessionCatalogPageSchema,
+  ...SIDEBAR_RESPONSE_VALIDATORS,
   ...Object.fromEntries(
     REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
   ),
@@ -824,7 +928,10 @@ export class RemoteClientTransport {
         pending.resolve({
           ok: false,
           error: {
-            code: isMutation && rawCode === 'RUNTIME_UNAVAILABLE' ? 'UNCERTAIN' : rawCode,
+            code:
+              isMutation && (rawCode === 'RUNTIME_UNAVAILABLE' || rawCode === 'TIMEOUT')
+                ? 'UNCERTAIN'
+                : rawCode,
             message: msg.error?.message ?? 'Remote request failed.',
           },
         })

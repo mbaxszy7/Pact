@@ -4,11 +4,12 @@ import type { UtilityProcessClient } from '../../utility-process/client'
  * Narrow workspace RPC surface eligible for routing between the local Utility Process and the
  * single active Remote Host.
  *
- * Permanently local-only owners (`NativePresence`, `prepareNativeQuit` / Cmd+Q, `Appearance`,
- * `Locale`, `ApplicationUpdates`, `DiagnosticLogs`, `addProjectDirectory`, `openProjectDirectory`,
- * `updateRuntimeExecutablePath`, `confirmDeleteSession`, `terminal.create/write/resize`,
- * `externalEditor.*`, and `RemoteHostService`) are intentionally excluded and ALWAYS stay bound
- * to `localUtilityClient`.
+ * Permanently local-only owners (native tray/quit/notification lifecycle on `NativePresence`,
+ * `prepareNativeQuit` / Cmd+Q, `Appearance`, `Locale`, `ApplicationUpdates`, `DiagnosticLogs`,
+ * `addProjectDirectory`, `openProjectDirectory`, `updateRuntimeExecutablePath`,
+ * `terminal.create/write/resize`, `externalEditor.*`, and `RemoteHostService`) are intentionally
+ * excluded and ALWAYS stay bound to `localUtilityClient`, whereas session resolution and two-phase
+ * session deletion support explicit `targetHostKey` routing for paired devices.
  */
 export type WorkspaceRpcClient = Pick<
   UtilityProcessClient,
@@ -17,7 +18,13 @@ export type WorkspaceRpcClient = Pick<
   | 'getProjectCatalog'
   | 'readProjectContext'
   | 'renameProject'
+  | 'archiveProject'
+  | 'restoreProject'
   | 'listProjectWorktrees'
+  | 'prepareWorkspaceArchive'
+  | 'readWorkspaceArchive'
+  | 'cancelWorkspaceArchive'
+  | 'resolveNativeSession'
   | 'getSessionCatalog'
   | 'getSessionPage'
   | 'getSessionGroups'
@@ -37,9 +44,13 @@ export type WorkspaceRpcClient = Pick<
   | 'markSessionRead'
   | 'archiveSession'
   | 'restoreSession'
+  | 'prepareDeleteSession'
+  | 'confirmDeleteSession'
   | 'setSessionSidebarHidden'
   | 'setSessionPinned'
   | 'getProjectSessionDefaultsEditorState'
+  | 'saveProjectSessionDefaults'
+  | 'resetProjectSessionDefaults'
   | 'getSessionSettings'
   | 'saveSessionSettings'
   | 'saveSessionPermission'

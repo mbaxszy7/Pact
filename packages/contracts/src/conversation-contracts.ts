@@ -75,6 +75,7 @@ import {
   sessionCatalogChangeSchema,
   sessionGroupSchema,
   sessionPageScopeSchema,
+  targetHostKeySchema,
 } from './runtime-and-sessions.js'
 import {
   SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS,
@@ -113,6 +114,7 @@ export const moveSessionGroupInputSchema = z
     direction: z.enum(['up', 'down']).optional(),
     targetGroupId: z.string().uuid().optional(),
     placement: z.enum(['before', 'after']).optional(),
+    targetHostKey: targetHostKeySchema,
   })
   .refine(
     (input) =>
@@ -126,6 +128,7 @@ export const dissolveSessionGroupInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   groupId: z.string().uuid(),
   expectedRevision: z.number().int().nonnegative(),
+  targetHostKey: targetHostKeySchema,
 })
 export type DissolveSessionGroupInput = z.infer<typeof dissolveSessionGroupInputSchema>
 
@@ -142,6 +145,7 @@ export const setSessionGroupInputSchema = z
     groupId: z.string().uuid().nullable(),
     placement: sessionGroupPlacementSchema.optional(),
     expectedRevision: z.number().int().nonnegative(),
+    targetHostKey: targetHostKeySchema,
   })
   .refine(
     (value) =>
@@ -165,6 +169,7 @@ export type SessionGroupMutation = z.infer<typeof sessionGroupMutationSchema>
 export const sessionCreationPrepareInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   requestedAgents: requestedAgentsInputSchema.optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionCreationPrepareInput = z.infer<typeof sessionCreationPrepareInputSchema>
 
@@ -178,6 +183,7 @@ export const sessionCreateInputSchema = z
     confirmedFullAccess: z.boolean().optional(),
     saveAsProjectDefaults: z.boolean().optional(),
     worktree: sessionCreateWorktreeInputSchema.optional(),
+    targetHostKey: targetHostKeySchema,
   })
   .refine(
     (input) => Boolean(input.groupId) === (input.expectedGroupRevision !== undefined),
@@ -202,6 +208,7 @@ export const sessionArchiveInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   operationId: z.string().uuid().optional(),
   worktreeDisposition: sessionWorktreeArchiveDispositionSchema.optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionArchiveInput = z.infer<typeof sessionArchiveInputSchema>
 
@@ -215,12 +222,14 @@ export type SessionWorktreeMutationResult = z.infer<typeof sessionWorktreeMutati
 export const sessionSidebarHiddenInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   hidden: z.boolean(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionSidebarHiddenInput = z.infer<typeof sessionSidebarHiddenInputSchema>
 
 export const sessionPinInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   pinned: z.boolean(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionPinInput = z.infer<typeof sessionPinInputSchema>
 

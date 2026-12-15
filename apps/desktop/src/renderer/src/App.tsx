@@ -78,6 +78,7 @@ import { WorkspaceView } from './components/workspace/WorkspaceView'
 import { formatWorktreeEnvSkipNotice } from './components/workspace/worktree-ui-helpers'
 import { useI18n } from './i18n/LocaleProvider'
 import {
+  conversationQueryKeys,
   foundationQueryKeys,
   projectCatalogQueryKeys,
   sessionWorkspaceQueryKeys,
@@ -142,33 +143,51 @@ function App(): React.JSX.Element {
     selectedSessionIdRef.current = selectedSessionId
   }, [selectedSessionId])
 
+  const handleSessionDeletedPushRef = useRef<
+    (sessionId: string, projectId: string, hostKey?: string) => void
+  >(() => undefined)
   const notifications = useAppNotifications()
   const appearance = useAppearanceSettings()
-  const remoteControl = useRemoteControl()
+  const remoteControl = useRemoteControl({
+    onRemoteSessionDeleted: (hostId, sessionId, projectId) =>
+      handleSessionDeletedPushRef.current(sessionId, projectId, `remote:${hostId}`),
+  })
   const presence = useWindowPresence({ showWarning: notifications.showWarning })
   const focusRelevantAgentsRef = useRef<readonly RuntimeAgentId[] | undefined>(undefined)
+  const projectDefaults = useProjectDefaultsFlow({
+    onNotice: notifications.showToast,
+    onRemoteProjectDefaultsChanged: remoteControl.setRemoteProjectCustomDefaults,
+  })
   const runtime = useRuntimePreparationFlow({
     settingsPage,
     activeHostKey: remoteControl.activeHostKey,
     hostResolved: remoteControl.hostResolved,
+    editingLocalProjectDefaults: Boolean(
+      projectDefaults.editingProjectId && projectDefaults.editingTargetHostKey === 'local',
+    ),
     getFocusRelevantAgents: () => focusRelevantAgentsRef.current,
   })
   const localSidebarEnabled =
     runtime.workspaceBootstrapped || (remoteControl.hostResolved && remoteControl.isRemoteActive)
   const projectCatalog = useProjectCatalog(localSidebarEnabled)
-  const handleSessionDeletedPushRef = useRef<(sessionId: string, projectId: string) => void>(
-    () => undefined,
-  )
   const sessionWorkspace = useSessionWorkspace(
     localSidebarEnabled,
     projectCatalog.catalog?.projects,
     () => setUtilityRecovery((current) => current + 1),
-    (event) => handleSessionDeletedPushRef.current(event.sessionId, event.projectId),
+    (event) => handleSessionDeletedPushRef.current(event.sessionId, event.projectId, 'local'),
     {
       isRemoteActive: remoteControl.isRemoteActive,
       activeHostKey: remoteControl.activeHostKey,
       onRemoteSessionChange: remoteControl.upsertRemoteSession,
+      onRemoteCatalogChange: remoteControl.applyRemoteSessionCatalogChange,
       onRemoteSessionDeleted: remoteControl.removeRemoteSession,
+      onRemoteProjectDefaultsSaved: (hostId, projectId) =>
+        remoteControl.setRemoteProjectCustomDefaults(hostId, projectId, true),
+      getRemoteGroupRevision: (hostId, projectId) =>
+        remoteControl.remoteCatalog?.hostId === hostId
+          ? remoteControl.remoteCatalog.groupRevisions?.[projectId]
+          : undefined,
+      onRefreshRemoteCatalog: remoteControl.refreshRemoteHostCatalog,
     },
   )
 
@@ -186,8 +205,6 @@ function App(): React.JSX.Element {
     () => undefined,
   )
 
-  const projectDefaults = useProjectDefaultsFlow({ onNotice: notifications.showToast })
-
   const sessionSettings = useSessionSettingsFlow({
     sessionWorkspace,
     userSelectionEpochRef: presence.userSelectionEpochRef,
@@ -202,6 +219,7 @@ function App(): React.JSX.Element {
     onPrepareSessionSettings: () => prepareSessionSettingsRef.current(),
     onNotice: notifications.showToast,
     remoteContext: {
+      activeHostKey: remoteControl.activeHostKey,
       isRemoteActive: remoteControl.isRemoteActive,
       remoteProjects: remoteControl.remoteCatalog?.projects ?? [],
       onRemoteSessionCreated: remoteControl.upsertRemoteSession,
@@ -232,11 +250,11 @@ function App(): React.JSX.Element {
         (session) => session.id === selectedSessionId && session.status !== 'archived',
       )
     : undefined
-  const selectedMainSession =
-    remoteSelectedSession ??
-    sessionWorkspace.catalog?.sessions.find(
-      (session) => session.id === selectedSessionId && session.status !== 'archived',
-    )
+  const selectedMainSession = remoteControl.isRemoteActive
+    ? remoteSelectedSession
+    : sessionWorkspace.catalog?.sessions.find(
+        (session) => session.id === selectedSessionId && session.status !== 'archived',
+      )
   const mainParentSessionId =
     selectedMainSession && !selectedMainSession.parentSessionId ? selectedMainSession.id : undefined
 
@@ -367,33 +385,52 @@ function App(): React.JSX.Element {
       void remoteControl.refreshRemoteHostCatalog(activeRemoteHostId)
     }
   })
-  const clearRemoteSelectionOnExit = useEffectEvent(() => {
+  const clearRemoteSelectionOnExit = useEffectEvent((nextHostKey: string) => {
     panels.clearContextPanels({ clearMessageNavigation: true })
-    sessionSettings.clearCreationState()
+    const keepingCreation = Boolean(
+      sessionSettings.creatingProjectId && sessionSettings.creatingTargetHostKey === nextHostKey,
+    )
+    if (!keepingCreation) {
+      sessionSettings.clearCreationState()
+    }
     sessionSettings.clearSessionSettingsState()
     setSideChatsOpen(false)
     setActiveSideChatId(undefined)
     setPreviewBackToSideChatId(undefined)
     selectedSessionIdRef.current = undefined
     setSelectedSessionId(undefined)
-    setSelectedProjectId(undefined)
+    if (!keepingCreation) {
+      setSelectedProjectId(undefined)
+    }
   })
   useEffect(() => {
     const prevKey = prevHostKeyRef.current
     const nextKey = remoteControl.activeHostKey
     if (prevKey !== nextKey) {
       prevHostKeyRef.current = nextKey
-      if (prevKey.startsWith('remote:')) {
+      if (nextKey === 'local') {
         const localSessions = sessionWorkspace.catalog?.sessions
         const isCurrentLocal =
           Boolean(selectedSessionIdRef.current) &&
           Boolean(localSessions?.some((s) => s.id === selectedSessionIdRef.current))
         if (!isCurrentLocal) {
-          clearRemoteSelectionOnExit()
+          clearRemoteSelectionOnExit(nextKey)
+        }
+      } else {
+        const nextHostId = nextKey.slice('remote:'.length)
+        const remoteSessions =
+          remoteControl.remoteCatalog?.hostId === nextHostId
+            ? remoteControl.remoteCatalog.sessions
+            : undefined
+        const isCurrentOnNextRemote =
+          Boolean(selectedSessionIdRef.current) &&
+          Boolean(remoteSessions?.some((s) => s.id === selectedSessionIdRef.current))
+        if (!isCurrentOnNextRemote) {
+          clearRemoteSelectionOnExit(nextKey)
         }
       }
     }
-  }, [remoteControl.activeHostKey, sessionWorkspace.catalog?.sessions])
+  }, [remoteControl.activeHostKey, remoteControl.remoteCatalog, sessionWorkspace.catalog?.sessions])
   useEffect(() => {
     const nextState = remoteControl.isRemoteActive
       ? remoteControl.activeHost?.connectionState
@@ -457,7 +494,18 @@ function App(): React.JSX.Element {
     }
   }
 
-  const openProjectDefaults = (projectId: string, options?: { returnToCreate?: boolean }): void => {
+  const openProjectDefaults = (
+    projectId: string,
+    options?: { returnToCreate?: boolean; targetHostKey?: string },
+  ): void => {
+    const resolvedHostKey =
+      options?.targetHostKey ??
+      (remoteControl.isRemoteActive ? remoteControl.activeHostKey : 'local')
+    const targetProject = resolvedHostKey.startsWith('remote:')
+      ? remoteControl.remoteCatalog?.hostId === resolvedHostKey.slice('remote:'.length)
+        ? remoteControl.remoteCatalog.projects.find((item) => item.id === projectId)
+        : undefined
+      : projectCatalog.catalog?.projects.find((item) => item.id === projectId)
     presence.beginUserSelection()
     bumpInspectorNavigationEpoch()
     presence.setNativeAttentionOpen(false)
@@ -469,18 +517,27 @@ function App(): React.JSX.Element {
     if (!options?.returnToCreate) {
       sessionSettings.clearCreationState()
     }
-    setSelectedProjectId(projectId)
-    projectDefaults.open(projectId, options)
+    if (resolvedHostKey === remoteControl.activeHostKey) {
+      setSelectedProjectId(projectId)
+    }
+    projectDefaults.open(projectId, {
+      ...options,
+      targetHostKey: resolvedHostKey,
+      ...(targetProject ? { project: targetProject } : {}),
+    })
   }
 
   const closeProjectDefaults = (): void => {
-    const { returnToCreateProjectId } = projectDefaults.close()
+    const { returnToCreateProjectId, returnToCreateHostKey } = projectDefaults.close()
     if (returnToCreateProjectId) {
-      void sessionSettings.startSessionCreation(
-        returnToCreateProjectId,
-        sessionSettings.creatingGroupId,
-        { forceForm: true },
-      )
+      const targetHostKey = returnToCreateHostKey ?? 'local'
+      if (targetHostKey === remoteControl.activeHostKey) {
+        void sessionSettings.startSessionCreation(
+          returnToCreateProjectId,
+          sessionSettings.creatingGroupId,
+          { forceForm: true },
+        )
+      }
     }
   }
 
@@ -535,7 +592,7 @@ function App(): React.JSX.Element {
         Boolean(
           options?.projectId && remoteProjects?.some((project) => project.id === options.projectId),
         ))
-    if (!options?.native && remoteControl.isRemoteActive && !isRemoteTarget) {
+    if (remoteControl.isRemoteActive && !isRemoteTarget) {
       setReturningFromRemote(true)
       void remoteControl.activateHost(null)
     }
@@ -568,12 +625,32 @@ function App(): React.JSX.Element {
     })()
   }
 
-  const startRemoteSession = (hostId: string, projectId: string): void => {
-    const selectionEpoch = presence.beginUserSelection()
+  const startRemoteSession = (
+    hostId: string,
+    projectId: string,
+    groupId?: string,
+    options?: { forceForm?: boolean },
+  ): void => {
+    const targetProject =
+      remoteControl.remoteCatalog?.hostId === hostId
+        ? remoteControl.remoteCatalog.projects.find((item) => item.id === projectId)
+        : undefined
+    const isQuickCreate = Boolean(!options?.forceForm && targetProject?.hasCustomSessionDefaults)
+    const admission = sessionSettings.acquireRemoteCreationAdmission(projectId, isQuickCreate)
+    if (!admission) return
     void (async () => {
-      const activated = await remoteControl.activateHost(hostId)
-      if (!activated || selectionEpoch !== presence.userSelectionEpochRef.current) return
-      await sessionSettings.startSessionCreation(projectId, undefined, { forceForm: true })
+      try {
+        const activated = await remoteControl.activateHost(hostId)
+        if (!activated || admission.epoch !== presence.userSelectionEpochRef.current) return
+        await sessionSettings.startSessionCreation(projectId, groupId, {
+          ...options,
+          targetHostKey: `remote:${hostId}`,
+          preAcquiredEpoch: admission.epoch,
+          ...(targetProject ? { targetProject } : {}),
+        })
+      } finally {
+        admission.release()
+      }
     })()
   }
 
@@ -684,21 +761,38 @@ function App(): React.JSX.Element {
     sideChatFlow.setSideChatHandoffKey(undefined)
   }
 
-  const handleSessionRemovedFromWorkspace = (sessionId: string, projectId: string): void => {
-    if (selectedSessionIdRef.current === sessionId) {
+  const handleSessionRemovedFromWorkspace = (
+    sessionId: string,
+    projectId: string,
+    hostKey = 'local',
+  ): void => {
+    const sameActiveHost = hostKey === remoteControl.activeHostKey
+    const wasSelected = sameActiveHost && selectedSessionIdRef.current === sessionId
+    if (wasSelected) {
       clearSelectedSessionState()
-    } else if (activeSideChatId === sessionId || previewBackToSideChatId === sessionId) {
+      setSelectedProjectId(projectId)
+      return
+    }
+    if (
+      sameActiveHost &&
+      (activeSideChatId === sessionId || previewBackToSideChatId === sessionId)
+    ) {
       if (activeSideChatId === sessionId) setActiveSideChatId(undefined)
       if (previewBackToSideChatId === sessionId) setPreviewBackToSideChatId(undefined)
       sideChatFlow.setSideChatHandoffKey(undefined)
     }
-    setSelectedProjectId(projectId)
   }
 
   useLayoutEffect(() => {
-    handleSessionDeletedPushRef.current = (sessionId, projectId) => {
-      sideChatFlow.purgeSideChatCaches({ sessionId })
-      handleSessionRemovedFromWorkspace(sessionId, projectId)
+    handleSessionDeletedPushRef.current = (sessionId, projectId, hostKey = 'local') => {
+      if (hostKey === remoteControl.activeHostKey) {
+        queryClient.removeQueries({ queryKey: conversationQueryKeys.session(sessionId) })
+        queryClient.removeQueries({
+          queryKey: sessionWorkspaceQueryKeys.settings(sessionId),
+        })
+        sideChatFlow.purgeSideChatCaches({ sessionId })
+      }
+      handleSessionRemovedFromWorkspace(sessionId, projectId, hostKey)
     }
   })
 
@@ -715,25 +809,41 @@ function App(): React.JSX.Element {
     showError: notifications.showError,
     purgeSideChatCaches: sideChatFlow.purgeSideChatCaches,
     onSessionArchived: handleSessionRemovedFromWorkspace,
-    onProjectArchived: (projectId) => {
-      void import('./components/terminal/terminal-view-cache')
-        .then((module) => module.disposeProjectTerminalViews(projectId))
-        .catch(() => undefined)
-      const selectedSession = sessionWorkspace.catalog?.sessions.find(
+    onProjectArchived: (projectId, hostKey) => {
+      if (hostKey === 'local') {
+        void import('./components/terminal/terminal-view-cache')
+          .then((module) => module.disposeProjectTerminalViews(projectId))
+          .catch(() => undefined)
+      }
+      const sourceSessions = hostKey.startsWith('remote:')
+        ? remoteControl.remoteCatalog?.sessions
+        : sessionWorkspace.catalog?.sessions
+      const selectedSession = sourceSessions?.find(
         (session) => session.id === selectedSessionIdRef.current,
       )
-      if (selectedSession?.projectId === projectId) {
+      if (hostKey === remoteControl.activeHostKey && selectedSession?.projectId === projectId) {
         clearSelectedSessionState()
       }
-      if (sessionSettings.creatingProjectId === projectId) {
+      if (
+        hostKey === remoteControl.activeHostKey &&
+        sessionSettings.creatingProjectId === projectId
+      ) {
         sessionSettings.cancelSessionCreation()
       }
-      if (projectDefaults.editingProjectId === projectId) {
+      if (
+        projectDefaults.editingTargetHostKey === hostKey &&
+        projectDefaults.editingProjectId === projectId
+      ) {
         projectDefaults.clear()
       }
-      if (selectedProjectId === projectId) setSelectedProjectId(undefined)
+      if (hostKey === remoteControl.activeHostKey && selectedProjectId === projectId) {
+        setSelectedProjectId(undefined)
+      }
     },
-    onProjectRestored: (projectId) => {
+    onProjectRestored: (projectId, hostKey) => {
+      if (hostKey !== remoteControl.activeHostKey) {
+        return
+      }
       panels.clearContextPanels()
       projectDefaults.clear()
       sessionSettings.clearCreationState()
@@ -745,8 +855,12 @@ function App(): React.JSX.Element {
     remoteContext: {
       activeHostKey: remoteControl.activeHostKey,
       isRemoteActive: remoteControl.isRemoteActive,
+      remoteHostId: remoteControl.remoteCatalog?.hostId,
       remoteProjects: remoteControl.remoteCatalog?.projects ?? [],
+      remoteSessions: remoteControl.remoteCatalog?.sessions ?? [],
       onRemoteSessionDeleted: remoteControl.removeRemoteSession,
+      onRemoteProjectsChanged: remoteControl.replaceRemoteProjects,
+      onRefreshRemoteCatalog: remoteControl.refreshRemoteHostCatalog,
     },
   })
 
@@ -1324,9 +1438,16 @@ function App(): React.JSX.Element {
   const openRuntimeSetup = (): void => openSettingsPage('agent-clis')
 
   const editingProjectDefaults = projectDefaults.editingProjectId
-    ? projectCatalog.catalog?.projects.find(
-        (project) => project.id === projectDefaults.editingProjectId,
-      )
+    ? ((projectDefaults.editingTargetHostKey.startsWith('remote:')
+        ? remoteControl.remoteCatalog?.hostId ===
+          projectDefaults.editingTargetHostKey.slice('remote:'.length)
+          ? remoteControl.remoteCatalog.projects
+          : undefined
+        : projectCatalog.catalog?.projects
+      )?.find((project) => project.id === projectDefaults.editingProjectId) ??
+      (projectDefaults.editingProjectSnapshot?.id === projectDefaults.editingProjectId
+        ? projectDefaults.editingProjectSnapshot
+        : undefined))
     : undefined
 
   return renderWithLocalTelemetry(
@@ -1401,8 +1522,13 @@ function App(): React.JSX.Element {
           onOpenProjectDefaults={openProjectDefaults}
           onBackToApp={backToWorkspace}
           onAddProject={() => void projectCatalog.chooseAndAdd()}
-          onArchiveProject={(projectId) =>
-            void archive.requestArchive({ kind: 'project', projectId })
+          onArchiveProject={(projectId, targetHostKey) =>
+            void archive.requestArchive(
+              { kind: 'project', projectId },
+              undefined,
+              undefined,
+              targetHostKey,
+            )
           }
           onRenameProject={(projectId, name) => projectCatalog.rename(projectId, name)}
           onRetry={() => projectCatalog.retry()}
@@ -1566,20 +1692,43 @@ function App(): React.JSX.Element {
             }
           }}
           onStartSession={(projectId, groupId, options) => {
-            const isLocalProject = Boolean(
-              projectCatalog.catalog?.projects.some((project) => project.id === projectId),
+            const localProject = projectCatalog.catalog?.projects.find(
+              (project) => project.id === projectId,
             )
+            const isLocalProject = Boolean(localProject)
             if (remoteControl.isRemoteActive && isLocalProject) {
+              const isQuickCreate = Boolean(
+                !options?.forceForm && localProject?.hasCustomSessionDefaults,
+              )
+              const admission = sessionSettings.acquireRemoteCreationAdmission(
+                projectId,
+                isQuickCreate,
+              )
+              if (!admission) return
               setReturningFromRemote(true)
-              const selectionEpoch = presence.beginUserSelection()
               void (async () => {
-                const activated = await remoteControl.activateHost(null)
-                if (!activated || selectionEpoch !== presence.userSelectionEpochRef.current) return
-                await sessionSettings.startSessionCreation(projectId, groupId, options)
+                try {
+                  const activated = await remoteControl.activateHost(null)
+                  if (!activated || admission.epoch !== presence.userSelectionEpochRef.current) {
+                    return
+                  }
+                  await sessionSettings.startSessionCreation(projectId, groupId, {
+                    ...options,
+                    targetHostKey: 'local',
+                    preAcquiredEpoch: admission.epoch,
+                    ...(localProject ? { targetProject: localProject } : {}),
+                  })
+                } finally {
+                  admission.release()
+                }
               })()
               return
             }
-            void sessionSettings.startSessionCreation(projectId, groupId, options)
+            void sessionSettings.startSessionCreation(
+              projectId,
+              groupId,
+              isLocalProject ? { ...options, targetHostKey: 'local' } : options,
+            )
           }}
           onCancelSessionCreation={sessionSettings.cancelSessionCreation}
           onCreateSession={(projectId, nextSettings, worktree, options) =>
@@ -1609,9 +1758,12 @@ function App(): React.JSX.Element {
               { kind: 'session', sessionId },
               undefined,
               options?.defaultWorktreeDisposition,
+              options?.targetHostKey,
             )
           }
-          onDeleteSession={(sessionId) => void archive.requestDeleteSession(sessionId)}
+          onDeleteSession={(sessionId, targetHostKey) =>
+            void archive.requestDeleteSession(sessionId, targetHostKey)
+          }
           onCopyNotice={notifications.showToast}
           onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
           onSendMessage={(...args) => conversation.send(...args)}
@@ -1683,6 +1835,8 @@ function App(): React.JSX.Element {
                           ? { kind: 'session', sessionId: result.item.id }
                           : { kind: 'project', projectId: result.item.id }),
                       result.id,
+                      undefined,
+                      result.hostKey,
                     )
                   }
                   onDismiss={archive.dismissArchiveResults}
@@ -1774,10 +1928,18 @@ function App(): React.JSX.Element {
           projectDefaultsView={
             editingProjectDefaults ? (
               <ProjectDefaultsView
-                key={`${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
+                key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
                 project={editingProjectDefaults}
+                targetHostKey={projectDefaults.editingTargetHostKey}
                 editorState={projectDefaults.editorState}
-                runtimePreparation={preparation}
+                runtimePreparation={
+                  projectDefaults.editingTargetHostKey === 'local'
+                    ? runtime.localPreparation
+                    : (projectDefaults.targetRuntimePreparation ??
+                      (remoteControl.activeHostKey === projectDefaults.editingTargetHostKey
+                        ? preparation
+                        : undefined))
+                }
                 loading={projectDefaults.loading}
                 saving={projectDefaults.saving}
                 resetting={projectDefaults.resetting}
@@ -1785,10 +1947,14 @@ function App(): React.JSX.Element {
                 saveError={projectDefaults.saveError}
                 onBack={closeProjectDefaults}
                 onRetry={projectDefaults.retry}
-                onOpenAppDefaults={() => {
-                  projectDefaults.clear()
-                  setSettingsPage('session-defaults')
-                }}
+                onOpenAppDefaults={
+                  projectDefaults.editingTargetHostKey === 'local'
+                    ? () => {
+                        projectDefaults.clear()
+                        setSettingsPage('session-defaults')
+                      }
+                    : undefined
+                }
                 onSave={(nextSettings, options) =>
                   void projectDefaults.save(
                     editingProjectDefaults.id,
