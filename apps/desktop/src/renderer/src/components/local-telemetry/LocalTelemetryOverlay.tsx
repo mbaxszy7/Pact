@@ -13,6 +13,7 @@ import {
 import { useEffect, useId, useRef } from 'react'
 
 import {
+  agentDisplayName,
   LOCAL_TELEMETRY_MAX_EXTRA_IMAGES,
   LOCAL_TELEMETRY_MAX_NOTE_CHARS,
   type LocalTelemetryAnalysisErrorCode,
@@ -87,6 +88,7 @@ function LocalTelemetryOverlayView({
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const { enabled, prompt, toast, cancel, submit } = telemetry
+  const agent = agentDisplayName(prompt?.analysisAgent ?? telemetry.status?.analysisAgent ?? 'agy')
   const headingId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const noteInputRef = useRef<HTMLTextAreaElement>(null)
@@ -411,7 +413,7 @@ function LocalTelemetryOverlayView({
                 <span>
                   {savingAnalyze
                     ? t('local_telemetry.saving')
-                    : t('local_telemetry.save_and_analyze')}
+                    : t('local_telemetry.save_and_analyze', { agent })}
                 </span>
               </button>
             ) : null}
@@ -456,13 +458,14 @@ function LocalTelemetryOverlayView({
                 {toast.kind === 'saved'
                   ? t('local_telemetry.toast.saved', { count: toast.screenshotCount ?? 0 })
                   : toast.kind === 'analyzing'
-                    ? t('local_telemetry.toast.analyzing')
+                    ? t('local_telemetry.toast.analyzing', { agent })
                     : toast.kind === 'queued'
-                      ? t('local_telemetry.toast.queued')
+                      ? t('local_telemetry.toast.queued', { agent })
                       : toast.kind === 'analysis_busy'
                         ? t('local_telemetry.toast.analysis_busy')
                         : toast.kind === 'analysis_done'
                           ? t('local_telemetry.toast.analysis_done', {
+                              agent,
                               seconds: Math.max(1, Math.round((toast.durationMs ?? 0) / 1000)),
                             })
                           : toast.kind === 'analysis_timeout'
@@ -476,7 +479,7 @@ function LocalTelemetryOverlayView({
               ) : toast.errorMessage || toast.errorCode ? (
                 <p className="mt-1 line-clamp-2 text-[11px] text-secondary">
                   {toast.errorMessage ??
-                    (toast.errorCode ? t(ANALYSIS_ERROR_KEYS[toast.errorCode]) : null)}
+                    (toast.errorCode ? t(ANALYSIS_ERROR_KEYS[toast.errorCode], { agent }) : null)}
                 </p>
               ) : null}
               <div className="mt-2.5 flex flex-wrap items-center gap-1.5">

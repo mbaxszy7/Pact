@@ -27,14 +27,13 @@ import {
   type LocalTelemetryCapturePrompt,
 } from '@pact/contracts'
 
+import { buildAgyAnalysisArgs, parseAgyAnalysisOutput, READ_ONLY_AGY_SETTINGS_JSON } from './agy'
 import {
-  buildAgyAnalysisArgs,
   buildAnalyzerSpawnEnv,
   LocalTelemetryAnalyzer,
-  parseAgyAnalysisOutput,
-  READ_ONLY_AGY_SETTINGS_JSON,
-  resolveAgySpawnSpec,
+  resolveAnalysisSpawnSpec,
   type AnalyzerSpawnFn,
+  type AnalysisExecutableResolution,
 } from './analyzer'
 import { loadLocalTelemetryConfig, toLocalTelemetryStatus } from './config'
 import {
@@ -185,6 +184,313 @@ describe('loadLocalTelemetryConfig (fail-closed gate)', () => {
   })
 })
 
+describe('Codex snapshot analysis', () => {
+  it('selects independent CLI options, preserves legacy AGY and rejects invalid configuration', () => {
+    const repoDir = makeTempDir('lt-config')
+    const load = (options: object) => {
+      writeFileSync(
+        join(repoDir, LOCAL_TELEMETRY_CONFIG_FILENAME),
+        JSON.stringify({ enabled: true, analysis: { enabled: true, repoDir, ...options } }),
+      )
+      return loadLocalTelemetryConfig(repoDir)
+    }
+    const profiles = {
+      agy: { model: 'gemini-test', effort: 'none' },
+      codex: { model: 'gpt-test', effort: 'max' },
+    }
+    expect(load(profiles)?.analysis).toMatchObject({ agent: 'agy', ...profiles.agy })
+    const selected = load({ ...profiles, agent: 'codex' })
+    expect(selected?.analysis).toMatchObject({ agent: 'codex', ...profiles.codex })
+    expect(toLocalTelemetryStatus(selected)).toMatchObject({
+      analysisAgent: 'codex',
+      analysisModel: 'gpt-test',
+    })
+    expect(load(profiles.agy)?.analysis).toMatchObject({ agent: 'agy', ...profiles.agy })
+    expect(load({ ...profiles.agy, agent: 'codex' })?.analysis).toMatchObject({
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+    })
+    expect(load({ agent: 'codex' })?.analysis).toMatchObject({
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+    })
+    expect(load({ agent: 'unknown' })).toBeUndefined()
+    expect(load({ codex: { model: '--other-option' } })).toBeUndefined()
+    expect(load({ codex: { effort: 'none' } })).toBeUndefined()
+    expect(load({ agy: { effort: 'ultra' } })).toBeUndefined()
+  })
+
+  it('keeps the Codex executor local and stops admission after unconfirmed macOS cleanup', async () => {
+    const repoDir = makeTempDir('lt-codex-timeout')
+    const events: LocalTelemetryAnalysisEvent[] = []
+    const { spawnMock, getLatest } = makeFakeProcessFactory()
+    const analyzer = new LocalTelemetryAnalyzer({
+      platform: 'darwin',
+      timeoutGraceMs: 0,
+      killGraceMs: 10,
+      env: { CODEX_EXEC_SERVER_URL: 'remote', codex_exec_server_noise_key: 'remote', PATH: 'keep' },
+      resolveAnalysisExecutable: async () => ({ ok: true, executablePath: '/verified/codex' }),
+      onEvent: (event) => events.push(event),
+      spawnProcess: spawnMock,
+      isProcessGroupAlive: () => false,
+      signalProcessGroup: (_pid, signal) => {
+        if (signal === 'SIGKILL') getLatest()?.emitter.emit('close', null, signal)
+        return true
+      },
+    })
+    const input = {
+      snapshotId: 'active',
+      snapshotDir: repoDir,
+      repoDir,
+      logsDir: repoDir,
+      capturedAt: new Date().toISOString(),
+      appVersion: '1',
+      platform: 'darwin',
+      arch: 'arm64',
+      sessionId: null,
+      category: null,
+      note: '',
+      screenshotFiles: [],
+      sessionStateIncluded: false,
+      analysis: {
+        enabled: true,
+        repoDir,
+        agent: 'codex' as const,
+        model: 'gpt-test',
+        effort: null,
+        timeoutSec: 0.2,
+      },
+    }
+    analyzer.start(input)
+    analyzer.start({ ...input, snapshotId: 'queued' })
+    await vi.waitFor(() => expect(events.some((event) => event.status === 'timeout')).toBe(true))
+    expect(events).toContainEqual(
+      expect.objectContaining({ snapshotId: 'queued', errorCode: 'cancelled' }),
+    )
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+    expect(spawnMock.mock.calls[0]![2].env).toEqual({ PATH: 'keep' })
+    expect(analyzer.protectedSnapshotIds()).toEqual(new Set(['active']))
+    expect(analyzer.start(input)).toEqual({ started: false, reason: 'busy' })
+    analyzer.dispose()
+  })
+
+  it('passes only verified Windows CLI arguments and handles screenshot paths with spaces', () => {
+    const input = {
+      agent: 'codex' as const,
+      model: 'gpt-test',
+      effort: 'high' as const,
+      snapshotDir: 'C:/My Data/snap',
+      logsDir: 'C:/logs',
+      screenshotFiles: ['01-window.png'],
+    }
+    const options = {
+      platform: 'win32' as const,
+      env: { SystemRoot: 'C:/Windows' },
+      lstat: makeFakeWinStat(
+        new Set(['C:\\Windows\\System32\\cmd.exe']),
+        new Set(['C:\\Windows', 'C:\\Windows\\System32']),
+      ),
+      realpath: (path: string) => path,
+    }
+    const result = resolveAnalysisSpawnSpec('C:/Tools/codex.cmd', input, options)
+    expect(result.ok && result.spec.args[3]).toContain('--image "C:\\My Data\\snap\\01-window.png"')
+    expect(
+      resolveAnalysisSpawnSpec(
+        'C:/Tools/codex.cmd',
+        { ...input, snapshotDir: 'C:/foo&bar' },
+        options,
+      ).ok,
+    ).toBe(false)
+  })
+
+  const start = { type: 'turn.started' }
+  const message = { type: 'item.completed', item: { type: 'agent_message', text: '中文诊断报告' } }
+  const warning = { type: 'item.completed', item: { type: 'error', message: 'config warning' } }
+  const done = { type: 'turn.completed' }
+  const tool = {
+    type: 'item.completed',
+    item: { type: 'command_execution', aggregated_output: 'tool output' },
+  }
+  it.each([
+    {
+      name: 'complete',
+      lines: [{ type: 'thread.started', thread_id: 'temporary' }, start, tool, message, done],
+      code: 0,
+      error: null,
+    },
+    {
+      name: 'startup and closing warnings',
+      lines: [warning, start, message, warning, done],
+      code: 0,
+      error: null,
+    },
+    {
+      name: 'fatal error',
+      lines: [start, message, { type: 'error', message: 'failed' }, done],
+      code: 0,
+      error: 'cli_execution_failed',
+    },
+    {
+      name: 'completed plan',
+      lines: [
+        start,
+        { ...message, item: { ...message.item, phase: 'final_answer' } },
+        { type: 'item.completed', item: { type: 'todo_list', items: [] } },
+        done,
+      ],
+      code: 0,
+      error: null,
+    },
+    {
+      name: 'commentary only',
+      lines: [start, { ...message, item: { ...message.item, phase: 'commentary' } }, done],
+      code: 0,
+      error: 'invalid_output',
+    },
+    {
+      name: 'partial answer',
+      lines: [start, { ...message, item: { ...message.item, phase: 'partial_answer' } }, done],
+      code: 0,
+      error: 'invalid_output',
+    },
+    {
+      name: 'unknown phase',
+      lines: [start, { ...message, item: { ...message.item, phase: 'unknown' } }, done],
+      code: 0,
+      error: 'invalid_output',
+    },
+    {
+      name: 'unexpected MCP tool',
+      lines: [start, { type: 'item.started', item: { type: 'mcp_tool_call' } }, message, done],
+      code: 0,
+      error: 'cli_execution_failed',
+    },
+    { name: 'missing completion', lines: [start, message], code: 0, error: 'invalid_output' },
+    { name: 'tool only', lines: [start, tool, done], code: 0, error: 'invalid_output' },
+    {
+      name: 'draft followed by tool',
+      lines: [start, message, tool, done],
+      code: 0,
+      error: 'invalid_output',
+    },
+    {
+      name: 'malformed',
+      lines: [start, message, done, 'broken'],
+      code: 0,
+      error: 'invalid_output',
+    },
+    {
+      name: 'failed',
+      lines: [start, message, { type: 'turn.failed', error: { message: 'failed' } }],
+      code: 0,
+      error: 'cli_execution_failed',
+    },
+    { name: 'exit failure', lines: [start, message, done], code: 1, error: 'cli_execution_failed' },
+    {
+      name: 'oversized',
+      lines: [start, 'x'.repeat(512 * 1024 + 1), message, done],
+      code: 0,
+      error: 'output_too_large',
+    },
+  ])(
+    'uses ephemeral Codex stdin and validates $name before committing',
+    async ({ lines, code, error }) => {
+      const repoDir = makeTempDir('lt-codex-repo')
+      const snapshotDir = makeTempDir('lt-codex-snap')
+      const events: LocalTelemetryAnalysisEvent[] = []
+      const { spawnMock, getLatest } = makeFakeProcessFactory()
+      const resolveCli = vi.fn<(agent: string) => Promise<AnalysisExecutableResolution>>(
+        async () => ({
+          ok: true as const,
+          executablePath: '/verified/codex',
+        }),
+      )
+      const analyzer = new LocalTelemetryAnalyzer({
+        resolveAnalysisExecutable: resolveCli,
+        onEvent: (event) => events.push(event),
+        spawnProcess: spawnMock,
+        isProcessGroupAlive: () => false,
+        signalProcessGroup: () => true,
+      })
+      analyzer.start({
+        snapshotId: 'snapshot-1',
+        snapshotDir,
+        repoDir,
+        logsDir: repoDir,
+        capturedAt: new Date().toISOString(),
+        appVersion: '1',
+        platform: 'darwin',
+        arch: 'arm64',
+        sessionId: null,
+        category: null,
+        note: 'test incident',
+        screenshotFiles: ['01-window.png', '02-extra-1.png'],
+        sessionStateIncluded: true,
+        analysis: {
+          enabled: true,
+          repoDir,
+          agent: 'codex',
+          model: 'gpt-test',
+          effort: 'xhigh',
+          timeoutSec: 60,
+        },
+      })
+      await vi.waitFor(() => expect(getLatest()).toBeDefined())
+      expect(resolveCli).toHaveBeenCalledWith('codex')
+      const [command, args, options] = spawnMock.mock.calls[0]!
+      expect(command).toBe('/verified/codex')
+      expect(options.shell).toBe(false)
+      expect(options.cwd).toBe(realpathSync(repoDir))
+      expect(args).toEqual(
+        expect.arrayContaining([
+          'exec',
+          '--json',
+          '--ephemeral',
+          '--sandbox',
+          'read-only',
+          '--ignore-user-config',
+          '--ignore-rules',
+          'agents.enabled=false',
+          'approval_policy=never',
+          'web_search=disabled',
+          'gpt-test',
+          'model_reasoning_effort=xhigh',
+        ]),
+      )
+      expect(args.slice(-5)).toEqual([
+        '--image',
+        join(snapshotDir, '01-window.png'),
+        '--image',
+        join(snapshotDir, '02-extra-1.png'),
+        '-',
+      ])
+      expect(args).not.toContain('--add-dir')
+      expect(args).not.toContain('--settings')
+      expect(readdirSync(snapshotDir)).toEqual([])
+      const proc = getLatest()!
+      expect(proc.stdinText()).toContain('test incident')
+      expect(proc.stdinText()).not.toContain('read_file')
+      const bytes = Buffer.from(
+        lines.map((line) => (typeof line === 'string' ? line : JSON.stringify(line))).join('\n'),
+      )
+      const split = Math.max(1, bytes.indexOf('中文') + 1)
+      proc.stdout.write(bytes.subarray(0, split))
+      proc.stdout.end(bytes.subarray(split))
+      proc.stderr.end()
+      proc.emitter.emit('close', code, null)
+      await vi.waitFor(() => expect(events.at(-1)?.status).toBe(error ? 'failed' : 'completed'))
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+      expect(events.at(-1)?.conversationId).toBeUndefined()
+      expect(events.at(-1)?.errorCode ?? null).toBe(error)
+      expect(readdirSync(snapshotDir)).toEqual(error ? [] : ['analysis.md'])
+      const report = error ? '' : readFileSync(join(snapshotDir, 'analysis.md'), 'utf8')
+      expect(report.includes('中文诊断报告')).toBe(!error)
+      expect(report).not.toMatch(/tool output|temporary|agy -r/u)
+      analyzer.dispose()
+    },
+  )
+})
+
 describe('LocalTelemetryAnalyzer', () => {
   it('builds stream-json sandboxed read-only agy args and hardened allow/deny permissions & Git env', () => {
     const args = buildAgyAnalysisArgs(
@@ -259,6 +565,8 @@ describe('LocalTelemetryAnalyzer', () => {
 
   it('executes exact validated Windows .exe or .cmd without silently swapping to unverified siblings', () => {
     const baseInput = {
+      agent: 'agy' as const,
+      screenshotFiles: [],
       model: LOCAL_TELEMETRY_DEFAULT_MODEL,
       effort: null,
       timeoutSec: 600,
@@ -266,7 +574,7 @@ describe('LocalTelemetryAnalyzer', () => {
       logsDir: 'C:\\Users\\frank\\AppData\\Roaming\\Pact\\logs\\production',
     }
 
-    const exeWin = resolveAgySpawnSpec(
+    const exeWin = resolveAnalysisSpawnSpec(
       'C:\\Users\\frank\\AppData\\Local\\agy\\bin\\agy.exe',
       baseInput,
       {
@@ -280,7 +588,7 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(exeWin.spec.windowsVerbatimArguments).toBe(false)
 
     // Even when a sibling agy.exe exists next to a validated agy.cmd, MUST execute the validated agy.cmd.
-    const cmdWin = resolveAgySpawnSpec('C:\\Tools\\agy\\agy.cmd', baseInput, {
+    const cmdWin = resolveAnalysisSpawnSpec('C:\\Tools\\agy\\agy.cmd', baseInput, {
       platform: 'win32',
       env: { SystemRoot: 'C:\\Windows' },
       lstat: makeFakeWinStat(
@@ -298,7 +606,7 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(cmdWin.spec.args[3]).toContain('--output-format stream-json')
     expect(cmdWin.spec.args[3]).toContain('--sandbox')
 
-    const unsafeWin = resolveAgySpawnSpec('C:\\Tools\\bad&dir\\agy.cmd', baseInput, {
+    const unsafeWin = resolveAnalysisSpawnSpec('C:\\Tools\\bad&dir\\agy.cmd', baseInput, {
       platform: 'win32',
       env: { SystemRoot: 'C:\\Windows' },
       lstat: makeFakeWinStat(new Set(), new Set()),
@@ -420,7 +728,7 @@ describe('LocalTelemetryAnalyzer', () => {
 
     // 1. Disabled agy in Settings refuses to spawn any CLI process.
     const disabledAnalyzer = new LocalTelemetryAnalyzer({
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: false, reason: 'disabled', detail: 'Antigravity CLI is disabled.' }),
       onEvent: (event) => events.push(event),
       spawnProcess: spawnMock,
@@ -456,7 +764,7 @@ describe('LocalTelemetryAnalyzer', () => {
 
     // 2. Ready agy delivers prompt via stdin, queues FIFO second task, and decodes split 3-byte Chinese UTF-8 cleanly.
     const analyzer = new LocalTelemetryAnalyzer({
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       spawnProcess: spawnMock,
@@ -650,7 +958,7 @@ describe('LocalTelemetryAnalyzer', () => {
     const denyFailDir = makeTempDir('lt-deny-fail')
     const denyFailFactory = makeFakeProcessFactory(8799)
     const denyFailAnalyzer = new LocalTelemetryAnalyzer({
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => denyEvents.push(event),
       spawnProcess: denyFailFactory.spawnMock,
@@ -695,7 +1003,7 @@ describe('LocalTelemetryAnalyzer', () => {
     events.length = 0
     const exitZeroFactory = makeFakeProcessFactory(8805)
     const exitZeroAnalyzer = new LocalTelemetryAnalyzer({
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       spawnProcess: exitZeroFactory.spawnMock,
@@ -758,7 +1066,7 @@ describe('LocalTelemetryAnalyzer', () => {
       platform: 'darwin',
       killGraceMs: 500,
       timeoutGraceMs: 0,
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       onSettled: () => {
@@ -831,7 +1139,7 @@ describe('LocalTelemetryAnalyzer', () => {
       platform: 'darwin',
       killGraceMs: 30,
       timeoutGraceMs: 0,
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       spawnProcess: partialFactory.spawnMock,
@@ -867,7 +1175,7 @@ describe('LocalTelemetryAnalyzer', () => {
       platform: 'darwin',
       killGraceMs: 40,
       timeoutGraceMs: 0,
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: () => undefined,
       spawnProcess: earlyFactory.spawnMock,
@@ -895,7 +1203,7 @@ describe('LocalTelemetryAnalyzer', () => {
       env: { SystemRoot: 'C:\\Windows' },
       killGraceMs: 40,
       timeoutGraceMs: 0,
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: 'C:\\Tools\\agy\\agy.exe' }),
       onEvent: () => undefined,
       spawnProcess: winChildFactory.spawnMock,
@@ -1072,7 +1380,7 @@ describe('LocalTelemetryController & retention', () => {
     const events: LocalTelemetryAnalysisEvent[] = []
     let settleHook: (() => void) | undefined
     const analyzer = new LocalTelemetryAnalyzer({
-      resolveAgyExecutable: () =>
+      resolveAnalysisExecutable: () =>
         Promise.resolve({ ok: true, executablePath: '/usr/local/bin/agy' }),
       onEvent: (event) => events.push(event),
       onSettled: () => settleHook?.(),
@@ -1258,7 +1566,7 @@ describe('LocalTelemetryController & retention', () => {
       appVersion: '0.1.0',
       getSessionState: () =>
         Promise.resolve({ ok: false, error: { code: 'TIMEOUT', message: 'skip' } }),
-      resolveAgyExecutable: () => Promise.resolve({ ok: true, executablePath: mockAgyBin }),
+      resolveAnalysisExecutable: () => Promise.resolve({ ok: true, executablePath: mockAgyBin }),
       getTargetWindow: () => fakeWindow,
       sendToWindow: (_win, _channel, payload) => {
         latestPrompt = localTelemetryCapturePromptSchema.parse(payload)

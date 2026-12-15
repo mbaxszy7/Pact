@@ -6,6 +6,8 @@ import { delegationResumeFailureCodeSchema, USER_SKIPPED_QUEUED_REASON } from '.
 
 export const LOCAL_TELEMETRY_CONFIG_FILENAME = 'local-telemetry.json' as const
 export const LOCAL_TELEMETRY_DEFAULT_SHORTCUT = 'CommandOrControl+Shift+D' as const
+export const LOCAL_TELEMETRY_DEFAULT_CODEX_EFFORT = 'xhigh' as const
+export const LOCAL_TELEMETRY_DEFAULT_CODEX_MODEL = 'gpt-6.2-sol' as const
 export const LOCAL_TELEMETRY_DEFAULT_MODEL = 'gemini-4-neon-high' as const
 export const LOCAL_TELEMETRY_DEFAULT_MAX_REPORTS = 100
 export const LOCAL_TELEMETRY_DEFAULT_MAX_TOTAL_MB = 200
@@ -13,6 +15,7 @@ export const LOCAL_TELEMETRY_DEFAULT_MAX_TOTAL_MB = 200
 export const LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC = 600
 export const LOCAL_TELEMETRY_MAX_QUEUED_ANALYSES = 8
 export const LOCAL_TELEMETRY_MAX_ANALYSIS_ITEMS = 32
+export const LOCAL_TELEMETRY_MAX_REPORT_BYTES = 512 * 1024
 export const LOCAL_TELEMETRY_CONFIG_MAX_BYTES = 16_384
 export const LOCAL_TELEMETRY_MAX_EXTRA_IMAGES = 5
 export const LOCAL_TELEMETRY_MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -51,17 +54,34 @@ export const localTelemetryAnalysisEffortSchema = z.enum([
   'xhigh',
   'max',
 ])
-export type LocalTelemetryAnalysisEffort = z.infer<typeof localTelemetryAnalysisEffortSchema>
+const codexEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
+export type LocalTelemetryAnalysisEffort =
+  | z.infer<typeof localTelemetryAnalysisEffortSchema>
+  | z.infer<typeof codexEffortSchema>
+
+const analysisAgentSchema = z.enum(['agy', 'codex'])
+export type LocalTelemetryAnalysisAgent = z.infer<typeof analysisAgentSchema>
+const analysisModelSchema = z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/u)
+const agyOptions = z.strictObject({
+  model: analysisModelSchema.optional(),
+  effort: localTelemetryAnalysisEffortSchema.nullable().optional(),
+})
+const codexOptions = z.strictObject({
+  model: z
+    .string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/u)
+    .optional(),
+  effort: codexEffortSchema.nullable().optional(),
+})
 
 export const localTelemetryAnalysisConfigSchema = z.strictObject({
   enabled: z.boolean().default(false),
   repoDir: z.string().min(1).max(4096).optional(),
-  agent: z.literal('agy').default('agy'),
-  model: z
-    .string()
-    .regex(/^[A-Za-z0-9._:/-]{1,128}$/u)
-    .default(LOCAL_TELEMETRY_DEFAULT_MODEL),
-  effort: localTelemetryAnalysisEffortSchema.nullable().optional().default(null),
+  agent: analysisAgentSchema.default('agy'),
+  // Legacy flat options belong only to Antigravity, even after switching agents.
+  ...agyOptions.shape,
+  agy: agyOptions.optional(),
+  codex: codexOptions.optional(),
   timeoutSec: z.number().int().min(30).max(3600).default(LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC),
 })
 export type LocalTelemetryAnalysisConfig = z.infer<typeof localTelemetryAnalysisConfigSchema>
@@ -85,6 +105,7 @@ export const localTelemetryStatusSchema = z.strictObject({
   enabled: z.boolean(),
   analysisEnabled: z.boolean(),
   shortcut: z.string().min(1).max(64).optional(),
+  analysisAgent: analysisAgentSchema.optional(),
   analysisModel: z.string().min(1).max(128).optional(),
   analysisRepoDir: z.string().min(1).max(4096).optional(),
 })
@@ -100,6 +121,7 @@ export const localTelemetryCapturePromptSchema = z.strictObject({
   windowWidth: z.number().int().min(0).max(16384),
   windowHeight: z.number().int().min(0).max(16384),
   analysisEnabled: z.boolean(),
+  analysisAgent: analysisAgentSchema.optional(),
   analysisModel: z.string().min(1).max(128).optional(),
 })
 export type LocalTelemetryCapturePrompt = z.infer<typeof localTelemetryCapturePromptSchema>
@@ -300,6 +322,7 @@ export const localTelemetryStateSnapshotSchema = z.strictObject({
   analysisEnabled: z.boolean(),
   shortcut: z.string().min(1).max(64).optional(),
   outputDir: z.string().min(1).max(4096).optional(),
+  analysisAgent: analysisAgentSchema.optional(),
   analysisModel: z.string().min(1).max(128).optional(),
   analysisRepoDir: z.string().min(1).max(4096).optional(),
   activeCount: boundedCount,

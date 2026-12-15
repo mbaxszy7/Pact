@@ -257,6 +257,37 @@ Agents cannot invoke other CLIs directly or trigger routing with prose. During a
 - **Session context & per-role usage**: Pact records token/cache/context-window/duration facts on `agent_runs` and serves bounded single-flight session snapshots (`<= 33` roles). The Composer footer shows Lead's context usage gauge; clicking opens a popover with Lead context fill (`used / window · %`) above a stacked bar and per-role breakdown (`turns · total tokens · cache %`), omitting provider-absent window ceilings instead of fabricating estimates.
 - **Loop Circuit Breaker**: Utility monitors three loop signals per Session in a bounded LRU (`<= 64` sessions, evicting inactive sessions first; reset on user Send/Steer, cleared on archive/dispose; bounded argument serialization `<= 4,096 chars/field` / `<= 65,536 chars` total, repeat count saturating at 10,000, with compaction grace windows): `repeat_tool` (4 warn / 6 escalate), `repeat_error` (3 warn / 5 escalate), and `repeat_delegation_failure` (threshold 2). By default (`autoPauseEnabled: false`) it surfaces a non-blocking warning bar above the Composer with **Auto-pause**, **Steer**, **Ignore** and **Stop**; when **Auto-pause** is enabled, hitting the escalation threshold gracefully stops the Session into `paused_for_user` with **Continue** and **Dismiss** controls.
 
+### Local telemetry snapshot analysis
+
+Local telemetry is off by default. To enable it, place `local-telemetry.json` next to the active
+`pact.sqlite` database (`.pact-data/dev/` in a source checkout) and restart Pact. Set `repoDir` to
+the absolute path of a trusted Pact checkout. Choose a model and effort supported by each CLI.
+
+```json
+{
+  "enabled": true,
+  "analysis": {
+    "enabled": true,
+    "repoDir": "/absolute/path/to/Pact",
+    "agent": "codex",
+    "codex": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+    "agy": { "model": "gemini-4-neon-high", "effort": "high" }
+  }
+}
+```
+
+Set `analysis.agent` to `agy` for Antigravity (the default). Its nested options replace the legacy
+flat `analysis.model` and `analysis.effort` pair. Codex never inherits those fields. Its defaults are
+`gpt-6.2-sol` and `xhigh`. Invalid settings
+disable local telemetry. Without a valid absolute repository path, only capture is enabled.
+
+Saving a snapshot alone launches no analysis. Choosing analysis lets the selected CLI process
+screenshots, notes, diagnostic logs and source files through its provider and may incur charges.
+Pact checks that CLI's readiness and never switches providers on failure. Codex uses ephemeral
+read-only execution and can run sandboxed read commands. Antigravity uses its built-in file reader
+with terminal commands denied. The default report location is `dogfood-reports/<snapshot>/analysis.md`
+beside the database. Failed analysis leaves the snapshot available.
+
 ### Streaming, Stop and drafts
 
 Normalize native events; coalesce deltas into recoverable projections. Final text is authoritative. Multiple assistant items around a tool call form one ordered Pact answer rather than overwriting pre-tool text or repeating completed fragments. Native ending, complete-body storage and display publication are distinct; dependent actions cannot consume an unsealed source. Projection/storage failure preserves known ending and source without re-execution.

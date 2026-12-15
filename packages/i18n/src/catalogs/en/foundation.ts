@@ -103,18 +103,18 @@ export const enFoundationCatalog = {
   'local_telemetry.privacy_summary':
     'Local only · Links full logs on demand · Structured metadata excludes chat bodies & credentials (click × on any screenshot to omit it)',
   'local_telemetry.save_only': 'Save snapshot',
-  'local_telemetry.save_and_analyze': 'Save & analyze with Antigravity',
+  'local_telemetry.save_and_analyze': 'Save & analyze with {agent}',
   'local_telemetry.saving': 'Saving snapshot…',
   'local_telemetry.toast.saved': 'Snapshot saved ({count} screenshot(s)).',
   'local_telemetry.toast.analyzing':
-    'Snapshot saved. Antigravity is analyzing logs and repository in the background…',
+    'Snapshot saved. {agent} is analyzing logs and repository in the background…',
   'local_telemetry.toast.analyzing_hint':
     'Closing this notice keeps analysis running in the background. View progress anytime in Settings → Local telemetry.',
-  'local_telemetry.toast.queued': 'Snapshot saved and queued for background Antigravity analysis…',
+  'local_telemetry.toast.queued': 'Snapshot saved and queued for background {agent} analysis…',
   'local_telemetry.toast.close_keep_background': 'Close & keep analyzing',
   'local_telemetry.toast.analysis_busy':
     'Snapshot saved. Another background analysis is already running.',
-  'local_telemetry.toast.analysis_done': 'Antigravity analysis report is ready ({seconds}s).',
+  'local_telemetry.toast.analysis_done': '{agent} analysis report is ready ({seconds}s).',
   'local_telemetry.toast.analysis_failed':
     'Snapshot saved, but background analysis did not finish.',
   'local_telemetry.toast.analysis_timeout': 'Snapshot saved, but background analysis timed out.',
@@ -127,19 +127,18 @@ export const enFoundationCatalog = {
     'Snapshot exceeds the configured local storage limit (maxTotalMb). Remove an image or raise maxTotalMb.',
   'local_telemetry.analysis_error.repo_unavailable':
     'Configured analysis repository directory is unavailable or invalid.',
-  'local_telemetry.analysis_error.cli_disabled': 'Antigravity CLI is disabled in Settings.',
+  'local_telemetry.analysis_error.cli_disabled': '{agent} CLI is disabled in Settings.',
   'local_telemetry.analysis_error.cli_not_ready':
-    'Antigravity CLI is not ready in Settings. Verify its status and try again.',
-  'local_telemetry.analysis_error.cli_unavailable':
-    'Antigravity CLI readiness service is unavailable.',
+    '{agent} CLI is not ready in Settings. Verify its status and try again.',
+  'local_telemetry.analysis_error.cli_unavailable': '{agent} CLI readiness service is unavailable.',
   'local_telemetry.analysis_error.storage_budget_exceeded':
     'Analysis report would exceed the configured maxTotalMb storage budget. Base snapshot was kept.',
   'local_telemetry.analysis_error.output_too_large':
-    'Antigravity analysis output exceeded the 512 KiB report size limit.',
+    '{agent} analysis output exceeded the 512 KiB report size limit.',
   'local_telemetry.analysis_error.invalid_output':
-    'Antigravity CLI returned an unrecognized or incomplete response.',
-  'local_telemetry.analysis_error.spawn_failed': 'Could not start Antigravity CLI.',
-  'local_telemetry.analysis_error.cli_execution_failed': 'Antigravity CLI exited with an error.',
+    '{agent} CLI returned an unrecognized or incomplete response.',
+  'local_telemetry.analysis_error.spawn_failed': 'Could not start {agent} CLI.',
+  'local_telemetry.analysis_error.cli_execution_failed': '{agent} CLI exited with an error.',
   'local_telemetry.analysis_error.queue_full':
     'Background analysis queue is full (up to 8 queued). Base snapshot was kept.',
   'local_telemetry.analysis_error.write_failed': 'Could not write analysis files to disk.',

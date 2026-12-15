@@ -102,6 +102,7 @@ function applyAnalysisEventToState(
           enabled: true,
           analysisEnabled: fallbackStatus.analysisEnabled,
           ...(fallbackStatus.shortcut ? { shortcut: fallbackStatus.shortcut } : {}),
+          analysisAgent: fallbackStatus.analysisAgent,
           ...(fallbackStatus.analysisModel ? { analysisModel: fallbackStatus.analysisModel } : {}),
           ...(fallbackStatus.analysisRepoDir
             ? { analysisRepoDir: fallbackStatus.analysisRepoDir }

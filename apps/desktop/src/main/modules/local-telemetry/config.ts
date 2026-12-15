@@ -5,9 +5,12 @@ import { isAbsolute, join, resolve } from 'node:path'
 import {
   LOCAL_TELEMETRY_CONFIG_FILENAME,
   LOCAL_TELEMETRY_CONFIG_MAX_BYTES,
+  LOCAL_TELEMETRY_DEFAULT_CODEX_EFFORT,
+  LOCAL_TELEMETRY_DEFAULT_CODEX_MODEL,
   LOCAL_TELEMETRY_DEFAULT_MODEL,
   LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC,
   localTelemetryConfigSchema,
+  type LocalTelemetryAnalysisAgent,
   type LocalTelemetryAnalysisEffort,
   type LocalTelemetryStatus,
 } from '@pact/contracts'
@@ -15,7 +18,7 @@ import {
 export interface ResolvedLocalTelemetryAnalysisConfig {
   readonly enabled: boolean
   readonly repoDir?: string | undefined
-  readonly agent: 'agy'
+  readonly agent: LocalTelemetryAnalysisAgent
   readonly model: string
   readonly effort: LocalTelemetryAnalysisEffort | null
   readonly timeoutSec: number
@@ -116,6 +119,8 @@ export function loadLocalTelemetryConfig(
   const outputDir = resolve(rawOutputDir)
 
   const rawAnalysis = parsed.data.analysis
+  const agent = rawAnalysis?.agent ?? 'agy'
+  const options = agent === 'codex' ? rawAnalysis?.codex : (rawAnalysis?.agy ?? rawAnalysis)
   const normalizedRepoDir =
     rawAnalysis?.enabled && rawAnalysis.repoDir && isAbsolute(rawAnalysis.repoDir)
       ? resolve(rawAnalysis.repoDir)
@@ -131,9 +136,11 @@ export function loadLocalTelemetryConfig(
     analysis: {
       enabled: analysisEnabled,
       ...(normalizedRepoDir ? { repoDir: normalizedRepoDir } : {}),
-      agent: rawAnalysis?.agent ?? 'agy',
-      model: rawAnalysis?.model ?? LOCAL_TELEMETRY_DEFAULT_MODEL,
-      effort: rawAnalysis?.effort ?? null,
+      agent,
+      model:
+        options?.model ??
+        (agent === 'codex' ? LOCAL_TELEMETRY_DEFAULT_CODEX_MODEL : LOCAL_TELEMETRY_DEFAULT_MODEL),
+      effort: options?.effort ?? (agent === 'codex' ? LOCAL_TELEMETRY_DEFAULT_CODEX_EFFORT : null),
       timeoutSec: rawAnalysis?.timeoutSec ?? LOCAL_TELEMETRY_DEFAULT_TIMEOUT_SEC,
     },
   }
@@ -154,6 +161,7 @@ export function toLocalTelemetryStatus(
     shortcut: config.shortcut,
     ...(config.analysis.enabled
       ? {
+          analysisAgent: config.analysis.agent,
           analysisModel: config.analysis.model,
           analysisRepoDir: config.analysis.repoDir,
         }
