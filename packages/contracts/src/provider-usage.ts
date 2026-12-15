@@ -48,6 +48,17 @@ export const providerUsagePoolSchema = z.strictObject({
 })
 export type ProviderUsagePool = z.infer<typeof providerUsagePoolSchema>
 
+export const providerUsageExtraUsageSchema = z.strictObject({
+  enabled: z.boolean(),
+  usedMinor: z.number().int().nonnegative().max(1_000_000_000_000).nullable(),
+  limitMinor: z.number().int().positive().max(1_000_000_000_000).nullable(),
+  usedPercent: z.number().min(0).max(100).nullable(),
+  currency: z.string().regex(/^[A-Z]{3}$/u),
+  decimalPlaces: z.number().int().min(0).max(4),
+  limitReached: z.boolean().optional(),
+})
+export type ProviderUsageExtraUsage = z.infer<typeof providerUsageExtraUsageSchema>
+
 export const providerUsageSnapshotSchema = z
   .strictObject({
     provider: providerUsageProviderSchema,
@@ -56,6 +67,7 @@ export const providerUsageSnapshotSchema = z
     fiveHour: providerUsageWindowSchema.nullable(),
     sevenDay: providerUsageWindowSchema.nullable(),
     pools: z.array(providerUsagePoolSchema).min(1).max(MAX_PROVIDER_USAGE_POOLS).optional(),
+    extraUsage: providerUsageExtraUsageSchema.optional(),
     checkedAt: z.iso.datetime().nullable(),
     cooldownUntil: z.iso.datetime().nullable(),
     identityConfirmed: z.boolean(),

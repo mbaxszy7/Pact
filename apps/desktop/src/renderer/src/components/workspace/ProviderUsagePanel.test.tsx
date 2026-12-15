@@ -1,19 +1,32 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   DesktopBridge,
+  LocaleSnapshot,
   Project,
+  ProviderUsageExtraUsage,
   ProviderUsageProvider,
   ProviderUsageSnapshot,
   RemoteActiveHostContext,
   RpcResult,
+  SupportedUiLocale,
 } from '@pact/contracts'
 
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { ProjectNavigation } from './ProjectNavigation'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
 import { isUsageSnapshotStale, useProviderUsage } from './useProviderUsage'
@@ -113,6 +126,350 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+const usageTestNow = Date.parse('2026-12-15T12:00:00.000Z')
+const uncappedExtraUsage: ProviderUsageExtraUsage = {
+  enabled: true,
+  usedMinor: 5310,
+  limitMinor: null,
+  usedPercent: null,
+  currency: 'USD',
+  decimalPlaces: 2,
+}
+
+function setupClaudeUsageBridge(
+  claude: Partial<ProviderUsageSnapshot>,
+  refreshImpl?: Parameters<typeof setupUsageBridge>[1],
+) {
+  vi.useFakeTimers()
+  vi.setSystemTime(usageTestNow)
+  return setupUsageBridge(
+    {
+      claude: makeSnapshot('claude', {
+        status: 'partial',
+        checkedAt: new Date(usageTestNow).toISOString(),
+        identityConfirmed: true,
+        extraUsage: uncappedExtraUsage,
+        ...claude,
+      }),
+      codex: makeSnapshot('codex', { status: 'not_applicable' }),
+      agy: makeSnapshot('agy', { status: 'not_applicable' }),
+    },
+    refreshImpl,
+  )
+}
+
+function stubUsageLocale(locale: SupportedUiLocale): void {
+  const snapshot: LocaleSnapshot = {
+    requested: { preference: locale, revision: 1 },
+    effective: { locale, systemLocale: 'en', direction: 'ltr', revision: 1 },
+  }
+  const bridge: Pick<
+    DesktopBridge,
+    'getLocaleSettings' | 'updateLocaleSettings' | 'onLocaleChanged'
+  > = {
+    getLocaleSettings: async () => ({ ok: true, value: snapshot }),
+    updateLocaleSettings: async () => ({ ok: true, value: snapshot }),
+    onLocaleChanged: () => () => undefined,
+  }
+  vi.stubGlobal('pact', { ...window.pact, ...bridge })
+}
+
+function claudeUsageSection(dialog: HTMLElement): HTMLElement {
+  const section = dialog.querySelector<HTMLElement>('[data-provider-usage="claude"]')
+  if (!section) throw new Error('Missing Claude Code usage section')
+  return section
+}
+
+describe.each([
+  {
+    locale: 'en',
+    triggerLabel: 'Usage',
+    poolLabels: ['All models', 'Fable', 'Model', 'Model 2'],
+    extraLabel: 'Extra usage',
+    uncappedText: '$53.10 used',
+    cappedText: '$53.10 / $100.00',
+    unknownUsedText: '— / $100.00',
+    cappedRemaining: '47% left',
+    warningRemaining: '20% left',
+    limitReached: 'Limit reached',
+    limitReachedAccessible: 'Claude Code extra usage: limit reached',
+  },
+  {
+    locale: 'zh-Hans',
+    triggerLabel: '用量',
+    poolLabels: ['全部模型', 'Fable', '模型', '模型 2'],
+    extraLabel: '额外用量',
+    uncappedText: '已用 US$53.10',
+    cappedText: 'US$53.10 / US$100.00',
+    unknownUsedText: '— / US$100.00',
+    cappedRemaining: '剩余 47%',
+    warningRemaining: '剩余 20%',
+    limitReached: '已达上限',
+    limitReachedAccessible: 'Claude Code 额外用量：已达上限',
+  },
+] as const)('Claude usage popovers in $locale', (copy) => {
+  async function visitPopovers(assertView: (section: HTMLElement, trigger: HTMLElement) => void) {
+    const originalLang = document.documentElement.lang
+    const originalDir = document.documentElement.dir
+    stubUsageLocale(copy.locale)
+    const view = render(
+      <LocaleProvider>
+        <ProviderUsagePanel visible />
+      </LocaleProvider>,
+    )
+    try {
+      await act(() => Promise.resolve())
+      const trigger = screen.getByRole('button', { name: copy.triggerLabel })
+
+      fireEvent.mouseEnter(trigger)
+      act(() => {
+        vi.advanceTimersByTime(75)
+      })
+      const compact = screen.getByRole('dialog', { name: copy.triggerLabel })
+      expect(compact.getAttribute('data-provider-usage-popover')).toBe('compact')
+      assertView(claudeUsageSection(compact), trigger)
+
+      fireEvent.click(trigger)
+      const detailed = screen.getByRole('dialog', { name: copy.triggerLabel })
+      expect(detailed.getAttribute('data-provider-usage-popover')).toBe('detailed')
+      assertView(claudeUsageSection(detailed), trigger)
+    } finally {
+      view.unmount()
+      document.documentElement.lang = originalLang
+      document.documentElement.dir = originalDir
+    }
+  }
+
+  it('shows localized Claude pools and uncapped spend without an extra bar or a badge dot', async () => {
+    const window = { usedPercent: 37, resetsAt: '2026-12-21T12:00:00.000Z' }
+    setupClaudeUsageBridge({
+      sevenDay: window,
+      pools: [
+        {
+          id: 'all-models',
+          label: 'All models',
+          category: 'primary',
+          fiveHour: null,
+          sevenDay: window,
+        },
+        { id: 'fable', label: 'Fable', category: 'model', fiveHour: null, sevenDay: window },
+        { id: 'model', label: 'Model', category: 'model', fiveHour: null, sevenDay: window },
+        { id: 'model-2', label: 'Model 2', category: 'model', fiveHour: null, sevenDay: window },
+      ],
+    })
+
+    await visitPopovers((section, trigger) => {
+      for (const label of copy.poolLabels) expect(within(section).getByText(label)).toBeTruthy()
+      expect(within(section).getByText(copy.extraLabel)).toBeTruthy()
+      expect(within(section).getByText(copy.uncappedText)).toBeTruthy()
+      expect(section.querySelectorAll('div[aria-hidden="true"]')).toHaveLength(4)
+      expect(trigger.querySelector('.bg-status-warning, .bg-status-danger')).toBeNull()
+    })
+  })
+
+  it('shows only an Extra Usage section when no quota windows exist', async () => {
+    setupClaudeUsageBridge({})
+
+    await visitPopovers((section, trigger) => {
+      expect(within(section).getByText(copy.uncappedText)).toBeTruthy()
+      expect(section.children).toHaveLength(2) // Provider header and spend, with no empty quota wrapper.
+      expect(section.querySelector('div[aria-hidden="true"]')).toBeNull()
+      expect(trigger.querySelector('.bg-status-warning, .bg-status-danger')).toBeNull()
+    })
+  })
+
+  it.each([
+    {
+      usedMinor: 5310,
+      usedPercent: 53,
+      summary: copy.cappedText,
+      remaining: copy.cappedRemaining,
+      dot: undefined,
+    },
+    {
+      usedMinor: null,
+      usedPercent: 80,
+      summary: copy.unknownUsedText,
+      remaining: copy.warningRemaining,
+      dot: 'warning',
+    },
+  ])(
+    'shows a capped balance with $usedMinor minor units used and a remaining bar',
+    async ({ usedMinor, usedPercent, summary, remaining, dot }) => {
+      setupClaudeUsageBridge({
+        extraUsage: { ...uncappedExtraUsage, usedMinor, limitMinor: 10_000, usedPercent },
+      })
+
+      await visitPopovers((section, trigger) => {
+        expect(within(section).getByText(copy.extraLabel)).toBeTruthy()
+        expect(within(section).getByText(summary)).toBeTruthy()
+        expect(within(section).getByText(remaining).classList.contains('sr-only')).toBe(false)
+        const bars = section.querySelectorAll<HTMLElement>('div[aria-hidden="true"] > div')
+        expect(bars).toHaveLength(1)
+        expect(bars[0]?.style.width).toBe(`${100 - usedPercent}%`)
+        expect(trigger.querySelector('.bg-status-warning') !== null).toBe(dot === 'warning')
+        expect(trigger.querySelector('.bg-status-danger')).toBeNull()
+      })
+    },
+  )
+
+  it.each([null, 10_000])(
+    'announces a reached limit with cap %s and omits the remaining bar',
+    async (limitMinor) => {
+      setupClaudeUsageBridge({
+        extraUsage: {
+          ...uncappedExtraUsage,
+          usedMinor: null,
+          limitMinor,
+          usedPercent: limitMinor === null ? null : 100,
+          limitReached: true,
+        },
+      })
+
+      await visitPopovers((section, trigger) => {
+        expect(within(section).getByText(copy.extraLabel)).toBeTruthy()
+        expect(within(section).getByText(copy.limitReached).classList.contains('sr-only')).toBe(
+          false,
+        )
+        expect(
+          within(section).getByText(copy.limitReachedAccessible).classList.contains('sr-only'),
+        ).toBe(true)
+        expect(section.querySelector('div[aria-hidden="true"]')).toBeNull()
+        expect(trigger.querySelector('.bg-status-danger')).not.toBeNull()
+      })
+    },
+  )
+})
+
+describe('Claude usage refresh and staleness', () => {
+  it.each([
+    [79, undefined],
+    [80, 'warning'],
+    [94, 'warning'],
+    [95, 'danger'],
+  ] as const)(
+    'sets the trigger tone for capped Extra Usage at %i%% used',
+    async (usedPercent, dot) => {
+      setupClaudeUsageBridge({
+        extraUsage: {
+          ...uncappedExtraUsage,
+          usedMinor: usedPercent * 100,
+          limitMinor: 10_000,
+          usedPercent,
+        },
+      })
+      render(<ProviderUsagePanel visible />)
+      await act(() => Promise.resolve())
+
+      const trigger = screen.getByRole('button', { name: 'Usage' })
+      expect(trigger.querySelector('.bg-status-warning') !== null).toBe(dot === 'warning')
+      expect(trigger.querySelector('.bg-status-danger') !== null).toBe(dot === 'danger')
+    },
+  )
+
+  it.each([
+    { status: 'partial', ageMs: 301_000 },
+    { status: 'stale', ageMs: 0 },
+  ] as const)(
+    'keeps a $status snapshot aged $ageMs ms visibly stale during refresh',
+    async ({ status, ageMs }) => {
+      const reply = Promise.withResolvers<RpcResult<ProviderUsageSnapshot>>()
+      const { current, refreshProviderUsage } = setupClaudeUsageBridge(
+        {
+          status,
+          checkedAt: new Date(usageTestNow - ageMs).toISOString(),
+          extraUsage: { ...uncappedExtraUsage, limitReached: true },
+        },
+        () => reply.promise,
+      )
+      render(<ProviderUsagePanel visible />)
+      await act(() => Promise.resolve())
+
+      const trigger = screen.getByRole('button', { name: 'Usage' })
+      expect(trigger.querySelector('.bg-status-danger')).toBeNull()
+      fireEvent.click(trigger)
+
+      expect(refreshProviderUsage).toHaveBeenCalledExactlyOnceWith({
+        provider: 'claude',
+        requestId: expect.any(String),
+      })
+      const section = claudeUsageSection(screen.getByRole('dialog', { name: 'Usage' }))
+      expect(within(section).getByText('Outdated')).toBeTruthy()
+      expect(within(section).getByText('Limit reached')).toBeTruthy()
+      expect(trigger.querySelector('.bg-status-danger')).toBeNull()
+
+      await act(async () => {
+        reply.resolve({ ok: true, value: { ...current.claude, status: 'stale', revision: 2 } })
+        await Promise.resolve()
+      })
+      expect(within(section).getByText('Outdated')).toBeTruthy()
+      expect(trigger.querySelector('.bg-status-danger')).toBeNull()
+    },
+  )
+
+  it.each(['failure result', 'rejection'] as const)(
+    'retains confirmed Extra Usage in flight and clears it on %s',
+    async (failure) => {
+      const reply = Promise.withResolvers<RpcResult<ProviderUsageSnapshot>>()
+      const { current } = setupClaudeUsageBridge({ status: 'stale' }, () => reply.promise)
+      const { result } = renderHook(() => useProviderUsage(true))
+      await act(() => Promise.resolve())
+      expect(result.current.snapshots.claude).toStrictEqual(current.claude)
+
+      act(() => result.current.refresh('claude'))
+      expect(result.current.refreshing.claude).toBe(true)
+      expect(result.current.snapshots.claude).toMatchObject({
+        status: 'stale',
+        extraUsage: uncappedExtraUsage,
+      })
+
+      await act(async () => {
+        if (failure === 'rejection') reply.reject(new Error('Bridge rejected refresh'))
+        else
+          reply.resolve({
+            ok: false,
+            error: { code: 'RUNTIME_UNAVAILABLE', message: 'Refresh failed' },
+          })
+        await Promise.resolve()
+      })
+      expect(result.current.refreshing.claude).toBe(false)
+      expect(result.current.snapshots.claude).toMatchObject({
+        status: 'unavailable',
+        identityConfirmed: false,
+      })
+      expect(result.current.snapshots.claude).not.toHaveProperty('extraUsage')
+    },
+  )
+
+  it('wakes before the periodic clock tick when only a model pool reset expires', async () => {
+    const resetMs = usageTestNow + 4_000
+    setupClaudeUsageBridge({
+      fiveHour: { usedPercent: 30, resetsAt: new Date(usageTestNow + 3600_000).toISOString() },
+      pools: [
+        {
+          id: 'fable',
+          label: 'Fable',
+          fiveHour: null,
+          sevenDay: { usedPercent: 95, resetsAt: new Date(resetMs).toISOString() },
+        },
+      ],
+    })
+    const { result } = renderHook(() => useProviderUsage(true))
+    await act(() => Promise.resolve())
+    expect(result.current.snapshots.claude.status).toBe('partial')
+    act(() => {
+      vi.advanceTimersByTime(3_999)
+    })
+    expect(isUsageSnapshotStale(result.current.snapshots.claude, result.current.nowMs)).toBe(false)
+
+    act(() => {
+      vi.advanceTimersByTime(101)
+    })
+    expect(result.current.nowMs).toBeGreaterThanOrEqual(resetMs)
+    expect(isUsageSnapshotStale(result.current.snapshots.claude, result.current.nowMs)).toBe(true)
+  })
 })
 
 describe('ProviderUsagePanel & useProviderUsage', () => {

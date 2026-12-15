@@ -175,6 +175,36 @@ export function hasCompactedPreStartBatchesUnrepresentableInRemoteV1(value: unkn
 
 export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unknown): unknown {
   if (!value || typeof value !== 'object') return value
+  if (
+    (method === 'provider-usage.get.request' || method === 'provider-usage.refresh.request') &&
+    'extraUsage' in value &&
+    Reflect.get(value, 'extraUsage') !== undefined
+  ) {
+    const { extraUsage: _extraUsage, ...snapshot } = value as Record<string, unknown>
+    const pools = snapshot['pools']
+    const hasWindow =
+      snapshot['fiveHour'] != null ||
+      snapshot['sevenDay'] != null ||
+      (Array.isArray(pools) &&
+        pools.some(
+          (pool: unknown) =>
+            pool !== null &&
+            typeof pool === 'object' &&
+            (Reflect.get(pool, 'fiveHour') != null || Reflect.get(pool, 'sevenDay') != null),
+        ))
+    const status = snapshot['status']
+    if (!hasWindow && (status === 'ready' || status === 'partial' || status === 'stale')) {
+      const { pools: _pools, ...withoutPools } = snapshot
+      return {
+        ...withoutPools,
+        status: 'not_applicable',
+        fiveHour: null,
+        sevenDay: null,
+        message: 'No plan limits',
+      }
+    }
+    return snapshot
+  }
   if (method === 'conversation.get.request') {
     if (Reflect.get(value, 'scope') !== 'messages') return value
     const rawHeader: unknown = Reflect.get(value, 'header')

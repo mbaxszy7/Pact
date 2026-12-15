@@ -3,6 +3,8 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 're
 import { createPortal } from 'react-dom'
 
 import type {
+  ProviderUsageExtraUsage,
+  ProviderUsagePool,
   ProviderUsageProvider,
   ProviderUsageSnapshot,
   ProviderUsageStatus,
@@ -11,7 +13,7 @@ import type {
   SupportedUiLocale,
 } from '@pact/contracts'
 
-import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
+import { getCachedDateTimeFormat, getCachedNumberFormat, type I18nRuntime } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { isUsageSnapshotStale, useProviderUsage } from './useProviderUsage'
@@ -23,6 +25,7 @@ const PROVIDERS: readonly { id: ProviderUsageProvider; label: string }[] = [
 ]
 
 type PopoverMode = 'closed' | 'compact' | 'detailed'
+type PopoverAnchorStyle = React.CSSProperties & { '--usage-popover-max-height': string }
 
 const HOVER_OPEN_DELAY_MS = 70
 const HOVER_CLOSE_DELAY_MS = 140
@@ -44,9 +47,9 @@ function snapshotWindows(snapshot: ProviderUsageSnapshot): Array<ProviderUsageWi
   return [snapshot.fiveHour, snapshot.sevenDay]
 }
 
-function shouldShowWindows(snapshot: ProviderUsageSnapshot, status: ProviderUsageStatus): boolean {
+function shouldShowUsage(snapshot: ProviderUsageSnapshot, status: ProviderUsageStatus): boolean {
   return (
-    snapshotWindows(snapshot).some((window) => hasUsageWindow(window)) &&
+    (snapshot.extraUsage?.enabled || snapshotWindows(snapshot).some(hasUsageWindow)) &&
     status !== 'unauthenticated' &&
     status !== 'not_applicable' &&
     status !== 'unsupported' &&
@@ -55,11 +58,18 @@ function shouldShowWindows(snapshot: ProviderUsageSnapshot, status: ProviderUsag
   )
 }
 
-function isSilentLoading(snapshot: ProviderUsageSnapshot, status: ProviderUsageStatus): boolean {
-  return (
-    !shouldShowWindows(snapshot, status) &&
-    (status === 'loading' || status === 'idle' || status === 'busy' || status === 'cancelling')
-  )
+function localizePoolLabel(pool: ProviderUsagePool, t: I18nRuntime['t']): string {
+  if (pool.id === 'all-models') return t('usage.pool.all_models')
+  if (pool.category === 'model') {
+    if (pool.id === 'model') return t('usage.pool.model')
+    const number = /^model-(\d+)$/u.exec(pool.id)?.[1]
+    if (number) return t('usage.pool.model_numbered', { number: Number(number) })
+  }
+  return pool.label
+}
+
+function isUsagePending(status: ProviderUsageStatus): boolean {
+  return status === 'loading' || status === 'busy' || status === 'cancelling'
 }
 
 function formatResetTime(
@@ -178,7 +188,14 @@ function badgeDotTone(
   for (const { id } of PROVIDERS) {
     const snapshot = snapshots[id]
     const status = effectiveStatus(snapshot, nowMs)
-    if (status === 'stale' || !shouldShowWindows(snapshot, status)) continue
+    if (status === 'stale' || !shouldShowUsage(snapshot, status)) continue
+    const extra = snapshot.extraUsage
+    if (extra?.enabled) {
+      if (extra.limitReached) return 'danger'
+      if (extra.limitMinor !== null && extra.usedPercent !== null) {
+        lowestRemaining = Math.min(lowestRemaining, toRemainingPercent(extra.usedPercent))
+      }
+    }
     for (const window of snapshotWindows(snapshot)) {
       if (hasUsageWindow(window)) {
         lowestRemaining = Math.min(lowestRemaining, toRemainingPercent(window.usedPercent))
@@ -188,6 +205,24 @@ function badgeDotTone(
   if (lowestRemaining <= 5) return 'danger'
   if (lowestRemaining <= 20) return 'warning'
   return undefined
+}
+
+function UsageRemainingBar({
+  remainingPercent,
+  stale,
+}: {
+  remainingPercent: number
+  stale: boolean
+}): React.JSX.Element {
+  const fillWidth = remainingPercent > 0 ? Math.max(4, Math.min(100, remainingPercent)) : 0
+  return (
+    <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-pill bg-border/85">
+      <div
+        className={`h-full rounded-pill transition-[width] duration-300 ease-out motion-reduce:transition-none ${barFillClass(remainingPercent, stale)}`}
+        style={{ width: `${fillWidth}%` }}
+      />
+    </div>
+  )
 }
 
 function UsageWindowBar({
@@ -207,7 +242,6 @@ function UsageWindowBar({
 }): React.JSX.Element {
   const { locale, t } = useI18n()
   const remainingPercent = toRemainingPercent(window.usedPercent)
-  const fillWidth = remainingPercent > 0 ? Math.max(4, Math.min(100, remainingPercent)) : 0
 
   return (
     <div className="space-y-0.5">
@@ -218,12 +252,7 @@ function UsageWindowBar({
         >
           {windowLabel}
         </span>
-        <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-pill bg-border/85">
-          <div
-            className={`h-full rounded-pill transition-[width] duration-300 ease-out motion-reduce:transition-none ${barFillClass(remainingPercent, stale)}`}
-            style={{ width: `${fillWidth}%` }}
-          />
-        </div>
+        <UsageRemainingBar remainingPercent={remainingPercent} stale={stale} />
         <span
           aria-hidden="true"
           className={`whitespace-nowrap text-right text-caption font-medium leading-none tabular-nums ${valueTextClass(remainingPercent, stale)}`}
@@ -243,6 +272,97 @@ function UsageWindowBar({
           {formatResetTime(window.resetsAt, nowMs, locale, t)}
         </p>
       ) : null}
+    </div>
+  )
+}
+
+function formatExtraUsageMoney(
+  minor: number,
+  { currency, decimalPlaces }: ProviderUsageExtraUsage,
+  locale: SupportedUiLocale,
+): string {
+  const amount = minor / 10 ** decimalPlaces
+  try {
+    return getCachedNumberFormat(locale, {
+      style: 'currency',
+      currency,
+      minimumFractionDigits: decimalPlaces,
+      maximumFractionDigits: decimalPlaces,
+    }).format(amount)
+  } catch {
+    return `${currency} ${amount.toFixed(decimalPlaces)}`
+  }
+}
+
+function ExtraUsageBlock({
+  providerLabel,
+  extra,
+  stale,
+  className,
+}: {
+  providerLabel: string
+  extra: ProviderUsageExtraUsage
+  stale: boolean
+  className: string
+}): React.JSX.Element {
+  const { locale, t } = useI18n()
+  const used =
+    extra.usedMinor === null ? null : formatExtraUsageMoney(extra.usedMinor, extra, locale)
+  const limit =
+    extra.limitMinor === null ? null : formatExtraUsageMoney(extra.limitMinor, extra, locale)
+  const percent =
+    extra.limitReached || extra.usedPercent === null ? null : toRemainingPercent(extra.usedPercent)
+  const capped = limit !== null && percent !== null
+  const summary =
+    limit !== null
+      ? t('usage.extra.used_of_limit', { used: used ?? '—', limit })
+      : used !== null
+        ? t('usage.extra.used', { used })
+        : percent !== null
+          ? t('usage.percent_left', { percent })
+          : null
+  const screenReaderSummary = extra.limitReached
+    ? t('usage.extra.sr_limit_reached', { provider: providerLabel })
+    : capped
+      ? t('usage.extra.sr_limited', { provider: providerLabel, used: used ?? '—', limit, percent })
+      : limit === null && used !== null
+        ? t('usage.extra.sr_used', { provider: providerLabel, used })
+        : null
+
+  return (
+    <div className={`space-y-1 ${className}`}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-caption leading-snug">
+        <span aria-hidden={screenReaderSummary !== null} className="text-tertiary">
+          {t('usage.extra.label')}
+        </span>
+        <div className="ml-auto flex flex-wrap items-baseline justify-end gap-x-1.5 text-right">
+          {summary ? (
+            <span
+              aria-hidden={!extra.limitReached && screenReaderSummary !== null}
+              className={`font-medium tabular-nums ${stale ? 'text-tertiary' : 'text-secondary'}`}
+            >
+              {summary}
+            </span>
+          ) : null}
+          {extra.limitReached ? (
+            <span aria-hidden="true" className="text-status-danger-foreground">
+              {t('usage.extra.limit_reached')}
+            </span>
+          ) : null}
+        </div>
+      </div>
+      {capped ? (
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
+          <UsageRemainingBar remainingPercent={percent} stale={stale} />
+          <span
+            aria-hidden="true"
+            className={`whitespace-nowrap text-right text-caption font-medium leading-none tabular-nums ${valueTextClass(percent, stale)}`}
+          >
+            {t('usage.percent_left', { percent })}
+          </span>
+        </div>
+      ) : null}
+      {screenReaderSummary ? <span className="sr-only">{screenReaderSummary}</span> : null}
     </div>
   )
 }
@@ -267,16 +387,17 @@ function ProviderUsageSection({
   const { t } = useI18n()
   const status = effectiveStatus(snapshot, nowMs)
   const stale = status === 'stale'
-  const showWindows = shouldShowWindows(snapshot, status)
-  const silentLoading = hostOnline && isSilentLoading(snapshot, status)
+  const showUsage = shouldShowUsage(snapshot, status)
+  const hasQuotaWindows = snapshotWindows(snapshot).some(hasUsageWindow)
+  const showWindows = showUsage && (hasQuotaWindows || snapshot.pools?.length || snapshot.message)
+  const pending = isUsagePending(snapshot.status)
+  const silentLoading = hostOnline && (pending || status === 'idle')
 
   const cooldownMs = snapshot.cooldownUntil ? Date.parse(snapshot.cooldownUntil) : 0
   const remainingCooldownSeconds =
     Number.isFinite(cooldownMs) && cooldownMs > nowMs ? Math.ceil((cooldownMs - nowMs) / 1000) : 0
 
-  const spinning =
-    hostOnline &&
-    (isRefreshing || status === 'loading' || status === 'busy' || status === 'cancelling')
+  const spinning = hostOnline && (isRefreshing || pending)
   const refreshBlocked =
     !hostOnline || spinning || status === 'close_unconfirmed' || remainingCooldownSeconds > 0
 
@@ -310,33 +431,36 @@ function ProviderUsageSection({
       </div>
 
       {showWindows ? (
-        snapshot.pools && snapshot.pools.length > 1 ? (
+        snapshot.pools?.length ? (
           <div className={detailed ? 'mt-1.5 space-y-2' : 'mt-1 space-y-1.5'}>
-            {snapshot.pools.map((pool) => (
-              <div key={pool.id} className="space-y-1">
-                <p className="truncate text-caption leading-snug text-tertiary">{pool.label}</p>
-                {hasUsageWindow(pool.fiveHour) ? (
-                  <UsageWindowBar
-                    providerLabel={`${label} ${pool.label}`}
-                    windowLabel="5h"
-                    window={pool.fiveHour}
-                    stale={stale}
-                    showResetTime={detailed}
-                    nowMs={nowMs}
-                  />
-                ) : null}
-                {hasUsageWindow(pool.sevenDay) ? (
-                  <UsageWindowBar
-                    providerLabel={`${label} ${pool.label}`}
-                    windowLabel="7d"
-                    window={pool.sevenDay}
-                    stale={stale}
-                    showResetTime={detailed}
-                    nowMs={nowMs}
-                  />
-                ) : null}
-              </div>
-            ))}
+            {snapshot.pools.map((pool) => {
+              const poolLabel = localizePoolLabel(pool, t)
+              return (
+                <div key={pool.id} className="space-y-1">
+                  <p className="truncate text-caption leading-snug text-tertiary">{poolLabel}</p>
+                  {hasUsageWindow(pool.fiveHour) ? (
+                    <UsageWindowBar
+                      providerLabel={`${label} ${poolLabel}`}
+                      windowLabel="5h"
+                      window={pool.fiveHour}
+                      stale={stale}
+                      showResetTime={detailed}
+                      nowMs={nowMs}
+                    />
+                  ) : null}
+                  {hasUsageWindow(pool.sevenDay) ? (
+                    <UsageWindowBar
+                      providerLabel={`${label} ${poolLabel}`}
+                      windowLabel="7d"
+                      window={pool.sevenDay}
+                      stale={stale}
+                      showResetTime={detailed}
+                      nowMs={nowMs}
+                    />
+                  ) : null}
+                </div>
+              )
+            })}
           </div>
         ) : (
           <div className={detailed ? 'mt-1.5 space-y-1.5' : 'mt-1 space-y-1'}>
@@ -365,7 +489,7 @@ function ProviderUsageSection({
             ) : null}
           </div>
         )
-      ) : silentLoading ? (
+      ) : showUsage ? null : silentLoading ? (
         <output
           className="mt-1.5 block"
           aria-busy="true"
@@ -381,6 +505,14 @@ function ProviderUsageSection({
           {shortStatusLabel(snapshot, status, t)}
         </p>
       )}
+      {showUsage && snapshot.extraUsage?.enabled ? (
+        <ExtraUsageBlock
+          providerLabel={label}
+          extra={snapshot.extraUsage}
+          stale={stale}
+          className={`${detailed && hasQuotaWindows ? 'mt-2' : 'mt-1.5'}${hasQuotaWindows ? ' border-t border-border/50 pt-1.5' : ''}`}
+        />
+      ) : null}
     </div>
   )
 }
@@ -419,7 +551,7 @@ export function ProviderUsagePanel({
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focusPreview, setFocusPreview] = useState(false)
-  const [anchorStyle, setAnchorStyle] = useState<React.CSSProperties>()
+  const [anchorStyle, setAnchorStyle] = useState<PopoverAnchorStyle>()
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDialogElement>(null)
@@ -476,12 +608,14 @@ export function ProviderUsagePanel({
       if (!rect) return
       const width = mode === 'detailed' ? 260 : 224
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
+      const bottom = Math.max(12, window.innerHeight - rect.top)
       setAnchorStyle({
         width,
         left,
         right: 'auto',
         top: 'auto',
-        bottom: Math.max(12, window.innerHeight - rect.top),
+        bottom,
+        '--usage-popover-max-height': `max(0px, calc(${window.innerHeight - bottom - 12}px - 0.5rem))`,
       })
     }
     updatePosition()
@@ -524,6 +658,7 @@ export function ProviderUsagePanel({
     const now = Date.now()
     for (const { id } of PROVIDERS) {
       const snapshot = snapshots[id]
+      if (isUsagePending(snapshot.status)) continue
       const status = effectiveStatus(snapshot, now)
       const cooldownMs = snapshot.cooldownUntil ? Date.parse(snapshot.cooldownUntil) : 0
       const inCooldown = Number.isFinite(cooldownMs) && cooldownMs > now
@@ -684,7 +819,7 @@ export function ProviderUsagePanel({
               }}
             >
               <div
-                className={`max-h-[calc(100vh-2rem)] overflow-y-auto rounded-panel border border-border bg-menu-surface text-primary shadow-popover ${
+                className={`max-h-[var(--usage-popover-max-height)] overflow-y-auto rounded-panel border border-border bg-menu-surface text-primary shadow-popover ${
                   mode === 'detailed' ? 'space-y-2.5 p-3' : 'space-y-2 p-2.5'
                 }`}
               >
