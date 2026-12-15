@@ -4,6 +4,7 @@ import { isAbsolute, relative } from 'node:path'
 import type {
   AgentModelCatalog,
   RemoteTerminalAccessMode,
+  RoleDelegationSummary,
   RpcResult,
   RuntimePreparation,
   TerminalSummary,
@@ -414,6 +415,45 @@ export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(pat
   const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(patch, 'messages'))
   if (!nextMessages) return patch
   return { ...patch, messages: nextMessages }
+}
+
+export function omitNeutralDoneOutcome(
+  items: readonly RoleDelegationSummary[] | undefined,
+): RoleDelegationSummary[] | undefined {
+  if (!items || !items.some((item) => item.outcomeKind === 'done')) return undefined
+  return items.map((item) => {
+    if (item.outcomeKind !== 'done') return item
+    const { outcomeKind: _omitted, ...rest } = item
+    return rest
+  })
+}
+
+export function omitNeutralDoneFromUnknownArray(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  let changed = false
+  const mapped = raw.map((item: unknown) => {
+    if (!item || typeof item !== 'object' || Reflect.get(item, 'outcomeKind') !== 'done') {
+      return item
+    }
+    changed = true
+    const copy: Record<string, unknown> = { ...item }
+    delete copy['outcomeKind']
+    return copy
+  })
+  return changed ? mapped : undefined
+}
+
+export function sanitizeSessionSettingsForRemoteWire(value: unknown): unknown {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('effectiveDefaultPermissionMode' in value) ||
+    Reflect.get(value, 'effectiveDefaultPermissionMode') === undefined
+  ) {
+    return value
+  }
+  const { effectiveDefaultPermissionMode: _omitted, ...rest } = value as Record<string, unknown>
+  return rest
 }
 
 export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: unknown): unknown {

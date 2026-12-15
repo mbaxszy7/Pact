@@ -430,6 +430,27 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
         lead: expect.objectContaining({ agentId: 'agy' }),
       }),
     )
+
+    // When App/Project effective default permission is already 'full', switching Lead suppresses the reset warning.
+    cleanup()
+    render(
+      <SessionSettingsPanel
+        key="idle-default-full"
+        editorState={{ ...editorState, effectiveDefaultPermissionMode: 'full' }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'agy' },
+    })
+    expect(
+      screen.queryByText('Claude Code Full access resets when switching the Lead agent.'),
+    ).toBeNull()
   })
 
   it('supports Antigravity in role-first PermissionMenu and keeps SpeedMenu native-only for agy', () => {

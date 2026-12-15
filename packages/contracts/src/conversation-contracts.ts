@@ -254,6 +254,7 @@ export const sessionEditorModelCatalogsSchema = z.strictObject({
 export const sessionSettingsEditorStateSchema = z.strictObject({
   session: collaborationSessionSchema,
   modelCatalogs: sessionEditorModelCatalogsSchema,
+  effectiveDefaultPermissionMode: sessionPermissionModeSchema.optional(),
 })
 export type SessionSettingsEditorState = z.infer<typeof sessionSettingsEditorStateSchema>
 

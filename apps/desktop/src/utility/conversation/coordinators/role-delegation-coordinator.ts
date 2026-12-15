@@ -2362,28 +2362,30 @@ export class RoleDelegationCoordinator {
         delegation.sessionId,
         delegation.rootUserMessageId,
       )
+      const liveSession =
+        this.core.sessions.find(delegation.sessionId) ?? readyPrepared.value.session
+      const leadPermissionMode =
+        liveSession.settings.lead.permissionMode ??
+        defaultLeadPermissionMode(liveSession.settings.lead.agentId)
+      const parentRunPermissionMode = this.core.conversations.findRun(
+        delegation.parentRunId,
+      )?.permissionMode
       let requiredApproval: RoleDelegationApprovalKind | undefined
       if (delegation.capability === 'read_only') {
         requiredApproval = requiredReadOnlyDelegationApproval({
           readOnlyUsed: quota.readOnlyUsed,
           limitDisabled: quota.limitDisabled,
+          leadPermissionMode,
+          parentRunPermissionMode,
         })
       } else {
         const policies = this.core.sessions.readDelegationPolicy(delegation.sessionId)
-        const liveSession =
-          this.core.sessions.find(delegation.sessionId) ?? readyPrepared.value.session
-        const leadPermissionMode =
-          liveSession.settings.lead.permissionMode ??
-          defaultLeadPermissionMode(liveSession.settings.lead.agentId)
         const hasValidWriteGrant = policies.autoApproveWriteGrants.some(
           (grant) =>
             grant.roleId === delegation.targetRoleId &&
             grant.definitionRevision === delegation.targetRoleRevision &&
             grant.agentId === delegation.targetAgentId,
         )
-        const parentRunPermissionMode = this.core.conversations.findRun(
-          delegation.parentRunId,
-        )?.permissionMode
         requiredApproval = resolveWriteDelegationApprovalKind({
           leadPermissionMode,
           parentRunPermissionMode,

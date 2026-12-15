@@ -646,6 +646,8 @@ export interface AgyTurnInteractionRouterHost {
   readonly isRootFirstByteWritten: () => boolean
   readonly isRootTerminal: () => boolean
   readonly isReplayingHistory: () => boolean
+  readonly isHistoricalPrePromptToolCall?: ((toolCallId: string) => boolean) | undefined
+  readonly isPrePromptReplayIncomplete?: (() => boolean) | undefined
   readonly getPromptCutoffSeq: () => number | undefined
   readonly arePermissionFramesCurrent?: (() => boolean) | undefined
   readonly waitForPermissionFramesCurrent?:
@@ -822,35 +824,82 @@ export class AgyTurnInteractionRouter {
       }
     }
 
+    const isHistoricalToolCall = (
+      tcId: string,
+      meta: { readonly executionId?: string | undefined; readonly stepIdx?: number | undefined },
+      options?: { readonly deferUnboundExecution?: boolean | undefined },
+    ): boolean => {
+      if (this.host.isHistoricalPrePromptToolCall?.(tcId)) return true
+      if (!this.host.isPrePromptReplayIncomplete?.()) return false
+      const liveRun = this.host.getActiveRun()
+      const boundProviderExecId = liveRun?.providerExecutionId
+      if (
+        options?.deferUnboundExecution &&
+        liveRun?.resumedExistingSession &&
+        meta.executionId !== undefined &&
+        boundProviderExecId === undefined
+      ) {
+        return false
+      }
+      return !(
+        (boundProviderExecId !== undefined && meta.executionId === boundProviderExecId) ||
+        (meta.stepIdx !== undefined &&
+          this.host.mcpServer.minStepIdx !== undefined &&
+          meta.stepIdx >= this.host.mcpServer.minStepIdx) ||
+        this.host.tools.has(tcId)
+      )
+    }
+    const isPendingExecutionBind = Boolean(
+      activeRun?.resumedExistingSession &&
+      validated.executionId !== undefined &&
+      activeRun.providerExecutionId === undefined,
+    )
+    const isHistoricalPermRequest =
+      method === 'session/request_permission' &&
+      !validated.toolCallIdInvalid &&
+      validated.toolCallId !== undefined &&
+      isHistoricalToolCall(validated.toolCallId, {
+        executionId: validated.executionId,
+        stepIdx: validated.stepIdx,
+      })
+
+    const tryAcceptCurrentRootTurn = (): void => {
+      if (
+        activeRun &&
+        this.host.isRootFirstByteWritten() &&
+        !activeRun.turnAccepted &&
+        !activeRun.promptReplyReceived &&
+        !this.host.isRootTerminal() &&
+        !this.host.isReplayingHistory()
+      ) {
+        const executorId = this.host.getActiveExecutorId()
+        activeRun.turnAccepted = true
+        this.host.kernel.recordDispatch('accepted', activeRun.nativeSessionId, executorId)
+        this.host.runtime.recordEvidence(
+          this.host.input,
+          activeRun.nativeSessionId,
+          executorId,
+          { kind: 'running', source: 'live_runtime' },
+          activeRun.nativeTurnId,
+        )
+        this.host.pushPendingEvent({
+          agentId: 'agy',
+          type: 'turn.started',
+          turnId: this.host.input.runId,
+        })
+      }
+    }
+
     const requestValidForAcceptance =
       method === 'session/request_permission'
-        ? !permRequestInvalid && permissionCardValid
-        : !elicitRequestInvalid && elicitationPayloadValid
+        ? !permRequestInvalid &&
+          permissionCardValid &&
+          !isHistoricalPermRequest &&
+          !isPendingExecutionBind
+        : !elicitRequestInvalid && elicitationPayloadValid && !isPendingExecutionBind
 
-    if (
-      requestValidForAcceptance &&
-      activeRun &&
-      this.host.isRootFirstByteWritten() &&
-      !activeRun.turnAccepted &&
-      !activeRun.promptReplyReceived &&
-      !this.host.isRootTerminal() &&
-      !this.host.isReplayingHistory()
-    ) {
-      const executorId = this.host.getActiveExecutorId()
-      activeRun.turnAccepted = true
-      this.host.kernel.recordDispatch('accepted', activeRun.nativeSessionId, executorId)
-      this.host.runtime.recordEvidence(
-        this.host.input,
-        activeRun.nativeSessionId,
-        executorId,
-        { kind: 'running', source: 'live_runtime' },
-        activeRun.nativeTurnId,
-      )
-      this.host.pushPendingEvent({
-        agentId: 'agy',
-        type: 'turn.started',
-        turnId: this.host.input.runId,
-      })
+    if (requestValidForAcceptance) {
+      tryAcceptCurrentRootTurn()
     }
 
     const interactionMeta = {
@@ -899,6 +948,9 @@ export class AgyTurnInteractionRouter {
           },
           interactionControllers: this.interactionControllers,
           isExecutionStillOwned,
+          isRootActive: () => this.host.mcpServer.isRootActive() && !this.host.isReplayingHistory(),
+          isHistoricalToolCall,
+          onExecutionOwnershipConfirmed: tryAcceptCurrentRootTurn,
           registerInteraction,
           unregisterInteraction,
           onRequestTurnCancel: this.host.onRequestTurnCancel,

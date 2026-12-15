@@ -1142,7 +1142,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(harness.runs).toHaveLength(countBeforeStale)
 
     // Part B2: Under 'full' session permission mode on Lead (codex), writable @frontend (cross-CLI on 'claude')
-    // auto-approves edits 1..6 without any allow_session grant, inherits 'full', and still hits 'limit_write' on #7.
+    // auto-approves edits 1..7+ without any allow_session grant or 'limit_write' interruption and inherits 'full'.
     const latestSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
     gitFix.db.sessionRepository.savePermission({
       sessionId: gitFix.sessionId,
@@ -1156,33 +1156,63 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect((await gitFix.flow.send(gitFix.makeSendInput('Refactor UI under full'))).ok).toBe(true)
     await vi.waitFor(
       () => {
-        const pending = gitFix.db.conversationRepository.findPendingDelegationForSession(
-          gitFix.sessionId,
+        expect(harness.runs.filter((r) => r.roleId === persistedGitFrontendId)).toHaveLength(
+          DELEGATION_WRITE_MAX_LIMIT + 1,
         )
-        expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_write')
+        expect(
+          gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId),
+        ).toBeUndefined()
       },
       { timeout: 10_000 },
     )
+    await gitFix.waitForIdle()
     const fullFrontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
-    expect(fullFrontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT)
+    expect(fullFrontendRuns).toHaveLength(DELEGATION_WRITE_MAX_LIMIT + 1)
     for (const run of fullFrontendRuns) {
       expect(run.permissionMode).toBe('full')
     }
-    const fullW7 = gitFix.db.conversationRepository.findPendingDelegationForSession(
-      gitFix.sessionId,
-    )!
+
+    // Part B3: Under 'full', launching > DELEGATION_READ_ONLY_MAX_LIMIT (21) read-only delegations across one root
+    // user message NEVER pauses on 'limit_read_only'.
+    harness.runs.length = 0
+    let roTurns = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        roTurns += 1
+        if (roTurns <= DELEGATION_READ_ONLY_MAX_LIMIT + 1) {
+          return {
+            delegate: {
+              roleSlug: 'advisor',
+              goal: `Audit #${roTurns}`,
+              doneCriteria: `Done #${roTurns}`,
+            },
+          }
+        }
+        return { answer: 'All 21 read-only audits completed under Full access.' }
+      }
+      return { answer: 'Audit clean.' }
+    }
     expect(
-      (
-        await gitFix.flow.respondRoleDelegation({
-          sessionId: gitFix.sessionId,
-          delegationId: fullW7.id,
-          decision: 'decline',
-        })
-      ).ok,
+      (await gitFix.flow.send(gitFix.makeSendInput('Run 21 parallel audits under full'))).ok,
     ).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)).toHaveLength(
+          DELEGATION_READ_ONLY_MAX_LIMIT + 1,
+        )
+        expect(
+          gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId),
+        ).toBeUndefined()
+      },
+      { timeout: 20_000 },
+    )
     await gitFix.waitForIdle()
-  }, 20_000)
+    const fullAdvisorRuns = harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
+    expect(fullAdvisorRuns).toHaveLength(DELEGATION_READ_ONLY_MAX_LIMIT + 1)
+    for (const run of fullAdvisorRuns) {
+      expect(run.permissionMode).toBe('full')
+    }
+  }, 30_000)
 
   it('handles offline custom-role CLI fallback (I13), Lead-only Steer, Stop never auto-resuming Lead, and suggestedPaths traversal containment (I15)', async () => {
     const agyRole = makeCustomRole({
@@ -3294,7 +3324,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
   })
 
   it('enforces resolveWriteDelegationApprovalKind matrix, parentRunPermissionMode non-loosening, and hasAnyWritableParticipant writability', () => {
-    // 1. Full access: auto-approves Git & non-Git within 6-edit limit, caps 7th unless limitDisabled.
+    // 1. Full access: exempts per-message write quota and non-Git prompts when both lead & parentRun are 'full'.
     expect(
       resolveWriteDelegationApprovalKind({
         leadPermissionMode: 'full',
@@ -3314,7 +3344,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         limitDisabled: false,
         hasValidWriteGrant: false,
       }),
-    ).toBe('limit_write')
+    ).toBeUndefined()
     expect(
       resolveWriteDelegationApprovalKind({
         leadPermissionMode: 'full',
@@ -3334,9 +3364,30 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         limitDisabled: false,
         hasValidWriteGrant: false,
       }),
+    ).toBeUndefined()
+    // Unknown parentRunPermissionMode MUST NOT grant full-only quota or non-Git exemptions.
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: undefined,
+        isGitRepo: false,
+        writeUsed: 0,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
     ).toBe('write_non_git')
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: undefined,
+        isGitRepo: true,
+        writeUsed: DELEGATION_WRITE_MAX_LIMIT,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('limit_write')
 
-    // 2. Auto: auto-approves Git within limit, prompts non-Git.
+    // 2. Auto: auto-approves Git within 6-edit limit, caps 7th with 'limit_write', and prompts non-Git.
     expect(
       resolveWriteDelegationApprovalKind({
         leadPermissionMode: 'auto',
@@ -3347,6 +3398,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         hasValidWriteGrant: false,
       }),
     ).toBeUndefined()
+    expect(
+      resolveWriteDelegationApprovalKind({
+        leadPermissionMode: 'auto',
+        parentRunPermissionMode: 'auto',
+        isGitRepo: true,
+        writeUsed: DELEGATION_WRITE_MAX_LIMIT,
+        limitDisabled: false,
+        hasValidWriteGrant: false,
+      }),
+    ).toBe('limit_write')
     expect(
       resolveWriteDelegationApprovalKind({
         leadPermissionMode: 'auto',

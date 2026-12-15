@@ -14,6 +14,7 @@ import {
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
+import { readEffectiveDefaultPermissionModeTx } from '../default-session-settings-repository.js'
 import {
   isPersistentTurnNotSupersededSql,
   refreshNativeSessionMetadata,
@@ -394,7 +395,11 @@ function saveSessionSettingsInternal(
     }
 
     if (leadAgentChanged) {
-      if (nextLeadPermissionMode === 'full') {
+      if (
+        nextLeadPermissionMode === 'full' &&
+        readEffectiveDefaultPermissionModeTx(transaction, current.projectId).permissionMode !==
+          'full'
+      ) {
         nextLeadPermissionMode = 'ask'
       }
       resetRoleNativeContextForCliSwitch(

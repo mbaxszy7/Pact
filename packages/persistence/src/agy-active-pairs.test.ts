@@ -554,6 +554,63 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     expect(leadCtx?.nativeSessionId).toBeUndefined()
     expect(repo.nativeRecoveryBlocksInput(sessionId)).toBe(false)
 
+    // When App or Project effective defaults are explicitly 'full', switching Lead CLI retains 'full' instead of resetting to 'ask'.
+    const projectId = sessions.find(sessionId)!.projectId
+    db.defaultSessionSettingsRepository.save(
+      { ...makeSettings('agy', 'claude'), permissionMode: 'full' },
+      { confirmedFullAccess: true },
+    )
+    sessions.savePermission({
+      sessionId,
+      agentId: 'agy',
+      mode: 'full',
+      expectedRevision: sessions.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const retainedAppDefault = sessions.saveSettings(
+      sessionId,
+      withLead(sessions.find(sessionId)!, 'claude', 'codex'),
+    )
+    expect(retainedAppDefault.session.settings.lead.agentId).toBe('claude')
+    expect(retainedAppDefault.session.settings.lead.permissionMode).toBe('full')
+
+    // Custom Project default 'ask' overrides App default 'full' -> switching Lead CLI resets ad-hoc 'full' to 'ask'.
+    db.defaultSessionSettingsRepository.saveProjectOverride(
+      projectId,
+      { ...makeSettings('claude', 'codex'), permissionMode: 'ask' },
+      { confirmedFullAccess: false },
+    )
+    const resetByProjectOverride = sessions.saveSettings(
+      sessionId,
+      withLead(sessions.find(sessionId)!, 'codex', 'claude'),
+    )
+    expect(resetByProjectOverride.session.settings.lead.agentId).toBe('codex')
+    expect(resetByProjectOverride.session.settings.lead.permissionMode).toBe('ask')
+
+    // Custom Project default 'full' retains 'full' across Lead CLI switches even when App default is 'ask'.
+    db.defaultSessionSettingsRepository.save(
+      { ...makeSettings('claude', 'codex'), permissionMode: 'ask' },
+      { confirmedFullAccess: false },
+    )
+    db.defaultSessionSettingsRepository.saveProjectOverride(
+      projectId,
+      { ...makeSettings('codex', 'claude'), permissionMode: 'full' },
+      { confirmedFullAccess: true },
+    )
+    sessions.savePermission({
+      sessionId,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: sessions.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const retainedProjectDefault = sessions.saveSettings(
+      sessionId,
+      withLead(sessions.find(sessionId)!, 'agy', 'claude'),
+    )
+    expect(retainedProjectDefault.session.settings.lead.agentId).toBe('agy')
+    expect(retainedProjectDefault.session.settings.lead.permissionMode).toBe('full')
+
     // Yet if a cold/retired specialist run ever has unsettled 'unknown' native effects, nativeIssueMetadata still surfaces it!
     const advisorRun = runAndComplete(db, sessionId, 'claude', 'Advisor check', 'Advisor answer', {
       roleId: BUILTIN_ADVISOR_ROLE_ID,

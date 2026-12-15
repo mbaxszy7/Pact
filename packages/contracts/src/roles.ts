@@ -1,7 +1,11 @@
 import { z } from 'zod'
 
 import { AGENTS } from './collaboration.js'
-import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
+import {
+  agentSpeedSchema,
+  sessionPermissionModeSchema,
+  type SessionPermissionMode,
+} from './execution-settings.js'
 
 const utf8Encoder = new TextEncoder()
 const utf8ByteLength = (value: string): number => utf8Encoder.encode(value).byteLength
@@ -38,13 +42,23 @@ export const MAX_PAGE_FANOUT_BATCHES = 4
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
 export const USER_SKIPPED_QUEUED_REASON = 'user_skipped_queued' as const
 
+export function isEffectiveFullDelegationPermission(input: {
+  readonly leadPermissionMode?: SessionPermissionMode | undefined
+  readonly parentRunPermissionMode?: SessionPermissionMode | undefined
+}): boolean {
+  return input.leadPermissionMode === 'full' && input.parentRunPermissionMode === 'full'
+}
+
 export function requiredReadOnlyDelegationApproval(input: {
   readonly readOnlyUsed: number
   readonly limitDisabled: boolean
+  readonly leadPermissionMode?: SessionPermissionMode | undefined
+  readonly parentRunPermissionMode?: SessionPermissionMode | undefined
 }): 'limit_read_only' | undefined {
-  return !input.limitDisabled && input.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT
-    ? 'limit_read_only'
-    : undefined
+  if (input.limitDisabled || isEffectiveFullDelegationPermission(input)) {
+    return undefined
+  }
+  return input.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT ? 'limit_read_only' : undefined
 }
 
 export const COMPACT_ROSTER_PLANNING_RULES = [

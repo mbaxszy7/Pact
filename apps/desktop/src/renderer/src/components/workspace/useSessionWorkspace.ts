@@ -1029,12 +1029,38 @@ export function useSessionWorkspace(
   const loadSettings = async (
     sessionId: string,
   ): Promise<SessionSettingsEditorState | undefined> => {
+    const originHostKey = currentHostKey()
     setActionError(undefined)
     try {
-      const editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
+      let editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
+      if (originHostKey !== currentHostKey()) return undefined
+      if (
+        originHostKey.startsWith('remote:') &&
+        !editor.session.parentSessionId &&
+        editor.effectiveDefaultPermissionMode === undefined &&
+        editor.session.settings.lead.permissionMode === 'full' &&
+        typeof window.pact.getProjectSessionDefaultsEditorState === 'function'
+      ) {
+        const defaultsRes = await window.pact
+          .getProjectSessionDefaultsEditorState({
+            projectId: editor.session.projectId,
+            requestedAgents: [editor.session.settings.lead.agentId],
+          })
+          .catch(() => undefined)
+        if (originHostKey !== currentHostKey()) return undefined
+        const fallbackMode =
+          defaultsRes && defaultsRes.ok
+            ? defaultsRes.value.effective?.settings.permissionMode
+            : undefined
+        if (fallbackMode !== undefined) {
+          editor = { ...editor, effectiveDefaultPermissionMode: fallbackMode }
+        }
+      }
+      if (originHostKey !== currentHostKey()) return undefined
       queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
       return editor
     } catch (error) {
+      if (originHostKey !== currentHostKey()) return undefined
       setActionError(
         error instanceof Error ? error.message : 'Session settings could not be loaded.',
       )
@@ -1363,13 +1389,23 @@ export function useSessionWorkspace(
           },
         }),
       )
+      const sameHost = originHostKey === currentHostKey()
+      const preservedEffectiveMode =
+        sameHost && cachedEditor?.session.projectId === saved.catalogChange.session.projectId
+          ? cachedEditor.effectiveDefaultPermissionMode
+          : undefined
       const editor: SessionSettingsEditorState = {
         session: saved.catalogChange.session,
         modelCatalogs: saved.modelCatalogs,
+        ...(preservedEffectiveMode
+          ? { effectiveDefaultPermissionMode: preservedEffectiveMode }
+          : {}),
       }
-      queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
+      if (sameHost) {
+        queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
+      }
       applyCatalogChange(saved.catalogChange, originHostKey)
-      return editor
+      return sameHost ? editor : undefined
     } catch (error) {
       setActionError(error instanceof Error ? error : 'Session settings could not be saved.')
       return undefined
