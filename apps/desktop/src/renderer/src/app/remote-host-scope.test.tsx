@@ -479,5 +479,46 @@ describe('remote host cache isolation and zero-flash switching', () => {
       })
     })
     expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([sessionId])
+
+    // Archive removes session and records tombstone; subsequent restore push (`created: true`) clears tombstone and re-inserts it.
+    act(() => {
+      catalogEventCb?.({
+        kind: 'catalog-push',
+        hostId,
+        event: {
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 5,
+            session: makeRemoteSession(sessionId, {
+              status: 'archived',
+              archivedAt: '2026-12-12T06:01:00.000Z',
+              updatedAt: '2026-12-12T06:01:00.000Z',
+            }),
+          },
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([])
+
+    act(() => {
+      catalogEventCb?.({
+        kind: 'catalog-push',
+        hostId,
+        event: {
+          kind: 'session-change',
+          created: true,
+          change: {
+            kind: 'change',
+            revision: 6,
+            session: makeRemoteSession(sessionId, {
+              status: 'idle',
+              updatedAt: '2026-12-12T06:01:05.000Z',
+            }),
+          },
+        },
+      })
+    })
+    expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([sessionId])
   })
 })

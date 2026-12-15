@@ -9,6 +9,7 @@ import {
   defaultBuiltInSessionAdvisorRole,
   type AgentModelCatalog,
   type DefaultSessionSettings as SettingsModel,
+  type SessionCatalogPushEvent,
   type SessionSettings,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
@@ -791,6 +792,226 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
           'claude',
         ).activity,
       ).toEqual({ state: 'idle' })
+    } finally {
+      db.close()
+    }
+  })
+
+  it('publishes SessionCatalogPushEvent for every committed group and session catalog mutation and emits nothing on failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-push-'))
+    tempDirs.push(dir)
+    const db = await PactDatabase.open({
+      filePath: join(dir, 'pact.sqlite'),
+      migrationsFolder,
+    })
+
+    try {
+      const projectId = randomUUID()
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Sync Project',
+        directoryPath: dir,
+        kind: 'directory',
+        createdAt: '2026-12-15T10:00:00.000Z',
+      })
+
+      const pushes: SessionCatalogPushEvent[] = []
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double for DefaultSessionSettings.
+      const defaultSettingsStub = {
+        loadEditorState: vi.fn<() => void>(),
+        save: vi.fn<() => void>(),
+        validateSettings: async () => ({ ok: true as const, value: undefined }),
+        findDisabledAgentForSettings: () => undefined,
+      } as unknown as DefaultSessionSettings
+      const workspace = new SessionWorkspace(
+        db.projectCatalogRepository,
+        db.sessionRepository,
+        defaultSettingsStub,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (event) => {
+          pushes.push(event)
+        },
+      )
+
+      const baseSettings: SettingsModel = {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+        permissionMode: 'ask',
+      }
+
+      // 1. Create ungrouped session
+      const sessionAId = randomUUID()
+      const createdA = await workspace.create({
+        projectId,
+        sessionId: sessionAId,
+        settings: baseSettings,
+      })
+      expect(createdA.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        created: true,
+        change: { session: { id: sessionAId } },
+      })
+
+      // 2. Create two groups, update, move, assign session, and create session inside group
+      const groupAId = randomUUID()
+      const gA = workspace.createGroup({
+        projectId,
+        groupId: groupAId,
+        name: 'test',
+        color: 'orange',
+        expectedRevision: 0,
+      })
+      expect(gA.ok).toBe(true)
+      if (!gA.ok) throw new Error(gA.error.message)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'group-mutation',
+        projectId,
+        mutation: { group: { id: groupAId, name: 'test' } },
+      })
+
+      const groupBId = randomUUID()
+      const gB = workspace.createGroup({
+        projectId,
+        groupId: groupBId,
+        name: 'second',
+        color: 'blue',
+        expectedRevision: gA.value.revision,
+      })
+      expect(gB.ok).toBe(true)
+      if (!gB.ok) throw new Error(gB.error.message)
+
+      const updatedA = workspace.updateGroup({
+        projectId,
+        groupId: groupAId,
+        expectedRevision: gB.value.revision,
+        name: 'test-renamed',
+      })
+      expect(updatedA.ok).toBe(true)
+      if (!updatedA.ok) throw new Error(updatedA.error.message)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'group-mutation',
+        projectId,
+        mutation: { group: { id: groupAId, name: 'test-renamed' } },
+      })
+
+      const movedB = workspace.moveGroup({
+        projectId,
+        groupId: groupBId,
+        expectedRevision: updatedA.value.revision,
+        direction: 'up',
+      })
+      expect(movedB.ok).toBe(true)
+      if (!movedB.ok) throw new Error(movedB.error.message)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'group-mutation',
+        projectId,
+        mutation: { group: { id: groupBId, position: 0 } },
+      })
+
+      const assigned = workspace.setGroup({
+        projectId,
+        sessionId: sessionAId,
+        groupId: groupAId,
+        expectedRevision: movedB.value.revision,
+      })
+      expect(assigned.ok).toBe(true)
+      if (!assigned.ok) throw new Error(assigned.error.message)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'group-mutation',
+        projectId,
+        mutation: { session: { id: sessionAId, groupId: groupAId } },
+      })
+
+      const sessionBId = randomUUID()
+      const createdB = await workspace.create({
+        projectId,
+        sessionId: sessionBId,
+        settings: baseSettings,
+        groupId: groupAId,
+        expectedGroupRevision: assigned.value.revision,
+      })
+      expect(createdB.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        created: true,
+        change: { session: { id: sessionBId, groupId: groupAId } },
+      })
+
+      // 3. Rename, pin, sidebarHidden, archive, restore, dissolveGroup
+      const renamed = workspace.rename({ sessionId: sessionBId, title: 'Renamed in group' })
+      expect(renamed.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        change: { session: { id: sessionBId, title: 'Renamed in group' } },
+      })
+
+      const pinned = workspace.setPinned({ sessionId: sessionBId, pinned: true })
+      expect(pinned.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        change: { session: { id: sessionBId } },
+      })
+
+      const hidden = workspace.setSidebarHidden({ sessionId: sessionBId, hidden: true })
+      expect(hidden.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        change: { session: { id: sessionBId, sidebarHidden: true } },
+      })
+
+      const archived = workspace.archive({ sessionId: sessionBId })
+      expect(archived.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'session-change',
+        change: { session: { id: sessionBId, status: 'archived' } },
+      })
+
+      const restored = workspace.restore({ sessionId: sessionBId })
+      expect(restored.ok).toBe(true)
+      const restoredPush = pushes.at(-1)
+      expect(restoredPush).toMatchObject({
+        kind: 'session-change',
+        created: true,
+        change: { session: { id: sessionBId } },
+      })
+      expect(
+        restoredPush?.kind === 'session-change' ? restoredPush.change.session.status : undefined,
+      ).toBe('draft')
+
+      const currentGroups = workspace.loadGroups({ projectId })
+      expect(currentGroups.ok).toBe(true)
+      if (!currentGroups.ok) throw new Error(currentGroups.error.message)
+      const dissolved = workspace.dissolveGroup({
+        projectId,
+        groupId: groupBId,
+        expectedRevision: currentGroups.value.revision,
+      })
+      expect(dissolved.ok).toBe(true)
+      expect(pushes.at(-1)).toMatchObject({
+        kind: 'group-mutation',
+        projectId,
+        mutation: { dissolvedGroupId: groupBId },
+      })
+
+      // 4. Failed mutations and markRead MUST NOT emit catalog pushes
+      const countBeforeNoops = pushes.length
+      const staleUpdate = workspace.updateGroup({
+        projectId,
+        groupId: groupAId,
+        expectedRevision: 0,
+        name: 'should-fail',
+      })
+      expect(staleUpdate.ok).toBe(false)
+      const missingRename = workspace.rename({ sessionId: randomUUID(), title: 'Missing' })
+      expect(missingRename.ok).toBe(false)
+      const markedRead = workspace.markRead({ sessionId: sessionAId, throughSequence: 0 })
+      expect(markedRead.ok).toBe(true)
+      expect(pushes.length).toBe(countBeforeNoops)
     } finally {
       db.close()
     }

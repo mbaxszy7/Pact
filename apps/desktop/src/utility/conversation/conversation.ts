@@ -233,6 +233,10 @@ export class Conversation {
     return this.core.subscribeSessionCatalogPush(listener)
   }
 
+  publishSessionCatalogPush(event: SessionCatalogPushEvent): void {
+    this.core.publishSessionCatalogPush(event)
+  }
+
   nativeMetadataChanged(): void {
     this.archiveAndQuit.nativeMetadataChanged()
   }

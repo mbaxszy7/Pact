@@ -304,6 +304,7 @@ async function bootstrap(
     resolveSessionWorkspaceRoot,
     sessionWorktrees,
     (sessionId) => conversation?.liveBackgroundAgentForSession(sessionId),
+    (event) => conversation?.publishSessionCatalogPush(event),
   )
   const images = new ConversationImages(
     openedDatabase.conversationRepository,
