@@ -1,16 +1,20 @@
-import type {
-  LoopBreakerActionInput,
-  LoopBreakerActionResult,
-  LoopBreakerState,
-  NormalizedAgentEvent,
-  RpcResult,
-  SessionUsageGetInput,
-  SessionUsageSnapshot,
+import { createRunStopAbortReason, LoopCircuitBreaker } from '@pact/agent-runtime'
+import {
+  sanitizeTelemetryToolName,
+  type LocalTelemetrySessionState,
+  type LoopBreakerActionInput,
+  type LoopBreakerActionResult,
+  type LoopBreakerState,
+  type NormalizedAgentEvent,
+  type RpcResult,
+  type RuntimeAgentId,
+  type SessionUsageGetInput,
+  type SessionUsageSnapshot,
 } from '@pact/contracts'
 
-import { createRunStopAbortReason, LoopCircuitBreaker } from '@pact/agent-runtime'
-
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
+
+import { recordDiagnostic } from '../../diagnostics/utility-log'
 
 const MAX_LOOP_BREAKERS = 64
 const MAX_RECENT_COMPACTIONS = 128
@@ -43,15 +47,72 @@ function recordRecentCompaction(
   core.recentCompactions.set(key, nowMs)
 }
 
+function recordLoopBreakerTransition(
+  sessionId: string,
+  previousStatus: LoopBreakerState['status'],
+  decision: { readonly changed: boolean; readonly state: LoopBreakerState },
+  context?: { readonly runId?: string | undefined; readonly agentId?: RuntimeAgentId | undefined },
+): void {
+  if (!decision.changed || previousStatus === decision.state.status) return
+  recordDiagnostic({
+    operation: 'loop_breaker',
+    phase:
+      decision.state.status === 'paused_for_user'
+        ? 'blocked'
+        : decision.state.status === 'warning'
+          ? 'started'
+          : 'completed',
+    level: decision.state.status === 'healthy' ? 'info' : 'warn',
+    ...(context?.runId ? { scope: 'run' as const, runId: context.runId } : {}),
+    sessionId,
+    ...(context?.agentId ? { agentId: context.agentId } : {}),
+    ...(decision.state.repeatCount !== undefined ? { count: decision.state.repeatCount } : {}),
+  })
+}
+
 function publishLoopBreakerIfChanged(
   core: ConversationRuntimeCore,
   sessionId: string,
+  previousStatus: LoopBreakerState['status'],
   decision: { readonly changed: boolean; readonly state: LoopBreakerState },
+  context?: { readonly runId?: string | undefined; readonly agentId?: RuntimeAgentId | undefined },
 ): void {
   if (!decision.changed) return
+  recordLoopBreakerTransition(sessionId, previousStatus, decision, context)
   const patch = core.conversations.metadataPatch(sessionId)
   patch.loopBreaker = decision.state
   core.publish(patch)
+}
+
+export function readSessionLoopBreakerTelemetry(
+  core: ConversationRuntimeCore,
+  sessionId: string | null,
+): LocalTelemetrySessionState['loopBreaker'] {
+  if (!sessionId) return null
+  const breaker = core.loopBreakers.get(sessionId)
+  if (!breaker) return null
+  const state = breaker.getState(Date.now())
+  const alert = breaker.getLastAlert()
+  return {
+    status: state.status,
+    autoPauseEnabled: state.autoPauseEnabled,
+    reason: state.reason ?? null,
+    toolName: sanitizeTelemetryToolName(state.toolName),
+    roleSlug: state.roleSlug?.slice(0, 128) ?? null,
+    repeatCount: state.repeatCount ?? null,
+    updatedAt: state.updatedAt ?? null,
+    lastAlert: alert
+      ? {
+          status: alert.status,
+          reason: alert.reason ?? null,
+          toolName: sanitizeTelemetryToolName(alert.toolName),
+          roleSlug: alert.roleSlug?.slice(0, 128) ?? null,
+          repeatCount: alert.repeatCount ?? null,
+          updatedAt: alert.updatedAt,
+          clearedAt: alert.clearedAt ?? null,
+        }
+      : null,
+  }
 }
 
 export function loopBreakerForSession(
@@ -111,6 +172,7 @@ export function observeSessionBreakerEvent(
     return
   }
   const breaker = loopBreakerForSession(core, sessionId)
+  const previousStatus = breaker.getState(nowMs).status
   let decision: ReturnType<LoopCircuitBreaker['onToolCall']> | undefined
   if (event.type === 'tool.started') {
     if (
@@ -125,12 +187,13 @@ export function observeSessionBreakerEvent(
     decision = event.argSignature
       ? breaker.onToolCall({
           runId,
+          toolCallId: event.toolCallId,
           roleSlug,
           toolName: event.toolName,
           argSignature: event.argSignature,
           nowMs,
         })
-      : breaker.onUnsignedToolCall(nowMs, runId)
+      : breaker.onUnsignedToolCall(nowMs, runId, event.toolCallId)
   } else if (event.type === 'tool.completed') {
     if (
       !claimBoundedBreakerKey(
@@ -142,9 +205,17 @@ export function observeSessionBreakerEvent(
       return
     }
     if (event.outcome === 'failed') {
-      decision = breaker.onToolError({ runId, roleSlug, toolName: event.toolName, nowMs })
+      decision = breaker.onToolError({
+        runId,
+        toolCallId: event.toolCallId,
+        roleSlug,
+        toolName: event.toolName,
+        nowMs,
+      })
     } else if (event.outcome === 'completed') {
-      decision = breaker.onToolSuccess(nowMs, runId)
+      decision = breaker.onToolSuccess(nowMs, runId, event.toolCallId)
+    } else {
+      breaker.onToolInterrupted(runId, event.toolCallId)
     }
   } else if (event.phase === 'started') {
     decision = breaker.onCompactionStart(nowMs, runId)
@@ -153,7 +224,8 @@ export function observeSessionBreakerEvent(
     decision = breaker.onCompactionEnd(nowMs, runId)
   }
   if (!decision) return
-  publishLoopBreakerIfChanged(core, sessionId, decision)
+  const agentId = decision.changed ? core.conversations.findRun(runId)?.agentId : undefined
+  publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision, { runId, agentId })
   if (decision.shouldAutoPause) {
     if (core.delegations.onAutoPauseSession(sessionId)) {
       abortActiveExecutionsForSessionAutoPause(core, sessionId)
@@ -170,8 +242,27 @@ export function clearSessionLoopBreakerRun(
 ): void {
   const breaker = core.loopBreakers.get(sessionId)
   if (!breaker) return
-  const decision = breaker.onRunFinished(runId, Date.now())
-  if (!core.disposed) publishLoopBreakerIfChanged(core, sessionId, decision)
+  const nowMs = Date.now()
+  const previousStatus = breaker.getState(nowMs).status
+  const decision = breaker.onRunFinished(runId, nowMs)
+  if (!core.disposed) {
+    const agentId = decision.changed ? core.conversations.findRun(runId)?.agentId : undefined
+    publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision, { runId, agentId })
+  }
+}
+
+export function resetSessionLoopBreakerOnUserInput(
+  core: ConversationRuntimeCore,
+  sessionId: string,
+): void {
+  const breaker = core.loopBreakers.get(sessionId)
+  if (!breaker) return
+  const nowMs = Date.now()
+  const previousStatus = breaker.getState(nowMs).status
+  const decision = breaker.onUserPromptOrSteer(nowMs)
+  if (!core.disposed) {
+    recordLoopBreakerTransition(sessionId, previousStatus, decision)
+  }
 }
 
 export function observeSessionBreakerDelegationSettlement(
@@ -199,17 +290,25 @@ export function observeSessionBreakerDelegationSettlement(
   if (outcome === 'completed') {
     const existing = core.loopBreakers.get(sessionId)
     if (existing) {
-      publishLoopBreakerIfChanged(core, sessionId, existing.onDelegationSuccess({ nowMs }))
+      const previousStatus = existing.getState(nowMs).status
+      publishLoopBreakerIfChanged(
+        core,
+        sessionId,
+        previousStatus,
+        existing.onDelegationSuccess({ nowMs }),
+      )
     }
     return false
   }
-  const decision = loopBreakerForSession(core, sessionId).onDelegationFailure({
+  const breaker = loopBreakerForSession(core, sessionId)
+  const previousStatus = breaker.getState(nowMs).status
+  const decision = breaker.onDelegationFailure({
     roleSlug,
     nowMs,
     fanoutBatchId: options?.fanoutBatchId,
     transientStartupFailure: options?.transientStartupFailure,
   })
-  publishLoopBreakerIfChanged(core, sessionId, decision)
+  publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision)
   if (decision.shouldAutoPause) {
     abortActiveExecutionsForSessionAutoPause(core, sessionId)
     return true
@@ -264,10 +363,11 @@ export function respondSessionLoopBreaker(
   }
   const breaker = loopBreakerForSession(core, input.sessionId)
   const nowMs = Date.now()
+  const previousStatus = breaker.getState(nowMs).status
   const decision =
     input.action === 'set_auto_pause'
       ? breaker.setAutoPauseEnabled(Boolean(input.autoPauseEnabled), nowMs)
       : breaker.onUserAction(input.action, nowMs)
-  publishLoopBreakerIfChanged(core, input.sessionId, decision)
+  publishLoopBreakerIfChanged(core, input.sessionId, previousStatus, decision)
   return { ok: true, value: { sessionId: input.sessionId, state: decision.state } }
 }

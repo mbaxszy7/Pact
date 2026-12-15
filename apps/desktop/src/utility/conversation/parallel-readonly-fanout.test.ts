@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   ConversationSendInput,
+  DiagnosticEvent,
   NormalizedAgentEvent,
   RuntimeAgentId,
   SessionRoleInput,
@@ -53,7 +54,21 @@ const harness = vi.hoisted(() => ({
   delegationResults: [] as Array<{ readonly ok: boolean }>,
   activeRunIds: new Set<string>(),
   peakConcurrency: 0,
+  loopBreakerDiagnostics: [] as Array<DiagnosticEvent>,
 }))
+
+vi.mock('../../diagnostics/utility-log.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../diagnostics/utility-log')>()
+  return {
+    ...actual,
+    recordDiagnostic: (event: DiagnosticEvent) => {
+      if (event.operation === 'loop_breaker') {
+        harness.loopBreakerDiagnostics.push(event)
+      }
+      actual.recordDiagnostic(event)
+    },
+  }
+})
 
 vi.mock('./claude-agent-adapter.js', () => ({
   ClaudeAgentAdapter: class {
@@ -214,6 +229,7 @@ afterEach(async () => {
   harness.delegationResults.length = 0
   harness.activeRunIds.clear()
   harness.peakConcurrency = 0
+  harness.loopBreakerDiagnostics.length = 0
   await Promise.all(cleanups.splice(0).map((fn) => fn()))
 })
 
@@ -2436,4 +2452,53 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       f.db.conversationRepository.getRoleDelegation(eA.delegationId)?.clarification?.status,
     ).toBe('pending_lead')
   }, 30_000)
+
+  it('keeps ConversationPatch observation.sequence monotonic without gaps when send clears a paused_for_user loop breaker (Astra R2 #3)', async () => {
+    const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    expect(
+      f.flow.respondLoopBreaker({
+        sessionId: f.sessionId,
+        action: 'set_auto_pause',
+        autoPauseEnabled: true,
+      }).ok,
+    ).toBe(true)
+    harness.handler = () => ({ triggerBreakerLoopAfterHold: true })
+
+    expect((await f.flow.send(f.makeSendInput('Trigger paused_for_user breaker'))).ok).toBe(true)
+    await f.waitForIdle()
+    expect(f.flow.getLoopBreakerTelemetrySnapshot(f.sessionId)?.status).toBe('paused_for_user')
+
+    // Now subscribe to live patches while sending a new message directly over paused_for_user.
+    harness.handler = () => ({ answer: 'Recovered cleanly after user prompt.' })
+    harness.loopBreakerDiagnostics.length = 0
+    const observedSeqs: number[] = []
+    let sawHealthyStartedPatch = false
+    const unsubscribe = f.flow.subscribe((patch) => {
+      if (patch.sessionId !== f.sessionId) return
+      observedSeqs.push(patch.observation.sequence)
+      if (patch.messages.some((m) => m.message.role === 'user')) {
+        if (patch.loopBreaker?.status === 'healthy') sawHealthyStartedPatch = true
+      }
+    })
+
+    try {
+      const sendRes = await f.flow.send(f.makeSendInput('Continue with clean direction'))
+      expect(sendRes.ok).toBe(true)
+      if (!sendRes.ok) throw new Error('Expected send over paused_for_user to succeed')
+      expect(sendRes.value.loopBreaker?.status).toBe('healthy')
+      await f.waitForIdle()
+    } finally {
+      unsubscribe()
+    }
+
+    expect(sawHealthyStartedPatch).toBe(true)
+    expect(observedSeqs.length).toBeGreaterThanOrEqual(2)
+    for (let i = 1; i < observedSeqs.length; i += 1) {
+      expect(observedSeqs[i]!).toBeGreaterThan(observedSeqs[i - 1]!)
+    }
+    const completedDiagnostics = harness.loopBreakerDiagnostics.filter(
+      (d) => d.sessionId === f.sessionId && d.phase === 'completed',
+    )
+    expect(completedDiagnostics).toHaveLength(1)
+  }, 20_000)
 })

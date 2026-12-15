@@ -5,9 +5,11 @@ import {
   LEAD_ROLE_ID,
   LOCAL_TELEMETRY_MAX_NATIVE_BINDINGS,
   LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS,
+  LOCAL_TELEMETRY_MAX_RECENT_FAILED_ACTIVITIES,
   LOCAL_TELEMETRY_MAX_RECENT_RUNS,
   localTelemetryReasonCodeSchema,
   localTelemetrySessionStateSchema,
+  sanitizeTelemetryToolName,
   type LocalTelemetryReasonCode,
   type LocalTelemetryRunMetadata,
   type LocalTelemetrySessionState,
@@ -16,6 +18,7 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import {
+  agentRunActivities,
   agentRuns,
   collaborationInputs,
   nativeAgentContexts,
@@ -257,6 +260,7 @@ function sanitizeDeclineReason(value: string | null | undefined): LocalTelemetry
 export function readLocalTelemetrySessionState(
   database: PactDrizzleDatabase,
   sessionId: string | null,
+  options?: { readonly loopBreaker?: LocalTelemetrySessionState['loopBreaker'] | undefined },
 ): LocalTelemetrySessionState {
   const capturedAt = new Date().toISOString()
 
@@ -279,6 +283,8 @@ export function readLocalTelemetrySessionState(
       unsettledRuns: [],
       nativeBindings: [],
       recentDelegations: [],
+      recentFailedActivities: [],
+      loopBreaker: null,
     })
   }
 
@@ -309,6 +315,8 @@ export function readLocalTelemetrySessionState(
       unsettledRuns: [],
       nativeBindings: [],
       recentDelegations: [],
+      recentFailedActivities: [],
+      loopBreaker: null,
     })
   }
 
@@ -477,6 +485,53 @@ export function readLocalTelemetrySessionState(
     )
     .slice(0, LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS)
 
+  const candidateRunIds = [...new Set([...runRows, ...unsettledRunRows].map((row) => row.id))]
+  // Uses `agent_run_activities_run_status_idx (run_id, status)` backwards by `rowid DESC` per
+  // `(run_id, status)` bucket so every SQLite read is strictly `LIMIT 24` with zero temp B-tree.
+  const boundedFailedCandidates: Array<{
+    id: string
+    runId: string
+    agentId: 'claude' | 'codex' | 'agy'
+    kind: 'reasoning' | 'tool'
+    toolName: string | null
+    status: 'running' | 'completed' | 'failed' | 'interrupted'
+    segmentOrdinal: number
+    sequence: number
+    createdAt: string
+    updatedAt: string
+  }> = []
+  for (const runId of candidateRunIds) {
+    for (const status of ['failed', 'interrupted'] as const) {
+      const rows = database
+        .select({
+          id: agentRunActivities.id,
+          runId: agentRunActivities.runId,
+          agentId: agentRunActivities.agentId,
+          kind: agentRunActivities.kind,
+          toolName: agentRunActivities.toolName,
+          status: agentRunActivities.status,
+          segmentOrdinal: agentRunActivities.segmentOrdinal,
+          sequence: agentRunActivities.sequence,
+          createdAt: agentRunActivities.createdAt,
+          updatedAt: agentRunActivities.updatedAt,
+        })
+        .from(agentRunActivities)
+        .where(and(eq(agentRunActivities.runId, runId), eq(agentRunActivities.status, status)))
+        .orderBy(sql`rowid DESC`)
+        .limit(LOCAL_TELEMETRY_MAX_RECENT_FAILED_ACTIVITIES)
+        .all()
+      boundedFailedCandidates.push(...rows)
+    }
+  }
+  const failedActivityRows = boundedFailedCandidates
+    .toSorted(
+      (left, right) =>
+        right.sequence - left.sequence ||
+        right.updatedAt.localeCompare(left.updatedAt) ||
+        right.id.localeCompare(left.id),
+    )
+    .slice(0, LOCAL_TELEMETRY_MAX_RECENT_FAILED_ACTIVITIES)
+
   return localTelemetrySessionStateSchema.parse({
     capturedAt,
     sessionId,
@@ -529,5 +584,23 @@ export function readLocalTelemetrySessionState(
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     })),
+    recentFailedActivities: failedActivityRows
+      .filter(
+        (row): row is typeof row & { readonly status: 'failed' | 'interrupted' } =>
+          row.status === 'failed' || row.status === 'interrupted',
+      )
+      .map((row) => ({
+        id: row.id.slice(0, 128),
+        runId: row.runId,
+        agentId: row.agentId,
+        kind: row.kind,
+        toolName: sanitizeTelemetryToolName(row.toolName),
+        status: row.status,
+        segmentOrdinal: row.segmentOrdinal,
+        sequence: row.sequence,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      })),
+    loopBreaker: options?.loopBreaker ?? null,
   })
 }

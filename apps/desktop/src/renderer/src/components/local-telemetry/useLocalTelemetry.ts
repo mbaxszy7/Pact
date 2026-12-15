@@ -9,6 +9,7 @@ import {
   type LocalTelemetryCapturePrompt,
   type LocalTelemetryCategory,
   type LocalTelemetryExtraImageInput,
+  type LocalTelemetryRemoteViewInput,
   type LocalTelemetryStateSnapshot,
   type LocalTelemetryStatus,
 } from '@pact/contracts'
@@ -143,11 +144,17 @@ function applyAnalysisEventToState(
   }
 }
 
-export function useLocalTelemetry(sessionId: string | null) {
+export function useLocalTelemetry(
+  sessionId: string | null,
+  remoteView?: LocalTelemetryRemoteViewInput,
+) {
   const [status, setStatus] = useState<LocalTelemetryStatus | null>(null)
   const [stateSnapshot, setStateSnapshot] = useState<LocalTelemetryStateSnapshot | null>(null)
   const [prompt, setPrompt] = useState<LocalTelemetryCapturePrompt | null>(null)
   const [frozenSessionId, setFrozenSessionId] = useState<string | null>(null)
+  const [frozenRemoteView, setFrozenRemoteView] = useState<
+    LocalTelemetryRemoteViewInput | undefined
+  >(undefined)
   const [includeWindowScreenshot, setIncludeWindowScreenshot] = useState(true)
   const [category, setCategory] = useState<LocalTelemetryCategory | null>(null)
   const [note, setNote] = useState('')
@@ -160,6 +167,11 @@ export function useLocalTelemetry(sessionId: string | null) {
   useEffect(() => {
     sessionIdRef.current = sessionId
   }, [sessionId])
+
+  const remoteViewRef = useRef<LocalTelemetryRemoteViewInput | undefined>(remoteView)
+  useEffect(() => {
+    remoteViewRef.current = remoteView
+  }, [remoteView])
 
   const activeCaptureIdRef = useRef<string | null>(null)
   const observedAnalysisStatusRef = useRef<Map<string, LocalTelemetryAnalysisEvent['status']>>(
@@ -299,6 +311,7 @@ export function useLocalTelemetry(sessionId: string | null) {
       const currentSessionId = sessionIdRef.current
       // Freeze the local session identity and trigger immediate DB state snapshot at capture instant.
       setFrozenSessionId(currentSessionId)
+      setFrozenRemoteView(remoteViewRef.current)
       prepareCapturePromiseRef.current = api.prepareCapture
         ? api
             .prepareCapture({ captureId: nextPrompt.captureId, sessionId: currentSessionId })
@@ -496,6 +509,7 @@ export function useLocalTelemetry(sessionId: string | null) {
             dataBase64,
           })),
           runAnalysis,
+          ...(frozenRemoteView ? { remoteView: frozenRemoteView } : {}),
         })
 
         // Guard against a newer capture prompt arriving while this save request was in flight.
@@ -577,6 +591,7 @@ export function useLocalTelemetry(sessionId: string | null) {
       prompt,
       savingMode,
       frozenSessionId,
+      frozenRemoteView,
       includeWindowScreenshot,
       category,
       note,

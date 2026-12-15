@@ -276,11 +276,31 @@ export function canonicalToolKey(toolName: string, args: unknown): string {
 
 const DEFAULT_BREAKER_RUN_KEY = '__session__'
 const MAX_TRACKED_BREAKER_RUNS = 32
+const MAX_IN_FLIGHT_BREAKER_TOOLS = 128
+
+interface InFlightToolRecord {
+  readonly generation: number
+  readonly startWaveEpoch: number
+  readonly compactionExempt: boolean
+}
+
+export interface LoopBreakerAlertSnapshot {
+  readonly status: 'warning' | 'paused_for_user'
+  readonly reason?: LoopBreakerReason | undefined
+  readonly toolName?: string | undefined
+  readonly roleSlug?: string | undefined
+  readonly repeatCount?: number | undefined
+  readonly updatedAt: string
+  readonly clearedAt?: string | undefined
+}
 
 interface RunBreakerStreak {
   lastToolKey: string | undefined
   repeatToolCount: number
   consecutiveErrorCount: number
+  errorWaveEpoch: number
+  resetGeneration: number
+  inFlightTools: Map<string, InFlightToolRecord>
   compactionStartedAtMs: number | undefined
   compactionEndedAtMs: number | undefined
 }
@@ -313,9 +333,53 @@ export class LoopCircuitBreaker {
   private alertOwnerRunId: string | undefined
   private autoPauseTriggered = false
   private updatedAtMs: number | undefined
+  private lastAlert: LoopBreakerAlertSnapshot | undefined
 
   constructor(policy: Partial<LoopCircuitBreakerPolicy> = {}) {
     this.policy = { ...DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY, ...policy }
+  }
+
+  private recordInFlightTool(
+    streak: RunBreakerStreak,
+    toolCallId: string | undefined,
+    compactionExempt: boolean,
+  ): void {
+    if (!toolCallId) return
+    if (
+      !streak.inFlightTools.has(toolCallId) &&
+      streak.inFlightTools.size >= MAX_IN_FLIGHT_BREAKER_TOOLS
+    ) {
+      let evictKey: string | undefined
+      for (const [id, entry] of streak.inFlightTools) {
+        if (entry.generation < streak.resetGeneration) {
+          evictKey = id
+          break
+        }
+      }
+      evictKey ??= streak.inFlightTools.keys().next().value
+      if (evictKey !== undefined) streak.inFlightTools.delete(evictKey)
+    }
+    streak.inFlightTools.set(toolCallId, {
+      generation: streak.resetGeneration,
+      startWaveEpoch: streak.errorWaveEpoch,
+      compactionExempt,
+    })
+  }
+
+  private resetAllRunStreaksPreservingInFlight(): void {
+    for (const [key, streak] of this.runStreaks) {
+      streak.lastToolKey = undefined
+      streak.repeatToolCount = 0
+      streak.consecutiveErrorCount = 0
+      streak.resetGeneration += 1
+      if (
+        streak.inFlightTools.size === 0 &&
+        streak.compactionStartedAtMs === undefined &&
+        streak.compactionEndedAtMs === undefined
+      ) {
+        this.runStreaks.delete(key)
+      }
+    }
   }
 
   private streakFor(runId?: string): RunBreakerStreak {
@@ -330,6 +394,9 @@ export class LoopCircuitBreaker {
       lastToolKey: undefined,
       repeatToolCount: 0,
       consecutiveErrorCount: 0,
+      errorWaveEpoch: 0,
+      resetGeneration: 0,
+      inFlightTools: new Map(),
       compactionStartedAtMs: undefined,
       compactionEndedAtMs: undefined,
     }
@@ -395,6 +462,7 @@ export class LoopCircuitBreaker {
     streak.lastToolKey = undefined
     streak.repeatToolCount = 0
     streak.consecutiveErrorCount = 0
+    streak.resetGeneration += 1
     if (runId === undefined) {
       this.lastFailedDelegationRole = undefined
       this.lastFailedDelegationBatchId = undefined
@@ -420,7 +488,7 @@ export class LoopCircuitBreaker {
   }
 
   onUserPromptOrSteer(nowMs: number): LoopBreakerDecision {
-    this.runStreaks.clear()
+    this.resetAllRunStreaksPreservingInFlight()
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
@@ -431,7 +499,7 @@ export class LoopCircuitBreaker {
   }
 
   onDistinctProgress(nowMs: number): LoopBreakerDecision {
-    this.runStreaks.clear()
+    this.resetAllRunStreaksPreservingInFlight()
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
@@ -449,7 +517,7 @@ export class LoopCircuitBreaker {
     if (action === 'ignore' || action === 'dismiss') {
       this.warningCooldownUntilMs = Math.max(this.warningCooldownUntilMs, cooldownUntil)
     }
-    this.runStreaks.clear()
+    this.resetAllRunStreaksPreservingInFlight()
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
@@ -458,21 +526,24 @@ export class LoopCircuitBreaker {
 
   onToolCall(input: {
     readonly runId?: string | undefined
+    readonly toolCallId?: string | undefined
     readonly roleSlug: string
     readonly toolName: string
     readonly args?: unknown
     readonly argSignature?: string | undefined
     readonly nowMs: number
   }): LoopBreakerDecision {
-    const { runId, roleSlug, toolName, args, argSignature, nowMs } = input
+    const { runId, toolCallId, roleSlug, toolName, args, argSignature, nowMs } = input
+    if (argSignature === undefined && args === undefined) {
+      return this.onUnsignedToolCall(nowMs, runId, toolCallId)
+    }
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
-    if (this.isCompactionExempt(nowMs, runId)) {
+    const exempt = this.isCompactionExempt(nowMs, runId)
+    const streak = this.streakFor(runKey)
+    this.recordInFlightTool(streak, toolCallId, exempt)
+    if (exempt) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    if (argSignature === undefined && args === undefined) {
-      return this.onUnsignedToolCall(nowMs, runId)
-    }
-    const streak = this.streakFor(runKey)
     const key = argSignature ?? canonicalToolKey(toolName, args)
     if (key === streak.lastToolKey) {
       streak.repeatToolCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, streak.repeatToolCount + 1)
@@ -524,12 +595,14 @@ export class LoopCircuitBreaker {
    * `repeat_tool` streak (preventing non-consecutive signed calls from falsely escalating),
    * while preserving independent error and delegation streaks.
    */
-  onUnsignedToolCall(nowMs: number, runId?: string): LoopBreakerDecision {
+  onUnsignedToolCall(nowMs: number, runId?: string, toolCallId?: string): LoopBreakerDecision {
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
-    if (this.isCompactionExempt(nowMs, runId)) {
+    const exempt = this.isCompactionExempt(nowMs, runId)
+    const streak = this.streakFor(runKey)
+    this.recordInFlightTool(streak, toolCallId, exempt)
+    if (exempt) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    const streak = this.streakFor(runKey)
     streak.lastToolKey = undefined
     streak.repeatToolCount = 0
     if (
@@ -543,22 +616,40 @@ export class LoopCircuitBreaker {
     return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
   }
 
+  onToolInterrupted(runId?: string, toolCallId?: string): void {
+    if (!toolCallId) return
+    const streak = this.runStreaks.get(runId || DEFAULT_BREAKER_RUN_KEY)
+    streak?.inFlightTools.delete(toolCallId)
+  }
+
   onToolError(input: {
     readonly runId?: string | undefined
+    readonly toolCallId?: string | undefined
     readonly roleSlug: string
     readonly toolName: string
     readonly nowMs: number
   }): LoopBreakerDecision {
-    const { runId, roleSlug, toolName, nowMs } = input
+    const { runId, toolCallId, roleSlug, toolName, nowMs } = input
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
-    if (this.isCompactionExempt(nowMs, runId)) {
+    const streak = this.streakFor(runKey)
+    const inFlight = toolCallId ? streak.inFlightTools.get(toolCallId) : undefined
+    if (toolCallId) streak.inFlightTools.delete(toolCallId)
+    if (this.isCompactionExempt(nowMs, runId) || inFlight?.compactionExempt) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    const streak = this.streakFor(runKey)
+    if (inFlight !== undefined && inFlight.generation < streak.resetGeneration) {
+      // Pre-steer or pre-compaction in-flight calls cannot initiate post-reset failure waves.
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    }
+    if (inFlight !== undefined && inFlight.startWaveEpoch < streak.errorWaveEpoch) {
+      // Tool invocations launched concurrently in an already-counted error wave count at most once.
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    }
     streak.consecutiveErrorCount = Math.min(
       LOOP_BREAKER_MAX_REPEAT_COUNT,
       streak.consecutiveErrorCount + 1,
     )
+    streak.errorWaveEpoch += 1
     if (nowMs < this.errorJudgedUntilMs || nowMs < this.warningCooldownUntilMs) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
@@ -587,9 +678,14 @@ export class LoopCircuitBreaker {
     return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
   }
 
-  onToolSuccess(nowMs: number, runId?: string): LoopBreakerDecision {
+  onToolSuccess(nowMs: number, runId?: string, toolCallId?: string): LoopBreakerDecision {
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
     const streak = this.streakFor(runKey)
+    const inFlight = toolCallId ? streak.inFlightTools.get(toolCallId) : undefined
+    if (toolCallId) streak.inFlightTools.delete(toolCallId)
+    if (inFlight !== undefined && inFlight.generation < streak.resetGeneration) {
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    }
     streak.consecutiveErrorCount = 0
     if (
       this.status === 'warning' &&
@@ -677,6 +773,10 @@ export class LoopCircuitBreaker {
     }
   }
 
+  getLastAlert(): LoopBreakerAlertSnapshot | undefined {
+    return this.lastAlert
+  }
+
   private warn(input: {
     readonly reason: LoopBreakerReason
     readonly roleSlug: string
@@ -707,6 +807,14 @@ export class LoopCircuitBreaker {
     this.alertOwnerRunId = input.ownerScope === 'run' ? input.ownerRunId : undefined
     this.autoPauseTriggered = false
     this.updatedAtMs = input.nowMs
+    this.lastAlert = {
+      status: 'warning',
+      reason: input.reason,
+      toolName: safeTool,
+      roleSlug: safeRole,
+      repeatCount: boundedCount,
+      updatedAt: new Date(input.nowMs).toISOString(),
+    }
     return { state: this.getState(input.nowMs), changed, shouldAutoPause: false }
   }
 
@@ -730,6 +838,13 @@ export class LoopCircuitBreaker {
       }
       this.autoPauseTriggered = true
       this.updatedAtMs = input.nowMs
+      if (this.lastAlert) {
+        this.lastAlert = {
+          ...this.lastAlert,
+          status: 'paused_for_user',
+          updatedAt: new Date(input.nowMs).toISOString(),
+        }
+      }
       if (input.reason === 'repeat_error') {
         this.errorJudgedUntilMs = Math.max(
           this.errorJudgedUntilMs,
@@ -761,6 +876,14 @@ export class LoopCircuitBreaker {
     this.alertOwnerScope = input.ownerScope
     this.alertOwnerRunId = input.ownerScope === 'run' ? input.ownerRunId : undefined
     this.updatedAtMs = input.nowMs
+    this.lastAlert = {
+      status: 'paused_for_user',
+      reason: input.reason,
+      toolName: safeTool,
+      roleSlug: safeRole,
+      repeatCount: boundedCount,
+      updatedAt: new Date(input.nowMs).toISOString(),
+    }
     if (shouldAutoPause) {
       this.autoPauseTriggered = true
       if (input.reason === 'repeat_error') {
@@ -788,7 +911,15 @@ export class LoopCircuitBreaker {
     this.alertOwnerScope = 'none'
     this.alertOwnerRunId = undefined
     this.autoPauseTriggered = false
-    if (changed) this.updatedAtMs = nowMs
+    if (changed) {
+      this.updatedAtMs = nowMs
+      if (this.lastAlert && !this.lastAlert.clearedAt) {
+        this.lastAlert = {
+          ...this.lastAlert,
+          clearedAt: new Date(nowMs).toISOString(),
+        }
+      }
+    }
     return { state: this.getState(nowMs), changed, shouldAutoPause: false }
   }
 }

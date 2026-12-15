@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { runFailureKindSchema } from './conversation-contracts.js'
+import { loopBreakerReasonSchema, loopBreakerStatusSchema } from './observability.js'
 import { delegationResumeFailureCodeSchema, USER_SKIPPED_QUEUED_REASON } from './roles.js'
 
 export const LOCAL_TELEMETRY_CONFIG_FILENAME = 'local-telemetry.json' as const
@@ -22,7 +23,17 @@ export const LOCAL_TELEMETRY_MAX_NOTE_CHARS = 4_000
 export const LOCAL_TELEMETRY_MAX_RECENT_RUNS = 20
 export const LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS = 32
 export const LOCAL_TELEMETRY_MAX_NATIVE_BINDINGS = 16
+export const LOCAL_TELEMETRY_MAX_RECENT_FAILED_ACTIVITIES = 24
 export const LOCAL_TELEMETRY_SESSION_STATE_TIMEOUT_MS = 3_000
+
+const SAFE_TELEMETRY_TOOL_NAME_RE = /^[A-Za-z0-9._:/-]{1,128}$/u
+
+export function sanitizeTelemetryToolName(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return null
+  return SAFE_TELEMETRY_TOOL_NAME_RE.test(trimmed) ? trimmed : 'redacted_tool'
+}
 
 export const localTelemetryCategorySchema = z.enum([
   'multi_agent',
@@ -174,6 +185,13 @@ export const localTelemetryAnalysisErrorCodeSchema = z.enum([
 ])
 export type LocalTelemetryAnalysisErrorCode = z.infer<typeof localTelemetryAnalysisErrorCodeSchema>
 
+export const localTelemetryRemoteViewInputSchema = z.strictObject({
+  hostKey: z.string().min(1).max(160),
+  hostLabel: z.string().min(1).max(160).optional(),
+  remoteSessionId: z.string().uuid().nullable(),
+})
+export type LocalTelemetryRemoteViewInput = z.infer<typeof localTelemetryRemoteViewInputSchema>
+
 export const localTelemetrySaveInputSchema = z.strictObject({
   captureId: z.string().uuid(),
   sessionId: z.string().uuid().nullable().optional(),
@@ -185,6 +203,7 @@ export const localTelemetrySaveInputSchema = z.strictObject({
     .max(LOCAL_TELEMETRY_MAX_EXTRA_IMAGES)
     .default([]),
   runAnalysis: z.boolean().default(false),
+  remoteView: localTelemetryRemoteViewInputSchema.optional(),
 })
 export type LocalTelemetrySaveInput = z.infer<typeof localTelemetrySaveInputSchema>
 
@@ -419,6 +438,47 @@ export type LocalTelemetryNativeBindingMetadata = z.infer<
   typeof localTelemetryNativeBindingMetadataSchema
 >
 
+export const localTelemetryFailedActivityMetadataSchema = z.strictObject({
+  id: z.string().max(128),
+  runId: z.string().uuid(),
+  agentId: z.enum(['claude', 'codex', 'agy']),
+  kind: z.enum(['reasoning', 'tool']),
+  toolName: z.string().max(128).nullable(),
+  status: z.enum(['failed', 'interrupted']),
+  segmentOrdinal: boundedCount,
+  sequence: boundedCount,
+  createdAt: z.string().max(64),
+  updatedAt: z.string().max(64),
+})
+export type LocalTelemetryFailedActivityMetadata = z.infer<
+  typeof localTelemetryFailedActivityMetadataSchema
+>
+
+export const localTelemetryLoopBreakerAlertSchema = z.strictObject({
+  status: z.enum(['warning', 'paused_for_user']),
+  reason: loopBreakerReasonSchema.nullable(),
+  toolName: z.string().max(128).nullable(),
+  roleSlug: z.string().max(128).nullable(),
+  repeatCount: boundedCount.nullable(),
+  updatedAt: z.string().max(64),
+  clearedAt: z.string().max(64).nullable(),
+})
+export type LocalTelemetryLoopBreakerAlert = z.infer<typeof localTelemetryLoopBreakerAlertSchema>
+
+export const localTelemetryLoopBreakerSnapshotSchema = z.strictObject({
+  status: loopBreakerStatusSchema,
+  autoPauseEnabled: z.boolean(),
+  reason: loopBreakerReasonSchema.nullable(),
+  toolName: z.string().max(128).nullable(),
+  roleSlug: z.string().max(128).nullable(),
+  repeatCount: boundedCount.nullable(),
+  updatedAt: z.string().max(64).nullable(),
+  lastAlert: localTelemetryLoopBreakerAlertSchema.nullable(),
+})
+export type LocalTelemetryLoopBreakerSnapshot = z.infer<
+  typeof localTelemetryLoopBreakerSnapshotSchema
+>
+
 export const localTelemetrySessionStateSchema = z.strictObject({
   capturedAt: z.iso.datetime(),
   sessionId: z.string().uuid().nullable(),
@@ -432,5 +492,10 @@ export const localTelemetrySessionStateSchema = z.strictObject({
   recentDelegations: z
     .array(localTelemetryDelegationMetadataSchema)
     .max(LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS),
+  recentFailedActivities: z
+    .array(localTelemetryFailedActivityMetadataSchema)
+    .max(LOCAL_TELEMETRY_MAX_RECENT_FAILED_ACTIVITIES)
+    .default([]),
+  loopBreaker: localTelemetryLoopBreakerSnapshotSchema.nullable().default(null),
 })
 export type LocalTelemetrySessionState = z.infer<typeof localTelemetrySessionStateSchema>

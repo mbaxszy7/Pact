@@ -910,7 +910,27 @@ function App(): React.JSX.Element {
     : sideChatsTabVisible && activeSideChatId
       ? activeSideChatId
       : (selectedSessionId ?? null)
-  const localTelemetry = useLocalTelemetry(activeLocalTelemetrySessionId)
+  const rawRemoteTelemetrySessionId = remoteControl.isRemoteActive
+    ? sideChatsTabVisible && activeSideChatId
+      ? activeSideChatId
+      : (selectedSessionId ?? null)
+    : null
+  const remoteTelemetryView = remoteControl.isRemoteActive
+    ? {
+        hostKey: remoteControl.activeHost?.hostKey ?? remoteControl.activeHostKey,
+        ...(remoteControl.activeHost?.hostName
+          ? { hostLabel: remoteControl.activeHost.hostName }
+          : {}),
+        remoteSessionId:
+          rawRemoteTelemetrySessionId &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(
+            rawRemoteTelemetrySessionId,
+          )
+            ? rawRemoteTelemetrySessionId
+            : null,
+      }
+    : undefined
+  const localTelemetry = useLocalTelemetry(activeLocalTelemetrySessionId, remoteTelemetryView)
   const effectiveSettingsPage: SettingsPage =
     settingsPage === 'local-telemetry' && !localTelemetry.enabled
       ? 'session-defaults'

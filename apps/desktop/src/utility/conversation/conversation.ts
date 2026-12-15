@@ -351,6 +351,10 @@ export class Conversation {
     return this.core.respondLoopBreaker(input)
   }
 
+  getLoopBreakerTelemetrySnapshot(sessionId: string | null) {
+    return this.core.getLoopBreakerTelemetrySnapshot(sessionId)
+  }
+
   writeImage(input: ImageWriteInput, owner: string): Promise<RpcResult<ImageWriteState>> {
     return this.core.writeImage(input, owner)
   }

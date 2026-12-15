@@ -26,51 +26,34 @@ const MAX_STDERR_BYTES = 64 * 1024
 const TIMEOUT_GRACE_MS = 15_000
 const KILL_GRACE_MS = 3_000
 const RELEASE_POLL_MS = 50
-const MAX_AUTO_CONTINUATIONS = 2
 
-const ANALYSIS_PROMPT_FILENAME = 'analysis-prompt.md'
 const ANALYSIS_SETTINGS_FILENAME = 'analysis-settings.json'
 const UNSAFE_WINDOWS_CMD_METACHARS = /[&|<>^%!"\r\n\0]/u
 const WINDOWS_DRIVE_ABSOLUTE_PATH = /^[A-Za-z]:\\(?:[^\\/:*?"<>|]+\\)*[^\\/:*?"<>|]*$/u
 const SAFE_CONVERSATION_ID = /^[A-Za-z0-9._:-]{1,128}$/u
 
-const SAFE_READ_ONLY_ARG_RE = `(?:[^\\s;&|\`$<>\\r\\n"']+|"[^"\`$<>\\r\\n]*"|'[^'\\r\\n]*')`
-
 const CONTINUATION_PROMPT =
-  'ROUTER_OFF\n请基于当前会话已收集的现场快照、日志与源码证据继续完成剩余核查，直接输出完整的 6 章节简体中文 Markdown 诊断报告（无需重复读取已确认的文件）。'
-
-const NON_RETRYABLE_ERROR_RE =
-  /not recognized as a known model|invalid model selection|authentication required|not logged in|denied headless action|permission_denied|unauthorized|quota|rate[\s_-]*limit|billing|unknown flag|unknown option/iu
+  'ROUTER_OFF\n请仅使用内置 read_file 工具（严禁执行任何终端命令），基于当前会话已收集的现场快照、recent-logs.jsonl、session-state.json 与源码证据继续完成剩余核查，直接输出完整的 6 章节简体中文 Markdown 诊断报告（无需重复读取已确认的文件）。'
 
 /**
- * Session-only read-only settings passed via `agy --settings <file>` (never mutates user settings).
- * - Explicitly locks `agentMode: ""` (default mode, not `auto` / `accept-edits`), `toolPermission: "request-review"`,
- *   `allowNonWorkspaceAccess: false`, and `enableTerminalSandbox: true`.
- * - Uses highest-precedence `permissions.deny` (`Deny > Ask > Allow`) to physically block `write_file(*)`,
- *   `mcp(*)`, `read_url(*)`, `execute_url(*)`, dangerous write/exec smuggling flags, `git -c` overrides,
- *   and mutating commands even on machines where global Antigravity settings use Turbo / always-proceed.
+ * Session-only physical read-only settings passed via `agy --settings <file>` (never mutates user settings).
+ * - Relies on `agy`'s workspace boundary (`cwd` + `--add-dir <snapshotDir>` + `--add-dir <logsDir>`)
+ *   so built-in `read_file` works directly inside approved directories while leaving `permissions.allow` empty.
+ * - Explicitly locks `agentMode: ""`, `toolPermission: "request-review"`, and physically denies all
+ *   mutating, terminal/command, MCP, and network namespaces at highest `permissions.deny` precedence.
  */
 export const READ_ONLY_AGY_SETTINGS_JSON = `${JSON.stringify(
   {
     agentMode: '',
     toolPermission: 'request-review',
-    allowNonWorkspaceAccess: false,
-    enableTerminalSandbox: true,
     permissions: {
-      allow: [
-        `command(regex:^(ls|dir|rg|grep|head|tail|wc|cat|Get-ChildItem|Get-Content|Select-String)(?:\\s+${SAFE_READ_ONLY_ARG_RE})*$)`,
-        `command(regex:^git\\s+(grep|log|status|show|ls-files|rev-parse|diff)(?:\\s+${SAFE_READ_ONLY_ARG_RE})*$)`,
-      ],
       deny: [
         'write_file(*)',
+        'command(*)',
+        'unsandboxed(*)',
         'mcp(*)',
         'read_url(*)',
         'execute_url(*)',
-        'command(regex:.*(?:^|\\s)(?:--output(?:=|\\s|$)|--open-files-in-pager(?:=|\\s|$)|-O(?:\\S*|\\s|$)|--pre(?:=|\\s|$)|--pre-glob(?:=|\\s|$)|--to-command(?:=|\\s|$)|--exec(?:=|\\s|$)|--ext-diff(?:=|\\s|$)|--textconv(?:=|\\s|$)).*)',
-        'command(regex:^git(?:\\s+-[^\\s]+)*\\s+-C(?:\\S*|\\s|$).*)',
-        'command(regex:^git\\s+.*(?:^|\\s)(?:-c(?:\\S*|\\s|$)|--config-env(?:=|\\s|$)|--git-dir(?:=|\\s|$)|--work-tree(?:=|\\s|$)|--exec-path(?:=|\\s|$)).*)',
-        'command(regex:^git(?:\\s+[^\\s]+)*\\s+(commit|push|pull|fetch|checkout|switch|reset|clean|restore|stash|merge|rebase|cherry-pick|am|apply|tag|branch|worktree|rm|mv|add|init|clone|config|gc|prune)(?:\\s|$).*)',
-        'command(regex:^(rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|ren|mkdir|md|touch|chmod|chown|icacls|attrib|Set-Content|Add-Content|Out-File|Clear-Content|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Invoke-Expression|iex|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|Start-Process|curl|wget|node|python|python3|pwsh|powershell|cmd|bash|sh|zsh)(?:\\s|$).*)',
       ],
     },
   },
@@ -116,9 +99,6 @@ export type AgyExecutableResolution =
 
 export interface LocalTelemetryAnalyzerOptions {
   readonly resolveAgyExecutable?: (() => Promise<AgyExecutableResolution>) | undefined
-  readonly canCommitBytes?:
-    | ((snapshotId: string, additionalBytes: number) => Promise<boolean>)
-    | undefined
   readonly reserveCommitBytes?:
     | ((snapshotId: string, additionalBytes: number) => Promise<(() => void) | null>)
     | undefined
@@ -130,8 +110,6 @@ export interface LocalTelemetryAnalyzerOptions {
   readonly env?: NodeJS.ProcessEnv | undefined
   readonly killGraceMs?: number | undefined
   readonly timeoutGraceMs?: number | undefined
-  readonly maxWallTimeMs?: number | undefined
-  readonly maxContinuations?: number | undefined
   readonly isProcessGroupAlive?: ((pid: number) => boolean) | undefined
   readonly signalProcessGroup?:
     | ((pid: number, signal: 'SIGTERM' | 'SIGKILL') => boolean)
@@ -149,8 +127,8 @@ export type ParsedAgyAnalysisResult =
       readonly error: string
       readonly isTimeout?: boolean | undefined
       readonly isExternalError?: boolean | undefined
+      readonly softDenied?: boolean | undefined
       readonly conversationId?: string | undefined
-      readonly partialReportText?: string | undefined
     }
 
 export interface AgySpawnSpec {
@@ -257,12 +235,12 @@ function extractDeniedActionsSummary(record: object): string | undefined {
 
 interface ExtractedEnvelopeFields {
   readonly reportText?: string
-  readonly partialText?: string
   readonly textDelta?: string
   readonly conversationId?: string
   readonly errorText?: string
   readonly isExternalError?: boolean
   readonly isTimeout?: boolean
+  readonly softDenied?: boolean
   readonly isStreamEvent?: boolean
   readonly hasProgress?: boolean
 }
@@ -286,8 +264,19 @@ function extractResultPayloadFields(record: object): ExtractedEnvelopeFields {
     readObjectString(record, 'text') ??
     readObjectString(record, 'content') ??
     readObjectString(record, 'output')
+  const message: unknown = Reflect.get(record, 'message')
+  const nestedMessageText = isPlainObject(message)
+    ? (readObjectString(message, 'content') ?? readObjectString(message, 'text'))
+    : undefined
+  const resolvedReportText = directText ?? nestedMessageText
 
   const isExplicitFailureStatus = status !== undefined && status !== 'SUCCESS'
+
+  // Soft-denied headless actions (`denied_actions`) must only pass when status is explicitly SUCCESS.
+  const allowReportText = deniedSummary ? status === 'SUCCESS' : !isExplicitFailureStatus
+  if (allowReportText && !isTimeout && !errorText && resolvedReportText) {
+    return { reportText: resolvedReportText, ...(conversationId ? { conversationId } : {}) }
+  }
 
   if (isExplicitFailureStatus || isTimeout || Boolean(errorText) || Boolean(deniedSummary)) {
     const resolvedError =
@@ -301,20 +290,10 @@ function extractResultPayloadFields(record: object): ExtractedEnvelopeFields {
       ...(conversationId ? { conversationId } : {}),
       errorText: resolvedError,
       isExternalError: Boolean(errorText || deniedSummary),
+      ...(deniedSummary && !errorText && !isExplicitFailureStatus && !isTimeout
+        ? { softDenied: true }
+        : {}),
       ...(isTimeout ? { isTimeout: true } : {}),
-      ...(directText ? { partialText: directText } : {}),
-    }
-  }
-
-  if (directText) {
-    return { reportText: directText, ...(conversationId ? { conversationId } : {}) }
-  }
-
-  const message: unknown = Reflect.get(record, 'message')
-  if (isPlainObject(message)) {
-    const nested = readObjectString(message, 'content') ?? readObjectString(message, 'text')
-    if (nested) {
-      return { reportText: nested, ...(conversationId ? { conversationId } : {}) }
     }
   }
 
@@ -330,7 +309,6 @@ function extractFieldsFromObject(record: object): ExtractedEnvelopeFields {
       readObjectString(record, 'session_id'),
   )
 
-  // Handle `agy --output-format stream-json` NDJSON event envelopes.
   if (eventKind === 'init') {
     return {
       isStreamEvent: true,
@@ -380,7 +358,7 @@ function extractFieldsFromObject(record: object): ExtractedEnvelopeFields {
       return {
         ...extracted,
         isStreamEvent: true,
-        hasProgress: Boolean(extracted.reportText || extracted.partialText || extracted.errorText),
+        hasProgress: Boolean(extracted.reportText || extracted.errorText),
         ...(extracted.conversationId
           ? { conversationId: extracted.conversationId }
           : topConversationId
@@ -393,64 +371,40 @@ function extractFieldsFromObject(record: object): ExtractedEnvelopeFields {
   const fallback = extractResultPayloadFields(record)
   return {
     ...fallback,
-    hasProgress: Boolean(fallback.reportText || fallback.partialText || fallback.errorText),
+    hasProgress: Boolean(fallback.reportText || fallback.errorText),
   }
 }
 
 interface StreamAccumulator {
   conversationId: string | undefined
   lastReportText: string | undefined
-  bestPartialText: string | undefined
   terminalErrorText: string | undefined
   terminalErrorIsExternal: boolean
+  terminalSoftDenied: boolean
   terminalTimeout: boolean
-  streamedChunks: string[]
   streamedBytes: number
   streamOverflowed: boolean
   parsedJsonLines: number
   malformedLine: boolean
   initSeen: boolean
+  hadStreamProgress: boolean
 }
 
 function createStreamAccumulator(): StreamAccumulator {
   return {
     conversationId: undefined,
     lastReportText: undefined,
-    bestPartialText: undefined,
     terminalErrorText: undefined,
     terminalErrorIsExternal: false,
+    terminalSoftDenied: false,
     terminalTimeout: false,
-    streamedChunks: [],
     streamedBytes: 0,
     streamOverflowed: false,
     parsedJsonLines: 0,
     malformedLine: false,
     initSeen: false,
+    hadStreamProgress: false,
   }
-}
-
-function updateBestPartialText(acc: StreamAccumulator, candidate: string | undefined): void {
-  if (!candidate) return
-  const trimmed = candidate.trim()
-  if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_REPORT_BYTES) return
-  if (!acc.bestPartialText || trimmed.length >= acc.bestPartialText.length) {
-    acc.bestPartialText = trimmed
-  }
-}
-
-function selectBestPartialText(
-  lastReportText: string | undefined,
-  bestPartialText: string | undefined,
-  streamedChunks: readonly string[],
-): string | undefined {
-  let winner = ''
-  for (const raw of [lastReportText, bestPartialText, streamedChunks.join('')]) {
-    const trimmed = raw?.trim() ?? ''
-    if (trimmed.length > winner.length) {
-      winner = trimmed
-    }
-  }
-  return winner.length > 0 ? winner : undefined
 }
 
 function feedStreamLine(acc: StreamAccumulator, rawLine: string): boolean {
@@ -479,15 +433,13 @@ function feedStreamLine(acc: StreamAccumulator, rawLine: string): boolean {
     if (acc.streamedBytes + deltaBytes > MAX_REPORT_BYTES) {
       acc.streamOverflowed = true
     } else {
-      acc.streamedChunks.push(extracted.textDelta)
       acc.streamedBytes += deltaBytes
     }
   }
-  updateBestPartialText(acc, extracted.partialText)
   if (extracted.errorText) {
-    updateBestPartialText(acc, acc.lastReportText)
     acc.terminalErrorText = extracted.errorText
     acc.terminalErrorIsExternal = Boolean(extracted.isExternalError)
+    acc.terminalSoftDenied = Boolean(extracted.softDenied)
     acc.terminalTimeout = Boolean(extracted.isTimeout)
     acc.lastReportText = undefined
   } else if (extracted.reportText) {
@@ -497,45 +449,35 @@ function feedStreamLine(acc: StreamAccumulator, rawLine: string): boolean {
       acc.lastReportText = extracted.reportText
       acc.terminalErrorText = undefined
       acc.terminalErrorIsExternal = false
+      acc.terminalSoftDenied = false
       acc.terminalTimeout = false
     }
   }
+  if (
+    extracted.isStreamEvent &&
+    (extracted.hasProgress || Boolean(extracted.textDelta)) &&
+    !extracted.errorText
+  ) {
+    acc.hadStreamProgress = true
+  }
+  const initialMetadata =
+    !acc.initSeen && (Boolean(extracted.isStreamEvent) || Boolean(extracted.conversationId))
+  if (initialMetadata) acc.initSeen = true
   return (
-    progressedByInitialMetadata(acc, extracted) ||
+    initialMetadata ||
     Boolean(
-      extracted.hasProgress ||
-      extracted.textDelta ||
-      extracted.reportText ||
-      extracted.partialText ||
-      extracted.errorText,
+      extracted.hasProgress || extracted.textDelta || extracted.reportText || extracted.errorText,
     )
   )
 }
 
-function progressedByInitialMetadata(
-  acc: StreamAccumulator,
-  extracted: ExtractedEnvelopeFields,
-): boolean {
-  if (!acc.initSeen && (extracted.isStreamEvent || extracted.conversationId)) {
-    acc.initSeen = true
-    return true
-  }
-  return false
-}
-
 function finalizeStreamAccumulator(acc: StreamAccumulator): ParsedAgyAnalysisResult {
-  const partialReportText = selectBestPartialText(
-    acc.lastReportText,
-    acc.bestPartialText,
-    acc.streamedChunks,
-  )
   if (acc.malformedLine) {
     return {
       ok: false,
       error: 'Antigravity CLI emitted malformed or non-JSON output.',
       isExternalError: false,
       ...(acc.conversationId ? { conversationId: acc.conversationId } : {}),
-      ...(partialReportText ? { partialReportText } : {}),
     }
   }
   if (acc.terminalErrorText) {
@@ -543,9 +485,9 @@ function finalizeStreamAccumulator(acc: StreamAccumulator): ParsedAgyAnalysisRes
       ok: false,
       error: acc.terminalErrorText,
       isExternalError: acc.terminalErrorIsExternal,
+      ...(acc.terminalSoftDenied ? { softDenied: true } : {}),
       ...(acc.terminalTimeout ? { isTimeout: true } : {}),
       ...(acc.conversationId ? { conversationId: acc.conversationId } : {}),
-      ...(partialReportText ? { partialReportText } : {}),
     }
   }
   if (acc.lastReportText) {
@@ -561,7 +503,6 @@ function finalizeStreamAccumulator(acc: StreamAccumulator): ParsedAgyAnalysisRes
       error: 'Antigravity CLI stream ended without a completed report payload.',
       isExternalError: false,
       ...(acc.conversationId ? { conversationId: acc.conversationId } : {}),
-      ...(partialReportText ? { partialReportText } : {}),
     }
   }
   return {
@@ -572,9 +513,8 @@ function finalizeStreamAccumulator(acc: StreamAccumulator): ParsedAgyAnalysisRes
 }
 
 /**
- * Parses `agy --output-format json` and `agy --output-format stream-json` stdout strictly:
- * - Rejects non-JSON plain text, arrays, primitives, unknown objects, and non-SUCCESS statuses.
- * - Preserves `conversationId` and any streamed partial text on error/timeout branches.
+ * Strictly parses `agy --output-format stream-json` NDJSON (and single-line JSON) stdout,
+ * rejecting non-JSON text or non-object roots while preserving `conversationId` on errors.
  */
 export function parseAgyAnalysisOutput(rawStdout: string): ParsedAgyAnalysisResult {
   const trimmed = rawStdout.trim()
@@ -585,51 +525,6 @@ export function parseAgyAnalysisOutput(rawStdout: string): ParsedAgyAnalysisResu
       isExternalError: false,
     }
   }
-
-  // 1. Try single complete JSON document first.
-  try {
-    const parsed: unknown = JSON.parse(trimmed)
-    if (!isPlainObject(parsed)) {
-      return {
-        ok: false,
-        error: 'Antigravity CLI returned an unsupported JSON structure.',
-        isExternalError: false,
-      }
-    }
-    const extracted = extractFieldsFromObject(parsed)
-    if (extracted.errorText) {
-      const partial =
-        extracted.partialText &&
-        Buffer.byteLength(extracted.partialText.trim(), 'utf8') <= MAX_REPORT_BYTES
-          ? extracted.partialText.trim()
-          : undefined
-      return {
-        ok: false,
-        error: extracted.errorText,
-        isExternalError: Boolean(extracted.isExternalError),
-        ...(extracted.isTimeout ? { isTimeout: true } : {}),
-        ...(extracted.conversationId ? { conversationId: extracted.conversationId } : {}),
-        ...(partial ? { partialReportText: partial } : {}),
-      }
-    }
-    if (extracted.reportText) {
-      return {
-        ok: true,
-        reportText: extracted.reportText,
-        ...(extracted.conversationId ? { conversationId: extracted.conversationId } : {}),
-      }
-    }
-    return {
-      ok: false,
-      error: 'Antigravity CLI JSON output did not contain a recognizable report field.',
-      isExternalError: false,
-      ...(extracted.conversationId ? { conversationId: extracted.conversationId } : {}),
-    }
-  } catch {
-    // Fall through to strict NDJSON stream parsing.
-  }
-
-  // 2. Strict NDJSON parsing (every non-empty line must be a valid JSON object).
   const acc = createStreamAccumulator()
   for (const line of trimmed.split(/\r?\n/u)) {
     feedStreamLine(acc, line)
@@ -733,30 +628,9 @@ export function resolveAgySpawnSpec(
       }
     }
 
-    const settingsPath = resolveSnapshotFilePath(
-      input.snapshotDir,
-      ANALYSIS_SETTINGS_FILENAME,
-      platform,
+    const cmdTokens = [validatedExecutable, ...args].map((token) =>
+      /^[A-Za-z0-9._-]+$/u.test(token) ? token : `"${token}"`,
     )
-    const cmdTokens = [
-      `"${validatedExecutable}"`,
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      ...(input.conversationId ? ['--conversation', input.conversationId] : []),
-      '--model',
-      input.model,
-      ...(input.effort ? ['--effort', input.effort] : []),
-      '--add-dir',
-      `"${input.snapshotDir}"`,
-      '--add-dir',
-      `"${input.logsDir}"`,
-      '--settings',
-      `"${settingsPath}"`,
-      '--sandbox',
-      '--disable-slash-commands',
-    ]
     return {
       ok: true,
       spec: {
@@ -773,46 +647,9 @@ export function resolveAgySpawnSpec(
   }
 }
 
-export function buildAnalyzerSpawnEnv(
-  overrideEnv: NodeJS.ProcessEnv | undefined,
-  repoDir: string,
-  platform: NodeJS.Platform = process.platform,
-): NodeJS.ProcessEnv {
+export function buildAnalyzerSpawnEnv(overrideEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...(overrideEnv ?? process.env) }
   delete env.ELECTRON_RUN_AS_NODE
-
-  // Strip inherited Git config entries so caller environment cannot poison indexed safe.directory.
-  for (const key of Object.keys(env)) {
-    const upper = key.toUpperCase()
-    if (
-      upper === 'GIT_CONFIG_COUNT' ||
-      upper === 'GIT_CONFIG_PARAMETERS' ||
-      /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/u.test(upper)
-    ) {
-      delete env[key]
-    }
-  }
-
-  // Enforce non-interactive read-only Git execution (no index optional lock writes / lazy fetches).
-  env.GIT_OPTIONAL_LOCKS = '0'
-  env.GIT_TERMINAL_PROMPT = '0'
-  env.GIT_NO_LAZY_FETCH = '1'
-  env.GIT_LFS_SKIP_SMUDGE = '1'
-  env.GIT_PAGER = 'cat'
-  env.PAGER = 'cat'
-
-  // Scope Git safe.directory strictly to the verified repoDir so Windows cross-owner checkouts
-  // (e.g. BUILTIN\Administrators) do not fail `git grep` or `git status` with dubious ownership.
-  const candidates = [repoDir]
-  if (platform === 'win32') {
-    const slashNormalized = repoDir.replaceAll('\\', '/')
-    if (!candidates.includes(slashNormalized)) candidates.push(slashNormalized)
-  }
-  for (const [index, safeDir] of candidates.entries()) {
-    env[`GIT_CONFIG_KEY_${index}`] = 'safe.directory'
-    env[`GIT_CONFIG_VALUE_${index}`] = safeDir
-  }
-  env.GIT_CONFIG_COUNT = String(candidates.length)
   return env
 }
 
@@ -865,45 +702,6 @@ function buildAnalysisMarkdownDocument(input: {
   return headerLines.join('\n')
 }
 
-function buildPartialAnalysisMarkdownDocument(input: {
-  readonly snapshotId: string
-  readonly capturedAt: string
-  readonly repoDir: string
-  readonly model: string
-  readonly durationMs: number
-  readonly failureKind: LocalTelemetryAnalysisErrorCode
-  readonly conversationId?: string | undefined
-  readonly partialReportText?: string | undefined
-}): string {
-  const lines = [
-    `# Pact Local Telemetry Partial Analysis (${input.snapshotId})`,
-    '',
-    `- **Status**: \`${input.failureKind}\` (incomplete — did not finish as \`analysis.md\`)`,
-    `- **Captured At (UTC)**: ${input.capturedAt}`,
-    `- **Model**: \`${input.model}\``,
-    `- **Duration**: ${(input.durationMs / 1000).toFixed(1)}s`,
-    ...(input.conversationId
-      ? [
-          `- **Antigravity Conversation ID**: \`${input.conversationId}\``,
-          `- **Continue in CLI**: \`cd "${input.repoDir}" && agy -r ${input.conversationId}\``,
-        ]
-      : []),
-    ...(input.partialReportText
-      ? ['', '---', '', '## Partial Output Before Interruption', '', input.partialReportText.trim()]
-      : []),
-    '',
-  ]
-  return lines.join('\n')
-}
-
-function errorCodeForAgyResolutionReason(
-  reason: 'disabled' | 'not_ready' | 'unavailable',
-): LocalTelemetryAnalysisErrorCode {
-  if (reason === 'disabled') return 'cli_disabled'
-  if (reason === 'not_ready') return 'cli_not_ready'
-  return 'cli_unavailable'
-}
-
 interface ActiveAnalysisTask {
   readonly snapshotId: string
   readonly snapshotDir: string
@@ -922,7 +720,6 @@ interface ActiveAnalysisTask {
   pendingTerminalEvent: LocalTelemetryAnalysisEvent | undefined
   conversationId: string | undefined
   inactivityTimer: ReturnType<typeof setTimeout> | undefined
-  maxWallTimer: ReturnType<typeof setTimeout> | undefined
   forceTimer: ReturnType<typeof setTimeout> | undefined
   readonly cleanupPromises: Promise<void>[]
   readonly abortSignalPromise: Promise<void>
@@ -943,11 +740,12 @@ interface AttemptRunOutcome {
     | 'output_too_large'
     | 'invalid_output'
   readonly reportText?: string | undefined
-  readonly partialReportText?: string | undefined
   readonly conversationId?: string | undefined
   readonly errorDetail?: string | undefined
   readonly isExternalError?: boolean | undefined
-  readonly nonRetryable?: boolean | undefined
+  readonly softDenied?: boolean | undefined
+  readonly hadStreamProgress?: boolean | undefined
+  readonly malformedOutput?: boolean | undefined
 }
 
 /**
@@ -956,10 +754,8 @@ interface AttemptRunOutcome {
  * highest-precedence `permissions.deny`) using `stream-json` stdin/stdout.
  *
  * Completion & liveness guarantees:
- * - No fixed short `--print-timeout`: active turns streaming `step_update` / `text_delta` keep
- *   resetting the inactivity watchdog so long deep analyses finish naturally.
- * - Bounded automatic `--conversation <id>` continuation (up to 2 rounds) finishes reports if a
- *   turn ends or stalls mid-investigation after establishing `conversationId`.
+ * - Activity-heartbeat watchdog resets on valid `stream-json` progress events so deep analyses finish cleanly.
+ * - One deterministic `--conversation <id>` wrap-up attempt recovers headless soft-denies or mid-stream drops.
  * - Bounded FIFO queue (1 active + up to 8 queued) ensures consecutive snapshots are never dropped.
  */
 export class LocalTelemetryAnalyzer {
@@ -972,18 +768,6 @@ export class LocalTelemetryAnalyzer {
 
   isBusy(): boolean {
     return this.active !== undefined
-  }
-
-  activeSnapshotId(): string | undefined {
-    return this.active?.snapshotId
-  }
-
-  activeCount(): number {
-    return this.active ? 1 : 0
-  }
-
-  queuedCount(): number {
-    return this.queue.length
   }
 
   getCounts(): { readonly activeCount: number; readonly queuedCount: number } {
@@ -1068,7 +852,6 @@ export class LocalTelemetryAnalyzer {
     const killGraceMs = this.options.killGraceMs ?? KILL_GRACE_MS
     const timeoutGraceMs = this.options.timeoutGraceMs ?? TIMEOUT_GRACE_MS
     const inactivityTimeoutMs = input.analysis.timeoutSec * 1000 + timeoutGraceMs
-    const maxWallTimeMs = this.options.maxWallTimeMs
     const startedAt = Date.now()
     const startedAtIso = new Date(startedAt).toISOString()
 
@@ -1081,10 +864,6 @@ export class LocalTelemetryAnalyzer {
       if (task.inactivityTimer) {
         clearTimeout(task.inactivityTimer)
         task.inactivityTimer = undefined
-      }
-      if (task.maxWallTimer) {
-        clearTimeout(task.maxWallTimer)
-        task.maxWallTimer = undefined
       }
       if (task.forceTimer) {
         clearTimeout(task.forceTimer)
@@ -1206,7 +985,6 @@ export class LocalTelemetryAnalyzer {
       pendingTerminalEvent: undefined,
       conversationId: undefined,
       inactivityTimer: undefined,
-      maxWallTimer: undefined,
       forceTimer: undefined,
       cleanupPromises: [],
       abortSignalPromise,
@@ -1227,16 +1005,7 @@ export class LocalTelemetryAnalyzer {
     }
 
     this.active = task
-
-    // Activity-heartbeat watchdog resets only on recognized valid JSON progress lines; optional maxWallTimeMs overrides only if configured.
     task.resetInactivityTimer()
-    if (maxWallTimeMs !== undefined) {
-      task.maxWallTimer = setTimeout(() => {
-        task.maxWallTimer = undefined
-        task.requestAbort(true)
-      }, maxWallTimeMs)
-      task.maxWallTimer.unref()
-    }
 
     this.emitSafe({
       snapshotId: input.snapshotId,
@@ -1414,10 +1183,6 @@ export class LocalTelemetryAnalyzer {
     if (this.options.reserveCommitBytes) {
       return this.options.reserveCommitBytes(snapshotId, additionalBytes).catch(() => null)
     }
-    if (this.options.canCommitBytes) {
-      const ok = await this.options.canCommitBytes(snapshotId, additionalBytes).catch(() => false)
-      return ok ? () => undefined : null
-    }
     return () => undefined
   }
 
@@ -1459,7 +1224,7 @@ export class LocalTelemetryAnalyzer {
       { platform, env },
     )
     if (!spawnResolution.ok) {
-      return { kind: 'spawn_failed', errorDetail: spawnResolution.error, nonRetryable: true }
+      return { kind: 'spawn_failed', errorDetail: spawnResolution.error }
     }
 
     if (task.aborted || this.disposed || this.shuttingDown) {
@@ -1488,13 +1253,12 @@ export class LocalTelemetryAnalyzer {
       return {
         kind: 'spawn_failed',
         errorDetail: error instanceof Error ? error.message : undefined,
-        nonRetryable: true,
       }
     }
 
     task.child = child
 
-    // Deliver prompt directly over stdin using `stream-json` so Turn 1 never wastes a read_file call.
+    // Deliver prompt directly over stdin using `stream-json` so Turn 1 never writes or reads a prompt file.
     if (child.stdin) {
       child.stdin.on('error', () => undefined)
       try {
@@ -1596,12 +1360,8 @@ export class LocalTelemetryAnalyzer {
 
     const stderrText = Buffer.concat(stderrChunks).toString('utf8')
     const parsed = finalizeStreamAccumulator(acc)
-    const effectiveConversationId =
-      (parsed.ok ? parsed.conversationId : parsed.conversationId) ?? task.conversationId
+    const effectiveConversationId = parsed.conversationId ?? task.conversationId
     if (effectiveConversationId) task.conversationId = effectiveConversationId
-    const recoverablePartialText = parsed.ok
-      ? parsed.reportText.trim() || undefined
-      : parsed.partialReportText
 
     if (this.disposed || this.shuttingDown) {
       return { kind: 'aborted', conversationId: effectiveConversationId }
@@ -1611,7 +1371,6 @@ export class LocalTelemetryAnalyzer {
       return {
         kind: 'timeout',
         conversationId: effectiveConversationId,
-        partialReportText: recoverablePartialText,
         isExternalError: false,
       }
     }
@@ -1625,7 +1384,6 @@ export class LocalTelemetryAnalyzer {
         kind: 'spawn_failed',
         errorDetail: exitResult.error.message,
         isExternalError: true,
-        nonRetryable: true,
       }
     }
 
@@ -1634,7 +1392,6 @@ export class LocalTelemetryAnalyzer {
         return {
           kind: 'timeout',
           conversationId: effectiveConversationId,
-          partialReportText: recoverablePartialText,
           errorDetail: parsed.error,
           isExternalError: Boolean(parsed.isExternalError),
         }
@@ -1642,7 +1399,6 @@ export class LocalTelemetryAnalyzer {
       const parsedError = !parsed.ok ? parsed.error : undefined
       const stderrTrimmed = stderrText.trim()
       const stdoutTrimmed = rawStdoutPreview.trim()
-      const combinedDetail = `${parsedError ?? ''}\n${stderrTrimmed}`
       let detail: string | undefined
       let isExternalError = false
       if (!parsed.ok && parsed.isExternalError && parsedError) {
@@ -1661,10 +1417,11 @@ export class LocalTelemetryAnalyzer {
       return {
         kind: 'cli_execution_failed',
         conversationId: effectiveConversationId,
-        partialReportText: recoverablePartialText,
         errorDetail: detail,
         isExternalError,
-        nonRetryable: NON_RETRYABLE_ERROR_RE.test(combinedDetail),
+        softDenied: !parsed.ok && Boolean(parsed.softDenied),
+        hadStreamProgress: acc.hadStreamProgress,
+        malformedOutput: acc.malformedLine,
       }
     }
 
@@ -1672,9 +1429,7 @@ export class LocalTelemetryAnalyzer {
       return {
         kind: 'output_too_large',
         conversationId: effectiveConversationId,
-        partialReportText: recoverablePartialText,
         isExternalError: false,
-        nonRetryable: true,
       }
     }
 
@@ -1683,24 +1438,20 @@ export class LocalTelemetryAnalyzer {
         return {
           kind: 'timeout',
           conversationId: effectiveConversationId,
-          partialReportText: recoverablePartialText,
           errorDetail: parsed.error,
           isExternalError: Boolean(parsed.isExternalError),
         }
       }
       const stderrTrimmed = stderrText.trim()
-      const combinedDetail = `${parsed.error}\n${stderrTrimmed}`
-      const useStderrPermanent =
-        !parsed.isExternalError &&
-        stderrTrimmed.length > 0 &&
-        NON_RETRYABLE_ERROR_RE.test(stderrTrimmed)
+      const useStderrDetail = !parsed.isExternalError && stderrTrimmed.length > 0
       return {
         kind: 'invalid_output',
         conversationId: effectiveConversationId,
-        partialReportText: recoverablePartialText,
-        errorDetail: useStderrPermanent ? stderrTrimmed : parsed.error,
-        isExternalError: useStderrPermanent ? true : Boolean(parsed.isExternalError),
-        nonRetryable: NON_RETRYABLE_ERROR_RE.test(combinedDetail),
+        errorDetail: useStderrDetail ? stderrTrimmed : parsed.error,
+        isExternalError: useStderrDetail || Boolean(parsed.isExternalError),
+        softDenied: Boolean(parsed.softDenied),
+        hadStreamProgress: acc.hadStreamProgress,
+        malformedOutput: acc.malformedLine,
       }
     }
 
@@ -1750,17 +1501,21 @@ export class LocalTelemetryAnalyzer {
       }
       const resolution = resolutionRace.value
       if (!resolution.ok) {
-        this.emitTerminalFailure(task, errorCodeForAgyResolutionReason(resolution.reason))
+        const code: LocalTelemetryAnalysisErrorCode =
+          resolution.reason === 'disabled'
+            ? 'cli_disabled'
+            : resolution.reason === 'not_ready'
+              ? 'cli_not_ready'
+              : 'cli_unavailable'
+        this.emitTerminalFailure(task, code)
         return
       }
       executable = resolution.executablePath
     }
 
-    const promptFile = join(input.snapshotDir, ANALYSIS_PROMPT_FILENAME)
     const settingsFile = join(input.snapshotDir, ANALYSIS_SETTINGS_FILENAME)
     const promptText = buildLocalTelemetryAnalysisPrompt({ ...input, repoDir })
-    const prepBytes =
-      Buffer.byteLength(promptText, 'utf8') + Buffer.byteLength(READ_ONLY_AGY_SETTINGS_JSON, 'utf8')
+    const prepBytes = Buffer.byteLength(READ_ONLY_AGY_SETTINGS_JSON, 'utf8')
     const rawReservePrep = this.reserveAnalysisOutputBytes(input.snapshotId, prepBytes).then(
       (release) => {
         if (task.aborted || this.disposed || this.shuttingDown) {
@@ -1781,83 +1536,70 @@ export class LocalTelemetryAnalyzer {
       return
     }
 
-    let writePromptOk = false
-    const writePrepPromise = Promise.all([
-      writeFile(promptFile, promptText, { encoding: 'utf8', mode: 0o600 }),
-      writeFile(settingsFile, READ_ONLY_AGY_SETTINGS_JSON, { encoding: 'utf8', mode: 0o600 }),
-    ]).then(
+    let writeSettingsOk = false
+    const writeSettingsPromise = writeFile(settingsFile, READ_ONLY_AGY_SETTINGS_JSON, {
+      encoding: 'utf8',
+      mode: 0o600,
+    }).then(
       () => true,
       () => false,
     )
     try {
-      const writePromptRace = await this.racePreSpawn(task, writePrepPromise)
-      if (writePromptRace.aborted) {
-        await writePrepPromise
-        await Promise.all([
-          rm(promptFile, { force: true }).catch(() => undefined),
-          rm(settingsFile, { force: true }).catch(() => undefined),
-        ])
+      const writeRace = await this.racePreSpawn(task, writeSettingsPromise)
+      if (writeRace.aborted) {
+        await writeSettingsPromise
+        await rm(settingsFile, { force: true }).catch(() => undefined)
         if (task.timedOut) this.emitTerminalFailure(task, 'timeout')
         return
       }
-      writePromptOk = writePromptRace.value
+      writeSettingsOk = writeRace.value
     } finally {
       prepRelease()
     }
-    if (!writePromptOk) {
-      await Promise.all([
-        rm(promptFile, { force: true }).catch(() => undefined),
-        rm(settingsFile, { force: true }).catch(() => undefined),
-      ])
+    if (!writeSettingsOk) {
+      await rm(settingsFile, { force: true }).catch(() => undefined)
       this.emitTerminalFailure(task, 'write_failed')
       return
     }
 
-    const env = buildAnalyzerSpawnEnv(baseEnv, repoDir, platform)
-    const maxContinuations = this.options.maxContinuations ?? MAX_AUTO_CONTINUATIONS
-    let finalOutcome: AttemptRunOutcome | undefined
-    let bestPartialReportText: string | undefined
-
+    const env = buildAnalyzerSpawnEnv(baseEnv)
+    let finalOutcome: AttemptRunOutcome
     try {
-      for (let attempt = 0; attempt <= maxContinuations; attempt += 1) {
-        const isContinuation = attempt > 0
-        if (isContinuation) {
-          // Reset per-attempt abort flag when auto-continuing after a stall/interruption while app is still alive.
-          if (this.disposed || this.shuttingDown || !task.conversationId) break
-          task.aborted = false
-          task.timedOut = false
-        }
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded serial continuation on the same conversationId.
-        const outcome = await this.runSingleAttempt({
+      finalOutcome = await this.runSingleAttempt({
+        input,
+        task,
+        executable,
+        repoDir,
+        promptPayload: promptText,
+        platform,
+        env,
+        killGraceMs,
+        initiateProcessTreeTermination,
+      })
+      const canWrapUpOnce =
+        finalOutcome.kind !== 'ok' &&
+        !this.disposed &&
+        !this.shuttingDown &&
+        !task.aborted &&
+        Boolean(finalOutcome.conversationId) &&
+        !finalOutcome.malformedOutput &&
+        (finalOutcome.softDenied === true ||
+          (finalOutcome.hadStreamProgress === true &&
+            (finalOutcome.kind === 'cli_execution_failed' ||
+              finalOutcome.kind === 'invalid_output')))
+      if (canWrapUpOnce && finalOutcome.conversationId) {
+        finalOutcome = await this.runSingleAttempt({
           input,
           task,
           executable,
           repoDir,
-          promptPayload: isContinuation ? CONTINUATION_PROMPT : promptText,
-          conversationId: isContinuation ? task.conversationId : undefined,
+          promptPayload: CONTINUATION_PROMPT,
+          conversationId: finalOutcome.conversationId,
           platform,
           env,
           killGraceMs,
           initiateProcessTreeTermination,
         })
-        finalOutcome = outcome
-        if (outcome.partialReportText) {
-          const trimmedPartial = outcome.partialReportText.trim()
-          if (
-            trimmedPartial.length > 0 &&
-            (!bestPartialReportText || trimmedPartial.length > bestPartialReportText.length)
-          ) {
-            bestPartialReportText = trimmedPartial
-          }
-        }
-        if (outcome.kind === 'ok') break
-        if (this.disposed || this.shuttingDown) return
-        if (outcome.nonRetryable || !task.conversationId) break
-        if (outcome.kind === 'aborted') break
-        if (this.options.maxWallTimeMs !== undefined) {
-          const elapsed = Date.now() - task.startedAt
-          if (elapsed >= this.options.maxWallTimeMs - 10_000) break
-        }
       }
     } finally {
       // Disarm execution watchdogs before report commit so completed outputs are never aborted during disk I/O.
@@ -1865,43 +1607,10 @@ export class LocalTelemetryAnalyzer {
       await rm(settingsFile, { force: true }).catch(() => undefined)
     }
 
-    if (this.disposed || this.shuttingDown || !finalOutcome) return
+    if (this.disposed || this.shuttingDown) return
 
     if (finalOutcome.kind !== 'ok') {
       const finalCid = finalOutcome.conversationId ?? task.conversationId
-      if (finalOutcome.kind !== 'aborted' && (bestPartialReportText || finalCid)) {
-        const partialMd = buildPartialAnalysisMarkdownDocument({
-          snapshotId: input.snapshotId,
-          capturedAt: input.capturedAt,
-          repoDir,
-          model: input.analysis.model,
-          durationMs: Math.max(0, Date.now() - task.startedAt),
-          failureKind: finalOutcome.kind,
-          conversationId: finalCid,
-          partialReportText: bestPartialReportText,
-        })
-        const partialBytes = Buffer.byteLength(partialMd, 'utf8')
-        const partialRelease = await this.reserveAnalysisOutputBytes(input.snapshotId, partialBytes)
-        if (partialRelease) {
-          const partialFile = join(input.snapshotDir, 'analysis-partial.md')
-          const tempPartialFile = join(input.snapshotDir, '.analysis-partial.md.tmp')
-          try {
-            if (!this.disposed && !this.shuttingDown) {
-              await writeFile(tempPartialFile, partialMd, { encoding: 'utf8', mode: 0o600 })
-              if (this.disposed || this.shuttingDown) {
-                await rm(tempPartialFile, { force: true }).catch(() => undefined)
-              } else {
-                await rename(tempPartialFile, partialFile)
-              }
-            }
-          } catch {
-            await rm(tempPartialFile, { force: true }).catch(() => undefined)
-          } finally {
-            partialRelease()
-          }
-        }
-      }
-      if (this.disposed || this.shuttingDown) return
       if (finalOutcome.kind === 'aborted') {
         this.emitTerminalFailure(task, 'cancelled', undefined, finalCid)
         return
@@ -1931,11 +1640,9 @@ export class LocalTelemetryAnalyzer {
     const reportRelease = await this.reserveAnalysisOutputBytes(input.snapshotId, reportBytes)
     if (this.disposed || this.shuttingDown) {
       reportRelease?.()
-      await rm(promptFile, { force: true }).catch(() => undefined)
       return
     }
     if (!reportRelease) {
-      await rm(promptFile, { force: true }).catch(() => undefined)
       this.emitTerminalFailure(
         task,
         'storage_budget_exceeded',

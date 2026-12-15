@@ -1075,7 +1075,9 @@ export function dispatchUtilityRpcRequest(
         }
         return {
           ok: true as const,
-          value: readLocalTelemetrySessionState(openedDatabase.drizzle, request.input.sessionId),
+          value: readLocalTelemetrySessionState(openedDatabase.drizzle, request.input.sessionId, {
+            loopBreaker: conversation.getLoopBreakerTelemetrySnapshot(request.input.sessionId),
+          }),
         }
       })
       return

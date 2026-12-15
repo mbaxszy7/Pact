@@ -14,6 +14,9 @@ export interface LocalTelemetryPromptInput {
   readonly note: string
   readonly screenshotFiles: readonly string[]
   readonly sessionStateIncluded: boolean
+  readonly recentLogsIncluded?: boolean | undefined
+  readonly recentLogsCount?: number | undefined
+  readonly remoteViewSummary?: string | undefined
   readonly sessionStateDigest?: string | undefined
 }
 
@@ -39,18 +42,24 @@ export function buildLocalTelemetryAnalysisPrompt(input: LocalTelemetryPromptInp
     'ROUTER_OFF — 本次任务仅限当前单线程只读现场诊断：严禁委派任何子代理（invoke_subagent / swarm / browser）、严禁调用 MCP 或联网工具、严禁追加路由摘要，直接由当前线程完成核查并输出完整报告。',
     '',
     '你是 Pact 桌面应用（Electron + Main/Utility/Renderer + SQLite + 多 Agent 协作运行时）的本地现场诊断专家。',
-    '请严格保持只读分析模式：读取文件、日志与截图优先使用内置 `read_file`（大日志文件可用 `StartLine`/`EndLine` 分段读取，`session-state.json` 为紧凑格式单次即可读完）；需要列目录或搜代码时，优先执行单条 `git grep`、`git log`、`git status`、`ls`/`dir`（Windows 搜多份日志可用单条 `Select-String`），严禁使用 shell 管道符 `|`、重定向 `>`、命令串联 `&&`/`;` 或任何写操作（只读护栏已物理禁用写文件、MCP 与联网）；绝不修改当前仓库代码、数据库或日志文件；绝不在报告中回显任何密钥、Token、Cookie、环境变量块或用户对话正文。',
+    '请严格保持只读分析模式：读取现场快照、日志与仓内源码**只能使用内置 `read_file` 工具**（大文件可用 `StartLine`/`EndLine` 分段读取；`session-state.json` 已做单行紧凑压缩、`recent-logs.jsonl` 为捕获时间窗内预提取日志）。本环境已物理禁用全部终端 Shell / Write / MCP / 联网权限（`command(*)` / `write_file(*)` / `mcp(*)` 全部被拦截），因此**严禁调用任何终端或脚本命令**（如 `git`、`ls`、`dir`、`rg`、`Select-String`、`python`、`node`、`sqlite3`），也绝不直接访问 `.sqlite` 文件或修改仓库代码与日志；绝不在报告中回显密钥、Token、Cookie、环境变量或用户隐私内容。',
     '',
     '## 现场目录与基础信息',
     `- 快照 ID: ${input.snapshotId}`,
     `- 捕获时间 (UTC): ${input.capturedAt}`,
     `- Pact 版本与平台: v${input.appVersion} (${input.platform}/${input.arch})`,
-    `- 活跃 Session ID: ${input.sessionId ?? '未选中 / 未知'}`,
+    ...(input.remoteViewSummary
+      ? [
+          `- 当前视图: ${input.remoteViewSummary}`,
+          `- 本地活跃 Session ID: ${input.sessionId ?? '未选中 / 未知'}`,
+        ]
+      : [`- 活跃 Session ID: ${input.sessionId ?? '未选中 / 未知'}`]),
     `- 问题归类: ${categoryLabel}`,
     `- 现场快照目录 (--add-dir): ${input.snapshotDir}`,
     `- 完整运行日志目录 (--add-dir，未截断): ${input.logsDir}`,
     `- 本地 Pact 仓库根目录 (当前工作目录): ${input.repoDir}`,
-    `- session-state.json 已采集: ${input.sessionStateIncluded ? '是' : '否（采集超时或不可用，请重点从日志还原状态）'}`,
+    `- session-state.json 已采集: ${input.sessionStateIncluded ? '是（含运行/委派/原生绑定/recentFailedActivities/loopBreaker 等脱敏元数据）' : '否（采集超时或不可用，请重点从 recent-logs.jsonl 还原状态）'}`,
+    `- recent-logs.jsonl 已预提取: ${input.recentLogsIncluded ? `是（已从 capturedAt 前后时间窗截取 ${input.recentLogsCount ?? 0} 条日志，直接 read_file 读取即可）` : '否（请直接用 read_file 读取 logsDir 下的 pact-0.jsonl）'}`,
     ...(input.sessionStateDigest
       ? ['', '## 预提取现场摘要（完整结构见快照目录 session-state.json）', input.sessionStateDigest]
       : []),
@@ -62,10 +71,10 @@ export function buildLocalTelemetryAnalysisPrompt(input: LocalTelemetryPromptInp
     userNote,
     '',
     '## 调查工作流（按需深入，拒绝猜测）',
-    '1. **首轮并行看现场**：直接并行 `read_file` 读取快照目录内的截图文件与 `session-state.json`（若存在），从视觉和元数据提取现象、时间锚点、`sessionId`、`runId`、`fanoutBatchId` 与异常状态。',
-    '2. **按需检索完整日志（无截断限制）**：若涉及运行时、多 Agent 调度、稳定性或性能问题，到日志目录检索 `pact-*.jsonl`（先查 `capturedAt` 前后数分钟以及相关 `sessionId`/`runId`/`fanoutBatchId` 记录，证据不足再扩大到更早轮转日志）；若属于纯 UI / 前端交互问题且最新日志无相关异常，无需扫描无关历史日志，直接定位前端源码路径即可。',
-    '3. **结合本地 Pact 源码做根因锚定**：优先用 `git grep` 在当前仓库（`cwd`）快速定位对应状态机、协调器、适配器或 UI 代码路径，给出精确的 `file:line` 依据，避免无关发散遍历，收敛后立即输出最终报告。',
-    '4. **严谨区分事实与推断**：所有已由截图、日志或源码证实的条目按事实陈述；凡属推测的内容必须显式标注 `[推断]` 并说明缺失的验证证据。',
+    '1. **首轮并行 `read_file` 看自包含现场**：直接并行 `read_file` 读取快照目录内的截图文件、`context.md`、`session-state.json` 与 `recent-logs.jsonl`，提取视觉现象、时间锚点、`sessionId`、`runId`、`fanoutBatchId`、失败工具活动与循环保护状态。',
+    '2. **按需增量 `read_file` 完整日志**：仅当 `recent-logs.jsonl` 未覆盖更早背景记录时，再用 `read_file` 分段读取 `logsDir` 下的 `pact-0.jsonl`..`pact-9.jsonl`。',
+    '3. **按已知目录与模块路径 `read_file` 源码核验**：从 `repoDir/package.json` 及核心目录入口文件按图索骥 `read_file` 定位状态机、协调器或 UI 源码，给出精确的 `file:line` 依据，避免无效发散，收敛后立即输出最终报告。',
+    '4. **严谨区分事实与推断**：所有已由截图、日志、元数据或源码证实的条目按事实陈述；凡属推测的内容必须显式标注 `[推断]` 并说明缺失的验证证据。',
     '',
     '## 输出格式（请直接输出完整简体中文 Markdown 报告）',
     '请严格按以下 6 个章节输出，语言精炼、直奔根因：',

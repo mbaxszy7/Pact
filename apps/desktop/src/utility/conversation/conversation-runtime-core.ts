@@ -172,7 +172,9 @@ import {
   loopBreakerStateForSession,
   observeSessionBreakerDelegationSettlement,
   observeSessionBreakerEvent,
+  readSessionLoopBreakerTelemetry,
   readSessionUsageWithCompactions,
+  resetSessionLoopBreakerOnUserInput,
   respondSessionLoopBreaker,
 } from './session-loop-breaker-host'
 import { SessionNotificationProjector } from './session-notification-projector'
@@ -2462,7 +2464,7 @@ export class ConversationRuntimeCore {
   }
 
   resetBreakerOnUserInput(sessionId: string): void {
-    this.loopBreakers.get(sessionId)?.onUserPromptOrSteer(Date.now())
+    resetSessionLoopBreakerOnUserInput(this, sessionId)
   }
 
   clearSessionBreaker(sessionId: string): void {
@@ -2479,6 +2481,10 @@ export class ConversationRuntimeCore {
 
   respondLoopBreaker(input: LoopBreakerActionInput): RpcResult<LoopBreakerActionResult> {
     return respondSessionLoopBreaker(this, input)
+  }
+
+  getLoopBreakerTelemetrySnapshot(sessionId: string | null) {
+    return readSessionLoopBreakerTelemetry(this, sessionId)
   }
 }
 

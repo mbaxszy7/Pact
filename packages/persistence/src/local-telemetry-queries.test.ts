@@ -7,6 +7,7 @@ import { LOCAL_TELEMETRY_MAX_RECENT_RUNS } from '@pact/contracts'
 
 import { PactDatabase, readLocalTelemetrySessionState } from './index.js'
 import {
+  agentRunActivities,
   agentRuns,
   collaborationInputs,
   conversationBodyInputs,
@@ -530,6 +531,134 @@ describe('readLocalTelemetrySessionState', () => {
       expect(unsettledPlanText).toContain('agent_runs_native_quit_unsettled_idx')
       expect(unsettledPlanText).not.toMatch(/\bSCAN agent_runs\b/u)
       expect(unsettledPlanText).not.toContain('TEMP B-TREE')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('bounds recentFailedActivities to <=24 descending by sequence using agent_run_activities_run_status_idx without leaking prose, and passes through loopBreaker', async () => {
+    const db = await PactDatabase.open({
+      filePath: ':memory:',
+      migrationsFolder,
+    })
+
+    try {
+      const baseTime = Date.parse('2026-12-14T08:00:00.000Z')
+      const projectId = randomUUID()
+      const sessionId = randomUUID()
+      const runId = randomUUID()
+      const secretMarker = 'SECRET_ACTIVITY_TITLE_OR_DETAIL_xyz987'
+
+      db.drizzle
+        .insert(projects)
+        .values({
+          id: projectId,
+          name: 'Activity Telemetry Project',
+          directoryPath: '/tmp/activity-telemetry',
+          kind: 'git',
+          createdAt: new Date(baseTime).toISOString(),
+        })
+        .run()
+
+      db.drizzle
+        .insert(sessions)
+        .values({
+          id: sessionId,
+          projectId,
+          title: 'Activity Session',
+          status: 'idle',
+          settingsRevision: 1,
+          createdAt: new Date(baseTime).toISOString(),
+          updatedAt: new Date(baseTime).toISOString(),
+        })
+        .run()
+
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: runId,
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex',
+          roleId: 'lead',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          dispatchPhase: 'ended',
+          nativeEffectsState: 'settled',
+          createdAt: new Date(baseTime).toISOString(),
+          updatedAt: new Date(baseTime + 10_000).toISOString(),
+        })
+        .run()
+
+      const rowsToInsert: Array<typeof agentRunActivities.$inferInsert> = []
+      for (let seq = 1; seq <= 70; seq += 1) {
+        const status = seq % 3 === 0 ? 'completed' : seq % 2 === 0 ? 'failed' : 'interrupted'
+        const stamp = new Date(baseTime + seq * 1_000).toISOString()
+        rowsToInsert.push({
+          id: randomUUID(),
+          sessionId,
+          runId,
+          agentId: 'codex',
+          nativeId: `native-call-${seq}-${secretMarker}`,
+          kind: 'tool',
+          toolName: seq === 70 ? 'Bash --secret token' : 'bash',
+          title: `Failed step ${seq} ${secretMarker}`,
+          detail: `Detailed stderr ${secretMarker}`,
+          detailRevision: 1,
+          status,
+          segmentOrdinal: 0,
+          sequence: seq,
+          createdAt: stamp,
+          updatedAt: stamp,
+        })
+      }
+      db.drizzle.insert(agentRunActivities).values(rowsToInsert).run()
+
+      const loopBreaker = {
+        status: 'warning' as const,
+        autoPauseEnabled: false,
+        reason: 'repeat_error' as const,
+        toolName: 'bash',
+        roleSlug: 'aide',
+        repeatCount: 3,
+        updatedAt: new Date(baseTime + 70_000).toISOString(),
+        lastAlert: null,
+      }
+      const snapshot = readLocalTelemetrySessionState(db.drizzle, sessionId, { loopBreaker })
+      expect(snapshot.recentFailedActivities).toHaveLength(24)
+      expect(
+        snapshot.recentFailedActivities.every(
+          (a) => a.status === 'failed' || a.status === 'interrupted',
+        ),
+      ).toBe(true)
+      expect(snapshot.recentFailedActivities[0]?.sequence).toBe(70)
+      expect(snapshot.recentFailedActivities[0]?.toolName).toBe('redacted_tool')
+      expect(snapshot.recentFailedActivities[1]?.toolName).toBe('bash')
+      for (let i = 1; i < snapshot.recentFailedActivities.length; i += 1) {
+        expect(snapshot.recentFailedActivities[i - 1]!.sequence).toBeGreaterThan(
+          snapshot.recentFailedActivities[i]!.sequence,
+        )
+      }
+      for (const act of snapshot.recentFailedActivities) {
+        expect('title' in act).toBe(false)
+        expect('detail' in act).toBe(false)
+        expect('nativeId' in act).toBe(false)
+      }
+      expect(snapshot.loopBreaker).toEqual(loopBreaker)
+      expect(JSON.stringify(snapshot)).not.toContain(secretMarker)
+
+      const activityPlan = db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT id, sequence FROM ${agentRunActivities}
+        WHERE ${agentRunActivities.runId} = ${runId}
+          AND ${agentRunActivities.status} = 'failed'
+        ORDER BY rowid DESC
+        LIMIT 24
+      `)
+      const activityPlanText = activityPlan.map((row) => row.detail).join('\n')
+      expect(activityPlanText).toContain('agent_run_activities_run_status_idx')
+      expect(activityPlanText).not.toContain('TEMP B-TREE')
     } finally {
       db.close()
     }

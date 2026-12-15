@@ -91,17 +91,29 @@ export function LoopBreakerBar({
   if (!state || state.status === 'healthy') return null
 
   const count = state.repeatCount ?? 1
+  const specialistRole =
+    state.roleSlug && state.roleSlug !== 'lead' ? `@${state.roleSlug}` : undefined
   const reasonText =
     state.reason === 'repeat_tool' && state.toolName
-      ? t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
+      ? specialistRole
+        ? t('conversation.breaker.repeat_tool_by_role', {
+            role: specialistRole,
+            tool: state.toolName,
+            count,
+          })
+        : t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
       : state.reason === 'repeat_error'
-        ? t('conversation.breaker.repeat_error', { count })
+        ? specialistRole
+          ? t('conversation.breaker.repeat_error_by_role', { role: specialistRole, count })
+          : t('conversation.breaker.repeat_error', { count })
         : state.reason === 'repeat_delegation_failure' && state.roleSlug
           ? t('conversation.breaker.repeat_delegation', {
               role: `@${state.roleSlug}`,
               count,
             })
-          : t('conversation.breaker.repeat_generic', { count })
+          : specialistRole
+            ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
+            : t('conversation.breaker.repeat_generic', { count })
 
   const runAction = async (
     action: LoopBreakerActionInput['action'],

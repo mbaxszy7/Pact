@@ -539,6 +539,7 @@ export const diagnosticEventSchema = z.strictObject({
     'debug',
     'queue',
     'delegation',
+    'loop_breaker',
     'shutdown',
     'process',
   ]),
