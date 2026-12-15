@@ -1480,6 +1480,25 @@ export const enConversationCatalog = {
   'conversation.error.read_timeout': 'Reading messages timed out. Try again.',
   'conversation.error.subscribe_failed': 'Could not subscribe to session updates. Try again.',
   'conversation.error.load_failed': 'Could not load conversation messages. Try again.',
+
+  // ConversationTurnTimeline
+  'conversation.timeline.nav_aria': 'Conversation turn timeline',
+  'conversation.timeline.scroll_up_aria': 'Scroll turns up',
+  'conversation.timeline.scroll_down_aria': 'Scroll turns down',
+  'conversation.timeline.turn_aria': 'Turn {index} of {total}: {prompt}',
+  'conversation.timeline.turn_aria_recent': 'Recent turn {index} of {total}: {prompt}',
+  'conversation.timeline.counter': '{index} of {total}',
+  'conversation.timeline.counter_recent': 'Latest {total} · {index} of {total}',
+  'conversation.timeline.prompt_image': 'Image message',
+  'conversation.timeline.prompt_terminal': 'Terminal attachment',
+  'conversation.timeline.prompt_comment': 'Comment message',
+  'conversation.timeline.prompt_empty': 'Message',
+  'conversation.timeline.reply_streaming': 'Generating response…',
+  'conversation.timeline.reply_failed': 'Response failed',
+  'conversation.timeline.reply_stopped': 'Stopped before reply',
+  'conversation.timeline.reply_interrupted': 'Response interrupted',
+  'conversation.timeline.reply_completed_no_text': 'Completed',
+  'conversation.timeline.target_unavailable': 'This turn is no longer available.',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

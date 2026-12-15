@@ -1239,21 +1239,25 @@ export function mergeMessagePage(
     sameIncarnation && current.view.observation.sequence > page.observation.sequence
   const replacing = direction === 'around'
   const sourceMessageId = replacing ? page.sourceMessageId : current.sourceMessageId
+  const exitSrc =
+    replacing && current.sourceMessageId !== page.sourceMessageId ? current.sourceMessageId : ''
+  const isNewerLive = (id: string): boolean =>
+    keepCurrentValues &&
+    id !== exitSrc &&
+    (current.messageMeta[id]?.introducedAt ?? 0) > page.observation.sequence
   const currentMessages = new Map(current.view.messages.map((message) => [message.id, message]))
   const messages = new Map(replacing ? [] : currentMessages)
   const meta: ConversationWindow['messageMeta'] = replacing ? {} : { ...current.messageMeta }
   for (const item of page.messages) {
-    const currentReply =
-      item.message.replyToMessageId &&
-      current.view.messages.find((message) => sameReplySlot(message, item.message))
+    const id = item.message.id
     if (
-      keepCurrentValues &&
-      currentReply &&
-      currentReply.id !== item.message.id &&
-      item.message.id !== page.sourceMessageId
+      item.message.replyToMessageId &&
+      id !== page.sourceMessageId &&
+      current.view.messages.some(
+        (m) => m.id !== id && isNewerLive(m.id) && sameReplySlot(m, item.message),
+      )
     )
       continue
-    const id = item.message.id
     const existing = sameIncarnation ? currentMessages.get(id) : undefined
     // Observation fences metadata; body revisions fence text. A later terminal
     // metadata event must not certify a body missed by invalidate/advance.
@@ -1295,16 +1299,14 @@ export function mergeMessagePage(
     }
   }
   if (replacing && keepCurrentValues) {
-    // A late around-page must not erase a partial reply introduced by a Patch
-    // after that page was read. Do not carry unrelated old rows to a new anchor.
-    for (const [id, message] of currentMessages) {
-      if (
-        !messages.has(id) &&
-        (current.messageMeta[id]?.introducedAt ?? 0) > page.observation.sequence
-      ) {
-        messages.set(id, message)
-        meta[id] = current.messageMeta[id]!
-      }
+    const maxSeq = page.messages.reduce((m, e) => Math.max(m, e.message.sequence), -1)
+    const runs = page.hasNewer ? new Set(page.messages.map((e) => e.message.runId)) : undefined
+    for (const [id, m] of currentMessages) {
+      if (messages.has(id) || !isNewerLive(id)) continue
+      const inPage = !runs || m.sequence <= maxSeq || messages.has(m.replyToMessageId ?? '')
+      if (!inPage && !(m.runId && runs?.has(m.runId))) continue
+      messages.set(id, m)
+      meta[id] = current.messageMeta[id]!
     }
   }
   const ordered = [...messages.values()].toSorted(compareConversationMessages)
@@ -1791,6 +1793,7 @@ export function mergeConversationPatch(
   const messages = new Map(current.view.messages.map((message) => [message.id, message]))
   const messageMeta = { ...current.messageMeta }
   const initialMessageIds = new Set(messages.keys())
+  const latestResident = current.view.messages.at(-1)
   const pinnedSource = current.sourceMessageId ? messages.get(current.sourceMessageId) : undefined
   let deferredAnswer = false
   const invalidReplacements = patch.messages.some((change) => change.mode === 'invalidate')
@@ -1831,6 +1834,14 @@ export function mergeConversationPatch(
       (change.mode === 'append' || change.mode === 'advance'
         ? current.messageMeta[change.message.id]?.workLogSummary
         : undefined)
+    if (change.mode === 'invalidate') {
+      invalidateMessage(change)
+      continue
+    }
+    const afterWindow =
+      latestResident !== undefined &&
+      compareConversationMessages(change.message, latestResident) > 0
+    if (!existing && current.hasNewer && (change.mode === 'replace' || afterWindow)) continue
     if (change.mode === 'advance') {
       if (
         !existing ||
@@ -1851,10 +1862,6 @@ export function mergeConversationPatch(
           ...(change.contentBytes ? { contentBytes: change.contentBytes } : {}),
         },
       }
-      continue
-    }
-    if (change.mode === 'invalidate') {
-      invalidateMessage(change)
       continue
     }
     if (change.mode === 'append') {
@@ -1904,7 +1911,6 @@ export function mergeConversationPatch(
         }
       }
     } else if (change.mode === 'replace') {
-      if (!existing && current.hasNewer) continue
       if (
         !installReply(
           messages,

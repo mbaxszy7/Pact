@@ -520,8 +520,8 @@ export function compareConversationDisplayOrder(
   return left.sequence - right.sequence || left.rank - right.rank || left.id.localeCompare(right.id)
 }
 export function compareConversationMessages(
-  left: ConversationMessage,
-  right: ConversationMessage,
+  left: Pick<ConversationMessage, 'id' | 'sequence'>,
+  right: Pick<ConversationMessage, 'id' | 'sequence'>,
 ): number {
   return compareConversationDisplayOrder(
     conversationMessageOrder(left),
@@ -1055,6 +1055,10 @@ export const CONVERSATION_PATCH_TEXT_BYTES = 16 * 1024
 export const CONVERSATION_PATCH_ACTIVITY_ITEMS = 16
 export const CONVERSATION_STREAM_BATCH_ITEMS = 64
 export const CONVERSATION_STREAM_BATCH_BYTES = 1024 * 1024
+export const CONVERSATION_TIMELINE_MAX_ITEMS = 200
+export const CONVERSATION_TIMELINE_PAGE_BYTES = 128 * 1024
+export const CONVERSATION_TIMELINE_PROMPT_CHARS = 160
+export const CONVERSATION_TIMELINE_REPLY_CHARS = 240
 export const conversationInterestSchema = z
   .strictObject({
     sessionId: z.string().uuid().nullable().optional(),
@@ -1239,8 +1243,27 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     detailRevision: z.number().int().nonnegative(),
     offset: z.number().int().nonnegative(),
   }),
+  conversationPageBaseInputSchema.extend({
+    scope: z.literal('timeline'),
+  }),
 ])
 export type ConversationGetInput = z.infer<typeof conversationGetInputSchema>
+
+export const conversationTimelineTurnSchema = z.strictObject({
+  userMessageId: z.string().uuid(),
+  sequence: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  promptPreview: z.string().max(CONVERSATION_TIMELINE_PROMPT_CHARS),
+  promptKind: z.enum(['text', 'image', 'terminal', 'comment', 'empty']),
+  replyMessageId: z.string().uuid().optional(),
+  replyPreview: z.string().max(CONVERSATION_TIMELINE_REPLY_CHARS).optional(),
+  replyState: z.enum(['complete', 'streaming', 'failed', 'stopped', 'interrupted', 'none']),
+  agentId: runtimeAgentIdSchema.optional(),
+  roleId: roleIdSchema.optional(),
+  roleSlug: z.string().min(1).max(32).optional(),
+  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
+})
+export type ConversationTimelineTurn = z.infer<typeof conversationTimelineTurnSchema>
 
 const conversationObservationSchema = z.strictObject({
   incarnation: z.string().uuid(),
@@ -1521,6 +1544,13 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     offset: z.number().int().nonnegative(),
     text: z.string(),
     nextOffset: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    scope: z.literal('timeline'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    turns: z.array(conversationTimelineTurnSchema).max(CONVERSATION_TIMELINE_MAX_ITEMS),
+    hasOlderTurns: z.boolean(),
   }),
 ])
 export type ConversationPage = z.infer<typeof conversationPageSchema>

@@ -2304,6 +2304,24 @@ describe('task replacement confirmation', () => {
     expect(document.activeElement).toBe(composer)
   })
 
+  it('preserves historical reading window when task replacement is cancelled and loads latest only on confirm', async () => {
+    const { props } = replacementFixture()
+    props.history.window!.hasNewer = true
+    render(<ConversationView {...props} />)
+    await waitFor(() => expect(props.onPlanAvailable).toHaveBeenCalled())
+    sendMessage()
+    await screen.findByRole('dialog', { name: 'Replace the current task?' })
+    expect(props.history.loadLatest).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Keep current task' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(props.history.loadLatest).not.toHaveBeenCalled()
+    sendMessage()
+    await screen.findByRole('dialog', { name: 'Replace the current task?' })
+    fireEvent.click(screen.getByRole('button', { name: 'Replace and start /review' }))
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledTimes(1))
+    expect(props.history.loadLatest).toHaveBeenCalledTimes(1)
+  })
+
   it('confirms with the frozen task reference and closes on success', async () => {
     const { props, task } = replacementFixture()
     render(<ConversationView {...props} />)
@@ -3863,6 +3881,60 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     } finally {
       rectSpy.mockRestore()
     }
+  })
+
+  it('retires an in-flight non-resident messageNavigation on submit so subsequent row updates do not re-trigger ensureMessage', async () => {
+    const { props } = recordingFixture()
+    const nonResidentId = crypto.randomUUID()
+    const ensureMessage = vi.fn<typeof props.history.ensureMessage>(async () => undefined)
+    const cancelNavigation = vi.fn<NonNullable<typeof props.history.cancelNavigation>>()
+    props.history.ensureMessage = ensureMessage
+    props.history.cancelNavigation = cancelNavigation
+    props.history.loadingPage = true
+    props.composer = 'Follow-up prompt while jump is in flight'
+    props.messageNavigation = {
+      navigationId: 'pending-comment-jump-1',
+      messageId: nonResidentId,
+      startOffset: 0,
+      endOffset: 0,
+      textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+    }
+
+    const view = render(<ConversationView {...props} />)
+    await waitFor(() => expect(ensureMessage).toHaveBeenCalledWith(nonResidentId))
+
+    ensureMessage.mockClear()
+    sendMessage()
+    await waitFor(() => expect(props.onSend).toHaveBeenCalledTimes(1))
+    expect(cancelNavigation).toHaveBeenCalledWith({ clearReading: true })
+    expect(props.history.loadLatest).toHaveBeenCalledTimes(1)
+
+    // Subsequent message append (rows update) with the same unconsumed messageNavigation prop must NOT re-trigger ensureMessage.
+    const nextMessage = {
+      ...props.snapshot!.messages[0]!,
+      id: crypto.randomUUID(),
+      content: 'Submitted user message landed',
+      sequence: 99,
+    }
+    const nextSnapshot = {
+      ...props.snapshot!,
+      messages: [...props.snapshot!.messages, nextMessage],
+    }
+    view.rerender(
+      <ConversationView
+        {...props}
+        snapshot={nextSnapshot}
+        history={{
+          ...props.history,
+          loadingPage: false,
+          window: { ...props.history.window!, view: nextSnapshot },
+        }}
+      />,
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(ensureMessage).not.toHaveBeenCalled()
   })
 
   it('opens zero-range active plan search navigation as live CurrentPlanPanel ("Plan vN") and historical plans as "Earlier version"', async () => {

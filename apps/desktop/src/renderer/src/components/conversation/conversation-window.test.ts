@@ -1765,3 +1765,121 @@ describe('Conversation resident window', () => {
     expect(singleAfter?.goal).toBe('Inspect auth boundary')
   })
 })
+
+describe('turn timeline historical merge guards', () => {
+  it('retains active liveSupplementRuns metadata without admitting unrelated tail replies into a historical page', () => {
+    const oldUser = message(2, 'Older prompt')
+    const oldRunId = crypto.randomUUID()
+    const tailUser = message(40, 'Latest prompt')
+    const tailRunId = crypto.randomUUID()
+    const inPageLiveReply: ConversationMessage = {
+      ...message(3, 'Concurrent reply for historical turn'),
+      runId: oldRunId,
+      replyToMessageId: oldUser.id,
+      agentId: 'codex',
+    }
+    const unrelatedTailReply: ConversationMessage = {
+      ...message(41, 'Unrelated tail reply from active run'),
+      runId: tailRunId,
+      replyToMessageId: tailUser.id,
+      agentId: 'codex',
+    }
+    const oldRun: AgentRun = {
+      id: oldRunId,
+      sessionId,
+      userMessageId: oldUser.id,
+      agentId: 'codex',
+      status: 'interrupted',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const activeTailRun: AgentRun = {
+      id: tailRunId,
+      sessionId,
+      userMessageId: tailUser.id,
+      agentId: 'codex',
+      status: 'running',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+
+    const latestInitial = page([tailUser], { observationSequence: 10, hasOlder: true })
+    latestInitial.runs = [activeTailRun]
+    latestInitial.header.latestRun = activeTailRun
+    let current = windowFromPage(latestInitial)
+    current = mergeConversationPatch(current, {
+      ...patch(11, [
+        {
+          mode: 'replace',
+          message: unrelatedTailReply,
+          text: unrelatedTailReply.content,
+          hasComments: false,
+        },
+        {
+          mode: 'replace',
+          message: inPageLiveReply,
+          text: inPageLiveReply.content,
+          hasComments: false,
+        },
+      ]),
+      runs: [activeTailRun, oldRun],
+    }).window
+
+    const historicalPage = page([oldUser], {
+      observationSequence: 10,
+      hasOlder: false,
+      hasNewer: true,
+    })
+    historicalPage.runs = [oldRun, activeTailRun]
+    historicalPage.header.latestRun = activeTailRun
+
+    const merged = mergeMessagePage(current, historicalPage, 'around')
+    expect(merged.view.messages.map((item) => item.id)).toEqual([oldUser.id, inPageLiveReply.id])
+    expect(merged.view.messages.some((item) => item.id === unrelatedTailReply.id)).toBe(false)
+    expect(merged.view.runs.some((run) => run.id === activeTailRun.id)).toBe(true)
+  })
+
+  it('does not let an exiting historical Comment source or pre-page reply suppress the visible replacement reply', () => {
+    const user = message(2, 'Prompt with retried reply')
+    const runId = crypto.randomUUID()
+    const oldSourceReply: ConversationMessage = {
+      ...message(3, 'Old interrupted source reply'),
+      runId,
+      replyToMessageId: user.id,
+      agentId: 'claude',
+      state: 'incomplete',
+    }
+    const replacementReply: ConversationMessage = {
+      ...message(4, 'Authoritative visible replacement reply'),
+      runId,
+      replyToMessageId: user.id,
+      agentId: 'claude',
+      state: 'complete',
+    }
+
+    const pinnedPage = page([user, oldSourceReply], {
+      observationSequence: 10,
+      hasNewer: true,
+    })
+    pinnedPage.sourceMessageId = oldSourceReply.id
+    let current = windowFromPage(pinnedPage)
+    // Unrelated metadata bump advances observation past the replacement page so keepCurrentValues=true.
+    current = mergeConversationPatch(current, patch(12)).window
+
+    const normalPage = page([user, replacementReply], {
+      observationSequence: 11,
+      hasNewer: true,
+    })
+    const exited = mergeMessagePage(current, normalPage, 'around')
+    expect(exited.sourceMessageId).toBeUndefined()
+    expect(exited.view.messages.map((item) => item.id)).toEqual([user.id, replacementReply.id])
+  })
+})

@@ -118,6 +118,7 @@ import {
 } from './helpers.js'
 import { projectNativeContext, toRun } from './message-window-projections.js'
 import { readDelegationBrief } from './role-delegation-queries.js'
+import { readConversationTimelinePage } from './timeline-queries.js'
 
 export { projectNativeContext, toRun }
 import {
@@ -717,6 +718,7 @@ export function readPage(
     .get()
   if (!session) throw new Error('Session does not exist.')
   const observation = currentObservation(repo, input.sessionId)
+  if (input.scope === 'timeline') return readConversationTimelinePage(repo, input, observation)
 
   if (input.scope === 'run-artifacts') {
     requireIncarnation(repo, input.sessionId, input.incarnation)

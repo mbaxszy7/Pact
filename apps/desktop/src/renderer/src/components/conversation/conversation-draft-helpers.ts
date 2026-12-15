@@ -1,6 +1,9 @@
 import type {
   AnchoredComment,
   CollaborationDecisionQuestions,
+  CollaborationSession,
+  ConversationGetInput,
+  ConversationPage,
   ConversationPatch,
   ConversationSendInput,
   ConversationStopInput,
@@ -9,7 +12,9 @@ import type {
   RevokeDelegationPolicyInput,
   RoleDelegationApprovalKind,
   RoleDelegationDecision,
+  RpcResult,
   RuntimeAgentId,
+  SessionCatalogChange,
   SkillSelection,
   TerminalAttachmentDraft,
 } from '@pact/contracts'
@@ -125,7 +130,13 @@ export interface ConversationHistoryControls {
   recoverLatest?: (() => Promise<void>) | undefined
   recoverFromGap: (messageId: string) => Promise<void>
   historyResyncToken: number
-  ensureMessage: (messageId: string) => Promise<void>
+  removedMessageSequences?: ReadonlyMap<string, number> | undefined
+  removedMessagesVersion?: number | undefined
+  ensureMessage: (
+    messageId: string,
+    options?: { readonly historicalSource?: boolean },
+  ) => Promise<void>
+  cancelNavigation?: ((options?: { readonly clearReading?: boolean }) => void) | undefined
   loadActivities: (runId: string, segmentOrdinal?: number, automatic?: boolean) => Promise<void>
   setActivityReading?:
     | ((runId: string, reading: boolean, segmentOrdinal?: number) => void)
@@ -686,4 +697,288 @@ export interface SessionOperationState {
   stoppingOperationId?: string | undefined
   queueOperationId?: string | undefined
   error?: string | undefined
+}
+
+export interface ObservationFloor {
+  readonly incarnation: string
+  readonly sequence: number
+}
+
+export function isBeforeObservationFloor(
+  floor: ObservationFloor | undefined,
+  obs: ObservationFloor,
+): boolean {
+  return Boolean(floor && floor.incarnation === obs.incarnation && obs.sequence < floor.sequence)
+}
+
+export function advanceObservationFloor(
+  current: ObservationFloor | undefined,
+  obs: ObservationFloor,
+): ObservationFloor {
+  return {
+    incarnation: obs.incarnation,
+    sequence:
+      current?.incarnation === obs.incarnation
+        ? Math.max(current.sequence, obs.sequence)
+        : obs.sequence,
+  }
+}
+
+export function clearReachedFloor(
+  floor: ObservationFloor | undefined,
+  obs: ObservationFloor,
+): ObservationFloor | undefined {
+  return floor && !isBeforeObservationFloor(floor, obs) ? undefined : floor
+}
+
+export interface ActivePageRead {
+  readonly direction: 'older' | 'latest' | 'around'
+  readonly navigationGeneration: number
+  readonly explicit: boolean
+  readonly messageId?: string | undefined
+}
+
+export interface PendingPageNavigation {
+  readonly messageId?: string | undefined
+  readonly historicalSource: boolean
+  readonly exactTarget?: boolean | undefined
+  readonly explicit: boolean
+}
+
+export function queuePendingPageNavigation(
+  pending: PendingPageNavigation | undefined,
+  active: ActivePageRead | undefined,
+  navigationGeneration: number,
+  next: {
+    readonly direction: 'older' | 'latest' | 'around'
+    readonly messageId?: string | undefined
+    readonly historicalSource: boolean
+    readonly exactTarget?: boolean | undefined
+    readonly explicit: boolean
+  },
+): PendingPageNavigation | undefined {
+  const activeExplicit = Boolean(
+    active && active.navigationGeneration === navigationGeneration && active.explicit,
+  )
+  if (next.direction === 'around' && next.messageId) {
+    return next.explicit || (!pending?.explicit && !activeExplicit)
+      ? {
+          messageId: next.messageId,
+          historicalSource: next.historicalSource,
+          exactTarget: next.exactTarget,
+          explicit: next.explicit,
+        }
+      : pending
+  }
+  if (next.direction === 'latest') {
+    return next.explicit || (!pending && !activeExplicit)
+      ? { historicalSource: false, explicit: next.explicit }
+      : pending
+  }
+  return pending
+}
+
+export function canReuseActiveLatestRead(
+  pageInFlight: boolean,
+  active: ActivePageRead | undefined,
+  pending: PendingPageNavigation | undefined,
+  navigationGeneration: number,
+): boolean {
+  return (
+    pageInFlight &&
+    active?.navigationGeneration === navigationGeneration &&
+    active.direction === 'latest' &&
+    !pending
+  )
+}
+
+export function hasExplicitAroundNavigation(
+  active: ActivePageRead | undefined,
+  pending: PendingPageNavigation | undefined,
+  navigationGeneration: number,
+): boolean {
+  return Boolean(
+    (active?.navigationGeneration === navigationGeneration &&
+      active.direction === 'around' &&
+      active.explicit) ||
+    (pending?.explicit && pending.messageId),
+  )
+}
+
+export function applyPatchRemovedMessageSequences(
+  current: ReadonlyMap<string, number>,
+  patch: ConversationPatch,
+  allowVisibleRestore = true,
+  limit = 256,
+): ReadonlyMap<string, number> {
+  const removedIds = patch.removedMessageIds
+  const visibleRestores = allowVisibleRestore
+    ? patch.messages.filter(
+        (change) =>
+          change.mode !== 'invalidate' &&
+          current.has(change.message.id) &&
+          (current.get(change.message.id) ?? 0) < patch.observation.sequence,
+      )
+    : []
+  if (!removedIds?.length && visibleRestores.length === 0) return current
+  const next = new Map(current)
+  for (const change of visibleRestores) {
+    next.delete(change.message.id)
+  }
+  for (const id of removedIds ?? []) {
+    next.delete(id)
+    next.set(id, patch.observation.sequence)
+  }
+  while (next.size > limit) {
+    const oldest = next.keys().next().value
+    if (oldest === undefined) break
+    next.delete(oldest)
+  }
+  return next
+}
+
+export function pruneRemovedMessageSequences(
+  current: ReadonlyMap<string, number>,
+  page: Extract<ConversationPage, { scope: 'messages' }>,
+): ReadonlyMap<string, number> {
+  if (current.size === 0) return current
+  let next: Map<string, number> | undefined
+  for (const entry of page.messages) {
+    const id = entry.message.id
+    if (id === page.sourceMessageId) continue
+    const removedSeq = current.get(id)
+    if (removedSeq !== undefined && removedSeq < page.observation.sequence) {
+      next ??= new Map(current)
+      next.delete(id)
+    }
+  }
+  return next ?? current
+}
+
+export interface SkippedNewerPatchFloor extends ObservationFloor {
+  readonly minMessageSeq: number
+}
+
+export function advanceSkippedNewerFloor(
+  floor: SkippedNewerPatchFloor | undefined,
+  patch: ConversationPatch,
+  resident: readonly { readonly id: string }[],
+): SkippedNewerPatchFloor | undefined {
+  const residentIds = new Set(resident.map((message) => message.id))
+  let skippedMin: number | undefined
+  for (const change of patch.messages) {
+    if (residentIds.has(change.message.id)) continue
+    skippedMin =
+      skippedMin === undefined
+        ? change.message.sequence
+        : Math.min(skippedMin, change.message.sequence)
+  }
+  if (skippedMin === undefined) return floor
+  if (!floor || floor.incarnation !== patch.observation.incarnation) {
+    return {
+      incarnation: patch.observation.incarnation,
+      sequence: patch.observation.sequence,
+      minMessageSeq: skippedMin,
+    }
+  }
+  return {
+    incarnation: floor.incarnation,
+    sequence: Math.max(floor.sequence, patch.observation.sequence),
+    minMessageSeq: Math.min(floor.minMessageSeq, skippedMin),
+  }
+}
+
+export function pageCoversSkippedSequence(
+  page: Extract<ConversationPage, { scope: 'messages' }>,
+  floor: SkippedNewerPatchFloor | undefined,
+): boolean {
+  if (!floor) return false
+  if (!page.hasNewer) return true
+  const pageMaxSeq = page.messages.reduce((max, entry) => Math.max(max, entry.message.sequence), -1)
+  return pageMaxSeq >= floor.minMessageSeq
+}
+
+export interface ConversationReadTransport {
+  getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
+  setConversationInterest(
+    sessionId: string | string[] | null,
+    generation: number,
+  ): Promise<RpcResult<{ ready: true }>>
+  markSessionRead?(input: {
+    sessionId: string
+    throughSequence: number
+  }): Promise<RpcResult<SessionCatalogChange>>
+  onConversationChanged(listener: (patch: ConversationPatch) => void): () => void
+}
+
+export interface ConversationProjectionCallbacks {
+  onNotice: (message: string) => void
+  onErrorNotice: (message: string) => void
+  onSessionRead?: ((session: CollaborationSession) => void) | undefined
+  onCatalogSessionPatch?: ((session: ConversationPatch['session']) => void) | undefined
+  onCatalogSessionRead?: ((change: SessionCatalogChange) => void) | undefined
+  onAcknowledgePatch?: ((patch: ConversationPatch) => void) | undefined
+  onReceivedInputIds?: ((sessionId: string, ids: readonly string[]) => void) | undefined
+  onWindowCommitted?: ((window: ConversationWindow) => void) | undefined
+  disableAutoInterest: boolean
+  ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
+  waitForInterest?: (() => Promise<boolean>) | undefined
+}
+
+export interface ConversationProjectionControllerOptions extends ConversationProjectionCallbacks {
+  readonly sessionId?: string | undefined
+  readonly visible?: boolean | undefined
+  readonly projectionActive?: boolean | undefined
+  readonly transport?: ConversationReadTransport | undefined
+  readonly now?: (() => number) | undefined
+  readonly perfNow?: (() => number) | undefined
+  readonly setTimeoutFn?:
+    | ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>)
+    | undefined
+  readonly clearTimeoutFn?: ((id: ReturnType<typeof setTimeout>) => void) | undefined
+  /** Bounded warm-window LRU capacity for instant re-entry (0 disables caching). */
+  readonly maxWarmWindows?: number | undefined
+  /** Maximum total estimated bytes retained across all warm windows. */
+  readonly maxWarmWindowBytes?: number | undefined
+}
+
+export interface ConversationProjectionSnapshot {
+  readonly window: ConversationWindow | undefined
+  readonly readingPositionLost: boolean
+  readonly readPending: boolean
+  readonly warmRefreshPending: boolean
+  readonly warmUnverified: boolean
+  readonly loadingPage: boolean
+  readonly loadingActivityKey: string | undefined
+  readonly draftLimitExceeded: boolean
+  readonly draftPageAfter: number | undefined
+  readonly draftHasMore: boolean
+  readonly draftHasEarlier: boolean
+  readonly draftError: boolean
+  readonly draftsReadyRevision: number | undefined
+  readonly expandedActivityBody: ExpandedActivityBody | undefined
+  readonly commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }>
+  readonly loadingCommentsFor: string | undefined
+  readonly pageError: string | undefined
+  readonly pageErrorKey?: string | undefined
+  readonly activityError:
+    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | undefined
+  readonly historyResyncToken: number
+  readonly gapRecoveryPending: boolean
+  readonly loadingArtifacts:
+    | { userMessageId: string; agentId: RuntimeAgentId; roleId?: string }
+    | undefined
+  readonly artifactError:
+    | {
+        userMessageId: string
+        agentId: RuntimeAgentId
+        roleId?: string
+        message: string
+        before?: { createdAt: string; id: string } | undefined
+      }
+    | undefined
+  readonly nativeInputDrafts: Record<string, NativeInputDraft>
+  readonly removedMessageSequences: ReadonlyMap<string, number>
+  readonly removedMessagesVersion: number
 }
