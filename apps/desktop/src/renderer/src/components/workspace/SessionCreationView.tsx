@@ -63,6 +63,7 @@ interface SessionCreationViewProps {
   onJumpToSession?: (sessionId: string) => void
   onOpenAppDefaults: () => void
   onOpenProjectDefaults?: (() => void) | undefined
+  targetHostKey?: string | undefined
 }
 
 export function SessionCreationView({
@@ -78,6 +79,7 @@ export function SessionCreationView({
   onJumpToSession,
   onOpenAppDefaults,
   onOpenProjectDefaults,
+  targetHostKey,
 }: SessionCreationViewProps): React.JSX.Element {
   const { t } = useI18n()
   const [scope, setScope] = useState<'defaults' | 'custom'>('defaults')
@@ -148,9 +150,13 @@ export function SessionCreationView({
     configuredAgents && probeAgent && !configuredAgents.includes(probeAgent)
       ? [...configuredAgents, probeAgent]
       : configuredAgents
+  const remoteHostKey = targetHostKey?.startsWith('remote:') ? targetHostKey : undefined
   const bridgeLoader =
     typeof window !== 'undefined' && typeof window.pact?.prepareSessionCreation === 'function'
-      ? (agents: RequestedAgentsInput) => window.pact.prepareSessionCreation(project.id, agents)
+      ? (agents: RequestedAgentsInput) =>
+          remoteHostKey
+            ? window.pact.prepareSessionCreation(project.id, agents, remoteHostKey)
+            : window.pact.prepareSessionCreation(project.id, agents)
       : undefined
   const { fetchedCatalogs, sameSource, pairCatalogLoading, refreshCatalogs } =
     useActivePairCatalogs({

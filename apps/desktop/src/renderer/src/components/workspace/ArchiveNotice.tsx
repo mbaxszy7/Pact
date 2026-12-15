@@ -25,6 +25,7 @@ export interface ArchiveResult {
   id: string
   item: ArchivedItem
   state: 'archived' | 'failed' | 'unresolved'
+  hostKey?: string
   sidebarRemoved?: true
   worktreeRemoved?: true
   preview?: WorkspaceArchivePreview

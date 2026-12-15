@@ -1564,4 +1564,86 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     router.dispose()
     hostService.dispose()
   })
+
+  it('routes targetHostKey RPCs to local Utility or the owning remote host and guards stale-host session creation', async () => {
+    const dir = await makeTempDir()
+    const localCalls: Array<{ method: string; input: unknown }> = []
+    const localUtilityStub = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+      setSessionPinned: async (input) => {
+        localCalls.push({ method: 'setSessionPinned', input })
+        return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'local stub' } }
+      },
+      prepareSessionCreation: async (input) => {
+        localCalls.push({ method: 'prepareSessionCreation', input })
+        return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'local stub' } }
+      },
+    })
+    const hostService = new RemoteHostService({
+      userDataDir: dir,
+      secretStorage: memStorage,
+      utilityClient: localUtilityStub,
+    })
+    const router = new ActiveHostRouter(localUtilityStub, hostService)
+    const routed = router.createRoutedWorkspaceClient()
+    const hostA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const hostB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const projectId = '33333333-3333-4333-8333-333333333333'
+
+    const remoteCalls: Array<{ hostId: string; method: string; payload: unknown }> = []
+    Reflect.set(
+      router,
+      'callRemoteHostMethod',
+      async (hostId: string, method: string, payload?: Record<string, unknown>) => {
+        remoteCalls.push({ hostId, method, payload })
+        return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'remote stub' } }
+      },
+    )
+    Reflect.set(router, 'activeHostId', hostA)
+
+    // 1. targetHostKey === 'local' hits local Utility even while hostA is active, stripping targetHostKey.
+    await routed.setSessionPinned({
+      sessionId,
+      pinned: true,
+      targetHostKey: 'local',
+    })
+    expect(localCalls).toEqual([{ method: 'setSessionPinned', input: { sessionId, pinned: true } }])
+
+    // 2. targetHostKey === 'remote:<hostB>' routes to hostB even while hostA is active, stripping targetHostKey.
+    await routed.setSessionPinned({
+      sessionId,
+      pinned: false,
+      targetHostKey: `remote:${hostB}`,
+    })
+    expect(remoteCalls).toEqual([
+      {
+        hostId: hostB,
+        method: 'session-pin.set.request',
+        payload: { input: { sessionId, pinned: false } },
+      },
+    ])
+
+    // 3. prepareSessionCreation without targetHostKey defaults to local Utility (ALWAYS_LOCAL_SIDEBAR_METHODS).
+    await routed.prepareSessionCreation({ projectId })
+    expect(localCalls.at(-1)).toEqual({
+      method: 'prepareSessionCreation',
+      input: { projectId },
+    })
+
+    // 4. prepareSessionCreation for inactive remote hostB fails closed with CONFLICT.
+    const staleCreate = await routed.prepareSessionCreation({
+      projectId,
+      targetHostKey: `remote:${hostB}`,
+    })
+    expect(staleCreate).toMatchObject({
+      ok: false,
+      error: { code: 'CONFLICT' },
+    })
+
+    router.dispose()
+    hostService.dispose()
+  })
 })

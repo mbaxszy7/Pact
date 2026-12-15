@@ -76,11 +76,13 @@ export function useRuntimePreparationFlow({
   settingsPage,
   activeHostKey = 'local',
   hostResolved = true,
+  editingLocalProjectDefaults = false,
   getFocusRelevantAgents,
 }: {
   settingsPage: SettingsPage
   activeHostKey?: string | undefined
   hostResolved?: boolean | undefined
+  editingLocalProjectDefaults?: boolean | undefined
   getFocusRelevantAgents?: (() => readonly RuntimeAgentId[] | undefined) | undefined
 }): RuntimePreparationFlow {
   const { t, tKey } = useI18n()
@@ -175,7 +177,10 @@ export function useRuntimePreparationFlow({
     queryKey: foundationQueryKeys.runtimePreparation,
     enabled:
       hostResolved &&
-      (!isRemoteHost || settingsPage === 'agent-clis' || settingsPage === 'session-defaults'),
+      (!isRemoteHost ||
+        settingsPage === 'agent-clis' ||
+        settingsPage === 'session-defaults' ||
+        editingLocalProjectDefaults),
     queryFn: async () => {
       if (isRemoteHostRef.current) {
         return unwrapRpcResult(
@@ -635,11 +640,15 @@ export function useRuntimePreparationFlow({
 
 interface StartSessionCreationOptions {
   forceForm?: boolean | undefined
+  targetHostKey?: string | undefined
+  targetProject?: Project | undefined
+  preAcquiredEpoch?: number | undefined
 }
 
 export interface SessionSettingsFlow {
   creatingProjectId: string | undefined
   creatingGroupId: string | undefined
+  creatingTargetHostKey: string
   quickCreatingProjectId: string | undefined
   creationEditorState: DefaultSessionSettingsEditorState | undefined
   creationLoading: boolean
@@ -651,6 +660,10 @@ export interface SessionSettingsFlow {
   sessionSettingsOpen: boolean
   sessionSettingsNavigationToken: number
   setSessionSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>
+  acquireRemoteCreationAdmission: (
+    projectId: string,
+    isQuickCreate: boolean,
+  ) => { readonly epoch: number; readonly release: () => void } | undefined
   startSessionCreation: (
     projectId: string,
     groupId?: string,
@@ -697,14 +710,20 @@ export function useSessionSettingsFlow({
   onPrepareSessionSettings: () => void
   onNotice?: (message: string) => void
   remoteContext?: {
+    readonly activeHostKey: string
     readonly isRemoteActive: boolean
     readonly remoteProjects: readonly Project[]
-    readonly onRemoteSessionCreated: (session: CollaborationSession) => void
+    readonly onRemoteSessionCreated: (session: CollaborationSession, hostId?: string) => void
   }
 }): SessionSettingsFlow {
   const queryClient = useQueryClient()
+  const remoteContextRef = useRef(remoteContext)
+  useLayoutEffect(() => {
+    remoteContextRef.current = remoteContext
+  }, [remoteContext])
   const [creatingProjectId, setCreatingProjectId] = useState<string | undefined>()
   const [creatingGroupId, setCreatingGroupId] = useState<string | undefined>()
+  const [creatingTargetHostKey, setCreatingTargetHostKey] = useState<string>('local')
   const [quickCreatingProjectId, setQuickCreatingProjectId] = useState<string | undefined>()
   const quickCreatingRef = useRef(false)
   const [creationEditorState, setCreationEditorState] = useState<
@@ -721,6 +740,7 @@ export function useSessionSettingsFlow({
   const clearCreationState = (): void => {
     setCreatingProjectId(undefined)
     setCreatingGroupId(undefined)
+    setCreatingTargetHostKey('local')
     setCreationEditorState(undefined)
     setCreationLoading(false)
   }
@@ -737,21 +757,35 @@ export function useSessionSettingsFlow({
     worktree: SessionCreateWorktreeInput | undefined,
     options: SessionCreateOptions | undefined,
     selectionEpoch: number,
+    explicitTargetHostKey?: string,
+    explicitTargetProject?: Project,
   ): Promise<boolean> => {
     const openingId = crypto.randomUUID()
+    const targetHostKey =
+      explicitTargetHostKey ??
+      options?.targetHostKey ??
+      remoteContextRef.current?.activeHostKey ??
+      'local'
+    const isRemote = targetHostKey.startsWith('remote:')
+    const createOptions = isRemote ? { ...options, targetHostKey } : options
     const created = await sessionWorkspace.create(
       projectId,
       nextSettings,
       groupId,
       worktree,
       onNotice,
-      options,
+      createOptions,
     )
     if (!created || created.status === 'archived') return false
-    const isRemote = Boolean(remoteContext?.isRemoteActive)
     if (isRemote) {
-      if (!remoteContext?.remoteProjects.some((project) => project.id === projectId)) return false
-      remoteContext.onRemoteSessionCreated(created)
+      const liveRemoteProjects = remoteContextRef.current?.remoteProjects ?? []
+      if (
+        !explicitTargetProject &&
+        liveRemoteProjects.length > 0 &&
+        !liveRemoteProjects.some((project) => project.id === projectId)
+      ) {
+        return false
+      }
     } else {
       const currentProjects = queryClient.getQueryData<ProjectCatalogState>(
         projectCatalogQueryKeys.catalog,
@@ -771,6 +805,7 @@ export function useSessionSettingsFlow({
     setSessionSettingsOpen(false)
     setCreatingProjectId(undefined)
     setCreatingGroupId(undefined)
+    setCreatingTargetHostKey('local')
     setCreationEditorState(undefined)
     onPrepareCreation()
     setSelectedProjectId(projectId)
@@ -786,6 +821,7 @@ export function useSessionSettingsFlow({
   const openCreationForm = (
     projectId: string,
     groupId: string | undefined,
+    targetHostKey: string,
     prepared?: DefaultSessionSettingsEditorState,
   ): void => {
     setNativeAttentionOpen(false)
@@ -795,8 +831,31 @@ export function useSessionSettingsFlow({
     setSelectedProjectId(projectId)
     setCreatingProjectId(projectId)
     setCreatingGroupId(groupId)
+    setCreatingTargetHostKey(targetHostKey)
     setCreationEditorState(prepared)
     setSessionSettingsOpen(false)
+  }
+
+  const acquireRemoteCreationAdmission = (
+    projectId: string,
+    isQuickCreate: boolean,
+  ): { readonly epoch: number; readonly release: () => void } | undefined => {
+    if (quickCreatingRef.current) return undefined
+    let held = isQuickCreate
+    if (held) {
+      quickCreatingRef.current = true
+      setQuickCreatingProjectId(projectId)
+    }
+    const epoch = beginUserSelection()
+    return {
+      epoch,
+      release: () => {
+        if (!held) return
+        held = false
+        quickCreatingRef.current = false
+        setQuickCreatingProjectId(undefined)
+      },
+    }
   }
 
   const startSessionCreation = async (
@@ -804,21 +863,34 @@ export function useSessionSettingsFlow({
     groupId?: string,
     options?: StartSessionCreationOptions,
   ): Promise<void> => {
-    if (quickCreatingRef.current) return
-    const selectionEpoch = beginUserSelection()
-    const project = remoteContext?.isRemoteActive
-      ? remoteContext.remoteProjects.find((item) => item.id === projectId)
-      : queryClient
-          .getQueryData<ProjectCatalogState>(projectCatalogQueryKeys.catalog)
-          ?.projects.find((item) => item.id === projectId)
+    const preAcquired = options?.preAcquiredEpoch !== undefined
+    if (!preAcquired && quickCreatingRef.current) return
+    const selectionEpoch = options?.preAcquiredEpoch ?? beginUserSelection()
+    const targetHostKey =
+      options?.targetHostKey ??
+      (remoteContextRef.current?.isRemoteActive ? remoteContextRef.current.activeHostKey : 'local')
+    const isRemote = targetHostKey.startsWith('remote:')
+    const prepareTargetKey = remoteContextRef.current ? targetHostKey : undefined
+    const project =
+      options?.targetProject ??
+      (isRemote
+        ? remoteContextRef.current?.remoteProjects.find((item) => item.id === projectId)
+        : queryClient
+            .getQueryData<ProjectCatalogState>(projectCatalogQueryKeys.catalog)
+            ?.projects.find((item) => item.id === projectId))
 
     // Projects with saved custom session defaults create a session directly in one click;
     // any load/validation error falls back cleanly to the SessionCreationView form.
     if (!options?.forceForm && project?.hasCustomSessionDefaults) {
-      quickCreatingRef.current = true
-      setQuickCreatingProjectId(projectId)
+      if (!preAcquired) {
+        quickCreatingRef.current = true
+        setQuickCreatingProjectId(projectId)
+      }
       try {
-        const prepared = await sessionWorkspace.prepareCreation(projectId)
+        const prepared =
+          prepareTargetKey !== undefined
+            ? await sessionWorkspace.prepareCreation(projectId, prepareTargetKey)
+            : await sessionWorkspace.prepareCreation(projectId)
         if (selectionEpoch !== userSelectionEpochRef.current) return
         if (prepared?.defaultsSource === 'project' && prepared.current?.settings) {
           const created = await commitCreateSession(
@@ -828,21 +900,28 @@ export function useSessionSettingsFlow({
             undefined,
             undefined,
             selectionEpoch,
+            targetHostKey,
+            project,
           )
           if (created || selectionEpoch !== userSelectionEpochRef.current) return
         }
-        openCreationForm(projectId, groupId, prepared)
+        openCreationForm(projectId, groupId, targetHostKey, prepared)
       } finally {
-        quickCreatingRef.current = false
-        setQuickCreatingProjectId(undefined)
+        if (!preAcquired) {
+          quickCreatingRef.current = false
+          setQuickCreatingProjectId(undefined)
+        }
       }
       return
     }
 
-    openCreationForm(projectId, groupId, undefined)
+    openCreationForm(projectId, groupId, targetHostKey, undefined)
     setCreationLoading(true)
     try {
-      const prepared = await sessionWorkspace.prepareCreation(projectId)
+      const prepared =
+        prepareTargetKey !== undefined
+          ? await sessionWorkspace.prepareCreation(projectId, prepareTargetKey)
+          : await sessionWorkspace.prepareCreation(projectId)
       if (selectionEpoch === userSelectionEpochRef.current) setCreationEditorState(prepared)
     } finally {
       if (selectionEpoch === userSelectionEpochRef.current) setCreationLoading(false)
@@ -853,6 +932,7 @@ export function useSessionSettingsFlow({
     beginUserSelection()
     setCreatingProjectId(undefined)
     setCreatingGroupId(undefined)
+    setCreatingTargetHostKey('local')
     setCreationEditorState(undefined)
   }
 
@@ -870,6 +950,7 @@ export function useSessionSettingsFlow({
       worktree,
       options,
       selectionEpoch,
+      creatingTargetHostKey,
     )
   }
 
@@ -905,6 +986,7 @@ export function useSessionSettingsFlow({
   return {
     creatingProjectId,
     creatingGroupId,
+    creatingTargetHostKey,
     quickCreatingProjectId,
     creationEditorState,
     creationLoading,
@@ -914,6 +996,7 @@ export function useSessionSettingsFlow({
     sessionSettingsOpen,
     sessionSettingsNavigationToken,
     setSessionSettingsOpen,
+    acquireRemoteCreationAdmission,
     startSessionCreation,
     cancelSessionCreation,
     createSession,

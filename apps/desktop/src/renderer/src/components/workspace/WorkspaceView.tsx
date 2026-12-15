@@ -163,7 +163,14 @@ export interface WorkspaceViewProps {
   onSelectRemoteSession?:
     | ((hostId: string, projectId: string, sessionId: string) => void)
     | undefined
-  onStartRemoteSession?: ((hostId: string, projectId: string) => void) | undefined
+  onStartRemoteSession?:
+    | ((
+        hostId: string,
+        projectId: string,
+        groupId?: string,
+        options?: { forceForm?: boolean },
+      ) => void)
+    | undefined
   onSwitchToLocalHost?: (() => void) | undefined
   settingsPage: SettingsPage
   settingsView?: ReactNode
@@ -253,13 +260,13 @@ export interface WorkspaceViewProps {
   stoppingMessage: boolean
   conversationError?: string | undefined
   onAddProject: () => void
-  onArchiveProject: (projectId: string) => void
+  onArchiveProject: (projectId: string, targetHostKey?: string) => void
   onRenameProject: (projectId: string, name: string) => Promise<RpcResult<ProjectNameChange>>
   onRetry: () => void
   onRetrySessions: () => void
   onOpenSettings: (page: Exclude<SettingsPage, null>) => void
   onOpenProjectDefaults?:
-    | ((projectId: string, options?: { returnToCreate?: boolean }) => void)
+    | ((projectId: string, options?: { returnToCreate?: boolean; targetHostKey?: string }) => void)
     | undefined
   onBackToApp: () => void
   onStartSession: (
@@ -286,9 +293,10 @@ export interface WorkspaceViewProps {
     sessionId: string,
     options?: {
       defaultWorktreeDisposition?: import('@pact/contracts').SessionWorktreeArchiveDisposition
+      targetHostKey?: string
     },
   ) => void
-  onDeleteSession?: ((sessionId: string) => void) | undefined
+  onDeleteSession?: ((sessionId: string, targetHostKey?: string) => void) | undefined
   onCopyNotice?: ((message: string) => void) | undefined
   onRenameSession: (sessionId: string, title: string) => Promise<boolean>
   onSendMessage: ConversationFlow['send']
@@ -382,29 +390,23 @@ interface InspectorSyncSignals {
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
-  const remoteSessions = props.remoteControl?.remoteCatalog?.sessions ?? []
-  const remoteProjects = props.remoteControl?.remoteCatalog?.projects ?? []
-  const selectedSession =
-    (remoteActive
-      ? remoteSessions.find(
-          (session) => session.id === props.selectedSessionId && session.status !== 'archived',
-        )
-      : undefined) ??
-    props.sessions.find(
-      (session) => session.id === props.selectedSessionId && session.status !== 'archived',
-    )
-  const selectedProject =
-    (remoteActive
-      ? remoteProjects.find((project) => project.id === selectedSession?.projectId)
-      : undefined) ?? props.projects.find((project) => project.id === selectedSession?.projectId)
-  const creatingProject = remoteActive
-    ? remoteProjects.find((project) => project.id === props.creatingProjectId)
-    : props.projects.find((project) => project.id === props.creatingProjectId)
-  const activeProject = remoteActive
-    ? (remoteProjects.find((project) => project.id === props.selectedProjectId) ?? selectedProject)
-    : (props.projects.find((project) => project.id === props.selectedProjectId) ??
-      selectedProject ??
-      props.projects.at(0))
+  const visibleSessions = remoteActive
+    ? (props.remoteControl?.remoteCatalog?.sessions ?? [])
+    : props.sessions
+  const visibleProjects = remoteActive
+    ? (props.remoteControl?.remoteCatalog?.projects ?? [])
+    : props.projects
+  const selectedSession = visibleSessions.find(
+    (session) => session.id === props.selectedSessionId && session.status !== 'archived',
+  )
+  const selectedProject = visibleProjects.find(
+    (project) => project.id === selectedSession?.projectId,
+  )
+  const creatingProject = visibleProjects.find((project) => project.id === props.creatingProjectId)
+  const activeProject =
+    visibleProjects.find((project) => project.id === props.selectedProjectId) ??
+    selectedProject ??
+    (remoteActive ? undefined : props.projects.at(0))
 
   const [planPane, setPlanPane] = useState<{
     sessionId: string
@@ -1864,11 +1866,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               onArchiveProject={props.onArchiveProject}
               onRenameProject={props.onRenameProject}
               onOpenSettings={props.onOpenSettings}
-              onOpenProjectDefaults={
-                props.onOpenProjectDefaults
-                  ? (projectId) => props.onOpenProjectDefaults!(projectId)
-                  : undefined
-              }
+              onOpenProjectDefaults={props.onOpenProjectDefaults}
               onPinNotice={props.onNotice}
               onCopyNotice={props.onCopyNotice}
               onRetrySessions={props.onRetrySessions}
@@ -2220,7 +2218,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         open={searchOpen && !props.nativePresentationSuspended && !props.settingsPage}
         projectId={activeProject?.id}
         activeSessionId={selectedSession?.id}
-        sessions={remoteActive ? remoteSessions : props.sessions}
+        sessions={visibleSessions}
         onClose={() => setSearchOpen(false)}
         onSelectHit={handleSelectSearchHit}
       />

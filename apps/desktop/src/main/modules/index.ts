@@ -32,7 +32,7 @@ import {
   createExternalEditorLauncher,
   NativeLaunchSlot,
 } from './workspace/external-editor-launcher'
-import { registerWorkspaceIpcHandlers } from './workspace/ipc'
+import { createLocalOnlyWorkspaceClient, registerWorkspaceIpcHandlers } from './workspace/ipc'
 import { createProjectCatalogController } from './workspace/project-catalog-controller'
 
 export function registerDesktopModules(
@@ -80,11 +80,15 @@ export function registerDesktopModules(
         onInterestsResyncNeeded: () => {
           void conversationRef?.resyncInterests()
         },
+        ...(recordDiagnostic ? { recordDiagnostic } : {}),
       })
     : undefined
   const workspaceClient = activeHostRouter
     ? activeHostRouter.createRoutedWorkspaceClient()
-    : utilityClient
+    : createLocalOnlyWorkspaceClient(utilityClient)
+  nativePresence?.setRemoteSessionResolver(
+    activeHostRouter ? (input) => workspaceClient.resolveNativeSession(input) : undefined,
+  )
   const runtimePreparation = createRuntimePreparationController(
     workspaceClient,
     undefined,
@@ -126,11 +130,14 @@ export function registerDesktopModules(
     registerSettingsIpcHandlers(trust, utilityClient),
     registerSearchIpcHandlers(trust, workspaceClient),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
-    registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors),
+    registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors, {
+      remoteRoutingEnabled: Boolean(activeHostRouter),
+    }),
     registerLocalTelemetryIpcHandlers(trust, localTelemetry),
   ]
 
   return () => {
+    nativePresence?.setRemoteSessionResolver(undefined)
     for (const dispose of disposers.toReversed()) dispose()
     activeHostRouter?.dispose()
     remoteHostService?.dispose()

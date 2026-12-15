@@ -97,10 +97,14 @@ function WorkspaceContent({
   if (props.projectDefaultsView && (!selectedSession || creatingProject))
     return props.projectDefaultsView
   if (creatingProject) {
+    const activeCreationHostKey = props.remoteControl?.isRemoteActive
+      ? props.remoteControl.activeHostKey
+      : 'local'
     return (
       <SessionCreationView
-        key={creatingProject.id}
+        key={`${activeCreationHostKey}:${creatingProject.id}`}
         project={creatingProject}
+        targetHostKey={activeCreationHostKey}
         editorState={props.creationEditorState}
         runtimePreparation={props.runtimePreparation}
         loading={props.creationLoading}
@@ -120,7 +124,13 @@ function WorkspaceContent({
         onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
         onOpenProjectDefaults={
           props.onOpenProjectDefaults
-            ? () => props.onOpenProjectDefaults!(creatingProject.id, { returnToCreate: true })
+            ? () =>
+                props.onOpenProjectDefaults!(creatingProject.id, {
+                  returnToCreate: true,
+                  targetHostKey: props.remoteControl?.isRemoteActive
+                    ? props.remoteControl.activeHostKey
+                    : 'local',
+                })
             : undefined
         }
       />

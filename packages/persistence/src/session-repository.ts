@@ -1547,6 +1547,7 @@ export class SessionRepository {
         .where(eq(sessions.id, sessionId))
         .get()
       if (!target) throw new Error('Session does not exist.')
+      assertProjectAvailable(transaction, target.projectId)
       if (workspaceArchiveBlocked(transaction, target.projectId, sessionId))
         throw new Error('This archive is still settling. Check its result before restoring.')
       if (target.parentSessionId) {

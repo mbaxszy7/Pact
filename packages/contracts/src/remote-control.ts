@@ -6,6 +6,10 @@ import {
   projectSchema,
   runtimeAgentIdSchema,
   runtimePreparationInvalidatedEventSchema,
+  sessionGroupPageCursorSchema,
+  sessionGroupSchema,
+  sessionPageCursorSchema,
+  sessionPageScopeSchema,
 } from './runtime-and-sessions.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
@@ -322,6 +326,14 @@ export const remoteHostCatalogSnapshotSchema = z.strictObject({
   connectionState: remoteHostConnectionStateSchema,
   projects: z.array(projectSchema).max(64),
   sessions: z.array(collaborationSessionSchema).max(256),
+  groups: z.array(sessionGroupSchema).max(256).optional(),
+  groupRevisions: z.record(z.string().uuid(), z.number().int().nonnegative()).optional(),
+  nextSessionCursors: z.array(sessionPageCursorSchema).max(256).optional(),
+  unloadedSessionScopes: z
+    .array(z.strictObject({ projectId: z.string().uuid(), scope: sessionPageScopeSchema }))
+    .max(256)
+    .optional(),
+  nextGroupCursors: z.array(sessionGroupPageCursorSchema).max(64).optional(),
   readyAgents: z.array(runtimeAgentIdSchema).max(3).optional(),
 })
 export type RemoteHostCatalogSnapshot = z.infer<typeof remoteHostCatalogSnapshotSchema>
@@ -624,19 +636,29 @@ export type RemoteEncryptedAppMessage = z.infer<typeof remoteEncryptedAppMessage
 
 /**
  * Calibrated default-deny RPC whitelist for Remote Control V1.
- * Strictly excludes host-local settings, file pickers, external editors, permanent deletes,
- * terminal writes, arbitrary project-script execution, and owner-release bypasses.
+ * Allows paired devices full project-level and session-level parity (including project defaults,
+ * session groups, pins, project/session archive & restore, and two-phase permanent session deletion),
+ * while strictly excluding host-global settings, arbitrary directory registration, file pickers,
+ * external editors, terminal writes, arbitrary project-script execution, and owner-release bypasses.
  */
 export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   // Sanitized synthesized startup readiness (hides executablePath on Host)
   'runtime-preparation.get.request',
   'default-session-settings.get.request',
   'project-session-defaults.get.request',
-  // Projects & sessions catalog / navigation / organization
+  'project-session-defaults.save.request',
+  'project-session-defaults.reset.request',
+  // Projects & sessions catalog / navigation / organization / lifecycle
   'project-catalog.get.request',
   'project-context.read.request',
   'project-catalog.rename.request',
+  'project-catalog.archive.request',
+  'project-catalog.restore.request',
   'project-worktrees.list.request',
+  'workspace-archive.prepare.request',
+  'workspace-archive.read.request',
+  'workspace-archive.cancel.request',
+  'native-session.resolve.request',
   'session-catalog.get.request',
   'session-page.get.request',
   'session-groups.get.request',
@@ -655,6 +677,8 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'session.mark-read.request',
   'session.archive.request',
   'session.restore.request',
+  'session.delete.prepare.request',
+  'session.delete.confirm.request',
   'session-sidebar-hidden.set.request',
   'session-pin.set.request',
   'session-settings.get.request',
@@ -888,10 +912,11 @@ function wrapInputRecord(
 /**
  * Enforces the default-deny whitelist and Host remote security invariants:
  * 1) Workspace-only relative paths + secret denylist across all file/diff/comment RPCs
- * 2) Overwriting Host global project defaults remotely blocked (`saveAsProjectDefaults: true`)
- * 3) Destructive worktree removal (`archiveSession`) forced to `keep`
+ * 2) Host-global settings & arbitrary host directory registration blocked by default-deny
+ *    (paired devices may manage project-level defaults, archive/restore, and two-phase session deletion)
+ * 3) Unspecified `worktreeDisposition` on `session.archive.request` / `session.delete.confirm.request` normalized to `keep`
  * 4) Server-owned UUID `connOwnerKey` injected (client-supplied `ownerKey`/`ownerId` ignored)
- * 5) Host-local / destructive / arbitrary-exec methods rejected by default-deny
+ * 5) Host-local / arbitrary-exec methods rejected by default-deny
  *
  * Paired devices may create/switch Full access Sessions via the standard `confirmedFullAccess` flow.
  */
@@ -956,30 +981,12 @@ export function auditRemoteRpcRequest(
     return { ok: true, payload: wrapInputRecord(basePayload, input) }
   }
 
-  // Guard 2: Prevent overwriting Host global project defaults remotely
-  if (method === 'session.create.request') {
+  // Guard 2: Normalize default worktreeDisposition ('keep') when unspecified on session archive/delete
+  if (method === 'session.archive.request' || method === 'session.delete.confirm.request') {
     const input = unwrapInputRecord(basePayload)
-    if (input.saveAsProjectDefaults === true) {
-      return {
-        ok: false,
-        code: 'FORBIDDEN',
-        message: 'Overwriting project defaults remotely is not permitted.',
-      }
+    if (input.worktreeDisposition === undefined) {
+      input.worktreeDisposition = 'keep'
     }
-    return { ok: true, payload: wrapInputRecord(basePayload, input) }
-  }
-
-  // Guard 3: Prevent remote physical deletion of Git worktrees
-  if (method === 'session.archive.request') {
-    const input = unwrapInputRecord(basePayload)
-    if (input.worktreeDisposition !== undefined && input.worktreeDisposition !== 'keep') {
-      return {
-        ok: false,
-        code: 'FORBIDDEN',
-        message: 'Physical worktree removal during archive is not permitted remotely.',
-      }
-    }
-    input.worktreeDisposition = 'keep'
     return { ok: true, payload: wrapInputRecord(basePayload, input) }
   }
 

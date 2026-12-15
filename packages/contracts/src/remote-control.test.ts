@@ -9,6 +9,7 @@ import {
   validateRemoteRelayUrl,
   validateRemoteWorkspaceRelativePath,
 } from './remote-control.js'
+import { targetHostKeySchema } from './runtime-and-sessions.js'
 import { utilityRequestSchema } from './utility-protocol.js'
 
 describe('validateRemoteRelayUrl', () => {
@@ -87,8 +88,6 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     ).toBe(false)
 
     const blocked = [
-      'session.delete.confirm.request',
-      'session.delete.prepare.request',
       'terminal.write.request',
       'terminal.create.request',
       'project-scripts.run.request',
@@ -96,9 +95,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       'runtime-preparation.enabled.set.request',
       'runtime-preparation.path.reset.request',
       'default-session-settings.save.request',
-      'project-session-defaults.save.request',
       'project-catalog.add.request',
-      'project-catalog.archive.request',
       'conversation.input.release-owner.request',
       'provider-usage.release-owner.request',
       'appearance.update.request',
@@ -109,6 +106,31 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(false)
       expect(auditRemoteRpcRequest(method, {}, connOwnerKey).ok).toBe(false)
     }
+
+    const allowedSidebarParity = [
+      'session.delete.prepare.request',
+      'session.delete.confirm.request',
+      'project-session-defaults.get.request',
+      'project-session-defaults.save.request',
+      'project-session-defaults.reset.request',
+      'project-catalog.rename.request',
+      'project-catalog.archive.request',
+      'project-catalog.restore.request',
+      'workspace-archive.prepare.request',
+      'workspace-archive.read.request',
+      'workspace-archive.cancel.request',
+      'native-session.resolve.request',
+    ]
+    for (const method of allowedSidebarParity) {
+      expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
+    }
+
+    expect(targetHostKeySchema.safeParse('local').success).toBe(true)
+    expect(targetHostKeySchema.safeParse('remote:0123456789abcdef0123456789abcdef').success).toBe(
+      true,
+    )
+    expect(targetHostKeySchema.safeParse('remote:UPPERCASE').success).toBe(false)
+    expect(targetHostKeySchema.safeParse('other').success).toBe(false)
   })
 
   it('blocks absolute, traversal, URL-encoded, query, and sensitive paths across all file/diff/comment RPCs', () => {
@@ -190,7 +212,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     ).toBe(true)
   })
 
-  it('allows paired Full access session operations while blocking remote project-default overwrites', () => {
+  it('allows paired Full access session operations and project-default saves', () => {
     expect(
       auditRemoteRpcRequest(
         'session.create.request',
@@ -204,7 +226,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
         { input: { settings: { permissionMode: 'ask' }, saveAsProjectDefaults: true } },
         connOwnerKey,
       ).ok,
-    ).toBe(false)
+    ).toBe(true)
     expect(
       auditRemoteRpcRequest(
         'session.fork.request',
@@ -235,14 +257,16 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     ).toBe(true)
   })
 
-  it('prevents remote worktree deletion with valid utilityRequestSchema enum ("keep") and binds ownerKey/ownerId', () => {
-    expect(
-      auditRemoteRpcRequest(
-        'session.archive.request',
-        { input: { sessionId, worktreeDisposition: 'remove' } },
-        connOwnerKey,
-      ).ok,
-    ).toBe(false)
+  it('allows explicit remote worktree disposition ("remove" or "keep"), defaults omitted disposition to "keep", and binds ownerKey/ownerId', () => {
+    const removed = auditRemoteRpcRequest(
+      'session.archive.request',
+      { input: { sessionId, worktreeDisposition: 'remove' } },
+      connOwnerKey,
+    )
+    expect(removed).toEqual({
+      ok: true,
+      payload: { input: { sessionId, worktreeDisposition: 'remove' } },
+    })
 
     const archived = auditRemoteRpcRequest(
       'session.archive.request',

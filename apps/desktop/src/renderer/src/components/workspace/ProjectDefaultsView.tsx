@@ -31,6 +31,7 @@ import {
 
 interface ProjectDefaultsViewProps {
   project: Project
+  targetHostKey?: string | undefined
   editorState?: ProjectSessionDefaultsEditorState | undefined
   runtimePreparation?: RuntimePreparation | undefined
   loading: boolean
@@ -40,7 +41,7 @@ interface ProjectDefaultsViewProps {
   saveError?: string | undefined
   onBack: () => void
   onRetry: () => void
-  onOpenAppDefaults: () => void
+  onOpenAppDefaults?: (() => void) | undefined
   onSave: (
     settings: DefaultSessionSettings,
     options?: { confirmedFullAccess?: boolean | undefined },
@@ -66,6 +67,7 @@ function formatModelLabel(
 
 export function ProjectDefaultsView({
   project,
+  targetHostKey,
   editorState,
   runtimePreparation,
   loading,
@@ -115,6 +117,7 @@ export function ProjectDefaultsView({
           window.pact.getProjectSessionDefaultsEditorState!({
             projectId: project.id,
             requestedAgents: agents,
+            ...(targetHostKey && targetHostKey !== 'local' ? { targetHostKey } : {}),
           })
       : undefined
 
@@ -314,14 +317,16 @@ export function ProjectDefaultsView({
                     >
                       {t('project_defaults.inherit_heading')}
                     </h2>
-                    <button
-                      className="h-8 rounded-control border border-border px-3 text-caption font-medium text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary"
-                      type="button"
-                      disabled={busy}
-                      onClick={onOpenAppDefaults}
-                    >
-                      {t('project_defaults.edit_app_defaults')}
-                    </button>
+                    {onOpenAppDefaults ? (
+                      <button
+                        className="h-8 rounded-control border border-border px-3 text-caption font-medium text-secondary transition-colors duration-150 hover:bg-surface-muted hover:text-primary"
+                        type="button"
+                        disabled={busy}
+                        onClick={onOpenAppDefaults}
+                      >
+                        {t('project_defaults.edit_app_defaults')}
+                      </button>
+                    ) : null}
                   </div>
                   <div className="space-y-2.5 px-panel py-group">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">

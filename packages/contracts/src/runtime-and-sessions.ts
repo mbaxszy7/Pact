@@ -98,6 +98,11 @@ export const runtimePreparationSchema = z
   )
 export type RuntimePreparation = z.infer<typeof runtimePreparationSchema>
 
+export const targetHostKeySchema = z
+  .string()
+  .regex(/^(?:local|remote:[a-f0-9]{32})$/u)
+  .optional()
+
 export const runtimePreparationGetInputSchema = z.strictObject({
   forceRefresh: z.boolean().optional(),
   cachedOnly: z.boolean().optional(),
@@ -105,7 +110,7 @@ export const runtimePreparationGetInputSchema = z.strictObject({
   agentIds: z.array(runtimeAgentIdSchema).min(1).max(AGENTS.length).optional(),
   scopeAgents: z.array(runtimeAgentIdSchema).min(1).max(AGENTS.length).optional(),
   expectedHostKey: z.string().min(1).max(128).optional(),
-  targetHostKey: z.string().min(1).max(128).optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type RuntimePreparationGetInput = z.infer<typeof runtimePreparationGetInputSchema>
 
@@ -263,6 +268,7 @@ export type ProjectSessionDefaultsEditorState = z.infer<
 export const projectSessionDefaultsGetInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   requestedAgents: requestedAgentsInputSchema.optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type ProjectSessionDefaultsGetInput = z.infer<typeof projectSessionDefaultsGetInputSchema>
 
@@ -271,6 +277,7 @@ export const projectSessionDefaultsSaveInputSchema = z
     projectId: z.string().uuid(),
     settings: defaultSessionSettingsSchema,
     confirmedFullAccess: z.boolean().optional(),
+    targetHostKey: targetHostKeySchema,
   })
   .refine(
     (input) => input.settings.permissionMode !== 'full' || input.confirmedFullAccess === true,
@@ -280,6 +287,7 @@ export type ProjectSessionDefaultsSaveInput = z.infer<typeof projectSessionDefau
 
 export const projectSessionDefaultsResetInputSchema = z.strictObject({
   projectId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type ProjectSessionDefaultsResetInput = z.infer<
   typeof projectSessionDefaultsResetInputSchema
@@ -312,6 +320,7 @@ export type ProjectDirectoryAddInput = z.infer<typeof projectDirectoryAddInputSc
 export const projectArchiveInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   operationId: z.string().uuid().optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type ProjectArchiveInput = z.infer<typeof projectArchiveInputSchema>
 
@@ -351,6 +360,7 @@ export const projectNameChangeSchema = z.strictObject({
     .min(1)
     .max(PROJECT_NAME_LIMIT)
     .regex(/^[^\p{Cc}]+$/u),
+  targetHostKey: targetHostKeySchema,
 })
 export type ProjectNameChange = z.infer<typeof projectNameChangeSchema>
 
@@ -537,6 +547,7 @@ export const sessionPageInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   scope: sessionPageScopeSchema,
   cursor: sessionPageCursorSchema.optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionPageInput = z.infer<typeof sessionPageInputSchema>
 
@@ -568,6 +579,7 @@ export const sessionGroupPageInputSchema = z
     projectId: z.string().uuid(),
     aroundGroupId: z.string().uuid().optional(),
     cursor: sessionGroupPageCursorSchema.optional(),
+    targetHostKey: targetHostKeySchema,
   })
   .refine((input) => !input.cursor || !input.aroundGroupId)
 export type SessionGroupPageInput = z.infer<typeof sessionGroupPageInputSchema>
@@ -585,6 +597,7 @@ export type SessionGroupPage = z.infer<typeof sessionGroupPageSchema>
 export const sessionGroupDetailInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   groupId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionGroupDetailInput = z.infer<typeof sessionGroupDetailInputSchema>
 
@@ -606,6 +619,7 @@ export type SessionGroupDetail = z.infer<typeof sessionGroupDetailSchema>
 export const sessionMembershipInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   sessionId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionMembershipInput = z.infer<typeof sessionMembershipInputSchema>
 
@@ -627,6 +641,7 @@ export type SessionMembership = z.infer<typeof sessionMembershipSchema>
 export const locateSessionNavigationInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   sessionId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type LocateSessionNavigationInput = z.infer<typeof locateSessionNavigationInputSchema>
 
@@ -647,6 +662,7 @@ export type LocatedSessionNavigation = z.infer<typeof locatedSessionNavigationSc
 export const sessionCreationStateInputSchema = z.strictObject({
   projectId: z.string().uuid(),
   sessionId: z.string().uuid(),
+  targetHostKey: targetHostKeySchema,
 })
 export type SessionCreationStateInput = z.infer<typeof sessionCreationStateInputSchema>
 
@@ -674,6 +690,7 @@ export const createSessionGroupInputSchema = z.strictObject({
   color: sessionGroupColorSchema,
   expectedRevision: z.number().int().nonnegative(),
   sessionId: z.string().uuid().optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type CreateSessionGroupInput = z.infer<typeof createSessionGroupInputSchema>
 
@@ -684,5 +701,6 @@ export const updateSessionGroupInputSchema = z.strictObject({
   name: sessionGroupNameSchema.optional(),
   color: sessionGroupColorSchema.optional(),
   collapsed: z.boolean().optional(),
+  targetHostKey: targetHostKeySchema,
 })
 export type UpdateSessionGroupInput = z.infer<typeof updateSessionGroupInputSchema>

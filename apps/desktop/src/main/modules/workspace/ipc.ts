@@ -67,12 +67,103 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 import type { ExternalEditorLauncher } from './external-editor-launcher'
 import type { ProjectCatalogController } from './project-catalog-controller'
 
+const REMOTE_TARGET_HOST_KEY_RE = /^remote:[a-f0-9]{32}$/u
+
+function remoteRoutingUnavailable() {
+  return Promise.resolve({
+    ok: false as const,
+    error: {
+      code: 'RUNTIME_UNAVAILABLE' as const,
+      message: 'Remote host routing is unavailable.',
+    },
+  })
+}
+
+export function createLocalOnlyWorkspaceClient(
+  rawUtilityClient: UtilityProcessClient,
+): UtilityProcessClient {
+  return new Proxy(rawUtilityClient, {
+    get(target, prop, receiver) {
+      const fn: unknown = Reflect.get(target, prop, receiver)
+      if (typeof fn !== 'function') return fn
+      return (...args: unknown[]) => {
+        const [firstArg, ...restArgs] = args
+        if (
+          firstArg &&
+          typeof firstArg === 'object' &&
+          !Array.isArray(firstArg) &&
+          ('targetHostKey' in firstArg || 'expectedHostKey' in firstArg)
+        ) {
+          const record: Record<string, unknown> = { ...firstArg }
+          if (record.targetHostKey !== undefined) {
+            if (record.targetHostKey === 'local') {
+              delete record.targetHostKey
+              delete record.expectedHostKey
+              const nextArg =
+                prop === 'getRuntimePreparation' && Object.keys(record).length === 0
+                  ? undefined
+                  : record
+              return nextArg === undefined && restArgs.length === 0
+                ? Reflect.apply(fn, target, [])
+                : Reflect.apply(fn, target, [nextArg, ...restArgs])
+            }
+            if (
+              typeof record.targetHostKey === 'string' &&
+              REMOTE_TARGET_HOST_KEY_RE.test(record.targetHostKey)
+            ) {
+              return remoteRoutingUnavailable()
+            }
+            return Promise.resolve({
+              ok: false as const,
+              error: { code: 'VALIDATION' as const, message: 'Invalid target host.' },
+            })
+          }
+          if (record.expectedHostKey !== undefined) {
+            if (record.expectedHostKey === 'local') {
+              delete record.expectedHostKey
+              const nextArg =
+                prop === 'getRuntimePreparation' && Object.keys(record).length === 0
+                  ? undefined
+                  : record
+              return nextArg === undefined && restArgs.length === 0
+                ? Reflect.apply(fn, target, [])
+                : Reflect.apply(fn, target, [nextArg, ...restArgs])
+            }
+            if (
+              typeof record.expectedHostKey === 'string' &&
+              REMOTE_TARGET_HOST_KEY_RE.test(record.expectedHostKey)
+            ) {
+              return Promise.resolve({
+                ok: false as const,
+                error: {
+                  code: 'CONFLICT' as const,
+                  message: 'Active host changed before readiness read started.',
+                },
+              })
+            }
+            return Promise.resolve({
+              ok: false as const,
+              error: { code: 'VALIDATION' as const, message: 'Invalid target host.' },
+            })
+          }
+        }
+        return Reflect.apply(fn, target, args)
+      }
+    },
+  })
+}
+
 export function registerWorkspaceIpcHandlers(
   trust: RendererTrust,
-  utilityClient: UtilityProcessClient,
+  rawUtilityClient: UtilityProcessClient,
   projectCatalog: ProjectCatalogController,
   externalEditors?: ExternalEditorLauncher,
+  options?: { readonly remoteRoutingEnabled?: boolean },
 ): () => void {
+  const remoteRoutingEnabled = Boolean(options?.remoteRoutingEnabled)
+  const utilityClient: UtilityProcessClient = remoteRoutingEnabled
+    ? rawUtilityClient
+    : createLocalOnlyWorkspaceClient(rawUtilityClient)
   ipcMain.handle(IPC_CHANNELS.workspaceArchivePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = workspaceArchivePrepareInputSchema.safeParse(rawInput)
@@ -183,41 +274,70 @@ export function registerWorkspaceIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.projectCatalogRename, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectNameChangeSchema.safeParse(rawInput)
-    return input.success
-      ? projectCatalog.rename(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: {
-            code: 'VALIDATION' as const,
-            message: 'Use a single-line Project name of 1–120 characters.',
-          },
-        })
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Use a single-line Project name of 1–120 characters.',
+        },
+      })
+    }
+    if (input.data.targetHostKey?.startsWith('remote:')) {
+      return remoteRoutingEnabled
+        ? utilityClient.renameProject(input.data)
+        : remoteRoutingUnavailable()
+    }
+    const { targetHostKey: _omittedTarget, ...localInput } = input.data
+    return projectCatalog.rename(localInput)
   })
 
   ipcMain.handle(
     IPC_CHANNELS.projectCatalogArchive,
-    (event, projectIdInput: unknown, operationId: unknown) => {
+    (event, projectIdInput: unknown, operationId: unknown, targetHostKey: unknown) => {
       trust.assertTrustedMainFrame(event)
-      const input = projectArchiveInputSchema.safeParse({ projectId: projectIdInput, operationId })
-      return input.success
-        ? projectCatalog.archive(input.data.projectId, input.data.operationId)
-        : Promise.resolve({
-            ok: false as const,
-            error: { code: 'VALIDATION' as const, message: 'Choose a valid Project to archive.' },
-          })
+      const input = projectArchiveInputSchema.safeParse({
+        projectId: projectIdInput,
+        operationId,
+        ...(targetHostKey !== undefined ? { targetHostKey } : {}),
+      })
+      if (!input.success) {
+        return Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Project to archive.' },
+        })
+      }
+      if (input.data.targetHostKey?.startsWith('remote:')) {
+        return remoteRoutingEnabled
+          ? utilityClient.archiveProject(input.data)
+          : remoteRoutingUnavailable()
+      }
+      return projectCatalog.archive(input.data.projectId, input.data.operationId)
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.projectCatalogRestore, (event, projectIdInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = projectArchiveInputSchema.safeParse({ projectId: projectIdInput })
-    return input.success
-      ? projectCatalog.restore(input.data.projectId)
-      : Promise.resolve({
+  ipcMain.handle(
+    IPC_CHANNELS.projectCatalogRestore,
+    (event, projectIdInput: unknown, targetHostKey: unknown) => {
+      trust.assertTrustedMainFrame(event)
+      const input = projectArchiveInputSchema.safeParse({
+        projectId: projectIdInput,
+        ...(targetHostKey !== undefined ? { targetHostKey } : {}),
+      })
+      if (!input.success) {
+        return Promise.resolve({
           ok: false as const,
           error: { code: 'VALIDATION' as const, message: 'Choose a valid Project to restore.' },
         })
-  })
+      }
+      if (input.data.targetHostKey?.startsWith('remote:')) {
+        return remoteRoutingEnabled
+          ? utilityClient.restoreProject(input.data)
+          : remoteRoutingUnavailable()
+      }
+      return projectCatalog.restore(input.data.projectId)
+    },
+  )
 
   ipcMain.handle(
     IPC_CHANNELS.sessionCatalogGet,
@@ -364,11 +484,17 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionCreationPrepare,
-    (event, projectIdInput: unknown, requestedAgentsInput?: unknown) => {
+    (
+      event,
+      projectIdInput: unknown,
+      requestedAgentsInput?: unknown,
+      targetHostKeyInput?: unknown,
+    ) => {
       trust.assertTrustedMainFrame(event)
       const input = sessionCreationPrepareInputSchema.safeParse({
         projectId: projectIdInput,
         ...(requestedAgentsInput !== undefined ? { requestedAgents: requestedAgentsInput } : {}),
+        ...(targetHostKeyInput !== undefined ? { targetHostKey: targetHostKeyInput } : {}),
       })
       return input.success
         ? utilityClient.prepareSessionCreation(input.data)
@@ -414,12 +540,19 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionArchive,
-    (event, sessionIdInput: unknown, operationId: unknown, worktreeDisposition: unknown) => {
+    (
+      event,
+      sessionIdInput: unknown,
+      operationId: unknown,
+      worktreeDisposition: unknown,
+      targetHostKey: unknown,
+    ) => {
       trust.assertTrustedMainFrame(event)
       const input = sessionArchiveInputSchema.safeParse({
         sessionId: sessionIdInput,
         operationId,
         ...(worktreeDisposition !== undefined ? { worktreeDisposition } : {}),
+        ...(targetHostKey !== undefined ? { targetHostKey } : {}),
       })
       return input.success
         ? utilityClient.archiveSession(input.data)
@@ -430,16 +563,22 @@ export function registerWorkspaceIpcHandlers(
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.sessionRestore, (event, sessionIdInput: unknown) => {
-    trust.assertTrustedMainFrame(event)
-    const input = sessionArchiveInputSchema.safeParse({ sessionId: sessionIdInput })
-    return input.success
-      ? utilityClient.restoreSession(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
-        })
-  })
+  ipcMain.handle(
+    IPC_CHANNELS.sessionRestore,
+    (event, sessionIdInput: unknown, targetHostKey: unknown) => {
+      trust.assertTrustedMainFrame(event)
+      const input = sessionArchiveInputSchema.safeParse({
+        sessionId: sessionIdInput,
+        ...(targetHostKey !== undefined ? { targetHostKey } : {}),
+      })
+      return input.success
+        ? utilityClient.restoreSession(input.data)
+        : Promise.resolve({
+            ok: false as const,
+            error: { code: 'VALIDATION' as const, message: 'Choose a valid Session.' },
+          })
+    },
+  )
 
   ipcMain.handle(IPC_CHANNELS.sessionDeletePrepare, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)

@@ -866,11 +866,12 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   prepareWorkspaceArchive(
     input: WorkspaceArchivePrepareInput,
   ): Promise<RpcResult<WorkspaceArchivePreview>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'workspace-archive.prepare.request', input },
       'workspace-archive.prepare.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Invalid archive preview response.',
+      'The archive preparation could not be confirmed. Try again.',
     )
   }
   readWorkspaceArchive(
@@ -886,11 +887,12 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   cancelWorkspaceArchive(
     input: WorkspaceArchiveOperationInput,
   ): Promise<RpcResult<WorkspaceArchiveReceipt>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'workspace-archive.cancel.request', input },
       'workspace-archive.receipt.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Invalid archive cancellation receipt.',
+      'The archive cancellation result is unconfirmed. Check this operation before trying again.',
     )
   }
   getProjectCatalog(): Promise<RpcResult<ProjectCatalogState>> {
@@ -927,11 +929,12 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
   restoreProject(input: ProjectArchiveInput): Promise<RpcResult<ProjectCatalogState>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'project-catalog.restore.request', input },
       'project-catalog.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected project response.',
+      'The restore result is unconfirmed. Check the sidebar before trying again.',
     )
   }
   renameProject(input: ProjectNameChange): Promise<RpcResult<ProjectNameChange>> {
@@ -1128,20 +1131,29 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
   }
   async restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>> {
-    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
-      await this.transport.request(
-        { type: 'session.restore.request', input },
-        'session-catalog.response',
-        WORKSPACE_OPERATION_TIMEOUT_MS,
-      ),
+    const result = await this.transport.request(
+      { type: 'session.restore.request', input },
+      'session-catalog.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
     )
+    if (result.kind === 'unknown-delivery') {
+      return {
+        ok: false,
+        error: {
+          code: 'UNCERTAIN',
+          message: 'The restore result is unconfirmed. Check its saved state before trying again.',
+        },
+      }
+    }
+    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
   }
   prepareDeleteSession(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'session.delete.prepare.request', input },
       'session.delete.prepare.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Invalid delete session preview response.',
+      'The deletion preparation could not be confirmed. Try again.',
     )
   }
   async confirmDeleteSession(
@@ -1208,21 +1220,23 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   saveProjectSessionDefaults(
     input: ProjectSessionDefaultsSaveInput,
   ): Promise<RpcResult<ProjectSessionDefaultsState>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'project-session-defaults.save.request', input },
       'project-session-defaults.state.response',
       DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
       'Unexpected project defaults save response.',
+      'The project defaults save could not be confirmed. Check saved settings before trying again.',
     )
   }
   resetProjectSessionDefaults(
     input: ProjectSessionDefaultsResetInput,
   ): Promise<RpcResult<ProjectSessionDefaultsState>> {
-    return this.transport.callResult(
+    return this.transport.callUncertain(
       { type: 'project-session-defaults.reset.request', input },
       'project-session-defaults.state.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected project defaults reset response.',
+      'The project defaults reset could not be confirmed. Check saved settings before trying again.',
     )
   }
   getSessionSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>> {
