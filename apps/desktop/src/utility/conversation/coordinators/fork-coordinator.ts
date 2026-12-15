@@ -203,6 +203,11 @@ export class ForkCoordinator {
         owner.sessionId = operation.sessionId
         owner.operationId = operation.id
         const change = this.core.sessions.change(operation.sessionId)
+        try {
+          this.core.publishSessionCatalogPush({ kind: 'session-change', change, created: true })
+        } catch {
+          /* Cosmetic catalog push cannot fail a committed fork. */
+        }
         // Commit receipt goes back immediately; progress/real native interactions use bounded Patches.
         continued = true
         this.launchForkSides(owner, sourceSessionId, forkSides)
@@ -549,6 +554,15 @@ export class ForkCoordinator {
               owner.sessionId = operation.sessionId
               owner.operationId = operation.id
               const change = this.core.sessions.change(operation.sessionId)
+              try {
+                this.core.publishSessionCatalogPush({
+                  kind: 'session-change',
+                  change,
+                  created: true,
+                })
+              } catch {
+                /* Cosmetic catalog push cannot fail a committed fork. */
+              }
               forkOutcome = { status: 'created', change, operation }
               if (committedRestore.appliedFileCount > 0 || invalidatedRunIds.length > 0) {
                 try {

@@ -15,6 +15,7 @@ import {
   SessionCatalogChange,
   SessionCatalogPage,
   SessionCatalogPageInput,
+  SessionCatalogPushEvent,
   SessionCreateInput,
   SessionMarkReadInput,
   SessionRenameInput,
@@ -87,7 +88,16 @@ export class SessionWorkspace {
     private readonly liveBackgroundAgentForSession?: (
       sessionId: string,
     ) => RuntimeAgentId | undefined,
+    private readonly onCatalogPush?: (event: SessionCatalogPushEvent) => void,
   ) {}
+
+  private publishCatalogPush(event: SessionCatalogPushEvent): void {
+    try {
+      this.onCatalogPush?.(event)
+    } catch {
+      /* Cosmetic catalog push cannot fail a committed durable mutation. */
+    }
+  }
 
   private decorateSession<T extends SessionCatalogPage['sessions'][number]>(session: T): T {
     return applyLiveBackgroundSessionActivity(
@@ -278,10 +288,9 @@ export class SessionWorkspace {
 
   createGroup(input: CreateSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return {
-        ok: true,
-        value: this.decorateGroupMutation(this.sessions.createSessionGroup(input)),
-      }
+      const mutation = this.decorateGroupMutation(this.sessions.createSessionGroup(input))
+      this.publishCatalogPush({ kind: 'group-mutation', projectId: input.projectId, mutation })
+      return { ok: true, value: mutation }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be created.')
     } finally {
@@ -291,10 +300,9 @@ export class SessionWorkspace {
 
   updateGroup(input: UpdateSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return {
-        ok: true,
-        value: this.decorateGroupMutation(this.sessions.updateSessionGroup(input)),
-      }
+      const mutation = this.decorateGroupMutation(this.sessions.updateSessionGroup(input))
+      this.publishCatalogPush({ kind: 'group-mutation', projectId: input.projectId, mutation })
+      return { ok: true, value: mutation }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be updated.')
     }
@@ -302,10 +310,9 @@ export class SessionWorkspace {
 
   moveGroup(input: MoveSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return {
-        ok: true,
-        value: this.decorateGroupMutation(this.sessions.moveSessionGroup(input)),
-      }
+      const mutation = this.decorateGroupMutation(this.sessions.moveSessionGroup(input))
+      this.publishCatalogPush({ kind: 'group-mutation', projectId: input.projectId, mutation })
+      return { ok: true, value: mutation }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(error, 'The Session group could not be moved.')
     }
@@ -313,10 +320,9 @@ export class SessionWorkspace {
 
   dissolveGroup(input: DissolveSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return {
-        ok: true,
-        value: this.decorateGroupMutation(this.sessions.dissolveSessionGroup(input)),
-      }
+      const mutation = this.decorateGroupMutation(this.sessions.dissolveSessionGroup(input))
+      this.publishCatalogPush({ kind: 'group-mutation', projectId: input.projectId, mutation })
+      return { ok: true, value: mutation }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(
         error,
@@ -329,7 +335,9 @@ export class SessionWorkspace {
 
   setGroup(input: SetSessionGroupInput): RpcResult<SessionGroupMutation> {
     try {
-      return { ok: true, value: this.decorateGroupMutation(this.sessions.setSessionGroup(input)) }
+      const mutation = this.decorateGroupMutation(this.sessions.setSessionGroup(input))
+      this.publishCatalogPush({ kind: 'group-mutation', projectId: input.projectId, mutation })
+      return { ok: true, value: mutation }
     } catch (error) {
       return SessionWorkspace.groupMutationFailure(
         error,
@@ -472,20 +480,23 @@ export class SessionWorkspace {
           if (disabledBeforeCreate) {
             return { ok: false, error: buildAgentDisabledError(disabledBeforeCreate, 'VALIDATION') }
           }
-          const created = this.sessions.create(
-            {
-              id: input.sessionId,
-              projectId: input.projectId,
-              title: 'New session',
-              createdAt,
-            },
-            input.settings,
-            input.groupId ?? null,
-            input.expectedGroupRevision,
-            { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
-            createOptions,
+          const created = this.decorateChange(
+            this.sessions.create(
+              {
+                id: input.sessionId,
+                projectId: input.projectId,
+                title: 'New session',
+                createdAt,
+              },
+              input.settings,
+              input.groupId ?? null,
+              input.expectedGroupRevision,
+              { mode: 'reuse', worktreeId: worktreeRequest.worktreeId },
+              createOptions,
+            ),
           )
           if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+          this.publishCatalogPush({ kind: 'session-change', change: created, created: true })
           return { ok: true, value: created }
         }
         let prepared: PreparedNewWorktree | undefined
@@ -502,26 +513,29 @@ export class SessionWorkspace {
             prepared = undefined
             return { ok: false, error: buildAgentDisabledError(disabledBeforeCreate, 'VALIDATION') }
           }
-          const created = this.sessions.create(
-            {
-              id: input.sessionId,
-              projectId: input.projectId,
-              title: 'New session',
-              createdAt,
-            },
-            input.settings,
-            input.groupId ?? null,
-            input.expectedGroupRevision,
-            {
-              mode: 'new',
-              worktreeId: prepared.worktreeId,
-              canonicalPath: prepared.canonicalPath,
-              branchName: prepared.branchName,
-              baseCommitOid: prepared.baseCommitOid,
-            },
-            createOptions,
+          const created = this.decorateChange(
+            this.sessions.create(
+              {
+                id: input.sessionId,
+                projectId: input.projectId,
+                title: 'New session',
+                createdAt,
+              },
+              input.settings,
+              input.groupId ?? null,
+              input.expectedGroupRevision,
+              {
+                mode: 'new',
+                worktreeId: prepared.worktreeId,
+                canonicalPath: prepared.canonicalPath,
+                branchName: prepared.branchName,
+                baseCommitOid: prepared.baseCommitOid,
+              },
+              createOptions,
+            ),
           )
           if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+          this.publishCatalogPush({ kind: 'session-change', change: created, created: true })
           return {
             ok: true,
             value: {
@@ -540,20 +554,23 @@ export class SessionWorkspace {
         }
       }
 
-      const created = this.sessions.create(
-        {
-          id: input.sessionId,
-          projectId: input.projectId,
-          title: 'New session',
-          createdAt,
-        },
-        input.settings,
-        input.groupId ?? null,
-        input.expectedGroupRevision,
-        undefined,
-        createOptions,
+      const created = this.decorateChange(
+        this.sessions.create(
+          {
+            id: input.sessionId,
+            projectId: input.projectId,
+            title: 'New session',
+            createdAt,
+          },
+          input.settings,
+          input.groupId ?? null,
+          input.expectedGroupRevision,
+          undefined,
+          createOptions,
+        ),
       )
       if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
+      this.publishCatalogPush({ kind: 'session-change', change: created, created: true })
       return { ok: true, value: created }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be created.')
@@ -565,12 +582,13 @@ export class SessionWorkspace {
 
   archive(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
     try {
-      return {
-        ok: true,
-        value: this.sessions.archive(input.sessionId, input.operationId, {
+      const change = this.decorateChange(
+        this.sessions.archive(input.sessionId, input.operationId, {
           removeWorktree: input.worktreeDisposition === 'remove',
         }),
-      }
+      )
+      this.publishCatalogPush({ kind: 'session-change', change })
+      return { ok: true, value: change }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be deleted.')
     } finally {
@@ -588,10 +606,9 @@ export class SessionWorkspace {
 
   rename(input: SessionRenameInput): RpcResult<SessionCatalogChange> {
     try {
-      return {
-        ok: true,
-        value: this.decorateChange(this.sessions.rename(input.sessionId, input.title)),
-      }
+      const change = this.decorateChange(this.sessions.rename(input.sessionId, input.title))
+      this.publishCatalogPush({ kind: 'session-change', change })
+      return { ok: true, value: change }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be renamed.')
     } finally {
@@ -621,7 +638,9 @@ export class SessionWorkspace {
 
   restore(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.decorateChange(this.sessions.restore(input.sessionId)) }
+      const change = this.decorateChange(this.sessions.restore(input.sessionId))
+      this.publishCatalogPush({ kind: 'session-change', change, created: true })
+      return { ok: true, value: change }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be restored.')
     } finally {
@@ -631,7 +650,9 @@ export class SessionWorkspace {
 
   setSidebarHidden(input: SessionSidebarHiddenInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.decorateChange(this.sessions.setSidebarHidden(input)) }
+      const change = this.decorateChange(this.sessions.setSidebarHidden(input))
+      this.publishCatalogPush({ kind: 'session-change', change })
+      return { ok: true, value: change }
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(
         error,
@@ -642,7 +663,9 @@ export class SessionWorkspace {
 
   setPinned(input: SessionPinInput): RpcResult<SessionCatalogChange> {
     try {
-      return { ok: true, value: this.decorateChange(this.sessions.setPinned(input)) }
+      const change = this.decorateChange(this.sessions.setPinned(input))
+      this.publishCatalogPush({ kind: 'session-change', change })
+      return { ok: true, value: change }
     } catch (error) {
       if (error instanceof SessionPinLimitError) {
         return {

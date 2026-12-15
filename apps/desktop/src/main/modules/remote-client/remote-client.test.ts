@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve as resolvePath } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
+  defaultBuiltInAdvisorRole,
   REMOTE_ALLOWED_RPC_METHODS,
   remoteEncryptedAppMessageSchema,
   remoteImageWriteInputSchema,
@@ -15,6 +17,7 @@ import {
   type RemoteImageWriteInput,
   type SessionCatalogPushEvent,
 } from '@pact/contracts'
+import { PactDatabase } from '@pact/persistence'
 import { createRemoteRelayServer } from '@pact/remote-relay'
 import {
   computeSessionTranscriptHash,
@@ -25,8 +28,10 @@ import {
   signTranscript,
 } from '@pact/remote-relay/crypto'
 
+import type { DefaultSessionSettings } from '../../../utility/default-session-settings/default-session-settings'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { SessionWorkspace } from '../../../utility/session-workspace/session-workspace'
 import { type SecretStorageAdapter } from '../remote-host/remote-control-store'
 import { RemoteHostService } from '../remote-host/remote-host-service'
 import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-executor'
@@ -1731,6 +1736,267 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     } finally {
       router.dispose()
       hostService.dispose()
+    }
+  })
+
+  it('propagates live SessionCatalogPushEvent bidirectionally across Host and paired Remote clients for group and session mutations', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'catalog-push-sync-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const migrationsFolder = resolvePath(
+      import.meta.dirname,
+      '../../../../../../packages/persistence/drizzle',
+    )
+    const db = await PactDatabase.open({
+      filePath: join(hostDir, 'pact.sqlite'),
+      migrationsFolder,
+    })
+
+    const projectId = randomUUID()
+    const now = '2026-12-15T11:45:00.000Z'
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'agfa-dev-feature/ei-web',
+      directoryPath: hostDir,
+      kind: 'directory',
+      createdAt: now,
+    })
+
+    const hostPushListeners = new Set<(event: SessionCatalogPushEvent) => void>()
+    const hostLocalPushes: SessionCatalogPushEvent[] = []
+    hostPushListeners.add((event) => hostLocalPushes.push(event))
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double for DefaultSessionSettings.
+    const defaultSettingsStub = {
+      loadEditorState: async () => ({
+        ok: false as const,
+        error: { code: 'INTERNAL' as const, message: 'unused' },
+      }),
+      save: async () => ({
+        ok: false as const,
+        error: { code: 'INTERNAL' as const, message: 'unused' },
+      }),
+      validateSettings: async () => ({ ok: true as const, value: undefined }),
+      findDisabledAgentForSettings: () => undefined,
+    } as unknown as DefaultSessionSettings
+
+    const hostSessionWorkspace = new SessionWorkspace(
+      db.projectCatalogRepository,
+      db.sessionRepository,
+      defaultSettingsStub,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (event) => {
+        for (const listener of hostPushListeners) listener(event)
+      },
+    )
+
+    const hostUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: (listener) => {
+        hostPushListeners.add(listener)
+        return () => {
+          hostPushListeners.delete(listener)
+        }
+      },
+      getProjectCatalog: async () => ({
+        ok: true,
+        value: db.projectCatalogRepository.read(),
+      }),
+      getSessionPage: async (input) => hostSessionWorkspace.loadPage(input),
+      getSessionGroups: async (input) => hostSessionWorkspace.loadGroups(input),
+      createSessionGroup: async (input) => hostSessionWorkspace.createGroup(input),
+      updateSessionGroup: async (input) => hostSessionWorkspace.updateGroup(input),
+      setSessionGroup: async (input) => hostSessionWorkspace.setGroup(input),
+      createSession: async (input) => hostSessionWorkspace.create(input),
+      archiveSession: async (input) => hostSessionWorkspace.archive(input),
+      restoreSession: async (input) => hostSessionWorkspace.restore(input),
+    })
+
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'SHGWF268',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+
+    let routerRef: ActiveHostRouter | undefined
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'MacBook',
+      powerSave: { start: () => 1, stop: () => undefined },
+      onActiveHostChangeRequested: (hostId) =>
+        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
+      onHostDisconnectRequested: (hostId) => {
+        routerRef?.disconnectHost(hostId)
+      },
+    })
+    routerRef = new ActiveHostRouter(clientUtility, clientService)
+
+    const clientCatalogEvents: RemoteHostCatalogEvent[] = []
+    const unsubRemoteCatalog = routerRef.subscribeRemoteHostCatalog((event) => {
+      clientCatalogEvents.push(event)
+    })
+
+    try {
+      await hostService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'catalog-push-sync-token',
+      })
+      hostService.setHostEnabled(true)
+      await clientService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'catalog-push-sync-token',
+      })
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'MacBook',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: now,
+      })
+      clientService.store.upsertAddedHost({
+        hostId: hostSnap.identity.deviceId,
+        name: 'SHGWF268',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: now,
+      })
+
+      const targetHostKey = `remote:${hostSnap.identity.deviceId}` as const
+      const initialCatalog = await routerRef.readRemoteHostCatalog(hostSnap.identity.deviceId)
+      expect(initialCatalog.ok).toBe(true)
+      expect(await routerRef.activateHost(hostSnap.identity.deviceId)).toBe(true)
+
+      const routed = routerRef.createRoutedWorkspaceClient()
+
+      // 1. Remote client creates group `test` -> Host local window AND paired remote observers receive live group-mutation push
+      const groupId = randomUUID()
+      const createdGroup = await routed.createSessionGroup({
+        projectId,
+        groupId,
+        name: 'test',
+        color: 'orange',
+        expectedRevision: 0,
+        targetHostKey,
+      })
+      expect(createdGroup.ok).toBe(true)
+      if (!createdGroup.ok) throw new Error(createdGroup.error.message)
+
+      expect(
+        hostLocalPushes.some(
+          (e) =>
+            e.kind === 'group-mutation' &&
+            e.projectId === projectId &&
+            e.mutation.group?.id === groupId,
+        ),
+      ).toBe(true)
+      expect(
+        await waitFor(() =>
+          clientCatalogEvents.some(
+            (e) =>
+              e.kind === 'catalog-push' &&
+              e.event.kind === 'group-mutation' &&
+              e.event.mutation.group?.id === groupId,
+          ),
+        ),
+      ).toBe(true)
+
+      // 2. Remote client creates a new session inside `test` -> Host local window AND remote observers receive live session-change (created: true)
+      const sessionId = randomUUID()
+      const createdSession = await routed.createSession({
+        projectId,
+        sessionId,
+        groupId,
+        expectedGroupRevision: createdGroup.value.revision,
+        settings: {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+          permissionMode: 'ask',
+        },
+        targetHostKey,
+      })
+      expect(createdSession.ok).toBe(true)
+
+      expect(
+        hostLocalPushes.some(
+          (e) =>
+            e.kind === 'session-change' &&
+            e.created === true &&
+            e.change.session.id === sessionId &&
+            e.change.session.groupId === groupId,
+        ),
+      ).toBe(true)
+      expect(
+        await waitFor(() =>
+          clientCatalogEvents.some(
+            (e) =>
+              e.kind === 'catalog-push' &&
+              e.event.kind === 'session-change' &&
+              e.event.created === true &&
+              e.event.change.session.id === sessionId,
+          ),
+        ),
+      ).toBe(true)
+
+      // 3. Host-local archive + undo restore -> paired remote client receives live archive then created:true restore push
+      const archived = hostSessionWorkspace.archive({ sessionId })
+      expect(archived.ok).toBe(true)
+      expect(
+        await waitFor(() =>
+          clientCatalogEvents.some(
+            (e) =>
+              e.kind === 'catalog-push' &&
+              e.event.kind === 'session-change' &&
+              e.event.change.session.id === sessionId &&
+              e.event.change.session.status === 'archived',
+          ),
+        ),
+      ).toBe(true)
+
+      const restored = hostSessionWorkspace.restore({ sessionId })
+      expect(restored.ok).toBe(true)
+      expect(
+        await waitFor(() =>
+          clientCatalogEvents.some(
+            (e) =>
+              e.kind === 'catalog-push' &&
+              e.event.kind === 'session-change' &&
+              e.event.created === true &&
+              e.event.change.session.id === sessionId &&
+              e.event.change.session.status !== 'archived' &&
+              e.event.change.revision === (restored.ok ? restored.value.revision : -1),
+          ),
+        ),
+      ).toBe(true)
+    } finally {
+      unsubRemoteCatalog()
+      routerRef.dispose()
+      clientService.dispose()
+      hostService.dispose()
+      db.close()
+      await relay.close()
     }
   })
 })
