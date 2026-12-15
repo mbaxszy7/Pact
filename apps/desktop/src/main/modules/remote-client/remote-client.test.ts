@@ -7,10 +7,12 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   REMOTE_ALLOWED_RPC_METHODS,
   remoteEncryptedAppMessageSchema,
+  remoteImageWriteInputSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   type ConversationPatch,
   type RemoteHostCatalogEvent,
+  type RemoteImageWriteInput,
   type SessionCatalogPushEvent,
 } from '@pact/contracts'
 import { createRemoteRelayServer } from '@pact/remote-relay'
@@ -1369,5 +1371,197 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     expect(parsedPush.patch.delegations?.[0]?.outcomeKind).toBe('done')
 
     transport.dispose()
+  })
+
+  it('probes 2-chunk append_batch then upgrades to 8-chunk batches, falls back on legacy VALIDATION, retries failed sealed release, and aborts pacing on disconnect', async () => {
+    const dir = await makeTempDir()
+    const localUtilityStub = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const hostService = new RemoteHostService({
+      userDataDir: dir,
+      secretStorage: memStorage,
+      utilityClient: localUtilityStub,
+    })
+    const router = new ActiveHostRouter(localUtilityStub, hostService)
+    const routed = router.createRoutedWorkspaceClient()
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const ownerKey = '44444444-4444-4444-8444-444444444444'
+    const clientImageId1 = '55555555-5555-4555-8555-000000000001'
+    const serverImageId1 = '66666666-6666-4666-8666-000000000001'
+    const clientImageId2 = '55555555-5555-4555-8555-000000000002'
+    const serverImageId2 = '66666666-6666-4666-8666-000000000002'
+    const chunk32k = Buffer.alloc(32 * 1024, 0x55).toString('base64')
+
+    const wireInputs: RemoteImageWriteInput[] = []
+    let failFirstRelease = true
+    let rejectBatchAsLegacy = false
+    const makeFakeTransport = () => ({
+      getState: () => 'connected',
+      getLatencyMs: () => 5,
+      dispose: () => undefined,
+      call: async (_method: string, payload?: Record<string, unknown>) => {
+        const input = remoteImageWriteInputSchema.parse(payload?.input)
+        wireInputs.push(input)
+        if (input.type === 'begin') {
+          const imageId = input.clientImageId === clientImageId1 ? serverImageId1 : serverImageId2
+          return { ok: true, value: { imageId, offset: 0, ready: false } }
+        }
+        if (input.type === 'append_batch') {
+          if (rejectBatchAsLegacy) {
+            return {
+              ok: false,
+              error: { code: 'VALIDATION', message: 'Unknown image write type: append_batch' },
+            }
+          }
+          const nextOffset =
+            input.offset +
+            input.chunks.reduce((sum, c) => sum + Buffer.from(c, 'base64').byteLength, 0)
+          return {
+            ok: true,
+            value: { imageId: input.imageId, offset: nextOffset, ready: false },
+          }
+        }
+        if (input.type === 'append') {
+          const nextOffset = input.offset + Buffer.from(input.data, 'base64').byteLength
+          return {
+            ok: true,
+            value: { imageId: input.imageId, offset: nextOffset, ready: false },
+          }
+        }
+        if (input.type === 'seal') {
+          return {
+            ok: true,
+            value: { imageId: input.imageId, offset: 10 * 32 * 1024, ready: true },
+          }
+        }
+        if (failFirstRelease) {
+          failFirstRelease = false
+          return { ok: false, error: { code: 'TIMEOUT', message: 'Transient release timeout' } }
+        }
+        return { ok: true, value: { imageId: input.imageId, offset: 0, ready: false } }
+      },
+    })
+
+    // 1. Modern host: 2-chunk probe -> 8-chunk batch upgrade (10 chunks = 2 append_batch RPCs total) + sealed release retry.
+    Reflect.set(router, 'activeHostId', 'host-1')
+    Reflect.set(router, 'activeTransport', makeFakeTransport())
+    Reflect.set(router, 'transportConnectionEpoch', 1)
+
+    const begin1 = await routed.writeConversationImage(
+      { type: 'begin', sessionId, clientImageId: clientImageId1, name: 'modern.png' },
+      ownerKey,
+    )
+    expect(begin1.ok).toBe(true)
+    for (let i = 0; i < 10; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Ordered image chunks.
+      const appendRes = await routed.writeConversationImage(
+        {
+          type: 'append',
+          sessionId,
+          imageId: serverImageId1,
+          offset: i * 32 * 1024,
+          data: chunk32k,
+        },
+        ownerKey,
+      )
+      expect(appendRes.ok).toBe(true)
+    }
+    const seal1 = await routed.writeConversationImage(
+      { type: 'seal', sessionId, imageId: serverImageId1 },
+      ownerKey,
+    )
+    expect(seal1).toMatchObject({ ok: true, value: { ready: true } })
+    const batchSizes = wireInputs.flatMap((entry) =>
+      entry.type === 'append_batch' ? [entry.chunks.length] : [],
+    )
+    expect(batchSizes).toEqual([2, 8])
+
+    // Failed release on sealed image preserves session for retry, then deletes once release succeeds.
+    const relFail = await routed.writeConversationImage(
+      { type: 'release', sessionId, imageId: serverImageId1 },
+      ownerKey,
+    )
+    expect(relFail).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } })
+    const relRetry = await routed.writeConversationImage(
+      { type: 'release', sessionId, imageId: serverImageId1 },
+      ownerKey,
+    )
+    expect(relRetry.ok).toBe(true)
+
+    // 2. Legacy host (fresh epoch): VALIDATION on 2-chunk probe falls back to single-chunk append cleanly.
+    wireInputs.length = 0
+    rejectBatchAsLegacy = true
+    Reflect.set(router, 'transportConnectionEpoch', 2)
+    Reflect.set(router, 'activeTransport', makeFakeTransport())
+    expect(
+      (
+        await routed.writeConversationImage(
+          { type: 'begin', sessionId, clientImageId: clientImageId2, name: 'legacy.png' },
+          ownerKey,
+        )
+      ).ok,
+    ).toBe(true)
+    for (let i = 0; i < 3; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Ordered image chunks.
+      const legacyAppend = await routed.writeConversationImage(
+        {
+          type: 'append',
+          sessionId,
+          imageId: serverImageId2,
+          offset: i * 32 * 1024,
+          data: chunk32k,
+        },
+        ownerKey,
+      )
+      expect(legacyAppend.ok).toBe(true)
+    }
+    expect(wireInputs.filter((entry) => entry.type === 'append_batch')).toHaveLength(1)
+    expect(wireInputs.filter((entry) => entry.type === 'append')).toHaveLength(3)
+
+    // 3. RemoteClientTransport aborts queued outbound upload pacing immediately on disconnect/dispose.
+    const clientIdentity = generateDeviceIdentity()
+    const hostIdentity = generateDeviceIdentity()
+    const transport = new RemoteClientTransport({
+      relayUrl: 'wss://relay.example.invalid/ws',
+      relayToken: 'test-token',
+      clientIdentity,
+      host: {
+        hostId: hostIdentity.deviceId,
+        name: 'PacingHost',
+        platform: 'darwin',
+        ed25519PublicKey: hostIdentity.ed25519PublicKey,
+        x25519PublicKey: hostIdentity.x25519PublicKey,
+        pairedAt: '2026-12-15T06:00:00.000Z',
+      },
+      onStateChange: () => undefined,
+      onConversationPatch: () => undefined,
+      onSessionCatalogPush: () => undefined,
+    })
+    Reflect.set(transport, 'uploadBucketTokens', 0)
+    Reflect.set(transport, 'uploadBucketLastRefillMs', performance.now())
+    const pacedCall = transport.call(
+      'conversation.image.write.request',
+      {
+        input: {
+          type: 'append',
+          sessionId,
+          imageId: serverImageId2,
+          offset: 0,
+          data: chunk32k,
+        },
+      },
+      30_000,
+    )
+    transport.dispose()
+    await expect(pacedCall).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'RUNTIME_UNAVAILABLE' },
+    })
+
+    router.dispose()
+    hostService.dispose()
   })
 })

@@ -43,6 +43,7 @@ import {
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 
+import { collaborationReviewOrInputCommand } from './collaboration-prompt'
 import {
   codexPromptInput,
   nativeImagePreparationBytes,
@@ -1009,9 +1010,27 @@ export class CrossAgentContextBroker {
     bindingGeneration: number,
     envelope: AgentPromptEnvelope,
     authorizedCutoffIds: readonly string[],
-    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
+    options?: {
+      roleId?: string | undefined
+      ephemeralCold?: boolean | undefined
+      canReadParentSession?: boolean | undefined
+      isSideChat?: boolean | undefined
+      isCleanBrief?: boolean | undefined
+      delegationId?: string | null | undefined
+    },
   ): string[] {
-    if (!authorizedCutoffIds.length) {
+    const canReadParentSession =
+      options?.canReadParentSession ??
+      Boolean(
+        options?.isSideChat &&
+        !options?.isCleanBrief &&
+        !options?.delegationId &&
+        !collaborationReviewOrInputCommand(
+          envelope.collaboration,
+          envelope.collaborationAuthorization,
+        ),
+      )
+    if (!authorizedCutoffIds.length && !canReadParentSession) {
       setPromptCutoffSupplement(envelope, undefined)
       return []
     }
@@ -1042,7 +1061,55 @@ export class CrossAgentContextBroker {
     setPromptCutoffSupplement(envelope, {
       cutoffIds: [...authorizedCutoffIds],
       inlineTails,
+      ...(canReadParentSession ? { canReadParentSession: true } : {}),
     })
     return newlyInjected
+  }
+
+  attachSteerCutoffSupplement(input: {
+    readonly sessionId: string
+    readonly userMessageId: string
+    readonly queuedCutoffId?: string | undefined
+    readonly isSideChat: boolean
+    readonly run: Pick<
+      AgentRun,
+      | 'agentId'
+      | 'bindingGeneration'
+      | 'roleId'
+      | 'rolePersistence'
+      | 'contextMode'
+      | 'delegationId'
+    >
+    readonly envelope: AgentPromptEnvelope
+  }): { readonly steerCutoffs: string[]; readonly steerInjectedCutoffs: string[] } {
+    const steerCutoffs = [
+      ...new Set([
+        ...this.authorizedCutoffsForEnvelope(
+          { sessionId: input.sessionId, userMessageId: input.userMessageId },
+          input.envelope,
+          input.isSideChat,
+        ),
+        ...(input.queuedCutoffId &&
+        this.deps.conversations.buildCutoffInlineTail(input.queuedCutoffId, 256)
+          .maxMessageSequence >= 0
+          ? [input.queuedCutoffId]
+          : []),
+      ]),
+    ]
+    const steerInjectedCutoffs = this.attachCutoffSupplement(
+      input.sessionId,
+      input.run.agentId,
+      input.run.bindingGeneration ?? 1,
+      input.envelope,
+      steerCutoffs,
+      {
+        roleId: input.run.roleId,
+        ephemeralCold: input.run.rolePersistence === 'ephemeral_cold',
+        isSideChat: input.isSideChat,
+        isCleanBrief: input.run.contextMode === 'clean_brief',
+        delegationId: input.run.delegationId,
+      },
+    )
+    return { steerCutoffs, steerInjectedCutoffs }
   }
 }

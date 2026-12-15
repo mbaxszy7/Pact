@@ -10,6 +10,7 @@ import {
   COLLABORATION_PAGE_BYTES,
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   MESSAGE_ANCHOR_TEXT_BASIS,
+  SESSION_CONTROL_READ_MAX_BYTES,
   type DefaultSessionSettings,
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
@@ -1913,6 +1914,211 @@ describe('side-chat persistence', () => {
 
       // Sequence allocation continues monotonically after 2
       expect(allocateSessionMessageSequence(upgraded.drizzle, sessionId)).toBe(3)
+    })
+  })
+
+  describe('readParentForSideChat incremental reads', () => {
+    it('enforces side-chat ownership, keeps anchorCutoffId immutable, paginates multi-anchor completions with limit=1, isolates unrelated session pending answers, and holds back unsettled or oversized rows', async () => {
+      const { db, projectId, parentId } = await openMemoryDb()
+      const now = '2026-11-19T12:00:00.000Z'
+
+      // Non-side-chat (main session) and unknown session fail closed with undefined.
+      expect(
+        db.sessionRepository.readParentForSideChat({ sideChatSessionId: parentId }),
+      ).toBeUndefined()
+      expect(
+        db.sessionRepository.readParentForSideChat({ sideChatSessionId: randomUUID() }),
+      ).toBeUndefined()
+
+      // Seed frozen history (seq 0, 1) plus TWO streaming rows (seq 2, 3) active when side chat opens.
+      insertMessage(db, { sessionId: parentId, role: 'user', content: 'Frozen prompt 0' })
+      insertMessage(db, { sessionId: parentId, role: 'assistant', content: 'Frozen reply 1' })
+      const streamAId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'assistant',
+        agentId: 'codex',
+        content: 'Partial stream A',
+        state: 'streaming',
+      })
+      const streamBId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Partial stream B',
+        state: 'streaming',
+      })
+
+      const created = db.conversationRepository.createSideChat({
+        origin: 'btw',
+        operationId: randomUUID(),
+        parentSessionId: parentId,
+      })
+      const sideChatId = created.sideChat.id
+      const readAnchorCutoffId = () =>
+        db.drizzle
+          .select({ anchorCutoffId: sessions.anchorCutoffId })
+          .from(sessions)
+          .where(eq(sessions.id, sideChatId))
+          .get()?.anchorCutoffId
+      const initialAnchorCutoffId = readAnchorCutoffId()
+      expect(initialAnchorCutoffId).toBe(created.cutoffId)
+      expect(created.maxMessageSequence).toBe(3)
+
+      // Seed an unrelated session with a pending Steer/answer conversation_body_inputs row
+      // to verify correlated EXISTS subqueries remain strictly table-qualified under Drizzle.
+      const otherSessionId = randomUUID()
+      db.sessionRepository.create(
+        { id: otherSessionId, projectId, title: 'Unrelated Steer Session', createdAt: now },
+        DEFAULT_SETTINGS,
+      )
+      db.drizzle
+        .insert(conversationBodyInputs)
+        .values({
+          id: randomUUID(),
+          sessionId: otherSessionId,
+          clientMessageId: randomUUID(),
+          ownerKey: 'window-other',
+          purpose: 'answer',
+          committedMessageId: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+
+      // Complete both pre-cutoff streaming messages (triggering CoW preservation) and add post-cutoff seq 4, 5.
+      preserveMessagesBeforeCutoffMutation(db.drizzle, [streamAId, streamBId])
+      db.drizzle
+        .update(conversationMessages)
+        .set({ content: 'Completed stream A', state: 'complete' })
+        .where(eq(conversationMessages.id, streamAId))
+        .run()
+      db.drizzle
+        .update(conversationMessages)
+        .set({ content: 'Completed stream B', state: 'complete' })
+        .where(eq(conversationMessages.id, streamBId))
+        .run()
+      insertMessage(db, { sessionId: parentId, role: 'user', content: 'Post-cutoff user 4' })
+      insertMessage(db, { sessionId: parentId, role: 'assistant', content: 'Post-cutoff reply 5' })
+
+      // Paginate with limit=1: MUST visit seq 2 -> 3 -> 4 -> 5 without skipping seq 3 or re-emitting seq 0..1.
+      const visitedSequences: number[] = []
+      let cursor: number | undefined
+      for (let step = 0; step < 5; step += 1) {
+        const page = db.sessionRepository.readParentForSideChat({
+          sideChatSessionId: sideChatId,
+          afterSequence: cursor,
+          limit: 1,
+        })!
+        expect(page).toBeDefined()
+        if (page.messages.length === 0) break
+        visitedSequences.push(...page.messages.map((m) => m.sequence))
+        cursor = page.nextAfterSequence
+      }
+      expect(visitedSequences).toEqual([2, 3, 4, 5])
+      expect(readAnchorCutoffId()).toBe(initialAnchorCutoffId)
+
+      // Unsealed background report (state='incomplete', runId=null, pending answer body) + empty streaming row
+      // MUST hold back nextAfterSequence until settled, then advance cleanly once sealed.
+      const unsealedReportId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Background report sealing...',
+        state: 'incomplete',
+        runId: null,
+      })
+      db.drizzle
+        .insert(conversationBodyInputs)
+        .values({
+          id: unsealedReportId,
+          sessionId: parentId,
+          clientMessageId: randomUUID(),
+          ownerKey: 'window-parent',
+          purpose: 'answer',
+          committedMessageId: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+      const emptyStreamId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: '   ',
+        state: 'streaming',
+      })
+
+      const heldPage = db.sessionRepository.readParentForSideChat({
+        sideChatSessionId: sideChatId,
+        afterSequence: 5,
+      })!
+      expect(heldPage.messages.map((m) => m.messageId)).toEqual([unsealedReportId])
+      expect(heldPage.nextAfterSequence).toBe(5)
+
+      // Seal the background report and complete the empty stream row.
+      db.drizzle
+        .update(conversationBodyInputs)
+        .set({ committedMessageId: unsealedReportId })
+        .where(eq(conversationBodyInputs.id, unsealedReportId))
+        .run()
+      db.drizzle
+        .update(conversationMessages)
+        .set({ content: 'Background report finalized', state: 'complete' })
+        .where(eq(conversationMessages.id, unsealedReportId))
+        .run()
+      db.drizzle
+        .update(conversationMessages)
+        .set({ content: 'Filled stream reply', state: 'complete' })
+        .where(eq(conversationMessages.id, emptyStreamId))
+        .run()
+
+      const settledPage = db.sessionRepository.readParentForSideChat({
+        sideChatSessionId: sideChatId,
+        afterSequence: 5,
+      })!
+      expect(settledPage.messages.map((m) => m.messageId)).toEqual([
+        unsealedReportId,
+        emptyStreamId,
+      ])
+      expect(settledPage.nextAfterSequence).toBe(7)
+
+      // Oversized (>64 KiB) post-cutoff message after a short message defers to next page intact,
+      // and when first on a page truncates UTF-8-safely within SESSION_CONTROL_READ_MAX_BYTES.
+      const shortMsgId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'user',
+        content: 'Short message before large payload',
+      })
+      const largeMsgId = insertMessage(db, {
+        sessionId: parentId,
+        role: 'assistant',
+        content: '你好🚀payload-'.repeat(4_800),
+      })
+
+      const deferredPage = db.sessionRepository.readParentForSideChat({
+        sideChatSessionId: sideChatId,
+        afterSequence: 7,
+      })!
+      expect(deferredPage.messages.map((m) => m.messageId)).toEqual([shortMsgId])
+      expect(deferredPage.truncated).toBe(true)
+      expect(deferredPage.nextAfterSequence).toBe(8)
+
+      const largePage = db.sessionRepository.readParentForSideChat({
+        sideChatSessionId: sideChatId,
+        afterSequence: deferredPage.nextAfterSequence,
+      })!
+      expect(largePage.messages.map((m) => m.messageId)).toEqual([largeMsgId])
+      expect(largePage.messages[0]?.truncated).toBe(true)
+      expect(largePage.messages[0]?.content.includes('\uFFFD')).toBe(false)
+      expect(Buffer.byteLength(JSON.stringify(largePage), 'utf8')).toBeLessThanOrEqual(
+        SESSION_CONTROL_READ_MAX_BYTES,
+      )
+
+      // Archiving the parent session causes reads to fail closed with undefined.
+      commitArchiveSession(db, parentId)
+      expect(
+        db.sessionRepository.readParentForSideChat({ sideChatSessionId: sideChatId }),
+      ).toBeUndefined()
     })
   })
 })

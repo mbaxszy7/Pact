@@ -35,6 +35,7 @@ import {
   NATIVE_PERMISSION_REQUESTS,
   PACT_MCP_SERVER_NAMES,
   SESSION_CONTROL_READ_TOOL_NAMES,
+  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   collaborationAskMode,
   collaborationOpenPlanPublishAllowed,
   collaborationPlanRetentionAllowed,
@@ -1271,6 +1272,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly hasSourceReader: boolean
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed: boolean
+  readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1289,6 +1291,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly publishPlanToolName: string
   readonly delegateRoleToolName: string
   readonly sessionControlReadToolNames: readonly string[]
+  readonly sessionControlReadParentToolNames?: readonly string[] | undefined
   readonly sessionControlCreateOrMessageToolNames: readonly string[]
   readonly sessionControlOrganizeToolName: string
   readonly sessionControlProposeLeadHandoffToolName: string
@@ -1299,6 +1302,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.hasSourceReader &&
     !input.delegateRoleAllowed &&
     !input.sessionControlReadAllowed &&
+    !input.sessionControlReadParentAllowed &&
     !input.sessionControlCreateOrMessageAllowed &&
     !input.sessionControlOrganizeAllowed &&
     !input.sessionControlProposeLeadHandoffAllowed
@@ -1322,6 +1326,9 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
         : []),
       ...(input.delegateRoleAllowed ? [input.delegateRoleToolName] : []),
       ...(input.sessionControlReadAllowed ? input.sessionControlReadToolNames : []),
+      ...(input.sessionControlReadParentAllowed
+        ? (input.sessionControlReadParentToolNames ?? [])
+        : []),
       ...(input.sessionControlCreateOrMessageAllowed
         ? input.sessionControlCreateOrMessageToolNames
         : []),
@@ -1530,6 +1537,7 @@ export interface ClaudeTurnPolicy {
   readonly mcpServerName: PactMcpServerName
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed: boolean
+  readonly sessionControlReadParentAllowed: boolean
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1541,6 +1549,7 @@ export interface ClaudeTurnPolicy {
   readonly publishPlanToolName: string
   readonly delegateRoleToolName: string
   readonly sessionControlReadToolNames: readonly string[]
+  readonly sessionControlReadParentToolNames: readonly string[]
   readonly sessionControlCreateOrMessageToolNames: readonly string[]
   readonly sessionControlOrganizeToolName: string
   readonly sessionControlProposeLeadHandoffToolName: string
@@ -1594,6 +1603,15 @@ export function resolveClaudeTurnPolicy(
     (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
       mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
     Boolean(input.host?.sessionControl)
+  const sessionControlReadParentAllowed = Boolean(
+    input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0 &&
+    (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+      mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
+      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
+    input.host?.sessionControl?.canReadParentSession === true,
+  )
   const sessionControlCreateOrMessageAllowed =
     isLeadServer && input.host?.sessionControl?.canCreateOrMessage === true
   const sessionControlOrganizeAllowed =
@@ -1626,11 +1644,13 @@ export function resolveClaudeTurnPolicy(
     mcpServerName,
     delegateRoleAllowed,
     sessionControlReadAllowed,
+    sessionControlReadParentAllowed,
     sessionControlCreateOrMessageAllowed,
     sessionControlOrganizeAllowed,
     sessionControlProposeLeadHandoffAllowed,
     hasDeferredMcpTools:
       sessionControlReadAllowed ||
+      sessionControlReadParentAllowed ||
       sessionControlCreateOrMessageAllowed ||
       sessionControlOrganizeAllowed ||
       sessionControlProposeLeadHandoffAllowed,
@@ -1641,6 +1661,9 @@ export function resolveClaudeTurnPolicy(
     publishPlanToolName: `mcp__${mcpServerName}__publish_plan`,
     delegateRoleToolName: `mcp__${mcpServerName}__delegate_role`,
     sessionControlReadToolNames: SESSION_CONTROL_READ_TOOL_NAMES.map(
+      (name) => `mcp__${mcpServerName}__${name}`,
+    ),
+    sessionControlReadParentToolNames: SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES.map(
       (name) => `mcp__${mcpServerName}__${name}`,
     ),
     sessionControlCreateOrMessageToolNames: [

@@ -77,6 +77,7 @@ import {
   isLegacy0107CodeChangeRun,
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
+import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
 import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from './helpers.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
@@ -834,12 +835,20 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           .get(),
       )
       if (!hasManualResume) {
+        const targetCanDelegateWrite =
+          runRoleId === LEAD_ROLE_ID &&
+          session.parentSessionId === null &&
+          !isStrictFrozenRun &&
+          !input.delegationId &&
+          sessionHasActiveWritableRoleTx(transaction, input.sessionId)
         if (
           crossSessionTargetExceedsSourcePrivilege({
             sourceMode: effectiveOriginCrossSession.sourcePermissionMode,
             sourceReadOnly: effectiveOriginCrossSession.sourceReadOnly === true,
             targetMode: resolvedRunSettings.permissionMode ?? 'ask',
-            targetReadOnly: runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only',
+            targetReadOnly:
+              (runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only') &&
+              !targetCanDelegateWrite,
           })
         ) {
           throw new RunOperationConflictError(

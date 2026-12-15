@@ -103,6 +103,8 @@ interface WorkspaceChangesPanelProps {
   expanded: boolean
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
+  backLabel?: string | undefined
+  isSideChatPreview?: boolean | undefined
   onExpandedChange: (expanded: boolean) => void
   onSelectFile?: ((path: string) => void) | undefined
   onUndoFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
@@ -142,6 +144,8 @@ export function WorkspaceChangesPanel(props: WorkspaceChangesPanelProps): React.
         expanded={props.expanded}
         onClose={props.onClose}
         onBackToSideChat={props.onBackToSideChat}
+        backLabel={props.backLabel}
+        isSideChatPreview={props.isSideChatPreview}
         onExpandedChange={props.onExpandedChange}
         onCreateComment={props.onCreateComment}
         commentingDisabled={props.commentingDisabled}
@@ -168,6 +172,7 @@ function UncommittedOnlyChangesPanel({
   expanded,
   onClose,
   onBackToSideChat,
+  backLabel,
   onExpandedChange,
   onCreateComment,
   commentingDisabled = false,
@@ -192,7 +197,7 @@ function UncommittedOnlyChangesPanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            {t('file.back_to_side_chat')}
+            {backLabel ?? t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}
@@ -243,6 +248,8 @@ function SavedChangesPanel({
   expanded,
   onClose,
   onBackToSideChat,
+  backLabel,
+  isSideChatPreview,
   onExpandedChange,
   onSelectFile,
   onUndoFile,
@@ -254,7 +261,7 @@ function SavedChangesPanel({
   onRegisterNavigationGuard,
   onConfirmExternalNavigation,
   onFocusChanges,
-  canShowWholeSession = !onBackToSideChat,
+  canShowWholeSession,
   canShowUncommitted = false,
   sessionDiffRefreshToken = 0,
   onRequestRevertAll,
@@ -264,16 +271,20 @@ function SavedChangesPanel({
   state: WorkspaceChangesPanelState
 }): React.JSX.Element {
   const { t } = useI18n()
+  const effectiveIsSideChatPreview = Boolean(isSideChatPreview)
+  const effectiveCanShowWholeSession = canShowWholeSession ?? !effectiveIsSideChatPreview
   const effectivePath = filePath ?? state.path
   const effectiveState: WorkspaceChangesPanelState =
     effectivePath === state.path ? state : { ...state, path: effectivePath }
   const normalizedEffectivePath = effectiveState.path.replace(/\\/gu, '/')
 
   const showWholeSessionTab =
-    canShowWholeSession && !onBackToSideChat && typeof window.pact?.readSessionDiff === 'function'
+    effectiveCanShowWholeSession &&
+    !effectiveIsSideChatPreview &&
+    typeof window.pact?.readSessionDiff === 'function'
   const showUncommittedTab =
     canShowUncommitted &&
-    !onBackToSideChat &&
+    !effectiveIsSideChatPreview &&
     typeof window.pact?.readWorkingTreeDiff === 'function'
   const showScopeBar = showWholeSessionTab || showUncommittedTab
   const scopeIdPrefix = useId()
@@ -1299,7 +1310,7 @@ function SavedChangesPanel({
             onClick={onBackToSideChat}
           >
             <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            {t('file.back_to_side_chat')}
+            {backLabel ?? t('file.back_to_side_chat')}
           </button>
         </div>
       ) : null}

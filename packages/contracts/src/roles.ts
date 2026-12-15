@@ -178,15 +178,42 @@ export function hasActiveWritableRole(
   return roles.some((role) => !role.retiredAt && role.capability === 'write')
 }
 
-/** True if either Lead or any active non-retired role can write to the workspace. */
-export function hasAnyWritableParticipant(settings: {
-  readonly lead: { readonly capability?: RoleCapability | undefined }
-  readonly roles: readonly {
-    readonly capability: RoleCapability
-    readonly retiredAt?: string | null | undefined
-  }[]
+/**
+ * True if either Lead or (on non-side-chat sessions) any active non-retired role can write to the workspace.
+ * Side chats cannot delegate to custom roles, so only their Lead capability counts when `isSideChat` is true.
+ */
+export function hasAnyWritableParticipant(
+  settings: {
+    readonly lead: { readonly capability?: RoleCapability | undefined }
+    readonly roles: readonly {
+      readonly capability: RoleCapability
+      readonly retiredAt?: string | null | undefined
+    }[]
+  },
+  options?: { readonly isSideChat?: boolean | undefined },
+): boolean {
+  if ((settings.lead.capability ?? 'write') !== 'read_only') return true
+  if (options?.isSideChat) return false
+  return hasActiveWritableRole(settings.roles)
+}
+
+/**
+ * Shared active-run read-only predicate matching Lead write-delegation capability and frozen stages.
+ */
+export function isActiveRunEffectivelyReadOnly(input: {
+  readonly turnWriteAccess?: TurnWriteAccess | undefined
+  readonly roleId?: string | null | undefined
+  readonly delegationId?: string | null | undefined
+  readonly collaborationStage?: string | null | undefined
+  readonly sessionReadOnly: boolean
 }): boolean {
-  return (settings.lead.capability ?? 'write') === 'write' || hasActiveWritableRole(settings.roles)
+  if (input.turnWriteAccess !== 'read_only') return false
+  if (input.sessionReadOnly) return true
+  if ((input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || Boolean(input.delegationId)) return true
+  return Boolean(
+    input.collaborationStage &&
+    !['implement', 'repair', 'collaborate'].includes(input.collaborationStage),
+  )
 }
 
 export const ROLE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/u

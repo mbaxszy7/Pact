@@ -9,8 +9,10 @@ import type { ConversationPatch, RemoteEncryptedAppMessage, RpcResult } from '@p
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   conversationPatchSchema,
+  imageWriteStateSchema,
   providerUsageSnapshotSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
+  REMOTE_HOST_MAX_UPLOAD_BYTES,
   REMOTE_MAX_FRAME_BYTES,
   remoteEncryptedAppMessageSchema,
   remoteRelayClientMessageSchema,
@@ -782,10 +784,20 @@ describe('B-P2 RemoteHost regression invariants', () => {
         if (remoteRestricted) restrictedCalls.push('worktree-undo-merge')
         return { ok: false, error: { code: 'PERMISSION_DENIED', message: 'blocked' } }
       },
-      writeConversationInput: async () => ({
-        ok: true,
-        value: { inputId: UUID_MSG, offset: 0, sealed: false, bytes: 0, chars: 0 },
-      }),
+      writeConversationInput: async (input) => {
+        const bytes =
+          input.type === 'append' ? input.offset + Buffer.byteLength(input.text, 'utf8') : 0
+        return {
+          ok: true,
+          value: {
+            inputId: UUID_MSG,
+            offset: bytes,
+            sealed: input.type === 'seal',
+            bytes,
+            chars: bytes,
+          },
+        }
+      },
       writeConversationImage: async (input) => ({
         ok: true,
         value: {
@@ -886,8 +898,8 @@ describe('B-P2 RemoteHost regression invariants', () => {
       'worktree-undo-merge',
     ])
 
-    // 3. Text input chunks count toward the same 32 MiB byte ledger
-    quota.uploadedBytes = 32 * 1024 * 1024 - 4
+    // 3. Text input chunks count toward the same 64 MiB byte ledger
+    quota.uploadedBytes = REMOTE_HOST_MAX_UPLOAD_BYTES - 4
     const okText = await executor.execute(
       'conversation.input.request',
       { type: 'append', sessionId: UUID_SESSION, inputId: UUID_MSG, offset: 0, text: 'abcd' },
@@ -1491,5 +1503,188 @@ describe('B-P2 RemoteHost regression invariants', () => {
       tracker,
     )
     expect(nextSeqRpc.resync?.messages).toBeUndefined()
+  })
+
+  it('accounts append_batch atomically up to 64 MiB, allows 0-byte release at quota ceiling, and reclaims staged image bytes only on confirmed send', async () => {
+    const offsets = new Map<string, number>()
+    let nextImageIndex = 1
+    let sendOutcome: 'uncertain' | 'ok' = 'uncertain'
+    const utilityOverrides: Partial<UtilityProcessClient> = {
+      writeConversationImage: async (input) => {
+        if (input.type === 'begin') {
+          const imageId = `66666666-6666-4666-8666-${String(nextImageIndex++).padStart(12, '0')}`
+          offsets.set(imageId, 0)
+          return { ok: true, value: { imageId, offset: 0, ready: false } }
+        }
+        if (input.type === 'append') {
+          const bytes = Buffer.from(input.data, 'base64').byteLength
+          const nextOffset = input.offset + bytes
+          offsets.set(input.imageId, nextOffset)
+          return { ok: true, value: { imageId: input.imageId, offset: nextOffset, ready: false } }
+        }
+        if (input.type === 'seal') {
+          return {
+            ok: true,
+            value: {
+              imageId: input.imageId,
+              offset: offsets.get(input.imageId) ?? 0,
+              ready: true,
+            },
+          }
+        }
+        offsets.delete(input.imageId)
+        return { ok: true, value: { imageId: input.imageId, offset: 0, ready: false } }
+      },
+      sendConversationMessage: async () =>
+        sendOutcome === 'uncertain'
+          ? { ok: false, error: { code: 'UNCERTAIN', message: 'Link dropped during send.' } }
+          : {
+              ok: true,
+              value: {
+                version: 'conversation-patch-v1',
+                observation: { incarnation: UUID_OWNER, sequence: 1 },
+                sessionId: UUID_SESSION,
+                session: {
+                  id: UUID_SESSION,
+                  title: 'Remote Session',
+                  titleSource: 'user',
+                  status: 'idle',
+                  activity: { state: 'idle' },
+                  hasUnread: false,
+                  updatedAt: '2026-12-15T06:00:00.000Z',
+                },
+                messages: [],
+                runs: [],
+                activities: [],
+                activityStates: [],
+              },
+            },
+    }
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double.
+    const fakeUtility = new Proxy(utilityOverrides, {
+      get(target, prop) {
+        if (Reflect.has(target, prop)) return Reflect.get(target, prop)
+        return () =>
+          Promise.resolve({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'stub' } })
+      },
+    }) as unknown as UtilityProcessClient
+    const executor = new RemoteRpcExecutor(fakeUtility)
+
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+    const chunk32k = Buffer.alloc(32 * 1024, 0xab).toString('base64')
+    const eightChunksBytes = 8 * 32 * 1024
+    const baseUsed = REMOTE_HOST_MAX_UPLOAD_BYTES - eightChunksBytes
+    quota.uploadedBytes = baseUsed
+
+    // 1. 8-chunk x 32 KiB append_batch fills exactly to 64 MiB with zero mid-batch double-counting.
+    const begin1 = await executor.execute(
+      'conversation.image.write.request',
+      {
+        type: 'begin',
+        sessionId: UUID_SESSION,
+        clientImageId: '77777777-7777-4777-8777-000000000001',
+        name: 'batch.png',
+      },
+      quota,
+    )
+    expect(begin1.ok).toBe(true)
+    if (!begin1.ok) throw new Error(begin1.error.message)
+    const imageId1 = imageWriteStateSchema.parse(begin1.value).imageId
+
+    const batchRes = await executor.execute(
+      'conversation.image.write.request',
+      {
+        type: 'append_batch',
+        sessionId: UUID_SESSION,
+        imageId: imageId1,
+        offset: 0,
+        chunks: Array.from({ length: 8 }, () => chunk32k),
+      },
+      quota,
+    )
+    expect(batchRes.ok).toBe(true)
+    expect(quota.uploadedBytes).toBe(REMOTE_HOST_MAX_UPLOAD_BYTES)
+    expect(quota.pendingBytes).toBe(0)
+
+    // 2. Further non-zero append at exact 64 MiB ceiling is denied, while 0-byte release succeeds and reclaims staged bytes.
+    const deniedOverCap = await executor.execute(
+      'conversation.image.write.request',
+      {
+        type: 'append',
+        sessionId: UUID_SESSION,
+        imageId: imageId1,
+        offset: eightChunksBytes,
+        data: Buffer.from('x').toString('base64'),
+      },
+      quota,
+    )
+    expect(deniedOverCap).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    const releasedAtCap = await executor.execute(
+      'conversation.image.write.request',
+      { type: 'release', sessionId: UUID_SESSION, imageId: imageId1 },
+      quota,
+    )
+    expect(releasedAtCap.ok).toBe(true)
+    expect(quota.uploadedBytes).toBe(baseUsed)
+    expect(quota.activeClientImages.size).toBe(0)
+
+    // 3. Replacement upload + seal: UNCERTAIN send retains staged bytes, confirmed ok send reclaims them.
+    const begin2 = await executor.execute(
+      'conversation.image.write.request',
+      {
+        type: 'begin',
+        sessionId: UUID_SESSION,
+        clientImageId: '77777777-7777-4777-8777-000000000002',
+        name: 'send.png',
+      },
+      quota,
+    )
+    expect(begin2.ok).toBe(true)
+    if (!begin2.ok) throw new Error(begin2.error.message)
+    const imageId2 = imageWriteStateSchema.parse(begin2.value).imageId
+    expect(
+      (
+        await executor.execute(
+          'conversation.image.write.request',
+          {
+            type: 'append',
+            sessionId: UUID_SESSION,
+            imageId: imageId2,
+            offset: 0,
+            data: chunk32k,
+          },
+          quota,
+        )
+      ).ok,
+    ).toBe(true)
+    expect(
+      (
+        await executor.execute(
+          'conversation.image.write.request',
+          { type: 'seal', sessionId: UUID_SESSION, imageId: imageId2 },
+          quota,
+        )
+      ).ok,
+    ).toBe(true)
+    expect(quota.uploadedBytes).toBe(baseUsed + 32 * 1024)
+
+    const sendPayload = {
+      sessionId: UUID_SESSION,
+      clientMessageId: UUID_MSG,
+      content: 'Analyze image',
+      imageIds: [imageId2],
+      expectedCommentsRevision: 0,
+    }
+    const uncertainSend = await executor.execute('conversation.send.request', sendPayload, quota)
+    expect(uncertainSend).toMatchObject({ ok: false, error: { code: 'UNCERTAIN' } })
+    expect(quota.uploadedBytes).toBe(baseUsed + 32 * 1024)
+    expect(quota.activeClientImages.size).toBe(1)
+
+    sendOutcome = 'ok'
+    const confirmedSend = await executor.execute('conversation.send.request', sendPayload, quota)
+    expect(confirmedSend.ok).toBe(true)
+    expect(quota.uploadedBytes).toBe(baseUsed)
+    expect(quota.activeClientImages.size).toBe(0)
   })
 })

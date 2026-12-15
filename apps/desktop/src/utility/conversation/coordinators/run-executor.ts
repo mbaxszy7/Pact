@@ -37,9 +37,10 @@ import {
   PermissionModeRejectedError,
 } from '../agent-execution-error'
 import {
-  collaborationInputResultAllowed,
   collaborationReadOnly,
   collaborationReviewMode,
+  collaborationReviewOrInputCommand,
+  isLeadSessionControlReadOnlySource,
 } from '../collaboration-prompt'
 import {
   applyUnknownNativeEffectsCleanup,
@@ -1290,13 +1291,10 @@ export class RunExecutor {
               ...(promptEnvelope.workspaceStateEvents ?? []).map((entry) => entry.sequence),
             )
       const runSession = this.core.sessions.find(run.sessionId)
+      const isSideChatRun = Boolean(runSession?.parentSessionId)
       const authorizedCutoffIds = isCleanBriefRun
         ? []
-        : this.core.contextBroker.authorizedCutoffsForEnvelope(
-            run,
-            promptEnvelope,
-            Boolean(runSession?.parentSessionId),
-          )
+        : this.core.contextBroker.authorizedCutoffsForEnvelope(run, promptEnvelope, isSideChatRun)
       injectedCutoffIds = isCleanBriefRun
         ? []
         : this.core.contextBroker.attachCutoffSupplement(
@@ -1305,7 +1303,13 @@ export class RunExecutor {
             run.bindingGeneration ?? 1,
             promptEnvelope,
             authorizedCutoffIds,
-            { roleId: run.roleId, ephemeralCold: isEphemeralCold },
+            {
+              roleId: run.roleId,
+              ephemeralCold: isEphemeralCold,
+              isSideChat: isSideChatRun,
+              isCleanBrief: isCleanBriefRun,
+              delegationId: run.delegationId,
+            },
           )
       const allowSessionSearch =
         !isCleanBriefRun && !runSession?.parentSessionId && !promptEnvelope.collaboration
@@ -1525,6 +1529,10 @@ export class RunExecutor {
         ...(req.contextMode ? { contextMode: req.contextMode } : {}),
         forbidWriteRoles: forbidWriteRolesForLead,
       })
+      const hasReviewOrInputCmd = collaborationReviewOrInputCommand(
+        promptEnvelope.collaboration,
+        promptEnvelope.collaborationAuthorization,
+      )
 
       const host: RunExecutionHost = {
         lifecycle: {
@@ -2017,15 +2025,7 @@ export class RunExecutor {
           subagentDepth: effectiveSubagentDepth,
           isSideChat,
           delegationId: run.delegationId,
-          hasReviewTool:
-            collaborationReviewMode(
-              promptEnvelope.collaboration,
-              promptEnvelope.collaborationAuthorization,
-            ) ||
-            collaborationInputResultAllowed(
-              promptEnvelope.collaboration,
-              promptEnvelope.collaborationAuthorization,
-            ),
+          hasReviewTool: hasReviewOrInputCmd,
           canOrganize:
             effectiveRoleId === LEAD_ROLE_ID &&
             !isSideChat &&
@@ -2042,19 +2042,18 @@ export class RunExecutor {
                 ? isCollaborationOpenMode(promptEnvelope.collaboration)
                 : undefined,
               replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
-              isReviewCommand:
-                collaborationReviewMode(
-                  promptEnvelope.collaboration,
-                  promptEnvelope.collaborationAuthorization,
-                ) ||
-                collaborationInputResultAllowed(
-                  promptEnvelope.collaboration,
-                  promptEnvelope.collaborationAuthorization,
-                ),
+              isReviewCommand: hasReviewOrInputCmd,
             }),
           sourcePermissionMode: run.permissionMode,
-          sourceReadOnly:
-            effectiveTurnWriteAccess === 'read_only' || effectiveRoleCapability === 'read_only',
+          sourceReadOnly: isLeadSessionControlReadOnlySource({
+            effectiveTurnWriteAccess,
+            effectiveRoleCapability,
+            effectiveRoleId,
+            effectiveSubagentDepth,
+            isSideChat,
+            strictFrozenReadOnly,
+            roles: settings.roles,
+          }),
           ...(run.contextMode ? { contextMode: run.contextMode } : {}),
           runSignal: signal,
           isTurnActive: () => stillOwned() && !signal.aborted,

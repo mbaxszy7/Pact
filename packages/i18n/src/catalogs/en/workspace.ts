@@ -463,6 +463,7 @@ export const enWorkspaceCatalog = {
 
   // ProjectFilePanel, PlainFileViewer, ProjectCodeViewer, RecordedPatchViewer
   'file.back_to_side_chat': 'Back to side chat',
+  'file.back_to_specialist': 'Back to {role}',
   'file.wrap.stop_aria': 'Show line numbers and stop wrapping',
   'file.wrap.start_aria': 'Wrap lines and hide line numbers',
   'file.wrap.stop_title': 'Show line numbers (turns off wrapping)',

@@ -23,7 +23,7 @@ import {
   discardEmptySideChatInputSchema,
   dissolveSessionGroupInputSchema,
   imageReadInputSchema,
-  imageWriteInputSchema,
+  remoteImageWriteInputSchema,
   listSideChatsInputSchema,
   locateSessionNavigationInputSchema,
   loopBreakerActionInputSchema,
@@ -98,12 +98,24 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+const MAX_ACTIVE_BODY_INPUTS = 32
+const BODY_INPUT_IDLE_TTL_MS = 10 * 60_000
+
 export interface RemoteConnectionQuotaState {
   readonly connOwnerKey: string
   uploadedBytes: number
   pendingBytes: number
-  /** Single authoritative ledger for active/in-flight client images (`clientImageId -> serverImageId?`). */
-  readonly activeClientImages: Map<string, { serverImageId?: string | undefined }>
+  /** Single authoritative ledger for active/in-flight client images (`clientImageId -> serverImageId? & stagedBytes`). */
+  readonly activeClientImages: Map<
+    string,
+    { serverImageId?: string | undefined; stagedBytes: number; released?: boolean | undefined }
+  >
+  /** Authoritative byte ledger for chunked composer/sync body inputs until committed or released. */
+  readonly activeBodyInputs: Map<string, { stagedBytes: number; updatedAt: number }>
+  /** In-flight `conversation.input.request` (`begin`) keys closing concurrent slot-cap races. */
+  readonly pendingBodyBegins: Set<string>
+  /** Per-image operation serializer preventing concurrent append/release quota races. */
+  readonly imageOpChains: Map<string, Promise<void>>
 }
 
 export function createRemoteConnectionQuotaState(connOwnerKey: string): RemoteConnectionQuotaState {
@@ -112,6 +124,88 @@ export function createRemoteConnectionQuotaState(connOwnerKey: string): RemoteCo
     uploadedBytes: 0,
     pendingBytes: 0,
     activeClientImages: new Map(),
+    activeBodyInputs: new Map(),
+    pendingBodyBegins: new Set(),
+    imageOpChains: new Map(),
+  }
+}
+
+function enqueueImageOp<T>(
+  quota: RemoteConnectionQuotaState,
+  imageId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = quota.imageOpChains.get(imageId) ?? Promise.resolve()
+  let releaseTail!: () => void
+  const tail = new Promise<void>((resolve) => {
+    releaseTail = resolve
+  })
+  const nextChain = prev.then(() => tail)
+  quota.imageOpChains.set(imageId, nextChain)
+  return prev.then(fn).finally(() => {
+    releaseTail()
+    if (quota.imageOpChains.get(imageId) === nextChain) {
+      quota.imageOpChains.delete(imageId)
+    }
+  })
+}
+
+function reclaimUploadedBytes(quota: RemoteConnectionQuotaState, bytes: number): void {
+  if (bytes <= 0) return
+  quota.uploadedBytes = Math.max(0, quota.uploadedBytes - bytes)
+}
+
+function findClientImageKeyByServerId(
+  quota: RemoteConnectionQuotaState,
+  serverImageId: string,
+): string | undefined {
+  for (const [clientId, entry] of quota.activeClientImages) {
+    if (entry.serverImageId === serverImageId) return clientId
+  }
+  return undefined
+}
+
+function releaseImageQuotaByServerId(
+  quota: RemoteConnectionQuotaState,
+  serverImageId: string,
+): void {
+  const clientId = findClientImageKeyByServerId(quota, serverImageId)
+  if (!clientId) return
+  const entry = quota.activeClientImages.get(clientId)
+  if (entry) {
+    entry.released = true
+    reclaimUploadedBytes(quota, entry.stagedBytes)
+  }
+  quota.activeClientImages.delete(clientId)
+}
+
+function releaseBodyInputQuota(quota: RemoteConnectionQuotaState, inputId: string): void {
+  const entry = quota.activeBodyInputs.get(inputId)
+  if (!entry) return
+  reclaimUploadedBytes(quota, entry.stagedBytes)
+  quota.activeBodyInputs.delete(inputId)
+}
+
+function sweepStaleBodyInputs(quota: RemoteConnectionQuotaState, nowMs = Date.now()): void {
+  for (const [inputId, entry] of quota.activeBodyInputs) {
+    if (nowMs - entry.updatedAt > BODY_INPUT_IDLE_TTL_MS) {
+      releaseBodyInputQuota(quota, inputId)
+    }
+  }
+}
+
+function reclaimCommittedSendQuota(
+  quota: RemoteConnectionQuotaState,
+  committed: {
+    readonly imageIds?: readonly string[] | undefined
+    readonly inputId?: string | undefined
+  },
+): void {
+  for (const imageId of committed.imageIds ?? []) {
+    releaseImageQuotaByServerId(quota, imageId)
+  }
+  if (committed.inputId) {
+    releaseBodyInputQuota(quota, committed.inputId)
   }
 }
 
@@ -532,22 +626,27 @@ export class RemoteRpcExecutor {
         ) {
           return invalid('Inline conversation message exceeds size limit; use chunked input.')
         }
-        const chargeBytes = parsed.data.inputId ? 0 : Buffer.byteLength(parsed.data.content, 'utf8')
-        if (quota.uploadedBytes + quota.pendingBytes + chargeBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
-          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        const transientBytes = parsed.data.inputId
+          ? 0
+          : Buffer.byteLength(parsed.data.content, 'utf8')
+        if (
+          transientBytes > 0 &&
+          quota.uploadedBytes + quota.pendingBytes + transientBytes > REMOTE_HOST_MAX_UPLOAD_BYTES
+        ) {
+          return forbidden('Remote connection upload quota (64 MiB) exceeded.')
         }
-        quota.pendingBytes += chargeBytes
+        quota.pendingBytes += transientBytes
         try {
           const res = await this.utilityClient.sendConversationMessage(
             parsed.data,
             quota.connOwnerKey,
           )
-          if (res.ok || res.error.code === 'UNCERTAIN') {
-            quota.uploadedBytes += chargeBytes
+          if (res.ok) {
+            reclaimCommittedSendQuota(quota, parsed.data)
           }
           return res
         } finally {
-          quota.pendingBytes -= chargeBytes
+          quota.pendingBytes -= transientBytes
         }
       }
       case 'conversation.input.request': {
@@ -555,65 +654,196 @@ export class RemoteRpcExecutor {
         if (!parsed.success) return invalid('Invalid conversation input write.')
         const data = parsed.data
         const chunkBytes = data.type === 'append' ? Buffer.byteLength(data.text, 'utf8') : 0
-        if (quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
-          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        if (
+          chunkBytes > 0 &&
+          quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES
+        ) {
+          return forbidden('Remote connection upload quota (64 MiB) exceeded.')
+        }
+        let reservedBeginKey: string | undefined
+        if (data.type === 'begin') {
+          sweepStaleBodyInputs(quota)
+          const beginKey = `${data.sessionId}:${data.clientMessageId}`
+          if (!quota.pendingBodyBegins.has(beginKey)) {
+            if (
+              quota.activeBodyInputs.size + quota.pendingBodyBegins.size >=
+              MAX_ACTIVE_BODY_INPUTS
+            ) {
+              return forbidden('Remote connection active body input quota exceeded.')
+            }
+            quota.pendingBodyBegins.add(beginKey)
+            reservedBeginKey = beginKey
+          }
         }
         quota.pendingBytes += chunkBytes
         try {
           const res = await this.utilityClient.writeConversationInput(data, quota.connOwnerKey)
-          if (res.ok || res.error.code === 'UNCERTAIN') {
+          if (res.ok) {
+            const nowMs = Date.now()
+            if (data.type === 'begin') {
+              const existing = quota.activeBodyInputs.get(res.value.inputId)
+              if (existing) existing.updatedAt = nowMs
+              else
+                quota.activeBodyInputs.set(res.value.inputId, { stagedBytes: 0, updatedAt: nowMs })
+            } else if (data.type === 'append') {
+              const existing = quota.activeBodyInputs.get(data.inputId)
+              const prevBytes = existing?.stagedBytes ?? 0
+              const nextBytes = Math.max(prevBytes, res.value.bytes)
+              const delta = nextBytes - prevBytes
+              quota.uploadedBytes += delta
+              if (existing) {
+                existing.stagedBytes = nextBytes
+                existing.updatedAt = nowMs
+              } else {
+                quota.activeBodyInputs.set(data.inputId, {
+                  stagedBytes: nextBytes,
+                  updatedAt: nowMs,
+                })
+              }
+            } else if (data.type === 'seal') {
+              const existing = quota.activeBodyInputs.get(data.inputId)
+              if (existing) existing.updatedAt = nowMs
+            } else if (data.type === 'release') {
+              releaseBodyInputQuota(quota, data.inputId)
+            }
+          } else if (
+            chunkBytes > 0 &&
+            (res.error.code === 'UNCERTAIN' || res.error.code === 'TIMEOUT')
+          ) {
+            const nowMs = Date.now()
             quota.uploadedBytes += chunkBytes
+            if (data.type === 'append') {
+              const entry = quota.activeBodyInputs.get(data.inputId)
+              if (entry) {
+                entry.stagedBytes += chunkBytes
+                entry.updatedAt = nowMs
+              } else {
+                quota.activeBodyInputs.set(data.inputId, {
+                  stagedBytes: chunkBytes,
+                  updatedAt: nowMs,
+                })
+              }
+            }
           }
           return res
         } finally {
+          if (reservedBeginKey) quota.pendingBodyBegins.delete(reservedBeginKey)
           quota.pendingBytes -= chunkBytes
         }
       }
       case 'conversation.image.write.request': {
-        const parsed = imageWriteInputSchema.safeParse(inputRaw)
+        const parsed = remoteImageWriteInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid conversation image write input.')
         const data = parsed.data
-        const chunkBytes = data.type === 'append' ? decodedBase64Bytes(data.data) : 0
-        if (quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES) {
-          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+        if (data.type === 'begin') {
+          const isNewImageBegin = !quota.activeClientImages.has(data.clientImageId)
+          if (isNewImageBegin && quota.activeClientImages.size >= REMOTE_HOST_MAX_UPLOAD_IMAGES) {
+            return forbidden('Remote connection image count quota (16) exceeded.')
+          }
+          if (isNewImageBegin) {
+            quota.activeClientImages.set(data.clientImageId, { stagedBytes: 0 })
+          }
+          try {
+            const res = await this.utilityClient.writeConversationImage(data, quota.connOwnerKey)
+            if (res.ok) {
+              const existing = quota.activeClientImages.get(data.clientImageId)
+              quota.activeClientImages.set(data.clientImageId, {
+                serverImageId: res.value.imageId,
+                stagedBytes: existing?.stagedBytes ?? 0,
+              })
+            } else if (res.error.code !== 'UNCERTAIN' && isNewImageBegin) {
+              quota.activeClientImages.delete(data.clientImageId)
+            }
+            return res
+          } catch (error) {
+            if (isNewImageBegin) quota.activeClientImages.delete(data.clientImageId)
+            throw error
+          }
         }
-        const isNewImageBegin =
-          data.type === 'begin' && !quota.activeClientImages.has(data.clientImageId)
-        if (isNewImageBegin && quota.activeClientImages.size >= REMOTE_HOST_MAX_UPLOAD_IMAGES) {
-          return forbidden('Remote connection image count quota (16) exceeded.')
-        }
-        // Synchronously reserve byte & count slots before awaiting Utility IPC (prevents concurrent TOCTOU bypass).
-        quota.pendingBytes += chunkBytes
-        if (isNewImageBegin) {
-          quota.activeClientImages.set(data.clientImageId, {})
-        }
-        try {
-          const res = await this.utilityClient.writeConversationImage(data, quota.connOwnerKey)
-          if (res.ok) {
-            quota.uploadedBytes += chunkBytes
-            if (data.type === 'begin') {
-              quota.activeClientImages.set(data.clientImageId, { serverImageId: res.value.imageId })
-            } else if (data.type === 'release') {
-              for (const [clientId, entry] of quota.activeClientImages) {
-                if (entry.serverImageId === data.imageId) {
-                  quota.activeClientImages.delete(clientId)
+
+        return enqueueImageOp(quota, data.imageId, async () => {
+          const chunkBytes =
+            data.type === 'append'
+              ? decodedBase64Bytes(data.data)
+              : data.type === 'append_batch'
+                ? data.chunks.reduce((sum, chunk) => sum + decodedBase64Bytes(chunk), 0)
+                : 0
+          if (chunkBytes > 0) sweepStaleBodyInputs(quota)
+          if (
+            chunkBytes > 0 &&
+            quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES
+          ) {
+            return forbidden('Remote connection upload quota (64 MiB) exceeded.')
+          }
+          let remainingReservedBytes = chunkBytes
+          quota.pendingBytes += remainingReservedBytes
+          try {
+            const settleChunkReservation = (stepBytes: number, chargeToStaged: boolean): void => {
+              if (stepBytes <= 0) return
+              const deduct = Math.min(remainingReservedBytes, stepBytes)
+              remainingReservedBytes -= deduct
+              quota.pendingBytes -= deduct
+              if (!chargeToStaged) return
+              const clientId = findClientImageKeyByServerId(quota, data.imageId)
+              const entry = clientId ? quota.activeClientImages.get(clientId) : undefined
+              if (!entry || entry.released) return
+              quota.uploadedBytes += stepBytes
+              entry.stagedBytes += stepBytes
+            }
+
+            if (data.type === 'append_batch') {
+              let offset = data.offset
+              let lastResult: RpcResult<unknown> = {
+                ok: false,
+                error: { code: 'VALIDATION', message: 'Empty image upload batch.' },
+              }
+              for (const chunk of data.chunks) {
+                const stepBytes = decodedBase64Bytes(chunk)
+                // oxlint-disable-next-line no-await-in-loop -- Sequentially commits 32 KiB chunks locally so offset invariants stay strict.
+                const stepRes = await this.utilityClient.writeConversationImage(
+                  {
+                    type: 'append',
+                    sessionId: data.sessionId,
+                    imageId: data.imageId,
+                    offset,
+                    data: chunk,
+                  },
+                  quota.connOwnerKey,
+                )
+                lastResult = stepRes
+                if (stepRes.ok) {
+                  settleChunkReservation(stepBytes, true)
+                  offset = stepRes.value.offset
+                } else {
+                  settleChunkReservation(
+                    stepBytes,
+                    stepRes.error.code === 'UNCERTAIN' || stepRes.error.code === 'TIMEOUT',
+                  )
                   break
                 }
               }
+              return lastResult
             }
-          } else if (res.error.code === 'UNCERTAIN') {
-            // Uncertain delivery keeps both byte & image reservation conservatively accounted.
-            quota.uploadedBytes += chunkBytes
-          } else if (isNewImageBegin) {
-            quota.activeClientImages.delete(data.clientImageId)
+
+            const res = await this.utilityClient.writeConversationImage(data, quota.connOwnerKey)
+            if (res.ok) {
+              if (data.type === 'append') {
+                settleChunkReservation(chunkBytes, true)
+              } else if (data.type === 'release') {
+                releaseImageQuotaByServerId(quota, data.imageId)
+              }
+            } else if (res.error.code === 'UNCERTAIN' || res.error.code === 'TIMEOUT') {
+              if (data.type === 'append') settleChunkReservation(chunkBytes, true)
+            } else if (data.type === 'seal' && res.error.code !== 'CONFLICT') {
+              releaseImageQuotaByServerId(quota, data.imageId)
+            }
+            return res
+          } finally {
+            if (remainingReservedBytes > 0) {
+              quota.pendingBytes -= remainingReservedBytes
+            }
           }
-          return res
-        } catch (error) {
-          if (isNewImageBegin) quota.activeClientImages.delete(data.clientImageId)
-          throw error
-        } finally {
-          quota.pendingBytes -= chunkBytes
-        }
+        })
       }
       case 'conversation.image.read.request': {
         const parsed = imageReadInputSchema.safeParse(inputRaw)
@@ -832,13 +1062,13 @@ export class RemoteRpcExecutor {
           quota.uploadedBytes + quota.pendingBytes + inlinePayloadBytes >
           REMOTE_HOST_MAX_UPLOAD_BYTES
         ) {
-          return forbidden('Remote connection upload quota (32 MiB) exceeded.')
+          return forbidden('Remote connection upload quota (64 MiB) exceeded.')
         }
         quota.pendingBytes += inlinePayloadBytes
         try {
           const res = await this.utilityClient.syncSideChatToMain(parsed.data, quota.connOwnerKey)
-          if (res.ok || res.error.code === 'UNCERTAIN') {
-            quota.uploadedBytes += inlinePayloadBytes
+          if (res.ok) {
+            reclaimCommittedSendQuota(quota, parsed.data)
           }
           return res
         } finally {

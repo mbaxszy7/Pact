@@ -72,6 +72,10 @@ export const SESSION_CONTROL_READ_TOOL_NAMES = [
 
 export type SessionControlReadToolName = (typeof SESSION_CONTROL_READ_TOOL_NAMES)[number]
 
+export const SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES = ['read_parent_session'] as const
+
+export type SessionControlSideChatToolName = (typeof SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES)[number]
+
 export const SESSION_CONTROL_WRITE_TOOL_NAMES = [
   'create_session',
   'send_session_message',
@@ -272,6 +276,46 @@ export const readSessionToolResultSchema = z.strictObject({
   truncated: z.boolean(),
 })
 export type ReadSessionToolResult = z.infer<typeof readSessionToolResultSchema>
+
+export const readParentSessionToolInputShape = {
+  afterSequence: z.number().int().min(-1).optional(),
+  limit: z.number().int().min(1).max(SESSION_CONTROL_READ_MAX_MESSAGES).optional(),
+  includePlan: z.boolean().optional(),
+} as const
+
+export const readParentSessionToolInputSchema = z.strictObject(readParentSessionToolInputShape)
+export type ReadParentSessionToolInput = z.infer<typeof readParentSessionToolInputSchema>
+
+export const readParentSessionMessageExcerptSchema = readSessionMessageExcerptSchema.extend({
+  state: z.enum(['complete', 'streaming', 'incomplete']),
+})
+export type ReadParentSessionMessageExcerpt = z.infer<typeof readParentSessionMessageExcerptSchema>
+
+export const readParentSessionToolResultSchema = z.strictObject({
+  ok: z.literal(true),
+  untrustedDataNotice: z.literal(SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE),
+  session: z.strictObject({
+    sessionId: z.uuid(),
+    projectId: z.uuid(),
+    projectName: z.string().min(1).max(200),
+    title: z.string().min(1).max(240),
+    status: sessionStatusSchema,
+    leadAgentId: runtimeAgentIdSchema,
+    hasActiveRun: z.boolean(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+    archivedAt: z.iso.datetime().nullable(),
+  }),
+  anchorMaxSequence: z.number().int().min(-1),
+  effectiveAfterSequence: z.number().int().min(-1),
+  latestVisibleSequence: z.number().int().min(-1),
+  nextAfterSequence: z.number().int().min(-1),
+  newMessageCount: z.number().int().nonnegative(),
+  latestPlan: readSessionPlanExcerptSchema.nullable(),
+  messages: z.array(readParentSessionMessageExcerptSchema).max(SESSION_CONTROL_READ_MAX_MESSAGES),
+  truncated: z.boolean(),
+})
+export type ReadParentSessionToolResult = z.infer<typeof readParentSessionToolResultSchema>
 
 export const readPactLogsToolInputShape = {
   sessionId: z.uuid().optional(),

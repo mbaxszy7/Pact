@@ -56,6 +56,13 @@ const PING_INTERVAL_MS = 30_000
 const HANDSHAKE_TIMEOUT_MS = 10_000
 const MAX_PENDING_RPCS = 64
 const MAX_READY_WAITERS = 64
+const CLIENT_UPLOAD_BUCKET_BURST_BYTES = 10 * 1024 * 1024
+const CLIENT_UPLOAD_BUCKET_RATE_BYTES_PER_SEC = 920 * 1024
+const MAX_UPLOAD_PACING_WAIT_MS = 60_000
+const REMOTE_PACED_UPLOAD_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'conversation.image.write.request',
+  'conversation.input.request',
+])
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'project-file.read.request',
@@ -174,6 +181,13 @@ function openRelayWebSocket(url: string, token?: string): WebSocket {
   return ws
 }
 
+interface UploadPacingWaiter {
+  readonly needed: number
+  readonly deadlineAt: number
+  readonly epoch: number
+  readonly resolve: (outcome: 'ok' | 'timeout' | 'disconnected') => void
+}
+
 interface PendingRemoteRpc {
   readonly requestId: string
   readonly method: RemoteAllowedRpcMethod
@@ -243,6 +257,11 @@ export class RemoteClientTransport {
   private reconnectAttempt = 0
   private haltReconnect = false
   private pendingCloseState: RemoteHostConnectionState | undefined
+  private uploadBucketTokens = CLIENT_UPLOAD_BUCKET_BURST_BYTES
+  private uploadBucketLastRefillMs = performance.now()
+  private socketEpoch = 0
+  private readonly uploadPacingQueue: UploadPacingWaiter[] = []
+  private uploadPacingTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
 
   constructor(options: RemoteClientTransportOptions) {
@@ -339,7 +358,7 @@ export class RemoteClientTransport {
       }
     }
 
-    if (this.pendingRpcs.size >= MAX_PENDING_RPCS) {
+    if (this.pendingRpcs.size + this.uploadPacingQueue.length >= MAX_PENDING_RPCS) {
       return {
         ok: false,
         error: {
@@ -349,18 +368,52 @@ export class RemoteClientTransport {
       }
     }
 
+    const isPacedUpload = REMOTE_PACED_UPLOAD_METHODS.has(method)
+    const callEpoch = this.socketEpoch
+    const methodTimeout = timeoutForRemoteMethod(method)
+    const maxTimeout = isPacedUpload
+      ? Math.max(methodTimeout, MAX_UPLOAD_PACING_WAIT_MS)
+      : methodTimeout
     const totalTimeoutMs = Math.max(
       1,
-      explicitTimeoutMs !== undefined
-        ? Math.min(explicitTimeoutMs, timeoutForRemoteMethod(method))
-        : timeoutForRemoteMethod(method),
+      explicitTimeoutMs !== undefined ? Math.min(explicitTimeoutMs, maxTimeout) : methodTimeout,
     )
-    const deadlineAt = Date.now() + totalTimeoutMs
+    const deadlineAt = performance.now() + totalTimeoutMs
+
+    const pacingOutcome = await this.acquireUploadBudget(method, payload, deadlineAt, callEpoch)
+    if (pacingOutcome === 'timeout') {
+      return {
+        ok: false,
+        error: {
+          code: 'TIMEOUT',
+          message: `Remote upload pacing timed out before sending (${method}).`,
+        },
+      }
+    }
+    if (
+      pacingOutcome === 'disconnected' ||
+      this.disposed ||
+      this.haltReconnect ||
+      (isPacedUpload && this.socketEpoch !== callEpoch)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host disconnected before upload pacing completed.',
+        },
+      }
+    }
 
     if (this.state !== 'connected' || !this.channel) {
-      const waitBudget = Math.min(8_000, Math.max(0, deadlineAt - Date.now()))
+      const waitBudget = Math.min(8_000, Math.max(0, Math.ceil(deadlineAt - performance.now())))
       const ready = await this.waitUntilConnected(waitBudget)
-      if (!ready || this.disposed || !this.channel) {
+      if (
+        !ready ||
+        this.disposed ||
+        !this.channel ||
+        (isPacedUpload && this.socketEpoch !== callEpoch)
+      ) {
         return {
           ok: false,
           error: {
@@ -371,7 +424,7 @@ export class RemoteClientTransport {
       }
     }
 
-    const remainingMs = deadlineAt - Date.now()
+    const remainingMs = Math.ceil(deadlineAt - performance.now())
     if (remainingMs <= 0) {
       return {
         ok: false,
@@ -388,6 +441,16 @@ export class RemoteClientTransport {
         error: {
           code: 'RUNTIME_UNAVAILABLE',
           message: 'Too many concurrent remote requests in flight.',
+        },
+      }
+    }
+
+    if (isPacedUpload && this.socketEpoch !== callEpoch) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host disconnected before request was sent.',
         },
       }
     }
@@ -437,6 +500,8 @@ export class RemoteClientTransport {
 
   dispose(): void {
     this.disposed = true
+    this.socketEpoch += 1
+    this.cancelUploadPacing()
     this.clearHandshakeTimer()
     this.clearReconnectTimer()
     this.stopPingLoop()
@@ -469,6 +534,7 @@ export class RemoteClientTransport {
     this.clearReconnectTimer()
     this.clearHandshakeTimer()
     this.stopPingLoop()
+    this.socketEpoch += 1
     this.channel = undefined
     this.pendingHandshake = undefined
     this.pendingCloseState = undefined
@@ -508,6 +574,8 @@ export class RemoteClientTransport {
       this.pendingHandshake = undefined
       this.clearHandshakeTimer()
       this.stopPingLoop()
+      this.socketEpoch += 1
+      this.cancelUploadPacing()
       this.reassembler.clear()
       this.imageCache.clear()
       this.rejectAllPending()
@@ -921,6 +989,136 @@ export class RemoteClientTransport {
     for (const waiter of Array.from(this.readyWaiters)) {
       waiter(ok)
     }
+  }
+
+  private estimateEncryptedWireBytes(
+    method: RemoteAllowedRpcMethod,
+    payload?: Record<string, unknown>,
+  ): number {
+    const rawBytes = Buffer.byteLength(
+      JSON.stringify({
+        kind: 'rpc.request',
+        method,
+        ...(payload ? { payload } : {}),
+      }),
+      'utf8',
+    )
+    return Math.ceil(((rawBytes + 64) * 4) / 3) + 192
+  }
+
+  private cancelUploadPacing(): void {
+    if (this.uploadPacingTimer) {
+      clearTimeout(this.uploadPacingTimer)
+      this.uploadPacingTimer = undefined
+    }
+    const waiters = this.uploadPacingQueue.splice(0)
+    for (const waiter of waiters) {
+      waiter.resolve('disconnected')
+    }
+  }
+
+  private refillUploadBucket(nowMs = performance.now()): void {
+    const elapsedMs = Math.max(0, nowMs - this.uploadBucketLastRefillMs)
+    if (elapsedMs > 0) {
+      this.uploadBucketTokens = Math.min(
+        CLIENT_UPLOAD_BUCKET_BURST_BYTES,
+        this.uploadBucketTokens + (elapsedMs * CLIENT_UPLOAD_BUCKET_RATE_BYTES_PER_SEC) / 1000,
+      )
+      this.uploadBucketLastRefillMs = nowMs
+    }
+  }
+
+  private drainUploadPacingQueue(): void {
+    if (this.uploadPacingTimer) {
+      clearTimeout(this.uploadPacingTimer)
+      this.uploadPacingTimer = undefined
+    }
+    const nowMs = performance.now()
+    for (let i = this.uploadPacingQueue.length - 1; i >= 0; i -= 1) {
+      const waiter = this.uploadPacingQueue[i]!
+      if (this.disposed || this.haltReconnect || waiter.epoch !== this.socketEpoch) {
+        this.uploadPacingQueue.splice(i, 1)
+        waiter.resolve('disconnected')
+      } else if (nowMs >= waiter.deadlineAt) {
+        this.uploadPacingQueue.splice(i, 1)
+        waiter.resolve('timeout')
+      }
+    }
+    while (this.uploadPacingQueue.length > 0) {
+      const head = this.uploadPacingQueue[0]!
+      const stepNowMs = performance.now()
+      if (this.disposed || this.haltReconnect || head.epoch !== this.socketEpoch) {
+        this.uploadPacingQueue.shift()
+        head.resolve('disconnected')
+        continue
+      }
+      if (stepNowMs >= head.deadlineAt) {
+        this.uploadPacingQueue.shift()
+        head.resolve('timeout')
+        continue
+      }
+      this.refillUploadBucket(stepNowMs)
+      if (this.uploadBucketTokens >= head.needed) {
+        this.uploadBucketTokens -= head.needed
+        this.uploadPacingQueue.shift()
+        head.resolve('ok')
+        continue
+      }
+      const deficit = head.needed - this.uploadBucketTokens
+      const refillWaitMs = Math.max(
+        10,
+        Math.ceil((deficit / CLIENT_UPLOAD_BUCKET_RATE_BYTES_PER_SEC) * 1000),
+      )
+      const remainingMs = head.deadlineAt - stepNowMs
+      if (refillWaitMs > remainingMs) {
+        this.uploadPacingQueue.shift()
+        head.resolve('timeout')
+        continue
+      }
+      let earliestDeadlineWaitMs = refillWaitMs
+      for (const waiter of this.uploadPacingQueue) {
+        const waiterRemaining = Math.max(1, Math.ceil(waiter.deadlineAt - stepNowMs))
+        if (waiterRemaining < earliestDeadlineWaitMs) {
+          earliestDeadlineWaitMs = waiterRemaining
+        }
+      }
+      this.uploadPacingTimer = setTimeout(
+        () => {
+          this.uploadPacingTimer = undefined
+          this.drainUploadPacingQueue()
+        },
+        Math.min(refillWaitMs, earliestDeadlineWaitMs),
+      )
+      this.uploadPacingTimer.unref()
+      return
+    }
+  }
+
+  private acquireUploadBudget(
+    method: RemoteAllowedRpcMethod,
+    payload: Record<string, unknown> | undefined,
+    deadlineAt: number,
+    epoch: number,
+  ): Promise<'ok' | 'timeout' | 'disconnected'> {
+    if (!REMOTE_PACED_UPLOAD_METHODS.has(method)) return Promise.resolve('ok')
+    if (this.disposed || this.haltReconnect || epoch !== this.socketEpoch) {
+      return Promise.resolve('disconnected')
+    }
+    const needed = Math.min(
+      CLIENT_UPLOAD_BUCKET_BURST_BYTES,
+      this.estimateEncryptedWireBytes(method, payload),
+    )
+    const nowMs = performance.now()
+    if (nowMs >= deadlineAt) return Promise.resolve('timeout')
+    this.refillUploadBucket(nowMs)
+    if (this.uploadPacingQueue.length === 0 && this.uploadBucketTokens >= needed) {
+      this.uploadBucketTokens -= needed
+      return Promise.resolve('ok')
+    }
+    return new Promise<'ok' | 'timeout' | 'disconnected'>((resolve) => {
+      this.uploadPacingQueue.push({ needed, deadlineAt, epoch, resolve })
+      this.drainUploadPacingQueue()
+    })
   }
 
   private setState(next: RemoteHostConnectionState): void {

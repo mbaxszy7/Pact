@@ -26,6 +26,7 @@ import type {
   OrganizeSessionToolResult,
   ProposeLeadSessionActionToolResult,
   ReadPactLogsToolResult,
+  ReadParentSessionToolResult,
   ReadSessionToolResult,
   ReadTerminalToolResult,
   RoleCapability,
@@ -393,6 +394,7 @@ export interface RunSessionControlPort {
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined
   readonly canProposeLeadHandoff?: boolean | undefined
+  readonly canReadParentSession?: boolean | undefined
   readonly listSessions: (
     input: unknown,
     signal?: AbortSignal,
@@ -401,6 +403,10 @@ export interface RunSessionControlPort {
     input: unknown,
     signal?: AbortSignal,
   ) => Promise<ReadSessionToolResult | SessionControlToolError>
+  readonly readParentSession?: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ReadParentSessionToolResult | SessionControlToolError>
   readonly readPactLogs: (
     input: unknown,
     signal?: AbortSignal,

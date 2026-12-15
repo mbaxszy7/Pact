@@ -30,6 +30,7 @@ import {
   conversationQueueOperations,
   nativeAgentContexts,
   sessionControlActions,
+  sessionRoles,
   sessions,
   sessionSettingsRevisions,
   sessionWorktrees,
@@ -44,6 +45,26 @@ const CROSS_SESSION_COALESCE_CHUNK_CHARS = 8_192
 const CROSS_SESSION_PAUSED_PRIVILEGE_REASON =
   'Received from a lower-permission session. Resume in this session when ready.'
 const NATIVE_INTERACTION_STUB_TITLE = 'Native interaction'
+
+export function sessionHasActiveWritableRoleTx(
+  transaction: Pick<PactDrizzleDatabase, 'select'>,
+  sessionId: string,
+): boolean {
+  return Boolean(
+    transaction
+      .select({ id: sessionRoles.id })
+      .from(sessionRoles)
+      .where(
+        and(
+          eq(sessionRoles.sessionId, sessionId),
+          eq(sessionRoles.capability, 'write'),
+          isNull(sessionRoles.retiredAt),
+        ),
+      )
+      .limit(1)
+      .get(),
+  )
+}
 
 function lowerPrivilegeMode(
   a: SessionPermissionMode | undefined,
@@ -238,6 +259,7 @@ export function coalesceCrossSessionQueuedInput(
     const sessionTargetRow = repo.database
       .select({
         queueRevision: sessions.queueRevision,
+        parentSessionId: sessions.parentSessionId,
         leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
         leadCapability: sessionSettingsRevisions.leadCapability,
       })
@@ -251,11 +273,15 @@ export function coalesceCrossSessionQueuedInput(
       )
       .where(eq(sessions.id, params.targetSessionId))
       .get()
+    const targetReadOnly =
+      sessionTargetRow?.leadCapability === 'read_only' &&
+      (sessionTargetRow.parentSessionId !== null ||
+        !sessionHasActiveWritableRoleTx(repo.database, params.targetSessionId))
     const mergedPauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
       sourceMode: mergedOrigin.sourcePermissionMode ?? 'ask',
       sourceReadOnly: mergedOrigin.sourceReadOnly === true,
       targetMode: sessionTargetRow?.leadPermissionMode ?? 'ask',
-      targetReadOnly: sessionTargetRow?.leadCapability === 'read_only',
+      targetReadOnly,
     })
 
     const hadArmedStopDispatch = Boolean(existingMeta.dispatchAfterStop)

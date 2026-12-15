@@ -7,7 +7,9 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
+  crossSessionTargetExceedsSourcePrivilege,
   frozenSkillInvocationSchema,
+  isActiveRunEffectivelyReadOnly,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   skillArguments,
@@ -58,6 +60,7 @@ import {
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
 import { fitsPage, storedReceivedMetadata, toComment } from './helpers.js'
 import {
   COLLABORATION_INDEX_ITEMS,
@@ -1339,6 +1342,70 @@ export function prepareQueuedSteer(
       Boolean(run.delegationId)
     )
       throw new RunOperationConflictError('This input cannot be steered into the target execution.')
+    if (meta.originCrossSession?.sourcePermissionMode) {
+      const hasManualResume = Boolean(
+        repo.database
+          .select({ id: conversationQueueOperations.id })
+          .from(conversationQueueOperations)
+          .where(
+            and(
+              eq(conversationQueueOperations.sessionId, input.sessionId),
+              eq(conversationQueueOperations.inputId, input.inputId),
+              eq(conversationQueueOperations.kind, 'resume'),
+              eq(conversationQueueOperations.state, 'complete'),
+            ),
+          )
+          .limit(1)
+          .get(),
+      )
+      if (!hasManualResume) {
+        const targetRow = repo.database
+          .select({
+            parentSessionId: sessions.parentSessionId,
+            leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+            leadCapability: sessionSettingsRevisions.leadCapability,
+          })
+          .from(sessions)
+          .innerJoin(
+            sessionSettingsRevisions,
+            and(
+              eq(sessionSettingsRevisions.sessionId, sessions.id),
+              eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+            ),
+          )
+          .where(eq(sessions.id, input.sessionId))
+          .get()
+        const sessionReadOnly =
+          targetRow?.leadCapability === 'read_only' &&
+          (targetRow.parentSessionId !== null ||
+            !sessionHasActiveWritableRoleTx(repo.database, input.sessionId))
+        const sourceMode = meta.originCrossSession.sourcePermissionMode
+        const sourceReadOnly = meta.originCrossSession.sourceReadOnly === true
+        const targetMode = targetRow?.leadPermissionMode ?? 'ask'
+        const targetExceeds = crossSessionTargetExceedsSourcePrivilege({
+          sourceMode,
+          sourceReadOnly,
+          targetMode,
+          targetReadOnly: sessionReadOnly,
+        })
+        const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
+          sourceMode,
+          sourceReadOnly,
+          targetMode: run.permissionMode ?? targetMode,
+          targetReadOnly: isActiveRunEffectivelyReadOnly({
+            turnWriteAccess: run.turnWriteAccess,
+            roleId: run.roleId,
+            delegationId: run.delegationId,
+            sessionReadOnly,
+          }),
+        })
+        if (targetExceeds || activeRunExceeds) {
+          throw new RunOperationConflictError(
+            'Received from a lower-permission session. Resume in this session when ready.',
+          )
+        }
+      }
+    }
     const reservedNativeInputs = repo.database
       .select({ count: sql<number>`count(*)` })
       .from(conversationQueueOperations)

@@ -24,6 +24,7 @@ import {
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
+  readParentSessionToolInputSchema,
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   sendSessionMessageToolInputSchema,
@@ -222,6 +223,14 @@ export class AgyRunMcpServer {
       this.allowedToolNames.add('read_pact_logs')
       this.allowedToolNames.add('list_terminals')
       this.allowedToolNames.add('read_terminal')
+    }
+    if (
+      config.isSideChat &&
+      subagentDepth === 0 &&
+      !config.delegationId &&
+      config.sessionControl?.canReadParentSession === true
+    ) {
+      this.allowedToolNames.add('read_parent_session')
     }
     if (isMainLeadRoot && config.sessionControl?.canCreateOrMessage === true) {
       this.allowedToolNames.add('create_session')
@@ -479,6 +488,11 @@ export class AgyRunMcpServer {
     if (this.allowedToolNames.has('read_session')) {
       contracts.push(
         `${prefix}read_session({ sessionId: uuid, limit?: integer(1..30), includePlan?: boolean })`,
+      )
+    }
+    if (this.allowedToolNames.has('read_parent_session')) {
+      contracts.push(
+        `${prefix}read_parent_session({ afterSequence?: integer, limit?: integer(1..30), includePlan?: boolean })`,
       )
     }
     if (this.allowedToolNames.has('read_pact_logs')) {
@@ -897,6 +911,14 @@ export class AgyRunMcpServer {
         description:
           'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
         inputSchema: readSessionToolInputSchema.toJSONSchema(),
+      })
+    }
+    if (this.allowedToolNames.has('read_parent_session')) {
+      tools.push({
+        name: 'read_parent_session',
+        description:
+          'Read bounded incremental visible messages (and optional latest official Plan) from the current side chat’s parent main session (<= 64 KiB, defaults to messages after side-chat creation cutoff, tagged as untrusted data). Read-only.',
+        inputSchema: readParentSessionToolInputSchema.toJSONSchema(),
       })
     }
     if (this.allowedToolNames.has('read_pact_logs')) {
@@ -1497,6 +1519,7 @@ export class AgyRunMcpServer {
     }
 
     if (
+      toolName === 'read_parent_session' ||
       toolName === 'list_sessions' ||
       toolName === 'read_session' ||
       toolName === 'read_pact_logs' ||
@@ -1504,21 +1527,39 @@ export class AgyRunMcpServer {
       toolName === 'read_terminal'
     ) {
       const port = this.config.sessionControl
-      if (!port || this.config.isSideChat || Boolean(this.config.delegationId)) {
+      const isParentRead = toolName === 'read_parent_session'
+      if (isParentRead) {
+        if (
+          !this.config.isSideChat ||
+          (this.config.subagentDepth ?? 0) !== 0 ||
+          Boolean(this.config.delegationId) ||
+          port?.canReadParentSession !== true ||
+          typeof port.readParentSession !== 'function'
+        ) {
+          return rejectClaimedTool(
+            'read_parent_session is restricted to active side-chat root turns.',
+          )
+        }
+      } else if (!port || this.config.isSideChat || Boolean(this.config.delegationId)) {
         return rejectClaimedTool(`${toolName} is restricted to the active main-session root turn.`)
       }
       const callAbort = new AbortController()
       const onReqAbort = (): void => callAbort.abort()
       if (requestSignal?.aborted) {
-        return rejectClaimedTool('This Pact session inspection call was cancelled.')
+        return rejectClaimedTool(
+          isParentRead
+            ? 'This Pact parent session read call was cancelled.'
+            : 'This Pact session inspection call was cancelled.',
+        )
       }
       requestSignal?.addEventListener('abort', onReqAbort, { once: true })
       this.correlator.markTokenConsumedKeepCallAlive(auth.progressToken, liveClaim.ownerKey, () => {
         callAbort.abort()
       })
       try {
-        const result =
-          toolName === 'list_sessions'
+        const result = isParentRead
+          ? await port.readParentSession!(rawArgs, callAbort.signal)
+          : toolName === 'list_sessions'
             ? await port.listSessions(rawArgs, callAbort.signal)
             : toolName === 'read_session'
               ? await port.readSession(rawArgs, callAbort.signal)
@@ -1533,17 +1574,14 @@ export class AgyRunMcpServer {
           !isCurrent()
         ) {
           return this.toolError(
-            'This Pact session inspection capability belongs to a cancelled or retired root turn.',
+            isParentRead
+              ? 'This Pact parent session read capability belongs to a cancelled or retired root turn.'
+              : 'This Pact session inspection capability belongs to a cancelled or retired root turn.',
           )
-        }
-        if (!result.ok) {
-          return {
-            content: [{ type: 'text', text: JSON.stringify(result) }],
-            isError: true,
-          }
         }
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
+          ...(result.ok ? {} : { isError: true }),
         }
       } finally {
         requestSignal?.removeEventListener('abort', onReqAbort)

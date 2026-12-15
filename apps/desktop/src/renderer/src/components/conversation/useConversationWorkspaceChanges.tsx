@@ -19,6 +19,24 @@ import {
 } from './conversation-view-helpers'
 import { WorkspaceChangesCard, type WorkspaceChangesList } from './WorkspaceChangesCard'
 
+type OpenWorkspaceChangesHandler = (
+  changeSetId: string,
+  path: string,
+  expectedGeneration?: number,
+  revision?: number,
+) => void
+
+export interface RenderWorkspaceChangesOverrides {
+  readonly allowRestore?: boolean | undefined
+  readonly onPrepareChanges?: (() => number) | undefined
+  readonly onOpenChanges?: OpenWorkspaceChangesHandler | undefined
+}
+
+export type RenderWorkspaceChangesFn = (
+  changeSet: WorkspaceChangeSet,
+  overrides?: RenderWorkspaceChangesOverrides,
+) => React.JSX.Element
+
 interface WorkspaceFileLoadSlot {
   changeSetId: string
   generation: number
@@ -27,13 +45,16 @@ interface WorkspaceFileLoadSlot {
   inFlightExpand: boolean
   inFlightOpen: boolean
   inFlightContextGeneration?: number | undefined
+  inFlightOpenHandler?: OpenWorkspaceChangesHandler | undefined
   timedOut: boolean
   timeout?: number | undefined
   waitingForConcurrency: boolean
   queued?: WorkspaceFileLoadIntent | undefined
+  queuedOpenHandler?: OpenWorkspaceChangesHandler | undefined
 }
 
 export interface UseConversationWorkspaceChangesOptions {
+  readonly enabled?: boolean | undefined
   readonly sessionId: string
   readonly isSideChat?: boolean | undefined
   readonly visible: boolean
@@ -65,9 +86,10 @@ export interface UseConversationWorkspaceChangesOptions {
  * revision-driven auto-refresh, and single-flight undo actions for WorkspaceChangesCard rows.
  */
 export function useConversationWorkspaceChanges(options: UseConversationWorkspaceChangesOptions): {
-  renderWorkspaceChanges: (changeSet: WorkspaceChangeSet) => React.JSX.Element
+  renderWorkspaceChanges: RenderWorkspaceChangesFn
 } {
   const {
+    enabled = true,
     sessionId,
     isSideChat = false,
     visible,
@@ -114,6 +136,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         open?: boolean,
         contextGeneration?: number,
         targetRevision?: number,
+        openHandler?: OpenWorkspaceChangesHandler,
       ) => Promise<void>)
     | undefined
   >(undefined)
@@ -181,7 +204,9 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       open = false,
       contextGeneration?: number,
       targetRevision?: number,
+      openHandler?: OpenWorkspaceChangesHandler,
     ): Promise<void> => {
+      const resolveOpenHandler = openHandler ?? onOpenWorkspaceChanges
       const existing = workspaceFilesMapRef.current.get(changeSetId)
       const revision = currentWorkspaceChangeSetRevision(changeSetId) ?? targetRevision ?? 0
       const current = (existing?.revision ?? 0) === revision ? existing : undefined
@@ -197,7 +222,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         ) {
           upsertWorkspaceFiles(changeSetId, { ...current, expanded: expand || current.expanded })
           if (open && current.files[0])
-            onOpenWorkspaceChanges(
+            resolveOpenHandler(
               changeSetId,
               current.files[0].path,
               contextGeneration,
@@ -215,6 +240,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           contextGeneration,
           targetRevision: revision,
         })
+        if (open) slot.queuedOpenHandler = openHandler
         if (slot.waitingForConcurrency && slot.queued.open) {
           promoteWorkspaceFileLoadWaiter(workspaceLoadOwnerIdRef.current, changeSetId)
         }
@@ -230,6 +256,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           inFlightExpand: expand,
           inFlightOpen: open,
           inFlightContextGeneration: contextGeneration,
+          inFlightOpenHandler: openHandler,
           timedOut: false,
           waitingForConcurrency: false,
         }
@@ -246,6 +273,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           contextGeneration,
           targetRevision: revision,
         })
+        if (open) waitingSlot.queuedOpenHandler = openHandler
         enqueueWorkspaceFileLoadWaiter({
           ownerId: workspaceLoadOwnerIdRef.current,
           changeSetId,
@@ -281,8 +309,10 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
               return
             }
             const intent = currentSlot.queued
+            const nextOpenHandler = currentSlot.queuedOpenHandler
             currentSlot.waitingForConcurrency = false
             currentSlot.queued = undefined
+            currentSlot.queuedOpenHandler = undefined
             workspaceFileLoadsRef.current.delete(changeSetId)
             if (intent) {
               void loadWorkspaceFilesRef.current?.(
@@ -291,6 +321,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
                 intent.open,
                 intent.contextGeneration,
                 intent.targetRevision,
+                nextOpenHandler,
               )
             }
           },
@@ -430,7 +461,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         if (open) {
           const first = files[0]
           if (first)
-            onOpenWorkspaceChanges(
+            resolveOpenHandler(
               changeSetId,
               first.path,
               contextGeneration,
@@ -467,12 +498,15 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       } finally {
         window.clearTimeout(localTimeout)
         let replayIntent: WorkspaceFileLoadIntent | undefined
+        let replayOpenHandler: OpenWorkspaceChangesHandler | undefined
         if (workspaceFileLoadsRef.current.get(changeSetId) === activeSlot) {
           if (activeSlot.timeout === localTimeout) activeSlot.timeout = undefined
           activeSlot.inFlight = false
           activeSlot.timedOut = false
           replayIntent = activeSlot.queued
+          replayOpenHandler = activeSlot.queuedOpenHandler ?? activeSlot.inFlightOpenHandler
           activeSlot.queued = undefined
+          activeSlot.queuedOpenHandler = undefined
           if (!activeSlot.waitingForConcurrency) {
             workspaceFileLoadsRef.current.delete(changeSetId)
           }
@@ -485,6 +519,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
             replayIntent.open,
             replayIntent.contextGeneration,
             replayIntent.targetRevision,
+            replayIntent.open ? replayOpenHandler : undefined,
           )
         }
       }
@@ -507,11 +542,16 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     ? latestChangesRun?.workspaceChanges?.id
     : undefined
   useEffect(() => {
-    if (visible && newestChangesId && defaultWorkspaceChangesIdRef.current !== newestChangesId) {
+    if (
+      enabled &&
+      visible &&
+      newestChangesId &&
+      defaultWorkspaceChangesIdRef.current !== newestChangesId
+    ) {
       defaultWorkspaceChangesIdRef.current = newestChangesId
       void loadWorkspaceFiles(newestChangesId)
     }
-  }, [visible, newestChangesId, loadWorkspaceFiles])
+  }, [enabled, visible, newestChangesId, loadWorkspaceFiles])
 
   // Refresh any cached workspace file lists whose changeSet revision advanced (e.g. recording -> settled).
   const workspaceChangesRevisionKey = useMemo(
@@ -523,6 +563,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     [snapshot?.runs],
   )
   useEffect(() => {
+    if (!enabled) return
     const runs = snapshotRef.current?.runs
     if (!workspaceChangesRevisionKey || !runs?.length) return
     const trackedIds = new Set<string>([
@@ -564,7 +605,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         void loadWorkspaceFiles(changeSetId, list.expanded)
       }
     }
-  }, [workspaceChangesRevisionKey, loadWorkspaceFiles])
+  }, [enabled, workspaceChangesRevisionKey, loadWorkspaceFiles])
 
   const undoWorkspaceChanges = useCallback(
     (changeSetId: string): void => {
@@ -667,6 +708,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
   const latestRunRefreshKey = latestChangesRun?.id ?? ''
   useEffect(() => {
     if (
+      !enabled ||
       !hasNewerHistory ||
       isSideChat ||
       !onRequestRestoreCheckpoint ||
@@ -726,7 +768,14 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     return () => {
       cancelled = true
     }
-  }, [hasNewerHistory, isSideChat, latestRunRefreshKey, onRequestRestoreCheckpoint, sessionId])
+  }, [
+    enabled,
+    hasNewerHistory,
+    isSideChat,
+    latestRunRefreshKey,
+    onRequestRestoreCheckpoint,
+    sessionId,
+  ])
 
   const sessionLatestCheckpoint =
     sessionLatestCheckpointState.sessionId === sessionId ? sessionLatestCheckpointState : undefined
@@ -742,8 +791,11 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
     [onRequestRestoreCheckpoint],
   )
 
-  const renderWorkspaceChanges = useCallback(
-    (changeSet: WorkspaceChangeSet): React.JSX.Element => {
+  const renderWorkspaceChanges = useCallback<RenderWorkspaceChangesFn>(
+    (
+      changeSet: WorkspaceChangeSet,
+      overrides?: RenderWorkspaceChangesOverrides,
+    ): React.JSX.Element => {
       const cached = workspaceFilesById.get(changeSet.id)
       const list =
         cached && (cached.revision ?? 0) === (changeSet.revision ?? 0) ? cached : undefined
@@ -767,6 +819,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         isLatestChangeCard = changeSet.id === latestChangesRunId
       }
       const showRestore = Boolean(
+        overrides?.allowRestore !== false &&
         !isSideChat &&
         onRequestRestoreCheckpoint &&
         changeSet.postCheckpointId &&
@@ -774,6 +827,8 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         changeSet.state !== 'recording' &&
         changeSet.undoUnavailableReason !== 'Inherited history is read-only.',
       )
+      const openHandler = overrides?.onOpenChanges ?? onOpenWorkspaceChanges
+      const prepareHandler = overrides?.onPrepareChanges ?? onPrepareWorkspaceChanges
       return (
         <WorkspaceChangesCard
           changeSet={changeSet}
@@ -786,9 +841,11 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           onUndo={undoWorkspaceChanges}
           onUndoFile={onUndoWorkspaceFile ? handleUndoWorkspaceFile : undefined}
           onRestore={showRestore ? handleRestoreCheckpoint : undefined}
-          onView={(id) => void loadWorkspaceFiles(id, false, true, onPrepareWorkspaceChanges())}
+          onView={(id) =>
+            void loadWorkspaceFiles(id, false, true, prepareHandler(), undefined, openHandler)
+          }
           onShowFiles={(id) => void loadWorkspaceFiles(id, true)}
-          onOpenFile={(id, path) => onOpenWorkspaceChanges(id, path, undefined, changeSet.revision)}
+          onOpenFile={(id, path) => openHandler(id, path, undefined, changeSet.revision)}
         />
       )
     },

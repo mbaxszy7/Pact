@@ -71,6 +71,8 @@ import {
   EMPTY_SKILLS,
   findLatestForkableMessageId,
   ignoreSkillChanges,
+  isDelegatedSpecialistMessage,
+  resolveActiveConversationRun,
   resolvePlanStatusLabel,
   resolvePlanStatusTone,
   resolveSessionRoleLabel,
@@ -95,6 +97,10 @@ import { ActiveReviewDock } from './ReviewFindingsCard'
 import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/WorkspaceImageEmbed'
 import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from './SessionFork'
 import { useSessionUsage } from './SessionUsageControl'
+import {
+  useSpecialistInspectorRegistration,
+  type SpecialistSelectionOptions,
+} from './SpecialistDetailPanel'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
 import { filterProjectTerminalsForMention } from './TerminalAttachments'
 import { hasDecisionAnswers, sameDecision } from './useConversation'
@@ -106,7 +112,10 @@ import {
 } from './useConversationPlanPreview'
 import { useConversationReviewRepair } from './useConversationReviewRepair'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
-import { useConversationWorkspaceChanges } from './useConversationWorkspaceChanges'
+import {
+  useConversationWorkspaceChanges,
+  type RenderWorkspaceChangesFn,
+} from './useConversationWorkspaceChanges'
 import { useSkillComposer } from './useSkillComposer'
 import {
   recordWorkspaceRecentFile,
@@ -124,6 +133,12 @@ function isRemoteSchemaMismatchError(
   return Boolean(isRemoteHost && readError && REMOTE_INVALID_RESPONSE_PATTERN.test(readError))
 }
 
+export interface SpecialistInteractionHandlers {
+  readonly createMessageComment?: ((selection: MessageTextSelection) => void) | undefined
+  readonly independentCheckRoleSlug?: string | undefined
+  readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
+}
+
 export interface ConversationViewProps {
   planPanelHost?: HTMLElement | null | undefined
   planPanelOpen?: boolean | undefined
@@ -134,6 +149,10 @@ export interface ConversationViewProps {
   showPlanHeaderButton?: boolean | undefined
   onRegisterShowCurrentPlan?: ((fn: (() => void) | undefined) => void) | undefined
   onRegisterCanAttachTerminal?: ((fn: (() => boolean) | undefined) => void) | undefined
+  onRegisterSpecialistInteractions?:
+    | ((handlers: SpecialistInteractionHandlers | undefined) => void)
+    | undefined
+  sharedRenderWorkspaceChanges?: RenderWorkspaceChangesFn | undefined
   onPlanAvailable?: ((sessionId: string, taskId?: string) => void) | undefined
   onOpenPlan?: (() => void) | undefined
   onClosePlan?: (() => void) | undefined
@@ -201,7 +220,9 @@ export interface ConversationViewProps {
   onStop: ConversationFlow['stop']
   onStopSpecialistRun?: ((runId: string) => Promise<boolean>) | undefined
   selectedSpecialistRunId?: string | undefined
-  onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  onSelectSpecialistRun?:
+    | ((runId: string, options?: SpecialistSelectionOptions) => void)
+    | undefined
   selectedLinkedActionId?: string | undefined
   onInspectLinkedWorktree?:
     | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
@@ -275,6 +296,8 @@ export function ConversationView({
   showPlanHeaderButton = true,
   onRegisterShowCurrentPlan,
   onRegisterCanAttachTerminal,
+  onRegisterSpecialistInteractions,
+  sharedRenderWorkspaceChanges,
   onPlanAvailable,
   onOpenPlan,
   onClosePlan,
@@ -613,29 +636,7 @@ export function ConversationView({
     sameDecision(history.decisionDraft?.reference, decisionReply.reference) &&
     hasDecisionAnswers(history.decisionDraft),
   )
-  const newestActiveSnapshotRun = [...(snapshot?.runs ?? [])]
-    .toReversed()
-    .find(
-      (run) =>
-        run.controlDisposition !== 'abandoned' &&
-        ['starting', 'running', 'recovering'].includes(run.status),
-    )
-  const effectiveActiveCandidate = newestActiveSnapshotRun ?? latestRun
-  const effectiveActiveRoleId = effectiveActiveCandidate?.roleId ?? LEAD_ROLE_ID
-  const activeRun =
-    effectiveActiveCandidate &&
-    effectiveActiveCandidate.controlDisposition !== 'abandoned' &&
-    ['starting', 'running', 'recovering'].includes(effectiveActiveCandidate.status) &&
-    (effectiveActiveCandidate.rolePersistence === 'ephemeral_cold' ||
-      !(snapshot?.nativeContexts ?? []).some(
-        (context) =>
-          context.agentId === effectiveActiveCandidate.agentId &&
-          (context.roleId ?? LEAD_ROLE_ID) === effectiveActiveRoleId &&
-          context.continuationState &&
-          !['responding', 'waiting_user'].includes(context.continuationState),
-      ))
-      ? effectiveActiveCandidate
-      : undefined
+  const activeRun = resolveActiveConversationRun(snapshot, latestRun)
 
   const sessionIssues = snapshot?.sessionIssues
   const visibleSessionIssues = sessionIssues
@@ -978,23 +979,26 @@ export function ConversationView({
     [session.id],
   )
 
-  const { renderWorkspaceChanges } = useConversationWorkspaceChanges({
-    sessionId: session.id,
-    isSideChat,
-    visible,
-    snapshot,
-    latestChangesRun: latestRun,
-    hasNewerHistory: Boolean(history.window?.hasNewer),
-    activeRun,
-    activeWorkspaceDiff,
-    activeWorkspaceFilePath,
-    onUndoWorkspaceChanges,
-    onUndoWorkspaceFile,
-    onRequestRestoreCheckpoint,
-    onPrepareWorkspaceChanges,
-    onOpenWorkspaceChanges,
-    onNotice,
-  })
+  const { renderWorkspaceChanges: internalRenderWorkspaceChanges } =
+    useConversationWorkspaceChanges({
+      enabled: !sharedRenderWorkspaceChanges,
+      sessionId: session.id,
+      isSideChat,
+      visible,
+      snapshot,
+      latestChangesRun: latestRun,
+      hasNewerHistory: Boolean(history.window?.hasNewer),
+      activeRun,
+      activeWorkspaceDiff,
+      activeWorkspaceFilePath,
+      onUndoWorkspaceChanges,
+      onUndoWorkspaceFile,
+      onRequestRestoreCheckpoint,
+      onPrepareWorkspaceChanges,
+      onOpenWorkspaceChanges,
+      onNotice,
+    })
+  const renderWorkspaceChanges = sharedRenderWorkspaceChanges ?? internalRenderWorkspaceChanges
 
   const workspaceRecoveryRequired = Boolean(
     !isSideChat &&
@@ -1538,6 +1542,54 @@ export function ConversationView({
     [independentCheckRoleSlug, startIndependentCheck],
   )
 
+  const canSpecialistComment = !(recoveryLocked || inputTakeover)
+  useSpecialistInspectorRegistration({
+    onRegister: onRegisterSpecialistInteractions,
+    canComment: canSpecialistComment,
+    independentCheckRoleSlug:
+      !isSideChat && canSpecialistComment ? independentCheckRoleSlug : undefined,
+    createMessageComment: handleCreateMessageComment,
+    onIndependentCheck: handleIndependentCheck,
+  })
+
+  const lastAutoOpenedSpecialistNavRef = useRef<ConversationMessageNavigation | undefined>(
+    undefined,
+  )
+  useEffect(() => {
+    if (
+      isSideChat ||
+      !onSelectSpecialistRun ||
+      !messageNavigation ||
+      dismissedNavigation === messageNavigation ||
+      messageNavigation.plan ||
+      snapshot?.session.id !== session.id ||
+      lastAutoOpenedSpecialistNavRef.current === messageNavigation
+    ) {
+      return
+    }
+    const targetMsg = snapshot.messages.find((m) => m.id === messageNavigation.messageId)
+    if (!targetMsg) return
+    const targetRun = targetMsg.runId ? runsById.get(targetMsg.runId) : undefined
+    if (!isDelegatedSpecialistMessage(targetMsg, targetRun)) return
+    const targetRunId = targetRun?.id ?? targetMsg.runId
+    if (!targetRunId) return
+    lastAutoOpenedSpecialistNavRef.current = messageNavigation
+    onSelectSpecialistRun(targetRunId, {
+      messageId: targetMsg.id,
+      navigation: messageNavigation,
+      onNavigationApplied: markNavigationApplied,
+    })
+  }, [
+    isSideChat,
+    onSelectSpecialistRun,
+    messageNavigation,
+    dismissedNavigation,
+    session.id,
+    snapshot,
+    runsById,
+    markNavigationApplied,
+  ])
+
   const pendingLeadHandoffRun = useMemo(() => {
     if (isSideChat || session.status === 'archived') return undefined
     const runs = snapshot?.runs ?? []
@@ -1794,6 +1846,7 @@ export function ConversationView({
                           row={row}
                           rows={rows}
                           suppressInlineActions={placement?.suppressInlineActions}
+                          suppressLeadHeader={placement?.suppressLeadHeader}
                           turnFooterMessage={placement?.footerMessage}
                           turnActionsVisible={turnActionsVisible}
                           session={session}

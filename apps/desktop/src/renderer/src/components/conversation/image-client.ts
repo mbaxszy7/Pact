@@ -9,7 +9,9 @@ import {
 
 import { unwrapRpcResult } from '../../rpc-result'
 
-const IMAGE_TIMEOUT_MS = 10_000
+const IMAGE_READ_TIMEOUT_MS = 10_000
+const IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS = 35_000
+const IMAGE_UPLOAD_TOTAL_CEILING_MS = 180_000
 const PREVIEW_APP_BYTES = 768 * 1024 * 1024
 const THUMBNAIL_CACHE_BYTES = 32 * 1024 * 1024
 const THUMBNAIL_CACHE_ITEMS = 128
@@ -92,27 +94,36 @@ export async function uploadConversationImage(
   clientImageId: string,
   file: File,
   signal: AbortSignal,
+  onProgress?: () => void,
 ): Promise<ConversationImage> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
     throw new Error('Use a PNG, JPEG, or WebP image.')
   if (file.size > IMAGE_ORIGINAL_WORK_BYTES)
     throw new Error('This image is too large to add. Choose a smaller image.')
   let imageId: string | undefined
+  // Reuse caller-owned progress timer when `onProgress` is provided (avoid duplicate per-chunk timers).
+  const activity = onProgress ? undefined : createInactivitySignal(signal)
+  const activeSignal = activity ? activity.signal : signal
+  const markProgress = (): void => {
+    activity?.touch()
+    onProgress?.()
+  }
   const write = (input: ImageWriteInput) =>
-    wait(window.pact.writeConversationImage(input), signal, (reply) => {
+    wait(window.pact.writeConversationImage(input), activeSignal, (reply) => {
       if (reply.ok) releaseDraftImage(sessionId, reply.value.imageId)
     }).then(unwrapRpcResult)
   try {
     const initial = await write({ type: 'begin', sessionId, clientImageId, name: file.name })
     imageId = initial.imageId
     if (initial.offset !== 0 || initial.ready) throw new Error('Couldn’t start adding this image.')
+    markProgress()
     let offset = 0
     while (offset < file.size) {
-      cancelled(signal)
+      cancelled(activeSignal)
       // File.slice holds a bounded view; arrayBuffer creates only this segment.
       const bytes = new Uint8Array(
         // oxlint-disable-next-line no-await-in-loop -- Every byte segment depends on the previous acknowledged offset.
-        await wait(file.slice(offset, offset + IMAGE_IO_BYTES).arrayBuffer(), signal),
+        await wait(file.slice(offset, offset + IMAGE_IO_BYTES).arrayBuffer(), activeSignal),
       )
       // oxlint-disable-next-line no-await-in-loop -- Segments share one cancelled/deadline owner.
       const state = await write({
@@ -125,9 +136,10 @@ export async function uploadConversationImage(
       offset += bytes.length
       if (state.imageId !== imageId || state.offset !== offset || state.ready)
         throw new Error('Couldn’t finish uploading this image.')
+      markProgress()
     }
     const sealed = await write({ type: 'seal', sessionId, imageId })
-    cancelled(signal)
+    cancelled(activeSignal)
     if (
       !sealed.ready ||
       !sealed.image ||
@@ -139,6 +151,8 @@ export async function uploadConversationImage(
   } catch (error) {
     if (imageId) releaseDraftImage(sessionId, imageId)
     throw error
+  } finally {
+    activity?.dispose()
   }
 }
 
@@ -204,12 +218,47 @@ async function readOriginal(
   return new Blob([bytes], { type: image.mediaType })
 }
 
-function deadlineSignal(signal: AbortSignal): { signal: AbortSignal; dispose(): void } {
+function createInactivitySignal(signal: AbortSignal): {
+  signal: AbortSignal
+  touch(): void
+  dispose(): void
+} {
   const owner = new AbortController()
   const abort = () => owner.abort()
   signal.addEventListener('abort', abort, { once: true })
   if (signal.aborted) owner.abort()
-  const timer = window.setTimeout(abort, IMAGE_TIMEOUT_MS)
+  let timer: number | undefined = window.setTimeout(abort, IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS)
+  const ceilingTimer = window.setTimeout(abort, IMAGE_UPLOAD_TOTAL_CEILING_MS)
+  return {
+    signal: owner.signal,
+    touch: () => {
+      if (owner.signal.aborted) return
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = window.setTimeout(abort, IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS)
+    },
+    dispose: () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+      window.clearTimeout(ceilingTimer)
+      signal.removeEventListener('abort', abort)
+    },
+  }
+}
+
+function deadlineSignal(
+  signal: AbortSignal,
+  timeoutMs: number,
+): {
+  signal: AbortSignal
+  dispose(): void
+} {
+  const owner = new AbortController()
+  const abort = () => owner.abort()
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) owner.abort()
+  const timer = window.setTimeout(abort, timeoutMs)
   return {
     signal: owner.signal,
     dispose: () => {
@@ -225,7 +274,7 @@ export async function loadOriginalImage(
   signal: AbortSignal,
 ): Promise<ImageResource> {
   const release = reservePreview(image)
-  const owner = deadlineSignal(signal)
+  const owner = deadlineSignal(signal, IMAGE_READ_TIMEOUT_MS)
   try {
     const blob = await readOriginal(sessionId, image, owner.signal)
     const url = URL.createObjectURL(blob)
@@ -310,7 +359,7 @@ export async function loadImageThumbnail(
   const key = `${sessionId}:${image.id}:${image.sha256}`
   const cached = acquireThumbnail(key)
   if (cached) return cached
-  const owner = deadlineSignal(signal)
+  const owner = deadlineSignal(signal, IMAGE_READ_TIMEOUT_MS)
   let releaseSlot: (() => void) | undefined
   try {
     releaseSlot = await thumbnailSlot(owner.signal)
@@ -349,7 +398,7 @@ export async function loadImageThumbnail(
       offset = part.nextOffset
       if (!part.hasMore) break
       part = unwrapRpcResult(
-        // oxlint-disable-next-line no-await-in-loop -- Thumbnail segments are ordered under one ten-second read owner.
+        // oxlint-disable-next-line no-await-in-loop -- Thumbnail segments are ordered under one bounded read owner.
         await wait(
           window.pact.readConversationImage({
             sessionId,

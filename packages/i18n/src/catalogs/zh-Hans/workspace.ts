@@ -443,6 +443,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
 
   // ProjectFilePanel, PlainFileViewer, ProjectCodeViewer, RecordedPatchViewer
   'file.back_to_side_chat': '返回侧边对话',
+  'file.back_to_specialist': '返回 {role}',
   'file.wrap.stop_aria': '显示行号并取消自动换行',
   'file.wrap.start_aria': '自动换行并隐藏行号',
   'file.wrap.stop_title': '显示行号（关闭自动换行）',

@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Sparkles, Square, X } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 
 import {
   stripSpecialistOutcomeTag,
@@ -7,27 +7,228 @@ import {
   type AgentRun,
   type ConversationMessage,
   type RoleDelegationSummary,
+  type WorkspaceChangeSet,
 } from '@pact/contracts'
+
+import type { ConversationViewProjection, ConversationWindow } from './conversation-window'
+import type { SpecialistInteractionHandlers } from './ConversationView'
+import type { MessageTextSelection } from './MessageSelectionSurface'
+import type { ConversationHistoryControls } from './useConversation'
+import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { AgentActivityList } from './AgentActivityList'
-import { agentName, speakerCrestClasses } from './conversation-view-helpers'
+import {
+  agentName,
+  canStopSpecialistIndividually,
+  formatElapsedDuration,
+  hasVisibleChanges,
+  speakerCrestClasses,
+} from './conversation-view-helpers'
+import { activitySegmentKey } from './conversation-window'
+import { LargeMessagePreview } from './LargeBodyPreview'
+import { focusProjectionRange } from './message-selection'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { outcomeBadgeMeta, ReadOnlyRepoChangedStrip } from './ParallelFanoutCard'
+import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
+
+export interface SpecialistSelectionOptions {
+  readonly messageId?: string | undefined
+  readonly navigation?: ConversationMessageNavigation | undefined
+  readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
+}
+
+export function formatSpecialistRoleLabel(run: AgentRun): string {
+  return run.roleSlug
+    ? `@${run.roleSlug}`
+    : run.roleDisplayName ||
+        (run.agentId === 'codex' ? 'Codex' : run.agentId === 'claude' ? 'Claude' : 'Antigravity')
+}
+
+export function deriveSpecialistSegmentOutcome(
+  run: AgentRun,
+  message?: ConversationMessage,
+): 'completed' | 'stopped' | 'interrupted' {
+  if (message?.segmentFrozen) return 'completed'
+  if (
+    run.status === 'interrupted' &&
+    (run.failureKind === 'user_stopped' || run.nativeOutcome === 'interrupted')
+  ) {
+    return 'stopped'
+  }
+  return run.status === 'failed' || run.status === 'interrupted' ? 'interrupted' : 'completed'
+}
+
+export function useSpecialistInspectorRegistration({
+  onRegister,
+  canComment,
+  independentCheckRoleSlug,
+  createMessageComment,
+  onIndependentCheck,
+}: {
+  readonly onRegister?: ((handlers: SpecialistInteractionHandlers | undefined) => void) | undefined
+  readonly canComment: boolean
+  readonly independentCheckRoleSlug?: string | undefined
+  readonly createMessageComment: (selection: MessageTextSelection) => void
+  readonly onIndependentCheck: (selection: MessageTextSelection) => void
+}): void {
+  const callbacksRef = useRef({ createMessageComment, onIndependentCheck })
+  useLayoutEffect(() => {
+    callbacksRef.current = { createMessageComment, onIndependentCheck }
+  })
+  const stableCreateComment = useCallback(
+    (selection: MessageTextSelection) => callbacksRef.current.createMessageComment(selection),
+    [],
+  )
+  const stableIndependentCheck = useCallback(
+    (selection: MessageTextSelection) => callbacksRef.current.onIndependentCheck(selection),
+    [],
+  )
+  useEffect(() => {
+    if (!onRegister) return undefined
+    onRegister({
+      createMessageComment: canComment ? stableCreateComment : undefined,
+      independentCheckRoleSlug,
+      onIndependentCheck: independentCheckRoleSlug ? stableIndependentCheck : undefined,
+    })
+    return () => onRegister(undefined)
+  }, [
+    onRegister,
+    canComment,
+    independentCheckRoleSlug,
+    stableCreateComment,
+    stableIndependentCheck,
+  ])
+}
 
 export interface SpecialistDetailPanelProps {
   readonly run: AgentRun
   readonly message?: ConversationMessage | undefined
+  readonly messageMeta?: ConversationWindow['messageMeta'][string] | undefined
+  readonly segmentOrdinal?: number | undefined
+  readonly segmentOutcome?: 'completed' | 'stopped' | 'interrupted' | undefined
+  readonly navigation?: ConversationMessageNavigation | undefined
+  readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
   readonly delegation?: RoleDelegationSummary | undefined
   readonly activities: readonly AgentActivity[]
   readonly activitiesLoading?: boolean | undefined
+  readonly activityError?: string | undefined
+  readonly activitiesTruncated?: boolean | undefined
+  readonly oversizedActivities?: ConversationWindow['activityMeta'] | undefined
+  readonly expandedActivityBody?: ConversationHistoryControls['expandedActivityBody'] | undefined
+  readonly onLoadMoreActivityBody?: ConversationHistoryControls['loadMoreActivityBody'] | undefined
+  readonly onRetryActivities?: (() => void) | undefined
   readonly disabled?: boolean | undefined
+  readonly renderWorkspaceChanges?:
+    | ((changeSet: WorkspaceChangeSet) => React.JSX.Element)
+    | undefined
   readonly onClose: () => void
   readonly onOpenProjectFile: (target: ProjectFileTarget) => void
+  readonly onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
+  readonly onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
+  readonly independentCheckRoleSlug?: string | undefined
+  readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
 }
 
 const ACTIVE_RUN_STATUSES = new Set<AgentRun['status']>(['starting', 'running', 'recovering'])
+
+export function SpecialistInspectorPane({
+  canLoadActivities,
+  run,
+  message,
+  segmentOrdinal,
+  incarnation,
+  conversation,
+  conversationHistory,
+  navigation,
+  onNavigationApplied,
+  disabled,
+  renderWorkspaceChanges,
+  onClose,
+  onOpenProjectFile,
+  onCreateComment,
+  onAskInSideChat,
+  independentCheckRoleSlug,
+  onIndependentCheck,
+  onStopSpecialist,
+}: {
+  readonly canLoadActivities: boolean
+  readonly run: AgentRun
+  readonly message?: ConversationMessage | undefined
+  readonly segmentOrdinal: number
+  readonly incarnation: string | undefined
+  readonly conversation?: ConversationViewProjection | undefined
+  readonly conversationHistory: ConversationHistoryControls
+  readonly navigation?: ConversationMessageNavigation | undefined
+  readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
+  readonly disabled?: boolean | undefined
+  readonly renderWorkspaceChanges?:
+    | ((changeSet: WorkspaceChangeSet) => React.JSX.Element)
+    | undefined
+  readonly onClose: () => void
+  readonly onOpenProjectFile: (target: ProjectFileTarget) => void
+  readonly onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
+  readonly onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
+  readonly independentCheckRoleSlug?: string | undefined
+  readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
+  readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
+}): React.JSX.Element {
+  const acquireActivities = useEffectEvent((targetRunId: string, targetSegment: number) => {
+    void conversationHistory.loadActivities(targetRunId, targetSegment, false)
+    return () => {
+      conversationHistory.setActivityReading?.(targetRunId, false, targetSegment)
+    }
+  })
+  useEffect(() => {
+    if (!canLoadActivities || !incarnation) return undefined
+    return acquireActivities(run.id, segmentOrdinal)
+  }, [canLoadActivities, run.id, segmentOrdinal, incarnation])
+
+  const segKey = activitySegmentKey(run.id, segmentOrdinal)
+  const messageMeta = message ? conversationHistory.window?.messageMeta[message.id] : undefined
+  const segmentMeta = conversationHistory.window?.activitySegments[segKey]
+  return (
+    <SpecialistDetailPanel
+      run={run}
+      message={message}
+      messageMeta={messageMeta}
+      segmentOrdinal={segmentOrdinal}
+      segmentOutcome={deriveSpecialistSegmentOutcome(run, message)}
+      navigation={navigation}
+      onNavigationApplied={onNavigationApplied}
+      delegation={conversation?.delegations?.find(
+        (candidate) =>
+          candidate.specialistRunId === run.id ||
+          (run.delegationId !== undefined && candidate.id === run.delegationId),
+      )}
+      activities={(conversation?.activities ?? []).filter(
+        (activity) =>
+          activity.runId === run.id && (activity.segmentOrdinal ?? 0) === segmentOrdinal,
+      )}
+      activitiesLoading={conversationHistory.loadingActivityKey === segKey}
+      activityError={
+        conversationHistory.activityError?.key === segKey
+          ? conversationHistory.activityError.message
+          : undefined
+      }
+      activitiesTruncated={Boolean(segmentMeta?.truncated)}
+      oversizedActivities={conversationHistory.oversizedActivities}
+      expandedActivityBody={conversationHistory.expandedActivityBody}
+      onLoadMoreActivityBody={conversationHistory.loadMoreActivityBody}
+      onRetryActivities={() => void conversationHistory.loadActivities(run.id, segmentOrdinal)}
+      disabled={disabled}
+      renderWorkspaceChanges={renderWorkspaceChanges}
+      onClose={onClose}
+      onOpenProjectFile={onOpenProjectFile}
+      onCreateComment={onCreateComment}
+      onAskInSideChat={!messageMeta?.oversized ? onAskInSideChat : undefined}
+      independentCheckRoleSlug={independentCheckRoleSlug}
+      onIndependentCheck={onIndependentCheck}
+      onStopSpecialist={onStopSpecialist}
+    />
+  )
+}
 
 /**
  * Right-pane inspector for one specialist run inside a parallel fan-out batch.
@@ -36,12 +237,28 @@ const ACTIVE_RUN_STATUSES = new Set<AgentRun['status']>(['starting', 'running', 
 export function SpecialistDetailPanel({
   run,
   message,
+  messageMeta,
+  segmentOrdinal = 0,
+  segmentOutcome = 'completed',
+  navigation,
+  onNavigationApplied,
   delegation,
   activities,
   activitiesLoading = false,
+  activityError,
+  activitiesTruncated = false,
+  oversizedActivities,
+  expandedActivityBody,
+  onLoadMoreActivityBody,
+  onRetryActivities,
   disabled = false,
+  renderWorkspaceChanges,
   onClose,
   onOpenProjectFile,
+  onCreateComment,
+  onAskInSideChat,
+  independentCheckRoleSlug,
+  onIndependentCheck,
   onStopSpecialist,
 }: SpecialistDetailPanelProps): React.JSX.Element {
   const { t } = useI18n()
@@ -56,6 +273,8 @@ export function SpecialistDetailPanel({
     | undefined
   >(undefined)
   const briefRequestSeqRef = useRef(0)
+  const findingsRef = useRef<HTMLDivElement>(null)
+  const lastAppliedNavRef = useRef<ConversationMessageNavigation | undefined>(undefined)
 
   const delegationId = delegation?.id
   const hasBrief = Boolean(delegation?.hasBrief && delegationId)
@@ -106,9 +325,66 @@ export function SpecialistDetailPanel({
   const isCleanBrief = run.contextMode === 'clean_brief'
   const rawContent = message?.content?.trim() ?? ''
   const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
+
+  useEffect(() => {
+    if (
+      !navigation ||
+      lastAppliedNavRef.current === navigation ||
+      message?.id !== navigation.messageId ||
+      (!content && !messageMeta?.oversized)
+    ) {
+      return undefined
+    }
+    const expectsRange = !messageMeta?.oversized && navigation.endOffset > navigation.startOffset
+    if (expectsRange && messageMeta?.bodyResync) {
+      return undefined
+    }
+    const findingsEl = findingsRef.current
+    if (!findingsEl) return undefined
+    const frame = requestAnimationFrame(() => {
+      const focused =
+        expectsRange &&
+        focusProjectionRange(findingsEl, navigation.startOffset, navigation.endOffset, {
+          scroll: true,
+        })
+      if (!focused) {
+        if (expectsRange) return
+        findingsEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+      lastAppliedNavRef.current = navigation
+      onNavigationApplied?.(navigation)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [
+    navigation,
+    message?.id,
+    messageMeta?.oversized,
+    messageMeta?.bodyResync,
+    content,
+    onNavigationApplied,
+  ])
   const completedOutcome =
     !active && run.status === 'completed' ? outcomeBadgeMeta(delegation?.outcomeKind, t) : undefined
   const activeBriefState = briefState?.delegationId === delegationId ? briefState : undefined
+  const workTokens = run.usage
+    ? (run.usage.inputTokens ?? 0) +
+      (run.usage.outputTokens ?? 0) +
+      (run.usage.cacheWriteTokens ?? 0)
+    : 0
+  const durationLabel =
+    run.usage?.durationMs !== undefined && run.usage.durationMs > 0
+      ? formatCompactDuration(run.usage.durationMs)
+      : formatElapsedDuration(run.createdAt, run.updatedAt, t)
+  const metadataParts = [
+    run.agentId,
+    run.model,
+    run.effort,
+    run.observedSpeed === 'fast' ? t('conversation.speed.fast') : undefined,
+    workTokens > 0
+      ? t('conversation.usage.total_tokens', { total: formatCompactTokens(workTokens) })
+      : undefined,
+    durationLabel,
+  ].filter((part): part is string => Boolean(part))
 
   const handleStop = (): void => {
     if (!onStopSpecialist || disabled || stopping) return
@@ -150,7 +426,7 @@ export function SpecialistDetailPanel({
               </span>
             ) : null}
           </div>
-          {isCleanBrief || run.model ? (
+          {isCleanBrief || metadataParts.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-tertiary">
               {isCleanBrief ? (
                 <span className="inline-flex items-center gap-1 rounded-pill border border-border bg-surface-muted/70 px-2 py-0.5 text-secondary">
@@ -158,8 +434,10 @@ export function SpecialistDetailPanel({
                   <span>{t('conversation.context_mode.clean_on')}</span>
                 </span>
               ) : null}
-              {run.model ? (
-                <span className="truncate font-mono text-[11px] text-tertiary">{run.model}</span>
+              {metadataParts.length > 0 ? (
+                <span className="truncate font-mono text-[11px] tabular-nums text-tertiary">
+                  {metadataParts.join(' · ')}
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -224,6 +502,12 @@ export function SpecialistDetailPanel({
           </div>
         ) : null}
 
+        {hasVisibleChanges(run) && run.workspaceChanges && renderWorkspaceChanges ? (
+          <div data-pact-specialist-changes={run.id}>
+            {renderWorkspaceChanges(run.workspaceChanges)}
+          </div>
+        ) : null}
+
         {delegation?.repoModifiedPaths?.length || (delegation?.repoModifiedCount ?? 0) > 0 ? (
           <div className="overflow-hidden rounded-control border border-status-warning/35">
             <ReadOnlyRepoChangedStrip
@@ -237,13 +521,33 @@ export function SpecialistDetailPanel({
           <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
             {t('conversation.specialist_pane.steps_heading')}
           </h3>
-          {activities.length > 0 ? (
+          {activities.length > 0 || activityError ? (
             <AgentActivityList
               activities={[...activities]}
+              summary={messageMeta?.workLogSummary}
+              segmentOrdinal={segmentOrdinal}
+              segmentOutcome={segmentOutcome}
               active={active}
               agentId={run.agentId}
               defaultExpanded
               preserveExpanded
+              loading={activitiesLoading}
+              error={activityError}
+              onRetry={onRetryActivities}
+              truncationNotice={
+                activitiesTruncated
+                  ? messageMeta?.workLogSummary &&
+                    messageMeta.workLogSummary.toolSteps >
+                      activities.filter((a) => a.kind === 'tool').length
+                    ? t('conversation.work_log.latest_50_of_total', {
+                        total: messageMeta.workLogSummary.toolSteps,
+                      })
+                    : t('conversation.work_log.latest_50')
+                  : undefined
+              }
+              oversizedActivities={oversizedActivities}
+              expandedBody={expandedActivityBody}
+              onLoadMoreBody={onLoadMoreActivityBody}
             />
           ) : (
             <p className="text-caption text-tertiary">
@@ -256,15 +560,22 @@ export function SpecialistDetailPanel({
           )}
         </div>
 
-        <div className="space-y-1.5">
+        <div ref={findingsRef} className="space-y-1.5">
           <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
             {t('conversation.specialist_pane.findings_heading')}
           </h3>
-          {content ? (
+          {messageMeta?.oversized ? (
+            <LargeMessagePreview preview={messageMeta.oversized.preview} />
+          ) : content ? (
             <MessageMarkdown
               content={content}
               streaming={message?.state === 'streaming'}
               onOpenProjectFile={onOpenProjectFile}
+              messageId={message?.id}
+              onCreateComment={message?.state === 'streaming' ? undefined : onCreateComment}
+              onAskInSideChat={message?.state === 'streaming' ? undefined : onAskInSideChat}
+              independentCheckRoleSlug={independentCheckRoleSlug}
+              onIndependentCheck={message?.state === 'streaming' ? undefined : onIndependentCheck}
             />
           ) : (
             <p className="text-caption text-tertiary">
@@ -274,7 +585,7 @@ export function SpecialistDetailPanel({
         </div>
       </div>
 
-      {active && onStopSpecialist ? (
+      {canStopSpecialistIndividually(run) && onStopSpecialist ? (
         <footer className="shrink-0 border-t border-border px-4 py-2.5">
           <button
             type="button"

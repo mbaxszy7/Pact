@@ -31,11 +31,13 @@ import {
   createSessionToolInputSchema,
   crossSessionTargetExceedsSourcePrivilege,
   defaultLeadPermissionMode,
+  isActiveRunEffectivelyReadOnly,
   listSessionsToolInputSchema,
   listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
+  readParentSessionToolInputSchema,
   readSessionToolInputSchema,
   readTerminalToolInputSchema,
   sanitizeDiagnosticFailureText,
@@ -51,6 +53,7 @@ import {
   type OriginCrossSession,
   type ProposeLeadSessionActionToolResult,
   type ReadPactLogsToolResult,
+  type ReadParentSessionToolResult,
   type ReadSessionToolResult,
   type ReadTerminalToolResult,
   type SendSessionMessageToolResult,
@@ -69,6 +72,7 @@ import type {
 import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
+import { createSideChatParentReadPort, isSessionEffectivelyReadOnly } from './collaboration-prompt'
 import { sliceTerminalTailUtf8, stripTerminalAnsiAndControl } from './conversation-types'
 
 const CREATE_WORKTREE_MCP_TIMEOUT_MS = 6_000
@@ -316,6 +320,15 @@ export class SessionControlToolBroker {
     return SessionControlToolBroker.isReadAuthorized(context) && context.roleId === LEAD_ROLE_ID
   }
 
+  static isSideChatParentReadAuthorized(context: SessionControlCallerContext): boolean {
+    if (!context.isSideChat) return false
+    if (context.contextMode === 'clean_brief') return false
+    if (context.delegationId) return false
+    if (context.subagentDepth !== 0) return false
+    if (context.hasReviewTool) return false
+    return true
+  }
+
   private resolveProjectName(projectId: string): string {
     return this.deps.projects?.find(projectId)?.name.slice(0, 200) ?? 'Project'
   }
@@ -515,8 +528,51 @@ export class SessionControlToolBroker {
   }
 
   createPortForRun(context: SessionControlCallerContext): RunSessionControlPort | undefined {
-    if (this.disposed || !SessionControlToolBroker.isReadAuthorized(context)) {
+    if (this.disposed) {
       return undefined
+    }
+    if (!SessionControlToolBroker.isReadAuthorized(context)) {
+      if (!SessionControlToolBroker.isSideChatParentReadAuthorized(context)) {
+        return undefined
+      }
+      return createSideChatParentReadPort(
+        async (
+          rawInput: unknown,
+          signal?: AbortSignal,
+        ): Promise<ReadParentSessionToolResult | SessionControlToolError> => {
+          if (this.disposed) {
+            return makeToolError('unavailable', 'Pact session control service is shutting down.')
+          }
+          if (
+            !SessionControlToolBroker.isSideChatParentReadAuthorized(context) ||
+            !context.isTurnActive() ||
+            context.runSignal?.aborted ||
+            signal?.aborted
+          ) {
+            return makeToolError(
+              'unauthorized_caller',
+              'This side-chat parent read capability is unavailable or belongs to a retired turn.',
+            )
+          }
+          const parsed = readParentSessionToolInputSchema.safeParse(rawInput ?? {})
+          if (!parsed.success) {
+            return makeToolError(
+              'invalid_arguments',
+              parsed.error.issues[0]?.message ?? 'Invalid read_parent_session arguments.',
+            )
+          }
+          try {
+            return (
+              this.deps.sessions.readParentForSideChat({
+                sideChatSessionId: context.sessionId,
+                ...parsed.data,
+              }) ?? makeToolError('not_found', 'Parent session is unavailable or archived.')
+            )
+          } catch {
+            return makeToolError('internal_error', 'Failed to read parent session updates.')
+          }
+        },
+      )
     }
 
     const isMainLead = SessionControlToolBroker.isMainLeadRoot(context)
@@ -1198,7 +1254,7 @@ export class SessionControlToolBroker {
           const sourcePermission: SessionPermissionMode =
             context.sourcePermissionMode ?? sourceSession.settings.lead.permissionMode ?? 'ask'
           const sourceReadOnly =
-            context.sourceReadOnly ?? sourceSession.settings.lead.capability === 'read_only'
+            context.sourceReadOnly ?? isSessionEffectivelyReadOnly(sourceSession)
 
           const resolveClampedSettings = (): {
             readonly clampedPermission: SessionPermissionMode
@@ -1261,6 +1317,12 @@ export class SessionControlToolBroker {
                 ...baseDefaults.lead,
                 ...(sourceReadOnly ? { capability: 'read_only' as const } : {}),
               },
+              roles: sourceReadOnly
+                ? baseDefaults.roles.map(({ writeScope: _ws, ...role }) => ({
+                    ...role,
+                    capability: 'read_only' as const,
+                  }))
+                : baseDefaults.roles,
               permissionMode: clampedPermission,
             }
             return { clampedPermission, clampedSettings }
@@ -1622,9 +1684,9 @@ export class SessionControlToolBroker {
               const sourcePermission: SessionPermissionMode =
                 context.sourcePermissionMode ?? sourceSession.settings.lead.permissionMode ?? 'ask'
               const sourceReadOnly =
-                context.sourceReadOnly ?? sourceSession.settings.lead.capability === 'read_only'
+                context.sourceReadOnly ?? isSessionEffectivelyReadOnly(sourceSession)
               const targetPermission = targetSession.settings.lead.permissionMode ?? 'ask'
-              const targetReadOnly = targetSession.settings.lead.capability === 'read_only'
+              const targetReadOnly = isSessionEffectivelyReadOnly(targetSession)
               const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
                 sourceMode: sourcePermission,
                 sourceReadOnly,
@@ -1657,7 +1719,13 @@ export class SessionControlToolBroker {
                     sourceMode: sourcePermission,
                     sourceReadOnly,
                     targetMode: activeTargetRun.permissionMode ?? targetPermission,
-                    targetReadOnly: activeTargetRun.turnWriteAccess === 'read_only',
+                    targetReadOnly: isActiveRunEffectivelyReadOnly({
+                      turnWriteAccess: activeTargetRun.turnWriteAccess,
+                      roleId: activeTargetRun.roleId,
+                      delegationId: activeTargetRun.delegationId,
+                      collaborationStage: activeTargetRun.collaboration?.stage,
+                      sessionReadOnly: targetReadOnly,
+                    }),
                   })
                 : pauseForPrivilege
               const runAcceptsLiveSteer = Boolean(
@@ -2272,8 +2340,16 @@ export class SessionControlToolBroker {
 
     const childPerm: SessionPermissionMode =
       run.permissionMode ?? childSession.settings.lead.permissionMode ?? 'ask'
+    const childSessionReadOnly = isSessionEffectivelyReadOnly(childSession)
     const childReadOnly =
-      run.turnWriteAccess === 'read_only' || childSession.settings.lead.capability === 'read_only'
+      childSessionReadOnly ||
+      isActiveRunEffectivelyReadOnly({
+        turnWriteAccess: run.turnWriteAccess,
+        roleId: run.roleId,
+        delegationId: run.delegationId,
+        collaborationStage: run.collaboration?.stage,
+        sessionReadOnly: childSessionReadOnly,
+      })
 
     const diffSummary =
       run.workspaceChanges &&
@@ -2329,7 +2405,7 @@ export class SessionControlToolBroker {
         if (!parentSession || parentSession.status === 'archived') continue
         const parentPerm: SessionPermissionMode =
           parentSession.settings.lead.permissionMode ?? 'ask'
-        const parentReadOnly = parentSession.settings.lead.capability === 'read_only'
+        const parentReadOnly = isSessionEffectivelyReadOnly(parentSession)
         const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
           sourceMode: childPerm,
           sourceReadOnly: childReadOnly,

@@ -23,6 +23,9 @@ import {
   type ListSessionsToolInput,
   type ListSessionsToolResult,
   type ReadPactLogsToolInput,
+  type ReadParentSessionMessageExcerpt,
+  type ReadParentSessionToolInput,
+  type ReadParentSessionToolResult,
   type ReadSessionMessageExcerpt,
   type ReadSessionPlanExcerpt,
   type ReadSessionToolInput,
@@ -45,7 +48,10 @@ import { liveProjects, liveRootSessions } from './live-predicates.js'
 import {
   agentRuns,
   collaborationTasks,
+  conversationBodyInputs,
   conversationBodyParts,
+  conversationCutoffRevisions,
+  conversationCutoffs,
   conversationMessages,
   projects,
   sessionControlActions,
@@ -333,22 +339,86 @@ function readLatestPlanExcerpt(
   return planExcerpt
 }
 
-/**
- * Reads bounded visible prose messages + optional latest official Plan excerpt for `read_session`.
- * Wraps the response with `SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE` and strictly omits
- * `permissionMode`.
- */
-export function querySessionControlRead(
-  database: PactDrizzleDatabase,
-  input: ReadSessionToolInput,
-): ReadSessionToolResult | undefined {
+interface RawVisibleSessionMessageRow {
+  readonly id: string
+  readonly sequence: number
+  readonly role: 'user' | 'assistant' | 'system'
+  readonly roleId: string | null
+  readonly roleSlug: string | null
+  readonly roleDisplayName: string | null
+  readonly state: 'complete' | 'streaming' | 'incomplete'
+  readonly content: string
+  readonly fullLength: number
+  readonly createdAt: string
+}
+
+function collectBudgetedSessionMessages<TEntry extends ReadSessionMessageExcerpt>(
+  newestSlice: readonly RawVisibleSessionMessageRow[],
+  baseEnvelopeBytes: number,
+  initialTruncated: boolean,
+  buildEntry: (
+    row: RawVisibleSessionMessageRow,
+    authorLabel: string,
+    content: string,
+    truncated: boolean,
+  ) => TEntry,
+): { readonly messages: TEntry[]; readonly truncated: boolean } {
+  let truncated = initialTruncated
+  let remainingBytes = Math.max(0, SESSION_CONTROL_READ_MAX_BYTES - baseEnvelopeBytes)
+  const selected: TEntry[] = []
+
+  for (const row of newestSlice) {
+    const authorLabel = formatMessageAuthorLabel(row)
+    const emptyShell = buildEntry(row, authorLabel, '', true)
+    const shellOverhead =
+      Buffer.byteLength(JSON.stringify(emptyShell), 'utf8') + (selected.length > 0 ? 1 : 0)
+    if (remainingBytes < shellOverhead + 16) {
+      truncated = true
+      break
+    }
+
+    // Reserve conservative JSON escaping headroom for message content.
+    const preClipped = row.fullLength > row.content.length
+    const rawBudget = Math.max(16, remainingBytes - shellOverhead)
+    let contentSlice = truncateUtf8Safely(row.content, rawBudget)
+    let entry = buildEntry(
+      row,
+      authorLabel,
+      contentSlice.text,
+      preClipped || contentSlice.truncated,
+    )
+    let encodedEntryBytes =
+      Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selected.length > 0 ? 1 : 0)
+    while (encodedEntryBytes > remainingBytes && contentSlice.text.length > 0) {
+      const nextBudget = Math.floor((Buffer.byteLength(contentSlice.text, 'utf8') * 3) / 4)
+      contentSlice = truncateUtf8Safely(row.content, nextBudget)
+      entry = buildEntry(row, authorLabel, contentSlice.text, true)
+      encodedEntryBytes =
+        Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selected.length > 0 ? 1 : 0)
+    }
+    if (encodedEntryBytes > remainingBytes) {
+      truncated = true
+      break
+    }
+    if (entry.truncated) truncated = true
+    selected.push(entry)
+    remainingBytes -= encodedEntryBytes
+  }
+
+  return {
+    messages: selected.toReversed(),
+    truncated,
+  }
+}
+
+function querySessionHeaderForControl(database: PactDrizzleDatabase, sessionId: string) {
   const activeRunExpr = sql<number>`EXISTS (
     SELECT 1 FROM agent_runs r
     WHERE r.session_id = ${sessions.id}
       AND r.status IN ('starting', 'running', 'recovering')
       AND r.control_disposition <> 'abandoned'
   )`
-  const header = database
+  return database
     .select({
       sessionId: sessions.id,
       projectId: sessions.projectId,
@@ -371,9 +441,20 @@ export function querySessionControlRead(
         eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
       ),
     )
-    .where(eq(sessions.id, input.sessionId))
+    .where(eq(sessions.id, sessionId))
     .get()
+}
 
+/**
+ * Reads bounded visible prose messages + optional latest official Plan excerpt for `read_session`.
+ * Wraps the response with `SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE` and strictly omits
+ * `permissionMode`.
+ */
+export function querySessionControlRead(
+  database: PactDrizzleDatabase,
+  input: ReadSessionToolInput,
+): ReadSessionToolResult | undefined {
+  const header = querySessionHeaderForControl(database, input.sessionId)
   if (!header) return undefined
 
   const limit = Math.min(
@@ -402,6 +483,7 @@ export function querySessionControlRead(
       roleId: conversationMessages.roleId,
       roleSlug: conversationMessages.roleSlug,
       roleDisplayName: conversationMessages.roleDisplayName,
+      state: conversationMessages.state,
       content: sql<string>`substr(${conversationMessages.content}, 1, ${SESSION_CONTROL_READ_MAX_BYTES})`,
       fullLength: sql<number>`length(${conversationMessages.content})`,
       createdAt: conversationMessages.createdAt,
@@ -417,12 +499,8 @@ export function querySessionControlRead(
     .limit(limit + 1)
     .all()
 
-  let truncated = rawMessages.length > limit
-  // Take up to `limit` newest messages, preserving newest ones if byte cap trims older ones.
-  const newestSlice = rawMessages.slice(0, limit)
   const latestPlan =
     input.includePlan === false ? null : readLatestPlanExcerpt(database, input.sessionId)
-  if (latestPlan?.truncated) truncated = true
 
   const sessionMeta: ReadSessionToolResult['session'] = {
     sessionId: header.sessionId,
@@ -452,12 +530,239 @@ export function querySessionControlRead(
     'utf8',
   )
 
-  let remainingBytes = Math.max(0, SESSION_CONTROL_READ_MAX_BYTES - baseEnvelopeBytes)
-  const selectedNewestFirst: ReadSessionMessageExcerpt[] = []
+  const collected = collectBudgetedSessionMessages<ReadSessionMessageExcerpt>(
+    rawMessages.slice(0, limit),
+    baseEnvelopeBytes,
+    rawMessages.length > limit || Boolean(latestPlan?.truncated),
+    (row, authorLabel, content, truncated) => ({
+      messageId: row.id,
+      sequence: row.sequence,
+      role: row.role,
+      authorLabel,
+      content,
+      createdAt: row.createdAt,
+      truncated,
+    }),
+  )
 
-  for (const row of newestSlice) {
+  return {
+    ok: true,
+    untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE,
+    session: sessionMeta,
+    latestPlan,
+    messages: collected.messages,
+    totalVisibleMessages,
+    truncated: collected.truncated,
+  }
+}
+
+/**
+ * Reads bounded incremental visible messages (and optional latest official Plan) from a side chat's
+ * bound `parentSessionId`, defaulting `effectiveAfterSequence` to the side chat's `anchorCutoff`.
+ * Never advances cursors past active `streaming` messages and strictly omits `permissionMode`.
+ */
+export function queryParentSessionIncrementalRead(
+  database: PactDrizzleDatabase,
+  input: ReadParentSessionToolInput & { readonly sideChatSessionId: string },
+): ReadParentSessionToolResult | undefined {
+  const sideChat = database
+    .select({
+      id: sessions.id,
+      parentSessionId: sessions.parentSessionId,
+      anchorCutoffId: sessions.anchorCutoffId,
+      archivedAt: sessions.archivedAt,
+    })
+    .from(sessions)
+    .where(eq(sessions.id, input.sideChatSessionId))
+    .get()
+  if (!sideChat || sideChat.archivedAt || !sideChat.parentSessionId) {
+    return undefined
+  }
+
+  const header = querySessionHeaderForControl(database, sideChat.parentSessionId)
+  if (!header || header.archivedAt) {
+    return undefined
+  }
+
+  const anchorCutoff = sideChat.anchorCutoffId
+    ? database
+        .select({
+          maxMessageSequence: conversationCutoffs.maxMessageSequence,
+          sessionMutationSeq: conversationCutoffs.sessionMutationSeq,
+          streamingMessageId: conversationCutoffs.streamingMessageId,
+        })
+        .from(conversationCutoffs)
+        .where(
+          and(
+            eq(conversationCutoffs.id, sideChat.anchorCutoffId),
+            eq(conversationCutoffs.sourceSessionId, sideChat.parentSessionId),
+          ),
+        )
+        .get()
+    : undefined
+  const anchorMaxSequence = anchorCutoff?.maxMessageSequence ?? -1
+  const effectiveAfterSequence = input.afterSequence ?? anchorMaxSequence
+  const limit = Math.min(
+    input.limit ?? SESSION_CONTROL_READ_MAX_MESSAGES,
+    SESSION_CONTROL_READ_MAX_MESSAGES,
+  )
+
+  const visibleFilter = and(
+    eq(conversationMessages.sessionId, header.sessionId),
+    eq(conversationMessages.isVisible, true),
+  )
+  const nonEmptyVisibleFilter = and(
+    visibleFilter,
+    sql`NOT (${conversationMessages.state} = 'streaming' AND trim(${conversationMessages.content}) = '')`,
+  )
+  const latestRow = database
+    .select({ latest: sql<number>`coalesce(max(${conversationMessages.sequence}), -1)` })
+    .from(conversationMessages)
+    .where(nonEmptyVisibleFilter)
+    .get()
+  const latestVisibleSequence = latestRow?.latest ?? -1
+
+  // Cover messages that were still streaming, sealing as background reports, or updated in place
+  // at/after cutoff (including multiple parallel streaming roles), and allow pagination across
+  // anchor-completion candidates whenever afterSequence < anchorMaxSequence without re-reading
+  // already-frozen history.
+  const anchorCompletionPredicate = anchorCutoff
+    ? and(
+        sql`${conversationMessages.sequence} <= ${anchorMaxSequence}`,
+        ...(input.afterSequence !== undefined
+          ? [gt(conversationMessages.sequence, input.afterSequence)]
+          : []),
+        or(
+          eq(conversationMessages.state, 'streaming'),
+          ...(anchorCutoff.streamingMessageId
+            ? [eq(conversationMessages.id, anchorCutoff.streamingMessageId)]
+            : []),
+          sql`EXISTS (
+            SELECT 1 FROM ${conversationCutoffRevisions} r
+            WHERE r.source_session_id = ${header.sessionId}
+              AND r.preserved_message_id = "conversation_messages"."id"
+              AND r.valid_up_to_mutation_seq >= ${anchorCutoff.sessionMutationSeq}
+              AND r.state <> 'complete'
+          )`,
+          sql`(${conversationMessages.state} = 'incomplete' AND ${conversationMessages.runId} IS NULL AND EXISTS (
+            SELECT 1 FROM ${conversationBodyInputs} bi
+            WHERE bi.id = "conversation_messages"."id"
+              AND bi.session_id = "conversation_messages"."session_id"
+              AND bi.purpose = 'answer'
+              AND bi.committed_message_id IS NULL
+          ))`,
+        ),
+      )
+    : undefined
+
+  const sequenceCursorFilter =
+    anchorCompletionPredicate &&
+    (input.afterSequence === undefined || input.afterSequence < anchorMaxSequence)
+      ? or(gt(conversationMessages.sequence, anchorMaxSequence), anchorCompletionPredicate)
+      : gt(conversationMessages.sequence, effectiveAfterSequence)
+
+  const countRow = database
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(conversationMessages)
+    .where(and(nonEmptyVisibleFilter, sequenceCursorFilter))
+    .get()
+  const newMessageCount = countRow?.count ?? 0
+
+  // Scan visible rows including empty streaming placeholders so empty in-flight rows still anchor
+  // the unsettled cursor boundary without emitting blank messages. Outer columns inside correlated
+  // EXISTS subqueries stay explicitly table-qualified so Drizzle's single-table SELECT dialect
+  // never strips the prefix against inner columns of the same name.
+  const rawMessages = database
+    .select({
+      id: conversationMessages.id,
+      sequence: conversationMessages.sequence,
+      role: conversationMessages.role,
+      roleId: conversationMessages.roleId,
+      roleSlug: conversationMessages.roleSlug,
+      roleDisplayName: conversationMessages.roleDisplayName,
+      state: conversationMessages.state,
+      content: sql<string>`substr(${conversationMessages.content}, 1, ${SESSION_CONTROL_READ_MAX_BYTES})`,
+      fullLength: sql<number>`length(${conversationMessages.content})`,
+      createdAt: conversationMessages.createdAt,
+      isUnsettled: sql<number>`CASE
+        WHEN ${conversationMessages.state} = 'streaming' THEN 1
+        WHEN ${conversationMessages.state} = 'incomplete' AND ${conversationMessages.runId} IS NOT NULL THEN EXISTS (
+          SELECT 1 FROM ${agentRuns} r
+          WHERE r.id = "conversation_messages"."run_id"
+            AND r.status IN ('starting', 'running', 'recovering')
+            AND r.control_disposition <> 'abandoned'
+        )
+        WHEN ${conversationMessages.state} = 'incomplete' AND ${conversationMessages.runId} IS NULL THEN EXISTS (
+          SELECT 1 FROM ${conversationBodyInputs} bi
+          WHERE bi.id = "conversation_messages"."id"
+            AND bi.session_id = "conversation_messages"."session_id"
+            AND bi.purpose = 'answer'
+            AND bi.committed_message_id IS NULL
+        )
+        ELSE 0
+      END`,
+      isEmptyStreaming: sql<number>`CASE
+        WHEN ${conversationMessages.state} = 'streaming' AND trim(${conversationMessages.content}) = '' THEN 1
+        ELSE 0
+      END`,
+    })
+    .from(conversationMessages)
+    .where(and(visibleFilter, sequenceCursorFilter))
+    .orderBy(asc(conversationMessages.sequence))
+    .limit(limit + 8)
+    .all()
+
+  const latestPlan =
+    input.includePlan === false ? null : readLatestPlanExcerpt(database, header.sessionId)
+
+  const sessionMeta: ReadParentSessionToolResult['session'] = {
+    sessionId: header.sessionId,
+    projectId: header.projectId,
+    projectName: header.projectName.slice(0, 200),
+    title: header.title.slice(0, 240),
+    status: header.status,
+    leadAgentId: header.leadAgentId,
+    hasActiveRun: Boolean(header.hasActiveRun),
+    createdAt: header.createdAt,
+    updatedAt: header.updatedAt,
+    archivedAt: null,
+  }
+
+  // Reserve 24 bytes of integer width headroom so final `nextAfterSequence` never pushes past 64 KiB.
+  const baseEnvelopeBytes =
+    Buffer.byteLength(
+      JSON.stringify({
+        ok: true,
+        untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE,
+        session: sessionMeta,
+        anchorMaxSequence,
+        effectiveAfterSequence,
+        latestVisibleSequence,
+        nextAfterSequence: effectiveAfterSequence,
+        newMessageCount,
+        latestPlan,
+        messages: [],
+        truncated: false,
+      }),
+      'utf8',
+    ) + 24
+
+  let truncated = Boolean(latestPlan?.truncated)
+  let remainingBytes = Math.max(0, SESSION_CONTROL_READ_MAX_BYTES - baseEnvelopeBytes)
+  const messages: ReadParentSessionMessageExcerpt[] = []
+  let scannedCount = 0
+
+  for (const row of rawMessages) {
+    if (row.isEmptyStreaming !== 0) {
+      scannedCount += 1
+      continue
+    }
+    if (messages.length >= limit) {
+      truncated = true
+      break
+    }
     const authorLabel = formatMessageAuthorLabel(row)
-    const emptyShell: ReadSessionMessageExcerpt = {
+    const emptyShell: ReadParentSessionMessageExcerpt = {
       messageId: row.id,
       sequence: row.sequence,
       role: row.role,
@@ -465,20 +770,26 @@ export function querySessionControlRead(
       content: '',
       createdAt: row.createdAt,
       truncated: true,
+      state: row.state,
     }
     const shellOverhead =
-      Buffer.byteLength(JSON.stringify(emptyShell), 'utf8') +
-      (selectedNewestFirst.length > 0 ? 1 : 0)
+      Buffer.byteLength(JSON.stringify(emptyShell), 'utf8') + (messages.length > 0 ? 1 : 0)
     if (remainingBytes < shellOverhead + 16) {
       truncated = true
       break
     }
-
-    // Reserve conservative JSON escaping headroom for message content.
     const preClipped = row.fullLength > row.content.length
     const rawBudget = Math.max(16, remainingBytes - shellOverhead)
     let contentSlice = truncateUtf8Safely(row.content, rawBudget)
-    let entry: ReadSessionMessageExcerpt = {
+    // Defer a second+ message intact to the next page when it would only be clipped due to
+    // remaining page budget rather than exceeding a single-page excerpt cap.
+    if (messages.length > 0 && contentSlice.truncated && !preClipped) {
+      truncated = true
+      break
+    }
+    const entry: {
+      -readonly [K in keyof ReadParentSessionMessageExcerpt]: ReadParentSessionMessageExcerpt[K]
+    } = {
       messageId: row.id,
       sequence: row.sequence,
       role: row.role,
@@ -486,33 +797,68 @@ export function querySessionControlRead(
       content: contentSlice.text,
       createdAt: row.createdAt,
       truncated: preClipped || contentSlice.truncated,
+      state: row.state,
     }
     let encodedEntryBytes =
-      Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selectedNewestFirst.length > 0 ? 1 : 0)
+      Buffer.byteLength(JSON.stringify(entry), 'utf8') + (messages.length > 0 ? 1 : 0)
+    if (messages.length > 0 && encodedEntryBytes > remainingBytes && !preClipped) {
+      truncated = true
+      break
+    }
     while (encodedEntryBytes > remainingBytes && contentSlice.text.length > 0) {
       const nextBudget = Math.floor((Buffer.byteLength(contentSlice.text, 'utf8') * 3) / 4)
       contentSlice = truncateUtf8Safely(row.content, nextBudget)
       entry.content = contentSlice.text
       entry.truncated = true
       encodedEntryBytes =
-        Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selectedNewestFirst.length > 0 ? 1 : 0)
+        Buffer.byteLength(JSON.stringify(entry), 'utf8') + (messages.length > 0 ? 1 : 0)
     }
     if (encodedEntryBytes > remainingBytes) {
       truncated = true
       break
     }
     if (entry.truncated) truncated = true
-    selectedNewestFirst.push(entry)
+    messages.push(entry)
     remainingBytes -= encodedEntryBytes
+    scannedCount += 1
+  }
+
+  // Advance cursor strictly across the contiguous settled prefix of scanned rows using each row's
+  // own run / background-report sealing lifecycle (never session-wide hasActiveRun), and cap
+  // strictly before any undelivered candidate deferred by limit or byte budget.
+  let nextAfterSequence = effectiveAfterSequence
+  let hitUnsettled = false
+  for (let index = 0; index < scannedCount; index += 1) {
+    const row = rawMessages[index]!
+    if (row.isUnsettled !== 0) {
+      hitUnsettled = true
+      if (row.sequence <= nextAfterSequence) {
+        nextAfterSequence = Math.max(-1, row.sequence - 1)
+      }
+      break
+    }
+    if (row.sequence > nextAfterSequence) {
+      nextAfterSequence = row.sequence
+    }
+  }
+  if (!hitUnsettled && scannedCount < rawMessages.length) {
+    const firstDeferred = rawMessages[scannedCount]!
+    if (firstDeferred.sequence <= nextAfterSequence) {
+      nextAfterSequence = Math.max(-1, firstDeferred.sequence - 1)
+    }
   }
 
   return {
     ok: true,
     untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_EXCERPT_NOTICE,
     session: sessionMeta,
+    anchorMaxSequence,
+    effectiveAfterSequence,
+    latestVisibleSequence,
+    nextAfterSequence,
+    newMessageCount,
     latestPlan,
-    messages: selectedNewestFirst.toReversed(),
-    totalVisibleMessages,
+    messages,
     truncated,
   }
 }

@@ -1513,3 +1513,221 @@ it('clears inspected specialist on session switch and search jump, and isolates 
     view.container.querySelector('[data-inspector-pane="file"] [data-pact-panel-recovery]'),
   ).toBeNull()
 })
+
+it('renders Undo-only WorkspaceChangesCard in SpecialistDetailPanel, navigates to WorkspaceChangesPanel with Back to @role, and clears return origin on tab switch', async () => {
+  const props = fixture()
+  const sessionA = props.sessions[0]!
+  const timestamp = '2026-12-15T06:00:00.000Z'
+  const incarnation = crypto.randomUUID()
+  const specialistRunId = crypto.randomUUID()
+  const changeSetId = crypto.randomUUID()
+  const onOpenWorkspaceChanges = vi.fn<Props['onOpenWorkspaceChanges']>()
+
+  const specialistChangeSet = {
+    id: changeSetId,
+    sessionId: sessionA.id,
+    projectId: sessionA.projectId,
+    runId: specialistRunId,
+    agentId: 'claude' as const,
+    state: 'ready' as const,
+    fileCount: 2,
+    undoableFileCount: 2,
+    additions: 12,
+    deletions: 3,
+    revision: 1,
+    undoUnavailableReason: null,
+    createdAt: timestamp,
+    finalizedAt: timestamp,
+  }
+  const specialistFiles = [
+    {
+      path: 'src/app.ts',
+      kind: 'modified' as const,
+      additions: 10,
+      deletions: 2,
+      state: 'ready' as const,
+    },
+    {
+      path: 'src/util.ts',
+      kind: 'added' as const,
+      additions: 2,
+      deletions: 1,
+      state: 'ready' as const,
+    },
+  ]
+  const previousPact: unknown = Reflect.get(window, 'pact')
+  Reflect.set(window, 'pact', {
+    ...(previousPact && typeof previousPact === 'object' ? previousPact : {}),
+    readWorkspaceChanges: vi.fn<() => Promise<unknown>>().mockResolvedValue({
+      ok: true,
+      value: {
+        changeSet: specialistChangeSet,
+        files: specialistFiles,
+        nextPath: null,
+      },
+    }),
+    readWorkspaceChangeFile: vi.fn<() => Promise<unknown>>().mockResolvedValue({
+      ok: true,
+      value: {
+        changeSetId,
+        path: 'src/app.ts',
+        side: 'after',
+        state: 'ready',
+        text: 'export const ok = true\n',
+        truncated: false,
+      },
+    }),
+    listSessionCheckpoints: vi.fn<() => Promise<unknown>>().mockResolvedValue({
+      ok: true,
+      value: { checkpoints: [] },
+    }),
+  })
+
+  try {
+    const specialistRun: AgentRun = {
+      id: specialistRunId,
+      sessionId: sessionA.id,
+      userMessageId: crypto.randomUUID(),
+      agentId: 'claude',
+      status: 'completed',
+      dispatchPhase: 'ended',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      roleSlug: 'coder',
+      roleDisplayName: 'Coder',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      workspaceChanges: specialistChangeSet,
+    }
+
+    const conversation = {
+      sessionId: sessionA.id,
+      session: {
+        id: sessionA.id,
+        title: sessionA.title,
+        titleSource: 'local' as const,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        updatedAt: timestamp,
+      },
+      observation: { incarnation, sequence: 1 },
+      commentsRevision: 0,
+      messages: [
+        {
+          id: crypto.randomUUID(),
+          sessionId: sessionA.id,
+          runId: specialistRunId,
+          role: 'assistant' as const,
+          agentId: 'claude' as const,
+          content: 'Applied edits to src/app.ts and src/util.ts.',
+          contentRevision: 1,
+          state: 'complete' as const,
+          sequence: 2,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      ],
+      draftComments: [],
+      nativeContexts: [],
+      activities: [],
+      runs: [specialistRun],
+    }
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const renderWith = (overrides: Partial<Props> = {}) => (
+      <QueryClientProvider client={client}>
+        <WorkspaceFixture
+          {...props}
+          conversation={conversation}
+          onOpenWorkspaceChanges={onOpenWorkspaceChanges}
+          {...overrides}
+        />
+      </QueryClientProvider>
+    )
+
+    const view = render(renderWith())
+    await waitFor(() => expect(conversationHookCapture.onSelectSpecialistRun).toBeDefined())
+
+    // 1. Open @coder SpecialistDetailPanel -> WorkspaceChangesCard is Undo-only (no Restore button).
+    act(() => {
+      conversationHookCapture.onSelectSpecialistRun?.(specialistRunId)
+    })
+    const specialistPanel = await waitFor(() => {
+      const el = view.container.querySelector<HTMLElement>(
+        `[data-pact-specialist-panel="${specialistRunId}"]`,
+      )
+      expect(el).not.toBeNull()
+      return el!
+    })
+    expect(specialistPanel.textContent).toContain('Undo')
+    expect(specialistPanel.textContent).not.toContain('Restore')
+
+    // 2. Click "View changes" -> loads change-set files, fires onOpenWorkspaceChanges, and shows "Back to @coder" in WorkspaceChangesPanel.
+    const viewChangesBtn = Array.from(specialistPanel.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('View changes'),
+    )!
+    expect(viewChangesBtn).toBeTruthy()
+    fireEvent.click(viewChangesBtn)
+    await waitFor(() =>
+      expect(onOpenWorkspaceChanges).toHaveBeenCalledWith(changeSetId, 'src/app.ts', 1, 1),
+    )
+
+    view.rerender(
+      renderWith({
+        workspaceChangesPanel: {
+          sessionId: sessionA.id,
+          changeSetId,
+          path: 'src/app.ts',
+          revision: 1,
+        },
+        changesNavigationToken: 1,
+      }),
+    )
+    const backToCoderBtn = await screen.findByRole('button', { name: /Back to @coder/iu })
+    expect(backToCoderBtn).toBeTruthy()
+
+    // 3. Clicking "Back to @coder" returns directly to SpecialistDetailPanel.
+    fireEvent.click(backToCoderBtn)
+    await waitFor(() =>
+      expect(
+        view.container.querySelector(`[data-pact-specialist-panel="${specialistRunId}"]`),
+      ).not.toBeNull(),
+    )
+
+    // 4. Switching away to Side Chats clears stale specialist return origin when reopening changes.
+    view.rerender(
+      renderWith({
+        workspaceChangesPanel: {
+          sessionId: sessionA.id,
+          changeSetId,
+          path: 'src/app.ts',
+          revision: 1,
+        },
+        changesNavigationToken: 2,
+        sideChatsOpen: true,
+        sideChatNavigationToken: 1,
+        sideChatsPanel: <div data-testid="sidechats-reset-pane">Side Chats</div>,
+      }),
+    )
+    await screen.findByTestId('sidechats-reset-pane')
+    view.rerender(
+      renderWith({
+        workspaceChangesPanel: {
+          sessionId: sessionA.id,
+          changeSetId,
+          path: 'src/app.ts',
+          revision: 1,
+        },
+        changesNavigationToken: 3,
+      }),
+    )
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Back to @coder/iu })).toBeNull(),
+    )
+  } finally {
+    Reflect.set(window, 'pact', previousPact)
+  }
+})

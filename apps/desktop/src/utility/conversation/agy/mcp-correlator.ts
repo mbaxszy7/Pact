@@ -43,6 +43,7 @@ const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
   'read_collaboration_source',
   'list_sessions',
   'read_session',
+  'read_parent_session',
   'read_pact_logs',
   'list_terminals',
   'read_terminal',

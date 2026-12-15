@@ -943,13 +943,13 @@ export function beginDelegatedSpecialistRun(
       )
       const needsGitReapproval =
         delegation.capability === 'write' &&
-        input.authorization.isGitRepo === false &&
+        requiredApprovalKind === 'write_non_git' &&
         delegation.approvalKind !== 'write_non_git'
       const needsLimitReapproval =
         (requiredApprovalKind === 'limit_write' || requiredApprovalKind === 'limit_read_only') &&
         delegation.approvalKind !== requiredApprovalKind
       if (needsGitReapproval || needsLimitReapproval) {
-        const nextApprovalKind = needsGitReapproval ? 'write_non_git' : requiredApprovalKind!
+        const nextApprovalKind = needsGitReapproval ? 'write_non_git' : requiredApprovalKind
         const reverted = transaction
           .update(roleDelegations)
           .set({

@@ -24,6 +24,7 @@ import {
   crossSessionTargetExceedsSourcePrivilege,
   activeQueuedStopTarget,
   canAutoDispatchWhenQueueDisabled,
+  hasAnyWritableParticipant,
   hasValidDispatchAfterStop,
   resolveActiveRoles,
   resolveAdvisorRole,
@@ -824,7 +825,9 @@ export class CollaborationAndHandoffCoordinator {
           sourceMode: input.metadata.originCrossSession.sourcePermissionMode,
           sourceReadOnly: input.metadata.originCrossSession.sourceReadOnly === true,
           targetMode: session.settings.lead.permissionMode ?? 'ask',
-          targetReadOnly: session.settings.lead.capability === 'read_only',
+          targetReadOnly: !hasAnyWritableParticipant(session.settings, {
+            isSideChat: Boolean(session.parentSessionId),
+          }),
         })
       ) {
         this.core.publish(

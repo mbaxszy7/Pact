@@ -34,6 +34,7 @@ import {
   collaborationInputProcessing,
   collaborationTaskSchema,
   deriveRolePersistence,
+  isActiveRunEffectivelyReadOnly,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   pactCommandRouteAllowed,
@@ -59,6 +60,7 @@ import type {
 import type { CollectedHandoff } from '../cross-agent-context-broker'
 
 import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
+import { isSessionEffectivelyReadOnly } from '../collaboration-prompt'
 import {
   BACKGROUND_INPUT_REASON,
   classifyWaitAnchorRun,
@@ -875,17 +877,26 @@ export class SendAndSteerCoordinator {
           const targetSession = this.core.sessions.find(sessionId)
           const sourceMode = queued.metadata.originCrossSession.sourcePermissionMode
           const sourceReadOnly = queued.metadata.originCrossSession.sourceReadOnly === true
+          const targetSessionReadOnly = targetSession
+            ? isSessionEffectivelyReadOnly(targetSession)
+            : false
           const targetSettingsExceeds = crossSessionTargetExceedsSourcePrivilege({
             sourceMode,
             sourceReadOnly,
             targetMode: targetSession?.settings.lead.permissionMode ?? 'ask',
-            targetReadOnly: targetSession?.settings.lead.capability === 'read_only',
+            targetReadOnly: targetSessionReadOnly,
           })
           const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
             sourceMode,
             sourceReadOnly,
             targetMode: run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
-            targetReadOnly: run.turnWriteAccess === 'read_only',
+            targetReadOnly: isActiveRunEffectivelyReadOnly({
+              turnWriteAccess: run.turnWriteAccess,
+              roleId: run.roleId,
+              delegationId: run.delegationId,
+              collaborationStage: run.collaboration?.stage,
+              sessionReadOnly: targetSessionReadOnly,
+            }),
           })
           if (targetSettingsExceeds || activeRunExceeds) {
             if (targetSettingsExceeds) {
@@ -940,10 +951,11 @@ export class SendAndSteerCoordinator {
         if (queued.metadata.originCrossSession) {
           envelope.originCrossSession = queued.metadata.originCrossSession
         }
+        const steerSession = this.core.sessions.find(sessionId)
+        const steerIsSideChat = Boolean(steerSession?.parentSessionId)
         if (queued.metadata.terminalAttachments?.length) {
           envelope.terminalAttachments = queued.metadata.terminalAttachments
-          envelope.sessionWorktreeBranch =
-            this.core.sessions.find(sessionId)?.worktree?.branchName ?? null
+          envelope.sessionWorktreeBranch = steerSession?.worktree?.branchName ?? null
         }
         if (queued.inputBatchRef)
           envelope.inputBatchRef = {
@@ -964,32 +976,15 @@ export class SendAndSteerCoordinator {
           this.core.conversations.collaborationTurnAuthorization(run.id)
         envelope.requiredInputScopeRef =
           envelope.collaborationAuthorization?.sourceManifestRef ?? undefined
-        const queuedCutoffId = queued.metadata.originSideChat?.cutoffId
-        const steerCutoffs = [
-          ...new Set([
-            ...this.core.contextBroker.authorizedCutoffsForEnvelope(
-              { sessionId, userMessageId: queued.id },
-              envelope,
-              Boolean(this.core.sessions.find(sessionId)?.parentSessionId),
-            ),
-            ...(queuedCutoffId &&
-            this.core.conversations.buildCutoffInlineTail(queuedCutoffId, 256).maxMessageSequence >=
-              0
-              ? [queuedCutoffId]
-              : []),
-          ]),
-        ]
-        const steerIsEphemeralCold = run.rolePersistence === 'ephemeral_cold'
-        const steerInjectedCutoffs = steerCutoffs.length
-          ? this.core.contextBroker.attachCutoffSupplement(
-              run.sessionId,
-              run.agentId,
-              run.bindingGeneration ?? 1,
-              envelope,
-              steerCutoffs,
-              { roleId: run.roleId, ephemeralCold: steerIsEphemeralCold },
-            )
-          : []
+        const { steerCutoffs, steerInjectedCutoffs } =
+          this.core.contextBroker.attachSteerCutoffSupplement({
+            sessionId,
+            userMessageId: queued.id,
+            queuedCutoffId: queued.metadata.originSideChat?.cutoffId,
+            isSideChat: steerIsSideChat,
+            run,
+            envelope,
+          })
         const newlyAuthorizedCutoffs = steerCutoffs.length
           ? (this.core.nativeObservations
               .get(run.id)
@@ -1004,7 +999,12 @@ export class SendAndSteerCoordinator {
         }
         let steerCutoffsMarked = false
         const markSteerCutoffs = (): void => {
-          if (steerIsEphemeralCold || steerCutoffsMarked || !steerInjectedCutoffs.length) return
+          if (
+            run.rolePersistence === 'ephemeral_cold' ||
+            steerCutoffsMarked ||
+            !steerInjectedCutoffs.length
+          )
+            return
           const marked = this.core.conversations.markCutoffsDelivered(
             run.sessionId,
             run.agentId,

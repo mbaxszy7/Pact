@@ -18,6 +18,7 @@ import {
   normalizeDelegationOutcomeKind,
   requiredReadOnlyDelegationApproval,
   resolveLeadDelegationPolicy,
+  defaultLeadPermissionMode,
   writeApprovalGrantSchema,
   type CollaborationTask,
   type ContextMode,
@@ -30,6 +31,7 @@ import {
   type LeadDelegationPolicy,
   type RoleDelegationApprovalKind,
   type RoleDelegationSummary,
+  type SessionPermissionMode,
   type WriteApprovalGrant,
 } from '@pact/contracts'
 
@@ -45,6 +47,7 @@ import {
   nativeAgentContexts,
   roleDelegations,
   sessionRoles,
+  sessionSettingsRevisions,
   sessions,
   workflowTurns,
 } from '../schema/index.js'
@@ -572,6 +575,34 @@ function countRootDelegationUsageTx(
   }
 }
 
+export function resolveWriteDelegationApprovalKind(input: {
+  readonly leadPermissionMode: SessionPermissionMode
+  readonly parentRunPermissionMode?: SessionPermissionMode | undefined
+  readonly isGitRepo: boolean
+  readonly writeUsed: number
+  readonly limitDisabled: boolean
+  readonly hasValidWriteGrant: boolean
+}): RoleDelegationApprovalKind | undefined {
+  const runMode = input.parentRunPermissionMode ?? input.leadPermissionMode
+  const effectiveFull = input.leadPermissionMode === 'full' && runMode === 'full'
+  const effectiveGitAuto =
+    input.isGitRepo &&
+    (input.leadPermissionMode === 'full' || input.leadPermissionMode === 'auto') &&
+    (runMode === 'full' || runMode === 'auto')
+  if (!input.isGitRepo) {
+    return effectiveFull && (input.writeUsed < DELEGATION_WRITE_MAX_LIMIT || input.limitDisabled)
+      ? undefined
+      : 'write_non_git'
+  }
+  if (input.writeUsed >= DELEGATION_WRITE_MAX_LIMIT && !input.limitDisabled) {
+    return 'limit_write'
+  }
+  if (effectiveFull || effectiveGitAuto || input.hasValidWriteGrant) {
+    return undefined
+  }
+  return 'write_git'
+}
+
 export function evaluateRequiredApprovalKindTx(
   transaction: DbHandle,
   session: {
@@ -586,6 +617,7 @@ export function evaluateRequiredApprovalKindTx(
   },
   delegation: {
     readonly sessionId: string
+    readonly parentRunId: string
     readonly rootUserMessageId: string
     readonly capability: 'read_only' | 'write'
   },
@@ -602,12 +634,29 @@ export function evaluateRequiredApprovalKindTx(
       limitDisabled: session.delegationLimitDisabled,
     })
   }
-  if (!isGitRepo) {
-    return 'write_non_git'
-  }
-  if (quota.writeUsed >= DELEGATION_WRITE_MAX_LIMIT && !session.delegationLimitDisabled) {
-    return 'limit_write'
-  }
+  const leadSettings = transaction
+    .select({
+      leadAgentId: sessionSettingsRevisions.leadAgentId,
+      leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
+    })
+    .from(sessions)
+    .innerJoin(
+      sessionSettingsRevisions,
+      and(
+        eq(sessionSettingsRevisions.sessionId, sessions.id),
+        eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
+      ),
+    )
+    .where(eq(sessions.id, delegation.sessionId))
+    .get()
+  const parentRunRow = transaction
+    .select({ permissionMode: agentRuns.permissionMode })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, delegation.parentRunId))
+    .get()
+  const leadPermissionMode: SessionPermissionMode =
+    leadSettings?.leadPermissionMode ??
+    defaultLeadPermissionMode(leadSettings?.leadAgentId ?? 'claude')
   const grants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
   const hasValidWriteGrant = grants.some(
     (grant) =>
@@ -615,7 +664,14 @@ export function evaluateRequiredApprovalKindTx(
       grant.definitionRevision === activeRole.definitionRevision &&
       grant.agentId === activeRole.agentId,
   )
-  return hasValidWriteGrant ? undefined : 'write_git'
+  return resolveWriteDelegationApprovalKind({
+    leadPermissionMode,
+    parentRunPermissionMode: parentRunRow?.permissionMode ?? undefined,
+    isGitRepo,
+    writeUsed: quota.writeUsed,
+    limitDisabled: session.delegationLimitDisabled,
+    hasValidWriteGrant,
+  })
 }
 
 function remainingQuotaFromSnapshot(snapshot: DelegationQuotaSnapshot): {

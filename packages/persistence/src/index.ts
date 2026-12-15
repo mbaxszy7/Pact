@@ -83,6 +83,7 @@ export {
   archiveScopeHasNativeWork,
 } from './workspace-archive-repository.js'
 export { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
+export { resolveWriteDelegationApprovalKind } from './conversation-repository/role-delegation-queries.js'
 export {
   WorkspaceChangesRepository,
   compareUtf8Path,

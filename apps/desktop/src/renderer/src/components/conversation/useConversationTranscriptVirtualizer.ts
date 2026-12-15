@@ -44,6 +44,7 @@ import type { ConversationMessageNavigation } from './useConversationPlanPreview
 import {
   hasRecordingWarning,
   hasVisibleChanges,
+  isDelegatedSpecialistMessage,
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
 } from './conversation-view-helpers'
@@ -1659,6 +1660,32 @@ export function useConversationTranscriptVirtualizer(
     void ensureMessage(messageNavigation.messageId)
     if (history.window?.sourceMessageId !== messageNavigation.messageId) return undefined
     if (messageNavigation.plan || messageNavigation.report) return undefined
+    if (
+      navigationMessage &&
+      isDelegatedSpecialistMessage(
+        navigationMessage,
+        navigationMessage.runId ? runsById.get(navigationMessage.runId) : undefined,
+      )
+    ) {
+      const mounted = messageRefs.current.get(messageNavigation.messageId)
+      if (!mounted) {
+        const index = rows.findIndex(
+          (row) =>
+            row.message?.id === messageNavigation.messageId ||
+            (navigationMessage.runId !== undefined && row.run?.id === navigationMessage.runId) ||
+            Boolean(
+              row.fanout?.entries.some(
+                (entry) =>
+                  entry.message?.id === messageNavigation.messageId ||
+                  (navigationMessage.runId !== undefined &&
+                    entry.run?.id === navigationMessage.runId),
+              ),
+            ),
+        )
+        if (index >= 0) virtualizer.scrollToIndex(index, { align: 'center' })
+      }
+      return undefined
+    }
     const message = navigationMessage
       ? messageRefs.current.get(messageNavigation.messageId)
       : undefined
@@ -1733,6 +1760,7 @@ export function useConversationTranscriptVirtualizer(
     navigationMessage,
     mountedRowKeys,
     rows,
+    runsById,
     virtualizer,
     cancelPrepend,
     isNavigationApplied,
