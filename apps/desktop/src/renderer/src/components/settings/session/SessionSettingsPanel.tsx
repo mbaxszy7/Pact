@@ -242,7 +242,8 @@ export function SessionSettingsPanel({
     settings &&
     settings.lead.agentId !== currentLead &&
     !leadSwitchBlocked &&
-    editorState.session.settings.lead.permissionMode === 'full',
+    editorState.session.settings.lead.permissionMode === 'full' &&
+    editorState.effectiveDefaultPermissionMode !== 'full',
   )
   const pairNotice: SessionPairNotice | undefined = isSideChat
     ? {

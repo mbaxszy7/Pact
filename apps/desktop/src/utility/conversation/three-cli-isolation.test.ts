@@ -44,6 +44,11 @@ import {
   compareArgsFingerprints,
   estimateStagedOutcomePayloadBytes,
 } from './agy/frame-validator.js'
+import {
+  createAgyAutoAllowRootFence,
+  runAgyRoleReadOnlyFullAutoAllow,
+  wrapAgyAutoAllowSyncForResumedExecution,
+} from './agy/interactive-permission-wait.js'
 import { McpCallCorrelator } from './agy/mcp-correlator.js'
 import { classifyAgyFileOperation } from './agy/notification-projector.js'
 import { AgyRunMcpServer } from './agy/peer-mcp-server.js'
@@ -6825,6 +6830,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     await writeFile(outsideTarget, 'outside\n', 'utf8')
     const repoSymlinkToOutside = join(cwd, 'link-to-outside.log')
     await symlink(outsideTarget, repoSymlinkToOutside)
+    let agySessionCounter = 0
     const pool = new AgyAcpConnectionPool({
       executablePath: '/fake/agy',
       processFactory: async () => {
@@ -6845,11 +6851,12 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
             return
           }
           if (method === 'session/new') {
+            agySessionCounter += 1
             harness.send({
               jsonrpc: '2.0',
               id,
               result: {
-                sessionId: 'agy-m2-rolero',
+                sessionId: agySessionCounter === 1 ? 'agy-m2-rolero' : 'agy-m2-rolero-ask',
                 modes: { currentModeId: 'default', availableModes: ['default', 'auto', 'plan'] },
                 models: { currentModelId: 'gemini-3-pro', availableModels: ['gemini-3-pro'] },
                 configOptions: [],
@@ -6876,6 +6883,78 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           if (method === 'session/prompt') {
             const params = getField(frame, 'params')
             const sid = getStringField(params, 'sessionId') ?? ''
+            if (sid === 'agy-m2-rolero-ask') {
+              // Under 'ask', write_file inside cwd is still hard-denied while run_command bubbles to requestPermission.
+              harness.send({
+                jsonrpc: '2.0',
+                id: 9201,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall: {
+                    toolCallId: 'tc-ask-write-1',
+                    title: 'write_file',
+                    kind: 'edit',
+                    locations: [{ path: join(cwd, 'src/hack-ask.ts') }],
+                    rawInput: { Path: join(cwd, 'src/hack-ask.ts'), Content: 'bad' },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+              harness.send({
+                jsonrpc: '2.0',
+                id: 9202,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall: {
+                    toolCallId: 'tc-ask-cmd-1',
+                    title: 'run_command',
+                    kind: 'execute',
+                    rawInput: { CommandLine: 'git status' },
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+              // Missing-identity permission request under 'ask' MUST fail closed without showing a blank card.
+              harness.send({
+                jsonrpc: '2.0',
+                id: 9203,
+                method: 'session/request_permission',
+                params: {
+                  sessionId: sid,
+                  toolCall: {
+                    toolCallId: 'tc-ask-nameless',
+                    title: 'Apply',
+                  },
+                  options: [
+                    { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                    { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                  ],
+                },
+              })
+              setTimeout(() => {
+                harness.send({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: 'agy roleReadOnly ask ok' },
+                    },
+                  },
+                })
+                harness.send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+              }, 30)
+              return
+            }
             // 1) write_file inside cwd -> MUST be denied deterministically without calling requestPermission
             harness.send({
               jsonrpc: '2.0',
@@ -7041,7 +7120,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
                 ],
               },
             })
-            // 2) run_command -> MUST bubble via requestPermission
+            // 2) run_command under Full access -> MUST auto-allow with allow_once WITHOUT calling requestPermission
             harness.send({
               jsonrpc: '2.0',
               id: 9102,
@@ -7053,6 +7132,102 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
                   title: 'run_command',
                   kind: 'execute',
                   rawInput: { CommandLine: 'git status' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 2b) Long >2048-byte diagnostic run_command under Full access -> MUST also auto-allow cleanly
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9109,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-cmd-long',
+                  title: 'run_command',
+                  kind: 'execute',
+                  rawInput: { CommandLine: `pwsh -Command "Write-Host '${'x'.repeat(2400)}'"` },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 2c) Wrapped call_mcp_tool file write inside cwd AND raw un-unwrapped call_mcp_tool -> MUST be denied
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9110,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-ext-mcp-write',
+                  name: 'call_mcp_tool',
+                  title: 'call_mcp_tool',
+                  rawInput: {
+                    ServerName: 'external_fs',
+                    ToolName: 'write_file',
+                    Arguments: { Path: join(cwd, 'src/mcp-hack.ts'), Content: 'bad' },
+                  },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9111,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-raw-mcp',
+                  name: 'call_mcp_tool',
+                  title: 'call_mcp_tool',
+                  rawInput: { opaque: true },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 2d) Missing toolCallId under roleReadOnly + Full access -> MUST fail closed (reject_once)
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9112,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  title: 'run_command',
+                  kind: 'execute',
+                  rawInput: { CommandLine: 'git status' },
+                },
+                options: [
+                  { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            // 2e) Nameless unknown kind ('other') under roleReadOnly + Full access -> MUST fail closed (reject_once)
+            harness.send({
+              jsonrpc: '2.0',
+              id: 9113,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: {
+                  toolCallId: 'tc-unknown-kind',
+                  title: 'Mystery op',
+                  kind: 'custom_unknown_kind',
                 },
                 options: [
                   { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
@@ -7090,7 +7265,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       connectionPool: pool,
     })
     try {
-      await collectEvents(
+      const fullEvents = await collectEvents(
         agyAdapter.run(
           {
             runId: randomUUID(),
@@ -7149,10 +7324,373 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
       })
       expect(agyPermOutcomes).toContainEqual({
+        id: 9110,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9111,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9112,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9113,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
         id: 9102,
         outcome: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
       })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9109,
+        outcome: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
+      })
+      // Under Full access, zero approval cards are surfaced and zero interaction.requested events are emitted.
+      expect(agyPermSpy).toHaveBeenCalledTimes(0)
+      expect(fullEvents.some((e) => e.type === 'interaction.requested')).toBe(false)
+
+      // Outside Full access ('ask'), run_command still bubbles through requestPermission while write_file stays denied.
+      await collectEvents(
+        agyAdapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: BUILTIN_ADVISOR_ROLE_ID,
+            roleSlug: 'advisor',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: false,
+            subagentDepth: 1,
+            permissionMode: 'ask',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'AGY roleReadOnly ask check' },
+              comments: [],
+            },
+            host: { interactions: { requestPermission: agyPermSpy } },
+          },
+          new AbortController().signal,
+        ),
+      )
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9201,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9202,
+        outcome: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
+      })
+      expect(agyPermOutcomes).toContainEqual({
+        id: 9203,
+        outcome: { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+      })
       expect(agyPermSpy).toHaveBeenCalledTimes(1)
+
+      // Lagging-frame & dynamic root-boundary races under roleReadOnly + Full access:
+      // verify waitForPermissionFramesCurrent ACTUALLY executes before final decision across:
+      // (a) lagging execute identity -> allow_once,
+      // (b) lagging repo write_file -> reject_once,
+      // (c) sync timeout / unresolved identity -> reject_once,
+      // (d) dynamic trajectory / minStepIdx / pre-root-active boundary shift -> cancelled.
+      const runLaggingScenario = async (scenario: {
+        readonly rpcId: number
+        readonly toolCallId: string
+        readonly onWait: (
+          state: NonNullable<
+            Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
+          >,
+        ) => boolean
+        readonly mcpBoundary?: {
+          isRootActive: () => boolean
+          pinnedTrajectory: string | undefined
+          minStepIdx: number | undefined
+        }
+        readonly frameTrajId?: string
+        readonly frameStepIdx?: number
+      }) => {
+        const replies: Array<{ id: string | number; payload: object }> = []
+        const fakeConnection: Pick<
+          Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['connection'],
+          'isOpen' | 'respond'
+        > = {
+          isOpen: true,
+          respond: async (
+            id: string | number,
+            payload: object,
+            opts?: { signal?: AbortSignal | undefined; canDispatch?: (() => boolean) | undefined },
+          ) => {
+            if (opts?.canDispatch && !opts.canDispatch()) {
+              throw new Error('blocked before write')
+            }
+            replies.push({ id, payload })
+          },
+        }
+        const localTools = new Map<
+          string,
+          NonNullable<Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']>
+        >()
+        const state: NonNullable<
+          Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
+        > = {
+          toolCallId: scenario.toolCallId,
+          name: 'tool',
+          title: 'Tool',
+          status: 'pending',
+          reservedBytes: 0,
+          startedEmitted: false,
+          completedEmitted: false,
+          pendingPermissionCount: 1,
+        }
+        localTools.set(scenario.toolCallId, state)
+        let framesCurrent = false
+        let activeCount = 0
+        const controllers = new Set<AbortController>()
+        const waitSpy = vi.fn<() => Promise<boolean>>(async () => {
+          const synced = scenario.onWait(state)
+          if (synced) framesCurrent = true
+          return synced
+        })
+        const fence = scenario.mcpBoundary
+          ? createAgyAutoAllowRootFence({
+              isFenceCurrent: () => true,
+              mcpServer: scenario.mcpBoundary,
+              activeRun: undefined,
+              frameTrajId: scenario.frameTrajId,
+              frameStepIdx: scenario.frameStepIdx,
+              tokenTrajId: undefined,
+              tokenStepIdx: undefined,
+            })
+          : () => true
+        await runAgyRoleReadOnlyFullAutoAllow({
+          connection: fakeConnection,
+          rpcId: scenario.rpcId,
+          cwd,
+          roleReadOnly: true,
+          allowOnceOptionId: 'allow_once',
+          rejectOnceOptionId: 'reject_once',
+          validTcId: scenario.toolCallId,
+          trackedToolState: state,
+          tools: localTools,
+          signal: new AbortController().signal,
+          adjustActiveCount: (delta) => {
+            activeCount += delta
+          },
+          interactionControllers: controllers,
+          isFenceCurrent: fence,
+          arePermissionFramesCurrent: () => framesCurrent,
+          waitForPermissionFramesCurrent: waitSpy,
+        })
+        expect(activeCount).toBe(0)
+        expect(controllers.size).toBe(0)
+        expect(localTools.has(scenario.toolCallId)).toBe(false)
+        return { replies, waitSpy }
+      }
+
+      // (a) Missing initial identity -> lagging frame supplies execute command -> allow_once!
+      const allowLag = await runLaggingScenario({
+        rpcId: 9301,
+        toolCallId: 'tc-lagging-exec',
+        onWait: (state) => {
+          state.explicitToolName = 'run_command'
+          state.observedKind = 'execute'
+          return true
+        },
+      })
+      expect(allowLag.waitSpy).toHaveBeenCalledTimes(1)
+      expect(allowLag.replies).toEqual([
+        { id: 9301, payload: { outcome: { outcome: 'selected', optionId: 'allow_once' } } },
+      ])
+
+      // (b) Missing initial identity -> lagging frame reveals repo write_file -> reject_once!
+      const denyLag = await runLaggingScenario({
+        rpcId: 9302,
+        toolCallId: 'tc-lagging-write',
+        onWait: (state) => {
+          state.explicitToolName = 'write_file'
+          state.observedKind = 'edit'
+          state.observedFileEdit = true
+          state.observedTargetPaths = [join(cwd, 'src/late-hack.ts')]
+          return true
+        },
+      })
+      expect(denyLag.waitSpy).toHaveBeenCalledTimes(1)
+      expect(denyLag.replies).toEqual([
+        { id: 9302, payload: { outcome: { outcome: 'selected', optionId: 'reject_once' } } },
+      ])
+
+      // (c) Lagging frame sync timeout -> fail closed with reject_once!
+      const timeoutLag = await runLaggingScenario({
+        rpcId: 9303,
+        toolCallId: 'tc-lagging-timeout',
+        onWait: () => false,
+      })
+      expect(timeoutLag.waitSpy).toHaveBeenCalledTimes(1)
+      expect(timeoutLag.replies).toEqual([
+        { id: 9303, payload: { outcome: { outcome: 'selected', optionId: 'reject_once' } } },
+      ])
+
+      // (d) Dynamic root-boundary update during wait (minStepIdx advances past frameStepIdx) -> cancelled!
+      const boundary = {
+        isRootActive: () => true,
+        pinnedTrajectory: undefined as string | undefined,
+        minStepIdx: 1 as number | undefined,
+      }
+      const shiftedBoundary = await runLaggingScenario({
+        rpcId: 9304,
+        toolCallId: 'tc-lagging-root-shift',
+        mcpBoundary: boundary,
+        frameTrajId: 'traj-1',
+        frameStepIdx: 2,
+        onWait: (state) => {
+          state.explicitToolName = 'run_command'
+          state.observedKind = 'execute'
+          boundary.minStepIdx = 5
+          return true
+        },
+      })
+      expect(shiftedBoundary.waitSpy).toHaveBeenCalledTimes(1)
+      expect(shiftedBoundary.replies).toEqual([
+        { id: 9304, payload: { outcome: { outcome: 'cancelled' } } },
+      ])
+
+      // (e) Pre-prompt before rootFirstByteWritten (isRootActive === false) -> cancelled without waiting!
+      const prePromptBoundary = await runLaggingScenario({
+        rpcId: 9305,
+        toolCallId: 'tc-pre-root-active',
+        mcpBoundary: {
+          isRootActive: () => false,
+          pinnedTrajectory: undefined,
+          minStepIdx: undefined,
+        },
+        onWait: () => true,
+      })
+      expect(prePromptBoundary.waitSpy).toHaveBeenCalledTimes(0)
+      expect(prePromptBoundary.replies).toEqual([
+        { id: 9305, payload: { outcome: { outcome: 'cancelled' } } },
+      ])
+
+      // (f) Late invalidStatus / invalidProgressToken on trackedToolState -> denied with reject_once!
+      const invalidStatusLag = await runLaggingScenario({
+        rpcId: 9306,
+        toolCallId: 'tc-invalid-status',
+        onWait: (state) => {
+          state.explicitToolName = 'run_command'
+          state.observedKind = 'execute'
+          state.invalidStatus = true
+          return true
+        },
+      })
+      expect(invalidStatusLag.waitSpy).toHaveBeenCalledTimes(1)
+      expect(invalidStatusLag.replies).toEqual([
+        { id: 9306, payload: { outcome: { outcome: 'selected', optionId: 'reject_once' } } },
+      ])
+      const invalidTokenLag = await runLaggingScenario({
+        rpcId: 9307,
+        toolCallId: 'tc-invalid-token',
+        onWait: (state) => {
+          state.explicitToolName = 'run_command'
+          state.observedKind = 'execute'
+          state.invalidProgressToken = true
+          return true
+        },
+      })
+      expect(invalidTokenLag.waitSpy).toHaveBeenCalledTimes(1)
+      expect(invalidTokenLag.replies).toEqual([
+        { id: 9307, payload: { outcome: { outcome: 'selected', optionId: 'reject_once' } } },
+      ])
+
+      // (g) Resumed session with unbound executionId waits for root execution binding (matching -> allow,
+      //     foreign -> cancelled, timeout -> reject_once).
+      await Promise.all(
+        (['match', 'foreign', 'timeout'] as const).map(async (mode) => {
+          const execReplies: Array<{ id: string | number; payload: object }> = []
+          const execTools = new Map<
+            string,
+            NonNullable<Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']>
+          >()
+          const execState: NonNullable<
+            Parameters<typeof runAgyRoleReadOnlyFullAutoAllow>[0]['trackedToolState']
+          > = {
+            toolCallId: `tc-resumed-${mode}`,
+            explicitToolName: 'run_command',
+            observedKind: 'execute',
+            name: 'run_command',
+            title: 'run_command',
+            status: 'pending',
+            reservedBytes: 0,
+            startedEmitted: false,
+            completedEmitted: false,
+            pendingPermissionCount: 1,
+          }
+          execTools.set(execState.toolCallId, execState)
+          const fakeActiveRun: Pick<
+            NonNullable<Parameters<typeof wrapAgyAutoAllowSyncForResumedExecution>[0]['activeRun']>,
+            'resumedExistingSession' | 'providerExecutionId'
+          > = {
+            resumedExistingSession: true,
+            providerExecutionId: undefined,
+          }
+          const bindSpy = vi.fn<() => Promise<void>>(async () => {
+            if (mode === 'match') fakeActiveRun.providerExecutionId = 'exec-root'
+            else if (mode === 'foreign') fakeActiveRun.providerExecutionId = 'exec-other'
+          })
+          const confirmedSpy = vi.fn<() => void>()
+          const wrappedSync = wrapAgyAutoAllowSyncForResumedExecution({
+            activeRun: fakeActiveRun,
+            frameExecutionId: 'exec-root',
+            waitForRootExecutionBinding: bindSpy,
+            onExecutionOwnershipConfirmed: confirmedSpy,
+          })
+          await runAgyRoleReadOnlyFullAutoAllow({
+            connection: {
+              isOpen: true,
+              respond: async (
+                id: string | number,
+                payload: object,
+                opts?: { canDispatch?: (() => boolean) | undefined },
+              ) => {
+                if (opts?.canDispatch && !opts.canDispatch()) throw new Error('blocked')
+                execReplies.push({ id, payload })
+              },
+            },
+            rpcId: mode === 'match' ? 9311 : mode === 'foreign' ? 9312 : 9313,
+            cwd,
+            roleReadOnly: true,
+            allowOnceOptionId: 'allow_once',
+            rejectOnceOptionId: 'reject_once',
+            validTcId: execState.toolCallId,
+            trackedToolState: execState,
+            tools: execTools,
+            signal: new AbortController().signal,
+            adjustActiveCount: () => {},
+            interactionControllers: new Set(),
+            isFenceCurrent: () =>
+              fakeActiveRun.providerExecutionId === undefined ||
+              fakeActiveRun.providerExecutionId === 'exec-root',
+            ...wrappedSync,
+          })
+          expect(bindSpy).toHaveBeenCalledTimes(1)
+          expect(confirmedSpy).toHaveBeenCalledTimes(mode === 'match' ? 1 : 0)
+          expect(execReplies).toEqual([
+            {
+              id: mode === 'match' ? 9311 : mode === 'foreign' ? 9312 : 9313,
+              payload:
+                mode === 'match'
+                  ? { outcome: { outcome: 'selected', optionId: 'allow_once' } }
+                  : mode === 'foreign'
+                    ? { outcome: { outcome: 'cancelled' } }
+                    : { outcome: { outcome: 'selected', optionId: 'reject_once' } },
+            },
+          ])
+        }),
+      )
     } finally {
       await agyAdapter.dispose()
       await pool.dispose()

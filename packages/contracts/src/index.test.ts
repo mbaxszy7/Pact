@@ -32,6 +32,7 @@ import {
   fanoutBatchProjectionSchema,
   fitsLeadCompactRosterBudget,
   isConfirmedUnstartedRunFields,
+  isEffectiveFullDelegationPermission,
   LEAD_ROLE_ID,
   MAX_AGENT_OPERATIONS,
   MAX_COMPACT_ROSTER_BYTES,
@@ -1756,6 +1757,70 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(
       requiredReadOnlyDelegationApproval({ readOnlyUsed: 25, limitDisabled: true }),
     ).toBeUndefined()
+    expect(
+      isEffectiveFullDelegationPermission({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+      }),
+    ).toBe(true)
+    expect(
+      isEffectiveFullDelegationPermission({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: undefined,
+      }),
+    ).toBe(false)
+    expect(
+      requiredReadOnlyDelegationApproval({
+        readOnlyUsed: 20,
+        limitDisabled: false,
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: undefined,
+      }),
+    ).toBe('limit_read_only')
+    expect(
+      isEffectiveFullDelegationPermission({
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'ask',
+      }),
+    ).toBe(false)
+    expect(
+      isEffectiveFullDelegationPermission({
+        leadPermissionMode: 'ask',
+        parentRunPermissionMode: 'full',
+      }),
+    ).toBe(false)
+    expect(
+      requiredReadOnlyDelegationApproval({
+        readOnlyUsed: 25,
+        limitDisabled: false,
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'full',
+      }),
+    ).toBeUndefined()
+    expect(
+      requiredReadOnlyDelegationApproval({
+        readOnlyUsed: 20,
+        limitDisabled: false,
+        leadPermissionMode: 'auto',
+        parentRunPermissionMode: 'auto',
+      }),
+    ).toBe('limit_read_only')
+    expect(
+      requiredReadOnlyDelegationApproval({
+        readOnlyUsed: 20,
+        limitDisabled: false,
+        leadPermissionMode: 'full',
+        parentRunPermissionMode: 'ask',
+      }),
+    ).toBe('limit_read_only')
+    expect(
+      requiredReadOnlyDelegationApproval({
+        readOnlyUsed: 20,
+        limitDisabled: false,
+        leadPermissionMode: 'ask',
+        parentRunPermissionMode: 'full',
+      }),
+    ).toBe('limit_read_only')
 
     const members: Parameters<typeof buildBoundedFanoutBatchProjection>[0]['members'] = Array.from(
       { length: 16 },

@@ -185,6 +185,22 @@ describe.each(['provider-usage.get.request', 'provider-usage.refresh.request'])(
   },
 )
 
+describe('sanitizeRemoteRpcValueForRemoteWire session-settings.get.request', () => {
+  it('strips effectiveDefaultPermissionMode so older Remote Wire v1 strictObject clients stay compatible', () => {
+    const local = {
+      session: { id: 'session-1' },
+      modelCatalogs: { claude: { status: 'available' }, codex: { status: 'available' } },
+      effectiveDefaultPermissionMode: 'full',
+    }
+    const sanitized = sanitizeRemoteRpcValueForRemoteWire('session-settings.get.request', local)
+    expect(sanitized).toStrictEqual({
+      session: { id: 'session-1' },
+      modelCatalogs: { claude: { status: 'available' }, codex: { status: 'available' } },
+    })
+    expect(local.effectiveDefaultPermissionMode).toBe('full')
+  })
+})
+
 describe('B-P2 RemoteHost regression invariants', () => {
   it('keeps chunked E2EE Base64 frames <= 512 KiB for 400 KiB and 2 MiB payloads', () => {
     const sharedSecret = Buffer.alloc(32, 0x42)

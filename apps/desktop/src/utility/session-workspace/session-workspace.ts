@@ -694,11 +694,16 @@ export class SessionWorkspace {
             requestedAgents,
           )
     if (!prepared.ok) return prepared
+    const effectiveDefaultPermissionMode =
+      typeof this.defaultSettings.effectiveDefaultPermissionMode === 'function'
+        ? this.defaultSettings.effectiveDefaultPermissionMode(context.value.session.projectId)
+        : undefined
     return {
       ok: true,
       value: {
         session: this.decorateSession(context.value.session),
         modelCatalogs: prepared.value.modelCatalogs,
+        ...(effectiveDefaultPermissionMode ? { effectiveDefaultPermissionMode } : {}),
       },
     }
   }

@@ -368,6 +368,7 @@ export class AgyTurnSession {
     let resizeToolStateBytesForRouter:
       | ((state: AgyToolState, nextBytes: number) => void)
       | undefined
+    const prePromptReplay = new AgyPrePromptReplayTracker()
     const interactionRouter = new AgyTurnInteractionRouter({
       runtime: this.runtime,
       kernel: this.kernel,
@@ -391,6 +392,10 @@ export class AgyTurnSession {
       isRootFirstByteWritten: () => rootFirstByteWritten,
       isRootTerminal: () => rootTerminal,
       isReplayingHistory: () => replayingHistory,
+      isHistoricalPrePromptToolCall: (tcId) =>
+        Boolean(activeRun?.resumedExistingSession && prePromptReplay.has(tcId)),
+      isPrePromptReplayIncomplete: () =>
+        Boolean(activeRun?.resumedExistingSession && prePromptReplay.isIncomplete),
       getPromptCutoffSeq: () => promptCutoffSeq,
       arePermissionFramesCurrent: isPermissionFramesCurrent,
       waitForPermissionFramesCurrent,
@@ -891,7 +896,6 @@ export class AgyTurnSession {
         },
       })
 
-      const prePromptReplay = new AgyPrePromptReplayTracker()
       const observePrePromptNotification = (note: object, targetSessionId: string): void => {
         prePromptReplay.observeNotification(note, targetSessionId, (n, sid) => {
           this.runtime.bootstrap.observeSessionTitleFromNotification(n, sid, input)

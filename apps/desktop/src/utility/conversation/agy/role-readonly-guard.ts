@@ -542,11 +542,21 @@ export function tryAccumulateAgyToolSecurityFacts(
   return true
 }
 
-export function isAgyToolStateDisallowedWorkspaceWrite(state: AgyToolState, cwd: string): boolean {
+function hasVerifiedNonUnknownKind(kind: AgyObservedToolKind | undefined): boolean {
+  return kind !== undefined && kind !== 'other'
+}
+
+export function isAgyToolStateDisallowedWorkspaceWrite(
+  state: AgyToolState,
+  cwd: string,
+  options?: { readonly allowPendingIdentity?: boolean | undefined },
+): boolean {
   if (
     state.denyPendingPermissions ||
     state.toolIdentityConflicted ||
     state.argsConflicted ||
+    state.invalidStatus ||
+    state.invalidProgressToken ||
     state.completedEmitted
   ) {
     return true
@@ -556,8 +566,8 @@ export function isAgyToolStateDisallowedWorkspaceWrite(state: AgyToolState, cwd:
   const verifiedKind = state.observedKind
   const isMoveOrRename = Boolean(state.observedMoveOrRename)
   const isFileEditTool = Boolean(state.observedFileEdit) || isMoveOrRename
-  if (!verifiedName && !verifiedKind && !isFileEditTool) {
-    return true
+  if (!verifiedName && !hasVerifiedNonUnknownKind(verifiedKind) && !isFileEditTool) {
+    return !options?.allowPendingIdentity
   }
   if (!isFileEditTool) return false
   if (state.observedTargetEvidenceIncomplete) return true
@@ -588,6 +598,7 @@ export function isAgyRoleReadOnlyDisallowedWorkspaceWrite(
   argsEvidence: ValidatedAgyFrame['argsEvidence'],
   cwd: string,
   existingTool?: AgyToolState,
+  options?: { readonly allowPendingIdentity?: boolean | undefined },
 ): boolean {
   if (
     !isPlainObject(toolCall) ||
@@ -656,9 +667,10 @@ export function isAgyRoleReadOnlyDisallowedWorkspaceWrite(
     observedFileEdit: existingTool?.observedFileEdit,
     observedMoveOrRename: existingTool?.observedMoveOrRename,
   })
-  if (!verifiedName && !verifiedKind && !isFileEditTool) {
-    // Fail closed when neither permission frame nor prior tool_call supplied verified identity.
-    return true
+  if (!verifiedName && !hasVerifiedNonUnknownKind(verifiedKind) && !isFileEditTool) {
+    // Fail closed when neither permission frame nor prior tool_call supplied verified identity
+    // (unless caller explicitly defers while lagging notifications sync within the bounded window).
+    return !options?.allowPendingIdentity
   }
   if (!isFileEditTool) return false
   if (existingTool?.observedTargetEvidenceIncomplete) return true

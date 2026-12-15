@@ -16,7 +16,6 @@ import type {
   RemoteRelayErrorCode,
   RemoteRelaySettingsInput,
   RemoteTerminalAccessMode,
-  RoleDelegationSummary,
   RpcResult,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
@@ -80,9 +79,12 @@ import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-
 import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
 import {
   createRemoteConnectionQuotaState,
+  omitNeutralDoneFromUnknownArray,
+  omitNeutralDoneOutcome,
   RemoteRpcExecutor,
   sanitizeConversationPageTerminalAttachmentsForRemoteWire,
   sanitizeConversationPatchTerminalAttachmentsForRemoteWire,
+  sanitizeSessionSettingsForRemoteWire,
   type RemoteConnectionQuotaState,
 } from './remote-rpc-executor'
 
@@ -115,32 +117,6 @@ const defaultPowerSave: PowerSaveAdapter = {
       // Ignore shutdown races
     }
   },
-}
-
-function omitNeutralDoneOutcome(
-  items: readonly RoleDelegationSummary[] | undefined,
-): RoleDelegationSummary[] | undefined {
-  if (!items || !items.some((item) => item.outcomeKind === 'done')) return undefined
-  return items.map((item) => {
-    if (item.outcomeKind !== 'done') return item
-    const { outcomeKind: _omitted, ...rest } = item
-    return rest
-  })
-}
-
-function omitNeutralDoneFromUnknownArray(raw: unknown): unknown[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  let changed = false
-  const mapped = raw.map((item: unknown) => {
-    if (!item || typeof item !== 'object' || Reflect.get(item, 'outcomeKind') !== 'done') {
-      return item
-    }
-    changed = true
-    const copy: Record<string, unknown> = { ...item }
-    delete copy['outcomeKind']
-    return copy
-  })
-  return changed ? mapped : undefined
 }
 
 /**
@@ -200,6 +176,9 @@ export function sanitizeRemoteRpcValueForRemoteWire(
   options?: { readonly fanoutWireSync?: RemoteWireFanoutSyncTracker | undefined },
 ): unknown {
   if (!value || typeof value !== 'object') return value
+  if (method === 'session-settings.get.request') {
+    return sanitizeSessionSettingsForRemoteWire(value)
+  }
   if (
     (method === 'provider-usage.get.request' || method === 'provider-usage.refresh.request') &&
     'extraUsage' in value &&
