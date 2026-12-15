@@ -913,7 +913,7 @@ export function dispatchUtilityRpcRequest(
     // ── Terminals ─────────────────────────────────────────────────────────
     case 'terminal.list.request':
       replySync('terminal.list.response', request.requestId, () =>
-        terminalManager.list(request.input),
+        terminalManager.list(request.input, request.ownerKey),
       )
       return
     case 'terminal.create.request':
@@ -923,17 +923,17 @@ export function dispatchUtilityRpcRequest(
               ok: false as const,
               error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'Pact is shutting down.' },
             })
-          : terminalManager.create(request.input),
+          : terminalManager.create(request.input, request.ownerKey),
       )
       return
     case 'terminal.write.request':
       replySync('terminal.write.response', request.requestId, () =>
-        terminalManager.write(request.input),
+        terminalManager.write(request.input, request.ownerKey),
       )
       return
     case 'terminal.resize.request':
       replyAsync('terminal.resize.response', request.requestId, () =>
-        terminalManager.resize(request.input),
+        terminalManager.resize(request.input, request.ownerKey),
       )
       return
     case 'terminal.visibility.request':
@@ -949,6 +949,21 @@ export function dispatchUtilityRpcRequest(
     case 'terminal.snapshot.request':
       replyAsync('terminal.snapshot.response', request.requestId, () =>
         terminalManager.readSnapshot(request.input),
+      )
+      return
+    case 'terminal.remote-view.request':
+      replyAsync('terminal.remote-view.response', request.requestId, () =>
+        terminalManager.readRemoteView(request.input, request.ownerKey),
+      )
+      return
+    case 'terminal.claim-control.request':
+      replySync('terminal.claim-control.response', request.requestId, () =>
+        terminalManager.claimControl(request.input, request.ownerKey),
+      )
+      return
+    case 'terminal.release-remote-control.request':
+      replySync('terminal.release-remote-control.response', request.requestId, () =>
+        terminalManager.releaseRemoteControl(request.input),
       )
       return
     case 'terminal.tail.request':
@@ -1038,7 +1053,7 @@ export function dispatchUtilityRpcRequest(
     case 'project-scripts.run.request':
       replyAsync('project-scripts.run.response', request.requestId, () =>
         projectScripts
-          ? projectScripts.runScript(request.input)
+          ? projectScripts.runScript(request.input, request.ownerKey)
           : Promise.resolve({
               ok: false as const,
               error: {

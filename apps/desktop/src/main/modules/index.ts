@@ -129,7 +129,10 @@ export function registerDesktopModules(
     registerProviderUsageIpcHandlers(trust, workspaceClient, utilityClient),
     registerSettingsIpcHandlers(trust, utilityClient),
     registerSearchIpcHandlers(trust, workspaceClient),
-    registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice),
+    registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice, {
+      workspaceClient,
+      isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+    }),
     registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors, {
       remoteRoutingEnabled: Boolean(activeHostRouter),
     }),

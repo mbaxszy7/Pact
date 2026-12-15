@@ -155,15 +155,20 @@ export interface ProjectScriptsController {
   >
 }
 
-export function useProjectScripts(projectId: string | undefined): ProjectScriptsController {
+export function useProjectScripts(
+  projectId: string | undefined,
+  scopeKey = 'local',
+): ProjectScriptsController {
   const { t } = useI18n()
   const [state, setState] = useState<{
     projectId: string | undefined
+    scopeKey: string
     scripts: ProjectScript[]
     loadStatus: 'idle' | 'loaded' | 'error'
     error: string | undefined
   }>({
     projectId: undefined,
+    scopeKey,
     scripts: [],
     loadStatus: 'idle',
     error: undefined,
@@ -175,19 +180,27 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
   const mutationSeqRef = useRef(0)
   const loadStatusRef = useRef<{
     projectId: string | undefined
+    scopeKey: string
     status: 'idle' | 'loaded' | 'error'
   }>({
     projectId: undefined,
+    scopeKey,
     status: 'idle',
   })
   const activeProjectIdRef = useRef(projectId)
+  const activeScopeKeyRef = useRef(scopeKey)
   useLayoutEffect(() => {
     activeProjectIdRef.current = projectId
-    loadStatusRef.current = { projectId: state.projectId, status: state.loadStatus }
-  }, [projectId, state.projectId, state.loadStatus])
+    activeScopeKeyRef.current = scopeKey
+    loadStatusRef.current = {
+      projectId: state.projectId,
+      scopeKey: state.scopeKey,
+      status: state.loadStatus,
+    }
+  }, [projectId, scopeKey, state.projectId, state.scopeKey, state.loadStatus])
 
   const loadScripts = useCallback(
-    async (targetProjectId: string): Promise<void> => {
+    async (targetProjectId: string, targetScopeKey: string): Promise<void> => {
       if (typeof window.pact?.listProjectScripts !== 'function') return
       const reqSeq = ++loadSeqRef.current
       const startMutationSeq = mutationSeqRef.current
@@ -196,6 +209,7 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         if (
           reqSeq !== loadSeqRef.current ||
           activeProjectIdRef.current !== targetProjectId ||
+          activeScopeKeyRef.current !== targetScopeKey ||
           mutationSeqRef.current !== startMutationSeq
         ) {
           return
@@ -204,12 +218,14 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
           result.ok
             ? {
                 projectId: targetProjectId,
+                scopeKey: targetScopeKey,
                 scripts: result.value.scripts,
                 loadStatus: 'loaded',
                 error: undefined,
               }
             : {
                 projectId: targetProjectId,
+                scopeKey: targetScopeKey,
                 scripts: [],
                 loadStatus: 'error',
                 error: result.error.message,
@@ -219,12 +235,14 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         if (
           reqSeq !== loadSeqRef.current ||
           activeProjectIdRef.current !== targetProjectId ||
+          activeScopeKeyRef.current !== targetScopeKey ||
           mutationSeqRef.current !== startMutationSeq
         ) {
           return
         }
         setState({
           projectId: targetProjectId,
+          scopeKey: targetScopeKey,
           scripts: [],
           loadStatus: 'error',
           error: t('scripts.error.load_failed'),
@@ -237,39 +255,52 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
   useEffect(() => {
     if (!projectId) return undefined
     const targetProjectId = projectId
+    const targetScopeKey = scopeKey
     void Promise.resolve().then(() => {
-      if (activeProjectIdRef.current === targetProjectId) {
-        return loadScripts(targetProjectId)
+      if (
+        activeProjectIdRef.current === targetProjectId &&
+        activeScopeKeyRef.current === targetScopeKey
+      ) {
+        return loadScripts(targetProjectId, targetScopeKey)
       }
       return undefined
     })
     return () => {
       loadSeqRef.current += 1
     }
-  }, [projectId, loadScripts])
+  }, [projectId, scopeKey, loadScripts])
 
+  const stateMatchesCurrent = Boolean(
+    projectId && state.projectId === projectId && state.scopeKey === scopeKey,
+  )
   const scripts = useMemo(
-    () => (projectId && state.projectId === projectId ? state.scripts : []),
-    [projectId, state.projectId, state.scripts],
+    () => (stateMatchesCurrent ? state.scripts : []),
+    [stateMatchesCurrent, state.scripts],
   )
   const loading = Boolean(
-    projectId &&
-    typeof window.pact?.listProjectScripts === 'function' &&
-    state.projectId !== projectId,
+    projectId && typeof window.pact?.listProjectScripts === 'function' && !stateMatchesCurrent,
   )
-  const error = projectId && state.projectId === projectId ? state.error : undefined
+  const error = stateMatchesCurrent ? state.error : undefined
   const primaryScript = useMemo(() => selectPrimaryProjectScript(scripts), [scripts])
 
   const applyRunSuccess = useCallback(
     (script: ProjectScript): void => {
       if (activeProjectIdRef.current !== script.projectId) return
+      const currentScope = activeScopeKeyRef.current
       const hasCompleteBaseline =
         loadStatusRef.current.projectId === script.projectId &&
+        loadStatusRef.current.scopeKey === currentScope &&
         loadStatusRef.current.status === 'loaded'
       mutationSeqRef.current += 1
       if (hasCompleteBaseline) {
         setState((prev) => {
-          if (prev.projectId !== script.projectId || prev.loadStatus !== 'loaded') return prev
+          if (
+            prev.projectId !== script.projectId ||
+            prev.scopeKey !== currentScope ||
+            prev.loadStatus !== 'loaded'
+          ) {
+            return prev
+          }
           const exists = prev.scripts.some((item) => item.id === script.id)
           const next = exists
             ? prev.scripts.map((item) => (item.id === script.id ? script : item))
@@ -277,7 +308,7 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
           return { ...prev, scripts: next }
         })
       } else {
-        void loadScripts(script.projectId)
+        void loadScripts(script.projectId, currentScope)
       }
     },
     [loadScripts],
@@ -313,19 +344,29 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
         if (!result.ok) return { ok: false as const, message: result.error.message }
         const saved = result.value
         if (activeProjectIdRef.current === pid) {
+          const currentScope = activeScopeKeyRef.current
           mutationSeqRef.current += 1
           const hasCompleteBaseline =
-            loadStatusRef.current.projectId === pid && loadStatusRef.current.status === 'loaded'
+            loadStatusRef.current.projectId === pid &&
+            loadStatusRef.current.scopeKey === currentScope &&
+            loadStatusRef.current.status === 'loaded'
           if (hasCompleteBaseline) {
             setState((prev) => {
-              const base = prev.projectId === pid ? prev.scripts : []
+              const base =
+                prev.projectId === pid && prev.scopeKey === currentScope ? prev.scripts : []
               const next = base.some((item) => item.id === saved.id)
                 ? base.map((item) => (item.id === saved.id ? saved : item))
                 : [...base, saved].toSorted((a, b) => a.sortOrder - b.sortOrder)
-              return { projectId: pid, scripts: next, loadStatus: 'loaded', error: undefined }
+              return {
+                projectId: pid,
+                scopeKey: currentScope,
+                scripts: next,
+                loadStatus: 'loaded',
+                error: undefined,
+              }
             })
           } else {
-            await loadScripts(pid)
+            await loadScripts(pid, currentScope)
           }
         }
         return { ok: true as const, script: saved }
@@ -358,20 +399,31 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
           imported.push(saved.value)
         }
         if (imported.length > 0 && activeProjectIdRef.current === pid) {
+          const currentScope = activeScopeKeyRef.current
           mutationSeqRef.current += 1
           const hasCompleteBaseline =
-            loadStatusRef.current.projectId === pid && loadStatusRef.current.status === 'loaded'
+            loadStatusRef.current.projectId === pid &&
+            loadStatusRef.current.scopeKey === currentScope &&
+            loadStatusRef.current.status === 'loaded'
           if (hasCompleteBaseline) {
             setState((prev) => {
               const byId = new Map<string, ProjectScript>(
-                (prev.projectId === pid ? prev.scripts : []).map((s) => [s.id, s]),
+                (prev.projectId === pid && prev.scopeKey === currentScope ? prev.scripts : []).map(
+                  (s) => [s.id, s],
+                ),
               )
               for (const s of imported) byId.set(s.id, s)
               const next = Array.from(byId.values()).toSorted((a, b) => a.sortOrder - b.sortOrder)
-              return { projectId: pid, scripts: next, loadStatus: 'loaded', error: undefined }
+              return {
+                projectId: pid,
+                scopeKey: currentScope,
+                scripts: next,
+                loadStatus: 'loaded',
+                error: undefined,
+              }
             })
           } else {
-            await loadScripts(pid)
+            await loadScripts(pid, currentScope)
           }
         }
         if (failureMessage) {
@@ -403,6 +455,7 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
           mutationSeqRef.current += 1
           setState({
             projectId: pid,
+            scopeKey: activeScopeKeyRef.current,
             scripts: result.value.scripts,
             loadStatus: 'loaded',
             error: undefined,
@@ -425,6 +478,7 @@ export function useProjectScripts(projectId: string | undefined): ProjectScripts
           mutationSeqRef.current += 1
           setState({
             projectId: pid,
+            scopeKey: activeScopeKeyRef.current,
             scripts: result.value.scripts,
             loadStatus: 'loaded',
             error: undefined,
@@ -678,11 +732,12 @@ export function ProjectScriptsSplitButton({
   disabled?: boolean | undefined
   suspended?: boolean | undefined
   onRunScript: (script: ProjectScript) => void
-  onOpenManage: () => void
-}): React.JSX.Element {
+  onOpenManage?: (() => void) | undefined
+}): React.JSX.Element | null {
   const { t } = useI18n()
 
   if (!primaryScript || scripts.length === 0) {
+    if (!onOpenManage) return null
     return (
       <button
         type="button"
@@ -728,7 +783,7 @@ function PopulatedProjectScriptsSplitButton({
   disabled: boolean
   suspended: boolean
   onRunScript: (script: ProjectScript) => void
-  onOpenManage: () => void
+  onOpenManage?: (() => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const menuRef = useRef<HTMLDivElement>(null)

@@ -1,5 +1,6 @@
 import { SerializeAddon } from '@xterm/addon-serialize'
 import { Terminal } from '@xterm/headless'
+import { createHash } from 'node:crypto'
 import { parentPort } from 'node:worker_threads'
 
 import {
@@ -22,6 +23,9 @@ const MAX_DELTA_RING_ENTRIES = 2048
 const MAX_QUERY_REPLIES_PER_WINDOW = 64
 const QUERY_WINDOW_MS = 1000
 const PINNED_SNAPSHOT_TTL_MS = 10_000
+const REMOTE_SNAPSHOT_IDLE_TTL_MS = 30_000
+const REMOTE_SNAPSHOT_MAX_LIFETIME_MS = 180_000
+const REMOTE_SNAPSHOT_REUSE_WINDOW_MS = 2_000
 const BYTES_PER_CELL_HEADLESS = 16
 const BYTES_PER_CELL_RENDERER_ACTIVE = 16
 const BYTES_PER_CELL_RENDERER_SCROLL = 8
@@ -64,6 +68,16 @@ export type TerminalWorkerRequest =
       fromSeq?: number | undefined
       offset?: number | undefined
       pinnedVersion?: number | undefined
+    }
+  | {
+      id: number
+      type: 'remote-view'
+      terminalId: string
+      fromSeq?: number | undefined
+      snapshotVersion?: number | undefined
+      offset?: number | undefined
+      expectedCols?: number | undefined
+      expectedRows?: number | undefined
     }
   | {
       id: number
@@ -122,6 +136,23 @@ interface PinnedSnapshot {
   expiresAt: number
 }
 
+interface RemotePinnedSnapshot extends PinnedSnapshot {
+  seq: number
+  createdAt: number
+}
+
+interface UncachedRemoteViewportMeta {
+  version: number
+  seq: number
+  cols: number
+  rows: number
+  totalChars: number
+  totalBytes: number
+  sha256: string
+  createdAt: number
+  expiresAt: number
+}
+
 interface WorkerTerminalInstance {
   terminalId: string
   projectId: string
@@ -140,9 +171,12 @@ interface WorkerTerminalInstance {
   queryRepliesInWindow: number
   pending: Promise<void>
   pinnedSnapshot?: PinnedSnapshot | undefined
+  remoteSnapshot?: RemotePinnedSnapshot | undefined
+  uncachedRemoteViewport?: UncachedRemoteViewportMeta | undefined
 }
 
 const instances = new Map<string, WorkerTerminalInstance>()
+let nextRemoteSnapshotVersion = 1
 
 function postWorkerMessage(message: TerminalWorkerMessage): void {
   parentPort?.postMessage(message)
@@ -168,7 +202,9 @@ function computeInstanceResidentBytes(
     ? instance.rows * cols * BYTES_PER_CELL_RENDERER_ACTIVE +
       Math.max(0, normalLines - instance.rows) * cols * BYTES_PER_CELL_RENDERER_SCROLL
     : 0
-  const snapshotBytes = instance.pinnedSnapshot ? instance.pinnedSnapshot.totalBytes * 2 : 0
+  const snapshotBytes =
+    (instance.pinnedSnapshot ? instance.pinnedSnapshot.totalBytes * 2 : 0) +
+    (instance.remoteSnapshot ? instance.remoteSnapshot.totalBytes * 2 : 0)
   return headlessBytes + rendererBytes + instance.ringUtf8Bytes + snapshotBytes + extraQueueBytes
 }
 
@@ -181,6 +217,12 @@ function totalEstimatedResidentBytes(): number {
 function dropExpiredSnapshot(instance: WorkerTerminalInstance, now = Date.now()): void {
   if (instance.pinnedSnapshot && instance.pinnedSnapshot.expiresAt < now) {
     instance.pinnedSnapshot = undefined
+  }
+  if (instance.remoteSnapshot && instance.remoteSnapshot.expiresAt < now) {
+    instance.remoteSnapshot = undefined
+  }
+  if (instance.uncachedRemoteViewport && instance.uncachedRemoteViewport.expiresAt < now) {
+    instance.uncachedRemoteViewport = undefined
   }
 }
 
@@ -205,6 +247,15 @@ function reduceInstanceFootprint(
   target.estimatedResidentBytes = computeInstanceResidentBytes(target, extraQueueBytes)
   if (target.estimatedResidentBytes <= MAX_INSTANCE_RESIDENT_BYTES) {
     return { withinBudget: true }
+  }
+
+  // Evict disposable remote snapshots before trimming any local scrollback or delta ring.
+  if (target.remoteSnapshot) {
+    target.remoteSnapshot = undefined
+    target.estimatedResidentBytes = computeInstanceResidentBytes(target, extraQueueBytes)
+    if (target.estimatedResidentBytes <= MAX_INSTANCE_RESIDENT_BYTES) {
+      return { withinBudget: true }
+    }
   }
 
   // First drop retained scrollback lines while keeping current visible viewport intact.
@@ -238,6 +289,22 @@ function enforceGlobalMemoryBounds(activeInstance: WorkerTerminalInstance): bool
   }
 
   while (totalEstimatedResidentBytes() > MAX_TOTAL_RESIDENT_BYTES) {
+    let remoteVictim: WorkerTerminalInstance | undefined
+    for (const candidate of instances.values()) {
+      if (!candidate.remoteSnapshot) continue
+      if (
+        !remoteVictim ||
+        candidate.remoteSnapshot.totalBytes > (remoteVictim.remoteSnapshot?.totalBytes ?? 0)
+      ) {
+        remoteVictim = candidate
+      }
+    }
+    if (remoteVictim) {
+      remoteVictim.remoteSnapshot = undefined
+      remoteVictim.estimatedResidentBytes = computeInstanceResidentBytes(remoteVictim)
+      continue
+    }
+
     let victim: WorkerTerminalInstance | undefined
     for (const candidate of instances.values()) {
       const canTrim =
@@ -488,6 +555,8 @@ function handleResize(req: Extract<TerminalWorkerRequest, { type: 'resize' }>): 
     instance.rows = req.rows
     instance.terminal.resize(req.cols, req.rows)
     instance.pinnedSnapshot = undefined
+    instance.remoteSnapshot = undefined
+    instance.uncachedRemoteViewport = undefined
     const budgetOk = enforceGlobalMemoryBounds(instance)
     if (!budgetOk) {
       throw new Error('Terminal resize exceeds its 12 MiB memory budget.')
@@ -593,6 +662,306 @@ function handleSnapshot(
       nextOffset: hasMore ? nextOffset : null,
       inputModes: snap.inputModes,
     }
+  })
+  instance.pending = task.then(
+    () => undefined,
+    () => undefined,
+  )
+  return task
+}
+
+function buildRemoteSnapshotPage(params: {
+  readonly snapshotVersion: number
+  readonly seq: number
+  readonly cols: number
+  readonly rows: number
+  readonly text: string
+  readonly totalBytes: number
+  readonly inputModes: TerminalInputModes
+  readonly requestedOffset: number
+}) {
+  const startOffset = clampUtf16BoundaryLeft(
+    params.text,
+    Math.min(params.requestedOffset, params.text.length),
+  )
+  const snapshotEnvelopeOverheadBytes = measureJsonBytes({
+    kind: 'snapshot',
+    snapshotVersion: params.snapshotVersion,
+    seq: params.seq,
+    cols: params.cols,
+    rows: params.rows,
+    offset: startOffset,
+    totalBytes: params.totalBytes,
+    text: '',
+    nextOffset: Math.max(params.text.length, 9999),
+    inputModes: params.inputModes,
+  })
+  const { slice, nextOffset } = splitUtf16ByBudgets(
+    params.text,
+    startOffset,
+    snapshotEnvelopeOverheadBytes,
+    MAX_JSON_EVENT_PAYLOAD_BYTES,
+  )
+  const hasMore = nextOffset < params.text.length
+  return {
+    kind: 'snapshot' as const,
+    snapshotVersion: params.snapshotVersion,
+    seq: params.seq,
+    cols: params.cols,
+    rows: params.rows,
+    offset: startOffset,
+    totalBytes: params.totalBytes,
+    text: slice,
+    nextOffset: hasMore ? nextOffset : null,
+    inputModes: params.inputModes,
+  }
+}
+
+function handleRemoteView(
+  req: Extract<TerminalWorkerRequest, { type: 'remote-view' }>,
+): Promise<unknown> {
+  const instance = instances.get(req.terminalId)
+  if (!instance) return Promise.reject(new Error('Terminal instance not found.'))
+  const task = instance.pending.then(() => {
+    const now = Date.now()
+    for (const entry of instances.values()) {
+      dropExpiredSnapshot(entry, now)
+      entry.estimatedResidentBytes = computeInstanceResidentBytes(entry)
+    }
+
+    const modes = currentInputModes(instance)
+    const requestingNextPage = req.offset !== undefined && req.offset > 0
+    const geometryMatches =
+      (req.expectedCols === undefined || req.expectedCols === instance.cols) &&
+      (req.expectedRows === undefined || req.expectedRows === instance.rows)
+
+    if (!requestingNextPage && req.fromSeq !== undefined && geometryMatches) {
+      if (req.fromSeq === instance.seq) {
+        return {
+          kind: 'unchanged' as const,
+          seq: instance.seq,
+          cols: instance.cols,
+          rows: instance.rows,
+          inputModes: modes,
+        }
+      }
+      if (req.fromSeq >= instance.earliestCoveredSeq && req.fromSeq < instance.seq) {
+        const chunks: Array<{ seq: number; previousSeq: number; data: string }> = []
+        let expectedPrev = req.fromSeq
+        let runningBytes = measureJsonBytes({
+          kind: 'delta',
+          fromSeq: req.fromSeq,
+          toSeq: instance.seq,
+          hasMore: false,
+          chunks: [],
+          cols: instance.cols,
+          rows: instance.rows,
+          inputModes: modes,
+        })
+        for (const entry of instance.deltaRing) {
+          if (entry.seq <= req.fromSeq) continue
+          if (entry.previousSeq > expectedPrev) break
+          if (chunks.length >= 256) break
+          const candidate = {
+            seq: entry.seq,
+            previousSeq: entry.previousSeq,
+            data: entry.data,
+          }
+          const candidateBytes = measureJsonBytes(candidate) + (chunks.length > 0 ? 1 : 0)
+          if (runningBytes + candidateBytes > MAX_JSON_EVENT_PAYLOAD_BYTES) {
+            break
+          }
+          chunks.push(candidate)
+          runningBytes += candidateBytes
+          expectedPrev = entry.seq
+        }
+        if (chunks.length > 0) {
+          const last = chunks[chunks.length - 1]!
+          return {
+            kind: 'delta' as const,
+            fromSeq: req.fromSeq,
+            toSeq: last.seq,
+            hasMore: last.seq < instance.seq,
+            chunks,
+            cols: instance.cols,
+            rows: instance.rows,
+            inputModes: modes,
+          }
+        }
+      }
+    }
+
+    let requestedOffset = req.offset ?? 0
+    const uncachedMeta = instance.uncachedRemoteViewport
+    if (
+      requestingNextPage &&
+      geometryMatches &&
+      uncachedMeta !== undefined &&
+      uncachedMeta.expiresAt >= now &&
+      req.snapshotVersion === uncachedMeta.version &&
+      uncachedMeta.seq === instance.seq &&
+      uncachedMeta.cols === instance.cols &&
+      uncachedMeta.rows === instance.rows
+    ) {
+      const viewportText = trimSerializedScrollback(instance.serialize.serialize({ scrollback: 0 }))
+      if (
+        viewportText.length === uncachedMeta.totalChars &&
+        createHash('sha256').update(viewportText).digest('hex') === uncachedMeta.sha256
+      ) {
+        uncachedMeta.expiresAt = Math.min(
+          uncachedMeta.createdAt + REMOTE_SNAPSHOT_MAX_LIFETIME_MS,
+          now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+        )
+        const page = buildRemoteSnapshotPage({
+          snapshotVersion: uncachedMeta.version,
+          seq: uncachedMeta.seq,
+          cols: uncachedMeta.cols,
+          rows: uncachedMeta.rows,
+          text: viewportText,
+          totalBytes: uncachedMeta.totalBytes,
+          inputModes: modes,
+          requestedOffset,
+        })
+        return page
+      }
+      instance.uncachedRemoteViewport = undefined
+    }
+
+    let snap = instance.remoteSnapshot
+    const canContinueExisting =
+      requestingNextPage &&
+      geometryMatches &&
+      snap !== undefined &&
+      snap.expiresAt >= now &&
+      (req.snapshotVersion === undefined || snap.version === req.snapshotVersion) &&
+      snap.cols === instance.cols &&
+      snap.rows === instance.rows
+
+    if (canContinueExisting && snap) {
+      snap.expiresAt = Math.min(
+        snap.createdAt + REMOTE_SNAPSHOT_MAX_LIFETIME_MS,
+        now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+      )
+    } else {
+      requestedOffset = 0
+      const canReuseFresh =
+        snap !== undefined &&
+        snap.expiresAt >= now &&
+        snap.cols === instance.cols &&
+        snap.rows === instance.rows &&
+        (snap.seq === instance.seq || now - snap.createdAt <= REMOTE_SNAPSHOT_REUSE_WINDOW_MS)
+      if (canReuseFresh && snap) {
+        snap.expiresAt = Math.min(
+          snap.createdAt + REMOTE_SNAPSHOT_MAX_LIFETIME_MS,
+          now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+        )
+      } else {
+        instance.remoteSnapshot = undefined
+        instance.estimatedResidentBytes = computeInstanceResidentBytes(instance)
+        const configuredScrollback = instance.terminal.options.scrollback ?? MAX_SCROLLBACK_LINES
+        const scrollbackLevels = [configuredScrollback, 256, 64, 0].filter(
+          (level, idx, arr) => level <= configuredScrollback && arr.indexOf(level) === idx,
+        )
+        let chosen: { text: string; totalBytes: number } | undefined
+        let evictedOthers = false
+        let viewportFallbackText = ''
+        for (const scrollback of scrollbackLevels) {
+          const serialized = trimSerializedScrollback(instance.serialize.serialize({ scrollback }))
+          if (scrollback === 0) viewportFallbackText = serialized
+          const totalBytes = Buffer.byteLength(serialized, 'utf8')
+          const nextRemoteBytes = totalBytes * 2
+          const baseInstanceBytes = computeInstanceResidentBytes(instance)
+          let baseTotalBytes = totalEstimatedResidentBytes()
+          if (baseTotalBytes + nextRemoteBytes > MAX_TOTAL_RESIDENT_BYTES && !evictedOthers) {
+            evictedOthers = true
+            for (const other of instances.values()) {
+              if (other !== instance && other.remoteSnapshot) {
+                other.remoteSnapshot = undefined
+                other.estimatedResidentBytes = computeInstanceResidentBytes(other)
+              }
+            }
+            baseTotalBytes = totalEstimatedResidentBytes()
+          }
+          if (
+            baseInstanceBytes + nextRemoteBytes <= MAX_INSTANCE_RESIDENT_BYTES &&
+            baseTotalBytes + nextRemoteBytes <= MAX_TOTAL_RESIDENT_BYTES
+          ) {
+            chosen = { text: serialized, totalBytes }
+            break
+          }
+        }
+        if (!chosen) {
+          const totalBytes = Buffer.byteLength(viewportFallbackText, 'utf8')
+          const sha256 = createHash('sha256').update(viewportFallbackText).digest('hex')
+          const existingUncached = instance.uncachedRemoteViewport
+          let meta: UncachedRemoteViewportMeta
+          if (
+            existingUncached !== undefined &&
+            existingUncached.expiresAt >= now &&
+            existingUncached.seq === instance.seq &&
+            existingUncached.cols === instance.cols &&
+            existingUncached.rows === instance.rows &&
+            existingUncached.totalChars === viewportFallbackText.length &&
+            existingUncached.totalBytes === totalBytes &&
+            existingUncached.sha256 === sha256
+          ) {
+            existingUncached.expiresAt = Math.min(
+              existingUncached.createdAt + REMOTE_SNAPSHOT_MAX_LIFETIME_MS,
+              now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+            )
+            meta = existingUncached
+          } else {
+            meta = {
+              version: nextRemoteSnapshotVersion++,
+              seq: instance.seq,
+              cols: instance.cols,
+              rows: instance.rows,
+              totalChars: viewportFallbackText.length,
+              totalBytes,
+              sha256,
+              createdAt: now,
+              expiresAt: now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+            }
+            instance.uncachedRemoteViewport = meta
+          }
+          return buildRemoteSnapshotPage({
+            snapshotVersion: meta.version,
+            seq: meta.seq,
+            cols: meta.cols,
+            rows: meta.rows,
+            text: viewportFallbackText,
+            totalBytes: meta.totalBytes,
+            inputModes: modes,
+            requestedOffset: 0,
+          })
+        }
+        instance.uncachedRemoteViewport = undefined
+        snap = {
+          version: nextRemoteSnapshotVersion++,
+          seq: instance.seq,
+          text: chosen.text,
+          totalBytes: chosen.totalBytes,
+          cols: instance.cols,
+          rows: instance.rows,
+          inputModes: modes,
+          createdAt: now,
+          expiresAt: now + REMOTE_SNAPSHOT_IDLE_TTL_MS,
+        }
+        instance.remoteSnapshot = snap
+        instance.estimatedResidentBytes = computeInstanceResidentBytes(instance)
+      }
+    }
+
+    return buildRemoteSnapshotPage({
+      snapshotVersion: snap.version,
+      seq: snap.seq,
+      cols: snap.cols,
+      rows: snap.rows,
+      text: snap.text,
+      totalBytes: snap.totalBytes,
+      inputModes: snap.inputModes,
+      requestedOffset,
+    })
   })
   instance.pending = task.then(
     () => undefined,
@@ -770,6 +1139,8 @@ function handleDestroy(req: Extract<TerminalWorkerRequest, { type: 'destroy' }>)
   const instance = instances.get(req.terminalId)
   if (instance) {
     instance.pinnedSnapshot = undefined
+    instance.remoteSnapshot = undefined
+    instance.uncachedRemoteViewport = undefined
     instance.deltaRing.length = 0
     instance.serialize.dispose()
     instance.terminal.dispose()
@@ -797,6 +1168,9 @@ parentPort?.on('message', (message: TerminalWorkerRequest) => {
           break
         case 'snapshot':
           value = await handleSnapshot(message)
+          break
+        case 'remote-view':
+          value = await handleRemoteView(message)
           break
         case 'tail':
           value = await handleTail(message)

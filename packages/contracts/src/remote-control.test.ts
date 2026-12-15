@@ -6,10 +6,17 @@ import {
   formatSasDisplay,
   parsePairingCode,
   REMOTE_ALLOWED_RPC_METHODS,
+  remoteControlStatusSchema,
   validateRemoteRelayUrl,
   validateRemoteWorkspaceRelativePath,
 } from './remote-control.js'
 import { targetHostKeySchema } from './runtime-and-sessions.js'
+import {
+  remoteTerminalAccessModeSchema,
+  remoteTerminalCapabilitiesSchema,
+  terminalRemoteViewInputSchema,
+  terminalRemoteViewResultSchema,
+} from './terminal.js'
 import { utilityRequestSchema } from './utility-protocol.js'
 
 describe('validateRemoteRelayUrl', () => {
@@ -88,9 +95,11 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     ).toBe(false)
 
     const blocked = [
-      'terminal.write.request',
-      'terminal.create.request',
-      'project-scripts.run.request',
+      'terminal.snapshot.request',
+      'terminal.subscribe.request',
+      'project-scripts.save.request',
+      'project-scripts.delete.request',
+      'project-scripts.reorder.request',
       'runtime-preparation.path.update.request',
       'runtime-preparation.enabled.set.request',
       'runtime-preparation.path.reset.request',
@@ -331,6 +340,146 @@ describe('auditRemoteRpcRequest & path security guards', () => {
         type: 'provider-usage.get.request',
         requestId,
         ...usageGet.payload,
+      }).success,
+    ).toBe(true)
+  })
+
+  it('validates remote terminal Module 1 & 2 contracts, allowlist methods, and 48 KiB result budget', () => {
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.capabilities.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.remote-view.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.claim-control.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.create.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.write.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.resize.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.close.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('project-scripts.run.request')).toBe(true)
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('terminal.snapshot.request')).toBe(false)
+
+    expect(remoteTerminalAccessModeSchema.parse('off')).toBe('off')
+    expect(remoteTerminalAccessModeSchema.parse('readonly')).toBe('readonly')
+    expect(remoteTerminalAccessModeSchema.parse('interactive')).toBe('interactive')
+    expect(remoteTerminalAccessModeSchema.safeParse('admin').success).toBe(false)
+
+    expect(
+      remoteTerminalCapabilitiesSchema.safeParse({
+        version: 1,
+        access: 'readonly',
+        canView: true,
+        canControl: false,
+        canRunSavedScripts: false,
+      }).success,
+    ).toBe(true)
+
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const terminalId = '22222222-2222-4222-8222-222222222222'
+    const baseTerminal = {
+      id: terminalId,
+      projectId,
+      index: 1,
+      title: 'vitest',
+      shell: 'zsh',
+      cwd: '.',
+      state: 'running' as const,
+      hasActiveChild: false,
+      childCount: 0,
+      cols: 80,
+      rows: 24,
+      seq: 5,
+      inputEpoch: 1,
+      inputModes: { bracketedPaste: false, applicationCursor: false },
+    }
+
+    expect(
+      terminalRemoteViewInputSchema.safeParse({
+        projectId,
+        terminalId,
+        expectedInputEpoch: 1,
+        expectedCols: 80,
+        expectedRows: 24,
+        fromSeq: 2,
+      }).success,
+    ).toBe(true)
+
+    expect(
+      terminalRemoteViewResultSchema.safeParse({
+        kind: 'unchanged',
+        terminal: baseTerminal,
+        seq: 5,
+      }).success,
+    ).toBe(true)
+
+    expect(
+      terminalRemoteViewResultSchema.safeParse({
+        kind: 'delta',
+        terminal: baseTerminal,
+        fromSeq: 2,
+        toSeq: 5,
+        hasMore: true,
+        chunks: [{ seq: 3, previousSeq: 2, data: 'hello\r\n' }],
+      }).success,
+    ).toBe(true)
+
+    expect(
+      terminalRemoteViewResultSchema.safeParse({
+        kind: 'delta',
+        terminal: baseTerminal,
+        fromSeq: 2,
+        toSeq: 5,
+        hasMore: false,
+        chunks: [{ seq: 3, previousSeq: 2, data: 'x'.repeat(50 * 1024) }],
+      }).success,
+    ).toBe(false)
+
+    expect(
+      terminalRemoteViewResultSchema.safeParse({
+        kind: 'snapshot',
+        terminal: baseTerminal,
+        snapshotVersion: 1,
+        seq: 5,
+        cols: 80,
+        rows: 24,
+        offset: 0,
+        totalBytes: 12,
+        text: 'hello world\n',
+        nextOffset: null,
+        inputModes: { bracketedPaste: false, applicationCursor: false },
+      }).success,
+    ).toBe(true)
+
+    expect(
+      terminalRemoteViewResultSchema.safeParse({
+        kind: 'snapshot',
+        terminal: baseTerminal,
+        snapshotVersion: 5,
+        seq: 5,
+        cols: 80,
+        rows: 24,
+        offset: 0,
+        totalBytes: 60 * 1024,
+        text: 'y'.repeat(50 * 1024),
+        nextOffset: null,
+        inputModes: { bracketedPaste: false, applicationCursor: false },
+      }).success,
+    ).toBe(false)
+
+    expect(
+      remoteControlStatusSchema.safeParse({
+        relayConfigured: false,
+        hasRelayToken: false,
+        relayConnected: false,
+        hostEnabled: false,
+        terminalAccess: 'readonly',
+        hostDeviceId: 'a'.repeat(32),
+        hostDeviceName: 'Studio',
+        hostPlatform: 'darwin',
+        authorizedClients: [],
+        addedHosts: [],
+        activeHost: {
+          hostKey: 'local',
+          kind: 'local',
+          hostPlatform: 'darwin',
+          connectionState: 'connected',
+        },
       }).success,
     ).toBe(true)
   })

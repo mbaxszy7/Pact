@@ -31,6 +31,7 @@ const FRAME_ACTIVITY = 0x03
 const FRAME_EXIT = 0x04
 const FRAME_ERROR = 0x05
 const FRAME_SHELL_EXITED = 0x06
+const FRAME_INPUT_ACK = 0x07
 
 const FRAME_INPUT = 0x10
 const FRAME_RESIZE = 0x11
@@ -38,6 +39,7 @@ const FRAME_SHUTDOWN = 0x13
 const FRAME_PING_ACTIVITY = 0x14
 
 const MAX_INCOMING_FRAME_BYTES = 1024 * 1024
+const MAX_HELPER_STDIN_BUFFERED_BYTES = 128 * 1024
 const MAX_BINARY_BYTES = 4 * 1024 * 1024
 const MAX_METADATA_BYTES = 4096
 const STDERR_CAP_BYTES = 4096
@@ -452,6 +454,8 @@ export class TerminalHelperClient {
   private startupTimer: ReturnType<typeof setTimeout> | undefined
   private startupReject: ((error: Error) => void) | undefined
   private pendingResize: { cols: number; rows: number } | undefined
+  private helperInputCreditBytes: number | undefined
+  private unackedHelperInputBytes = 0
   private oversizedFrameLen: number | null = null
   private oversizedFrameType: number | null = null
 
@@ -588,6 +592,13 @@ export class TerminalHelperClient {
     this.child.stdout.resume()
   }
 
+  private canSendNonShutdownControl(): boolean {
+    return (
+      this.helperInputCreditBytes === undefined ||
+      this.unackedHelperInputBytes + 4096 <= this.helperInputCreditBytes
+    )
+  }
+
   writeInput(data: string): boolean {
     if (
       this.exited ||
@@ -600,7 +611,22 @@ export class TerminalHelperClient {
     ) {
       return false
     }
-    return this.sendFrame(FRAME_INPUT, Buffer.from(data, 'utf8'))
+    const payload = Buffer.from(data, 'utf8')
+    const frameBytes = 5 + payload.length
+    if (this.child.stdin.writableLength + frameBytes > MAX_HELPER_STDIN_BUFFERED_BYTES) {
+      return false
+    }
+    if (
+      this.helperInputCreditBytes !== undefined &&
+      this.unackedHelperInputBytes + frameBytes > this.helperInputCreditBytes
+    ) {
+      return false
+    }
+    const sent = this.sendFrame(FRAME_INPUT, payload)
+    if (sent && this.helperInputCreditBytes !== undefined) {
+      this.unackedHelperInputBytes += frameBytes
+    }
+    return sent
   }
 
   resize(cols: number, rows: number): void {
@@ -611,7 +637,8 @@ export class TerminalHelperClient {
       !this.readySettled ||
       !this.child ||
       this.child.stdin.destroyed ||
-      !this.child.stdin.writable
+      !this.child.stdin.writable ||
+      !this.canSendNonShutdownControl()
     ) {
       this.pendingResize = { cols: clampedCols, rows: clampedRows }
       return
@@ -624,7 +651,14 @@ export class TerminalHelperClient {
   }
 
   requestActivityPing(): void {
-    if (this.exited || !this.child || !this.child.stdin.writable) return
+    if (
+      this.exited ||
+      !this.child ||
+      !this.child.stdin.writable ||
+      !this.canSendNonShutdownControl()
+    ) {
+      return
+    }
     this.sendFrame(FRAME_PING_ACTIVITY, Buffer.alloc(0))
   }
 
@@ -748,6 +782,18 @@ export class TerminalHelperClient {
       if (text) this.callbacks.onOutput(text)
       return
     }
+    if (frameType === FRAME_INPUT_ACK) {
+      if (payload.length >= 4) {
+        const consumed = payload.readUInt32BE(0)
+        this.unackedHelperInputBytes = Math.max(0, this.unackedHelperInputBytes - consumed)
+        if (this.pendingResize && this.canSendNonShutdownControl()) {
+          const pending = this.pendingResize
+          this.pendingResize = undefined
+          this.resize(pending.cols, pending.rows)
+        }
+      }
+      return
+    }
     let parsedValue: unknown
     try {
       parsedValue = JSON.parse(payload.toString('utf8'))
@@ -767,6 +813,10 @@ export class TerminalHelperClient {
 
     if (frameType === FRAME_READY) {
       if (this.startupTimer) clearTimeout(this.startupTimer)
+      const credit = readNum('inputCreditBytes')
+      if (credit !== null && credit > 0) {
+        this.helperInputCreditBytes = Math.floor(credit)
+      }
       const info: TerminalHelperReady = {
         protocolVersion: readNum('protocolVersion') ?? 1,
         pid: readNum('pid') ?? 0,

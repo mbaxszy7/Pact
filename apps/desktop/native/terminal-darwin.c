@@ -31,6 +31,7 @@ enum {
   FRAME_EXIT = 0x04,
   FRAME_ERROR = 0x05,
   FRAME_SHELL_EXITED = 0x06,
+  FRAME_INPUT_ACK = 0x07,
 
   FRAME_INPUT = 0x10,
   FRAME_RESIZE = 0x11,
@@ -44,6 +45,8 @@ enum {
 #define MAX_ROWS 160
 #define MAX_FRAME_BYTES (128U * 1024U)
 #define MAX_IO_QUEUE_BYTES (64U * 1024U)
+#define MAX_PTY_OUT_BYTES (256U * 1024U)
+#define PTY_WRITE_STALL_ESCAPE_MS 500ULL
 #define HOST_OUT_PAUSE_BYTES (64U * 1024U)
 #define HOST_OUT_RESUME_BYTES (16U * 1024U)
 #define MAX_RELATED_PIDS 4096
@@ -150,6 +153,40 @@ static void queue_consume(struct ByteQueue *q, size_t n) {
   }
   memmove(q->data, q->data + n, q->len - n);
   q->len -= n;
+}
+
+static void drain_pty_out(int master_fd, struct ByteQueue *pty_out, uint64_t *last_progress_ms) {
+  if (master_fd < 0 || pty_out->len == 0) return;
+  while (pty_out->len > 0) {
+    ssize_t wn = write(master_fd, pty_out->data, pty_out->len);
+    if (wn > 0) {
+      queue_consume(pty_out, (size_t)wn);
+      if (last_progress_ms) *last_progress_ms = now_ms();
+    } else if (wn < 0 && errno == EINTR) {
+      continue;
+    } else if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      break;
+    } else {
+      pty_out->len = 0;
+      break;
+    }
+  }
+}
+
+static bool in_buf_has_shutdown_frame(const struct ByteQueue *in_buf) {
+  size_t off = 0;
+  while (in_buf->len - off >= 5U) {
+    uint8_t ftype = in_buf->data[off];
+    uint32_t flen = ((uint32_t)in_buf->data[off + 1U] << 24) |
+                    ((uint32_t)in_buf->data[off + 2U] << 16) |
+                    ((uint32_t)in_buf->data[off + 3U] << 8) |
+                    (uint32_t)in_buf->data[off + 4U];
+    if (flen > MAX_FRAME_BYTES) return false;
+    if (in_buf->len - off < 5U + (size_t)flen) return false;
+    if (ftype == FRAME_SHUTDOWN) return true;
+    off += 5U + (size_t)flen;
+  }
+  return false;
 }
 
 static bool enqueue_frame(struct ByteQueue *out, uint8_t type, const uint8_t *payload, uint32_t len) {
@@ -922,12 +959,13 @@ int main(int argc, char **argv) {
   snprintf(
       ready_json,
       sizeof(ready_json),
-      "{\"protocolVersion\":1,\"pid\":%d,\"pgid\":%d,\"sid\":%d,\"startedAtMs\":%llu,\"shell\":\"%s\"}",
+      "{\"protocolVersion\":1,\"pid\":%d,\"pgid\":%d,\"sid\":%d,\"startedAtMs\":%llu,\"shell\":\"%s\",\"inputCreditBytes\":%u}",
       (int)shell_pid,
       (int)shell_pid,
       (int)shell_sid,
       (unsigned long long)now_ms(),
-      eshell);
+      eshell,
+      (unsigned)MAX_PTY_OUT_BYTES);
   (void)enqueue_frame(&host_out, FRAME_READY, (const uint8_t *)ready_json, (uint32_t)strlen(ready_json));
 
   struct ActivitySnapshot last_activity;
@@ -946,8 +984,10 @@ int main(int argc, char **argv) {
   bool cooperative_sent = false;
   bool force_kill_sent = false;
   bool pty_read_paused = false;
+  bool escape_read_latched = false;
   uint64_t shutdown_deadline_ms = 0;
   uint64_t force_kill_at_ms = 0;
+  uint64_t last_pty_write_progress_ms = now_ms();
 
   for (;;) {
     if (!shell_exited) {
@@ -1029,7 +1069,17 @@ int main(int argc, char **argv) {
     int nfds = 0;
     int idx_stdin = -1, idx_stdout = -1, idx_master = -1, idx_sig = -1;
 
-    if (!stdin_eof && in_buf.len < MAX_IO_QUEUE_BYTES) {
+    bool pty_stalled_for_shutdown =
+        pty_out.len > 0 && now >= last_pty_write_progress_ms + PTY_WRITE_STALL_ESCAPE_MS;
+    if (pty_stalled_for_shutdown || shutdown_requested) {
+      escape_read_latched = true;
+    } else if (pty_out.len == 0 && in_buf.len < MAX_IO_QUEUE_BYTES) {
+      escape_read_latched = false;
+    }
+    size_t stdin_read_limit = escape_read_latched
+                                  ? (MAX_IO_QUEUE_BYTES + MAX_PTY_OUT_BYTES)
+                                  : MAX_IO_QUEUE_BYTES;
+    if (!stdin_eof && in_buf.len < stdin_read_limit) {
       idx_stdin = nfds;
       fds[nfds++] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
     }
@@ -1049,7 +1099,7 @@ int main(int argc, char **argv) {
     idx_sig = nfds;
     fds[nfds++] = (struct pollfd){.fd = g_sigchld_pipe[0], .events = POLLIN};
 
-    int timeout_ms = (shell_exited || shutdown_requested) ? 20 : 250;
+    int timeout_ms = (shell_exited || shutdown_requested || pty_out.len > 0) ? 20 : 250;
     int pr = poll(fds, (nfds_t)nfds, timeout_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
@@ -1063,7 +1113,7 @@ int main(int argc, char **argv) {
     if (idx_stdin >= 0 && (fds[idx_stdin].revents & (POLLIN | POLLHUP | POLLERR))) {
       uint8_t chunk[32768];
       for (;;) {
-        if (in_buf.len >= MAX_IO_QUEUE_BYTES) break;
+        if (in_buf.len >= stdin_read_limit) break;
         ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
         if (n > 0) {
           if (!queue_append(&in_buf, chunk, (size_t)n)) {
@@ -1076,6 +1126,7 @@ int main(int argc, char **argv) {
           stdin_eof = true;
           if (!shutdown_requested) {
             shutdown_requested = true;
+            pty_out.len = 0;
             shutdown_deadline_ms = now_ms() + 2000ULL;
             if (!cooperative_sent) {
               cooperative_sent = true;
@@ -1091,81 +1142,90 @@ int main(int argc, char **argv) {
           break;
         }
       }
+    }
 
-      while (in_buf.len >= 5) {
-        uint8_t ftype = in_buf.data[0];
-        uint32_t flen = ((uint32_t)in_buf.data[1] << 24) |
-                        ((uint32_t)in_buf.data[2] << 16) |
-                        ((uint32_t)in_buf.data[3] << 8) |
-                        (uint32_t)in_buf.data[4];
-        if (flen > MAX_FRAME_BYTES) {
-          stdin_eof = true;
-          shutdown_requested = true;
-          shutdown_force = true;
-          break;
-        }
-        if (in_buf.len < 5U + (size_t)flen) break;
-        const uint8_t *payload = in_buf.data + 5;
+    if (idx_master >= 0 && (fds[idx_master].revents & POLLOUT) && pty_out.len > 0) {
+      drain_pty_out(master_fd, &pty_out, &last_pty_write_progress_ms);
+    }
 
-        if (ftype == FRAME_INPUT && !pty_eof && !shell_exited && flen > 0) {
-          if (pty_out.len + flen <= MAX_IO_QUEUE_BYTES) {
-            (void)queue_append(&pty_out, payload, flen);
-          }
-        } else if (ftype == FRAME_RESIZE && flen == 4 && master_fd >= 0) {
-          uint16_t nc = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
-          uint16_t nr = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
-          if (nc >= MIN_COLS && nc <= MAX_COLS && nr >= MIN_ROWS && nr <= MAX_ROWS) {
-            ws.ws_col = nc;
-            ws.ws_row = nr;
-            (void)ioctl(master_fd, TIOCSWINSZ, &ws);
-          }
-        } else if (ftype == FRAME_SHUTDOWN && flen >= 5) {
-          shutdown_requested = true;
-          shutdown_force = payload[0] != 0;
-          uint32_t grace_ms = ((uint32_t)payload[1] << 24) |
-                              ((uint32_t)payload[2] << 16) |
-                              ((uint32_t)payload[3] << 8) |
-                              (uint32_t)payload[4];
-          if (grace_ms > 10000U) grace_ms = 10000U;
-          shutdown_deadline_ms = now_ms() + (uint64_t)grace_ms;
-          if (shutdown_force) {
-            force_kill_sent = true;
-            force_kill_at_ms = now_ms();
-            (void)send_force_kill_session(
-                shell_pid, shell_sid, shell_start_us, shell_exited, &known, &identity_anomaly);
-          } else if (!cooperative_sent) {
-            cooperative_sent = true;
-            send_cooperative_shutdown(
-                master_fd, shell_pid, shell_sid, shell_start_us, shell_exited, &known, &identity_anomaly);
-          }
-        } else if (ftype == FRAME_PING_ACTIVITY) {
-          struct ActivitySnapshot cur = inspect_activity(
-              master_fd, shell_pid, shell_sid, shell_start_us, &known, &identity_anomaly);
-          last_activity = cur;
-          last_activity_check = now_ms();
-          enqueue_activity_frame(&host_out, &cur);
-        }
-
-        queue_consume(&in_buf, 5U + (size_t)flen);
+    while (in_buf.len >= 5) {
+      uint8_t ftype = in_buf.data[0];
+      uint32_t flen = ((uint32_t)in_buf.data[1] << 24) |
+                      ((uint32_t)in_buf.data[2] << 16) |
+                      ((uint32_t)in_buf.data[3] << 8) |
+                      (uint32_t)in_buf.data[4];
+      if (flen > MAX_FRAME_BYTES) {
+        stdin_eof = true;
+        shutdown_requested = true;
+        shutdown_force = true;
+        break;
       }
+      if (in_buf.len < 5U + (size_t)flen) break;
+      const uint8_t *payload = in_buf.data + 5;
+
+      if (ftype == FRAME_INPUT) {
+        if (shutdown_requested || in_buf_has_shutdown_frame(&in_buf)) {
+          pty_out.len = 0;
+        } else if (!pty_eof && !shell_exited && flen > 0) {
+          drain_pty_out(master_fd, &pty_out, &last_pty_write_progress_ms);
+          if (pty_out.len + (size_t)flen > MAX_PTY_OUT_BYTES) {
+            // Backpressure: hold FRAME_INPUT in in_buf until master_fd POLLOUT drains pty_out.
+            break;
+          }
+          if (pty_out.len == 0) {
+            last_pty_write_progress_ms = now_ms();
+          }
+          (void)queue_append(&pty_out, payload, flen);
+          drain_pty_out(master_fd, &pty_out, &last_pty_write_progress_ms);
+        }
+        uint32_t consumed_bytes = 5U + flen;
+        uint8_t ack_payload[4] = {
+            (uint8_t)((consumed_bytes >> 24) & 0xffU),
+            (uint8_t)((consumed_bytes >> 16) & 0xffU),
+            (uint8_t)((consumed_bytes >> 8) & 0xffU),
+            (uint8_t)(consumed_bytes & 0xffU),
+        };
+        (void)enqueue_frame(&host_out, FRAME_INPUT_ACK, ack_payload, 4U);
+      } else if (ftype == FRAME_RESIZE && flen == 4 && master_fd >= 0) {
+        uint16_t nc = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
+        uint16_t nr = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
+        if (nc >= MIN_COLS && nc <= MAX_COLS && nr >= MIN_ROWS && nr <= MAX_ROWS) {
+          ws.ws_col = nc;
+          ws.ws_row = nr;
+          (void)ioctl(master_fd, TIOCSWINSZ, &ws);
+        }
+      } else if (ftype == FRAME_SHUTDOWN && flen >= 5) {
+        shutdown_requested = true;
+        pty_out.len = 0;
+        shutdown_force = payload[0] != 0;
+        uint32_t grace_ms = ((uint32_t)payload[1] << 24) |
+                            ((uint32_t)payload[2] << 16) |
+                            ((uint32_t)payload[3] << 8) |
+                            (uint32_t)payload[4];
+        if (grace_ms > 10000U) grace_ms = 10000U;
+        shutdown_deadline_ms = now_ms() + (uint64_t)grace_ms;
+        if (shutdown_force) {
+          force_kill_sent = true;
+          force_kill_at_ms = now_ms();
+          (void)send_force_kill_session(
+              shell_pid, shell_sid, shell_start_us, shell_exited, &known, &identity_anomaly);
+        } else if (!cooperative_sent) {
+          cooperative_sent = true;
+          send_cooperative_shutdown(
+              master_fd, shell_pid, shell_sid, shell_start_us, shell_exited, &known, &identity_anomaly);
+        }
+      } else if (ftype == FRAME_PING_ACTIVITY) {
+        struct ActivitySnapshot cur = inspect_activity(
+            master_fd, shell_pid, shell_sid, shell_start_us, &known, &identity_anomaly);
+        last_activity = cur;
+        last_activity_check = now_ms();
+        enqueue_activity_frame(&host_out, &cur);
+      }
+
+      queue_consume(&in_buf, 5U + (size_t)flen);
     }
 
     if (idx_master >= 0) {
-      if ((fds[idx_master].revents & POLLOUT) && pty_out.len > 0) {
-        while (pty_out.len > 0) {
-          ssize_t wn = write(master_fd, pty_out.data, pty_out.len);
-          if (wn > 0) {
-            queue_consume(&pty_out, (size_t)wn);
-          } else if (wn < 0 && errno == EINTR) {
-            continue;
-          } else if (wn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            break;
-          } else {
-            pty_out.len = 0;
-            break;
-          }
-        }
-      }
       if ((fds[idx_master].revents & (POLLIN | POLLHUP | POLLERR)) &&
           host_out.len < HOST_OUT_PAUSE_BYTES) {
         uint8_t pbuf[32768];

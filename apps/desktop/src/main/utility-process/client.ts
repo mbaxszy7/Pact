@@ -173,6 +173,8 @@ import {
   type SkillCatalogRead,
   type SkillDocument,
   type SkillDocumentRead,
+  type TerminalClaimControlInput,
+  type TerminalClaimControlResult,
   type TerminalCloseInput,
   type TerminalCloseResult,
   type TerminalCreateInput,
@@ -180,8 +182,12 @@ import {
   type TerminalListResult,
   type TerminalOutputEvent,
   type TerminalPortRevokedEvent,
+  type TerminalReleaseRemoteControlInput,
+  type TerminalReleaseRemoteControlResult,
   type TerminalResizeInput,
   type TerminalResizeResult,
+  type TerminalRemoteViewInput,
+  type TerminalRemoteViewResult,
   type TerminalSnapshotInput,
   type TerminalSnapshotResult,
   type TerminalStateEvent,
@@ -532,16 +538,33 @@ export interface UtilityProcessClient {
     input: ProjectImageReadInput,
     remoteRestricted?: boolean,
   ): Promise<RpcResult<ProjectImage>>
-  listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>>
-  createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>>
+  listTerminals(input: TerminalListInput, ownerKey?: string): Promise<RpcResult<TerminalListResult>>
+  createTerminal(input: TerminalCreateInput, ownerKey?: string): Promise<RpcResult<TerminalSummary>>
   setTerminalVisibility(
     input: TerminalVisibilityInput,
   ): Promise<RpcResult<TerminalVisibilityResult>>
   releaseProjectTerminalViews(projectId: string): Promise<RpcResult<{ released: true }>>
-  writeTerminal(input: TerminalWriteInput): Promise<RpcResult<TerminalWriteResult>>
-  resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>>
+  writeTerminal(
+    input: TerminalWriteInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalWriteResult>>
+  resizeTerminal(
+    input: TerminalResizeInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalResizeResult>>
   closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>>
   readTerminalSnapshot(input: TerminalSnapshotInput): Promise<RpcResult<TerminalSnapshotResult>>
+  readRemoteTerminalView?(
+    input: TerminalRemoteViewInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalRemoteViewResult>>
+  claimTerminalControl?(
+    input: TerminalClaimControlInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalClaimControlResult>>
+  releaseRemoteTerminalControl?(
+    input: TerminalReleaseRemoteControlInput,
+  ): Promise<RpcResult<TerminalReleaseRemoteControlResult>>
   readTerminalTail?(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>>
   listProjectScripts?(input: ProjectScriptsListInput): Promise<RpcResult<ProjectScriptsListResult>>
   saveProjectScript?(input: ProjectScriptSaveInput): Promise<RpcResult<ProjectScript>>
@@ -554,7 +577,10 @@ export interface UtilityProcessClient {
   previewPackageJsonScripts?(
     input: ProjectScriptPackageJsonPreviewInput,
   ): Promise<RpcResult<ProjectScriptPackageJsonPreviewResult>>
-  runProjectScript?(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>>
+  runProjectScript?(
+    input: ProjectScriptRunInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<ProjectScriptRunResult>>
   subscribeTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   subscribeTerminalState(listener: (event: TerminalStateEvent) => void): () => void
   subscribeTerminalPortRevoked?(listener: (event: TerminalPortRevokedEvent) => void): () => void
@@ -1882,24 +1908,31 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   }
 
   // ── Terminals & Tracked Mirror ──────────────────────────────────────────
-  async listTerminals(input: TerminalListInput): Promise<RpcResult<TerminalListResult>> {
+  async listTerminals(
+    input: TerminalListInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalListResult>> {
     const result = await this.transport.callResult(
-      { type: 'terminal.list.request', input },
+      { type: 'terminal.list.request', input, ...(ownerKey ? { ownerKey } : {}) },
       'terminal.list.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected terminal list response.',
     )
-    if (result.ok) {
+    if (result.ok && !ownerKey) {
       this.terminalMirror.syncProjectList(input.projectId, result.value.terminals)
     }
     return result
   }
-  createTerminal(input: TerminalCreateInput): Promise<RpcResult<TerminalSummary>> {
-    return this.transport.callResult(
-      { type: 'terminal.create.request', input },
+  createTerminal(
+    input: TerminalCreateInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalSummary>> {
+    return this.transport.callUncertain(
+      { type: 'terminal.create.request', input, ...(ownerKey ? { ownerKey } : {}) },
       'terminal.create.response',
       6_000,
       'Unexpected terminal create response.',
+      'Terminal creation result is uncertain. Refresh terminals before retrying.',
     )
   }
   setTerminalVisibility(
@@ -1917,28 +1950,37 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       this.setTerminalVisibility(input),
     )
   }
-  writeTerminal(input: TerminalWriteInput): Promise<RpcResult<TerminalWriteResult>> {
-    return this.transport.callResult(
-      { type: 'terminal.write.request', input },
+  writeTerminal(
+    input: TerminalWriteInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalWriteResult>> {
+    return this.transport.callUncertain(
+      { type: 'terminal.write.request', input, ...(ownerKey ? { ownerKey } : {}) },
       'terminal.write.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected terminal write response.',
+      'Terminal input delivery is uncertain; check terminal output before retrying.',
     )
   }
-  resizeTerminal(input: TerminalResizeInput): Promise<RpcResult<TerminalResizeResult>> {
-    return this.transport.callResult(
-      { type: 'terminal.resize.request', input },
+  resizeTerminal(
+    input: TerminalResizeInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalResizeResult>> {
+    return this.transport.callUncertain(
+      { type: 'terminal.resize.request', input, ...(ownerKey ? { ownerKey } : {}) },
       'terminal.resize.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected terminal resize response.',
+      'Terminal resize result is uncertain. Refresh terminal state to confirm geometry.',
     )
   }
   async closeTerminal(input: TerminalCloseInput): Promise<RpcResult<TerminalCloseResult>> {
-    const result = await this.transport.callResult(
+    const result = await this.transport.callUncertain(
       { type: 'terminal.close.request', input },
       'terminal.close.response',
       6_000,
       'Unexpected terminal close response.',
+      'Terminal close result is uncertain. Check open terminals before retrying.',
     )
     if (result.ok && result.value.closed) {
       this.terminalMirror.recordClosed(input.terminalId)
@@ -1951,6 +1993,39 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'terminal.snapshot.response',
       15_000,
       'Unexpected terminal snapshot response.',
+    )
+  }
+  readRemoteTerminalView(
+    input: TerminalRemoteViewInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalRemoteViewResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.remote-view.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      'terminal.remote-view.response',
+      15_000,
+      'Unexpected remote terminal view response.',
+    )
+  }
+  claimTerminalControl(
+    input: TerminalClaimControlInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<TerminalClaimControlResult>> {
+    return this.transport.callUncertain(
+      { type: 'terminal.claim-control.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      'terminal.claim-control.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected terminal claim control response.',
+      'Terminal control takeover result is uncertain. Refresh terminal state before retrying.',
+    )
+  }
+  releaseRemoteTerminalControl(
+    input: TerminalReleaseRemoteControlInput,
+  ): Promise<RpcResult<TerminalReleaseRemoteControlResult>> {
+    return this.transport.callResult(
+      { type: 'terminal.release-remote-control.request', input },
+      'terminal.release-remote-control.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected release remote terminal control response.',
     )
   }
   readTerminalTail(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>> {
@@ -2007,12 +2082,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected package.json preview response.',
     )
   }
-  runProjectScript(input: ProjectScriptRunInput): Promise<RpcResult<ProjectScriptRunResult>> {
-    return this.transport.callResult(
-      { type: 'project-scripts.run.request', input },
+  runProjectScript(
+    input: ProjectScriptRunInput,
+    ownerKey?: string,
+  ): Promise<RpcResult<ProjectScriptRunResult>> {
+    return this.transport.callUncertain(
+      { type: 'project-scripts.run.request', input, ...(ownerKey ? { ownerKey } : {}) },
       'project-scripts.run.response',
       10_000,
       'Unexpected run project script response.',
+      'Project script start result is uncertain. Check open terminals before retrying.',
     )
   }
   getTrackedTerminal(terminalId: string): TerminalSummary | undefined {

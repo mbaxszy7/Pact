@@ -603,6 +603,17 @@ export const enSettingsShellCatalog = {
     other: 'On · {count} online',
   },
   'remote_control.host.e2ee_badge': 'End-to-end encrypted',
+  'remote_control.host.terminal_title': 'Remote terminal access',
+  'remote_control.host.terminal_default': 'Default',
+  'remote_control.host.terminal_mode.off': 'Off',
+  'remote_control.host.terminal_mode.readonly': 'Read-only',
+  'remote_control.host.terminal_mode.interactive': 'Interactive',
+  'remote_control.host.terminal_desc.off':
+    'Hides terminals and @terminal mentions from remote devices.',
+  'remote_control.host.terminal_desc.readonly':
+    'Remote devices can view live output, copy logs, and attach @terminal errors to chat without typing or running scripts.',
+  'remote_control.host.terminal_desc.interactive':
+    'Remote devices can create or close terminals, type commands, and run saved project scripts.',
   'remote_control.host.pair_title': 'Authorize another computer',
   'remote_control.host.pair_desc':
     'Generate a single-use pairing code and enter it in “Add remote device” on the other computer.',

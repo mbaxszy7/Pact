@@ -67,6 +67,7 @@ export interface RunScriptCommandInput {
   readonly title: string
   readonly cols?: number | undefined
   readonly rows?: number | undefined
+  readonly ownerKey?: string | undefined
   /** Invoked synchronously right before PTY write to verify script version & retrieve command. */
   readonly resolveCommand: () => RpcResult<string>
 }
@@ -79,6 +80,8 @@ export interface RunScriptCommandResult {
 
 export interface ScriptManagedTerminalEntry {
   summary: TerminalSummary
+  controllerOwnerKey?: string | undefined
+  controllerGeneration?: number | undefined
   helper: TerminalHelperClient
   closingPromise?: Promise<boolean> | undefined
   enqueuedOutputSeq: number
@@ -99,6 +102,7 @@ export interface ScriptManagedTerminalEntry {
 export interface TerminalScriptExecutionHost<TEntry extends ScriptManagedTerminalEntry> {
   readonly isDisposed: () => boolean
   readonly isQuitSealed: () => boolean
+  readonly isCallerAuthorized?: (() => boolean) | undefined
   readonly projectCatalog: ProjectCatalogRepository
   readonly isProjectArchiveLocked: (projectId: string) => boolean
   readonly isWorktreeArchiveLocked: (worktreeId: string) => boolean
@@ -115,7 +119,10 @@ export interface TerminalScriptExecutionHost<TEntry extends ScriptManagedTermina
   readonly terminals: Map<string, TEntry>
   readonly activeByProject: Map<string, string>
   readonly workerRequestTimeoutMs: number
-  readonly createForScript: (input: TerminalCreateInput) => Promise<RpcResult<TerminalSummary>>
+  readonly createForScript: (
+    input: TerminalCreateInput,
+    ownerKey?: string,
+  ) => Promise<RpcResult<TerminalSummary>>
   readonly emitStateUpsert?: (summary: TerminalSummary) => void
   readonly shutdownEntry: (
     entry: TEntry,
@@ -274,6 +281,15 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
 
   const afterPathAdmission = checkWorkspaceAdmission()
   if (!afterPathAdmission.ok) return afterPathAdmission
+  if (host.isCallerAuthorized && !host.isCallerAuthorized()) {
+    return {
+      ok: false,
+      error: {
+        code: 'PERMISSION_DENIED',
+        message: 'Remote terminal control was revoked before the script started.',
+      },
+    }
+  }
   if (
     afterPathAdmission.value.cwd !== initialAdmission.value.cwd ||
     afterPathAdmission.value.worktreeId !== initialAdmission.value.worktreeId
@@ -288,10 +304,12 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
   }
 
   // Attempt clean, provably idle same-CWD terminal reuse synchronously (zero await before write).
+  const callerOwnerKey = input.ownerKey ?? 'local'
   const now = Date.now()
   const candidates: ReusableScriptTerminalCandidate[] = []
   for (const entry of host.terminals.values()) {
     if (entry.summary.projectId !== input.projectId) continue
+    if ((entry.controllerOwnerKey ?? 'local') !== callerOwnerKey) continue
     candidates.push({
       ...entry.summary,
       interactiveTouched: entry.interactiveTouched,
@@ -311,6 +329,7 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
     if (
       entry &&
       !entry.closingPromise &&
+      (entry.controllerOwnerKey ?? 'local') === callerOwnerKey &&
       entry.summary.state === 'running' &&
       !entry.summary.hasActiveChild &&
       !entry.interactiveTouched &&
@@ -360,15 +379,18 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
   }
 
   // Spawn an exclusively reserved terminal bound to the verified target CWD.
-  const created = await host.createForScript({
-    projectId: input.projectId,
-    requestId: randomUUID(),
-    title: input.title,
-    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-    ...(input.target ? { target: input.target } : {}),
-    ...(input.cols !== undefined ? { cols: input.cols } : {}),
-    ...(input.rows !== undefined ? { rows: input.rows } : {}),
-  })
+  const created = await host.createForScript(
+    {
+      projectId: input.projectId,
+      requestId: randomUUID(),
+      title: input.title,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.target ? { target: input.target } : {}),
+      ...(input.cols !== undefined ? { cols: input.cols } : {}),
+      ...(input.rows !== undefined ? { rows: input.rows } : {}),
+    },
+    input.ownerKey,
+  )
   if (!created.ok) return created
 
   const entry = host.terminals.get(created.value.id)
@@ -380,6 +402,27 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
   }
   let committedWrite = false
   try {
+    if (host.isCallerAuthorized && !host.isCallerAuthorized()) {
+      return {
+        ok: false,
+        error: {
+          code: 'PERMISSION_DENIED',
+          message: 'Remote terminal control was revoked before the script started.',
+        },
+      }
+    }
+    if (
+      (entry.controllerOwnerKey ?? 'local') !== callerOwnerKey ||
+      (entry.controllerGeneration !== undefined && entry.controllerGeneration !== 1)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Terminal control changed while starting the script.',
+        },
+      }
+    }
     const postCreateAdmission = checkWorkspaceAdmission()
     if (!postCreateAdmission.ok) return postCreateAdmission
     if (
@@ -451,7 +494,11 @@ export async function runTerminalScriptCommand<TEntry extends ScriptManagedTermi
     }
   } finally {
     entry.scriptDispatchInFlight = false
-    if (!committedWrite && host.terminals.get(entry.summary.id) === entry) {
+    if (
+      !committedWrite &&
+      !entry.interactiveTouched &&
+      host.terminals.get(entry.summary.id) === entry
+    ) {
       // Release exclusively spawned empty terminal if pre-write admission or version check failed.
       void host
         .shutdownEntry(entry, {

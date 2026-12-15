@@ -10,10 +10,21 @@ import {
 
 import { readActiveCodeFontMetrics } from '../../app/useAppearanceSettings'
 
+export type TerminalInputErrorNotice =
+  | { readonly kind: 'code'; readonly code: 'buffer_limit' | 'epoch_changed' | 'unavailable' }
+  | { readonly kind: 'message'; readonly message: string }
+
 interface TerminalViewCallbacks {
   onInputReady?: (() => void) | undefined
-  onInputError?: ((message: string | undefined) => void) | undefined
+  onInputError?: ((notice: TerminalInputErrorNotice | undefined) => void) | undefined
   onManualInput?: (() => void) | undefined
+  onRemoteSummaryUpdated?: ((summary: TerminalSummary) => void) | undefined
+  onRemotePermissionDenied?: ((source?: 'view' | 'control') => void) | undefined
+}
+
+export interface RemoteTerminalAttachmentOptions {
+  readonly scopeKey: string
+  readonly readOnly: boolean
 }
 
 interface DesiredAttachment {
@@ -21,6 +32,7 @@ interface DesiredAttachment {
   summary: TerminalSummary
   platform?: string | undefined
   callbacks: TerminalViewCallbacks
+  remote?: RemoteTerminalAttachmentOptions | undefined
 }
 
 interface CachedTerminalView {
@@ -41,12 +53,33 @@ interface CachedTerminalView {
   bufferedLiveEvents: TerminalOutputEvent[]
   activeDisposables: Array<() => void>
   activeInputChain: Promise<void>
+  inputGeneration: number
   inputHaltedError?: string | undefined
   pendingAckSeq: number
   pendingAckBytes: number
   ackTimer?: ReturnType<typeof setTimeout> | undefined
   selectionCleanupFrame?: number | undefined
   callbacks: TerminalViewCallbacks
+  remote?: RemoteTerminalAttachmentOptions | undefined
+  remotePollTimer?: ReturnType<typeof setTimeout> | undefined
+  remotePollRunner?: (() => void) | undefined
+  remotePollInFlight: boolean
+  remoteFastPollRequested: boolean
+  remoteIdleDelayMs: number
+  remoteInitialSyncDone: boolean
+  remoteCatchingUp: boolean
+  remoteSnapshotVersion?: number | undefined
+  remoteSnapshotOffset?: number | undefined
+  remoteSyncedCols: number
+  remoteSyncedRows: number
+  remoteSyncedInputEpoch: number
+  remotePendingInput: string
+  remotePendingInputBytes: number
+  remotePendingEpoch?: number | undefined
+  remoteInputInFlight: boolean
+  remoteInputStreamId?: string | undefined
+  remoteInputChunkSeq: number
+  remoteInputEpoch: number
 }
 
 interface XtermRuntime {
@@ -64,6 +97,57 @@ let globalThemeObserver: MutationObserver | undefined
 const utf8Encoder = new TextEncoder()
 const ACK_FLUSH_THRESHOLD_BYTES = 32 * 1024
 const ACK_FLUSH_DELAY_MS = 16
+const REMOTE_POLL_CATCHUP_MS = 20
+const REMOTE_POLL_ACTIVE_MS = 120
+const REMOTE_POLL_IDLE_MIN_MS = 250
+const REMOTE_POLL_IDLE_MAX_MS = 1_000
+const REMOTE_POLL_HIDDEN_MS = 1_500
+const REMOTE_POLL_ERROR_MIN_MS = 400
+const REMOTE_POLL_ERROR_MAX_MS = 1_000
+const REMOTE_POLL_FAST_ECHO_MS = 15
+const MAX_REMOTE_PENDING_INPUT_BYTES = 256 * 1024
+
+function isActiveController(view: CachedTerminalView): boolean {
+  if (view.remote) {
+    return !view.remote.readOnly && view.summary.controlRole === 'controller'
+  }
+  return !view.summary.remoteControlled
+}
+
+function isRemoteViewCaughtUp(view: CachedTerminalView): boolean {
+  return view.remoteInitialSyncDone && !view.remoteCatchingUp && view.appliedSeq >= view.summary.seq
+}
+
+function syncViewControlMode(view: CachedTerminalView): void {
+  const active = isActiveController(view)
+  view.term.options.disableStdin = !active
+  view.term.options.cursorBlink = active
+}
+
+function clearRemotePendingInput(view: CachedTerminalView): void {
+  view.remotePendingInput = ''
+  view.remotePendingInputBytes = 0
+  view.remotePendingEpoch = undefined
+  view.remoteInputStreamId = undefined
+  view.remoteInputChunkSeq = 0
+  view.inputGeneration += 1
+}
+
+function triggerFastRemotePoll(view: CachedTerminalView, delayMs = REMOTE_POLL_FAST_ECHO_MS): void {
+  if (!view.remote || !view.attached || views.get(view.terminalId) !== view) return
+  view.remoteIdleDelayMs = REMOTE_POLL_IDLE_MIN_MS
+  if (view.remotePollInFlight) {
+    view.remoteFastPollRequested = true
+    return
+  }
+  const runner = view.remotePollRunner
+  if (!runner) return
+  clearRemotePollTimer(view)
+  view.remotePollTimer = setTimeout(() => {
+    view.remotePollTimer = undefined
+    runner()
+  }, delayMs)
+}
 
 async function loadXtermRuntime(): Promise<XtermRuntime> {
   xtermRuntimePromise ??= (async () => {
@@ -455,13 +539,152 @@ function installKeyHandler(view: CachedTerminalView, platform?: string): void {
   })
 }
 
+async function flushRemoteInputQueue(view: CachedTerminalView): Promise<void> {
+  if (view.remoteInputInFlight) return
+  view.remoteInputInFlight = true
+  const myInputGen = view.inputGeneration
+  const queuedEpoch = view.remotePendingEpoch ?? view.summary.inputEpoch
+  const drainNext = async (): Promise<void> => {
+    if (view.inputGeneration !== myInputGen) return
+    if (view.remotePendingInput.length === 0) return
+    if (
+      views.get(view.terminalId) !== view ||
+      !view.attached ||
+      view.summary.state !== 'running' ||
+      !isActiveController(view) ||
+      view.summary.inputEpoch !== queuedEpoch
+    ) {
+      const epochMismatch = view.summary.inputEpoch !== queuedEpoch
+      clearRemotePendingInput(view)
+      if (epochMismatch) {
+        view.inputHaltedError = 'epoch_changed'
+        view.callbacks.onInputError?.({ kind: 'code', code: 'epoch_changed' })
+      }
+      return
+    }
+    if (!view.inputReady) {
+      // Pause while screen/modes finish syncing without dropping accepted input chunks.
+      return
+    }
+    const slices = splitUtf16ByUtf8Limit(view.remotePendingInput, MAX_TERMINAL_INPUT_BYTES)
+    const chunk = slices[0]
+    if (!chunk) {
+      clearRemotePendingInput(view)
+      return
+    }
+    view.remotePendingInput = view.remotePendingInput.slice(chunk.length)
+    view.remotePendingInputBytes = view.remotePendingInput
+      ? utf8Encoder.encode(view.remotePendingInput).byteLength
+      : 0
+    if (view.remotePendingInput.length === 0) {
+      view.remotePendingEpoch = undefined
+    }
+
+    if (!view.remoteInputStreamId || view.remoteInputEpoch !== queuedEpoch) {
+      view.remoteInputStreamId = crypto.randomUUID()
+      view.remoteInputChunkSeq = 0
+      view.remoteInputEpoch = queuedEpoch
+    }
+    let res: Awaited<ReturnType<typeof window.pact.writeTerminal>>
+    try {
+      res = await window.pact.writeTerminal({
+        terminalId: view.terminalId,
+        streamId: view.remoteInputStreamId,
+        chunkSeq: view.remoteInputChunkSeq,
+        expectedEpoch: queuedEpoch,
+        data: chunk,
+      })
+    } catch {
+      if (views.get(view.terminalId) !== view || view.inputGeneration !== myInputGen) return
+      clearRemotePendingInput(view)
+      view.inputHaltedError = 'unavailable'
+      view.callbacks.onInputError?.({ kind: 'code', code: 'unavailable' })
+      return
+    }
+    if (views.get(view.terminalId) !== view || view.inputGeneration !== myInputGen) return
+    if (!res.ok) {
+      clearRemotePendingInput(view)
+      if (res.error.code === 'PERMISSION_DENIED') {
+        view.callbacks.onRemotePermissionDenied?.('control')
+        return
+      }
+      if (res.error.code === 'CONFLICT') {
+        if (view.summary.controlRole !== 'observer') {
+          view.summary = { ...view.summary, controlRole: 'observer' }
+          syncViewControlMode(view)
+          view.callbacks.onRemoteSummaryUpdated?.(view.summary)
+        }
+        triggerFastRemotePoll(view, REMOTE_POLL_FAST_ECHO_MS)
+        return
+      }
+      view.inputHaltedError = res.error.message
+      view.callbacks.onInputError?.({ kind: 'message', message: res.error.message })
+      return
+    }
+    view.remoteInputChunkSeq += 1
+    if (view.inputHaltedError) {
+      view.inputHaltedError = undefined
+      view.callbacks.onInputError?.(undefined)
+    }
+    if (!view.summary.hasActiveChild && /[\r\n]/u.test(chunk)) {
+      view.callbacks.onManualInput?.()
+    }
+    triggerFastRemotePoll(view, REMOTE_POLL_FAST_ECHO_MS)
+    if (view.inputGeneration === myInputGen && view.remotePendingInput.length > 0) {
+      await drainNext()
+    }
+  }
+  try {
+    await drainNext()
+  } finally {
+    view.remoteInputInFlight = false
+    if (
+      view.remotePendingInput.length > 0 &&
+      views.get(view.terminalId) === view &&
+      view.attached &&
+      view.inputReady &&
+      view.summary.state === 'running' &&
+      isActiveController(view)
+    ) {
+      void flushRemoteInputQueue(view)
+    }
+  }
+}
+
 function sendTerminalInput(view: CachedTerminalView, data: string): void {
+  if (!isActiveController(view)) return
   if (!data || !view.inputReady || view.summary.state !== 'running') return
+
+  if (view.remote) {
+    if (view.remotePendingInput.length === 0) {
+      view.remotePendingEpoch = view.summary.inputEpoch
+    } else if (view.remotePendingEpoch !== view.summary.inputEpoch) {
+      clearRemotePendingInput(view)
+      view.inputHaltedError = 'epoch_changed'
+      view.callbacks.onInputError?.({ kind: 'code', code: 'epoch_changed' })
+      return
+    }
+    const dataBytes = utf8Encoder.encode(data).byteLength
+    if (view.remotePendingInputBytes + dataBytes > MAX_REMOTE_PENDING_INPUT_BYTES) {
+      clearRemotePendingInput(view)
+      view.inputHaltedError = 'buffer_limit'
+      view.callbacks.onInputError?.({ kind: 'code', code: 'buffer_limit' })
+      return
+    }
+    view.remotePendingInput += data
+    view.remotePendingInputBytes += dataBytes
+    if (!view.remoteInputInFlight) {
+      void flushRemoteInputQueue(view)
+    }
+    return
+  }
+
   const chunks = splitUtf16ByUtf8Limit(data, MAX_TERMINAL_INPUT_BYTES)
   if (chunks.length === 0) return
 
   const streamId = crypto.randomUUID()
   const expectedEpoch = view.summary.inputEpoch
+  const myInputGen = view.inputGeneration
 
   const sendChunkAt = async (chunkSeq: number): Promise<void> => {
     if (chunkSeq >= chunks.length) {
@@ -472,29 +695,41 @@ function sendTerminalInput(view: CachedTerminalView, data: string): void {
       return
     }
     if (
-      !views.has(view.terminalId) ||
+      views.get(view.terminalId) !== view ||
+      !view.attached ||
       !view.inputReady ||
+      !isActiveController(view) ||
+      view.inputGeneration !== myInputGen ||
       view.summary.state !== 'running' ||
       view.summary.inputEpoch !== expectedEpoch
     ) {
-      const message =
+      const code =
         view.summary.inputEpoch !== expectedEpoch
-          ? 'Terminal state changed; remaining input halted without replay.'
-          : 'Terminal became unavailable; remaining input halted.'
-      view.inputHaltedError = message
-      view.callbacks.onInputError?.(message)
+          ? ('epoch_changed' as const)
+          : ('unavailable' as const)
+      view.inputHaltedError = code
+      view.callbacks.onInputError?.({ kind: 'code', code })
       return
     }
-    const res = await window.pact.writeTerminal({
-      terminalId: view.terminalId,
-      streamId,
-      chunkSeq,
-      expectedEpoch,
-      data: chunks[chunkSeq]!,
-    })
+    let res: Awaited<ReturnType<typeof window.pact.writeTerminal>>
+    try {
+      res = await window.pact.writeTerminal({
+        terminalId: view.terminalId,
+        streamId,
+        chunkSeq,
+        expectedEpoch,
+        data: chunks[chunkSeq]!,
+      })
+    } catch {
+      if (views.get(view.terminalId) !== view || view.inputGeneration !== myInputGen) return
+      view.inputHaltedError = 'unavailable'
+      view.callbacks.onInputError?.({ kind: 'code', code: 'unavailable' })
+      return
+    }
+    if (views.get(view.terminalId) !== view || view.inputGeneration !== myInputGen) return
     if (!res.ok) {
       view.inputHaltedError = res.error.message
-      view.callbacks.onInputError?.(res.error.message)
+      view.callbacks.onInputError?.({ kind: 'message', message: res.error.message })
       return
     }
     if (!view.summary.hasActiveChild && /[\r\n]/u.test(chunks[chunkSeq]!)) {
@@ -611,7 +846,7 @@ function startSubscribedSync(
       }
       if (!subRes.ok) {
         view.subscriptionId = undefined
-        view.callbacks.onInputError?.(subRes.error.message)
+        view.callbacks.onInputError?.({ kind: 'message', message: subRes.error.message })
         return
       }
       view.summary = subRes.value.terminal
@@ -629,7 +864,7 @@ function startSubscribedSync(
         return false
       }
       if (!snapRes.ok) {
-        view.callbacks.onInputError?.(snapRes.error.message)
+        view.callbacks.onInputError?.({ kind: 'message', message: snapRes.error.message })
         return false
       }
 
@@ -707,13 +942,223 @@ function startSubscribedSync(
   return task
 }
 
+function clearRemotePollTimer(view: CachedTerminalView): void {
+  if (view.remotePollTimer !== undefined) {
+    clearTimeout(view.remotePollTimer)
+    view.remotePollTimer = undefined
+  }
+}
+
+function applyRemoteGeometry(view: CachedTerminalView, cols: number, rows: number): void {
+  if (cols < 2 || rows < 1) return
+  if (view.term.cols !== cols || view.term.rows !== rows) {
+    try {
+      view.term.resize(cols, rows)
+    } catch {
+      // Ignore transient xterm resize errors on unattached canvas.
+    }
+  }
+  view.lastCols = cols
+  view.lastRows = rows
+}
+
+function startRemoteViewPoll(view: CachedTerminalView): void {
+  clearRemotePollTimer(view)
+  const mySyncEpoch = ++view.syncEpoch
+  view.remoteIdleDelayMs = REMOTE_POLL_IDLE_MIN_MS
+  view.remoteFastPollRequested = false
+
+  const scheduleNext = (delayMs: number): void => {
+    if (view.syncEpoch !== mySyncEpoch || !view.attached || views.get(view.terminalId) !== view) {
+      return
+    }
+    clearRemotePollTimer(view)
+    view.remotePollTimer = setTimeout(() => {
+      view.remotePollTimer = undefined
+      void runStep()
+    }, delayMs)
+  }
+
+  const runStep = async (): Promise<void> => {
+    if (view.syncEpoch !== mySyncEpoch || !view.attached || views.get(view.terminalId) !== view) {
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      scheduleNext(REMOTE_POLL_HIDDEN_MS)
+      return
+    }
+    if (typeof window.pact?.readRemoteTerminalView !== 'function') {
+      return
+    }
+
+    view.remotePollInFlight = true
+    view.remoteFastPollRequested = false
+    let nextDelay = REMOTE_POLL_IDLE_MIN_MS
+    try {
+      const res = await window.pact.readRemoteTerminalView({
+        projectId: view.projectId,
+        terminalId: view.terminalId,
+        expectedInputEpoch: view.remoteSyncedInputEpoch,
+        expectedCols: view.remoteSyncedCols,
+        expectedRows: view.remoteSyncedRows,
+        ...(view.remoteSnapshotOffset !== undefined
+          ? {
+              snapshotVersion: view.remoteSnapshotVersion,
+              offset: view.remoteSnapshotOffset,
+            }
+          : view.appliedSeq > 0
+            ? { fromSeq: view.appliedSeq }
+            : {}),
+      })
+      if (view.syncEpoch !== mySyncEpoch || !view.attached || views.get(view.terminalId) !== view) {
+        return
+      }
+      if (!res.ok) {
+        if (res.error.code === 'PERMISSION_DENIED') {
+          view.callbacks.onRemotePermissionDenied?.('view')
+          return
+        }
+        view.remoteIdleDelayMs = Math.min(
+          REMOTE_POLL_ERROR_MAX_MS,
+          Math.max(REMOTE_POLL_ERROR_MIN_MS, Math.round(view.remoteIdleDelayMs * 1.5)),
+        )
+        scheduleNext(view.remoteIdleDelayMs)
+        return
+      }
+
+      const payload = res.value
+      const summary = payload.terminal
+      const wasController = isActiveController(view)
+      const wasInputReady = view.inputReady
+      const prevInputEpoch = view.remoteSyncedInputEpoch
+      view.summary = summary
+      view.remoteSyncedCols = summary.cols
+      view.remoteSyncedRows = summary.rows
+      view.remoteSyncedInputEpoch = summary.inputEpoch
+      if (summary.inputEpoch !== prevInputEpoch) {
+        clearRemotePendingInput(view)
+        view.remoteInitialSyncDone = false
+        view.remoteCatchingUp = true
+        view.inputReady = false
+      }
+      syncViewControlMode(view)
+      const nowController = isActiveController(view)
+      if (!nowController) {
+        clearRemotePendingInput(view)
+        view.inputReady = false
+        applyRemoteGeometry(view, summary.cols, summary.rows)
+      }
+      view.callbacks.onRemoteSummaryUpdated?.(summary)
+
+      if (payload.kind === 'unchanged') {
+        view.appliedSeq = Math.max(view.appliedSeq, payload.seq)
+        view.remoteSnapshotVersion = undefined
+        view.remoteSnapshotOffset = undefined
+        view.remoteCatchingUp = false
+        view.remoteInitialSyncDone = true
+        nextDelay = view.remoteIdleDelayMs
+        view.remoteIdleDelayMs = Math.min(REMOTE_POLL_IDLE_MAX_MS, view.remoteIdleDelayMs * 2)
+      } else if (payload.kind === 'delta') {
+        view.remoteSnapshotVersion = undefined
+        view.remoteSnapshotOffset = undefined
+        const joined = payload.chunks
+          .filter((chunk) => chunk.seq > view.appliedSeq)
+          .map((chunk) => chunk.data)
+          .join('')
+        const ok = await writeToXtermAsync(view, joined, mySyncEpoch)
+        if (!ok) return
+        view.appliedSeq = Math.max(view.appliedSeq, payload.toSeq)
+        const caughtUp = !payload.hasMore && view.appliedSeq >= summary.seq
+        view.remoteCatchingUp = !caughtUp
+        if (caughtUp) {
+          view.remoteInitialSyncDone = true
+        }
+        view.remoteIdleDelayMs = REMOTE_POLL_IDLE_MIN_MS
+        nextDelay = caughtUp ? REMOTE_POLL_ACTIVE_MS : REMOTE_POLL_CATCHUP_MS
+      } else {
+        if (payload.offset === 0) {
+          view.remoteSyncedCols = payload.cols
+          view.remoteSyncedRows = payload.rows
+          view.remoteInitialSyncDone = false
+          view.remoteCatchingUp = true
+          view.inputReady = false
+          if (view.remotePendingInput.length > 0) {
+            clearRemotePendingInput(view)
+            view.inputHaltedError = 'epoch_changed'
+            view.callbacks.onInputError?.({ kind: 'code', code: 'epoch_changed' })
+          }
+          view.term.reset()
+          resetXtermSelectionRenderModel(view)
+        }
+        const ok = await writeToXtermAsync(view, payload.text, mySyncEpoch)
+        if (!ok) return
+        if (payload.nextOffset !== null) {
+          view.remoteSnapshotVersion = payload.snapshotVersion
+          view.remoteSnapshotOffset = payload.nextOffset
+          view.remoteCatchingUp = true
+          nextDelay = REMOTE_POLL_CATCHUP_MS
+        } else {
+          view.appliedSeq = payload.seq
+          view.remoteSnapshotVersion = undefined
+          view.remoteSnapshotOffset = undefined
+          const caughtUp = payload.seq >= summary.seq
+          view.remoteCatchingUp = !caughtUp
+          if (caughtUp) {
+            view.remoteInitialSyncDone = true
+          }
+          view.remoteIdleDelayMs = REMOTE_POLL_IDLE_MIN_MS
+          nextDelay = caughtUp ? REMOTE_POLL_ACTIVE_MS : REMOTE_POLL_CATCHUP_MS
+        }
+      }
+      const keepLiveControllerReady =
+        wasInputReady &&
+        wasController &&
+        summary.inputEpoch === prevInputEpoch &&
+        payload.kind !== 'snapshot'
+      view.inputReady =
+        nowController &&
+        (keepLiveControllerReady || (view.remoteInitialSyncDone && !view.remoteCatchingUp))
+      if (view.inputReady && !wasInputReady) {
+        view.callbacks.onInputReady?.()
+        if (view.remotePendingInput.length > 0 && !view.remoteInputInFlight) {
+          void flushRemoteInputQueue(view)
+        }
+      }
+      if (view.inputReady && (!wasController || payload.kind === 'snapshot')) {
+        fitAndResizeTerminalView(view.terminalId)
+      }
+      if (view.remoteFastPollRequested) {
+        view.remoteFastPollRequested = false
+        nextDelay = Math.min(nextDelay, REMOTE_POLL_FAST_ECHO_MS)
+      }
+      scheduleNext(nextDelay)
+    } catch {
+      view.remoteIdleDelayMs = Math.min(
+        REMOTE_POLL_ERROR_MAX_MS,
+        Math.max(REMOTE_POLL_ERROR_MIN_MS, Math.round(view.remoteIdleDelayMs * 1.5)),
+      )
+      scheduleNext(view.remoteIdleDelayMs)
+    } finally {
+      view.remotePollInFlight = false
+    }
+  }
+
+  view.remotePollRunner = () => {
+    void runStep()
+  }
+  void runStep()
+}
+
 function attachExistingView(
   view: CachedTerminalView,
   desired: DesiredAttachment,
 ): CachedTerminalView {
+  const prevRemoteScope = view.remote?.scopeKey
   view.summary = desired.summary
   view.callbacks = desired.callbacks
+  view.remote = desired.remote
   view.attached = true
+  syncViewControlMode(view)
 
   for (const other of views.values()) {
     if (other.terminalId !== view.terminalId && other.attached) {
@@ -725,6 +1170,69 @@ function attachExistingView(
     desired.slot.replaceChildren(view.hostElement)
   }
 
+  if (desired.remote) {
+    view.remoteInitialSyncDone = false
+    view.remoteCatchingUp = false
+    view.inputReady = false
+    if (prevRemoteScope !== desired.remote.scopeKey) {
+      clearRemotePendingInput(view)
+      view.appliedSeq = 0
+      view.remoteSnapshotVersion = undefined
+      view.remoteSnapshotOffset = undefined
+      view.term.reset()
+      resetXtermSelectionRenderModel(view)
+    }
+    if (!isActiveController(view)) {
+      applyRemoteGeometry(view, desired.summary.cols, desired.summary.rows)
+    }
+    startRemoteViewPoll(view)
+    const attachEpoch = view.syncEpoch
+    if (
+      !desired.remote.readOnly &&
+      view.summary.controlRole !== 'controller' &&
+      typeof window.pact?.claimTerminalControl === 'function'
+    ) {
+      void window.pact
+        .claimTerminalControl({ terminalId: view.terminalId, onlyIfUncontested: true })
+        .then((res) => {
+          if (
+            views.get(view.terminalId) !== view ||
+            view.syncEpoch !== attachEpoch ||
+            !view.attached
+          ) {
+            return undefined
+          }
+          if (!res.ok) {
+            if (res.error.code === 'PERMISSION_DENIED') {
+              view.callbacks.onRemotePermissionDenied?.('control')
+            }
+            return undefined
+          }
+          view.summary = res.value.terminal
+          syncViewControlMode(view)
+          view.callbacks.onRemoteSummaryUpdated?.(res.value.terminal)
+          if (res.value.claimed) {
+            if (isRemoteViewCaughtUp(view)) {
+              view.inputReady = true
+              fitAndResizeTerminalView(view.terminalId)
+              view.callbacks.onInputReady?.()
+              if (view.remotePendingInput.length > 0 && !view.remoteInputInFlight) {
+                void flushRemoteInputQueue(view)
+              }
+            } else {
+              view.inputReady = false
+              triggerFastRemotePoll(view, 0)
+            }
+          }
+          return undefined
+        })
+        .catch(() => undefined)
+    }
+    return view
+  }
+
+  clearRemotePollTimer(view)
+  view.remotePollRunner = undefined
   if (!view.subscriptionId) {
     void startSubscribedSync(view, true)
   } else if (view.inputReady) {
@@ -771,10 +1279,14 @@ async function createAndAttachView(
       style.getPropertyValue('--pact-font-mono').trim() ||
       "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
 
+    const initialInteractive = latestDesired.remote
+      ? !latestDesired.remote.readOnly && summary.controlRole === 'controller'
+      : !summary.remoteControlled
     const term = new XtermCtor({
       allowProposedApi: true,
       allowTransparency: true,
-      cursorBlink: true,
+      cursorBlink: initialInteractive,
+      disableStdin: !initialInteractive,
       cursorStyle: 'bar',
       cursorWidth: 2,
       cursorInactiveStyle: 'bar',
@@ -810,9 +1322,24 @@ async function createAndAttachView(
       bufferedLiveEvents: [],
       activeDisposables: [() => da1.dispose(), () => da2.dispose(), () => dsr.dispose()],
       activeInputChain: Promise.resolve(),
+      inputGeneration: 0,
       pendingAckSeq: 0,
       pendingAckBytes: 0,
       callbacks: latestDesired.callbacks,
+      remote: latestDesired.remote,
+      remotePollInFlight: false,
+      remoteFastPollRequested: false,
+      remoteIdleDelayMs: REMOTE_POLL_IDLE_MIN_MS,
+      remoteInitialSyncDone: false,
+      remoteCatchingUp: false,
+      remoteSyncedCols: summary.cols,
+      remoteSyncedRows: summary.rows,
+      remoteSyncedInputEpoch: summary.inputEpoch,
+      remotePendingInput: '',
+      remotePendingInputBytes: 0,
+      remoteInputInFlight: false,
+      remoteInputChunkSeq: 0,
+      remoteInputEpoch: summary.inputEpoch,
     }
 
     installKeyHandler(cached, latestDesired.platform ?? platform)
@@ -868,6 +1395,7 @@ export function attachTerminalViewToSlot(
   slotElement: HTMLDivElement | null,
   platform?: string,
   callbacks: TerminalViewCallbacks = {},
+  remote?: RemoteTerminalAttachmentOptions,
 ): void {
   if (!slotElement) return
   const desired: DesiredAttachment = {
@@ -875,6 +1403,7 @@ export function attachTerminalViewToSlot(
     summary,
     platform,
     callbacks,
+    remote,
   }
   desiredAttachments.set(summary.id, desired)
 
@@ -885,9 +1414,10 @@ export function attachTerminalViewToSlot(
   }
 
   void createAndAttachView(summary.id, platform).catch((error) => {
-    callbacks.onInputError?.(
-      error instanceof Error ? error.message : 'Failed to initialize terminal display.',
-    )
+    callbacks.onInputError?.({
+      kind: 'message',
+      message: error instanceof Error ? error.message : 'Failed to initialize terminal display.',
+    })
   })
 }
 
@@ -897,7 +1427,13 @@ export function detachTerminalView(terminalId: string): void {
   if (!view) return
   view.attached = false
   view.inputReady = false
+  view.remoteInitialSyncDone = false
+  view.remoteCatchingUp = false
   view.syncEpoch += 1
+  clearRemotePollTimer(view)
+  view.remotePollRunner = undefined
+  view.remoteFastPollRequested = false
+  clearRemotePendingInput(view)
   view.bufferedLiveEvents = []
   flushAckNow(view)
   const subId = view.subscriptionId
@@ -911,6 +1447,7 @@ function resetViewSubscriptionCursor(
   view: CachedTerminalView,
   options: { unsubscribeOld: boolean; resetAppliedSeq: boolean },
 ): void {
+  clearRemotePollTimer(view)
   if (view.ackTimer !== undefined) {
     clearTimeout(view.ackTimer)
     view.ackTimer = undefined
@@ -957,21 +1494,66 @@ export function updateCachedTerminalSummary(summary: TerminalSummary): void {
   }
   const view = views.get(summary.id)
   if (view) {
+    const wasController = isActiveController(view)
+    if (view.remote) {
+      const prevInputEpoch = view.summary.inputEpoch
+      view.summary = summary
+      if (summary.inputEpoch !== prevInputEpoch) {
+        clearRemotePendingInput(view)
+        view.remoteInitialSyncDone = false
+        view.remoteCatchingUp = true
+        view.inputReady = false
+      }
+      syncViewControlMode(view)
+      const nowController = isActiveController(view)
+      if (!nowController) {
+        clearRemotePendingInput(view)
+        view.inputReady = false
+        applyRemoteGeometry(view, summary.cols, summary.rows)
+      } else if (!wasController && view.attached) {
+        if (isRemoteViewCaughtUp(view)) {
+          view.inputReady = true
+          fitAndResizeTerminalView(summary.id)
+          view.callbacks.onInputReady?.()
+          if (view.remotePendingInput.length > 0 && !view.remoteInputInFlight) {
+            void flushRemoteInputQueue(view)
+          }
+        } else {
+          view.inputReady = false
+          triggerFastRemotePoll(view, 0)
+        }
+      }
+      return
+    }
     const prevState = view.summary.state
     const prevInputEpoch = view.summary.inputEpoch
     view.summary = summary
+    syncViewControlMode(view)
+    const nowController = isActiveController(view)
+    if (!nowController) {
+      view.inputGeneration += 1
+    }
     if (summary.inputEpoch !== prevInputEpoch) {
       // New worker generation: reset screen/cursor and force full snapshot before incremental deltas.
+      view.inputGeneration += 1
       resetViewSubscriptionCursor(view, { unsubscribeOld: true, resetAppliedSeq: true })
+      if (!nowController) {
+        applyRemoteGeometry(view, summary.cols, summary.rows)
+      }
       if (view.attached) {
         void startSubscribedSync(view, true, true)
       }
       return
     }
+    if (!nowController) {
+      applyRemoteGeometry(view, summary.cols, summary.rows)
+      return
+    }
     if (
       view.attached &&
       summary.state === 'running' &&
-      (prevState !== 'running' ||
+      (!wasController ||
+        prevState !== 'running' ||
         view.term.cols !== summary.cols ||
         view.term.rows !== summary.rows)
     ) {
@@ -983,6 +1565,10 @@ export function updateCachedTerminalSummary(summary: TerminalSummary): void {
 export function fitAndResizeTerminalView(terminalId: string): void {
   const view = views.get(terminalId)
   if (!view || !view.hostElement.isConnected) return
+  if (!isActiveController(view)) {
+    applyRemoteGeometry(view, view.summary.cols, view.summary.rows)
+    return
+  }
   if (view.hostElement.offsetWidth <= 0 || view.hostElement.offsetHeight <= 0) return
   try {
     view.fitAddon.fit()
@@ -1014,8 +1600,23 @@ export function fitAndResizeTerminalView(terminalId: string): void {
         if (!res.ok) {
           view.lastCols = view.summary.cols
           view.lastRows = view.summary.rows
-        } else if (view.summary.cols !== cols || view.summary.rows !== rows) {
+          if (view.remote && res.error.code === 'PERMISSION_DENIED') {
+            view.callbacks.onRemotePermissionDenied?.('control')
+          } else if (view.remote && res.error.code === 'CONFLICT') {
+            view.summary = { ...view.summary, controlRole: 'observer' }
+            syncViewControlMode(view)
+            applyRemoteGeometry(view, view.summary.cols, view.summary.rows)
+            view.callbacks.onRemoteSummaryUpdated?.(view.summary)
+          }
+        } else if (
+          res.value.resized &&
+          (view.summary.cols !== cols || view.summary.rows !== rows)
+        ) {
           view.summary = { ...view.summary, cols, rows }
+          if (view.remote) {
+            view.remoteSyncedCols = cols
+            view.remoteSyncedRows = rows
+          }
         }
         return undefined
       })
@@ -1039,6 +1640,10 @@ export function disposeTerminalView(terminalId: string): void {
   const view = views.get(terminalId)
   if (!view) return
   view.syncEpoch += 1
+  clearRemotePollTimer(view)
+  view.remotePollRunner = undefined
+  view.remoteFastPollRequested = false
+  clearRemotePendingInput(view)
   flushAckNow(view)
   cancelSelectionCleanupFrame(view)
   const subId = view.subscriptionId

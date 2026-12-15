@@ -23,6 +23,7 @@ import type {
   RemoteAuthorizedClient,
   RemoteDevicePlatform,
   RemoteSafeStorageWarning,
+  RemoteTerminalAccessMode,
 } from '@pact/contracts'
 import type { RemoteDeviceIdentityMaterial } from '@pact/remote-relay/crypto'
 
@@ -31,6 +32,7 @@ import {
   remoteAddedHostSchema,
   remoteAuthorizedClientSchema,
   remoteDeviceIdSchema,
+  remoteTerminalAccessModeSchema,
   validateRemoteRelayUrl,
 } from '@pact/contracts'
 import { deriveDeviceId, generateDeviceIdentity } from '@pact/remote-relay/crypto'
@@ -267,6 +269,7 @@ interface PersistedRemoteControlFile {
   readonly relayUrl?: string | undefined
   readonly relayTokenEnc?: string | undefined
   readonly hostEnabled: boolean
+  readonly terminalAccess?: RemoteTerminalAccessMode | undefined
   readonly identity?: PersistedEncryptedIdentity | undefined
   readonly authorizedClients: RemoteAuthorizedClient[]
   readonly addedHosts: RemoteAddedHost[]
@@ -280,6 +283,7 @@ export interface RemoteControlStoreSnapshot {
   readonly hasEncryptedRelayToken: boolean
   readonly hasPersistedRelayToken: boolean
   readonly hostEnabled: boolean
+  readonly terminalAccess: RemoteTerminalAccessMode
   readonly hostDeviceName: string
   readonly hostPlatform: RemoteDevicePlatform
   readonly safeStorageWarning: RemoteSafeStorageWarning | undefined
@@ -384,6 +388,7 @@ export class RemoteControlStore {
   private cachedRelayTokenEnc: string | undefined
   private relayTokenUnlocked = false
   private hostEnabled = false
+  private terminalAccess: RemoteTerminalAccessMode = 'readonly'
   private identity: RemoteDeviceIdentityMaterial | undefined
   private ephemeralIdentity: RemoteDeviceIdentityMaterial | undefined
   private cachedIdentityEnc: PersistedEncryptedIdentity | undefined
@@ -511,6 +516,7 @@ export class RemoteControlStore {
       ),
       hasPersistedRelayToken: Boolean(this.relayToken || this.cachedRelayTokenEnc),
       hostEnabled: this.hostEnabled,
+      terminalAccess: this.terminalAccess,
       hostDeviceName: this.hostDeviceName,
       hostPlatform: this.hostPlatform,
       safeStorageWarning: this.secretSafety?.warning,
@@ -608,6 +614,18 @@ export class RemoteControlStore {
     if (!committed && enabled) {
       // Never enable Host if persisting state failed; disabling stays enforced in memory.
       this.hostEnabled = prev
+    }
+    return committed
+  }
+
+  setTerminalAccess(access: RemoteTerminalAccessMode): boolean {
+    const rank: Record<RemoteTerminalAccessMode, number> = { off: 0, readonly: 1, interactive: 2 }
+    const prev = this.terminalAccess
+    this.terminalAccess = access
+    const committed = this.persist()
+    if (!committed && rank[access] > rank[prev]) {
+      // Never widen terminal access if disk persist failed; narrowing stays enforced in memory.
+      this.terminalAccess = prev
     }
     return committed
   }
@@ -719,6 +737,8 @@ export class RemoteControlStore {
         this.cachedRelayTokenEnc = parsed.relayTokenEnc
       }
       this.hostEnabled = parsed.hostEnabled === true && Boolean(this.relayUrl)
+      const parsedAccess = remoteTerminalAccessModeSchema.safeParse(parsed.terminalAccess)
+      this.terminalAccess = parsedAccess.success ? parsedAccess.data : 'readonly'
 
       if (Array.isArray(parsed.authorizedClients)) {
         for (const item of parsed.authorizedClients.slice(0, REMOTE_MAX_PAIRED_DEVICES)) {
@@ -846,6 +866,7 @@ export class RemoteControlStore {
       ...(this.relayUrl ? { relayUrl: this.relayUrl } : {}),
       ...(this.cachedRelayTokenEnc ? { relayTokenEnc: this.cachedRelayTokenEnc } : {}),
       hostEnabled: this.hostEnabled,
+      terminalAccess: this.terminalAccess,
       ...(this.cachedIdentityEnc ? { identity: this.cachedIdentityEnc } : {}),
       authorizedClients: this.authorizedClients,
       addedHosts: this.addedHosts,

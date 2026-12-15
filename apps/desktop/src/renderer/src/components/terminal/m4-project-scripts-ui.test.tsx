@@ -971,4 +971,68 @@ describe('M4-3 Project Quick Scripts UI', () => {
     expect(appendTextToComposerEditor(editor, 'tail', false)).toBe('locked')
     expect(appendTextToComposerEditor(editor, 'tail', true)).toBe('too_large')
   })
+
+  it('renders read-only remote TerminalPanel with badge, hidden mutation controls, and retained Fix error action', () => {
+    const failedRemoteTerm: TerminalSummary = {
+      id: '88888888-8888-4888-8888-888888888888',
+      projectId: 'proj-remote',
+      index: 1,
+      title: 'vitest',
+      shell: 'zsh',
+      cwd: '.',
+      state: 'exited',
+      hasActiveChild: false,
+      childCount: 0,
+      exitCode: 1,
+      cols: 100,
+      rows: 24,
+      seq: 2,
+      inputEpoch: 1,
+      inputModes: { bracketedPaste: false, applicationCursor: false },
+    }
+    const onFixError = vi.fn<(t: TerminalSummary, r?: TerminalScriptRunInfo) => void>()
+    const view = render(
+      withLocale(
+        <TerminalPanel
+          projectId="proj-remote"
+          active
+          readOnly
+          remoteScopeKey="remote:host-1:1:view"
+          terminals={[failedRemoteTerm]}
+          uiState={{
+            open: true,
+            maximized: false,
+            height: 240,
+            activeTerminalId: failedRemoteTerm.id,
+          }}
+          busy={false}
+          workspaceContainerRef={{ current: null }}
+          onSelectTab={vi.fn<(id: string) => void>()}
+          onCreateTab={vi.fn<() => void>()}
+          onRequestCloseTab={vi.fn<(id: string) => void>()}
+          onConfirmCloseTab={vi.fn<() => void>()}
+          onCancelCloseTab={vi.fn<() => void>()}
+          onToggleMaximize={vi.fn<() => void>()}
+          onCollapse={vi.fn<() => void>()}
+          onHeightChange={vi.fn<(h: number) => void>()}
+          onInputError={vi.fn<(id: string, m: string | undefined) => void>()}
+          onFixError={onFixError}
+        />,
+      ),
+    )
+
+    expect(view.container.querySelector('[data-terminal-readonly-badge]')?.textContent).toBe(
+      'Read-only',
+    )
+    expect(view.container.querySelector('.pact-terminal-tab-close')).toBeNull()
+    expect(view.container.querySelector('[data-project-scripts-empty]')).toBeNull()
+    expect(view.container.querySelector('[data-project-scripts-run-primary]')).toBeNull()
+    expect(view.queryByRole('button', { name: /New terminal/i })).toBeNull()
+
+    const fixBtn = view.container.querySelector('[data-terminal-fix-error]')
+    expect(fixBtn).toBeTruthy()
+    if (fixBtn instanceof HTMLButtonElement) fireEvent.click(fixBtn)
+    expect(onFixError).toHaveBeenCalledWith(failedRemoteTerm, undefined)
+    view.unmount()
+  })
 })

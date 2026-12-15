@@ -15,11 +15,14 @@ import {
   projectScriptSchema,
   projectScriptsListInputSchema,
   projectScriptsListResultSchema,
+  remoteTerminalCapabilitiesSchema,
   rpcResultSchema,
   TERMINAL_FLOW_HIGH_WATERMARK_BYTES,
   TERMINAL_FLOW_LOW_WATERMARK_BYTES,
   terminalAckOutputInputSchema,
   terminalAckOutputResultSchema,
+  terminalClaimControlInputSchema,
+  terminalClaimControlResultSchema,
   terminalCloseInputSchema,
   terminalCloseResultSchema,
   terminalCreateInputSchema,
@@ -30,6 +33,8 @@ import {
   terminalPortRevokedNoticeSchema,
   terminalReleaseProjectViewsInputSchema,
   terminalReleaseProjectViewsResultSchema,
+  terminalRemoteViewInputSchema,
+  terminalRemoteViewResultSchema,
   terminalResizeInputSchema,
   terminalResizeResultSchema,
   terminalSnapshotInputSchema,
@@ -49,6 +54,7 @@ import {
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
 import type { NativeLastExitNoticeStore } from '../native-last-exit-notice'
+import type { WorkspaceRpcClient } from '../remote-client/workspace-rpc-client'
 
 interface TerminalSubscriptionEntry {
   subscriptionId: string
@@ -87,6 +93,8 @@ interface DocumentLifecycleState {
 
 export interface TerminalIpcOptions {
   readonly createChannel?: () => { port1: MessagePortMain; port2: MessagePortMain }
+  readonly workspaceClient?: WorkspaceRpcClient | undefined
+  readonly isRemoteActive?: (() => boolean) | undefined
 }
 
 function closePortQuietly(port: MessagePortMain): void {
@@ -114,6 +122,15 @@ export function registerTerminalIpcHandlers(
   options?: TerminalIpcOptions,
 ): () => void {
   const createChannel = options?.createChannel ?? (() => new MessageChannelMain())
+  const isRemoteActive = (): boolean => Boolean(options?.isRemoteActive?.())
+  const remoteClient = (): WorkspaceRpcClient | undefined => options?.workspaceClient
+  const remoteForbidden = {
+    ok: false as const,
+    error: {
+      code: 'PERMISSION_DENIED' as const,
+      message: 'This action is only available on the local computer.',
+    },
+  }
   const bySubscriptionId = new Map<string, TerminalSubscriptionEntry>()
   const pendingSubscribes = new Map<string, PendingSubscriptionEntry>()
   const subscriptionIdsByTerminal = new Map<string, Set<string>>()
@@ -401,20 +418,106 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalList, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(terminalListResultSchema).parse(
-      await utilityClient.listTerminals(terminalListInputSchema.parse(raw)),
+    const input = terminalListInputSchema.parse(raw)
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target) {
+      return rpcResultSchema(terminalListResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote terminal listing is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalListResultSchema).parse(await target.listTerminals(input))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.terminalRemoteCapabilities, async (event) => {
+    trust.assertTrustedMainFrame(event)
+    if (!isRemoteActive()) {
+      return rpcResultSchema(remoteTerminalCapabilitiesSchema).parse({
+        ok: true,
+        value: {
+          version: 1,
+          access: 'interactive',
+          canView: true,
+          canControl: true,
+          canRunSavedScripts: true,
+        },
+      })
+    }
+    const target = remoteClient()
+    if (!target?.getRemoteTerminalCapabilities) {
+      return rpcResultSchema(remoteTerminalCapabilitiesSchema).parse({
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote terminal capabilities are unavailable.',
+        },
+      })
+    }
+    return rpcResultSchema(remoteTerminalCapabilitiesSchema).parse(
+      await target.getRemoteTerminalCapabilities(),
+    )
+  })
+
+  ipcMain.handle(IPC_CHANNELS.terminalReadRemoteView, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = terminalRemoteViewInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid remote terminal view request.' },
+      }
+    }
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target?.readRemoteTerminalView) {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote terminal view is unavailable.' },
+      }
+    }
+    return rpcResultSchema(terminalRemoteViewResultSchema).parse(
+      await target.readRemoteTerminalView(parsed.data),
     )
   })
 
   ipcMain.handle(IPC_CHANNELS.terminalCreate, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(terminalSummarySchema).parse(
-      await utilityClient.createTerminal(terminalCreateInputSchema.parse(raw)),
+    const input = terminalCreateInputSchema.parse(raw)
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target) {
+      return rpcResultSchema(terminalSummarySchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal creation is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalSummarySchema).parse(await target.createTerminal(input))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.terminalClaimControl, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = terminalClaimControlInputSchema.safeParse(raw)
+    if (!parsed.success) {
+      return rpcResultSchema(terminalClaimControlResultSchema).parse({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Choose a valid terminal to claim control.' },
+      })
+    }
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target?.claimTerminalControl) {
+      return rpcResultSchema(terminalClaimControlResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal control claim is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalClaimControlResultSchema).parse(
+      await target.claimTerminalControl(parsed.data),
     )
   })
 
   ipcMain.handle(IPC_CHANNELS.terminalSubscribe, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) {
+      return rpcResultSchema(terminalSubscribeResultSchema).parse(remoteForbidden)
+    }
     const input = terminalSubscribeInputSchema.parse(raw)
     const summary = utilityClient.getTrackedTerminal?.(input.terminalId)
     if (!summary) {
@@ -691,6 +794,12 @@ export function registerTerminalIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.terminalReleaseProjectViews, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = terminalReleaseProjectViewsInputSchema.parse(raw)
+    if (isRemoteActive()) {
+      return rpcResultSchema(terminalReleaseProjectViewsResultSchema).parse({
+        ok: true,
+        value: { released: true },
+      })
+    }
     const webContentsId = event.sender.id
     cancelPendingFor(
       (pending) => pending.webContentsId === webContentsId && pending.projectId === input.projectId,
@@ -709,29 +818,49 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.terminalWrite, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(terminalWriteResultSchema).parse(
-      await utilityClient.writeTerminal(terminalWriteInputSchema.parse(raw)),
-    )
+    const input = terminalWriteInputSchema.parse(raw)
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target) {
+      return rpcResultSchema(terminalWriteResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal input is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalWriteResultSchema).parse(await target.writeTerminal(input))
   })
 
   ipcMain.handle(IPC_CHANNELS.terminalResize, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(terminalResizeResultSchema).parse(
-      await utilityClient.resizeTerminal(terminalResizeInputSchema.parse(raw)),
-    )
+    const input = terminalResizeInputSchema.parse(raw)
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target) {
+      return rpcResultSchema(terminalResizeResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal resize is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalResizeResultSchema).parse(await target.resizeTerminal(input))
   })
 
   ipcMain.handle(IPC_CHANNELS.terminalClose, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
-    return rpcResultSchema(terminalCloseResultSchema).parse(
-      await utilityClient.closeTerminal(terminalCloseInputSchema.parse(raw)),
-    )
+    const input = terminalCloseInputSchema.parse(raw)
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target) {
+      return rpcResultSchema(terminalCloseResultSchema).parse({
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal close is unavailable.' },
+      })
+    }
+    return rpcResultSchema(terminalCloseResultSchema).parse(await target.closeTerminal(input))
   })
 
   ipcMain.handle(IPC_CHANNELS.terminalReadSnapshot, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) return remoteForbidden
+    const input = terminalSnapshotInputSchema.parse(raw)
     return rpcResultSchema(terminalSnapshotResultSchema).parse(
-      await utilityClient.readTerminalSnapshot(terminalSnapshotInputSchema.parse(raw)),
+      await utilityClient.readTerminalSnapshot(input),
     )
   })
 
@@ -753,14 +882,15 @@ export function registerTerminalIpcHandlers(
         error: { code: 'VALIDATION', message: 'Choose a valid terminal tail request.' },
       }
     }
-    if (!utilityClient.readTerminalTail) {
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target?.readTerminalTail) {
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Terminal tail reading is unavailable.' },
       }
     }
     return rpcResultSchema(terminalTailReadResultSchema).parse(
-      await utilityClient.readTerminalTail(parsed.data),
+      await target.readTerminalTail(parsed.data),
     )
   })
 
@@ -773,19 +903,21 @@ export function registerTerminalIpcHandlers(
         error: { code: 'VALIDATION', message: 'Choose a valid Project to list scripts.' },
       }
     }
-    if (!utilityClient.listProjectScripts) {
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target?.listProjectScripts) {
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
       }
     }
     return rpcResultSchema(projectScriptsListResultSchema).parse(
-      await utilityClient.listProjectScripts(parsed.data),
+      await target.listProjectScripts(parsed.data),
     )
   })
 
   ipcMain.handle(IPC_CHANNELS.projectScriptSave, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) return rpcResultSchema(projectScriptSchema).parse(remoteForbidden)
     const parsed = projectScriptSaveInputSchema.safeParse(raw)
     if (!parsed.success) {
       return {
@@ -809,6 +941,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.projectScriptDelete, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) {
+      return rpcResultSchema(projectScriptDeleteResultSchema).parse(remoteForbidden)
+    }
     const parsed = projectScriptDeleteInputSchema.safeParse(raw)
     if (!parsed.success) {
       return {
@@ -829,6 +964,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.projectScriptReorder, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) {
+      return rpcResultSchema(projectScriptsListResultSchema).parse(remoteForbidden)
+    }
     const parsed = projectScriptReorderInputSchema.safeParse(raw)
     if (!parsed.success) {
       return {
@@ -849,6 +987,9 @@ export function registerTerminalIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.projectScriptsPreviewPackageJson, async (event, raw: unknown) => {
     trust.assertTrustedMainFrame(event)
+    if (isRemoteActive()) {
+      return rpcResultSchema(projectScriptPackageJsonPreviewResultSchema).parse(remoteForbidden)
+    }
     const parsed = projectScriptPackageJsonPreviewInputSchema.safeParse(raw)
     if (!parsed.success) {
       return {
@@ -876,18 +1017,20 @@ export function registerTerminalIpcHandlers(
         error: { code: 'VALIDATION', message: 'Choose a valid saved script to run.' },
       }
     }
-    if (!utilityClient.runProjectScript) {
+    const target = isRemoteActive() ? remoteClient() : utilityClient
+    if (!target?.runProjectScript) {
       return {
         ok: false,
         error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project scripts are unavailable.' },
       }
     }
     return rpcResultSchema(projectScriptRunResultSchema).parse(
-      await utilityClient.runProjectScript(parsed.data),
+      await target.runProjectScript(parsed.data),
     )
   })
 
   const unsubscribeOutput = utilityClient.subscribeTerminalOutput((payload) => {
+    if (isRemoteActive()) return
     const subIds = subscriptionIdsByTerminal.get(payload.terminalId)
     if (!subIds || subIds.size === 0) return
     for (const subId of Array.from(subIds)) {
@@ -918,6 +1061,7 @@ export function registerTerminalIpcHandlers(
         removeSubscription(subId, { notifyVisibilityIfEmpty: false, skipUtilityDetach: true })
       }
     }
+    if (isRemoteActive()) return
     for (const window of trust.trustedWindows()) {
       if (!window.webContents.isCrashed?.()) {
         window.webContents.send(IPC_CHANNELS.terminalState, payload)
@@ -985,6 +1129,7 @@ export function registerTerminalIpcHandlers(
     subscriptionIdsByWebContents.clear()
     ipcMain.removeHandler(IPC_CHANNELS.terminalList)
     ipcMain.removeHandler(IPC_CHANNELS.terminalCreate)
+    ipcMain.removeHandler(IPC_CHANNELS.terminalClaimControl)
     ipcMain.removeHandler(IPC_CHANNELS.terminalSubscribe)
     ipcMain.removeHandler(IPC_CHANNELS.terminalUnsubscribe)
     ipcMain.removeHandler(IPC_CHANNELS.terminalAckOutput)
@@ -993,6 +1138,8 @@ export function registerTerminalIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.terminalResize)
     ipcMain.removeHandler(IPC_CHANNELS.terminalClose)
     ipcMain.removeHandler(IPC_CHANNELS.terminalReadSnapshot)
+    ipcMain.removeHandler(IPC_CHANNELS.terminalReadRemoteView)
+    ipcMain.removeHandler(IPC_CHANNELS.terminalRemoteCapabilities)
     ipcMain.removeHandler(IPC_CHANNELS.terminalLastExitNotice)
     ipcMain.removeHandler(IPC_CHANNELS.terminalReadTail)
     ipcMain.removeHandler(IPC_CHANNELS.projectScriptsList)

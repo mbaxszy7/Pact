@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import { isAbsolute, relative } from 'node:path'
 
-import type { AgentModelCatalog, RpcResult, RuntimePreparation } from '@pact/contracts'
+import type {
+  AgentModelCatalog,
+  RemoteTerminalAccessMode,
+  RpcResult,
+  RuntimePreparation,
+  TerminalSummary,
+} from '@pact/contracts'
 
 import {
   auditRemoteRpcRequest,
@@ -37,6 +44,7 @@ import {
   projectFileReadInputSchema,
   projectImageReadInputSchema,
   projectNameChangeSchema,
+  projectScriptRunInputSchema,
   projectScriptsListInputSchema,
   projectSessionDefaultsGetInputSchema,
   projectSessionDefaultsResetInputSchema,
@@ -85,9 +93,14 @@ import {
   sideChatSyncMainInputSchema,
   skillCatalogReadSchema,
   skillDocumentReadSchema,
+  terminalClaimControlInputSchema,
+  terminalCloseInputSchema,
+  terminalCreateInputSchema,
   terminalListInputSchema,
-  terminalSnapshotInputSchema,
+  terminalRemoteViewInputSchema,
+  terminalResizeInputSchema,
   terminalTailReadInputSchema,
+  terminalWriteInputSchema,
   updateSessionGroupInputSchema,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
@@ -322,9 +335,134 @@ function unavailable(message: string): RpcResult<never> {
   return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message } }
 }
 
+function uncertain(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'UNCERTAIN', message } }
+}
+
 const MAX_REMOTE_PROJECT_FILE_QUEUE = 3
 const REMOTE_SEND_INLINE_PAYLOAD_LIMIT_BYTES = 128 * 1024
+const REMOTE_TERMINAL_WIRE_RATE_BYTES_PER_SEC = 256 * 1024
+const REMOTE_TERMINAL_WIRE_BURST_BYTES = 512 * 1024
+const REMOTE_TERMINAL_READ_HOLD_BYTES = 68 * 1024
+const REMOTE_PROJECT_ROOT_CACHE_TTL_MS = 10_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+const WINDOWS_ABS_OR_UNC_PATH_RE = /^(?:[a-zA-Z]:[/\\]|\\\\)/u
+const REMOTE_TERMINAL_ANY_PATH_PATTERN =
+  /(?:^|[\s'"(])(?:\/[^\s'")]+|[a-zA-Z]:[/\\][^\s'")]+|\\\\[^\s'")]+|~\/)/u
+
+function hasRemoteTerminalUnsafePath(text: string): boolean {
+  return REMOTE_UNSAFE_PATH_PATTERN.test(text) || REMOTE_TERMINAL_ANY_PATH_PATTERN.test(text)
+}
+
+export function sanitizeTerminalAttachmentCwdForRemoteWire(
+  cwd: string,
+  worktreeBranch?: string | null,
+): string {
+  if (worktreeBranch) return `worktree:${worktreeBranch}`
+  if (
+    !cwd ||
+    isAbsolute(cwd) ||
+    cwd.startsWith('/') ||
+    cwd.startsWith('~') ||
+    cwd.startsWith('..') ||
+    WINDOWS_ABS_OR_UNC_PATH_RE.test(cwd) ||
+    REMOTE_UNSAFE_PATH_PATTERN.test(cwd)
+  ) {
+    return '.'
+  }
+  return cwd
+}
+
+function sanitizeTerminalAttachmentArrayForRemoteWire(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  let changed = false
+  const mapped = raw.map((item: unknown) => {
+    if (!item || typeof item !== 'object') return item
+    const cwd = Reflect.get(item, 'cwd')
+    if (typeof cwd !== 'string') return item
+    const branch = Reflect.get(item, 'worktreeBranch')
+    const safeCwd = sanitizeTerminalAttachmentCwdForRemoteWire(
+      cwd,
+      typeof branch === 'string' ? branch : null,
+    )
+    if (safeCwd === cwd) return item
+    changed = true
+    return { ...item, cwd: safeCwd }
+  })
+  return changed ? mapped : undefined
+}
+
+function sanitizeMessageWrapperTerminalAttachments(rawMessages: unknown): unknown[] | undefined {
+  if (!Array.isArray(rawMessages)) return undefined
+  let changed = false
+  const mapped = rawMessages.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') return entry
+    const msg = Reflect.get(entry, 'message')
+    if (!msg || typeof msg !== 'object') return entry
+    const nextAttachments = sanitizeTerminalAttachmentArrayForRemoteWire(
+      Reflect.get(msg, 'terminalAttachments'),
+    )
+    if (!nextAttachments) return entry
+    changed = true
+    return { ...entry, message: { ...msg, terminalAttachments: nextAttachments } }
+  })
+  return changed ? mapped : undefined
+}
+
+export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(patch: T): T {
+  if (!patch || typeof patch !== 'object') return patch
+  const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(patch, 'messages'))
+  if (!nextMessages) return patch
+  return { ...patch, messages: nextMessages }
+}
+
+export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  const scope = Reflect.get(value, 'scope')
+  if (scope === 'messages') {
+    const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(value, 'messages'))
+    return nextMessages ? { ...value, messages: nextMessages } : value
+  }
+  if (scope === 'queued-input' || scope === 'rebuild-input') {
+    const nextAttachments = sanitizeTerminalAttachmentArrayForRemoteWire(
+      Reflect.get(value, 'terminalAttachments'),
+    )
+    return nextAttachments ? { ...value, terminalAttachments: nextAttachments } : value
+  }
+  return value
+}
+
+function estimateRemoteWireBytes(value: unknown): number {
+  const jsonBytes = Buffer.byteLength(JSON.stringify(value), 'utf8')
+  return Math.ceil(jsonBytes * 1.38) + 256
+}
+
+function projectTerminalSummaryForRemote(
+  summary: TerminalSummary,
+  projectRoot: string | undefined,
+): TerminalSummary {
+  let projectedCwd = '.'
+  if (summary.worktreeBranch) {
+    projectedCwd = `worktree:${summary.worktreeBranch}`
+  } else if (projectRoot && summary.cwd) {
+    const rel = relative(projectRoot, summary.cwd)
+    if (rel === '') {
+      projectedCwd = '.'
+    } else if (!rel.startsWith('..') && !isAbsolute(rel)) {
+      projectedCwd = rel.replaceAll('\\', '/')
+    }
+  }
+  const safeError =
+    summary.errorMessage !== undefined && hasRemoteTerminalUnsafePath(summary.errorMessage)
+      ? 'Terminal operation failed.'
+      : summary.errorMessage
+  const { remoteControlled: _omittedLocalFlag, ...restSummary } = summary
+  return {
+    ...restSummary,
+    cwd: projectedCwd,
+    ...(safeError !== undefined ? { errorMessage: safeError } : {}),
+  }
+}
 
 function parseUuid(value: unknown): string | undefined {
   return typeof value === 'string' && UUID_RE.test(value) ? value : undefined
@@ -351,6 +489,7 @@ function extractInputPayload(payload: Record<string, unknown>): unknown {
  */
 export class RemoteRpcExecutor {
   private readonly utilityClient: UtilityProcessClient
+  private readonly getTerminalAccess: () => RemoteTerminalAccessMode
   private readonly onRemoteInterestsUpdated?:
     | ((connOwnerKey: string, sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
     | undefined
@@ -363,20 +502,111 @@ export class RemoteRpcExecutor {
     string,
     { readonly connOwnerKey: string; readonly hostRequestId: string }
   >()
+  private readonly activeTerminalReadsByOwner = new Set<string>()
+  private terminalWireBucketTokens = REMOTE_TERMINAL_WIRE_BURST_BYTES
+  private terminalWireBucketRefilledAtMs = Date.now()
+  private lastObservedTerminalAccess: RemoteTerminalAccessMode = 'readonly'
+  private terminalOffEpoch = 0
+  private projectRootCache: { readonly loadedAtMs: number; readonly roots: Map<string, string> } = {
+    loadedAtMs: 0,
+    roots: new Map(),
+  }
+  private projectRootInFlight: Promise<Map<string, string> | undefined> | undefined
 
   constructor(
     utilityClient: UtilityProcessClient,
     options?: {
+      readonly getTerminalAccess?: (() => RemoteTerminalAccessMode) | undefined
       readonly onRemoteInterestsUpdated?:
         | ((connOwnerKey: string, sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
         | undefined
     },
   ) {
     this.utilityClient = utilityClient
+    this.getTerminalAccess = options?.getTerminalAccess ?? (() => 'readonly')
+    this.lastObservedTerminalAccess = this.getTerminalAccess()
     this.onRemoteInterestsUpdated = options?.onRemoteInterestsUpdated
   }
 
+  notifyTerminalAccessChanged(): void {
+    this.observeTerminalAccess()
+  }
+
+  private observeTerminalAccess(): RemoteTerminalAccessMode {
+    const current = this.getTerminalAccess()
+    if (current === 'off' && this.lastObservedTerminalAccess !== 'off') {
+      this.terminalOffEpoch += 1
+    }
+    this.lastObservedTerminalAccess = current
+    return current
+  }
+
+  private refillTerminalWireBucket(now = Date.now()): void {
+    const elapsedMs = Math.max(0, now - this.terminalWireBucketRefilledAtMs)
+    if (elapsedMs > 0) {
+      const refill = (elapsedMs / 1000) * REMOTE_TERMINAL_WIRE_RATE_BYTES_PER_SEC
+      this.terminalWireBucketTokens = Math.min(
+        REMOTE_TERMINAL_WIRE_BURST_BYTES,
+        this.terminalWireBucketTokens + refill,
+      )
+      this.terminalWireBucketRefilledAtMs = now
+    }
+  }
+
+  private tryReserveTerminalWireRead(): boolean {
+    this.refillTerminalWireBucket()
+    if (this.terminalWireBucketTokens < REMOTE_TERMINAL_READ_HOLD_BYTES) return false
+    this.terminalWireBucketTokens = Math.max(
+      -REMOTE_TERMINAL_WIRE_BURST_BYTES,
+      this.terminalWireBucketTokens - REMOTE_TERMINAL_READ_HOLD_BYTES,
+    )
+    return true
+  }
+
+  private settleTerminalWireRead(actualValue?: unknown): void {
+    this.refillTerminalWireBucket()
+    const actualBytes = actualValue !== undefined ? estimateRemoteWireBytes(actualValue) : 0
+    this.terminalWireBucketTokens = Math.max(
+      -REMOTE_TERMINAL_WIRE_BURST_BYTES,
+      Math.min(
+        REMOTE_TERMINAL_WIRE_BURST_BYTES,
+        this.terminalWireBucketTokens + REMOTE_TERMINAL_READ_HOLD_BYTES - actualBytes,
+      ),
+    )
+  }
+
+  private async resolveProjectRoot(projectId: string): Promise<string | undefined> {
+    const now = Date.now()
+    if (now - this.projectRootCache.loadedAtMs < REMOTE_PROJECT_ROOT_CACHE_TTL_MS) {
+      return this.projectRootCache.roots.get(projectId)
+    }
+    if (!this.projectRootInFlight) {
+      this.projectRootInFlight = this.utilityClient
+        .getProjectCatalog()
+        .then((catalog) => {
+          if (!catalog.ok) return undefined
+          const nextRoots = new Map<string, string>()
+          for (const project of catalog.value.projects) {
+            nextRoots.set(project.id, project.directoryPath)
+          }
+          this.projectRootCache = { loadedAtMs: Date.now(), roots: nextRoots }
+          return nextRoots
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.projectRootInFlight = undefined
+        })
+    }
+    const roots = await this.projectRootInFlight
+    return roots?.get(projectId)
+  }
+
+  releaseAllInteractiveControllers(): void {
+    void this.utilityClient.releaseRemoteTerminalControl?.({})
+  }
+
   async cleanupConnection(connOwnerKey: string): Promise<void> {
+    this.activeTerminalReadsByOwner.delete(connOwnerKey)
     for (const entry of this.queuedProjectFileEntries) {
       if (entry.connOwnerKey === connOwnerKey) {
         entry.cancelled = true
@@ -393,11 +623,34 @@ export class RemoteRpcExecutor {
       ...skillCancels,
       this.utilityClient.releaseConversationInputs(connOwnerKey),
       this.utilityClient.releaseProviderUsageOwner(connOwnerKey),
+      this.utilityClient.releaseRemoteTerminalControl?.({ ownerKey: connOwnerKey }),
       this.onRemoteInterestsUpdated?.(connOwnerKey, []),
     ])
   }
 
   async execute(
+    method: string,
+    rawPayload: Record<string, unknown> | undefined,
+    quota: RemoteConnectionQuotaState,
+  ): Promise<RpcResult<unknown>> {
+    const result = await this.executeInner(method, rawPayload, quota)
+    if (
+      !result.ok &&
+      (method.startsWith('terminal.') || method.startsWith('project-scripts.')) &&
+      hasRemoteTerminalUnsafePath(result.error.message)
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: result.error.code,
+          message: 'Terminal operation failed on the host computer.',
+        },
+      }
+    }
+    return result
+  }
+
+  private async executeInner(
     method: string,
     rawPayload: Record<string, unknown> | undefined,
     quota: RemoteConnectionQuotaState,
@@ -703,6 +956,13 @@ export class RemoteRpcExecutor {
       case 'conversation.send.request': {
         const parsed = conversationSendInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid conversation send input.')
+        if (
+          parsed.data.terminalAttachments &&
+          parsed.data.terminalAttachments.length > 0 &&
+          this.getTerminalAccess() === 'off'
+        ) {
+          return forbidden('Remote terminal access is turned off on the host computer.')
+        }
         const inlinePayloadBytes = Buffer.byteLength(JSON.stringify(parsed.data), 'utf8')
         if (
           parsed.data.content.length > CONVERSATION_INPUT_WRITE_BYTES ||
@@ -1340,25 +1600,223 @@ export class RemoteRpcExecutor {
           ? this.utilityClient.cancelProviderUsage(parsed.data)
           : invalid('Invalid provider usage cancel input.')
       }
-      case 'terminal.list.request': {
-        const parsed = terminalListInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.listTerminals(parsed.data)
-          : invalid('Invalid terminal list input.')
+      case 'terminal.capabilities.request': {
+        const access = this.observeTerminalAccess()
+        return {
+          ok: true,
+          value: {
+            version: 1 as const,
+            access,
+            canView: access !== 'off',
+            canControl: access === 'interactive',
+            canRunSavedScripts: access === 'interactive',
+          },
+        }
       }
-      case 'terminal.snapshot.request': {
-        const parsed = terminalSnapshotInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readTerminalSnapshot(parsed.data)
-          : invalid('Invalid terminal snapshot input.')
+      case 'terminal.list.request': {
+        if (this.observeTerminalAccess() === 'off') {
+          return forbidden('Remote terminal access is turned off on the host computer.')
+        }
+        const startOffEpoch = this.terminalOffEpoch
+        const parsed = terminalListInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal list input.')
+        const res = await this.utilityClient.listTerminals(parsed.data, quota.connOwnerKey)
+        if (!res.ok) return res
+        const root = await this.resolveProjectRoot(res.value.projectId)
+        if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+          return forbidden('Remote terminal access is turned off on the host computer.')
+        }
+        return {
+          ok: true,
+          value: {
+            ...res.value,
+            terminals: res.value.terminals.map((term) =>
+              projectTerminalSummaryForRemote(term, root),
+            ),
+          },
+        }
+      }
+      case 'terminal.remote-view.request': {
+        if (this.observeTerminalAccess() === 'off') {
+          return forbidden('Remote terminal access is turned off on the host computer.')
+        }
+        const startOffEpoch = this.terminalOffEpoch
+        const parsed = terminalRemoteViewInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid remote terminal view input.')
+        if (!this.utilityClient.readRemoteTerminalView) {
+          return unavailable('Remote terminal view is unavailable.')
+        }
+        if (this.activeTerminalReadsByOwner.has(quota.connOwnerKey)) {
+          return {
+            ok: false,
+            error: {
+              code: 'AGENT_CAPACITY',
+              message: 'A remote terminal read is already in progress.',
+            },
+          }
+        }
+        if (!this.tryReserveTerminalWireRead()) {
+          return {
+            ok: false,
+            error: {
+              code: 'AGENT_CAPACITY',
+              message: 'Remote terminal bandwidth budget reached; retry shortly.',
+            },
+          }
+        }
+        this.activeTerminalReadsByOwner.add(quota.connOwnerKey)
+        let settledPayload: unknown
+        try {
+          const res = await this.utilityClient.readRemoteTerminalView(
+            parsed.data,
+            quota.connOwnerKey,
+          )
+          if (!res.ok) return res
+          const root = await this.resolveProjectRoot(res.value.terminal.projectId)
+          if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+            return forbidden('Remote terminal access is turned off on the host computer.')
+          }
+          const projected = {
+            ...res.value,
+            terminal: projectTerminalSummaryForRemote(res.value.terminal, root),
+          }
+          settledPayload = projected
+          return { ok: true, value: projected }
+        } finally {
+          this.settleTerminalWireRead(settledPayload)
+          this.activeTerminalReadsByOwner.delete(quota.connOwnerKey)
+        }
+      }
+      case 'terminal.claim-control.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const startOffEpoch = this.terminalOffEpoch
+        const parsed = terminalClaimControlInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal control claim input.')
+        if (!this.utilityClient.claimTerminalControl) {
+          return unavailable('Terminal control claim is unavailable.')
+        }
+        const res = await this.utilityClient.claimTerminalControl(parsed.data, quota.connOwnerKey)
+        if (!res.ok) return res
+        const root = await this.resolveProjectRoot(res.value.terminal.projectId)
+        if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+          return uncertain(
+            'Remote terminal access was turned off before the result could be returned.',
+          )
+        }
+        return {
+          ok: true,
+          value: {
+            ...res.value,
+            terminal: projectTerminalSummaryForRemote(res.value.terminal, root),
+          },
+        }
+      }
+      case 'terminal.create.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const startOffEpoch = this.terminalOffEpoch
+        const parsed = terminalCreateInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal create input.')
+        const res = await this.utilityClient.createTerminal(parsed.data, quota.connOwnerKey)
+        if (!res.ok) return res
+        const root = await this.resolveProjectRoot(res.value.projectId)
+        if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+          return uncertain(
+            'Remote terminal access was turned off before the result could be returned.',
+          )
+        }
+        return { ok: true, value: projectTerminalSummaryForRemote(res.value, root) }
+      }
+      case 'terminal.write.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const parsed = terminalWriteInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal write input.')
+        const chunkBytes = Buffer.byteLength(parsed.data.data, 'utf8')
+        if (
+          chunkBytes > 0 &&
+          quota.uploadedBytes + quota.pendingBytes + chunkBytes > REMOTE_HOST_MAX_UPLOAD_BYTES
+        ) {
+          return forbidden('Remote connection upload quota (64 MiB) exceeded.')
+        }
+        quota.pendingBytes += chunkBytes
+        try {
+          return await this.utilityClient.writeTerminal(parsed.data, quota.connOwnerKey)
+        } finally {
+          quota.pendingBytes -= chunkBytes
+        }
+      }
+      case 'terminal.resize.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const parsed = terminalResizeInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal resize input.')
+        return this.utilityClient.resizeTerminal(parsed.data, quota.connOwnerKey)
+      }
+      case 'terminal.close.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const parsed = terminalCloseInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid terminal close input.')
+        return this.utilityClient.closeTerminal(parsed.data)
       }
       case 'terminal.tail.request': {
+        if (this.observeTerminalAccess() === 'off') {
+          return forbidden('Remote terminal access is turned off on the host computer.')
+        }
+        const startOffEpoch = this.terminalOffEpoch
         const parsed = terminalTailReadInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid terminal tail input.')
-        return (
-          this.utilityClient.readTerminalTail?.(parsed.data) ??
-          unavailable('Terminal tail is unavailable.')
-        )
+        if (this.activeTerminalReadsByOwner.has(quota.connOwnerKey)) {
+          return {
+            ok: false,
+            error: {
+              code: 'AGENT_CAPACITY',
+              message: 'A remote terminal read is already in progress.',
+            },
+          }
+        }
+        if (!this.tryReserveTerminalWireRead()) {
+          return {
+            ok: false,
+            error: {
+              code: 'AGENT_CAPACITY',
+              message: 'Remote terminal bandwidth budget reached; retry shortly.',
+            },
+          }
+        }
+        this.activeTerminalReadsByOwner.add(quota.connOwnerKey)
+        let settledPayload: unknown
+        try {
+          const res =
+            (await this.utilityClient.readTerminalTail?.(parsed.data)) ??
+            unavailable('Terminal tail is unavailable.')
+          if (!res.ok) return res
+          if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+            return forbidden('Remote terminal access is turned off on the host computer.')
+          }
+          settledPayload = res.value
+          return res
+        } finally {
+          this.settleTerminalWireRead(settledPayload)
+          this.activeTerminalReadsByOwner.delete(quota.connOwnerKey)
+        }
       }
       case 'project-scripts.list.request': {
         const parsed = projectScriptsListInputSchema.safeParse(inputRaw)
@@ -1367,6 +1825,37 @@ export class RemoteRpcExecutor {
           this.utilityClient.listProjectScripts?.(parsed.data) ??
           unavailable('Project scripts are unavailable.')
         )
+      }
+      case 'project-scripts.run.request': {
+        if (this.observeTerminalAccess() !== 'interactive') {
+          return forbidden(
+            'Interactive remote terminal access is not enabled on the host computer.',
+          )
+        }
+        const startOffEpoch = this.terminalOffEpoch
+        const parsed = projectScriptRunInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project script run input.')
+        if (!parsed.data.expectedUpdatedAt) {
+          return invalid('Remote project script execution requires expectedUpdatedAt.')
+        }
+        if (!this.utilityClient.runProjectScript) {
+          return unavailable('Project scripts are unavailable.')
+        }
+        const res = await this.utilityClient.runProjectScript(parsed.data, quota.connOwnerKey)
+        if (!res.ok) return res
+        const root = await this.resolveProjectRoot(res.value.terminal.projectId)
+        if (this.observeTerminalAccess() === 'off' || this.terminalOffEpoch !== startOffEpoch) {
+          return uncertain(
+            'Remote terminal access was turned off before the result could be returned.',
+          )
+        }
+        return {
+          ok: true,
+          value: {
+            ...res.value,
+            terminal: projectTerminalSummaryForRemote(res.value.terminal, root),
+          },
+        }
       }
       default:
         return forbidden(`Remote RPC method "${method}" is not permitted.`)

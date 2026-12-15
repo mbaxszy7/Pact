@@ -412,4 +412,45 @@ describe('RemoteControlStore secret storage', () => {
     expect(idleCold.getSnapshot().relayToken).toBe('saved-token')
     expect(idleCold.getSnapshot().identity.deviceId).toBe(deviceId)
   })
+
+  it('defaults terminalAccess to readonly, persists transitions, fails closed on off write errors, and rolls back failed widening', async () => {
+    const dir = await makeTempDir()
+    const storage: SecretStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (t) => Buffer.from(t, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    }
+
+    const store = new RemoteControlStore({ userDataDir: dir, secretStorage: storage })
+    expect(store.getSnapshot().terminalAccess).toBe('readonly')
+
+    expect(store.setTerminalAccess('interactive')).toBe(true)
+    expect(store.getSnapshot().terminalAccess).toBe('interactive')
+
+    const reloaded = new RemoteControlStore({ userDataDir: dir, secretStorage: storage })
+    expect(reloaded.getSnapshot().terminalAccess).toBe('interactive')
+
+    // Make config directory read-only so atomic write fails:
+    // - tightening interactive -> readonly and readonly -> off STILL take effect in memory (fail-closed)
+    // - widening back to 'readonly' / 'interactive' rolls back to 'off'
+    await chmod(dir, 0o500)
+    try {
+      expect(reloaded.setTerminalAccess('readonly')).toBe(false)
+      expect(reloaded.getSnapshot().terminalAccess).toBe('readonly')
+
+      expect(reloaded.setTerminalAccess('interactive')).toBe(false)
+      expect(reloaded.getSnapshot().terminalAccess).toBe('readonly')
+
+      expect(reloaded.setTerminalAccess('off')).toBe(false)
+      expect(reloaded.getSnapshot().terminalAccess).toBe('off')
+
+      expect(reloaded.setTerminalAccess('readonly')).toBe(false)
+      expect(reloaded.getSnapshot().terminalAccess).toBe('off')
+
+      expect(reloaded.setTerminalAccess('interactive')).toBe(false)
+      expect(reloaded.getSnapshot().terminalAccess).toBe('off')
+    } finally {
+      await chmod(dir, 0o700)
+    }
+  })
 })

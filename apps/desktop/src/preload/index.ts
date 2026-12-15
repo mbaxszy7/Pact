@@ -87,6 +87,8 @@ import {
   sessionUsageSnapshotSchema,
   sideChatSyncMainInputSchema,
   sideChatSyncMainReceiptSchema,
+  terminalClaimControlInputSchema,
+  terminalClaimControlResultSchema,
   terminalCloseInputSchema,
   terminalCloseResultSchema,
   terminalCreateInputSchema,
@@ -94,6 +96,8 @@ import {
   terminalListInputSchema,
   terminalListResultSchema,
   terminalOutputEventSchema,
+  terminalRemoteViewInputSchema,
+  terminalRemoteViewResultSchema,
   terminalResizeInputSchema,
   terminalResizeResultSchema,
   terminalSnapshotInputSchema,
@@ -113,6 +117,8 @@ import {
   remoteControlHostEnabledInputSchema,
   remoteControlPairWithHostInputSchema,
   remoteControlSasConfirmInputSchema,
+  remoteControlTerminalAccessInputSchema,
+  remoteTerminalCapabilitiesSchema,
   remoteControlSidebarOrderInputSchema,
   remoteControlStatusSchema,
   remoteHostCatalogEventSchema,
@@ -849,6 +855,10 @@ const bridge: DesktopBridge = {
     rpcResultSchema(terminalSummarySchema).parse(
       await invoke(IPC_CHANNELS.terminalCreate, terminalCreateInputSchema.parse(input)),
     ),
+  claimTerminalControl: async (input) =>
+    rpcResultSchema(terminalClaimControlResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalClaimControl, terminalClaimControlInputSchema.parse(input)),
+    ),
   subscribeTerminal: (input) => terminalPortClient.subscribeTerminal(input),
   unsubscribeTerminal: (input) => terminalPortClient.unsubscribeTerminal(input),
   ackTerminalOutput: (input) => terminalPortClient.ackTerminalOutput(input),
@@ -868,6 +878,14 @@ const bridge: DesktopBridge = {
   readTerminalSnapshot: async (input) =>
     rpcResultSchema(terminalSnapshotResultSchema).parse(
       await invoke(IPC_CHANNELS.terminalReadSnapshot, terminalSnapshotInputSchema.parse(input)),
+    ),
+  readRemoteTerminalView: async (input) =>
+    rpcResultSchema(terminalRemoteViewResultSchema).parse(
+      await invoke(IPC_CHANNELS.terminalReadRemoteView, terminalRemoteViewInputSchema.parse(input)),
+    ),
+  getRemoteTerminalCapabilities: async () =>
+    rpcResultSchema(remoteTerminalCapabilitiesSchema).parse(
+      await invoke(IPC_CHANNELS.terminalRemoteCapabilities),
     ),
   readTerminalTail: async (input) =>
     rpcResultSchema(terminalTailReadResultSchema).parse(
@@ -947,6 +965,13 @@ const bridge: DesktopBridge = {
       await invoke(
         IPC_CHANNELS.remoteControlSetHostEnabled,
         remoteControlHostEnabledInputSchema.parse(input),
+      ),
+    ),
+  setRemoteTerminalAccess: async (input) =>
+    rpcResultSchema(remoteControlStatusSchema).parse(
+      await invoke(
+        IPC_CHANNELS.remoteControlSetTerminalAccess,
+        remoteControlTerminalAccessInputSchema.parse(input),
       ),
     ),
   startRemotePairing: async () =>

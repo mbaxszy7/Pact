@@ -1,7 +1,11 @@
 import { Globe, Info, Laptop, Lock, Plus, Server, TriangleAlert } from 'lucide-react'
 import { useState } from 'react'
 
-import { remoteRelayTokenSchema, validateRemoteRelayUrl } from '@pact/contracts'
+import {
+  remoteRelayTokenSchema,
+  validateRemoteRelayUrl,
+  type RemoteTerminalAccessMode,
+} from '@pact/contracts'
 
 import type { RemoteControlFlow } from '../../../app/useRemoteControl'
 
@@ -101,6 +105,12 @@ export function RemoteControlSettingsView({
 
   const onlineClientsCount = (status?.authorizedClients ?? []).filter((c) => c.connected).length
   const hostEnabled = Boolean(!locked && status?.hostEnabled)
+  const terminalAccess: RemoteTerminalAccessMode = status?.terminalAccess ?? 'readonly'
+  const terminalAccessOptions: readonly RemoteTerminalAccessMode[] = [
+    'off',
+    'readonly',
+    'interactive',
+  ]
 
   const hostStatusLabel = !hostEnabled
     ? t('remote_control.host.status_off')
@@ -386,6 +396,59 @@ export function RemoteControlSettingsView({
 
           {hostEnabled ? (
             <>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-muted/40 px-4 py-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-body font-medium text-primary">
+                      {t('remote_control.host.terminal_title')}
+                    </h3>
+                    {terminalAccess === 'readonly' ? (
+                      <span className="inline-flex h-5 items-center rounded-pill border border-border bg-surface-raised px-2 text-[11.5px] font-medium text-secondary">
+                        {t('remote_control.host.terminal_default')}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="mt-0.5 text-caption leading-relaxed text-secondary">
+                    {t(`remote_control.host.terminal_desc.${terminalAccess}`)}
+                  </p>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label={t('remote_control.host.terminal_title')}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-control border border-border-strong bg-surface-raised p-0.5"
+                >
+                  {terminalAccessOptions.map((mode) => {
+                    const selected = terminalAccess === mode
+                    return (
+                      <label
+                        key={mode}
+                        data-remote-terminal-access={mode}
+                        className={`inline-flex h-7 items-center rounded-[6px] px-2.5 text-caption font-medium transition-colors focus-within:outline-2 focus-within:outline-offset-1 focus-within:outline-focus ${
+                          busy ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
+                        } ${
+                          selected
+                            ? 'bg-surface-inverse text-inverse'
+                            : 'text-secondary hover:bg-surface-muted hover:text-primary'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="remote-terminal-access"
+                          value={mode}
+                          checked={selected}
+                          disabled={busy}
+                          onChange={() => {
+                            if (!selected) void flow.setTerminalAccess(mode)
+                          }}
+                          className="sr-only"
+                        />
+                        {t(`remote_control.host.terminal_mode.${mode}`)}
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3.5">
                 <div className="min-w-0 flex-1">
                   <h3 className="text-body font-medium text-primary">
