@@ -751,6 +751,7 @@ export function useConversationComposerController({
 
   const submitAnswers = async (): Promise<void> => {
     if (!decisionReply || questionDisabled || !decisionAnswersReady) return
+    resetScrollForSubmit()
     const submittedKey = decisionKey
     const sent = await onSend('', [], undefined, undefined, decisionReply)
     if (sent) setAnsweredDecisionKey(submittedKey)
@@ -904,7 +905,6 @@ export function useConversationComposerController({
       disabled
     )
       return
-    resetScrollForSubmit()
     const removed = document.text.length - document.text.trimStart().length
     if (decisionReply && prefix.pact) {
       onNotice(t('conversation.composer.send_answers_before_command'))
@@ -928,6 +928,7 @@ export function useConversationComposerController({
       })
       return
     }
+    resetScrollForSubmit()
     const submittedDecisionKey = decisionKey
     const targetRoute = sendRoute
     const submitCleanBrief = Boolean(
@@ -1014,6 +1015,7 @@ export function useConversationComposerController({
         cancelReplacement()
         return
       }
+      resetScrollForSubmit()
       replacementAttempt.current ??= { taskId: task.id, revision: task.revision }
       const removed = document.text.length - document.text.trimStart().length
       const { sendRoute } = resolveComposerRoute(document, defaultRecipient, {

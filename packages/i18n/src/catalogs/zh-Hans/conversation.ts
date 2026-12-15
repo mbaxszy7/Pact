@@ -1335,4 +1335,23 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.error.read_timeout': '读取消息超时，请重试。',
   'conversation.error.subscribe_failed': '无法订阅会话更新，请重试。',
   'conversation.error.load_failed': '无法加载对话消息，请重试。',
+
+  // ConversationTurnTimeline
+  'conversation.timeline.nav_aria': '对话轮次时间轴',
+  'conversation.timeline.scroll_up_aria': '向上滚动对话轮次',
+  'conversation.timeline.scroll_down_aria': '向下滚动对话轮次',
+  'conversation.timeline.turn_aria': '第 {index} / {total} 轮：{prompt}',
+  'conversation.timeline.turn_aria_recent': '近 {total} 轮第 {index} 轮：{prompt}',
+  'conversation.timeline.counter': '{index} / {total}',
+  'conversation.timeline.counter_recent': '近 {total} 轮 · {index} / {total}',
+  'conversation.timeline.prompt_image': '图片消息',
+  'conversation.timeline.prompt_terminal': '终端附件消息',
+  'conversation.timeline.prompt_comment': '评论消息',
+  'conversation.timeline.prompt_empty': '消息',
+  'conversation.timeline.reply_streaming': '正在生成回复…',
+  'conversation.timeline.reply_failed': '回复失败',
+  'conversation.timeline.reply_stopped': '已在回复前停止',
+  'conversation.timeline.reply_interrupted': '回复已中断',
+  'conversation.timeline.reply_completed_no_text': '已完成',
+  'conversation.timeline.target_unavailable': '该轮对话已不可用。',
 }

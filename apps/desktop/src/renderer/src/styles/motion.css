@@ -399,6 +399,245 @@
   .pact-globe-breathe {
     animation: pact-globe-breathe 1.8s ease-in-out infinite;
   }
+
+  /* Compact conversation turn timeline rail & floating preview card */
+  @keyframes pact-timeline-stream-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  .pact-timeline-anchor {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    z-index: 10;
+    width: 28px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .pact-timeline-track {
+    pointer-events: auto;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+    padding: 0;
+    outline: none;
+    opacity: 0.55;
+    transition: opacity 280ms var(--ease-silk-out);
+  }
+
+  .pact-timeline-anchor:hover .pact-timeline-track,
+  .pact-timeline-anchor:focus-within .pact-timeline-track,
+  .pact-timeline-anchor[data-card-open='true'] .pact-timeline-track {
+    opacity: 1;
+  }
+
+  .pact-timeline-track::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pact-timeline-track[data-overflow-top='true'][data-overflow-bottom='true'] {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      #000 20px,
+      #000 calc(100% - 20px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0%,
+      #000 20px,
+      #000 calc(100% - 20px),
+      transparent 100%
+    );
+  }
+
+  .pact-timeline-track[data-overflow-top='true'][data-overflow-bottom='false'] {
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 20px, #000 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 20px, #000 100%);
+  }
+
+  .pact-timeline-track[data-overflow-top='false'][data-overflow-bottom='true'] {
+    mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 20px), transparent 100%);
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      #000 0%,
+      #000 calc(100% - 20px),
+      transparent 100%
+    );
+  }
+
+  .pact-timeline-scroll-btn {
+    pointer-events: auto;
+    position: absolute;
+    left: 0;
+    width: 28px;
+    height: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    color: var(--pact-text-tertiary);
+    cursor: pointer;
+    opacity: 0;
+    outline: none;
+    transition:
+      opacity 150ms var(--ease-silk-out),
+      color 150ms var(--ease-silk-out);
+  }
+
+  .pact-timeline-scroll-btn-up {
+    bottom: 100%;
+  }
+
+  .pact-timeline-scroll-btn-down {
+    top: 100%;
+  }
+
+  .pact-timeline-anchor:hover .pact-timeline-scroll-btn,
+  .pact-timeline-anchor:focus-within .pact-timeline-scroll-btn {
+    opacity: 1;
+  }
+
+  .pact-timeline-scroll-btn:hover {
+    color: var(--pact-text-primary);
+  }
+
+  .pact-timeline-dot-btn {
+    position: relative;
+    flex: 0 0 auto;
+    width: 28px;
+    height: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .pact-timeline-dot {
+    display: block;
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--pact-text-tertiary) 46%, transparent);
+    transform: scale(1);
+    transition:
+      transform 200ms var(--ease-silk-out),
+      background-color 200ms var(--ease-silk-out),
+      box-shadow 200ms var(--ease-silk-out);
+    will-change: transform;
+  }
+
+  .pact-timeline-dot-btn[data-hovered='true'] .pact-timeline-dot,
+  .pact-timeline-dot-btn:hover .pact-timeline-dot {
+    background: color-mix(in srgb, var(--pact-text-primary) 72%, transparent);
+    transform: scale(1.25);
+  }
+
+  .pact-timeline-dot-btn[data-active='true'] .pact-timeline-dot {
+    background: var(--pact-text-primary);
+    transform: scale(1);
+  }
+
+  .pact-timeline-dot-btn[data-active='true'][data-hovered='true'] .pact-timeline-dot,
+  .pact-timeline-dot-btn[data-active='true']:hover .pact-timeline-dot {
+    background: var(--pact-text-primary);
+    transform: scale(1.25);
+  }
+
+  .pact-timeline-dot-btn[data-streaming='true'] .pact-timeline-dot {
+    background: var(--pact-focus);
+    box-shadow: 0 0 0 3px var(--pact-accent-soft);
+    animation: pact-timeline-stream-pulse 1.8s ease-in-out infinite;
+  }
+
+  .pact-timeline-dot-btn:focus-visible .pact-timeline-dot {
+    box-shadow:
+      0 0 0 2px var(--pact-surface),
+      0 0 0 3.5px var(--pact-focus);
+    transform: scale(1.25);
+  }
+
+  .pact-timeline-popover {
+    position: absolute;
+    top: 0;
+    left: 38px;
+    z-index: 30;
+    width: 288px;
+    max-width: calc(100% - 50px);
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--pact-surface-raised);
+    border: 1px solid var(--pact-border-strong);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 5%),
+      var(--pact-shadow-popover);
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    will-change: transform, opacity;
+    transition:
+      opacity 140ms var(--ease-silk-out),
+      transform 150ms var(--ease-silk-out),
+      visibility 0s linear 150ms;
+  }
+
+  .pact-timeline-popover[data-open='true'] {
+    pointer-events: auto;
+    opacity: 1;
+    visibility: visible;
+    transition:
+      opacity 150ms var(--ease-silk-out),
+      transform 150ms var(--ease-silk-out),
+      visibility 0s linear 0s;
+  }
+}
+
+@media (forced-colors: active) {
+  .pact-timeline-dot {
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+
+  .pact-timeline-dot-btn[data-active='true'] .pact-timeline-dot,
+  .pact-timeline-dot-btn[data-streaming='true'] .pact-timeline-dot {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  .pact-timeline-dot-btn:focus-visible .pact-timeline-dot {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .pact-timeline-popover {
+    background: Canvas;
+    border-color: ButtonBorder;
+    color: CanvasText;
+  }
 }
 
 /* Gentle displacement-free reduced motion: 80–120ms opacity fades while zeroing transforms/scale */
@@ -565,5 +804,16 @@
     opacity: 0.85;
     transform: none;
     filter: none;
+  }
+
+  .pact-timeline-dot-btn[data-streaming='true'] .pact-timeline-dot {
+    animation: none !important;
+  }
+
+  .pact-timeline-dot,
+  .pact-timeline-popover,
+  .pact-timeline-popover[data-open='true'] {
+    transition-property: opacity !important;
+    transition-duration: 90ms !important;
   }
 }

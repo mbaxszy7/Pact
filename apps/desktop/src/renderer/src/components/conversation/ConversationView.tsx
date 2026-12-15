@@ -84,6 +84,7 @@ import {
   conversationWindowStartOrder,
   nativeInputRequests,
 } from './conversation-window'
+import { ConversationTurnTimeline } from './ConversationTurnTimeline'
 import { CurrentPlanPanel } from './CurrentPlanPanel'
 import { DelegationClarificationDock } from './DelegationClarificationDock'
 import { DelegationProposalBar } from './DelegationProposalBar'
@@ -1122,6 +1123,7 @@ export function ConversationView({
     handlePlanReady,
     beginDetailRead,
     viewSavedResponse,
+    timelineBindings,
     handleInputHeightDelta,
     resetScrollForSubmit,
     handleTranscriptFocusCapture,
@@ -1638,7 +1640,7 @@ export function ConversationView({
       onExpandPreview={onExpandPreview}
       suspended={nativePresentationSuspended}
     >
-      <main className="@container/conversation flex h-full min-h-0 flex-col">
+      <main className="@container/conversation relative flex h-full min-h-0 flex-col">
         {planPanelHost
           ? createPortal(
               <PanelErrorBoundary
@@ -2020,7 +2022,7 @@ export function ConversationView({
                 <button
                   className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
                   type="button"
-                  onClick={() => void loadLatest()}
+                  onClick={handleRetryHistoryPage}
                 >
                   {t('side_chats.retry')}
                 </button>
@@ -2059,6 +2061,8 @@ export function ConversationView({
             ) : null}
           </div>
         </section>
+
+        <ConversationTurnTimeline session={session} bindings={timelineBindings} />
 
         <ComposerIsland
           session={session}

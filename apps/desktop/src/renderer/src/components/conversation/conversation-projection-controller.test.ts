@@ -8,7 +8,7 @@ import type {
   RpcResult,
 } from '@pact/contracts'
 
-import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+import { CONVERSATION_WINDOW_MESSAGES, defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 import { createI18n } from '@pact/i18n'
 
 import { formatLocalizedError } from '../../rpc-result'
@@ -61,6 +61,9 @@ function createMessagePage(
     messages?: Extract<ConversationPage, { scope: 'messages' }>['messages']
     runs?: AgentRun[]
     latestRun?: AgentRun
+    hasOlder?: boolean
+    hasNewer?: boolean
+    sourceMessageId?: string
   },
 ): Extract<ConversationPage, { scope: 'messages' }> {
   return {
@@ -74,8 +77,9 @@ function createMessagePage(
     },
     messages: options?.messages ?? [],
     runs: options?.runs ?? [],
-    hasOlder: false,
-    hasNewer: false,
+    hasOlder: options?.hasOlder ?? false,
+    hasNewer: options?.hasNewer ?? false,
+    ...(options?.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
   }
 }
 
@@ -2174,5 +2178,404 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
         },
       ),
     ).toBe('git exited 128: bad revision')
+  })
+
+  it('isolates activePageRead vs queued navigation across latest/resident/around/older interleavings', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const residentId = crypto.randomUUID()
+    const nonResidentId = crypto.randomUUID()
+    const latestId = crypto.randomUUID()
+
+    const makeMsg = (id: string, sequence: number, content: string) => ({
+      kind: 'complete' as const,
+      message: {
+        id,
+        sessionId,
+        role: 'user' as const,
+        content,
+        contentRevision: 1,
+        state: 'complete' as const,
+        sequence,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      hasComments: false,
+    })
+
+    const delayedLatest1 = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const delayedLatest2 = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const delayedLatest3 = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const delayedOlder = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let callCount = 0
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      callCount += 1
+      if (callCount === 1) {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            messages: [makeMsg(residentId, 5, 'Resident historical turn')],
+            hasNewer: true,
+          }),
+        }
+      }
+      if (callCount === 2) return delayedLatest1.promise
+      if (callCount === 3) return delayedLatest2.promise
+      if (callCount === 4) return delayedLatest3.promise
+      if (callCount === 5) return delayedOlder.promise
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 5, {
+          messages: [makeMsg(latestId, 120, 'Fresh latest tail')],
+          hasOlder: true,
+          hasNewer: false,
+        }),
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    // 1. Delayed loadLatest() cancelled by resident ensureMessage -> late latest must NOT overwrite resident.
+    const latest1 = controller.loadLatest()
+    await vi.waitFor(() => expect(callCount).toBe(2))
+    await controller.ensureMessage(residentId, { historicalSource: false })
+    delayedLatest1.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 2, {
+        messages: [makeMsg(latestId, 100, 'Late latest')],
+      }),
+    })
+    await latest1
+    expect(controller.getSnapshot().window?.view.messages.map((m) => m.id)).toEqual([residentId])
+
+    // 2. Delayed loadLatest() -> non-resident ensureMessage -> cancelNavigation -> loadLatest MUST NOT reuse stale latest.
+    const latest2 = controller.loadLatest()
+    await vi.waitFor(() => expect(callCount).toBe(3))
+    void controller.ensureMessage(nonResidentId, { historicalSource: false })
+    controller.cancelNavigation({ clearReading: true })
+    void controller.loadLatest()
+    delayedLatest2.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 3, {
+        messages: [makeMsg(residentId, 5, 'Discarded superseded latest')],
+        hasNewer: true,
+      }),
+    })
+    await latest2
+    await vi.waitFor(() => expect(callCount).toBe(4))
+    const full100 = Array.from({ length: CONVERSATION_WINDOW_MESSAGES }, (_, idx) =>
+      makeMsg(
+        idx === CONVERSATION_WINDOW_MESSAGES - 1 ? latestId : crypto.randomUUID(),
+        20 + idx,
+        `M${idx}`,
+      ),
+    )
+    delayedLatest3.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 4, {
+        messages: full100,
+        hasOlder: true,
+        hasNewer: false,
+      }),
+    })
+    await vi.waitFor(() =>
+      expect(controller.getSnapshot().window?.view.messages.at(-1)?.id).toBe(latestId),
+    )
+    expect(controller.getSnapshot().window?.hasNewer).toBe(false)
+
+    // 3. Full 100-message window loadOlder() interrupted by loadLatest() must NOT trim newest message.
+    const olderRun = controller.loadOlder()
+    await vi.waitFor(() => expect(callCount).toBe(5))
+    void controller.loadLatest()
+    delayedOlder.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 4, {
+        messages: [makeMsg(crypto.randomUUID(), 1, 'Much older page')],
+        hasOlder: false,
+        hasNewer: true,
+      }),
+    })
+    await olderRun
+    await vi.waitFor(() => expect(callCount).toBe(6))
+    await vi.waitFor(() => expect(controller.getSnapshot().loadingPage).toBe(false))
+    expect(controller.getSnapshot().window?.hasNewer).toBe(false)
+    expect(controller.getSnapshot().window?.view.messages.at(-1)?.id).toBe(latestId)
+    controller.dispose()
+  })
+
+  it('preserves pure recoverFromGap on cancelNavigation while cancelling explicit around during a gap and re-arming resync', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const anchorId = crypto.randomUUID()
+    const clickedId = crypto.randomUUID()
+    const makeMsg = (id: string, sequence: number, content: string) => ({
+      kind: 'complete' as const,
+      message: {
+        id,
+        sessionId,
+        role: 'user' as const,
+        content,
+        contentRevision: 1,
+        state: 'complete' as const,
+        sequence,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      hasComments: false,
+    })
+
+    const gapRead = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const explicitDuringGap = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let messageCalls = 0
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      messageCalls += 1
+      if (messageCalls === 1) {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            messages: [makeMsg(anchorId, 10, 'Original anchor')],
+            hasNewer: true,
+          }),
+        }
+      }
+      if (messageCalls === 2) return gapRead.promise
+      return explicitDuringGap.promise
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    // Gap patch #1 -> pure recoverFromGap(anchorId) must survive cancelNavigation().
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 5 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    const recovering = controller.recoverFromGap(anchorId)
+    await vi.waitFor(() => expect(messageCalls).toBe(2))
+    controller.cancelNavigation()
+    gapRead.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 5, {
+        messages: [makeMsg(anchorId, 10, 'Recovered anchor')],
+        hasNewer: true,
+      }),
+    })
+    await recovering
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(false)
+    expect(controller.getSnapshot().window?.view.messages[0]?.content).toBe('Recovered anchor')
+
+    // Gap patch #2 -> explicit ensureMessage during gap IS cancelled by cancelNavigation() and re-arms historyResyncToken.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 9 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    const tokenBeforeCancel = controller.getSnapshot().historyResyncToken
+    const explicitJump = controller.ensureMessage(clickedId, { historicalSource: false })
+    await vi.waitFor(() => expect(messageCalls).toBe(3))
+    controller.cancelNavigation()
+    expect(controller.getSnapshot().historyResyncToken).toBe(tokenBeforeCancel + 1)
+    explicitDuringGap.resolve({
+      ok: true,
+      value: createMessagePage(sessionId, incarnation, 9, {
+        messages: [makeMsg(clickedId, 2, 'Cancelled clicked target')],
+        hasNewer: true,
+      }),
+    })
+    await explicitJump
+    // Cancelled explicit page must not commit and no anchorless latest may auto-dispatch.
+    expect(messageCalls).toBe(3)
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(true)
+    expect(controller.getSnapshot().window?.view.messages[0]?.id).toBe(anchorId)
+    controller.dispose()
+  })
+
+  it('surfaces localized target_unavailable on missing timeline target and manages removedMessageSequences across gaps and pages', async () => {
+    const h = createHarness()
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const keptId = crypto.randomUUID()
+    const retractedId = crypto.randomUUID()
+    const sourceId = crypto.randomUUID()
+    const missingId = crypto.randomUUID()
+    const makeMsg = (id: string, sequence: number, content: string) => ({
+      kind: 'complete' as const,
+      message: {
+        id,
+        sessionId,
+        role: 'assistant' as const,
+        content,
+        contentRevision: 1,
+        state: 'complete' as const,
+        sequence,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      hasComments: false,
+    })
+
+    let messageCalls = 0
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      messageCalls += 1
+      if (messageCalls === 1) {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            messages: [makeMsg(keptId, 1, 'Kept'), makeMsg(retractedId, 2, 'Temp M2')],
+          }),
+        }
+      }
+      if (input.aroundMessageId === missingId) {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 1, {
+            messages: [makeMsg(keptId, 1, 'Target gone')],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 10, {
+          messages: [
+            makeMsg(keptId, 1, 'Fresh kept'),
+            makeMsg(sourceId, 3, 'Pinned deleted source'),
+          ],
+          sourceMessageId: sourceId,
+        }),
+      }
+    })
+
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    controller.startListening()
+    await controller.loadInitial()
+
+    // 1. Missing exact timeline target fails cleanly with conversation.timeline.target_unavailable.
+    await controller.ensureMessage(missingId, { historicalSource: false })
+    expect(controller.getSnapshot().pageErrorKey).toBe('conversation.timeline.target_unavailable')
+    expect(controller.getSnapshot().window?.view.messages.map((m) => m.id)).toEqual([
+      keptId,
+      retractedId,
+    ])
+
+    // 2. Gap patch carrying removedMessageIds records retraction even though gap protection preserves bodyResync resident bodies.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 5 },
+      session: createSession(sessionId),
+      messages: [],
+      removedMessageIds: [retractedId, sourceId],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(controller.getSnapshot().removedMessageSequences.get(retractedId)).toBe(5)
+    expect(controller.getSnapshot().removedMessageSequences.get(sourceId)).toBe(5)
+    expect(controller.getSnapshot().removedMessagesVersion).toBe(1)
+
+    // 3. Another gap patch containing retractedId in patch.messages must NOT un-retract it.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 8 },
+      session: createSession(sessionId),
+      messages: [
+        {
+          mode: 'replace',
+          message: makeMsg(retractedId, 2, 'Stale gap').message,
+          text: 'Stale gap',
+          hasComments: false,
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(controller.getSnapshot().removedMessageSequences.get(retractedId)).toBe(5)
+
+    // 4. Fresh page at seq 10 containing pinned sourceId must NOT un-retract page.sourceMessageId.
+    await controller.loadLatest()
+    expect(controller.getSnapshot().removedMessageSequences.get(sourceId)).toBe(5)
+    controller.dispose()
   })
 })

@@ -25,6 +25,7 @@ export function reportSourceSelector(report: NonNullable<MessageCommentAnchor['r
 let ownedHighlight: Range | undefined
 let highlightOwner: object | undefined
 let pulseOwner: HTMLElement | undefined
+let pulseKind: 'comment' | 'message' | undefined
 let pulseTimer: number | undefined
 
 export function isProjectionHighlightOwned(): boolean {
@@ -105,7 +106,7 @@ export function clearProjectionHighlight(owner?: object): void {
   if (isProjectionHighlightOwned()) window.getSelection()?.removeAllRanges()
   ownedHighlight = undefined
   highlightOwner = undefined
-  clearCommentPulse()
+  if (pulseKind !== 'message') clearCommentPulse()
 }
 
 /** Paint only the mounted part of an already tracked logical range; this is not range verification. */
@@ -146,12 +147,17 @@ export function drawMountedProjectionIntersection(
 }
 
 export function pulseMessageTarget(container: HTMLElement): void {
-  pulseCommentTarget(container)
+  pulseCommentTarget(container, 'message')
 }
 
-function pulseCommentTarget(container: HTMLElement): void {
+export function clearMessagePulse(): void {
+  if (pulseKind === 'message') clearCommentPulse()
+}
+
+function pulseCommentTarget(container: HTMLElement, kind: 'comment' | 'message' = 'comment'): void {
   clearCommentPulse()
   pulseOwner = container
+  pulseKind = kind
   container.setAttribute('data-pact-comment-pulse', 'true')
   pulseTimer = window.setTimeout(() => clearCommentPulse(), 2_300)
 }
@@ -161,6 +167,7 @@ function clearCommentPulse(): void {
   pulseOwner?.removeAttribute('data-pact-comment-pulse')
   pulseTimer = undefined
   pulseOwner = undefined
+  pulseKind = undefined
 }
 
 export function projectionBoundaryOffset(

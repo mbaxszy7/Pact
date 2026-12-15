@@ -418,7 +418,12 @@ export function useConversation(
     [projection],
   )
   const ensureMessage = useCallback(
-    (messageId: string): Promise<void> => projection.ensureMessage(messageId),
+    (messageId: string, options?: { readonly historicalSource?: boolean }): Promise<void> =>
+      projection.ensureMessage(messageId, options),
+    [projection],
+  )
+  const cancelNavigation = useCallback(
+    (options?: { readonly clearReading?: boolean }): void => projection.cancelNavigation(options),
     [projection],
   )
   const recoverFromGap = useCallback(
@@ -553,14 +558,24 @@ export function useConversation(
       loadCommentPage,
       oversizedActivities: visibleWindow?.activityMeta ?? EMPTY_ACTIVITY_META,
       expandedActivityBody: visibleWindow ? projectionSnapshot.expandedActivityBody : undefined,
-      pageError: visibleWindow ? projectionSnapshot.pageError : undefined,
+      pageError:
+        visibleWindow && projectionSnapshot.pageError
+          ? projectionSnapshot.pageErrorKey
+            ? (tKey(projectionSnapshot.pageErrorKey) ?? projectionSnapshot.pageError)
+            : projectionSnapshot.pageError
+          : undefined,
       activityError: visibleWindow ? projectionSnapshot.activityError : undefined,
       loadOlder,
       loadLatest,
       recoverLatest,
       recoverFromGap,
       historyResyncToken: visibleWindow ? projectionSnapshot.historyResyncToken : 0,
+      removedMessageSequences: visibleWindow
+        ? projectionSnapshot.removedMessageSequences
+        : undefined,
+      removedMessagesVersion: visibleWindow ? projectionSnapshot.removedMessagesVersion : 0,
       ensureMessage,
+      cancelNavigation,
       loadActivities,
       setActivityReading,
       loadRunArtifacts,
