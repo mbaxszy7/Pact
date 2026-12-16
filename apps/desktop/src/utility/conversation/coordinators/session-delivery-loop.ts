@@ -1,9 +1,6 @@
 /**
- * Per-session serialized delivery loop modeled on Orca `StructuredAgentSessionDeliveryLoop`.
- *
- * Guarantees at most one in-flight dispatch evaluation per `sessionId`; concurrent wakes
- * coalesce into a single follow-up pass after the current step settles, deriving every
- * next action strictly from authoritative SQLite + live runtime ownership state.
+ * Evaluate dispatch once at a time per session. Wakes during an active step
+ * coalesce into one follow-up pass that checks SQLite and live runtime ownership again.
  */
 export class SessionDeliveryLoop {
   private readonly active = new Map<string, Promise<void>>()

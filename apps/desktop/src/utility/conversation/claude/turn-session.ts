@@ -912,10 +912,10 @@ export class ClaudeTurnSession {
   }
 
   /**
-   * Snapshot-scoped Stop modeled on Orca `stopStructuredAgentSessionBackgroundWork`.
-   * During an active foreground Turn, stops ONLY live background tasks via `stopTask(taskId)`
-   * without interrupting the foreground Turn or closing the persistent session.
-   * Post-terminal, stops active tasks + active wake and fail-closes if control ACKs fail/timeout.
+   * Stop the background tasks captured at the time of the request.
+   * While the foreground turn is active, use `stopTask(taskId)` and keep the session open.
+   * After the turn ends, also stop any active wake. A failed or timed-out
+   * acknowledgement leaves the stop unconfirmed.
    */
   private async stopBackgroundWork(stopSignal: AbortSignal): Promise<void> {
     if (!this.terminalKnown) {
