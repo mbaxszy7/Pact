@@ -156,6 +156,8 @@ export function useWorkspacePanels({
   setWorkspaceChangesPanel,
   projectFileSessionId,
   setProjectFileSessionId,
+  messageNavigation: controlledMessageNavigation,
+  setMessageNavigation: setControlledMessageNavigation,
   changesTabVisible = false,
   waitForInterest,
   utilityRecovery = 0,
@@ -182,6 +184,10 @@ export function useWorkspacePanels({
   >
   projectFileSessionId: string | undefined
   setProjectFileSessionId: React.Dispatch<React.SetStateAction<string | undefined>>
+  messageNavigation?: MessageNavigationState | undefined
+  setMessageNavigation?:
+    | React.Dispatch<React.SetStateAction<MessageNavigationState | undefined>>
+    | undefined
   changesTabVisible?: boolean | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
   utilityRecovery?: number | undefined
@@ -206,9 +212,14 @@ export function useWorkspacePanels({
   const [projectFilePanelExpanded, setProjectFilePanelExpanded] = useState(false)
   const [skillDocumentPanel, setSkillDocumentPanel] = useState<SkillDocumentPanelState>()
   const [richPreviewPanel, setRichPreviewPanel] = useState<RichPreviewPayload | undefined>()
-  const [messageNavigation, setMessageNavigationState] = useState<
+  const [uncontrolledMessageNavigation, setUncontrolledMessageNavigation] = useState<
     MessageNavigationState | undefined
   >()
+  const messageNavigation = setControlledMessageNavigation
+    ? controlledMessageNavigation
+    : uncontrolledMessageNavigation
+  const setMessageNavigationState =
+    setControlledMessageNavigation ?? setUncontrolledMessageNavigation
   const [overlayCloseToken, setOverlayCloseToken] = useState(0)
   const [inspectionResetToken, setInspectionResetToken] = useState(0)
   const [changesNavigationToken, setChangesNavigationToken] = useState(0)
@@ -232,7 +243,7 @@ export function useWorkspacePanels({
       cancelPendingNavigationTimer()
       setMessageNavigationState(next)
     },
-    [cancelPendingNavigationTimer],
+    [cancelPendingNavigationTimer, setMessageNavigationState],
   )
   const changesNavigationGuardRef = useRef<WorkspaceChangesNavigationGuard | undefined>(undefined)
   const workspaceChangesPanelRef = useRef(workspaceChangesPanel)

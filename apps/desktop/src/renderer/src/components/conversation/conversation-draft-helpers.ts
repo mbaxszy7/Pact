@@ -898,6 +898,143 @@ export function pageCoversSkippedSequence(
   return pageMaxSeq >= floor.minMessageSeq
 }
 
+export function canStashWarmWindowEntry(params: {
+  readonly sessionId: string | undefined
+  readonly window: ConversationWindow | undefined
+  readonly forceReset: boolean
+  readonly preserveOutgoing: boolean
+  readonly suppressStashForSessionId: string | undefined
+  readonly hiddenStaleSessionId: string | undefined
+  readonly warmWindowVerified: boolean
+  readonly gapRecoveryPending: boolean
+  readonly readingPositionLost: boolean
+  readonly pageError: string | undefined
+  readonly warmGapFloor: ObservationFloor | undefined
+  readonly warmDestructiveSequence: ObservationFloor | undefined
+  readonly skippedNewerPatch: SkippedNewerPatchFloor | undefined
+  readonly policy?: ((window: ConversationWindow) => boolean) | undefined
+}): boolean {
+  const { sessionId, window } = params
+  return Boolean(
+    !params.forceReset &&
+    params.preserveOutgoing &&
+    sessionId &&
+    sessionId !== params.suppressStashForSessionId &&
+    sessionId !== params.hiddenStaleSessionId &&
+    params.warmWindowVerified &&
+    !params.gapRecoveryPending &&
+    !params.readingPositionLost &&
+    !params.pageError &&
+    !params.warmGapFloor &&
+    !params.warmDestructiveSequence &&
+    !params.skippedNewerPatch &&
+    window &&
+    window.view.sessionId === sessionId &&
+    !window.hasNewer &&
+    !window.sourceMessageId &&
+    !Object.values(window.messageMeta).some((meta) => meta.bodyResync) &&
+    (params.policy?.(window) ?? true),
+  )
+}
+
+function isActiveWarmRun(run: ConversationViewProjection['runs'][number] | undefined): boolean {
+  return Boolean(
+    run &&
+    run.controlDisposition !== 'abandoned' &&
+    (run.status === 'starting' || run.status === 'running' || run.status === 'recovering'),
+  )
+}
+
+export function isStableIdleWarmWindow(window: ConversationWindow): boolean {
+  if (window.hasNewer || window.sourceMessageId) return false
+  if (Object.values(window.messageMeta).some((meta) => meta.bodyResync)) return false
+  const { view, latestRun } = window
+  if (view.session.status === 'archived') return false
+  if (view.session.activity.state !== 'idle' && view.session.activity.state !== 'completed') {
+    return false
+  }
+  if (isActiveWarmRun(latestRun) || view.runs.some(isActiveWarmRun)) return false
+  if (
+    view.messages.some(
+      (message) =>
+        message.state === 'streaming' ||
+        (message.role === 'user' && Boolean(message.pendingAgentId)),
+    )
+  ) {
+    return false
+  }
+  if (
+    (view.nativeContexts ?? []).some(
+      (context) =>
+        context.continuationState === 'responding' || context.continuationState === 'waiting_user',
+    )
+  ) {
+    return false
+  }
+  if (
+    (view.delegations ?? []).some(
+      (item) =>
+        item.capability === 'write' &&
+        item.status === 'approved' &&
+        !item.specialistRunId &&
+        !item.fanoutBatchId,
+    )
+  ) {
+    return false
+  }
+  const issues = view.sessionIssues
+  if (
+    issues &&
+    (issues.inputGate !== 'open' ||
+      Boolean(issues.stoppingAgentId) ||
+      issues.agents.some(
+        (agent) =>
+          agent.phase === 'background_working' ||
+          agent.phase === 'background_stopping' ||
+          agent.phase === 'background_check' ||
+          agent.phase === 'background_checking',
+      ))
+  ) {
+    return false
+  }
+  if (view.forkOperation && !view.forkOperation.ready) return false
+  return true
+}
+
+export interface SelectSessionOptions {
+  readonly preserveOutgoing?: boolean | undefined
+  readonly restoreWarm?: boolean | undefined
+  readonly forceReset?: boolean | undefined
+  readonly scopeKey?: string | undefined
+}
+
+export interface InitialPatchBuffer {
+  readonly sessionId: string
+  readonly generation: number
+  readonly startedIncarnation: string | undefined
+  readonly startedNavigationGeneration: number
+  readonly aroundMessageId: string | undefined
+  patches: ConversationPatch[]
+  bytes: number
+  overflow: boolean
+  readonly deadline: number
+  expiryTimer?: ReturnType<typeof setTimeout> | undefined
+  receivedAt?: number | undefined
+  readonly resyncGeneration: number
+}
+
+export interface GapRecoveryBudget {
+  readonly intentKey: string
+  attemptsUsed: number
+  readonly deadlineAt: number
+}
+
+export interface ActiveInitialReadOwner {
+  readonly generation: number
+  readonly cancel: () => void
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
 export interface ConversationReadTransport {
   getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
   setConversationInterest(
@@ -920,6 +1057,7 @@ export interface ConversationProjectionCallbacks {
   onAcknowledgePatch?: ((patch: ConversationPatch) => void) | undefined
   onReceivedInputIds?: ((sessionId: string, ids: readonly string[]) => void) | undefined
   onWindowCommitted?: ((window: ConversationWindow) => void) | undefined
+  canStashWarmWindow?: ((window: ConversationWindow) => boolean) | undefined
   disableAutoInterest: boolean
   ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
@@ -927,6 +1065,7 @@ export interface ConversationProjectionCallbacks {
 
 export interface ConversationProjectionControllerOptions extends ConversationProjectionCallbacks {
   readonly sessionId?: string | undefined
+  readonly scopeKey?: string | undefined
   readonly visible?: boolean | undefined
   readonly projectionActive?: boolean | undefined
   readonly transport?: ConversationReadTransport | undefined
@@ -943,6 +1082,7 @@ export interface ConversationProjectionControllerOptions extends ConversationPro
 }
 
 export interface ConversationProjectionSnapshot {
+  readonly scopeKey: string | undefined
   readonly window: ConversationWindow | undefined
   readonly readingPositionLost: boolean
   readonly readPending: boolean

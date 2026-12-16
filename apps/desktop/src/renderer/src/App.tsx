@@ -37,8 +37,9 @@ import { useProjectDefaultsFlow } from './app/useProjectDefaultsFlow'
 import { useRemoteControl } from './app/useRemoteControl'
 import { useRuntimePreparationFlow, useSessionSettingsFlow } from './app/useSessionSettingsFlow'
 import { useSideChatFlow } from './app/useSideChatFlow'
-import { useWorkspacePanels } from './app/useWorkspacePanels'
+import { useWorkspacePanels, type MessageNavigationState } from './app/useWorkspacePanels'
 import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
+import { isStableIdleWarmWindow } from './components/conversation/conversation-draft-helpers'
 import { useConversation } from './components/conversation/useConversation'
 import { LocalTelemetryOverlay } from './components/local-telemetry/LocalTelemetryOverlay'
 import { useLocalTelemetry } from './components/local-telemetry/useLocalTelemetry'
@@ -86,6 +87,9 @@ import {
 
 export { requiredAgentsForSession } from './app/session-issues'
 
+const MAIN_SESSION_WARM_WINDOWS = 4
+const disallowWarmStash = (): boolean => false
+
 function App(): React.JSX.Element {
   const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
@@ -104,6 +108,7 @@ function App(): React.JSX.Element {
   const [previewBackToSideChatId, setPreviewBackToSideChatId] = useState<string | undefined>()
   const [workspaceChangesPanel, setWorkspaceChangesPanel] = useState<WorkspaceChangesPanelState>()
   const [projectFileSessionId, setProjectFileSessionId] = useState<string | undefined>()
+  const [messageNavigation, setMessageNavigation] = useState<MessageNavigationState | undefined>()
   const [inspectorState, setInspectorState] = useState<
     { open: boolean; activeTab: ContextInspectorTab } | undefined
   >()
@@ -275,8 +280,27 @@ function App(): React.JSX.Element {
       (fileTabVisible && projectFileSessionId === previewBackToSideChatId)),
   )
 
+  const effectiveConversationSessionId =
+    returningFromRemote && remoteControl.isRemoteActive && !remoteSelectedSession
+      ? undefined
+      : selectedSessionId
+  const skipMainWarmRestore =
+    remoteControl.isRemoteActive ||
+    returningFromRemote ||
+    Boolean(
+      effectiveConversationSessionId &&
+      messageNavigation &&
+      !messageNavigation.plan &&
+      messageNavigation.sessionId === effectiveConversationSessionId,
+    ) ||
+    Boolean(
+      selectedMainSession &&
+      selectedMainSession.activity.state !== 'idle' &&
+      selectedMainSession.activity.state !== 'completed',
+    )
+
   const conversation = useConversation(
-    selectedSessionId,
+    effectiveConversationSessionId,
     notifications.showWarning,
     conversationVisible,
     notifications.showError,
@@ -284,6 +308,10 @@ function App(): React.JSX.Element {
     {
       disableAutoInterest: true,
       ensureSessionInterest,
+      maxWarmWindows: MAIN_SESSION_WARM_WINDOWS,
+      warmCacheScopeKey: remoteControl.activeHostKey,
+      skipWarmRestore: skipMainWarmRestore,
+      canStashWarmWindow: remoteControl.isRemoteActive ? disallowWarmStash : isStableIdleWarmWindow,
       onCatalogSessionPatch: activeRemoteHostId
         ? (session) => remoteControl.patchRemoteSession(activeRemoteHostId, session)
         : undefined,
@@ -332,6 +360,8 @@ function App(): React.JSX.Element {
     setWorkspaceChangesPanel,
     projectFileSessionId,
     setProjectFileSessionId,
+    messageNavigation,
+    setMessageNavigation,
     changesTabVisible: conversationVisible && changesTabVisible,
     waitForInterest,
     utilityRecovery,
@@ -595,6 +625,8 @@ function App(): React.JSX.Element {
     if (remoteControl.isRemoteActive && !isRemoteTarget) {
       setReturningFromRemote(true)
       void remoteControl.activateHost(null)
+    } else if (isRemoteTarget) {
+      setReturningFromRemote(false)
     }
     const session = (isRemoteTarget ? remoteSessions : sessionWorkspace.catalog?.sessions)?.find(
       (item) => item.id === sessionId,
@@ -767,6 +799,9 @@ function App(): React.JSX.Element {
     hostKey = 'local',
   ): void => {
     const sameActiveHost = hostKey === remoteControl.activeHostKey
+    if (sameActiveHost) {
+      conversation.evictWarmWindows?.({ sessionId })
+    }
     const wasSelected = sameActiveHost && selectedSessionIdRef.current === sessionId
     if (wasSelected) {
       clearSelectedSessionState()
@@ -810,6 +845,9 @@ function App(): React.JSX.Element {
     purgeSideChatCaches: sideChatFlow.purgeSideChatCaches,
     onSessionArchived: handleSessionRemovedFromWorkspace,
     onProjectArchived: (projectId, hostKey) => {
+      if (hostKey === remoteControl.activeHostKey) {
+        conversation.evictWarmWindows?.({ projectId })
+      }
       if (hostKey === 'local') {
         void import('./components/terminal/terminal-view-cache')
           .then((module) => module.disposeProjectTerminalViews(projectId))
@@ -899,7 +937,7 @@ function App(): React.JSX.Element {
   const { syncWorktreeForParentSession } = sideChatFlow
   const liveSnapshotSession = conversation.snapshot?.session
   useEffect(() => {
-    if (!liveSnapshotSession) return
+    if (!liveSnapshotSession || conversation.history.warmUnverified) return
     const liveWorktree = liveSnapshotSession.worktree
     syncWorktreeForParentSession(liveSnapshotSession.id, liveWorktree)
     if (remoteControl.isRemoteActive) return
@@ -962,7 +1000,13 @@ function App(): React.JSX.Element {
       nextSessions[idx] = nextSession
       return { ...cache, sessions: nextSessions }
     })
-  }, [liveSnapshotSession, queryClient, remoteControl.isRemoteActive, syncWorktreeForParentSession])
+  }, [
+    conversation.history.warmUnverified,
+    liveSnapshotSession,
+    queryClient,
+    remoteControl.isRemoteActive,
+    syncWorktreeForParentSession,
+  ])
 
   const handleSelectSearchHit = useWorkspaceSearchNavigation({
     queryClient,

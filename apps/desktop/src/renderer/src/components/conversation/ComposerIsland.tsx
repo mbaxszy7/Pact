@@ -669,6 +669,12 @@ export function ComposerIsland({
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
   const [recreatingWorktree, setRecreatingWorktree] = useState(false)
   const [dismissedArriveKey, setDismissedArriveKey] = useState<string | number | undefined>()
+  const [prevMainRoute, setPrevMainRoute] = useState(isMainRoute)
+  const [animateSendIcon, setAnimateSendIcon] = useState(false)
+  if (prevMainRoute !== isMainRoute) {
+    setPrevMainRoute(isMainRoute)
+    setAnimateSendIcon(true)
+  }
   const focusedArriveKeyRef = useRef<string | number | undefined>(undefined)
   const skillMenuRef = useRef<HTMLDivElement>(null)
   const skillPopoverOpen = useRef(false)
@@ -683,6 +689,7 @@ export function ComposerIsland({
   const queueActions = history.queueActions
   const effectiveWorktree = snapshot?.session.worktree ?? session.worktree
   const worktreeMissing = effectiveWorktree?.status === 'missing'
+  const showRecoveryDim = recoveryLocked && (Boolean(snapshot) || Boolean(history.readError))
   const canSwitchWorkspace =
     !isSideChat &&
     !responseInProgress &&
@@ -1218,7 +1225,7 @@ export function ComposerIsland({
               <div
                 ref={composerBoxRef}
                 style={{ anchorName: composerMenuAnchor }}
-                className={`pact-composer-box pact-silk-surface relative flex flex-col gap-1.5 rounded-2xl border border-border-strong bg-surface-raised p-2.5 shadow-island focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus ${isHandoffArriving ? 'pact-composer-handoff-arrive' : ''} ${recoveryLocked ? 'opacity-60' : ''} ${imageDropActive ? 'outline-2 outline-focus outline-offset-4' : ''}`}
+                className={`pact-composer-box pact-silk-surface relative flex flex-col gap-1.5 rounded-2xl border border-border-strong bg-surface-raised p-2.5 shadow-island focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus ${isHandoffArriving ? 'pact-composer-handoff-arrive' : ''} ${showRecoveryDim ? 'opacity-60' : ''} ${imageDropActive ? 'outline-2 outline-focus outline-offset-4' : ''}`}
                 onDragEnter={(event) => {
                   if (
                     !composerDisabled &&
@@ -2239,6 +2246,7 @@ export function ComposerIsland({
                               {isMainRoute ? (
                                 <span
                                   key="send-main"
+                                  data-animate={animateSendIcon ? 'true' : undefined}
                                   className="pact-send-icon inline-flex items-center justify-center"
                                 >
                                   <CornerUpLeft
@@ -2280,6 +2288,7 @@ export function ComposerIsland({
                               ) : (
                                 <span
                                   key="send-normal"
+                                  data-animate={animateSendIcon ? 'true' : undefined}
                                   className="pact-send-icon inline-flex items-center justify-center"
                                 >
                                   <ArrowUp

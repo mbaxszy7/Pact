@@ -101,6 +101,53 @@ export function focusProjectionRange(
   return false
 }
 
+export interface TranscriptSelectionRestoreSnapshot {
+  readonly messageId: string
+  readonly startOffset: number
+  readonly endOffset: number
+  readonly highlight: boolean
+  readonly plan?: MessageCommentAnchor['plan'] | undefined
+  readonly report?: MessageCommentAnchor['report'] | undefined
+}
+
+export function captureTranscriptSelectionRestore(
+  messages: readonly { readonly id: string; readonly state: string }[] | undefined,
+  maxBytes: number,
+  options?: {
+    readonly container?: HTMLElement | null | undefined
+    readonly useAnchorNode?: boolean | undefined
+  },
+): TranscriptSelectionRestoreSnapshot | undefined {
+  const selection = window.getSelection()
+  if (!selection || (options?.useAnchorNode ? selection.isCollapsed : selection.rangeCount !== 1)) {
+    return undefined
+  }
+  const node = options?.useAnchorNode
+    ? selection.anchorNode
+    : selection.getRangeAt(0).commonAncestorContainer
+  const host = (node instanceof HTMLElement ? node : node?.parentElement)?.closest<HTMLElement>(
+    '[data-pact-message-content]',
+  )
+  if (!host) return undefined
+  if (options?.container && !options.container.contains(host)) return undefined
+  const messageId = host.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
+  if (!messageId || messages?.find((message) => message.id === messageId)?.state === 'streaming') {
+    return undefined
+  }
+  const selected = selectedTextRange(host, selection, maxBytes)
+  if (!selected) return undefined
+  const plan = planSelectionSource(host)
+  const report = reportSelectionSource(host)
+  return {
+    messageId,
+    startOffset: selected.startOffset,
+    endOffset: selected.endOffset,
+    highlight: isProjectionHighlightOwned(),
+    ...(plan ? { plan } : {}),
+    ...(report ? { report } : {}),
+  }
+}
+
 export function clearProjectionHighlight(owner?: object): void {
   if (owner && owner !== highlightOwner) return
   if (isProjectionHighlightOwned()) window.getSelection()?.removeAllRanges()
