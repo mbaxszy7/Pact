@@ -1038,7 +1038,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     delegationId: string,
     decision: RoleDelegationDecision,
     expectedApprovalKind?: RoleDelegationApprovalKind,
-    answer?: string,
+    answer?: string | { optionIndex: number },
   ): Promise<boolean> => {
     if (!sessionId) return false
     try {
@@ -1047,7 +1047,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         delegationId,
         decision,
         ...(expectedApprovalKind ? { expectedApprovalKind } : {}),
-        ...(answer !== undefined ? { answer } : {}),
+        ...(typeof answer === 'string' ? { answer } : answer),
       })
       if (!result.ok) {
         onErrorNotice(localizeError(result.error))

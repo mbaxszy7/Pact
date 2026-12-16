@@ -285,7 +285,11 @@ export interface WorkspaceViewProps {
   onOpenSessionSettings: (sessionId: string) => void
   onSessionSettingsOpenChange: (open: boolean) => void
   onRetrySessionSettings: (sessionId: string) => void
-  onSaveSessionSettings: (sessionId: string, settings: DefaultSessionSettings) => void
+  onSaveSessionSettings: (
+    sessionId: string,
+    settings: DefaultSessionSettings,
+    stopReadOnlyRoleIds?: string[],
+  ) => void
   onArchiveSession: (
     sessionId: string,
     options?: {
@@ -345,7 +349,7 @@ export interface WorkspaceViewProps {
         delegationId: string,
         decision: import('@pact/contracts').RoleDelegationDecision,
         expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind,
-        answer?: string,
+        answer?: string | { optionIndex: number },
       ) => Promise<boolean>)
     | undefined
   onRevokeDelegationPolicy?:
@@ -1620,7 +1624,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         liveLeadPermissionMode={selectedSession.settings.lead.permissionMode}
         onClose={closeInspector}
         onRetry={() => props.onRetrySessionSettings(selectedSession.id)}
-        onSave={(settings) => props.onSaveSessionSettings(selectedSession.id, settings)}
+        onSave={(settings, stop) => props.onSaveSessionSettings(selectedSession.id, settings, stop)}
         onRevokeDelegationPolicy={props.onRevokeDelegationPolicy}
       />
     ) : undefined

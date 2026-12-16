@@ -30,8 +30,6 @@ export const MAX_WRITE_SCOPE_CHARS = 240
 export const MAX_DELEGATION_SUMMARY_BYTES = 1_536
 export const MAX_DELEGATION_PATCH_ITEMS = 4
 export const MAX_NATIVE_CONTEXT_PATCH_ITEMS = 8
-export const DELEGATION_READ_ONLY_MAX_LIMIT = 20
-export const DELEGATION_READ_ONLY_AUTO_LIMIT = DELEGATION_READ_ONLY_MAX_LIMIT
 export const DELEGATION_WRITE_MAX_LIMIT = 6
 export const MAX_READ_ONLY_DELEGATIONS_PER_TURN = 16
 export const MAX_DELEGATED_READ_ONLY_CONCURRENCY = 6
@@ -42,6 +40,17 @@ export const MAX_PAGE_FANOUT_BATCHES = 4
 export const MAX_DELEGATION_MICRO_LEDGER_BYTES = 2 * 1024
 export const USER_SKIPPED_QUEUED_REASON = 'user_skipped_queued' as const
 
+export function delegationPermissionMode(
+  current: SessionPermissionMode,
+  parent: SessionPermissionMode | null | undefined,
+): SessionPermissionMode {
+  if (!parent || parent === 'ask' || current === 'ask') return 'ask'
+  // A native default may be broader than either Pact policy. Only defer
+  // to the CLI when both the authorizing turn and current settings request it.
+  if (current === 'native' || parent === 'native') return current === parent ? 'native' : 'ask'
+  return current === 'full' && parent === 'full' ? 'full' : 'auto'
+}
+
 export function isEffectiveFullDelegationPermission(input: {
   readonly leadPermissionMode?: SessionPermissionMode | undefined
   readonly parentRunPermissionMode?: SessionPermissionMode | undefined
@@ -49,39 +58,30 @@ export function isEffectiveFullDelegationPermission(input: {
   return input.leadPermissionMode === 'full' && input.parentRunPermissionMode === 'full'
 }
 
-export function requiredReadOnlyDelegationApproval(input: {
-  readonly readOnlyUsed: number
-  readonly limitDisabled: boolean
-  readonly leadPermissionMode?: SessionPermissionMode | undefined
-  readonly parentRunPermissionMode?: SessionPermissionMode | undefined
-}): 'limit_read_only' | undefined {
-  if (input.limitDisabled || isEffectiveFullDelegationPermission(input)) {
-    return undefined
-  }
-  return input.readOnlyUsed >= DELEGATION_READ_ONLY_MAX_LIMIT ? 'limit_read_only' : undefined
-}
+export const LEAD_DELEGATION_MCP_INSTRUCTION =
+  'Use delegate_role only with the current authorized role roster.'
+
+const LEAD_DELEGATION_POLICY =
+  "By default, use delegate_role for substantive work matching a configured role's specialty."
 
 export const COMPACT_ROSTER_PLANNING_RULES = [
-  'Delegation guidelines:',
-  '1. Specialty-first ownership: whenever subtasks match a configured role’s specialty, need cross-model review, or benefit from isolated clean context, proactively delegate via delegate_role instead of doing everything solo or bypassing roles with native subagents.',
-  `2. Parallelize independent read-only work: emit all independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; or 1 exclusive write role per turn). Give each call one narrow, self-contained scope instead of bundling unrelated targets into an oversized task. Read-only calls default to clean_brief (no chat history): keep brief concise and reference workspace or temp files via suggestedPaths rather than repeating large shared context across calls.`,
-  '3. Keep dependent tasks sequential; handle trivial lookups, immediate critical-path blockers, or unmatched work directly (using authorized native read-only subagents only when verified for your turn).',
-  '4. If the user skips/declines a role or a limit stops it, finish directly or ask instead of re-requesting.',
+  'Own the goal, decisions, verification and delivery. Follow user instructions, including requests to work alone.',
+  LEAD_DELEGATION_POLICY,
+  'Prefer roles for independent review. Submit independent read-only scopes together. Respect dependencies, skips and declines.',
+  'Handle trivial or unmatched work and coordination directly. Reuse results. Use native read-only subagents only when authorized.',
 ].join('\n')
 
 export const COMPACT_ROSTER_READ_ONLY_LEAD_RULES = [
   'Lead coordinator mode (Read-only):',
-  '1. You are in Read-only mode and cannot edit files or run mutating commands directly.',
-  `2. Specialty-first delegation: emit independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes), or 1 matching write role whose specialty and scope cover target files. Give each call one narrow, self-contained scope; read-only calls default to clean_brief, so keep brief concise and reference workspace or temp files via suggestedPaths instead of repeating large shared context.`,
-  '3. Never force mismatched edits onto an unrelated write role; if no matching write role exists, guide the user to add one or switch Lead to Can edit files in Session settings.',
-  '4. For unmatched general read-only exploration, use verified native read-only subagents only when authorized for this turn; if a delegation is declined or capped, stop re-requesting it.',
+  'You are in Read-only mode and cannot edit files or run mutating commands directly.',
+  'Delegate edits only to a matching write role whose specialty and scope cover the files. If unavailable, guide the user to add one or switch Lead to Can edit files in Session settings.',
+  COMPACT_ROSTER_PLANNING_RULES,
 ].join('\n')
 
 export const COMPACT_ROSTER_PLANNING_STAGE_RULES = [
   'Planning stage delegation guidelines (read-only specialists only):',
-  `1. Proactively emit independent read-only delegate_role calls in one short turn (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; Pact resumes you once all settle). Give each call one narrow, self-contained scope; keep brief concise and reference workspace or temp files via suggestedPaths instead of repeating large shared context.`,
-  '2. File-editing roles are disabled during planning; reserve edits for after approval.',
-  '3. If a delegation is skipped/declined or capped, finish planning directly without re-requesting.',
+  'File-editing roles are disabled during planning; reserve edits for after approval.',
+  COMPACT_ROSTER_PLANNING_RULES,
 ].join('\n')
 
 export function buildLeadCompactRosterPrompt(
@@ -119,11 +119,15 @@ export function buildLeadCompactRosterPrompt(
  */
 export function buildDelegateRoleToolDescription(compactRoster?: string): string {
   const planningReadOnlyOnly = Boolean(compactRoster?.includes('file-editing roles disabled'))
-  const base = planningReadOnlyOnly
-    ? `Delegate a focused read-only investigation to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes; file-editing roles disabled during planning). ` +
-      'Give each call one narrow, self-contained scope rather than bundling unrelated targets. Read-only calls default to clean_brief (no parent chat history): keep brief concise (up to 16 KiB) and reference workspace or temp files via suggestedPaths instead of repeating large shared context across parallel calls. Submit all independent calls in this short turn, then end promptly; Pact resumes you once the whole batch settles.'
-    : `Delegate a focused task to an active session role via Pact (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn—${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically—or 1 exclusive write role per turn; same read-only role allowed for distinct scopes). ` +
-      'Use proactively whenever subtasks match a role specialty, giving each call one narrow, self-contained scope rather than bundling unrelated targets. Read-only calls default to clean_brief (no parent chat history): keep brief concise (up to 16 KiB) and reference workspace or temp files via suggestedPaths instead of repeating large shared context across parallel calls. Submit all independent read-only calls in this short turn, then end promptly; Pact resumes you once settled.'
+  const base = [
+    'Choose a role and specify its goal and completion criteria.',
+    `Submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn (${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes)`,
+    planningReadOnlyOnly
+      ? 'with file-editing roles disabled during planning.'
+      : 'or 1 exclusive write role per turn.',
+    'Give each call one narrow, self-contained scope, goal and done criteria. Keep brief concise (16 KiB max). Reference evidence via suggestedPaths.',
+    'Ordinary read-only calls default to clean_brief (no parent chat history) for independent review. Reuse context only for follow-ups. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
+  ].join(' ')
   if (!compactRoster) return base
   const roleBadges: string[] = []
   let badgeChars = 0
@@ -595,11 +599,15 @@ export const roleDelegationStatusSchema = z.enum([
 ])
 export type RoleDelegationStatus = z.infer<typeof roleDelegationStatusSchema>
 
+/** Status eligibility only. The persisted resume claim, Stop and parent checks still apply. */
+export function isDelegationResult(row: { readonly status: string }): boolean {
+  return row.status === 'completed' || row.status === 'declined' || row.status === 'failed'
+}
+
 export const roleDelegationApprovalKindSchema = z.enum([
   'read_only_ask',
   'write_git',
   'write_non_git',
-  'limit_read_only',
   'limit_write',
 ])
 export type RoleDelegationApprovalKind = z.infer<typeof roleDelegationApprovalKindSchema>
@@ -752,7 +760,8 @@ export function isConfirmedUnstartedRunFields(
     return false
   }
   if (Boolean(run.nativeTurnId) || Boolean(run.nativeOutcome)) return false
-  if (run.failureKind === 'user_stopped') return false
+  if (run.failureKind === 'user_stopped' || run.failureKind === 'unknown_delivery') return false
+  if (run.dispatchPhase == null && run.nativeEffectsState == null) return false
   if (
     run.dispatchPhase != null &&
     run.dispatchPhase !== 'not_sent' &&
@@ -854,17 +863,17 @@ export function parseLeadClarificationTag(text: string): LeadClarificationTagRes
     let answer = ansBody
     if (ansBody.startsWith('{')) {
       try {
-        const parsed: unknown = JSON.parse(ansBody)
-        const checked = z.object({ answer: z.string().trim().min(1) }).safeParse(parsed)
-        if (checked.success) {
-          answer = checked.data.answer
-        }
+        const checked = z
+          .strictObject({ answer: z.string().trim().min(1).max(600) })
+          .safeParse(JSON.parse(ansBody))
+        if (!checked.success) return undefined
+        answer = checked.data.answer
       } catch {
-        // Keep plain-text fallback.
+        return undefined
       }
     }
-    const trimmed = answer.slice(0, 600)
-    if (trimmed) return { kind: 'answer', answer: trimmed }
+    // An incomplete choice can reverse the meaning of the answer.
+    if (answer.length <= 600) return { kind: 'answer', answer }
   }
   return undefined
 }
@@ -995,7 +1004,26 @@ export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
 export const MAX_FANOUT_MEMBER_GOAL_CHARS = 120
 const MAX_FANOUT_MEMBER_GOAL_JSON_BYTES = 160
 
+// Keep free-form diagnostics off compact projections. Remote v1 carries the same
+// codes in its existing delegation summary, without any new wire fields.
+const fanoutTerminationReasonSchema = z.enum([
+  'role_definition_changed',
+  'role_retired',
+  'turn_superseded',
+  'user_declined',
+  'user_stopped',
+  'user_stopped_session',
+  'user_stopped_specialist',
+  'user_stopped_role',
+  'authorization_revoked',
+])
+export function fanoutTerminationReason(reason: string | null | undefined) {
+  if (!reason) return undefined
+  return fanoutTerminationReasonSchema.options.find((code) => code === reason)
+}
+
 export const fanoutMemberProjectionSchema = z.strictObject({
+  roleId: roleIdSchema.optional(),
   delegationId: z.string().uuid(),
   ordinal: z.number().int().positive(),
   roleSlug: roleSlugSchema,
@@ -1007,8 +1035,20 @@ export const fanoutMemberProjectionSchema = z.strictObject({
   outcomeKind: wireDelegationOutcomeKindSchema.optional(),
   canSkip: z.boolean(),
   skipped: z.boolean().optional(),
+  terminationReason: fanoutTerminationReasonSchema.optional(),
 })
 export type FanoutMemberProjection = z.infer<typeof fanoutMemberProjectionSchema>
+
+export function fanoutDeclineReason(
+  member: FanoutMemberProjection,
+  previous: RoleDelegationSummary,
+) {
+  if (member.skipped) return USER_SKIPPED_QUEUED_REASON
+  return (
+    member.terminationReason ??
+    (member.status === previous.status ? previous.declineReason : undefined)
+  )
+}
 
 export const fanoutBatchProjectionSchema = z
   .strictObject({
@@ -1068,11 +1108,13 @@ export function buildBoundedFanoutBatchProjection(input: {
         status: member.status,
         canSkip: member.canSkip,
       }
+      if (member.roleId) item.roleId = member.roleId
       if (boundedGoal) item.goal = boundedGoal
       if (member.specialistRunId) item.specialistRunId = member.specialistRunId
       if (member.clarificationStatus) item.clarificationStatus = member.clarificationStatus
       if (member.outcomeKind) item.outcomeKind = member.outcomeKind
       if (member.skipped) item.skipped = true
+      if (member.terminationReason) item.terminationReason = member.terminationReason
       return item
     })
   const candidate: FanoutBatchProjection = {
@@ -1639,20 +1681,10 @@ export const delegateRoleErrorCodeSchema = z.enum([
   'delegation_already_queued',
   'turn_already_settled',
   'turn_superseded',
-  'quota_exhausted',
   'role_cli_unavailable',
   'role_declined_on_message',
 ])
 export type DelegateRoleErrorCode = z.infer<typeof delegateRoleErrorCodeSchema>
-
-export const delegationQuotaSnapshotSchema = z.strictObject({
-  readOnlyUsed: z.number().int().nonnegative(),
-  readOnlyLimit: z.number().int().positive(),
-  writeUsed: z.number().int().nonnegative(),
-  writeLimit: z.number().int().positive(),
-  limitDisabled: z.boolean(),
-})
-export type DelegationQuotaSnapshot = z.infer<typeof delegationQuotaSnapshotSchema>
 
 export const delegateRoleResultSchema = z.union([
   z.strictObject({
@@ -1670,12 +1702,6 @@ export const delegateRoleResultSchema = z.union([
     ok: z.literal(false),
     code: delegateRoleErrorCodeSchema,
     message: z.string().min(1).max(320),
-    remainingQuota: z
-      .strictObject({
-        readOnly: z.number().int().nonnegative(),
-        write: z.number().int().nonnegative(),
-      })
-      .optional(),
     nextStep: z.string().min(1).max(240),
   }),
 ])
@@ -1698,17 +1724,26 @@ export const roleDelegationRespondInputSchema = z
     delegationId: z.string().uuid(),
     decision: roleDelegationDecisionSchema,
     expectedApprovalKind: roleDelegationApprovalKindSchema.optional(),
+    // There is only one immutable user question per delegation. Its original
+    // ordinal, scoped by delegationId, survives clipping, retries and restart.
+    optionIndex: z.number().int().min(0).max(3).optional(),
     answer: z.string().trim().min(1).max(600).optional(),
   })
   .superRefine((value, ctx) => {
-    if (value.decision === 'answer_clarification' && !value.answer) {
+    if (
+      value.decision === 'answer_clarification' &&
+      Boolean(value.answer) === (value.optionIndex !== undefined)
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['answer'],
-        message: 'Answering a specialist clarification requires a non-empty answer.',
+        message: 'Select one original option or provide one custom answer.',
       })
     }
-    if (value.decision !== 'answer_clarification' && value.answer !== undefined) {
+    if (
+      value.decision !== 'answer_clarification' &&
+      (value.answer !== undefined || value.optionIndex !== undefined)
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['answer'],

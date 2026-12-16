@@ -983,32 +983,31 @@ export async function* promptMessages(
   memory = new NativeWorkingMemory(),
   hold?: (reservation: NativeMemoryReservation) => void,
   steering?: { priority: 'next'; prefix?: string | undefined },
-  options?: { readonly omitCompactRoster?: boolean | undefined },
+  options?: { readonly omitCompactRoster: () => boolean; readonly onRosterSent?: () => void },
 ): AsyncIterable<SDKUserMessage> {
-  if (!isRequestUuid(input.runId)) throw new Error('Invalid request identity.')
+  const runId = input.runId
+  if (!isRequestUuid(runId)) throw new Error('Invalid request identity.')
   if (permissionInput && !(await permissionInput)) return
   if (skillInput && !(await skillInput)) return
   if (signal?.aborted) return
-  const reservation = memory.reserve(
+  const preparationBytes =
     freezeNativeJsonFrame(input.promptEnvelope) +
-      nativeImagePreparationBytes(
-        agentPromptImageGroups(input.promptEnvelope).flatMap((group) => group.images),
-      ) +
-      256 * 1024,
-  )
+    nativeImagePreparationBytes(
+      agentPromptImageGroups(input.promptEnvelope).flatMap((group) => group.images),
+    ) +
+    256 * 1024
+  const reservation = memory.reserve(preparationBytes)
   hold?.(reservation)
-  let message: SDKUserMessage
-  let held: number
-  try {
+  const prepare = async (omitCompactRoster: boolean): Promise<SDKUserMessage> => {
     const sourceReader = input.host?.workflow?.sourceReader
     const content = await claudePromptContent(
       input.promptEnvelope,
       signal,
       sourceReader ? (target) => sourceReader.navigation(target, 'legacy') : undefined,
       cutoffSourceNavigator(sourceReader, 'legacy'),
-      options,
+      { omitCompactRoster },
     )
-    message = {
+    const message: SDKUserMessage = {
       type: 'user',
       message: {
         role: 'user',
@@ -1020,17 +1019,12 @@ export async function* promptMessages(
       },
       parent_tool_use_id: null,
       session_id: sessionId,
-      uuid: input.runId,
+      uuid: runId,
       ...(steering ? { priority: steering.priority, origin: { kind: 'human' as const } } : {}),
     }
-    held = freezeNativeJsonFrame(input.promptEnvelope) + freezeNativeJsonFrame(message) + 256 * 1024
+    const held =
+      freezeNativeJsonFrame(input.promptEnvelope) + freezeNativeJsonFrame(message) + 256 * 1024
     reservation.resize(held)
-  } catch (error) {
-    reservation.release()
-    throw error
-  }
-  let dispatchedToSdk = false
-  try {
     let encodedBytes = 0
     // SDK owns JSON.stringify and stdin.write; budget their complete string/pipe copies before
     // yielding its unchanged API message. Measurement holds only one encoder processing chunk.
@@ -1038,9 +1032,25 @@ export async function* promptMessages(
       encodedBytes += chunk.byteLength
       reservation.resize(held + encodedBytes * 4)
     }
+    return message
+  }
+  let dispatchedToSdk = false
+  try {
+    let omit = options?.omitCompactRoster() ?? false
+    let message: SDKUserMessage | undefined = await prepare(omit)
+    // A compaction frame can arrive while images or JSON are being prepared.
+    // Rebuild at most once, before SDK dispatch, never retry submitted input.
+    if (signal?.aborted) return
+    if (omit && input.promptEnvelope.compactRoster && !options?.omitCompactRoster()) {
+      message = undefined
+      reservation.resize(preparationBytes)
+      omit = false
+      message = await prepare(false)
+    }
     if (signal?.aborted) return
     if (dispatched() === false) return
     dispatchedToSdk = true
+    if (!omit && input.promptEnvelope.compactRoster) options?.onRosterSent?.()
     yield message
   } finally {
     // The Query owner retains this allowance through actual reader+actor termination.
@@ -1235,6 +1245,21 @@ export function assertClaudeWorkflowAuthorization(input: AgentRunInput, runtimeI
   }
 }
 
+export function claudeTurnInstructions(
+  workflow: CollaborationTask | undefined,
+  authorization: CollaborationTurnAuthorization | undefined,
+  hasSourceReader: boolean,
+  leadReadOnly: boolean,
+  delegationAvailable: boolean,
+): string | undefined {
+  if (workflow)
+    return collaborationInstructions(workflow, authorization, undefined, {
+      leadReadOnly,
+      delegationAvailable,
+    })
+  return hasSourceReader ? frozenSourceInstructions : undefined
+}
+
 export function buildClaudeSystemPromptOption(input: {
   readonly workflow: Parameters<typeof collaborationInstructions>[0] | undefined
   readonly authorization: Parameters<typeof collaborationInstructions>[1]
@@ -1244,15 +1269,14 @@ export function buildClaudeSystemPromptOption(input: {
   readonly compactRoster: string | undefined
 }) {
   const appendParts: string[] = []
-  if (input.workflow) {
-    appendParts.push(
-      collaborationInstructions(input.workflow, input.authorization, undefined, {
-        leadReadOnly: input.leadReadOnly,
-      }),
-    )
-  } else if (input.hasSourceReader) {
-    appendParts.push(frozenSourceInstructions)
-  }
+  const instructions = claudeTurnInstructions(
+    input.workflow,
+    input.authorization,
+    input.hasSourceReader,
+    input.leadReadOnly,
+    Boolean(input.compactRoster),
+  )
+  if (instructions) appendParts.push(instructions)
   const roleInstructions = input.roleInstructions?.trim()
   if (roleInstructions) appendParts.push(`Role instructions:\n${roleInstructions}`)
   const compactRoster = input.compactRoster?.trim()

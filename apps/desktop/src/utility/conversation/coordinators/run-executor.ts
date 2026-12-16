@@ -1521,6 +1521,8 @@ export class RunExecutor {
         parentRunId: run.id,
         rootUserMessageId: run.userMessageId,
         roleSlug: req.roleSlug,
+        expectedRole:
+          settings.roles.find((role) => !role.retiredAt && role.slug === req.roleSlug) ?? null,
         goal: req.goal,
         doneCriteria: req.doneCriteria,
         ...(req.brief !== undefined ? { brief: req.brief } : {}),

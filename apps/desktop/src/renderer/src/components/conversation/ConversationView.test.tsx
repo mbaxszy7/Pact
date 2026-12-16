@@ -3290,6 +3290,42 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2))
   })
 
+  it('keeps the existing Stop action available for a queued approved edit without a Run', () => {
+    const base = fixture()
+    const approved = {
+      id: crypto.randomUUID(),
+      sessionId: base.session.id,
+      rootUserMessageId: crypto.randomUUID(),
+      parentRunId: crypto.randomUUID(),
+      turnSequenceOrdinal: 1,
+      targetRoleId: crypto.randomUUID(),
+      targetRoleSlug: 'editor',
+      targetRoleDisplayName: 'Editor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      goal: 'Update README',
+      doneCriteria: 'Check text',
+      status: 'approved',
+      approvalKind: 'write_git',
+      createdAt: base.session.createdAt,
+      updatedAt: base.session.createdAt,
+    } as const
+    const view = render(
+      <ConversationView {...base} snapshot={{ ...base.snapshot!, delegations: [approved] }} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Editor response' }))
+    expect(base.onStop).toHaveBeenCalledTimes(1)
+    view.rerender(
+      <ConversationView
+        {...base}
+        snapshot={{ ...base.snapshot!, delegations: [{ ...approved, status: 'cancelled' }] }}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Stop Editor response' })).toBeNull()
+  })
+
   it('renders neutral Stopped Work Log and keeps Stopping button visible without warning cards during clean user stop', () => {
     const base = fixture()
     const userId = crypto.randomUUID()
@@ -5459,10 +5495,25 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(permCard.textContent).toContain('@triage')
     expect(permCard.textContent).toContain('Antigravity needs approval')
 
+    const getQuestion = vi.fn<DesktopBridge['getConversation']>(async () => ({
+      ok: true,
+      value: {
+        scope: 'delegation-clarification',
+        sessionId,
+        delegationId: clarDelId,
+        clarification: { status: 'pending_user', question: 'Include popup handoff?' },
+      },
+    }))
+    window.pact.getConversation = getQuestion
     // Switch to item 2: @advisor clarification MUST remain visible even when planPanelExpanded is true!
     fireEvent.click(dock!.querySelector('[data-pact-dock-next]')!)
     expect(dock?.querySelector('[data-pact-dock-counter]')?.textContent).toContain('2 / 2')
-    expect(dock?.textContent).toContain('Include popup handoff?')
+    expect(await within(dock!).findByText('Include popup handoff?')).toBeTruthy()
+    expect(getQuestion).toHaveBeenCalledWith({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId: clarDelId,
+    })
 
     // Single-specialist row strips <pact_outcome/> and exposes Resume Lead recovery bar
     expect(view.container.textContent).not.toContain('<pact_outcome')

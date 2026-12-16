@@ -391,9 +391,7 @@ export const localTelemetryDelegationMetadataSchema = z.strictObject({
     'cancelled',
   ]),
   outcomeKind: z.enum(['done', 'partial', 'blocked']).nullable(),
-  approvalKind: z
-    .enum(['read_only_ask', 'write_git', 'write_non_git', 'limit_read_only', 'limit_write'])
-    .nullable(),
+  approvalKind: z.enum(['read_only_ask', 'write_git', 'write_non_git', 'limit_write']).nullable(),
   specialistRunId: z.string().uuid().nullable(),
   resumeLeadRunId: z.string().uuid().nullable(),
   declineReason: localTelemetryReasonCodeSchema.nullable(),

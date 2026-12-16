@@ -45,6 +45,10 @@ import type {
 
 import { AgentExecutionError } from './agent-execution-error'
 import { CodexConnectionManager } from './codex/connection-and-settings'
+import {
+  canDelegateOnCodexTurn,
+  type CodexConnectionCapabilities,
+} from './codex/connection-capabilities'
 import { CodexLifecycleCoordinator } from './codex/fork-and-rebuild'
 import { CodexTurnSession } from './codex/turn-session'
 import {
@@ -142,8 +146,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       connectionProcess: undefined as ChildProcessWithoutNullStreams | undefined,
       nativeInspection: undefined,
       initialized: false,
-      turnSpeedOverrideSupported: false,
-      nativeSourceContextSupported: false,
+      capabilities: undefined,
       running: false,
       get disposed() {
         return disposed
@@ -306,6 +309,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       isSideChat: input.isSideChat,
       delegationId: input.delegationId,
     })
+    const canDelegate = canDelegateOnCodexTurn(this.runtime.capabilities, input)
     const roleInstructions = input.roleInstructions?.trim()
     const request = {
       id: Number.MAX_SAFE_INTEGER,
@@ -329,7 +333,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                               input.turnWriteAccess === 'read_only' &&
                               (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
                               (input.subagentDepth ?? 0) === 0,
-                            delegationAvailable: this.runtime.nativeSourceContextSupported,
+                            delegationAvailable: canDelegate,
                           },
                         )
                       : frozenSourceInstructions,
@@ -345,7 +349,7 @@ export class CodexAgentAdapter implements AgentAdapter {
             input.promptEnvelope,
             undefined,
             undefined,
-            !this.runtime.nativeSourceContextSupported ? { omitCompactRoster: true } : undefined,
+            !canDelegate ? { omitCompactRoster: true } : undefined,
           ),
         ],
         ...(input.model ? { model: input.model } : {}),
@@ -395,6 +399,14 @@ export class CodexAgentAdapter implements AgentAdapter {
       return {
         status: 'rejected',
         reason: 'The target execution is no longer available for steering.',
+      }
+    // Scope observations to this exact connection, even if delivery races a reconnect.
+    const capabilities = this.runtime.capabilities
+    const canDelegate = canDelegateOnCodexTurn(capabilities, owner.input)
+    if (capabilities?.steering === 'unsupported')
+      return {
+        status: 'unsupported',
+        reason: 'This Codex version does not support steering an active turn.',
       }
     if (owner.steering)
       return { status: 'rejected', reason: 'Another steering request is still being delivered.' }
@@ -472,7 +484,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                                 owner.input.turnWriteAccess === 'read_only' &&
                                 (owner.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
                                 (owner.input.subagentDepth ?? 0) === 0,
-                              delegationAvailable: this.runtime.nativeSourceContextSupported,
+                              delegationAvailable: canDelegate,
                             },
                           )
                         : frozenSourceInstructions,
@@ -487,7 +499,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                 ? (target) => ownerSourceReader.navigation(target, owner.sourceReadForm ?? 'legacy')
                 : undefined,
               cutoffSourceNavigator(ownerSourceReader, owner.sourceReadForm ?? 'legacy'),
-              !this.runtime.nativeSourceContextSupported ? { omitCompactRoster: true } : undefined,
+              !canDelegate ? { omitCompactRoster: true } : undefined,
             ),
           ],
         },
@@ -531,15 +543,13 @@ export class CodexAgentAdapter implements AgentAdapter {
         }
         owner.steerInputIds.delete(input.inputId)
         input.recordDispatch('rejected')
+        const missingMethod = typeof error === 'object' && Reflect.get(error, 'code') === -32601
+        if (capabilities && missingMethod) capabilities.steering = 'unsupported'
         return {
-          status:
-            typeof error === 'object' && Reflect.get(error, 'code') === -32601
-              ? 'unsupported'
-              : 'rejected',
-          reason:
-            typeof error === 'object' && Reflect.get(error, 'code') === -32601
-              ? 'This Codex version does not support steering an active turn.'
-              : 'Codex rejected steering for this exact active turn. The message was kept.',
+          status: missingMethod ? 'unsupported' : 'rejected',
+          reason: missingMethod
+            ? 'This Codex version does not support steering an active turn.'
+            : 'Codex rejected steering for this exact active turn. The message was kept.',
         }
       }
       const result = Reflect.get(response, 'result')
@@ -553,6 +563,7 @@ export class CodexAgentAdapter implements AgentAdapter {
           'Codex did not confirm the steering request for its exact turn. Do not resend it automatically.',
           false,
         )
+      if (capabilities) capabilities.steering = 'supported'
       input.recordDispatch('accepted')
       return { status: 'accepted' }
     } catch (error) {
@@ -589,8 +600,14 @@ export class CodexAgentAdapter implements AgentAdapter {
     return this.lifecycle.setNativeTitle(input, signal)
   }
 
-  diagnostics(): CodexConnectionDiagnostics {
-    return this.connections.diagnostics()
+  diagnostics(): CodexConnectionDiagnostics & {
+    capabilities?: Readonly<CodexConnectionCapabilities>
+  } {
+    const features = this.runtime.capabilities
+    return {
+      ...this.connections.diagnostics(),
+      ...(features ? { capabilities: { ...features } } : {}),
+    }
   }
 
   dispose(shutdown?: AgentShutdownSettlement): Promise<void> {

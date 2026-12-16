@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'dri
 
 import {
   buildBoundedFanoutBatchProjection,
+  fanoutTerminationReason,
   CONVERSATION_PAGE_ITEMS,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
@@ -615,6 +616,7 @@ export function projectFanoutBatchById(
       nativeCallId: roleDelegations.nativeCallId,
       turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
       targetRoleSlug: roleDelegations.targetRoleSlug,
+      targetRoleId: roleDelegations.targetRoleId,
       targetAgentId: roleDelegations.targetAgentId,
       capability: roleDelegations.capability,
       turnWriteAccess: roleDelegations.turnWriteAccess,
@@ -717,10 +719,12 @@ export function projectFanoutBatchById(
         clarificationStatus?: 'pending_lead' | 'pending_user' | 'answered'
         outcomeKind?: 'done' | 'partial' | 'blocked'
         skipped?: boolean
+        terminationReason?: NonNullable<ReturnType<typeof fanoutTerminationReason>>
       } = {
         delegationId: row.id,
         ordinal: row.turnSequenceOrdinal,
         roleSlug: row.targetRoleSlug,
+        roleId: row.targetRoleId,
         agentId: row.targetAgentId,
         status: row.status,
         goal: row.goal,
@@ -730,6 +734,8 @@ export function projectFanoutBatchById(
       if (clarificationStatus) member.clarificationStatus = clarificationStatus
       if (outcomeKind) member.outcomeKind = outcomeKind
       if (skipped) member.skipped = true
+      const reason = isTerminalStatus && fanoutTerminationReason(row.declineReason)
+      if (reason) member.terminationReason = reason
       return member
     }),
   })

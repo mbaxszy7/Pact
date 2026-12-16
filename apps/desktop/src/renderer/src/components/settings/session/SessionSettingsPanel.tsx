@@ -41,7 +41,7 @@ interface SessionSettingsPanelProps {
   liveLeadPermissionMode?: SessionPermissionMode | undefined
   onClose: () => void
   onRetry: () => void
-  onSave: (settings: DefaultSessionSettings) => void
+  onSave: (settings: DefaultSessionSettings, stopReadOnlyRoleIds?: string[]) => void
   onRevokeDelegationPolicy?:
     | ((input: Omit<RevokeDelegationPolicyInput, 'sessionId'>) => Promise<boolean>)
     | undefined
@@ -156,6 +156,7 @@ export function SessionSettingsPanel({
   const [settings, setSettings] = useState<SessionSettings | undefined>(
     editorState?.session.settings,
   )
+  const [stopScope, setStopScope] = useState<string>()
   const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
   const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const [revokingPolicyKey, setRevokingPolicyKey] = useState<string | null>(null)
@@ -201,6 +202,47 @@ export function SessionSettingsPanel({
   const hasChanges = Boolean(
     editorState && settings && !sessionSettingsEqual(settings, editorState.session.settings),
   )
+  const changedReadOnly = activeRoles.filter((old) => {
+    const next = settings?.roles.find((r) => r.id === old.id)
+    return (
+      next &&
+      !next.retiredAt &&
+      old.capability === 'read_only' &&
+      next.capability === 'read_only' &&
+      old.agentId === next.agentId &&
+      (old.displayName !== next.displayName ||
+        old.slug !== next.slug ||
+        old.specialty !== next.specialty ||
+        old.model !== next.model ||
+        old.effort !== next.effort ||
+        (old.speed ?? 'native') !== (next.speed ?? 'native') ||
+        old.instructions !== next.instructions)
+    )
+  })
+  const affected = changedReadOnly.filter(
+    (role) =>
+      conversation?.delegations?.some(
+        (d) =>
+          d.targetRoleId === role.id &&
+          ['queued_on_turn', 'approved', 'running', 'awaiting_approval'].includes(d.status),
+      ) ||
+      conversation?.fanoutBatches?.some((b) =>
+        b.members.some(
+          (m) =>
+            m.roleId === role.id &&
+            ['queued_on_turn', 'approved', 'running', 'awaiting_approval'].includes(m.status),
+        ),
+      ) ||
+      conversation?.runs.some(
+        (r) =>
+          r.roleId === role.id &&
+          r.delegationId &&
+          ['starting', 'running', 'recovering'].includes(r.status),
+      ),
+  )
+  const affectedIds = affected.map((r) => r.id).toSorted()
+  const scope = affectedIds.join(',') || undefined
+  const stopOnSave = Boolean(scope && stopScope === scope)
   const agentAvailability = deriveAgentAvailability(runtimePreparation, t)
   const currentLead = editorState?.session.settings.lead.agentId
   const currentAgents = editorState ? resolveConfiguredAgents(editorState.session.settings) : []
@@ -468,23 +510,80 @@ export function SessionSettingsPanel({
             </button>
           </footer>
         ) : (
-          <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
-            <span className="text-caption text-tertiary">
-              {hasChanges
-                ? t('session_settings.unsaved_changes')
-                : t('session_settings.up_to_date')}
-            </span>
-            <button
-              className="primary-action-button"
-              type="button"
-              disabled={saving || loading || pairCatalogLoading || !hasChanges || leadSwitchBlocked}
-              data-busy={saving}
-              aria-busy={saving}
-              onClick={() => onSave(settings)}
-            >
-              {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
-              {saving ? t('session_settings.saving_short') : t('session_settings.save_changes')}
-            </button>
+          <footer className="flex shrink-0 flex-col gap-2.5 border-t border-border bg-surface-raised px-panel py-3">
+            {scope ? (
+              <label
+                aria-label={t('session_settings.stop_changed_roles')}
+                className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition-colors focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus ${
+                  stopOnSave
+                    ? 'border-status-warning/35 bg-status-warning-muted/50'
+                    : 'border-border bg-surface-muted/70 hover:bg-surface-muted'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  aria-describedby="session-settings-stop-scope-note"
+                  className="sr-only"
+                  checked={stopOnSave}
+                  disabled={saving}
+                  onChange={(event) =>
+                    setStopScope(event.currentTarget.checked ? scope : undefined)
+                  }
+                />
+                <div className="min-w-0 flex-1">
+                  <span className="block text-caption font-medium text-primary">
+                    {t('session_settings.stop_changed_roles')}
+                  </span>
+                  <p
+                    id="session-settings-stop-scope-note"
+                    className={`mt-0.5 max-h-16 overflow-y-auto break-words text-caption leading-snug ${
+                      stopOnSave ? 'text-status-warning-foreground' : 'text-secondary'
+                    }`}
+                  >
+                    {t(
+                      stopOnSave ? 'session_settings.stop_scope' : 'session_settings.pending_roles',
+                      { roles: affected.map((r) => '@' + r.slug).join(', ') },
+                    )}
+                  </p>
+                </div>
+                <span
+                  aria-hidden="true"
+                  className={`inline-flex h-5 w-9 shrink-0 items-center rounded-pill p-0.5 transition-colors ${
+                    stopOnSave ? 'bg-status-warning' : 'bg-border-strong'
+                  }`}
+                >
+                  <span
+                    className={`size-4 rounded-full bg-white shadow-xs transition-transform ${
+                      stopOnSave ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </span>
+              </label>
+            ) : null}
+            <div className="flex items-center justify-between gap-group">
+              <span className="text-caption text-tertiary">
+                {hasChanges
+                  ? t('session_settings.unsaved_changes')
+                  : t('session_settings.up_to_date')}
+              </span>
+              <button
+                className="primary-action-button"
+                type="button"
+                disabled={
+                  saving || loading || pairCatalogLoading || !hasChanges || leadSwitchBlocked
+                }
+                data-busy={saving}
+                aria-busy={saving}
+                onClick={() => (stopOnSave ? onSave(settings, affectedIds) : onSave(settings))}
+              >
+                {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
+                {saving
+                  ? t('session_settings.saving_short')
+                  : stopOnSave
+                    ? t('session_settings.save_and_stop')
+                    : t('session_settings.save_changes')}
+              </button>
+            </div>
           </footer>
         )
       ) : null}

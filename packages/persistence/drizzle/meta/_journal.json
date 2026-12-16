@@ -925,6 +925,13 @@
       "when": 1797230429763,
       "tag": "0131_appearance_typography",
       "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "6",
+      "when": 1797382331822,
+      "tag": "0132_delegation_lifecycle",
+      "breakpoints": true
     }
   ]
 }

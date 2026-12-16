@@ -67,6 +67,7 @@ function makeCoderRole(overrides: Partial<SessionRoleInput> = {}): SessionRoleIn
 }
 
 async function openMemoryDb(options?: {
+  filePath?: string | undefined
   leadAgentId?: 'claude' | 'codex' | 'agy'
   advisorAgentId?: 'claude' | 'codex' | 'agy'
   leadCapability?: 'read_only' | 'write'
@@ -75,7 +76,7 @@ async function openMemoryDb(options?: {
   projectKind?: 'git' | 'directory'
 }) {
   const db = await PactDatabase.open({
-    filePath: ':memory:',
+    filePath: options?.filePath ?? ':memory:',
     migrationsFolder,
   })
   databases.push(db)
@@ -191,7 +192,843 @@ function expectSqliteCheckConstraint(work: () => unknown): void {
   expect(detail).toMatch(/CHECK constraint/iu)
 }
 
+describe('Delegation decision and delivery boundaries', () => {
+  it.each([
+    ['ask', 'full', 'ask'],
+    ['full', 'ask', 'ask'],
+    ['auto', 'full', 'auto'],
+    ['full', 'auto', 'auto'],
+    ['native', 'auto', 'ask'],
+    ['auto', 'native', 'ask'],
+    ['native', 'native', 'native'],
+    ['full', 'full', 'full'],
+  ] as const)(
+    'keeps the parent %s and current %s permission bounds on both runs',
+    async (parent, current, expected) => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        leadPermissionMode: current,
+      })
+      const repo = db.conversationRepository
+      const lead = beginLeadRun(db, sessionId, 'Check the source')
+      db.drizzle.run(sql`UPDATE agent_runs SET permission_mode=${parent} WHERE id=${lead.id}`)
+      const request = repo.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: lead.id,
+        rootUserMessageId: lead.userMessageId,
+        nativeCallId: 'review',
+        roleSlug: 'advisor',
+        goal: 'Review',
+        doneCriteria: 'Report',
+      })
+      if (!request.ok) throw new Error(request.code)
+      completeRun(db, sessionId, lead.id, 'claude')
+      const { delegationId } = request
+      const run = repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!run.ok) throw new Error(run.reason)
+      expect(run.run.permissionMode).toBe(expected)
+      completeRun(db, sessionId, run.run.id, 'codex')
+      repo.settleDelegatedSpecialistRun({
+        delegationId,
+        expectedSpecialistRunId: run.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+      })
+      expect(repo.beginDelegationResumeLeadRun({ delegationId })?.run.permissionMode).toBe(expected)
+    },
+  )
+
+  it.each(['allow_session', 'disable_limit_and_allow'] as const)(
+    'rejects %s before a stale decision can modify session grants',
+    async (decision) => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const lead = beginLeadRun(db, sessionId, 'Edit a report')
+      const request = repo.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: lead.id,
+        rootUserMessageId: lead.userMessageId,
+        nativeCallId: 'write',
+        roleSlug: 'coder',
+        goal: 'Edit the report',
+        doneCriteria: 'Review changes',
+      })
+      if (!request.ok) throw new Error(request.code)
+      completeRun(db, sessionId, lead.id, 'claude')
+      const { delegationId } = request
+      const expectedApprovalKind = decision === 'allow_session' ? 'write_git' : 'limit_write'
+      repo.markDelegationAwaitingApproval(delegationId, expectedApprovalKind)
+      db.drizzle.run(
+        sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
+      )
+      const outcome = repo.recordDelegationDecision({
+        sessionId,
+        delegationId,
+        expectedApprovalKind,
+        decision,
+        isGitRepo: true,
+      })
+      expect(outcome.action).toBe('stale_cancelled')
+      expect(db.sessionRepository.readDelegationPolicy(sessionId)).toMatchObject({
+        autoApproveWriteGrants: [],
+        delegationLimitDisabled: false,
+      })
+      expect(repo.getRoleDelegation(delegationId)?.declineReason).toBe('turn_superseded')
+    },
+  )
+
+  it('rejects a staged role upgraded to write after the original read-only validation', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      leadPermissionMode: 'auto',
+      extraRoles: [{ ...makeCoderRole(), capability: 'read_only', writeScope: null }],
+    })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'Check the documents')
+    const session = db.sessionRepository.find(sessionId)!
+    const expectedRole = session.settings.roles.find((r) => r.slug === 'coder')!
+    const input = {
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      roleSlug: 'coder',
+      goal: 'Summarize findings',
+      doneCriteria: 'Cite evidence',
+      expectedRole,
+    }
+    expect(repo.validateRoleDelegation(input)).toMatchObject({ ok: true, capability: 'read_only' })
+    db.sessionRepository.saveSettings(sessionId, {
+      lead: session.settings.lead,
+      roles: session.settings.roles.map((r) =>
+        r.id === expectedRole.id ? Object.assign({}, r, { capability: 'write' as const }) : r,
+      ),
+    })
+    expect(repo.enqueueRoleDelegation({ ...input, nativeCallId: 'staged' })).toMatchObject({
+      ok: false,
+      code: 'turn_superseded',
+    })
+    expect(repo.listDelegationsForSession(sessionId)).toHaveLength(0)
+
+    // Compatible read-only role edit (same id/agentId/read_only capability, bumped definitionRevision)
+    // is admitted mid-turn using the newly saved role definition instead of failing with turn_superseded.
+    const advisorRole = session.settings.roles.find((r) => r.slug === 'advisor')!
+    const refreshed = db.sessionRepository.find(sessionId)!
+    db.sessionRepository.saveSettings(sessionId, {
+      lead: refreshed.settings.lead,
+      roles: refreshed.settings.roles.map((r) =>
+        r.id === advisorRole.id
+          ? Object.assign({}, r, { instructions: 'Updated read-only focus' })
+          : r,
+      ),
+    })
+    const latestAdvisor = db.sessionRepository
+      .find(sessionId)!
+      .settings.roles.find((r) => r.id === advisorRole.id)!
+    expect(latestAdvisor.definitionRevision).toBeGreaterThan(advisorRole.definitionRevision)
+    const compatibleEnqueued = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      roleSlug: 'advisor',
+      goal: 'Check updated focus',
+      doneCriteria: 'Return summary',
+      expectedRole: advisorRole,
+      nativeCallId: 'staged-compatible',
+    })
+    expect(compatibleEnqueued.ok).toBe(true)
+    expect(repo.listDelegationsForSession(sessionId)).toMatchObject([
+      {
+        targetRoleId: advisorRole.id,
+        targetRoleRevision: latestAdvisor.definitionRevision,
+      },
+    ])
+  })
+
+  it('reads full pending choices and resolves their original ordinal, not their clipped label', async () => {
+    const { db, repo, sessionId, delegationId, specialistRunId } = await completedAttempt()
+    const options = [0, 1, 2, 3].map((i) => ({ label: '选择'.repeat(58) + i }))
+    repo.recordDelegationClarification({
+      delegationId,
+      expectedSpecialistRunId: specialistRunId,
+      status: 'pending_user',
+      question: '问题'.repeat(195),
+      options,
+    })
+    const request = { sessionId, scope: 'delegation-clarification' as const, delegationId }
+    expect(repo.readPage(request)).toMatchObject({
+      clarification: { question: '问题'.repeat(195), options },
+    })
+    expect(repo.readPage({ ...request, sessionId: randomUUID() })).toMatchObject({
+      clarification: null,
+    })
+    const answer = { sessionId, delegationId, resolvedBy: 'user' as const, optionIndex: 3 }
+    expect(() => repo.resolveDelegationClarification({ ...answer, optionIndex: 4 })).toThrow(
+      /invalid/,
+    )
+    expect(repo.resolveDelegationClarification(answer).delegation.clarification?.answer).toBe(
+      options[3]!.label,
+    )
+    expect(repo.resolveDelegationClarification(answer).alreadyResolved).toBe(true)
+    expect(repo.readPage(request)).toMatchObject({ clarification: null })
+    expect(() => repo.resolveDelegationClarification({ ...answer, optionIndex: 2 })).toThrow(
+      /differently/,
+    )
+    expect(db.conversationRepository.listExecutableDelegationCandidates().items).toHaveLength(1)
+  })
+
+  async function queuedBatch(size = 16, filePath?: string) {
+    const { db, sessionId } = await openMemoryDb({
+      filePath,
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+    })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'Check documents')
+    const ids = Array.from({ length: size }, (_, i) => {
+      const request = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: lead.userMessageId,
+        parentRunId: lead.id,
+        nativeCallId: 'call' + i,
+        roleSlug: 'advisor',
+        goal: 'Check document ' + i,
+        doneCriteria: 'Cite sources',
+      })
+      if (!request.ok) throw new Error(request.code)
+      return request.delegationId
+    })
+    completeRun(db, sessionId, lead.id, 'claude')
+    repo.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+    const affected: string[] = []
+    const save = (instructions: string, stop = false, agentId: 'codex' | 'agy' = 'codex') => {
+      const session = db.sessionRepository.find(sessionId)!
+      return db.sessionRepository.saveSettings(
+        sessionId,
+        {
+          lead: session.settings.lead,
+          roles: session.settings.roles.map((role) => ({
+            ...role,
+            agentId,
+            instructions,
+            model: 'new-model',
+            effort: 'high',
+          })),
+        },
+        session.settingsRevision,
+        stop ? session.settings.roles.map((r) => r.id) : [],
+        (batchIds) => affected.splice(0, affected.length, ...batchIds),
+      )
+    }
+    const start = (delegationId: string) =>
+      repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+    const snapshots = () => db.drizzle.all(sql`SELECT revision FROM delegation_role_snapshots`)
+    return { db, repo, sessionId, ids, save, start, snapshots, lead, affected }
+  }
+
+  it('shares one original definition across six active and ten queued tasks and releases it at settlement', async () => {
+    const { db, repo, sessionId, ids, save, start, snapshots } = await queuedBatch()
+    const original = db.sessionRepository.find(sessionId)!.settings.roles[0]!
+    const active = ids.slice(0, 6).map((id) => start(id))
+    save('Sensitive changed instructions')
+    save('Changed twice')
+    expect(snapshots()).toEqual([{ revision: original.definitionRevision }])
+    const events = db.drizzle.all<{ payload: string }>(
+      sql`SELECT payload FROM agent_event_journal WHERE event_type='delegation.role_changed' ORDER BY sequence`,
+    )
+    expect(events).toHaveLength(2)
+    expect(JSON.parse(events[0]!.payload)).toMatchObject({
+      running: 6,
+      queued: 10,
+      cancelled: 0,
+      changedFields: ['model', 'effort', 'instructions'],
+    })
+    expect(JSON.stringify(events)).not.toContain('Sensitive')
+    for (const [i, id] of ids.entries()) {
+      const started = active[i] ?? start(id)
+      if (!started.ok) throw new Error(started.reason)
+      expect(started.executionRole).toEqual(original)
+      expect(started.run.model).toBe(original.model)
+      completeRun(db, sessionId, started.run.id, 'codex')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: id,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+      })
+      expect(snapshots()).toHaveLength(i === 15 ? 0 : 1)
+    }
+    const resumed = repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })
+    expect(resumed?.batchDelegations).toHaveLength(16)
+    if (!resumed) throw new Error('Expected a resume')
+    const next = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: resumed.run.userMessageId,
+      parentRunId: resumed.run.id,
+      nativeCallId: 'fresh',
+      roleSlug: 'advisor',
+      goal: 'Additional material',
+      doneCriteria: 'Cite sources',
+    })
+    if (!next.ok) throw new Error(next.code)
+    completeRun(db, sessionId, resumed.run.id, 'claude')
+    repo.reconcileLeadTurnDelegations(resumed.run.id, { planSubmitted: false })
+    expect(start(next.delegationId)).toMatchObject({
+      ok: true,
+      executionRole: { instructions: 'Changed twice', model: 'new-model', effort: 'high' },
+    })
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[1]! })).toBeUndefined()
+  })
+
+  it('keeps old settings across clarification, then explicitly stops only pending work', async () => {
+    const { db, repo, sessionId, ids, save, start, snapshots } = await queuedBatch(2)
+    const started = start(ids[0]!)
+    if (!started.ok) throw new Error(started.reason)
+    completeRun(db, sessionId, started.run.id, 'codex')
+    repo.recordDelegationClarification({
+      delegationId: ids[0]!,
+      status: 'pending_user',
+      question: 'Region?',
+      expectedSpecialistRunId: started.run.id,
+    })
+    save('Updated instructions')
+    repo.resolveDelegationClarification({
+      sessionId,
+      delegationId: ids[0]!,
+      answer: 'Europe',
+      resolvedBy: 'user',
+    })
+    const continued = repo.beginDelegatedSpecialistRun({
+      delegationId: ids[0]!,
+      authorization: { mode: 'user_approved' },
+    })
+    if (!continued.ok) throw new Error(continued.reason)
+    expect(continued.executionRole).toEqual(started.executionRole)
+    save('Stop old work', true)
+    expect(snapshots()).toHaveLength(0)
+    for (const id of ids)
+      expect(repo.getRoleDelegation(id)).toMatchObject({
+        status: 'cancelled',
+        declineReason: 'user_stopped_role',
+      })
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
+  })
+
+  it('invalidates a pending Lead question on a CLI change and refuses a stale answer', async () => {
+    const { db, repo, sessionId, ids, save, start, snapshots } = await queuedBatch(2)
+    const started = start(ids[0]!)
+    if (!started.ok) throw new Error(started.reason)
+    completeRun(db, sessionId, started.run.id, 'codex')
+    repo.recordDelegationClarification({
+      delegationId: ids[0]!,
+      status: 'pending_lead',
+      question: 'Which document?',
+      expectedSpecialistRunId: started.run.id,
+    })
+    save('Updated instructions')
+    save('Different CLI', false, 'agy')
+    save('Restored CLI')
+    expect(snapshots()).toHaveLength(0)
+    expect(() =>
+      repo.resolveDelegationClarification({
+        sessionId,
+        delegationId: ids[0]!,
+        answer: 'First',
+        resolvedBy: 'lead',
+      }),
+    ).toThrow(/cancelled or settled/)
+    expect(repo.getRoleDelegation(ids[0]!)).toMatchObject({
+      status: 'cancelled',
+      declineReason: 'role_definition_changed',
+    })
+  })
+
+  it('closes a configuration-only cancellation even across restart', async () => {
+    const { db, repo, ids, sessionId, save } = await queuedBatch()
+    save('Switch providers', false, 'agy')
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+    for (const id of ids)
+      expect(repo.getRoleDelegation(id)).toMatchObject({
+        status: 'cancelled',
+        declineReason: 'role_definition_changed',
+      })
+    repo.recoverCollaborationTasks()
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
+    expect(repo.read(sessionId).runs).toHaveLength(1)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+    const plans = db.drizzle.all<{ detail: string }>(
+      sql`EXPLAIN QUERY PLAN SELECT id FROM role_delegations WHERE session_id=${sessionId} AND target_role_id='builtin:advisor' AND target_role_revision=1 AND status IN ('queued_on_turn','approved','awaiting_approval','running') LIMIT 1`,
+    )
+    expect(plans.map((row) => row.detail).join(' ')).toContain(
+      'role_delegations_active_role_revision_idx',
+    )
+  })
+
+  it('publishes the whole batch when saving stops sixteen unstarted consultations', async () => {
+    const { affected, repo, sessionId, save } = await queuedBatch()
+    save('Cancel old tasks', true)
+    const patch = repo.metadataPatch(sessionId, {
+      fanoutBatchId: affected[0],
+    })
+    expect(patch.fanoutBatch?.members).toHaveLength(16)
+    expect(
+      patch.fanoutBatch?.members.every(
+        (member) =>
+          member.status === 'cancelled' && member.terminationReason === 'user_stopped_role',
+      ),
+    ).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(patch.fanoutBatch))).toBeLessThanOrEqual(8192)
+    expect(Buffer.byteLength(JSON.stringify(patch))).toBeLessThanOrEqual(65536)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  it('delivers mixed results despite a queued follow-up and permits a proven unsent retry', async () => {
+    const { db, repo, ids, sessionId, lead, start, save } = await queuedBatch()
+    for (const id of ids.slice(0, 15)) {
+      const run = start(id)
+      if (!run.ok) throw new Error(run.reason)
+      completeRun(db, sessionId, run.run.id, 'codex', 'Original report')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: id,
+        expectedSpecialistRunId: run.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Original report',
+      })
+    }
+    const clientMessageId = randomUUID(),
+      key = randomUUID()
+    const { inputId } = repo.writeConversationInput(
+      { type: 'begin', sessionId, clientMessageId },
+      key,
+    )
+    repo.writeConversationInput(
+      { type: 'append', sessionId, inputId, offset: 0, text: 'Follow up' },
+      key,
+    )
+    repo.writeConversationInput({ type: 'seal', sessionId, inputId }, key)
+    const drafts = repo.readPage({ scope: 'drafts', sessionId })
+    if (drafts.scope !== 'drafts') throw new Error('Missing draft page')
+    repo.receiveQueuedInput(
+      {
+        sessionId,
+        clientMessageId,
+        content: '',
+        inputId,
+        expectedCommentsRevision: drafts.commentsRevision,
+        commentIds: [],
+      },
+      inputId,
+      'claude',
+      key,
+      lead.id,
+      true,
+    )
+    save('Switch', false, 'agy')
+    const delegationId = ids[0]!
+    const first = repo.beginDelegationResumeLeadRun({ delegationId })!
+    expect(first.run.dispatchPhase).toBe('not_sent')
+    expect(
+      repo.revertUnstartedDelegationResumeLeadRun({
+        sessionId,
+        delegationId,
+        runId: first.run.id,
+        reason: 'Preparation failed',
+      }).reverted,
+    ).toBe(true)
+    expect(repo.retryDelegationResume({ sessionId, delegationId }).action).toBe('retried')
+    const retry = repo.beginDelegationResumeLeadRun({ delegationId })
+    expect(retry?.batchDelegations).toHaveLength(16)
+    expect(
+      retry?.batchDelegations?.filter((item) => item.delegation.status === 'completed'),
+    ).toHaveLength(15)
+    expect(retry?.batchDelegations?.at(-1)?.delegation.status).toBe('cancelled')
+    expect(repo.read(sessionId).runs.filter((r) => r.roleId !== 'lead')).toHaveLength(15)
+  })
+
+  it('keeps the terminal projection and closes both questions when every specialist has parked', async () => {
+    const { db, repo, sessionId, ids, start, save, affected } = await queuedBatch(2)
+    for (const delegationId of ids) {
+      const run = start(delegationId)
+      if (!run.ok) throw new Error(run.reason)
+      completeRun(db, sessionId, run.run.id, 'codex')
+      repo.recordDelegationClarification({
+        delegationId,
+        expectedSpecialistRunId: run.run.id,
+        status: 'pending_user',
+        question: 'Which section?',
+      })
+    }
+    save('Stop waiting', true)
+    const patch = repo.metadataPatch(sessionId, {
+      fanoutBatchId: affected[0],
+    })
+    expect(patch.fanoutBatch?.members).toHaveLength(2)
+    expect(
+      patch.fanoutBatch?.members.every(
+        (m) =>
+          m.specialistRunId &&
+          m.terminationReason === 'user_stopped_role' &&
+          !m.clarificationStatus,
+      ),
+    ).toBe(true)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  it('respects Stop between system cancellation and delivery', async () => {
+    const { repo, ids, sessionId, save } = await queuedBatch(2)
+    save('Switch providers', false, 'agy')
+    repo.cancelActiveDelegationsForStop(sessionId)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
+    expect(() => repo.retryDelegationResume({ sessionId, delegationId: ids[0]! })).toThrow(
+      /Stopped delegations/,
+    )
+  })
+
+  it('discards normal batch delivery after a new binding without reopening specialist work', async () => {
+    const { db, repo, ids, sessionId, start } = await queuedBatch(2)
+    for (const id of ids) {
+      const run = start(id)
+      if (!run.ok) throw new Error(run.reason)
+      completeRun(db, sessionId, run.run.id, 'codex')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: id,
+        expectedSpecialistRunId: run.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+      })
+    }
+    db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
+    )
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  it('recovers a shared definition after reopening SQLite and does not snapshot a no-op save', async () => {
+    const filePath = await tempDbPath('pact-role-edit-')
+    const { db, sessionId, save, ids, snapshots } = await queuedBatch(2, filePath)
+    const session = db.sessionRepository.find(sessionId)!
+    db.sessionRepository.saveSettings(sessionId, session.settings, session.settingsRevision)
+    expect(snapshots()).toHaveLength(0)
+    save('Updated after queueing')
+    databases.splice(databases.indexOf(db), 1)
+    db.close()
+    const reopened = await PactDatabase.open({ filePath, migrationsFolder })
+    databases.push(reopened)
+    const repo = reopened.conversationRepository
+    const started = repo.beginDelegatedSpecialistRun({
+      delegationId: ids[0]!,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(started).toMatchObject({ ok: true, executionRole: session.settings.roles[0] })
+    repo.cancelActiveDelegationsForStop(sessionId)
+    expect(reopened.drizzle.all(sql`SELECT revision FROM delegation_role_snapshots`)).toHaveLength(
+      0,
+    )
+  })
+
+  it('fails closed on a missing snapshot instead of substituting new instructions', async () => {
+    const { db, start, ids, save } = await queuedBatch(1)
+    save('Updated instructions')
+    db.drizzle.run(sql`DELETE FROM delegation_role_snapshots`)
+    expect(start(ids[0]!)).toMatchObject({ ok: false, reason: 'role_changed' })
+  })
+
+  async function completedAttempt(withSibling = false) {
+    const { db, sessionId } = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'Review the evidence')
+    const request = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'review',
+      roleSlug: 'advisor',
+      goal: 'Check sources',
+      doneCriteria: 'Compare accounts',
+    })
+    if (!request.ok) throw new Error(request.code)
+    const { delegationId } = request
+    const sibling = withSibling
+      ? repo.enqueueRoleDelegation({
+          sessionId,
+          rootUserMessageId: lead.userMessageId,
+          parentRunId: lead.id,
+          nativeCallId: 'other',
+          roleSlug: 'advisor',
+          goal: 'Check dates',
+          doneCriteria: 'List dates',
+        })
+      : undefined
+    if (sibling && !sibling.ok) throw new Error(sibling.code)
+    completeRun(db, sessionId, lead.id, 'claude')
+    repo.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+    const started = repo.beginDelegatedSpecialistRun({
+      delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!started.ok) throw new Error(started.reason)
+    completeRun(db, sessionId, started.run.id, 'codex', 'Evidence checked')
+    if (sibling) {
+      const other = repo.beginDelegatedSpecialistRun({
+        delegationId: sibling.delegationId,
+        authorization: { mode: 'auto', isGitRepo: false },
+      })
+      if (!other.ok) throw new Error(other.reason)
+      completeRun(db, sessionId, other.run.id, 'codex', 'Dates checked')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: sibling.delegationId,
+        expectedSpecialistRunId: other.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Dates checked',
+      })
+    }
+    return {
+      db,
+      repo,
+      sessionId,
+      delegationId,
+      siblingId: sibling?.delegationId,
+      specialistRunId: started.run.id,
+    }
+  }
+
+  it('drops a late specialist question without losing workspace evidence', async () => {
+    const { db, repo, sessionId, delegationId, specialistRunId } = await completedAttempt()
+    db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
+    )
+    repo.recordDelegationClarification({
+      delegationId,
+      expectedSpecialistRunId: specialistRunId,
+      status: 'pending_user',
+      question: 'Which region?',
+      repoModifiedPaths: ['artifact.txt'],
+      repoModifiedTotalCount: 1,
+    })
+    const row = repo.getRoleDelegation(delegationId)
+    expect(row).toMatchObject({
+      status: 'cancelled',
+      declineReason: 'turn_superseded',
+      repoModifiedPaths: ['artifact.txt'],
+    })
+    expect(row?.clarification).toBeUndefined()
+    expect(repo.findPendingDelegationForSession(sessionId)).toBeUndefined()
+  })
+
+  it('expires a parked question before a late answer can requeue it under a new Lead binding', async () => {
+    const { db, repo, sessionId, delegationId, specialistRunId } = await completedAttempt()
+    repo.recordDelegationClarification({
+      delegationId,
+      expectedSpecialistRunId: specialistRunId,
+      status: 'pending_user',
+      question: 'Which region?',
+    })
+    db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
+    )
+    const answer = repo.resolveDelegationClarification({
+      sessionId,
+      delegationId,
+      answer: 'Europe',
+      resolvedBy: 'user',
+    })
+    expect(answer.delegation.status).toBe('cancelled')
+    expect(answer.delegation.clarification).toBeUndefined()
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  async function expireSilentQuestion(withSibling: boolean) {
+    const { db, repo, sessionId, delegationId, specialistRunId, siblingId } =
+      await completedAttempt(withSibling)
+    repo.recordDelegationClarification({
+      delegationId,
+      expectedSpecialistRunId: specialistRunId,
+      status: 'pending_lead',
+      question: 'Which region?',
+    })
+    const silent = repo.beginFanoutClarificationLeadRun({ delegationId })
+    expect(silent).toBeDefined()
+    completeRun(db, sessionId, silent!.run.id, 'claude', 'Invalid reply')
+    db.drizzle.run(
+      sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
+    )
+    const result = repo.settleDelegatedSpecialistRun({
+      delegationId,
+      expectedSpecialistRunId: specialistRunId,
+      status: 'completed',
+      outcomeKind: 'blocked',
+      unansweredLead: true,
+      resultSummary: 'Which region?',
+    })
+    expect(result.delegation).toMatchObject({
+      status: 'cancelled',
+      declineReason: 'turn_superseded',
+    })
+    return { repo, sessionId, delegationId, siblingId }
+  }
+
+  it('expires an unanswered silent clarification when the Lead binding changes', async () => {
+    const { repo, sessionId, delegationId } = await expireSilentQuestion(false)
+    expect(repo.beginDelegationResumeLeadRun({ delegationId })).toBeUndefined()
+    expect(repo.read(sessionId).runs).toHaveLength(3)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  it('retains completed siblings without delivering a superseded batch to a new Lead', async () => {
+    const { repo, sessionId, delegationId, siblingId } = await expireSilentQuestion(true)
+    if (!siblingId) throw new Error('Expected a sibling')
+    expect(repo.beginDelegationResumeLeadRun({ delegationId: siblingId })).toBeUndefined()
+    expect(() => repo.retryDelegationResume({ sessionId, delegationId: siblingId })).toThrow(
+      /superseded/,
+    )
+    expect(repo.getRoleDelegation(siblingId)).toMatchObject({
+      status: 'completed',
+      resultSummary: 'Dates checked',
+    })
+
+    expect(repo.beginDelegationResumeLeadRun({ delegationId })).toBeUndefined()
+    expect(repo.read(sessionId).runs).toHaveLength(4)
+    expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
+  })
+
+  it.each(['possibly_sent', 'accepted'] as const)(
+    'retains a %s Lead resume without repeating dispatch or specialist work',
+    async (phase) => {
+      const { repo, sessionId, delegationId, specialistRunId } = await completedAttempt()
+      repo.settleDelegatedSpecialistRun({
+        delegationId,
+        expectedSpecialistRunId: specialistRunId,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Evidence checked',
+      })
+      const resume = repo.beginDelegationResumeLeadRun({ delegationId })!
+      repo.recordDispatch(resume.run.id, phase)
+      expect(
+        repo.revertUnstartedDelegationResumeLeadRun({
+          sessionId,
+          delegationId,
+          runId: resume.run.id,
+          reason: 'Interrupted delivery',
+        }).reverted,
+      ).toBe(false)
+      expect(repo.retryDelegationResume({ sessionId, delegationId }).action).toBe('already_resumed')
+      expect(repo.beginDelegationResumeLeadRun({ delegationId })).toBeUndefined()
+      expect(repo.getRoleDelegation(delegationId)).toMatchObject({
+        specialistRunId,
+        resumeLeadRunId: resume.run.id,
+        resultSummary: 'Evidence checked',
+      })
+      expect(repo.read(sessionId).runs).toHaveLength(3)
+    },
+  )
+})
+
 describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & settlement', () => {
+  it('upgrades 0131 read quota prompts without authorizing work, changing write limits or losing decision evidence', async () => {
+    const filePath = await tempDbPath('pact-role-0132-')
+    const raw = new Database(filePath)
+    const sessionId = randomUUID(),
+      projectId = randomUUID(),
+      parent = randomUUID(),
+      messageId = randomUUID()
+    const ids = [randomUUID(), randomUUID(), randomUUID()]
+    const index = allMigrations.findIndex((m) =>
+      m.sql.some((s) => s.includes('delegation.read_quota_retired')),
+    )
+    expect(index).toBe(132)
+    try {
+      raw.exec(
+        'CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC)',
+      )
+      raw.transaction(() => {
+        for (const migration of allMigrations.slice(0, index)) {
+          for (const stmt of migration.sql) raw.exec(stmt)
+          raw
+            .prepare('INSERT INTO __drizzle_migrations(hash, created_at) VALUES(?,?)')
+            .run(migration.hash, migration.folderMillis)
+        }
+        raw
+          .prepare(
+            "INSERT INTO projects (id,name,directory_path,kind,created_at) VALUES (?,'Documents',?,'git',?)",
+          )
+          .run(projectId, '/tmp/pact-role-0132', now)
+        raw
+          .prepare(
+            "INSERT INTO sessions (id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at) VALUES (?,?,'Session','idle',1,0,?,?)",
+          )
+          .run(sessionId, projectId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO conversation_messages (id,session_id,role,content,state,sequence,created_at,updated_at) VALUES (?,?,'user','Review','complete',1,?,?)",
+          )
+          .run(messageId, sessionId, now, now)
+        raw
+          .prepare(
+            "INSERT INTO agent_runs (id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,permission_mode,role_id,role_slug,role_capability,role_persistence,turn_write_access,created_at,updated_at) VALUES (?,?,?,'claude','completed',1,1,'ask','lead','lead','write','persistent','write',?,?)",
+          )
+          .run(parent, sessionId, messageId, now, now)
+        const insert = raw.prepare(
+          `INSERT INTO role_delegations (id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,context_mode,goal,done_criteria,status,approval_kind,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'advisor','Advisor',1,'codex','read_only','ephemeral_cold','read_only','clean_brief','Review','Report',?,'limit_read_only',?,?)`,
+        )
+        for (const [i, id] of ids.entries())
+          insert.run(
+            id,
+            sessionId,
+            messageId,
+            parent,
+            'request-' + i,
+            i + 1,
+            BUILTIN_ADVISOR_ROLE_ID,
+            i === 2 ? 'declined' : 'awaiting_approval',
+            now,
+            now,
+          )
+      })()
+    } finally {
+      raw.close()
+    }
+    const db = await PactDatabase.open({ filePath, migrationsFolder })
+    databases.push(db)
+    for (const id of ids.slice(0, 2)) {
+      expect(db.conversationRepository.getRoleDelegation(id)).toMatchObject({
+        status: 'cancelled',
+        declineReason: 'application_restarted',
+      })
+      expect(db.conversationRepository.getRoleDelegation(id)?.approvalKind).toBeUndefined()
+    }
+    expect(
+      db.drizzle.all(sql`SELECT id FROM role_delegations WHERE approval_kind IS NOT NULL`),
+    ).toHaveLength(0)
+    expect(db.conversationRepository.getRoleDelegation(ids[2]!)?.status).toBe('declined')
+    expect(
+      db.drizzle.all(
+        sql`SELECT sequence FROM agent_event_journal WHERE session_id=${sessionId} AND event_type='delegation.read_quota_retired'`,
+      ),
+    ).toHaveLength(3)
+    expect(
+      db.drizzle.get(
+        sql`SELECT delegation_limit_disabled AS disabled FROM sessions WHERE id=${sessionId}`,
+      ),
+    ).toEqual({ disabled: 0 })
+    expect(db.drizzle.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+  })
+
   it('upgrades a populated 0116 database cleanly through 0117_lead_capability with CHECK constraints and foreign_key_check=[]', async () => {
     const filePath = await tempDbPath('pact-0116-to-0117-')
     const upTo0116 = allMigrations.slice(0, 117)

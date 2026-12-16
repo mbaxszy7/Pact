@@ -3,6 +3,7 @@ import type { AgentRun, RuntimeAgentId } from '@pact/contracts'
 import {
   decodeDelegationResumeFailure,
   isConfirmedUnstartedRunFields,
+  isDelegationResult,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
 } from '@pact/contracts'
 
@@ -455,9 +456,7 @@ export function evaluateRetryResumePreflight(input: {
   if (input.isBreakerAutoPaused(input.sessionId)) {
     const wasBreakerPause = siblings.some(
       (sibling) =>
-        (sibling.status === 'completed' ||
-          sibling.status === 'declined' ||
-          sibling.status === 'failed') &&
+        isDelegationResult(sibling) &&
         sibling.resumeFailedAt !== null &&
         sibling.resumeLeadRunId === null &&
         decodeDelegationResumeFailure(sibling.resumeFailureReason).code === 'loop_breaker_paused',
@@ -512,13 +511,15 @@ export function isDelegationBatchBreakerPaused(
 export function findHeldFanoutBatchSibling<
   T extends {
     readonly status: string
+    readonly capability: string
+    readonly declineReason?: string | null | undefined
     readonly resumeFailedAt?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
   },
 >(siblings: readonly T[]): T | undefined {
   return siblings.find(
     (entry) =>
-      (entry.status === 'completed' || entry.status === 'declined' || entry.status === 'failed') &&
+      isDelegationResult(entry) &&
       entry.resumeFailedAt !== null &&
       entry.resumeFailedAt !== undefined &&
       (entry.resumeLeadRunId === null || entry.resumeLeadRunId === undefined),

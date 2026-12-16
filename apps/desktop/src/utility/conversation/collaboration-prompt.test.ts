@@ -74,6 +74,42 @@ const stagePrompt = (stage: CollaborationStage, actor: RuntimeAgentId) => {
   })
 }
 
+describe('Lead delegation guidance', () => {
+  it.each(['implement', 'repair', 'collaborate'] as const)(
+    'defaults to matching roles for authorized %s work',
+    (stage) => {
+      const { promptEnvelope } = planRunInput('codex')
+      const task = { ...promptEnvelope.collaboration!, stage, openMode: true }
+      const auth = { ...promptEnvelope.collaborationAuthorization!, stage, roleId: 'lead' }
+      for (const leadReadOnly of [false, true]) {
+        const prompt = collaborationInstructions(task, auth, undefined, {
+          leadReadOnly,
+          delegationAvailable: true,
+        })
+        expect(prompt).not.toContain('By default, use delegate_role')
+        expect(prompt).toContain('Stay within this stage')
+        expect(prompt).not.toContain('Do not call another agent')
+      }
+      expect(
+        collaborationInstructions(task, { ...auth, roleId: 'specialist' }, undefined, {
+          delegationAvailable: true,
+        }),
+      ).not.toContain('delegate_role')
+      expect(
+        collaborationInstructions(task, auth, undefined, { delegationAvailable: false }),
+      ).not.toContain('delegate_role')
+    },
+  )
+  it('keeps planning read-only and reviewers independent', () => {
+    expect(stagePrompt('plan', 'codex')).toContain(
+      'Use delegate_role for distinct read-only investigations',
+    )
+    for (const stage of ['plan_review', 'code_review', 'reply', 'respond'] as const) {
+      expect(stagePrompt(stage, 'claude')).not.toContain('delegate_role')
+    }
+  })
+})
+
 describe('adversarial review instructions', () => {
   it.each(['plan_review', 'code_review'] as const)(
     'gives the %s reviewer an adversarial stance grounded in checked evidence',

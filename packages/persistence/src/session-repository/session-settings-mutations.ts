@@ -330,10 +330,15 @@ function saveSessionSettingsInternal(
   host: SessionSettingsHost,
   sessionId: string,
   rawSettings: SessionSettingsSavePayload | SessionSettings,
-  options: { allowPermissionMutation: boolean; expectedRevision?: number },
+  options: {
+    allowPermissionMutation: boolean
+    expectedRevision?: number
+    stopReadOnlyRoleIds?: readonly string[]
+    onBatches?: ((ids: readonly string[]) => void) | undefined
+  },
 ): SessionCatalogChange {
   let topologyChanged = false
-  host.database.transaction((transaction) => {
+  const affected = host.database.transaction((transaction) => {
     const current = transaction.select().from(sessions).where(eq(sessions.id, sessionId)).get()
     if (!current) throw new Error('Session does not exist.')
     if (current.archivedAt || current.status === 'archived') {
@@ -411,12 +416,13 @@ function saveSessionSettingsInternal(
       )
     }
 
-    const { nextGrantsJson } = applySessionRoleReconciliationTx(
+    const { nextGrantsJson, affectedBatchIds } = applySessionRoleReconciliationTx(
       transaction,
       sessionId,
       rolePlan,
       current.autoApproveWriteGrantsJson,
       updatedAt,
+      options.stopReadOnlyRoleIds,
     )
 
     // Atomically bump sessions.settings_revision so concurrent Fork confirmations fail cleanly (I9).
@@ -460,8 +466,9 @@ function saveSessionSettingsInternal(
       .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
       .where(eq(sessionCatalogRevisions.id, 1))
       .run()
+    return affectedBatchIds
   })
-
+  options.onBatches?.(affected)
   return host.change(sessionId)
 }
 
@@ -470,8 +477,16 @@ export function saveSessionSettings(
   sessionId: string,
   rawSettings: SessionSettingsSavePayload | SessionSettings,
   expectedRevision?: number,
+  stopReadOnlyRoleIds: readonly string[] = [],
+  onBatches?: (ids: readonly string[]) => void,
 ): SessionCatalogChange {
+  if (stopReadOnlyRoleIds.length && expectedRevision === undefined)
+    throw new SessionSettingsConflictError(
+      'Refresh the current Session settings before stopping delegated work.',
+    )
   return saveSessionSettingsInternal(host, sessionId, rawSettings, {
+    stopReadOnlyRoleIds,
+    onBatches,
     allowPermissionMutation: false,
     ...(expectedRevision !== undefined ? { expectedRevision } : {}),
   })

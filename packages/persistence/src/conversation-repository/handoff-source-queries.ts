@@ -64,6 +64,11 @@ import {
   workspaceFileChanges,
 } from '../schema/index.js'
 import { handoffRange, readEphemeralColdTailSources } from './context-engine-queries.js'
+import {
+  excludeDeliveredReports,
+  readSourceRows,
+  canReadPreviousReport,
+} from './delegation-report-queries.js'
 export { handoffRange }
 import {
   storedDocuments,
@@ -125,6 +130,7 @@ function handoffRows(
   workflow = false,
   targetRoleId?: string,
   targetRolePersistence: RolePersistence = 'persistent',
+  resumeParentRunId?: string,
 ): HandoffRow[] {
   const isEphemeralCold = targetRolePersistence === 'ephemeral_cold'
   const resolvedRoleId = isEphemeralCold
@@ -251,6 +257,9 @@ function handoffRows(
           and(
             eq(conversationMessages.role, 'assistant'),
             eq(conversationMessages.state, 'complete'),
+            resolvedRoleId === LEAD_ROLE_ID && !isEphemeralCold
+              ? excludeDeliveredReports(sessionId, targetAgentId, resumeParentRunId, targetContext)
+              : undefined,
             ...(isEphemeralCold
               ? []
               : [
@@ -362,6 +371,7 @@ export async function* readHandoffSources(
   workflow = false,
   targetRoleId?: string,
   targetRolePersistence: RolePersistence = 'persistent',
+  resumeParentRunId?: string,
 ): AsyncIterable<HandoffBundle> {
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
   if (targetRolePersistence === 'ephemeral_cold' && !workflow) {
@@ -395,6 +405,7 @@ export async function* readHandoffSources(
       workflow,
       targetRoleId,
       targetRolePersistence,
+      resumeParentRunId,
     )
     if (!rows.length) return
     for (const row of rows.slice(0, HANDOFF_PAGE_ITEMS)) {
@@ -1457,34 +1468,20 @@ export function readRunSources(
   runId: string,
   offset = 0,
   fitsTransport?: (page: RunSourcesIndexPage) => boolean,
+  scope: 'direct' | 'current_turn' = 'direct',
 ): RunSourcesIndexPage {
   const run = repo.findRun(runId)
   if (!run || !Number.isSafeInteger(offset) || offset < 0)
     throw new RunOperationConflictError('The Run source cursor is unavailable.')
-  const rows = repo.database
-    .select({
-      sourceMessageId: conversationRunSourceRefs.sourceMessageId,
-      sourceRevision: conversationRunSourceRefs.sourceRevision,
-      batchId: conversationRunSourceRefs.batchId,
-      documentsJson: conversationRunSourceRefs.documentsJson,
-      sequence: conversationMessages.sequence,
-      role: conversationMessages.role,
-      handledBy: sql<RuntimeAgentId | null>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
-    })
-    .from(conversationRunSourceRefs)
-    .innerJoin(
-      conversationMessages,
-      and(
-        eq(conversationMessages.id, conversationRunSourceRefs.sourceMessageId),
-        eq(conversationMessages.sessionId, run.sessionId),
-      ),
-    )
-    .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
-    .where(eq(conversationRunSourceRefs.runId, runId))
-    .orderBy(asc(conversationMessages.sequence), asc(conversationRunSourceRefs.sourceMessageId))
-    .limit(COLLABORATION_INDEX_ITEMS + 1)
-    .offset(offset)
-    .all()
+  // Only the active reader can discover prior same-root reports. Workflow
+  // inheritance copies direct grants and never materializes dynamic access.
+  const { rows, nextWindow } = readSourceRows(
+    repo,
+    runId,
+    offset,
+    COLLABORATION_INDEX_ITEMS + 1,
+    scope === 'current_turn' && run.roleId === LEAD_ROLE_ID && !run.delegationId,
+  )
   const candidates: RunSourceIndexItem[] = rows.slice(0, COLLABORATION_INDEX_ITEMS).map((row) =>
     Object.assign(
       {
@@ -1520,7 +1517,7 @@ export function readRunSources(
           runId,
           items: proposed,
           offset,
-          nextOffset: rows.length > proposed.length ? offset + proposed.length : null,
+          nextOffset: rows[proposed.length]?.cursor ?? nextWindow,
         }))
     ) {
       if (!items.length) throw new OversizedConversationEntityError()
@@ -1533,7 +1530,7 @@ export function readRunSources(
     runId,
     items,
     offset,
-    nextOffset: rows.length > items.length ? offset + items.length : null,
+    nextOffset: rows[items.length]?.cursor ?? nextWindow,
   }
 }
 
@@ -1661,7 +1658,15 @@ export function sourceDocumentAuthorized(
     )
       return true
   }
-  return Boolean(repo.sourceQueries.quotedDocument().get({ runId, documentId: document.id }))
+  return (
+    Boolean(repo.sourceQueries.quotedDocument().get({ runId, documentId: document.id })) ||
+    Boolean(
+      body.sourceRunId &&
+      run.roleId === LEAD_ROLE_ID &&
+      !run.delegationId &&
+      canReadPreviousReport(repo, runId, body.sourceRunId, document),
+    )
+  )
 }
 
 export function readWorkflowInputs(

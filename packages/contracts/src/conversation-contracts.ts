@@ -56,6 +56,7 @@ import {
   ROLE_SLUG_PATTERN,
   roleCapabilitySchema,
   roleDelegationSummarySchema,
+  delegationClarificationSchema,
   roleIdSchema,
   rolePersistenceSchema,
   turnWriteAccessSchema,
@@ -267,6 +268,7 @@ export type SessionSettingsSaveResult = z.infer<typeof sessionSettingsSaveResult
 export const sessionSettingsSaveInputSchema = z.strictObject({
   sessionId: z.string().uuid(),
   settings: sessionSettingsSavePayloadSchema,
+  stopReadOnlyRoleIds: z.array(roleIdSchema).min(1).max(MAX_ROLES_PER_SCOPE).optional(),
   expectedRevision: z.number().int().positive().optional(),
 })
 export type SessionSettingsSaveInput = z.infer<typeof sessionSettingsSaveInputSchema>
@@ -1186,6 +1188,10 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     runId: z.string().uuid(),
   }),
   conversationPageBaseInputSchema.extend({
+    scope: z.literal('delegation-clarification'),
+    delegationId: z.string().uuid(),
+  }),
+  conversationPageBaseInputSchema.extend({
     scope: z.literal('delegation-brief'),
     delegationId: z.string().uuid(),
   }),
@@ -1420,6 +1426,12 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
       (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength <= COLLABORATION_BYTES,
       'Collaboration findings page exceeds its byte budget.',
     ),
+  z.strictObject({
+    scope: z.literal('delegation-clarification'),
+    sessionId: z.string().uuid(),
+    delegationId: z.string().uuid(),
+    clarification: delegationClarificationSchema.nullable(),
+  }),
   z.strictObject({
     scope: z.literal('delegation-brief'),
     sessionId: z.string().uuid(),

@@ -98,7 +98,7 @@ import {
   projectSessionTitle,
   type ProjectedSessionTitle,
 } from '../session-projection.js'
-import { latestActiveOrEligibleRun } from './fanout-delegation-queries.js'
+import { latestActiveOrEligibleRun, readPendingQuestion } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
   CONTEXT_CARRYOVER_MARKER,
@@ -204,7 +204,7 @@ function resolveProjectedSessionWorktree(
 export function metadataPatch(
   repo: ConversationRepositoryHost,
   sessionId: string,
-  options: { draftsChanged?: boolean; fanoutBatchId?: string | undefined } = {},
+  options: NonNullable<Parameters<ConversationRepositoryHost['metadataPatch']>[1]> = {},
 ) {
   const current = repo.database
     .select({ runId: sql<string>`json_extract(${collaborationTasks.stateJson}, '$.runId')` })
@@ -215,6 +215,9 @@ export function metadataPatch(
   return createPatch(repo, sessionId, {
     runs: run ? [run] : [],
     ...(options.fanoutBatchId ? { fanoutBatchId: options.fanoutBatchId } : {}),
+    ...(options.resyncMessages
+      ? { resync: { messages: true, drafts: false, activityRunIds: [] } }
+      : {}),
     ...(options.draftsChanged
       ? {
           comments: {
@@ -226,7 +229,7 @@ export function metadataPatch(
             upserts: [],
             removedIds: [],
           },
-          resync: { messages: false, drafts: true, activityRunIds: [] },
+          resync: { messages: Boolean(options.resyncMessages), drafts: true, activityRunIds: [] },
         }
       : {}),
   })
@@ -701,6 +704,8 @@ export function readPage(
     }
   }
   if (input.scope === 'collaboration-findings') return repo.readCollaborationFindingsPage(input)
+  if (input.scope === 'delegation-clarification')
+    return readPendingQuestion(repo, input.sessionId, input.delegationId)
   if (input.scope === 'delegation-brief') {
     return readDelegationBrief(repo, input.sessionId, input.delegationId)
   }

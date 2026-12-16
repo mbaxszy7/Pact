@@ -5,6 +5,8 @@ import type { AgentRun, ConversationPatch, RuntimeAgentId } from '@pact/contract
 
 import {
   buildLeadCompactRosterPrompt,
+  isDelegationResult,
+  parseLeadClarificationTag,
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
@@ -31,7 +33,6 @@ import {
   buildLeadResumePromptPayload,
   buildSpecialistTaskPrompt,
   categorizeSuggestedPaths,
-  classifyLeadClarificationReply,
 } from './role-delegation-prompt'
 
 const MAX_RESOLUTION_FILES = 16
@@ -294,6 +295,26 @@ export class RoleDelegationExecution {
         delegation.fanoutBatchId,
       )
     }
+    return settled.updated
+  }
+
+  private finishUnansweredClarification(
+    delegation: NonNullable<
+      ReturnType<ConversationRuntimeCore['conversations']['getRoleDelegation']>
+    >,
+  ): boolean {
+    if (!delegation.specialistRunId || delegation.clarification?.status !== 'pending_lead')
+      return false
+    const settled = this.host.core.conversations.settleDelegatedSpecialistRun({
+      delegationId: delegation.id,
+      expectedSpecialistRunId: delegation.specialistRunId,
+      status: 'completed',
+      outcomeKind: 'blocked',
+      unansweredLead: true,
+      resultSummary: delegation.clarification.question,
+    })
+    if (settled.patch) this.host.publish(settled.patch)
+    if (settled.updated) this.host.core.collaboration.schedulePendingRoutedContinuations()
     return settled.updated
   }
 
@@ -597,13 +618,7 @@ export class RoleDelegationExecution {
         if (this.isClarificationParentSuperseded(latest)) {
           return await this.cancelClarificationForReason(latest, 'turn_superseded', true)
         }
-        const escalated = this.host.core.conversations.recordDelegationClarification({
-          delegationId: latest.id,
-          status: 'pending_user',
-          question: latest.clarification.question,
-          options: latest.clarification.options,
-        })
-        if (escalated) this.host.publish(escalated.patch)
+        return this.finishUnansweredClarification(latest)
       }
     }
     return admitted
@@ -645,47 +660,26 @@ export class RoleDelegationExecution {
       this.host.core.conversations.hasCommittedUserStop(freshLeadRun.id) ||
       (!breakerPaused && freshLeadRun.failureKind === 'user_stopped')
     if (userStopped) return false
-    if (microTurnUnresolvedUnknown) {
-      if (breakerPaused) {
-        await this.cancelClarificationForReason(freshDelegation, 'loop_breaker_paused')
-        return true
-      }
-      // Lost-owner terminal `unknown` micro-turn (e.g. after restart or unconfirmed exit):
-      // never replay automatically or strand in `running/pending_lead` — atomically escalate
-      // to `pending_user` while keeping original `unknown` Run evidence intact.
-      const escalated = this.host.core.conversations.recordDelegationClarification({
-        delegationId: freshDelegation.id,
-        status: 'pending_user',
-        question: freshDelegation.clarification.question,
-        options: freshDelegation.clarification.options,
-      })
-      if (escalated) this.host.publish(escalated.patch)
+    if (breakerPaused) {
+      await this.cancelClarificationForReason(freshDelegation, 'loop_breaker_paused')
       return true
     }
-    if (freshLeadRun.status !== 'completed') {
-      if (breakerPaused) {
-        await this.cancelClarificationForReason(freshDelegation, 'loop_breaker_paused')
-        return true
-      }
-      const escalated = this.host.core.conversations.recordDelegationClarification({
-        delegationId: freshDelegation.id,
-        status: 'pending_user',
-        question: freshDelegation.clarification.question,
-        options: freshDelegation.clarification.options,
-      })
-      if (escalated) this.host.publish(escalated.patch)
-      return Boolean(escalated)
+    if (this.isClarificationParentSuperseded(freshDelegation)) {
+      return this.cancelClarificationForReason(freshDelegation, 'turn_superseded', true)
     }
-    const classified = classifyLeadClarificationReply(
-      this.host.readSpecialistResponseTail(freshLeadRun) ?? '',
-      freshDelegation.clarification.question,
-      freshDelegation.clarification.options,
-    )
+    // Lost-owner recovery retains the original question and unknown Run. A
+    // known failure or malformed response is not a request for a human decision.
+    const classified = microTurnUnresolvedUnknown
+      ? {
+          kind: 'needs_user' as const,
+          question: freshDelegation.clarification.question,
+          options: freshDelegation.clarification.options,
+        }
+      : freshLeadRun.status === 'completed'
+        ? parseLeadClarificationTag(this.host.readSpecialistResponseTail(freshLeadRun) ?? '')
+        : undefined
+    if (!classified) return this.finishUnansweredClarification(freshDelegation)
     if (classified.kind === 'needs_user') {
-      if (breakerPaused) {
-        await this.cancelClarificationForReason(freshDelegation, 'loop_breaker_paused')
-        return true
-      }
       const escalated = this.host.core.conversations.recordDelegationClarification({
         delegationId: freshDelegation.id,
         status: 'pending_user',
@@ -702,7 +696,8 @@ export class RoleDelegationExecution {
       resolvedBy: 'lead',
     })
     this.host.publish(resolved.patch)
-    if (breakerPaused || this.host.isDelegationBreakerPaused(resolved.delegation)) {
+    if (resolved.delegation.status === 'cancelled') return true
+    if (this.host.isDelegationBreakerPaused(resolved.delegation)) {
       await this.cancelClarificationForReason(resolved.delegation, 'loop_breaker_paused')
       return true
     }
@@ -714,13 +709,10 @@ export class RoleDelegationExecution {
 
   async dispatchApprovedSpecialist(
     delegationId: string,
-    authorization:
-      | { readonly mode: 'user_approved'; readonly inheritedSlot?: PrepSlotHandle | undefined }
-      | {
-          readonly mode: 'auto'
-          readonly isGitRepo: boolean
-          readonly inheritedSlot?: PrepSlotHandle | undefined
-        },
+    authorization: {
+      readonly mode: 'user_approved' | 'auto'
+      readonly inheritedSlot?: PrepSlotHandle | undefined
+    },
   ): Promise<ConversationPatch | undefined> {
     const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
     if (!delegation) {
@@ -787,6 +779,41 @@ export class RoleDelegationExecution {
           if (prepStep.kind === 'cancelled') return { kind: 'stopped' as const }
           if (prepStep.kind === 'prep_error') return prepStep
           const prepared = { ok: true as const, value: prepStep.value }
+          // Ask before building a handoff or reserving an adapter. The start transaction
+          // checks the same policy again after async work, with a fresh Git observation.
+          if (authorization.mode === 'auto' && delegation.capability === 'write') {
+            const project = this.host.core.projects.find(prepared.value.session.projectId)
+            const isGit = await this.host.isGitWorkspace(
+              prepared.value.projectDirectory,
+              project?.kind === 'git',
+              prepSignal,
+            )
+            if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
+            if (prepSignal.aborted) return { kind: 'prep_error' as const, reason: 'prep_timeout' }
+            const approval = this.host.core.conversations.requiredDelegationApproval(
+              delegation,
+              isGit,
+            )
+            if (approval) {
+              const waiting = this.host.core.conversations.markDelegationAwaitingApproval(
+                delegation.id,
+                approval,
+              )
+              if (!waiting) return { kind: 'stopped' as const }
+              this.host.recordDelegationDiagnostic({
+                phase: 'blocked',
+                level: 'info',
+                sessionId: delegation.sessionId,
+                runId: delegation.parentRunId,
+                delegationId: delegation.id,
+                agentId: delegation.targetAgentId,
+                stage: 'evaluate',
+                reason: 'approval_required',
+              })
+              this.host.core.publish(waiting.patch)
+              return { kind: 'patch' as const, patch: waiting.patch }
+            }
+          }
           let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
           const effectiveContextMode = inheritWorkflowScope
             ? 'incremental_handoff'
@@ -1064,7 +1091,7 @@ export class RoleDelegationExecution {
               started.run,
               specialistPrompt,
               prepared.value.projectDirectory,
-              frozenSettings,
+              { ...frozenSettings, roles: [started.executionRole] },
               prepared.value.executablePaths,
               adapterReservation,
             )
@@ -1294,13 +1321,7 @@ export class RoleDelegationExecution {
   ): Promise<boolean> {
     if (this.host.core.disposed || this.host.core.gate.nativeQuitSealed()) return false
     const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
-    if (
-      !delegation ||
-      delegation.resumeClaimedAt !== null ||
-      (delegation.status !== 'completed' &&
-        delegation.status !== 'declined' &&
-        delegation.status !== 'failed')
-    ) {
+    if (!delegation || delegation.resumeClaimedAt !== null || !isDelegationResult(delegation)) {
       return false
     }
     const session = this.host.core.sessions.find(delegation.sessionId)
@@ -1462,6 +1483,9 @@ export class RoleDelegationExecution {
             resumingPlanDraft,
             LEAD_ROLE_ID,
             'persistent',
+            undefined,
+            undefined,
+            delegation.parentRunId,
           )
         } catch (error) {
           if (this.host.isPrepCancelled(prepSignal)) return { kind: 'done' as const }
@@ -1650,13 +1674,8 @@ export class RoleDelegationExecution {
         const settledDelegation = resumed.delegation
         let handedOffToExecutor = false
         try {
-          const quota = this.host.core.conversations.countRootDelegationUsage(
-            settledDelegation.sessionId,
-            settledDelegation.rootUserMessageId,
-          )
           const microLedger = this.host.core.conversations.buildDelegationMicroLedger(
-            settledDelegation.sessionId,
-            settledDelegation.rootUserMessageId,
+            batchDelegations?.[0]?.delegation ?? settledDelegation,
           )
           const frozenSettings =
             this.host.core.sessions.findSettingsRevision(run.sessionId, run.settingsRevision) ??
@@ -1675,7 +1694,6 @@ export class RoleDelegationExecution {
             batchDelegations,
             workspaceChanges,
             microLedger,
-            quota,
             leadIsReadOnly,
           })
 
@@ -1789,9 +1807,7 @@ export class RoleDelegationExecution {
         current &&
         current.resumeClaimedAt === null &&
         !current.resumeLeadRunId &&
-        (current.status === 'completed' ||
-          current.status === 'declined' ||
-          current.status === 'failed') &&
+        isDelegationResult(current) &&
         !this.host.core.activeExecutions.has(delegation.sessionId) &&
         !this.host.core.conversations.nativeRecoveryBlocksInput(delegation.sessionId, {
           allowUnconfirmedHistory: true,

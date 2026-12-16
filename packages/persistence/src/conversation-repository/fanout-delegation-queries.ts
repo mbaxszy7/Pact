@@ -31,10 +31,12 @@ import {
   sessionSettingsRevisions,
   workflowTurns,
 } from '../schema/index.js'
+import { resolveDelegationRoleTx } from '../session-repository/session-role-queries.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import {
+  cancelStaleRoleDelegationTx,
   delegationSummaryColumns,
   ensureRootUserBatchGrantTx,
   findRestartPausedWorkflowTaskForDelegation,
@@ -53,6 +55,32 @@ import {
   publicRunColumns,
   RunOperationConflictError,
 } from './types.js'
+
+export function readPendingQuestion(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  delegationId: string,
+) {
+  const row = host.database
+    .select({ raw: roleDelegations.clarificationJson })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.id, delegationId),
+        eq(roleDelegations.status, 'awaiting_approval'),
+        isNull(roleDelegations.resumeClaimedAt),
+      ),
+    )
+    .get()
+  const question = row?.raw ? parseDelegationClarification(row.raw) : undefined
+  return {
+    scope: 'delegation-clarification' as const,
+    sessionId,
+    delegationId,
+    clarification: question?.status === 'pending_user' ? question : null,
+  }
+}
 
 export function parseDelegationClarification(
   raw: string | null | undefined,
@@ -146,7 +174,22 @@ export function recordDelegationClarification(
       return undefined
     }
     const now = new Date().toISOString()
-    if (row.status === 'cancelled' || row.resumeClaimedAt !== null) {
+    const existing = parseDelegationClarification(row.clarificationJson)
+    // A duplicate specialist receipt may contribute late audit evidence, but
+    // cannot overwrite an existing question or a decision.
+    const evidenceOnly =
+      row.status === 'cancelled' ||
+      row.resumeClaimedAt !== null ||
+      (input.expectedSpecialistRunId && existing && existing.status !== 'answered')
+    if (
+      !evidenceOnly &&
+      (row.status !== 'running' ||
+        row.capability !== 'read_only' ||
+        (existing && (existing.status !== 'pending_lead' || input.status !== 'pending_user')))
+    )
+      return undefined
+    const expired = !evidenceOnly && cancelSupersededClarificationTx(host, transaction, row)
+    if (evidenceOnly || expired) {
       if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
         const merged = mergeDelegationRepoModifiedPathsTx(
           transaction,
@@ -156,33 +199,16 @@ export function recordDelegationClarification(
           input.expectedSpecialistRunId,
           input.repoModifiedPathHashes,
         )
-        if (merged.updated && merged.sessionId) {
+        if (!expired && merged.updated && merged.sessionId)
           return { kind: 'evidence_only' as const, sessionId: merged.sessionId }
-        }
       }
-      return undefined
-    }
-    const existing = parseDelegationClarification(row.clarificationJson)
-    if (existing?.status === 'answered') return undefined
-    if (input.expectedSpecialistRunId) {
-      // Idempotent duplicate replay from the same specialist run after pending clarification already recorded.
-      if (existing && (existing.status === 'pending_lead' || existing.status === 'pending_user')) {
-        if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
-          const merged = mergeDelegationRepoModifiedPathsTx(
-            transaction,
-            row.id,
-            input.repoModifiedPaths ?? [],
-            input.repoModifiedTotalCount,
-            input.expectedSpecialistRunId,
-            input.repoModifiedPathHashes,
-          )
-          if (merged.updated && merged.sessionId) {
-            return { kind: 'evidence_only' as const, sessionId: merged.sessionId }
-          }
-        }
-        return undefined
-      }
-      if (row.status !== 'running') return undefined
+      if (!expired) return undefined
+      const cancelled = transaction
+        .select()
+        .from(roleDelegations)
+        .where(eq(roleDelegations.id, row.id))
+        .get()!
+      return { kind: 'recorded' as const, row: cancelled }
     }
     const clarification: DelegationClarification = delegationClarificationSchema.parse({
       status: input.status,
@@ -251,6 +277,91 @@ export function recordDelegationClarification(
   }
 }
 
+// A question can outlive its parent while a user or the silent Lead is deciding.
+// Apply the same generation and supersession rules at both ends of the wait.
+export function cancelSupersededClarificationTx(
+  host: ConversationRepositoryHost,
+  transaction: ConversationRepositoryHost['database'],
+  delegation: Pick<
+    typeof roleDelegations.$inferSelect,
+    'id' | 'sessionId' | 'nativeCallId' | 'parentRunId'
+  >,
+): boolean {
+  const parentRun = transaction
+    .select({
+      id: agentRuns.id,
+      sessionId: agentRuns.sessionId,
+      userMessageId: agentRuns.userMessageId,
+      agentId: agentRuns.agentId,
+      bindingGeneration: agentRuns.bindingGeneration,
+      status: agentRuns.status,
+      controlDisposition: agentRuns.controlDisposition,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, delegation.parentRunId))
+    .get()
+  if (
+    !parentRun ||
+    parentRun.status === 'failed' ||
+    parentRun.status === 'interrupted' ||
+    isLeadRunSupersededTx(host, transaction, parentRun, {
+      checkPendingQueue: delegation.nativeCallId.startsWith('claude:wake:'),
+    })
+  ) {
+    const now = new Date().toISOString()
+    const currentTask = collaboration(host, delegation.sessionId)
+    const cleared = supersedeUnstartedDelegationsForParentRun(
+      host,
+      delegation.parentRunId,
+      currentTask,
+      'turn_superseded',
+    )
+    transaction
+      .update(roleDelegations)
+      .set({
+        status: 'cancelled',
+        clarificationJson: null,
+        declineReason: 'turn_superseded',
+        resumeClaimedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(roleDelegations.id, delegation.id),
+          ne(roleDelegations.status, 'cancelled'),
+          isNull(roleDelegations.resumeClaimedAt),
+        ),
+      )
+      .run()
+    if (currentTask && (cleared || currentTask.awaitingDelegationId === delegation.id)) {
+      if (currentTask.awaitingDelegationId === delegation.id) {
+        currentTask.awaitingDelegationId = undefined
+      }
+      currentTask.revision += 1
+      saveCollaboration(host, currentTask)
+    }
+    return true
+  }
+
+  const current = transaction
+    .select()
+    .from(roleDelegations)
+    .where(eq(roleDelegations.id, delegation.id))
+    .get()
+  if (current && !resolveDelegationRoleTx(transaction, current)) {
+    cancelStaleRoleDelegationTx(
+      host,
+      transaction,
+      current,
+      current.status,
+      new Date().toISOString(),
+    )
+    return true
+  }
+  return false
+}
+
 /**
  * Records Lead's silent answer or the user's explicit decision on a pending clarification,
  * moving the delegation back to `approved` (with `specialistRunId = null`) so the specialist
@@ -261,7 +372,8 @@ export function resolveDelegationClarification(
   input: {
     readonly sessionId: string
     readonly delegationId: string
-    readonly answer: string
+    readonly answer?: string | undefined
+    readonly optionIndex?: number | undefined
     readonly resolvedBy: 'lead' | 'user'
   },
 ): {
@@ -291,7 +403,17 @@ export function resolveDelegationClarification(
     if (!existing) {
       throw new RunOperationConflictError('This delegation is not waiting for a clarification.')
     }
-    const normalizedAnswer = input.answer.trim().slice(0, 600)
+    const index = input.optionIndex
+    const normalizedAnswer =
+      index === undefined
+        ? input.answer?.trim()
+        : input.resolvedBy === 'user' && input.answer === undefined && Number.isInteger(index)
+          ? existing.options?.[index]?.label
+          : undefined
+    if (!normalizedAnswer || normalizedAnswer.length > 600)
+      throw new RunOperationConflictError(
+        'This clarification answer is invalid or no longer available.',
+      )
     if (existing.status === 'answered') {
       if (existing.answer === normalizedAnswer && existing.resolvedBy === input.resolvedBy) {
         return { row, alreadyResolved: true }
@@ -307,6 +429,19 @@ export function resolveDelegationClarification(
       throw new RunOperationConflictError(
         'This delegation clarification is no longer waiting for this responder.',
       )
+    }
+    if (row.status !== (existing.status === 'pending_user' ? 'awaiting_approval' : 'running')) {
+      throw new RunOperationConflictError(
+        'The delegation is no longer waiting for this clarification.',
+      )
+    }
+    if (cancelSupersededClarificationTx(host, transaction, row)) {
+      const cancelled = transaction
+        .select()
+        .from(roleDelegations)
+        .where(eq(roleDelegations.id, row.id))
+        .get()!
+      return { row: cancelled, alreadyResolved: false }
     }
     const nextClarification: DelegationClarification = delegationClarificationSchema.parse({
       status: 'answered',
@@ -332,7 +467,13 @@ export function resolveDelegationClarification(
         clarificationJson: JSON.stringify(nextClarification),
         updatedAt: now,
       })
-      .where(eq(roleDelegations.id, row.id))
+      .where(
+        and(
+          eq(roleDelegations.id, row.id),
+          eq(roleDelegations.status, row.status),
+          isNull(roleDelegations.resumeClaimedAt),
+        ),
+      )
       .returning()
       .get()
     if (!updated) {
@@ -429,62 +570,7 @@ export function beginFanoutClarificationLeadRun(
       return undefined
     }
 
-    const parentRun = transaction
-      .select({
-        id: agentRuns.id,
-        sessionId: agentRuns.sessionId,
-        userMessageId: agentRuns.userMessageId,
-        agentId: agentRuns.agentId,
-        bindingGeneration: agentRuns.bindingGeneration,
-        status: agentRuns.status,
-        controlDisposition: agentRuns.controlDisposition,
-        nativeEffectsState: agentRuns.nativeEffectsState,
-      })
-      .from(agentRuns)
-      .where(eq(agentRuns.id, delegation.parentRunId))
-      .get()
-    if (
-      !parentRun ||
-      parentRun.status === 'failed' ||
-      parentRun.status === 'interrupted' ||
-      isLeadRunSupersededTx(host, transaction, parentRun, {
-        checkPendingQueue: delegation.nativeCallId.startsWith('claude:wake:'),
-      })
-    ) {
-      const now = new Date().toISOString()
-      const currentTask = collaboration(host, delegation.sessionId)
-      const cleared = supersedeUnstartedDelegationsForParentRun(
-        host,
-        delegation.parentRunId,
-        currentTask,
-        'turn_superseded',
-      )
-      transaction
-        .update(roleDelegations)
-        .set({
-          status: 'cancelled',
-          clarificationJson: null,
-          declineReason: 'turn_superseded',
-          resumeClaimedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(roleDelegations.id, delegation.id),
-            ne(roleDelegations.status, 'cancelled'),
-            isNull(roleDelegations.resumeClaimedAt),
-          ),
-        )
-        .run()
-      if (currentTask && (cleared || currentTask.awaitingDelegationId === delegation.id)) {
-        if (currentTask.awaitingDelegationId === delegation.id) {
-          currentTask.awaitingDelegationId = undefined
-        }
-        currentTask.revision += 1
-        saveCollaboration(host, currentTask)
-      }
-      return undefined
-    }
+    if (cancelSupersededClarificationTx(host, transaction, delegation)) return undefined
 
     const session = transaction
       .select({

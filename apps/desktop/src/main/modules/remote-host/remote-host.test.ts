@@ -1314,6 +1314,39 @@ describe('B-P2 RemoteHost regression invariants', () => {
       fanoutBatch: batch16,
     }
 
+    // Role-save termination reasons use existing summaries on v1. A peer
+    // missing the other twelve decisions needs one authoritative page reload.
+    const settingsTracker = new RemoteWireFanoutSyncTracker()
+    settingsTracker.recordMessagesPage(
+      { scope: 'messages', sessionId: UUID_SESSION, pageDelegations: all16 },
+      false,
+    )
+    const terminal = all16.map((d) => ({
+      ...d,
+      status: 'cancelled' as const,
+      declineReason: 'user_stopped_role',
+    }))
+    const stoppedWire = sanitizeConversationPatchForRemoteWire(
+      {
+        ...basePatch,
+        delegations: terminal.slice(0, 4),
+        fanoutBatch: {
+          ...batch16,
+          members: batch16.members.map((member) => ({
+            ...member,
+            status: 'cancelled',
+            terminationReason: 'user_stopped_role',
+            canSkip: false,
+          })),
+        },
+      },
+      settingsTracker,
+    )
+    expect(stoppedWire.resync?.messages).toBe(true)
+    expect(stoppedWire.delegations?.[0]?.declineReason).toBe('user_stopped_role')
+    expect(JSON.stringify(stoppedWire)).not.toContain('terminationReason')
+    expect(conversationPatchSchema.safeParse(stoppedWire).success).toBe(true)
+
     // 1. First push patch triggers resync.messages: true ONCE and strips fanoutBatch.
     const wire1 = sanitizeConversationPatchForRemoteWire(basePatch, tracker)
     expect('fanoutBatch' in wire1).toBe(false)

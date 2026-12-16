@@ -1,4 +1,9 @@
-import { LEAD_ROLE_ID, type AgentRun, type RuntimeAgentId } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  isDelegationResult,
+  type AgentRun,
+  type RuntimeAgentId,
+} from '@pact/contracts'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { PrepSlotHandle } from './delegation-prep-slots'
@@ -212,6 +217,13 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
   }
   core.recovery.preemptSilentNativeChecksForCapacity()
 
+  // One synchronous scan, at most maxPages * 128 entries. Retain only IDs and
+  // verdicts; never keep full workflow documents or runs between wake-ups.
+  const restartHolds = new Map<
+    string,
+    { runId?: string | null | undefined; delegationId?: string | null | undefined } | null
+  >()
+  const checkedParents = new Set<string>()
   const bookkeepingSessions = new Set<string>()
   const launchableBySession = new Map<string, ExecutableDelegationCandidate[]>()
   const batchSettledCache = new Map<string, boolean>()
@@ -246,10 +258,12 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
 
     if (
       candidate.status === 'queued_on_turn' &&
+      !checkedParents.has(candidate.parentRunId) &&
       !bookkeepingSessions.has(candidate.sessionId) &&
       !host.isAdvancingOrPreparing(candidate.sessionId) &&
       !core.executor.isFinalizingWorkspaceChanges(candidate.parentRunId)
     ) {
+      checkedParents.add(candidate.parentRunId)
       const parentRun = core.conversations.findRun(candidate.parentRunId)
       if (
         parentRun &&
@@ -298,20 +312,26 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
       }
     }
 
-    const restartPausedTask = core.conversations.collaboration(candidate.sessionId)
     if (
-      restartPausedTask &&
-      !restartPausedTask.ending &&
-      restartPausedTask.status !== 'complete' &&
-      restartPausedTask.automation === 'paused' &&
-      restartPausedTask.pauseReason === 'restart' &&
-      (restartPausedTask.runId === candidate.parentRunId ||
-        restartPausedTask.awaitingDelegationId === candidate.id) &&
-      (candidate.status === 'queued_on_turn' ||
-        candidate.status === 'approved' ||
-        clarificationStatus === 'pending_lead')
+      candidate.status === 'queued_on_turn' ||
+      candidate.status === 'approved' ||
+      clarificationStatus === 'pending_lead'
     ) {
-      continue
+      let hold = restartHolds.get(candidate.sessionId)
+      if (hold === undefined) {
+        const task = core.conversations.collaboration(candidate.sessionId)
+        hold =
+          task &&
+          !task.ending &&
+          task.status !== 'complete' &&
+          task.automation === 'paused' &&
+          task.pauseReason === 'restart'
+            ? { runId: task.runId, delegationId: task.awaitingDelegationId }
+            : null
+        restartHolds.set(candidate.sessionId, hold)
+      }
+      if (hold && (hold.runId === candidate.parentRunId || hold.delegationId === candidate.id))
+        continue
     }
 
     if (
@@ -341,9 +361,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     }
 
     if (
-      (candidate.status === 'completed' ||
-        candidate.status === 'declined' ||
-        candidate.status === 'failed') &&
+      isDelegationResult(candidate) &&
       candidate.resumeClaimedAt === null &&
       !bookkeepingSessions.has(candidate.sessionId) &&
       !host.isAdvancingOrPreparing(candidate.sessionId) &&
@@ -569,12 +587,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
           break
         }
 
-        if (
-          (candidate.status === 'completed' ||
-            candidate.status === 'declined' ||
-            candidate.status === 'failed') &&
-          candidate.resumeClaimedAt === null
-        ) {
+        if (isDelegationResult(candidate) && candidate.resumeClaimedAt === null) {
           if (
             core.activeExecutions.has(sessionId) ||
             host.isAdvancingOrPreparing(sessionId) ||

@@ -578,7 +578,7 @@ export class ConversationRepository {
 
   metadataPatch(
     sessionId: string,
-    options: { draftsChanged?: boolean; fanoutBatchId?: string | undefined } = {},
+    options: NonNullable<Parameters<ConversationRepositoryHost['metadataPatch']>[1]> = {},
   ) {
     return messageWindowQueries.metadataPatch(this.host, sessionId, options)
   }
@@ -684,6 +684,7 @@ export class ConversationRepository {
     workflow = false,
     targetRoleId?: string,
     targetRolePersistence: RolePersistence = 'persistent',
+    resumeParentRunId?: string,
   ): AsyncIterable<HandoffBundle> {
     return handoffSourceQueries.readHandoffSources(
       this.host,
@@ -696,6 +697,7 @@ export class ConversationRepository {
       workflow,
       targetRoleId,
       targetRolePersistence,
+      resumeParentRunId,
     )
   }
 
@@ -899,7 +901,13 @@ export class ConversationRepository {
     offset = 0,
     fitsTransport?: (page: handoffSourceQueries.RunSourcesIndexPage) => boolean,
   ): handoffSourceQueries.RunSourcesIndexPage {
-    return handoffSourceQueries.readRunSources(this.host, runId, offset, fitsTransport)
+    return handoffSourceQueries.readRunSources(
+      this.host,
+      runId,
+      offset,
+      fitsTransport,
+      'current_turn',
+    )
   }
 
   sourceDocumentAuthorized(runId: string, document: CollaborationDocument): boolean {
@@ -2124,6 +2132,10 @@ export class ConversationRepository {
     return roleDelegationResumeQueries.isDelegationBatchBreakerPaused(this.host, sessionId, target)
   }
 
+  requiredDelegationApproval(row: RoleDelegationSummary, isGitRepo: boolean) {
+    return roleDelegationQueries.evaluateRequiredApprovalKindTx(this.host.database, row, isGitRepo)
+  }
+
   countRootDelegationUsage(sessionId: string, rootUserMessageId: string) {
     return roleDelegationQueries.countRootDelegationUsage(this.host, sessionId, rootUserMessageId)
   }
@@ -2261,12 +2273,8 @@ export class ConversationRepository {
     )
   }
 
-  buildDelegationMicroLedger(sessionId: string, rootUserMessageId: string): string {
-    return roleDelegationResumeQueries.buildDelegationMicroLedger(
-      this.host,
-      sessionId,
-      rootUserMessageId,
-    )
+  buildDelegationMicroLedger(before: RoleDelegationSummary): string {
+    return roleDelegationResumeQueries.buildDelegationMicroLedger(this.host, before)
   }
 
   listDelegationsForFanoutBatch(sessionId: string, fanoutBatchId: string) {

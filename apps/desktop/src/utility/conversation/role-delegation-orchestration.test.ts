@@ -17,7 +17,6 @@ import type {
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   DEFAULT_COLLABORATION_LIMITS,
-  DELEGATION_READ_ONLY_MAX_LIMIT,
   DELEGATION_WRITE_MAX_LIMIT,
   LEAD_ROLE_ID,
   MAX_COMPACT_ROSTER_BYTES,
@@ -823,15 +822,13 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(harness.runs.at(-1)!.roleId).toBe(LEAD_ROLE_ID)
   })
 
-  it('enforces read-only quota matrix (1-20 auto, 21 limit_read_only, allow_once/decline/disable_limit, revoke, zero Fork/SideChat inheritance)', async () => {
+  it('keeps write limits enabled after 23 consultations, preserves revocation and Side Chat isolation', async () => {
     const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
-
-    // Queue Lead calling @advisor DELEGATION_READ_ONLY_MAX_LIMIT + 3 times on the SAME root user message!
     let leadTurns = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
         leadTurns += 1
-        if (leadTurns <= DELEGATION_READ_ONLY_MAX_LIMIT + 3) {
+        if (leadTurns <= 23) {
           return {
             delegate: {
               roleSlug: 'advisor',
@@ -847,83 +844,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
 
     expect((await f.flow.send(f.makeSendInput('Run deep audit'))).ok).toBe(true)
 
-    // Delegations 1..20 auto-run -> Delegation 21 pauses at awaiting_approval ('limit_read_only')
-    await vi.waitFor(
-      () => {
-        const pending = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-        expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_read_only')
-        expect(pending?.turnSequenceOrdinal).toBe(21)
-      },
-      { timeout: 15_000 },
-    )
-    expect(
-      f.db.conversationRepository
-        .listDelegationsForSession(f.sessionId)
-        .filter((d) => d.status === 'completed'),
-    ).toHaveLength(20)
-
-    // #21: allow_once -> runs #21, then #22 pauses in limit_read_only again
-    const d21 = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)!
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: d21.id,
-          decision: 'allow_once',
-        })
-      ).ok,
-    ).toBe(true)
-
-    await vi.waitFor(
-      () => {
-        const pending = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-        expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_read_only')
-        expect(pending?.turnSequenceOrdinal).toBe(22)
-      },
-      { timeout: 5_000 },
-    )
-
-    // #22: decline -> does NOT run specialist, resumes Lead with declined status -> Lead calls #23 -> pauses in limit_read_only
-    const d22 = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)!
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: d22.id,
-          decision: 'decline',
-        })
-      ).ok,
-    ).toBe(true)
-
-    await vi.waitFor(
-      () => {
-        const pending = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-        expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_read_only')
-        expect(pending?.turnSequenceOrdinal).toBe(23)
-      },
-      { timeout: 5_000 },
-    )
-    expect(f.db.conversationRepository.getRoleDelegation(d22.id)?.status).toBe('declined')
-
-    // Hit 20/20 limit -> choose disable_limit_and_allow -> persists delegationLimitDisabled=true & finishes!
-    const dLimit = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)!
-    expect(
-      (
-        await f.flow.respondRoleDelegation({
-          sessionId: f.sessionId,
-          delegationId: dLimit.id,
-          decision: 'disable_limit_and_allow',
-        })
-      ).ok,
-    ).toBe(true)
-
+    await vi.waitFor(() => expect(leadTurns).toBe(24), { timeout: 15000 })
     await f.waitForIdle()
+    const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+    expect(rows).toHaveLength(23)
+    expect(rows.every((row) => row.status === 'completed' && !row.approvalKind)).toBe(true)
     expect(f.db.sessionRepository.readDelegationPolicy(f.sessionId)).toMatchObject({
       autoApproveReadOnlyDelegations: false,
-      delegationLimitDisabled: true,
+      delegationLimitDisabled: false,
     })
 
     // Fork and Side Chat MUST NOT inherit delegation policies or limit-disabled flag
@@ -1172,14 +1100,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expect(run.permissionMode).toBe('full')
     }
 
-    // Part B3: Under 'full', launching > DELEGATION_READ_ONLY_MAX_LIMIT (21) read-only delegations across one root
-    // user message NEVER pauses on 'limit_read_only'.
+    // Part B3: Under 'full', launching > the former read-only threshold (21) read-only delegations across one root
+    // user message never pauses on a read-only quota.
     harness.runs.length = 0
     let roTurns = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
         roTurns += 1
-        if (roTurns <= DELEGATION_READ_ONLY_MAX_LIMIT + 1) {
+        if (roTurns <= 21) {
           return {
             delegate: {
               roleSlug: 'advisor',
@@ -1197,9 +1125,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     ).toBe(true)
     await vi.waitFor(
       () => {
-        expect(harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)).toHaveLength(
-          DELEGATION_READ_ONLY_MAX_LIMIT + 1,
-        )
+        expect(harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)).toHaveLength(21)
         expect(
           gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId),
         ).toBeUndefined()
@@ -1208,7 +1134,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     )
     await gitFix.waitForIdle()
     const fullAdvisorRuns = harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
-    expect(fullAdvisorRuns).toHaveLength(DELEGATION_READ_ONLY_MAX_LIMIT + 1)
+    expect(fullAdvisorRuns).toHaveLength(21)
     for (const run of fullAdvisorRuns) {
       expect(run.permissionMode).toBe('full')
     }
@@ -1719,7 +1645,6 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       if (patch.sessionId === f.sessionId) patches.push(patch)
     })
 
-    // Trigger 21 read-only delegations inside /plan so #21 pauses in awaiting_approval (limit_read_only) with task.awaitingDelegationId set
     let leadCount = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
@@ -1735,14 +1660,17 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         }
         return { submitPlan: '# Final Plan' }
       }
-      return { answer: `Audit #${leadCount} ok.` }
+      return {
+        answer:
+          '<pact_needs_lead>{"question":"Choose scope","needsUserDecision":true}</pact_needs_lead>',
+      }
     }
     expect((await f.flow.send(f.makeSendInput('/plan @security Harden boundaries'))).ok).toBe(true)
     await vi.waitFor(
       () => {
         const pending = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
         expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_read_only')
+        expect(pending?.clarification?.status).toBe('pending_user')
         const task = f.db.conversationRepository.collaboration(f.sessionId)
         expect(task?.awaitingDelegationId).toBe(pending?.id)
       },
@@ -1753,25 +1681,30 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     patches.length = 0
     const live = f.db.sessionRepository.find(f.sessionId)!
     const secId = live.settings.roles.find((r) => r.slug === 'security')!.id
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      lead: live.settings.lead,
-      roles: live.settings.roles
-        .filter((r) => !r.retiredAt)
-        .map((r) => ({
-          id: r.id,
-          slug: r.slug,
-          isBuiltin: r.isBuiltin,
-          displayName: r.displayName,
-          specialty: r.specialty,
-          capability: r.capability,
-          agentId: r.agentId,
-          model: r.model,
-          effort: r.effort,
-          speed: r.speed,
-          instructions: r.id === secId ? 'Updated security prompt' : r.instructions,
-          position: r.position,
-        })),
-    })
+    f.db.sessionRepository.saveSettings(
+      f.sessionId,
+      {
+        lead: live.settings.lead,
+        roles: live.settings.roles
+          .filter((r) => !r.retiredAt)
+          .map((r) => ({
+            id: r.id,
+            slug: r.slug,
+            isBuiltin: r.isBuiltin,
+            displayName: r.displayName,
+            specialty: r.specialty,
+            capability: r.capability,
+            agentId: r.agentId,
+            model: r.model,
+            effort: r.effort,
+            speed: r.speed,
+            instructions: r.id === secId ? 'Updated security prompt' : r.instructions,
+            position: r.position,
+          })),
+      },
+      live.settingsRevision,
+      [secId],
+    )
     await f.flow.reconcileSessionSettingsChanged(f.sessionId)
 
     expect(patches.length).toBeGreaterThan(0)
@@ -1827,7 +1760,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           },
         }
       }
-      return { answer: 'ok' }
+      return {
+        answer:
+          '<pact_needs_lead>{"question":"Choose scope","needsUserDecision":true}</pact_needs_lead>',
+      }
     }
     expect((await f3.flow.send(f3.makeSendInput('/plan Check restart recovery'))).ok).toBe(true)
     await vi.waitFor(

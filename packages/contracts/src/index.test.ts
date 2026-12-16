@@ -20,8 +20,6 @@ import {
   conversationPageSchema,
   conversationSendInputSchema,
   crossSessionTargetExceedsSourcePrivilege,
-  DELEGATION_READ_ONLY_AUTO_LIMIT,
-  DELEGATION_READ_ONLY_MAX_LIMIT,
   decodeDelegationResumeFailure,
   delegateRoleInputSchema,
   delegateRoleResultSchema,
@@ -47,7 +45,6 @@ import {
   parseSpecialistOutcomeTag,
   pendingNativeInteractionSchema,
   requestedAgentsInputSchema,
-  requiredReadOnlyDelegationApproval,
   roleDelegationRespondInputSchema,
   roleDelegationSummarySchema,
   USER_SKIPPED_QUEUED_REASON,
@@ -975,7 +972,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ).toBe(true)
   })
 
-  it('enforces full rendered roster 4 KiB budget, bounded delegation summary <= 1536 B, planless rebind_plan_reviewer, non-Lead plan gating, and frozen queued target role metadata', () => {
+  it('enforces full rendered roster 6 KiB budget, bounded delegation summary <= 1536 B, planless rebind_plan_reviewer, non-Lead plan gating, and frozen queued target role metadata', () => {
     // 1. Adv 1: validateRolesCollection measures the actual rendered buildLeadCompactRosterPrompt bytes (including header/footer)
     const rolesNearLimit = [
       defaultBuiltInAdvisorRole('codex'),
@@ -994,13 +991,28 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       })),
     ]
     const renderedPrompt = buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('codex')])
-    expect(renderedPrompt).toContain('Specialty-first ownership')
     expect(renderedPrompt).toContain(
-      'up to 16 per turn—6 run concurrently and extra calls queue automatically',
+      "By default, use delegate_role for substantive work matching a configured role's specialty",
     )
-    expect(renderedPrompt).toContain('one narrow, self-contained scope')
-    expect(renderedPrompt).toContain('clean_brief')
-    expect(renderedPrompt).toContain('suggestedPaths')
+    expect(renderedPrompt).toContain('requests to work alone')
+    expect(renderedPrompt).toContain('Handle trivial or unmatched work and coordination directly')
+    expect(renderedPrompt).toContain('Submit independent read-only scopes together')
+    expect(renderedPrompt).toContain('independent review')
+    expect(renderedPrompt).toContain('Respect dependencies, skips and declines')
+    expect(renderedPrompt).toContain('Reuse results')
+    expect(renderedPrompt.split('\n\n').at(-1)).not.toMatch(
+      /architect|materially improves|remainingQuota/i,
+    )
+    const tool = buildDelegateRoleToolDescription(renderedPrompt)
+    expect(tool).not.toContain('By default, use delegate_role for substantive work')
+    expect(tool).toContain('completion criteria')
+    expect(tool).toContain('same role allowed for distinct scopes')
+    expect(tool).toContain('16 independent read-only calls per turn')
+    expect(tool).toContain('6 run concurrently and extra calls queue automatically')
+    expect(tool).toContain('one narrow, self-contained scope')
+    expect(tool).toContain('clean_brief')
+    expect(tool).toContain('Workflow calls inherit their frozen context')
+    expect(tool).toContain('suggestedPaths')
     expect(renderedPrompt).not.toContain('bundle related independent targets')
     expect(renderedPrompt).not.toContain('only when an isolated submodule')
     const renderedReadOnlyLeadPrompt = buildLeadCompactRosterPrompt(
@@ -1008,10 +1020,9 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       { leadReadOnly: true },
     )
     expect(renderedReadOnlyLeadPrompt).toContain('Lead coordinator mode (Read-only):')
-    expect(renderedReadOnlyLeadPrompt).toContain(
-      'up to 16 per turn—6 run concurrently and extra calls queue automatically',
-    )
-    expect(renderedReadOnlyLeadPrompt).toContain('suggestedPaths')
+    expect(renderedReadOnlyLeadPrompt).toContain('cannot edit files')
+    expect(renderedReadOnlyLeadPrompt).toContain('By default, use delegate_role')
+    expect(buildDelegateRoleToolDescription(renderedReadOnlyLeadPrompt)).toContain('suggestedPaths')
 
     const renderedBytes = utf8ByteLength(buildLeadCompactRosterPrompt(rolesNearLimit))
     expect(renderedBytes).toBeGreaterThan(MAX_COMPACT_ROSTER_BYTES)
@@ -1038,7 +1049,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       capability: 'read_only',
       turnWriteAccess: 'read_only',
       status: 'completed',
-      approvalKind: 'limit_read_only',
+      approvalKind: 'read_only_ask',
       goal: '深入审查核心并发状态机与权限隔离边界'.repeat(30),
       doneCriteria: '输出完整根因与验证清单'.repeat(30),
       declineReason: '用户主动拒绝或达到上限'.repeat(20),
@@ -1239,8 +1250,6 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect((extremeSummary.repoModifiedPaths ?? []).length).toBeLessThanOrEqual(4)
 
     // 8. M2: quota calibration & honest specialist outcome classification + <pact_needs_lead> strip order
-    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(20)
-    expect(DELEGATION_READ_ONLY_MAX_LIMIT).toBe(20)
     expect(MAX_PARALLEL_READ_ONLY_FANOUT).toBe(4)
 
     expect(
@@ -1364,6 +1373,23 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         .success,
     ).toBe(false)
 
+    // Creating a resume Run is not evidence of delivery. Only proven pre-dispatch
+    // failure may release its claim, even when legacy fields are missing.
+    for (const fields of [
+      { dispatchPhase: 'possibly_sent' },
+      { dispatchPhase: 'accepted' },
+      { dispatchPhase: 'ended' },
+      { dispatchPhase: 'not_sent', failureKind: 'unknown_delivery' },
+      { dispatchPhase: null, nativeEffectsState: null },
+      { dispatchPhase: 'rejected', nativeTurnId: 'accepted-turn' },
+    ]) {
+      expect(
+        isConfirmedUnstartedRunFields(
+          { status: 'failed', nativeEffectsState: 'not_dispatched', ...fields },
+          true,
+        ),
+      ).toBe(false)
+    }
     // R6-A1: Shared confirmed-unstarted predicate treats null and undefined identically and
     // honors `settled` + `workflow_input_withheld` / `native_turn_not_started`.
     expect(
@@ -1528,6 +1554,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       { readOnlyOnly: true },
     )
     expect(planOnlyRoster).toContain('@advisor')
+    expect(planOnlyRoster).toContain('By default, use delegate_role')
     expect(planOnlyRoster).not.toContain('@coder')
     expect(buildDelegateRoleToolDescription(planOnlyRoster)).toContain(
       'file-editing roles disabled during planning',
@@ -1544,7 +1571,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         slug: `role-${idx}`,
         isBuiltin: false,
         displayName: `Specialist ${idx}`,
-        specialty: 'S'.repeat(104),
+        specialty: '检查'.repeat(21),
         capability: 'read_only' as const,
         agentId: 'claude' as const,
         model: 'claude-opus-5-5-extended-model-id',
@@ -1567,6 +1594,12 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(adaptedPrompt).not.toContain('custom playbook')
     // S1-11: shared fitsLeadCompactRosterBudget agrees with adaptive compaction & schema validation.
     expect(fitsLeadCompactRosterBudget(adaptiveTeam)).toBe(true)
+    expect(
+      defaultSessionSettingsSchema.safeParse({
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: adaptiveTeam,
+      }).success,
+    ).toBe(true)
 
     // Module 1: prose/markdown status headings (EN/ZH) never misclassify as partial/blocked;
     // attribute-order <pact_outcome/> tags remain supported and legacy 'verified' normalizes to 'done'.
@@ -1745,18 +1778,8 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(codeSummary.resumeFailureReason).toBeUndefined()
   })
 
-  it('bounds 16-member CJK FanoutBatchProjection to 8 KiB, enforces unique delegationId, skip_queued schema, and read-only quota helper', () => {
+  it('bounds 16-member CJK FanoutBatchProjection to 8 KiB, enforces unique delegationId, skip_queued schema, and effective Full access', () => {
     expect(MAX_READ_ONLY_DELEGATIONS_PER_TURN).toBe(16)
-    expect(DELEGATION_READ_ONLY_AUTO_LIMIT).toBe(20)
-    expect(
-      requiredReadOnlyDelegationApproval({ readOnlyUsed: 19, limitDisabled: false }),
-    ).toBeUndefined()
-    expect(requiredReadOnlyDelegationApproval({ readOnlyUsed: 20, limitDisabled: false })).toBe(
-      'limit_read_only',
-    )
-    expect(
-      requiredReadOnlyDelegationApproval({ readOnlyUsed: 25, limitDisabled: true }),
-    ).toBeUndefined()
     expect(
       isEffectiveFullDelegationPermission({
         leadPermissionMode: 'full',
@@ -1770,14 +1793,6 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }),
     ).toBe(false)
     expect(
-      requiredReadOnlyDelegationApproval({
-        readOnlyUsed: 20,
-        limitDisabled: false,
-        leadPermissionMode: 'full',
-        parentRunPermissionMode: undefined,
-      }),
-    ).toBe('limit_read_only')
-    expect(
       isEffectiveFullDelegationPermission({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'ask',
@@ -1789,39 +1804,6 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         parentRunPermissionMode: 'full',
       }),
     ).toBe(false)
-    expect(
-      requiredReadOnlyDelegationApproval({
-        readOnlyUsed: 25,
-        limitDisabled: false,
-        leadPermissionMode: 'full',
-        parentRunPermissionMode: 'full',
-      }),
-    ).toBeUndefined()
-    expect(
-      requiredReadOnlyDelegationApproval({
-        readOnlyUsed: 20,
-        limitDisabled: false,
-        leadPermissionMode: 'auto',
-        parentRunPermissionMode: 'auto',
-      }),
-    ).toBe('limit_read_only')
-    expect(
-      requiredReadOnlyDelegationApproval({
-        readOnlyUsed: 20,
-        limitDisabled: false,
-        leadPermissionMode: 'full',
-        parentRunPermissionMode: 'ask',
-      }),
-    ).toBe('limit_read_only')
-    expect(
-      requiredReadOnlyDelegationApproval({
-        readOnlyUsed: 20,
-        limitDisabled: false,
-        leadPermissionMode: 'ask',
-        parentRunPermissionMode: 'full',
-      }),
-    ).toBe('limit_read_only')
-
     const members: Parameters<typeof buildBoundedFanoutBatchProjection>[0]['members'] = Array.from(
       { length: 16 },
       (_, idx) => ({
@@ -1883,7 +1865,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         sessionId: uuid(790),
         delegationId: uuid(791),
         decision: 'skip_queued',
-        expectedApprovalKind: 'limit_read_only',
+        expectedApprovalKind: 'read_only_ask',
       }).success,
     ).toBe(false)
     expect(USER_SKIPPED_QUEUED_REASON).toBe('user_skipped_queued')

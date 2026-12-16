@@ -208,6 +208,7 @@ export interface SessionWorkspaceFlow {
     sessionId: string,
     settings: DefaultSessionSettings,
     expectedRevision?: number,
+    stopReadOnlyRoleIds?: string[],
   ): Promise<SessionSettingsEditorState | undefined>
 }
 
@@ -1320,6 +1321,7 @@ export function useSessionWorkspace(
     sessionId: string,
     settings: DefaultSessionSettings,
     expectedRevision?: number,
+    stopReadOnlyRoleIds?: string[],
   ): Promise<SessionSettingsEditorState | undefined> => {
     if (settingsMutationPending.current) return undefined
     const originHostKey = currentHostKey()
@@ -1337,6 +1339,7 @@ export function useSessionWorkspace(
       const saved = unwrapRpcResult(
         await window.pact.saveSessionSettings({
           sessionId,
+          ...(stopReadOnlyRoleIds ? { stopReadOnlyRoleIds } : {}),
           ...(resolvedExpectedRevision !== undefined
             ? { expectedRevision: resolvedExpectedRevision }
             : {}),

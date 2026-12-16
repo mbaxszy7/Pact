@@ -25,6 +25,7 @@ import {
   type OriginSideChat,
   type RoleCapability,
   type RolePersistence,
+  type SessionRole,
   type RuntimeAgentId,
   type SkillSelection,
   type TerminalAttachmentSnapshot,
@@ -441,6 +442,11 @@ export type StreamDeltaEvent = Extract<
 >
 
 export interface EnqueueRoleDelegationInput {
+  /** Host-only target from the Lead turn's frozen roster. null means absent. */
+  readonly expectedRole?: Pick<
+    SessionRole,
+    'id' | 'agentId' | 'capability' | 'definitionRevision'
+  > | null
   readonly sessionId: string
   readonly parentRunId: string
   readonly rootUserMessageId: string

@@ -5,7 +5,6 @@ import {
   buildBoundedDelegationSummary,
   decodeDelegationResumeFailure,
   defaultDelegationContextMode,
-  DELEGATION_READ_ONLY_MAX_LIMIT,
   DELEGATION_WRITE_MAX_LIMIT,
   isCollaborationOpenMode,
   isEffectiveFullDelegationPermission,
@@ -17,7 +16,6 @@ import {
   delegationClarificationSchema,
   deriveRolePersistence,
   normalizeDelegationOutcomeKind,
-  requiredReadOnlyDelegationApproval,
   resolveLeadDelegationPolicy,
   defaultLeadPermissionMode,
   writeApprovalGrantSchema,
@@ -27,7 +25,6 @@ import {
   type DelegateRoleResult,
   type DelegationClarification,
   type DelegationOutcomeKind,
-  type DelegationQuotaSnapshot,
   type DelegationResumeFailureCode,
   type LeadDelegationPolicy,
   type RoleDelegationApprovalKind,
@@ -37,7 +34,6 @@ import {
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
-import type { EnqueueRoleDelegationInput } from './types.js'
 
 import {
   agentRuns,
@@ -56,6 +52,7 @@ import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import { quotedSource } from './handoff-source-queries.js'
 import { parseStoredRepoModifiedEvidence } from './role-delegation-audit-queries.js'
+import { RunOperationConflictError, type EnqueueRoleDelegationInput } from './types.js'
 
 export {
   mergeDelegationRepoModifiedPathsTx,
@@ -533,12 +530,8 @@ function countRootDelegationUsageTx(
   db: DbHandle,
   sessionId: string,
   rootUserMessageId: string,
-): DelegationQuotaSnapshot {
-  const sessionRow = db
-    .select({ delegationLimitDisabled: sessions.delegationLimitDisabled })
-    .from(sessions)
-    .where(eq(sessions.id, sessionId))
-    .get()
+  capability?: 'write',
+) {
   const rows = db
     .select({
       capability: roleDelegations.capability,
@@ -549,6 +542,7 @@ function countRootDelegationUsageTx(
       and(
         eq(roleDelegations.sessionId, sessionId),
         eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        capability ? eq(roleDelegations.capability, capability) : undefined,
         or(
           inArray(roleDelegations.status, ['running', 'completed']),
           and(
@@ -567,13 +561,7 @@ function countRootDelegationUsageTx(
     if (row.capability === 'read_only') readOnlyUsed = row.count
     else if (row.capability === 'write') writeUsed = row.count
   }
-  return {
-    readOnlyUsed,
-    readOnlyLimit: DELEGATION_READ_ONLY_MAX_LIMIT,
-    writeUsed,
-    writeLimit: DELEGATION_WRITE_MAX_LIMIT,
-    limitDisabled: Boolean(sessionRow?.delegationLimitDisabled),
-  }
+  return { readOnlyUsed, writeUsed }
 }
 
 export function resolveWriteDelegationApprovalKind(input: {
@@ -606,31 +594,24 @@ export function resolveWriteDelegationApprovalKind(input: {
 
 export function evaluateRequiredApprovalKindTx(
   transaction: DbHandle,
-  session: {
-    readonly autoApproveReadOnlyDelegations: boolean
-    readonly autoApproveWriteGrantsJson: string
-    readonly delegationLimitDisabled: boolean
-  },
-  activeRole: {
-    readonly id: string
-    readonly definitionRevision: number
-    readonly agentId: string
-  },
-  delegation: {
-    readonly sessionId: string
-    readonly parentRunId: string
-    readonly rootUserMessageId: string
-    readonly capability: 'read_only' | 'write'
-  },
+  delegation: Pick<
+    RoleDelegationSummary,
+    | 'sessionId'
+    | 'parentRunId'
+    | 'rootUserMessageId'
+    | 'capability'
+    | 'targetRoleId'
+    | 'targetRoleRevision'
+    | 'targetAgentId'
+  >,
   isGitRepo: boolean,
 ): RoleDelegationApprovalKind | undefined {
-  const quota = countRootDelegationUsageTx(
-    transaction,
-    delegation.sessionId,
-    delegation.rootUserMessageId,
-  )
+  if (delegation.capability === 'read_only') return undefined
   const leadSettings = transaction
     .select({
+      autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
+      delegationLimitDisabled: sessions.delegationLimitDisabled,
+      parentMode: agentRuns.permissionMode,
       leadAgentId: sessionSettingsRevisions.leadAgentId,
       leadPermissionMode: sessionSettingsRevisions.leadPermissionMode,
     })
@@ -642,57 +623,51 @@ export function evaluateRequiredApprovalKindTx(
         eq(sessionSettingsRevisions.revision, sessions.settingsRevision),
       ),
     )
+    .leftJoin(
+      agentRuns,
+      and(eq(agentRuns.id, delegation.parentRunId), eq(agentRuns.sessionId, sessions.id)),
+    )
     .where(eq(sessions.id, delegation.sessionId))
     .get()
-  const parentRunRow = transaction
-    .select({ permissionMode: agentRuns.permissionMode })
-    .from(agentRuns)
-    .where(eq(agentRuns.id, delegation.parentRunId))
-    .get()
-  const leadPermissionMode: SessionPermissionMode =
-    leadSettings?.leadPermissionMode ??
-    defaultLeadPermissionMode(leadSettings?.leadAgentId ?? 'claude')
-  const parentRunPermissionMode = parentRunRow?.permissionMode ?? undefined
-  if (delegation.capability === 'read_only') {
-    return requiredReadOnlyDelegationApproval({
-      readOnlyUsed: quota.readOnlyUsed,
-      limitDisabled: session.delegationLimitDisabled,
-      leadPermissionMode,
-      parentRunPermissionMode,
-    })
-  }
-  const grants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
+  if (!leadSettings) throw new RunOperationConflictError('The Session settings are unavailable.')
+  const leadPermissionMode =
+    leadSettings.leadPermissionMode ?? defaultLeadPermissionMode(leadSettings.leadAgentId)
+  const parentRunPermissionMode = leadSettings.parentMode ?? undefined
+  const limitDisabled = leadSettings.delegationLimitDisabled
+  // Only Git edits outside effective Full access can hit the six-start checkpoint.
+  const writeUsed =
+    isGitRepo &&
+    !limitDisabled &&
+    !isEffectiveFullDelegationPermission({ leadPermissionMode, parentRunPermissionMode })
+      ? countRootDelegationUsageTx(
+          transaction,
+          delegation.sessionId,
+          delegation.rootUserMessageId,
+          'write',
+        ).writeUsed
+      : 0
+  const grants = parseWriteApprovalGrants(leadSettings.autoApproveWriteGrantsJson)
   const hasValidWriteGrant = grants.some(
     (grant) =>
-      grant.roleId === activeRole.id &&
-      grant.definitionRevision === activeRole.definitionRevision &&
-      grant.agentId === activeRole.agentId,
+      grant.roleId === delegation.targetRoleId &&
+      grant.definitionRevision === delegation.targetRoleRevision &&
+      grant.agentId === delegation.targetAgentId,
   )
   return resolveWriteDelegationApprovalKind({
     leadPermissionMode,
     parentRunPermissionMode,
     isGitRepo,
-    writeUsed: quota.writeUsed,
-    limitDisabled: session.delegationLimitDisabled,
+    writeUsed,
+    limitDisabled,
     hasValidWriteGrant,
   })
-}
-
-function remainingQuotaFromSnapshot(snapshot: DelegationQuotaSnapshot): {
-  readOnly: number
-  write: number
-} {
-  return {
-    readOnly: Math.max(0, snapshot.readOnlyLimit - snapshot.readOnlyUsed),
-    write: Math.max(0, snapshot.writeLimit - snapshot.writeUsed),
-  }
 }
 
 export function countRootDelegationUsage(
   host: ConversationRepositoryHost,
   sessionId: string,
   rootUserMessageId: string,
-): DelegationQuotaSnapshot {
+) {
   return countRootDelegationUsageTx(host.database, sessionId, rootUserMessageId)
 }
 
@@ -978,7 +953,10 @@ export function isLeadRunSupersededTx(
     readonly controlDisposition?: string | null | undefined
     readonly nativeEffectsState?: string | null | undefined
   },
-  options?: { readonly checkPendingQueue?: boolean | undefined },
+  options?: {
+    readonly checkPendingQueue?: boolean | undefined
+    readonly retryDeliveryFor?: string
+  },
 ): boolean {
   if (host.hasCommittedUserStop(parentRun.id)) return true
   const parentMeta = transaction
@@ -1034,6 +1012,15 @@ export function isLeadRunSupersededTx(
         eq(agentRuns.sessionId, parentRun.sessionId),
         ne(agentRuns.id, parentRun.id),
         sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = "agent_runs"."id" OR d.id = "agent_runs"."delegation_id"))`,
+        options?.retryDeliveryFor
+          ? sql`NOT EXISTS (
+          SELECT 1 FROM agent_event_journal ev
+          JOIN json_each(ev.payload,'$.batchDelegationIds') member
+          WHERE ev.session_id = ${parentRun.sessionId} AND ev.run_id = ${agentRuns.id}
+            AND ev.event_type='delegation.lead_resume_reverted_unstarted'
+            AND ${agentRuns.status}='failed' AND member.value=${options.retryDeliveryFor}
+        )`
+          : undefined,
         parentRowid !== undefined
           ? or(
               sql`rowid > ${parentRowid}`,
@@ -1081,7 +1068,6 @@ function validateRoleDelegationCandidateTx(
     readonly doneCriteria: string
   },
   forbidWriteRoles: boolean,
-  remainingQuota: { readonly readOnly: number; readonly write: number },
   parentRun: {
     readonly id: string
     readonly sessionId: string
@@ -1104,7 +1090,6 @@ function validateRoleDelegationCandidateTx(
         ok: false,
         code: parentRunStatus === 'running' ? 'turn_already_settled' : 'turn_superseded',
         message: 'Background wake delegation requires a completed Lead turn.',
-        remainingQuota,
         nextStep: 'Wait for the next user message.',
       }
     }
@@ -1113,7 +1098,6 @@ function validateRoleDelegationCandidateTx(
         ok: false,
         code: 'turn_superseded',
         message: 'A newer turn, user message, or stop has superseded this background wake.',
-        remainingQuota,
         nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
       }
     }
@@ -1126,7 +1110,6 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'turn_already_settled',
       message: 'This Lead turn has already settled and cannot enqueue a new delegation.',
-      remainingQuota,
       nextStep: 'Wait for the next user message.',
     }
   }
@@ -1157,7 +1140,6 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'turn_already_settled',
       message: 'A plan or decision was already submitted on this turn; cannot also delegate.',
-      remainingQuota,
       nextStep: 'Finish this turn normally without calling delegate_role.',
     }
   }
@@ -1177,7 +1159,6 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'turn_superseded',
       message: 'This Lead turn already advanced prior delegations and cannot accept wake staging.',
-      remainingQuota,
       nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
     }
   }
@@ -1186,7 +1167,6 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'delegation_already_queued',
       message: 'Only one file-editing delegation may be queued per Lead turn.',
-      remainingQuota,
       nextStep: 'Finish this short turn so Pact can execute the queued delegation.',
     }
   }
@@ -1221,16 +1201,35 @@ function validateRoleDelegationCandidateTx(
           ok: false,
           code: 'role_retired',
           message: `Role @${parsedData.roleSlug} has been retired in this session.`,
-          remainingQuota,
           nextStep: 'Choose an active role from the session roster or handle the task directly.',
         }
       : {
           ok: false,
           code: 'role_not_found',
           message: `No active role named @${parsedData.roleSlug} exists in this session.`,
-          remainingQuota,
           nextStep: 'Pick an active @role from the roster or complete the work directly.',
         }
+  }
+
+  // Validation, native completion and background wake share the original
+  // roster. A slug can be rebound while a native tool call is outstanding;
+  // compatible read-only edits keep the same role/CLI/capability and adopt the saved settings.
+  const expected = input.expectedRole
+  if (
+    expected !== undefined &&
+    (!expected ||
+      expected.id !== activeRole.id ||
+      expected.agentId !== activeRole.agentId ||
+      expected.capability !== activeRole.capability ||
+      (activeRole.capability !== 'read_only' &&
+        expected.definitionRevision !== activeRole.definitionRevision))
+  ) {
+    return {
+      ok: false,
+      code: 'turn_superseded',
+      message: 'The requested role changed after this Lead turn started.',
+      nextStep: 'Use the updated role roster on a new Lead turn. Do not retry this request.',
+    }
   }
 
   if (existingOnParent.length > 0) {
@@ -1239,7 +1238,6 @@ function validateRoleDelegationCandidateTx(
         ok: false,
         code: 'delegation_already_queued',
         message: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
-        remainingQuota,
         nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
       }
     }
@@ -1248,7 +1246,6 @@ function validateRoleDelegationCandidateTx(
         ok: false,
         code: 'delegation_already_queued',
         message: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued in parallel per Lead turn.`,
-        remainingQuota,
         nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
       }
     }
@@ -1259,7 +1256,6 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'write_role_forbidden_in_plan',
       message: `Role @${activeRole.slug} has file-editing capability and cannot be delegated during read-only or planning stages.`,
-      remainingQuota,
       nextStep: 'Delegate to a read-only role (such as @advisor) or finish the plan first.',
     }
   }
@@ -1284,43 +1280,37 @@ function validateRoleDelegationCandidateTx(
       ok: false,
       code: 'role_cli_unavailable',
       message: `Role @${activeRole.slug} failed to start earlier on this message because its CLI was unavailable.`,
-      remainingQuota,
       nextStep: parentIsReadOnly
         ? 'Delegate to a different available role, or explain the blocker and guide the user to Session settings.'
         : 'Finish this turn directly or delegate to a different available role.',
     }
   }
 
-  const priorDeclinedRows = transaction
-    .select({
-      id: roleDelegations.id,
-      goal: roleDelegations.goal,
-      declineReason: roleDelegations.declineReason,
-    })
+  // SQLite trim defaults to ASCII space. Match JS trim on historical goals too.
+  const trimChars =
+    ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+  const priorDeclined = transaction
+    .select({ id: roleDelegations.id })
     .from(roleDelegations)
     .where(
       and(
         eq(roleDelegations.sessionId, input.sessionId),
         eq(roleDelegations.rootUserMessageId, rootUserMessageId),
         eq(roleDelegations.targetRoleId, activeRole.id),
-        eq(roleDelegations.targetRoleRevision, activeRole.definitionRevision),
         eq(roleDelegations.status, 'declined'),
+        sql`${roleDelegations.declineReason} IS NOT ${USER_SKIPPED_QUEUED_REASON}`,
+        activeRole.capability === 'write' || parentIsReadOnly
+          ? undefined
+          : sql`trim(${roleDelegations.goal}, ${trimChars}) = ${parsedData.goal.trim()}`,
       ),
     )
-    .all()
-  const priorDeclined = priorDeclinedRows.find(
-    (row) =>
-      row.declineReason !== USER_SKIPPED_QUEUED_REASON &&
-      (activeRole.capability === 'write' ||
-        parentIsReadOnly ||
-        row.goal.trim() === parsedData.goal.trim()),
-  )
+    .limit(1)
+    .get()
   if (priorDeclined) {
     return {
       ok: false,
       code: 'role_declined_on_message',
       message: `The user already declined delegating to @${activeRole.slug} on this message.`,
-      remainingQuota,
       nextStep: parentIsReadOnly
         ? 'Do not re-request this role on this message. Summarize the current state or guide the user to update roles or Lead access in Session settings.'
         : 'Do not re-request this role on this message. Complete the task directly or ask the user how to proceed.',
@@ -1396,15 +1386,12 @@ function resolveRoleDelegationCallerContextTx(
     }
   }
   const rootUserMessageId = input.rootUserMessageId || parentRun.userMessageId
-  const quota = countRootDelegationUsageTx(transaction, input.sessionId, rootUserMessageId)
-  const remainingQuota = remainingQuotaFromSnapshot(quota)
   const delegationPolicy = resolveParentRunDelegationPolicyTx(host, parentRun, false)
   if (delegationPolicy === 'none') {
     return {
       ok: false as const,
       code: 'unauthorized_caller' as const,
       message: 'Delegation is not allowed during this workflow stage.',
-      remainingQuota,
       nextStep: 'Complete this turn without invoking delegate_role.',
     }
   }
@@ -1412,7 +1399,6 @@ function resolveRoleDelegationCallerContextTx(
     ok: true as const,
     parentRun,
     rootUserMessageId,
-    remainingQuota,
     forbidWriteRoles: input.forbidWriteRoles === true || delegationPolicy === 'read_only_only',
   }
 }
@@ -1444,7 +1430,6 @@ export function validateRoleDelegation(
     caller.rootUserMessageId,
     parsed.data,
     caller.forbidWriteRoles,
-    caller.remainingQuota,
     caller.parentRun,
   )
   if (!validated.ok) return validated
@@ -1489,7 +1474,7 @@ export function enqueueRoleDelegation(
   return host.database.transaction((transaction) => {
     const caller = resolveRoleDelegationCallerContextTx(host, transaction, input)
     if (!caller.ok) return caller
-    const { parentRun, rootUserMessageId, remainingQuota, forbidWriteRoles } = caller
+    const { parentRun, rootUserMessageId, forbidWriteRoles } = caller
 
     const contextRefsJson = JSON.stringify(normalizedContextRefs)
     const suggestedPathsJson = JSON.stringify(normalizedSuggestedPaths)
@@ -1540,7 +1525,6 @@ export function enqueueRoleDelegation(
         ok: false,
         code: 'delegation_already_queued',
         message: 'This delegation call ID was already recorded on the current turn.',
-        remainingQuota,
         nextStep: 'End this short turn so Pact can process the queued delegation.',
       }
     }
@@ -1552,7 +1536,6 @@ export function enqueueRoleDelegation(
       rootUserMessageId,
       parsed.data,
       forbidWriteRoles,
-      remainingQuota,
       parentRun,
     )
     if (!validated.ok) return validated

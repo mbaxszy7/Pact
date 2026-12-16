@@ -580,7 +580,7 @@ export function dispatchUtilityRpcRequest(
       replyWithCallback('session-settings.save.response', request.requestId, (send) =>
         sessionWorkspace.saveSettingsAndReconcile(
           request.input,
-          (sessionId) => conversation.reconcileSessionSettingsChanged(sessionId),
+          (sessionId, batches) => conversation.reconcileSessionSettingsChanged(sessionId, batches),
           send,
         ),
       )

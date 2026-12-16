@@ -270,6 +270,44 @@ export class ClaudeLiveSession {
   readonly inbox = new ClaudePromptInbox()
   readonly abortController = new AbortController()
   signature: ClaudeSessionReuseSignature
+  // A new Query receives the system append. A compacted Query needs a fresh
+  // copy in its next input. A late ACK for an earlier input cannot restore it.
+  private rosterState: 'new' | 'sent' | 'accepted' | 'invalidated' = 'new'
+
+  get rosterAccepted(): boolean {
+    return this.rosterState === 'accepted'
+  }
+
+  get canOmitRoster(): boolean {
+    return this.rosterState === 'new' || this.rosterAccepted
+  }
+
+  private pendingRosterInputId?: string | undefined
+
+  markRosterSent(inputId?: string): void {
+    if (this.rosterAccepted) return
+    this.rosterState = 'sent'
+    this.pendingRosterInputId = inputId
+  }
+
+  acknowledgeRoster(inputId?: string): void {
+    if (this.rosterState === 'sent' && this.pendingRosterInputId === inputId) {
+      this.rosterState = 'accepted'
+      this.pendingRosterInputId = undefined
+    }
+  }
+
+  observeCompaction(message: SDKMessage): void {
+    if (
+      message.type === 'system' &&
+      (message.subtype === 'compact_boundary' ||
+        (message.subtype === 'status' && message.status === 'compacting'))
+    ) {
+      this.rosterState = 'invalidated'
+      this.pendingRosterInputId = undefined
+    }
+  }
+
   query: ReturnType<typeof query> | undefined
   iterator: AsyncIterator<SDKMessage> | undefined
   child: ChildProcess | undefined
@@ -536,6 +574,7 @@ export function buildClaudeSessionReuseSignature(
     chromeEnabled,
     requestSessionTitle: Boolean(input.promptEnvelope.requestSessionTitle),
     configHash: computeClaudeSessionConfigHash({
+      bindingGeneration: input.bindingGeneration ?? 1,
       cwd: input.cwd,
       roleId,
       isSideChat: Boolean(input.isSideChat),

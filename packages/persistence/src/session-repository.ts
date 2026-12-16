@@ -1370,12 +1370,16 @@ export class SessionRepository {
     sessionId: string,
     rawSettings: SessionSettingsSavePayload | SessionSettings,
     expectedRevision?: number,
+    stopReadOnlyRoleIds: readonly string[] = [],
+    onBatches?: (ids: readonly string[]) => void,
   ): SessionCatalogChange {
     return saveSessionSettingsMutation(
       this.settingsHost(),
       sessionId,
       rawSettings,
       expectedRevision,
+      stopReadOnlyRoleIds,
+      onBatches,
     )
   }
 
