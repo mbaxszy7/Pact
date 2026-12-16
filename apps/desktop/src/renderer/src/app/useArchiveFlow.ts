@@ -322,6 +322,7 @@ export function useArchiveFlow({
         archiveBusyRef.current = false
       }
     } else if (inDialog) {
+      setArchivePreview(item)
       setArchiveReceipt(receipt)
       setArchiveError(message)
     }
@@ -373,6 +374,7 @@ export function useArchiveFlow({
         preview: item,
         message,
       })
+      setArchivePreview(item)
       setArchiveError(message)
       // An unknown outcome stays read-only even when no durable receipt was returned.
       setArchiveReceipt(undefined)
@@ -545,8 +547,8 @@ export function useArchiveFlow({
           ...(resolvedHostKey !== 'local' ? { targetHostKey: resolvedHostKey } : {}),
         }),
       )
-      setArchivePreview(prepared)
-      if (prepared.blockedReason)
+      if (prepared.blockedReason) {
+        setArchivePreview(prepared)
         recordArchiveResult({
           id,
           item: archiveItem(prepared),
@@ -555,8 +557,11 @@ export function useArchiveFlow({
           preview: prepared,
           message: prepared.blockedReason,
         })
-      else if (!prepared.tasks.length && !prepared.worktree)
+      } else if (prepared.tasks.length || prepared.worktree) {
+        setArchivePreview(prepared)
+      } else {
         await runArchive(id, prepared, resolvedHostKey, selectionEpoch)
+      }
     } catch (error) {
       const message =
         error instanceof Error && error.message.length <= 2048

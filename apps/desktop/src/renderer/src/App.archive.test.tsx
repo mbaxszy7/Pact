@@ -768,6 +768,7 @@ describe('App archive flow through DesktopBridge', () => {
 
   it('reads a lost success ACK before requesting its idempotent same-nonce catalog result', async () => {
     const context = fixture()
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
     context.bridge.archiveSession.mockImplementationOnce(async (_sessionId, operationId) => {
       context.operations.set(operationId!, {
         ...context.operations.get(operationId!)!,
@@ -785,8 +786,85 @@ describe('App archive flow through DesktopBridge', () => {
     expect(context.bridge.readWorkspaceArchive.mock.invocationCallOrder[0]).toBeLessThan(
       context.bridge.archiveSession.mock.invocationCallOrder[1]!,
     )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
     expandResults()
     expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
+  })
+
+  it('archives idle sessions and projects directly without opening the confirmation dialog while pending', async () => {
+    const context = fixture()
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
+    const originalArchiveSession = context.bridge.archiveSession.getMockImplementation()!
+    const pendingSession = Promise.withResolvers<void>()
+    context.bridge.archiveSession.mockImplementationOnce(async (...args) => {
+      await pendingSession.promise
+      return originalArchiveSession(...args)
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Archive Session A' }))
+    await waitFor(() => expect(context.bridge.archiveSession).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+
+    await act(async () => pendingSession.resolve())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Archive Session A' })).toBeNull(),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+    expandResults()
+    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
+    await screen.findByRole('button', { name: 'Archive Session A' })
+
+    const originalArchiveProject = context.bridge.archiveProject.getMockImplementation()!
+    const pendingProject = Promise.withResolvers<void>()
+    context.bridge.archiveProject.mockImplementationOnce(async (...args) => {
+      await pendingProject.promise
+      return originalArchiveProject(...args)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project Project 2' }))
+    await waitFor(() => expect(context.bridge.archiveProject).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+
+    await act(async () => pendingProject.resolve())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Archive Project Project 2' })).toBeNull(),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+    expandResults()
+    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of Project 2' }))
+    await screen.findByRole('button', { name: 'Archive Project Project 2' })
+    expect(showModalSpy).not.toHaveBeenCalled()
+  })
+
+  it('opens the incomplete dialog when an idle archive returns a non-archived receipt and frees busy state on close', async () => {
+    const context = fixture()
+    context.bridge.archiveSession.mockImplementationOnce(async (_sessionId, operationId) => {
+      const receipt = context.operations.get(operationId!)!
+      context.operations.set(operationId!, {
+        ...receipt,
+        state: 'not_archived',
+        message: 'Task started before archive committed.',
+      })
+      return { ok: false, error: { code: 'CONFLICT', message: 'Not archived.' } }
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Archive Session A' }))
+    await screen.findByRole('dialog', { name: 'Archive not completed' })
+    expect(within(dialog()).getByText('Task started before archive committed.')).not.toBeNull()
+    expect(within(dialog()).getByRole('button', { name: 'Review again' })).not.toBeNull()
+
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    await archiveSession('B')
+    expect(screen.queryByRole('button', { name: 'Archive Session B' })).toBeNull()
+    expandResults()
+    expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
   })
 
   it('records a blocked preflight as a failure while preserving earlier success without Stop', async () => {
