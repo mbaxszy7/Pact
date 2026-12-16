@@ -52,7 +52,7 @@ export type ClaudeSessionTransition =
   | { readonly type: 'restart_and_resume' }
 
 /**
- * Pure transition policy modeled on t3code `ProviderSessionTransitionPolicy`.
+ * Decide whether to reuse the session, switch models in place, or restart and resume.
  * Workflow, `/plan`, frozen-source, and settings-verified recovery runs always
  * execute in isolated single-use sessions (`isPersistentSessionEligible === false`).
  */
@@ -96,9 +96,9 @@ export function computeClaudeSessionConfigHash(payload: Record<string, unknown>)
 }
 
 /**
- * Pull-driven persistent async-iterable input queue modeled on Orca `createClaudeUserMessageQueue`.
- * Pulls strictly on SDK demand (preventing premature `possibly_sent` on unconsumed cancellation)
- * while keeping Claude Code's `stdin` open across turns and background wake rounds.
+ * Keep Claude Code's `stdin` open across turns and background wakes.
+ * Pull input only when the SDK requests it so cancelling an unread message
+ * cannot mark it as `possibly_sent`.
  */
 export class ClaudePromptInbox {
   private current: AsyncIterator<SDKUserMessage> | undefined

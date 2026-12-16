@@ -624,8 +624,8 @@ describe('Module 1C: Codex & AGY narrowed classification and auto-recovery', () 
     expect(isAgyMissingSessionLoadError('session unavailable locally', -32_000, agySid)).toBe(false)
   })
 
-  it('Orca thread-open: wakes immediately on thread/closed and preserves archived binding if no-rollout follows unarchive', async () => {
-    const threadId = 'thread-orca-open-1'
+  it('retries on thread/closed and preserves the archived Codex binding when unarchive finds no rollout', async () => {
+    const threadId = 'thread-open-1'
     let resumeAttempts = 0
     const harness = createFakeCodexProcess((request, send) => {
       if (request.method === 'thread/resume') {

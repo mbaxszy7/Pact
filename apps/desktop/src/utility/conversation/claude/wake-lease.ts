@@ -40,9 +40,8 @@ export function readBoundedRunId(value: unknown): {
 }
 
 /**
- * Bounded per-turn Claude background task & hook roster paired with an Orca-style
- * monotonic wake lease. Keeps one authoritative active set (`tasks` + `hooks`) and
- * fail-closes to `unconfirmed` if limits or identity bounds are exceeded.
+ * Track the turn's background tasks and hooks together under a monotonic wake lease.
+ * If the active set or its identifiers exceed their bounds, report `unconfirmed`.
  */
 export class ClaudeNativeWork {
   private readonly hooks = new Set<string>()

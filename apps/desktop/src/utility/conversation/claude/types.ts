@@ -200,8 +200,8 @@ export function isExactClaudeMissingSessionError(
 }
 
 /**
- * Snapshot-scoped background stop helper modeled on Orca `stopStructuredAgentSessionBackgroundWork`.
- * Issues every captured stop/interrupt control request upfront under one shared deadline.
+ * Issue all captured stop and interrupt requests before waiting for any
+ * acknowledgement so one slow task cannot block the others from receiving Stop.
  */
 export async function issueClaudeBackgroundStopRequests(options: {
   readonly shouldInterrupt: boolean

@@ -25,9 +25,8 @@ function extractClosedThreadId(message: object): string | undefined {
 }
 
 /**
- * Event-driven wait for a Codex `thread/closed` notification on `connection` (modeled on Orca
- * `CodexThreadClosings`), bounded by `timeoutMs` and `signal` so older app-servers that do not
- * emit `thread/closed` still fall back cleanly without stalling.
+ * Retry as soon as Codex reports `thread/closed` for this thread. The timeout
+ * lets older servers that omit the notification fall back to timed retries.
  */
 export async function waitForCodexThreadClosed(
   connection: CodexAppServerConnection,
@@ -94,7 +93,7 @@ export interface OpenCodexThreadParams {
 }
 
 /**
- * Single 4-way Codex thread-open coordinator modeled on Orca `openCodexThread`:
+ * Open a Codex thread while preserving evidence from earlier resume attempts.
  * - `is closing`: awaits `thread/closed` (bounded backoff, max 3 retries) then retries resume.
  * - `is archived`: records `evidence.archived = true`, issues a single `thread/unarchive`
  *   (tolerating concurrent unarchive races), and retries resume once.
