@@ -9,6 +9,7 @@ import {
 } from 'react'
 
 import type {
+  AppError,
   CollaborationSession,
   ConversationPatch,
   RuntimeAgentId,
@@ -69,6 +70,7 @@ export function useConversation(
   hookOptions?: {
     disableAutoInterest?: boolean | undefined
     ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
+    getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
     waitForInterest?: (() => Promise<boolean>) | undefined
     onSessionRead?: ((session: CollaborationSession) => void) | undefined
     onCatalogSessionPatch?: ((session: ConversationPatch['session']) => void) | undefined
@@ -127,6 +129,7 @@ export function useConversation(
     disableAutoInterest,
     canStashWarmWindow: hookOptions?.canStashWarmWindow,
     ensureSessionInterest: hookOptions?.ensureSessionInterest,
+    getInterestFailureCode: hookOptions?.getInterestFailureCode,
     waitForInterest: hookOptions?.waitForInterest,
   })
 
@@ -173,6 +176,7 @@ export function useConversation(
       disableAutoInterest,
       canStashWarmWindow: hookOptions?.canStashWarmWindow,
       ensureSessionInterest: hookOptions?.ensureSessionInterest,
+      getInterestFailureCode: hookOptions?.getInterestFailureCode,
       waitForInterest: hookOptions?.waitForInterest,
     })
   }, [
@@ -180,6 +184,7 @@ export function useConversation(
     disableAutoInterest,
     hookOptions?.canStashWarmWindow,
     hookOptions?.ensureSessionInterest,
+    hookOptions?.getInterestFailureCode,
     hookOptions?.onCatalogSessionPatch,
     hookOptions?.onCatalogSessionRead,
     hookOptions?.onSessionRead,
@@ -244,7 +249,9 @@ export function useConversation(
     retry: (failureCount, error) =>
       failureCount < 1 &&
       error instanceof RpcError &&
-      error.code === 'TIMEOUT' &&
+      (error.code === 'TIMEOUT' ||
+        (error.code === 'RUNTIME_UNAVAILABLE' &&
+          error.messageKey === 'conversation.error.subscribe_failed')) &&
       !projection.getSnapshot().readingPositionLost &&
       (Boolean(sessionId && projection.getSnapshot().window?.view.sessionId === sessionId) ||
         error.messageKey !== 'conversation.error.read_timeout'),

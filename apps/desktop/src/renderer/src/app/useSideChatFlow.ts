@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type {
+  AppError,
   CollaborationSession,
   CollaborationTask,
   CreateSideChatInput,
@@ -98,6 +99,7 @@ export function useSideChatFlow({
   mainConversation,
   sessionSettingsOpen,
   ensureSessionInterest,
+  getInterestFailureCode,
   sideChatsOpen,
   setSideChatsOpen,
   activeSideChatId,
@@ -123,6 +125,7 @@ export function useSideChatFlow({
   mainConversation: ConversationFlow
   sessionSettingsOpen: boolean
   ensureSessionInterest: (sessionId?: string) => Promise<boolean>
+  getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
   sideChatsOpen: boolean
   setSideChatsOpen: React.Dispatch<React.SetStateAction<boolean>>
   activeSideChatId: string | undefined
@@ -229,6 +232,7 @@ export function useSideChatFlow({
     {
       disableAutoInterest: true,
       ensureSessionInterest,
+      getInterestFailureCode,
       projectionActive: effectivePreviewActive,
       maxWarmWindows: SIDE_CHAT_WARM_WINDOWS,
       warmCacheScopeKey: mainParentSessionId,

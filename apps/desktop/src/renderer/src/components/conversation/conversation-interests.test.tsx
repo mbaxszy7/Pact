@@ -930,7 +930,95 @@ describe('Selected Session synchronization', () => {
       await failedWait
     })
     expect(await failedWait).toBe(false)
+    expect(hook.result.current.getInterestFailureCode(mainId)).toBe('TIMEOUT')
     expect(f.interest).toHaveBeenCalledTimes(3)
+  })
+
+  it('silently retries a single transient TIMEOUT or RUNTIME_UNAVAILABLE subscribe failure via getInterestFailureCode without retrying VALIDATION', async () => {
+    const f = fixture(),
+      id = randomUUID(),
+      runId = randomUUID(),
+      messageId = randomUUID()
+    const originalGet = f.get.getMockImplementation()
+    if (!originalGet) throw new Error('Reader missing')
+    f.get.mockImplementation(async (input) => {
+      if (input.scope === 'messages') {
+        return { ok: true, value: replyPage(id, runId, messageId, 'Subscribed after retry') }
+      }
+      return originalGet(input)
+    })
+
+    // 1. Single transient RUNTIME_UNAVAILABLE (e.g. remote WS blip mid-subscribe) recovers on 1 bounded retry.
+    let interestCalls = 0
+    f.interest.mockImplementation(async () => {
+      interestCalls += 1
+      if (interestCalls === 1) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host disconnected.' },
+        }
+      }
+      return { ok: true, value: { ready: true } }
+    })
+
+    const hook = renderHook(
+      ({ sessionId, resetGen }: { sessionId: string; resetGen: number }) => {
+        const activeInterest = useActiveSessionInterest([sessionId], true, resetGen)
+        return useConversation(sessionId, f.notice, true, f.notice, f.notice, {
+          disableAutoInterest: true,
+          ensureSessionInterest: activeInterest.ensureSessionInterest,
+          getInterestFailureCode: activeInterest.getInterestFailureCode,
+        })
+      },
+      { initialProps: { sessionId: id, resetGen: 0 }, wrapper: f.wrapper },
+    )
+
+    await waitFor(
+      () =>
+        expect(hook.result.current.snapshot?.messages[0]?.content).toBe('Subscribed after retry'),
+      { timeout: 5_000 },
+    )
+    expect(interestCalls).toBe(2)
+    expect(hook.result.current.history.readError).toBeUndefined()
+
+    // 2. Non-retryable VALIDATION failure must NOT retry and must surface subscribe_failed immediately.
+    const validationSessionId = randomUUID()
+    let validationCalls = 0
+    f.interest.mockImplementation(async () => {
+      validationCalls += 1
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Too many active Conversation sessions.' },
+      }
+    })
+    hook.rerender({ sessionId: validationSessionId, resetGen: 1 })
+    await waitFor(() =>
+      expect(hook.result.current.history.readError).toBe(
+        'Could not subscribe to session updates. Try again.',
+      ),
+    )
+    expect(validationCalls).toBe(1)
+
+    // 3. Persistent TIMEOUT retries once (2 total attempts) and then honestly surfaces subscribe_failed.
+    const persistentTimeoutId = randomUUID()
+    let timeoutCalls = 0
+    f.interest.mockImplementation(async () => {
+      timeoutCalls += 1
+      return {
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Session interest update timed out.' },
+      }
+    })
+    hook.rerender({ sessionId: persistentTimeoutId, resetGen: 2 })
+    await waitFor(
+      () => {
+        expect(timeoutCalls).toBe(2)
+        expect(hook.result.current.history.readError).toBe(
+          'Could not subscribe to session updates. Try again.',
+        )
+      },
+      { timeout: 5_000 },
+    )
   })
 
   it('binds @Main operationId & sourceDocument across retries, preserves newer revisions, clears new B after prep failure, and guards unmount', async () => {

@@ -25,17 +25,21 @@ import type {
   SessionPage,
   SessionPageCursor,
   SessionPageScope,
+  SessionSettingsEditorState,
+  SessionSettingsInput,
 } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import {
   isConfirmedHardRuntimeFailure,
   projectCatalogStateSchema,
+  projectSessionDefaultsEditorStateSchema,
   REMOTE_HOST_MAX_UPLOAD_IMAGES,
   runtimePreparationSchema,
   sessionCatalogPageSchema,
   sessionGroupPageSchema,
   sessionPageSchema,
+  sessionSettingsEditorStateSchema,
 } from '@pact/contracts'
 import {
   IMAGE_IO_BYTES,
@@ -383,6 +387,13 @@ export class ActiveHostRouter {
     return this.activeTransport !== undefined
   }
 
+  getRemoteInterestSyncEpoch(): string | undefined {
+    if (this.activeHostId === null || this.activeTransport?.getState() !== 'connected') {
+      return undefined
+    }
+    return `${this.activeHostId}:${this.workspaceActivationEpoch}:${this.transportConnectionEpoch}`
+  }
+
   subscribeRemoteHostCatalog(listener: (event: RemoteHostCatalogEvent) => void): () => void {
     this.remoteHostCatalogListeners.add(listener)
     return () => {
@@ -463,9 +474,6 @@ export class ActiveHostRouter {
       return false
     }
     this.pushRemoteContext(target, transport.getState(), transport.getLatencyMs())
-    if (transport.getState() === 'connected') {
-      this.onInterestsResyncNeeded?.()
-    }
     return true
   }
 
@@ -1075,6 +1083,76 @@ export class ActiveHostRouter {
     return result
   }
 
+  private async readRemoteSessionSettings(
+    input: SessionSettingsInput,
+  ): Promise<RpcResult<SessionSettingsEditorState>> {
+    const hostId = this.activeHostId
+    const workspaceEpoch = this.workspaceActivationEpoch
+    const transport = this.activeTransport
+    const connEpoch = this.transportConnectionEpoch
+    if (!hostId || !transport) {
+      return unavailable('Remote host is not connected.')
+    }
+    const res = await transport.call('session-settings.get.request', { input })
+    if (!res.ok) return res
+    if (
+      this.disposed ||
+      this.activeHostId !== hostId ||
+      this.workspaceActivationEpoch !== workspaceEpoch
+    ) {
+      return superseded()
+    }
+    const parsedEditor = sessionSettingsEditorStateSchema.safeParse(res.value)
+    if (!parsedEditor.success) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Remote host returned an invalid response for session-settings.get.request.',
+        },
+      }
+    }
+    const editor = parsedEditor.data
+    const sameLiveConnection = (): boolean =>
+      !this.disposed &&
+      this.activeHostId === hostId &&
+      this.workspaceActivationEpoch === workspaceEpoch &&
+      this.activeTransport === transport &&
+      this.transportConnectionEpoch === connEpoch &&
+      transport.getState() === 'connected'
+
+    if (
+      !editor.session.parentSessionId &&
+      editor.effectiveDefaultPermissionMode === undefined &&
+      editor.session.settings.lead.permissionMode === 'full' &&
+      sameLiveConnection()
+    ) {
+      const defaultsRes = await transport.call('project-session-defaults.get.request', {
+        input: {
+          projectId: editor.session.projectId,
+          requestedAgents: [editor.session.settings.lead.agentId],
+        },
+      })
+      if (
+        this.disposed ||
+        this.activeHostId !== hostId ||
+        this.workspaceActivationEpoch !== workspaceEpoch
+      ) {
+        return superseded()
+      }
+      if (sameLiveConnection() && defaultsRes.ok) {
+        const parsedDefaults = projectSessionDefaultsEditorStateSchema.safeParse(defaultsRes.value)
+        const fallbackMode = parsedDefaults.success
+          ? parsedDefaults.data.effective?.settings.permissionMode
+          : undefined
+        if (fallbackMode !== undefined) {
+          return { ok: true, value: { ...editor, effectiveDefaultPermissionMode: fallbackMode } }
+        }
+      }
+    }
+    return { ok: true, value: editor }
+  }
+
   /**
    * Creates a narrow routed `UtilityProcessClient` proxy for workspace IPC handlers
    * (conversation, search, provider-usage, workspace diffs/files/sessions).
@@ -1209,6 +1287,10 @@ export class ActiveHostRouter {
             }
             return result
           }
+        }
+
+        if (key === 'getSessionSettings' && this.activeHostId !== null) {
+          return (input: SessionSettingsInput) => this.readRemoteSessionSettings(input)
         }
 
         // Local sidebar catalog queries ALWAYS run against local Utility unless an explicit
@@ -1476,6 +1558,7 @@ export class ActiveHostRouter {
       relayUrl,
       relayToken,
       clientIdentity,
+      recordDiagnostic: this.recordDiagnostic,
       onStateChange: (state, latencyMs) => {
         if (this.activeTransport !== transport) return
         if (state !== 'connected') {

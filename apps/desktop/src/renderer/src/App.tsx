@@ -127,8 +127,16 @@ function App(): React.JSX.Element {
   const ensureSessionInterestRef = useRef<(sessionId?: string) => Promise<boolean>>(
     async () => true,
   )
+  const getInterestFailureCodeRef = useRef<(sessionId?: string) => AppError['code'] | undefined>(
+    () => undefined,
+  )
   const ensureSessionInterest = useCallback(
     (sessionId?: string): Promise<boolean> => ensureSessionInterestRef.current(sessionId),
+    [],
+  )
+  const getInterestFailureCode = useCallback(
+    (sessionId?: string): AppError['code'] | undefined =>
+      getInterestFailureCodeRef.current(sessionId),
     [],
   )
   const waitForInterest = useCallback(
@@ -328,6 +336,7 @@ function App(): React.JSX.Element {
     {
       disableAutoInterest: true,
       ensureSessionInterest,
+      getInterestFailureCode,
       maxWarmWindows: MAIN_SESSION_WARM_WINDOWS,
       warmCacheScopeKey: remoteControl.activeHostKey,
       skipWarmRestore: skipMainWarmRestore,
@@ -353,6 +362,7 @@ function App(): React.JSX.Element {
     mainConversation: conversation,
     sessionSettingsOpen: sessionSettings.sessionSettingsOpen,
     ensureSessionInterest,
+    getInterestFailureCode,
     sideChatsOpen,
     setSideChatsOpen,
     activeSideChatId,
@@ -413,7 +423,8 @@ function App(): React.JSX.Element {
   )
   useLayoutEffect(() => {
     ensureSessionInterestRef.current = mainInterest.ensureSessionInterest
-  }, [mainInterest.ensureSessionInterest])
+    getInterestFailureCodeRef.current = mainInterest.getInterestFailureCode
+  }, [mainInterest.ensureSessionInterest, mainInterest.getInterestFailureCode])
 
   const refreshAfterUtilityRecovery = useEffectEvent(() => {
     void runtime.refetchRuntimePreparation()

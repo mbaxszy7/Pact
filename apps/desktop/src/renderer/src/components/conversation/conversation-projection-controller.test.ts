@@ -2578,4 +2578,621 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     expect(controller.getSnapshot().removedMessageSequences.get(sourceId)).toBe(5)
     controller.dispose()
   })
+
+  it('recovers gap-recovery on Attempt 1 when returned page observation supersedes a concurrent same-incarnation streaming append, while still rejecting stale pages and incarnation mismatches', async () => {
+    const sessionId = crypto.randomUUID()
+    const incarnation = crypto.randomUUID()
+    const assistantMsgId = crypto.randomUUID()
+    const h = createHarness()
+    let messageReads = 0
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 1 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      messageReads += 1
+      if (messageReads === 1) {
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 49, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: assistantMsgId,
+                  sessionId,
+                  role: 'assistant',
+                  content: 'Hello',
+                  contentRevision: 10,
+                  state: 'streaming',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      if (messageReads === 2) {
+        // While Attempt 1 is in flight across WAN RTT, a normal streaming append hits bodyResync
+        // and bumps resyncGeneration at seq 51; the remote page returns authoritative state at seq 52.
+        h.emit({
+          version: 'conversation-patch-v1',
+          sessionId,
+          observation: { incarnation, sequence: 51 },
+          session: createSession(sessionId),
+          messages: [
+            {
+              mode: 'append',
+              previousRevision: 10,
+              text: ' world',
+              message: {
+                id: assistantMsgId,
+                sessionId,
+                role: 'assistant',
+                contentRevision: 11,
+                state: 'streaming',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasComments: false,
+            },
+          ],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        })
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 52, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: assistantMsgId,
+                  sessionId,
+                  role: 'assistant',
+                  content: 'Hello world!',
+                  contentRevision: 12,
+                  state: 'streaming',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      // Adversarial check: an incarnation-mismatch patch arriving mid-flight MUST prevent resyncCovered.
+      h.emit({
+        version: 'conversation-patch-v1',
+        sessionId,
+        observation: { incarnation: crypto.randomUUID(), sequence: 1 },
+        session: createSession(sessionId),
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      })
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 60, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: assistantMsgId,
+                sessionId,
+                role: 'assistant',
+                content: 'Hello world! Still old incarnation',
+                contentRevision: 13,
+                state: 'complete',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasComments: false,
+            },
+          ],
+        }),
+      }
+    })
+
+    const markReadCalls: Array<{ sessionId: string; sequence: number | undefined }> = []
+    const controller = new ConversationProjectionController({
+      sessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: {
+        ...h.transport,
+        markSessionRead: async (input) => {
+          markReadCalls.push({ sessionId: input.sessionId, sequence: input.throughSequence })
+          return (
+            h.transport.markSessionRead?.(input) ?? {
+              ok: false,
+              error: { code: 'INTERNAL', message: 'ignored' },
+            }
+          )
+        },
+      },
+    })
+    controller.startListening()
+    await controller.loadInitial()
+    expect(messageReads).toBe(1)
+
+    // 1. Trigger resync at seq 50 -> marks active streaming message bodyResync=true.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 50 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(true)
+
+    // 2. Attempt 1 returns page at seq 52 (>= concurrent seq 51) -> recovers in 1 read without error!
+    await controller.recoverLatest()
+    expect(messageReads).toBe(2)
+    expect(controller.getSnapshot().pageError).toBeUndefined()
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(false)
+    expect(controller.getSnapshot().window?.view.messages[0]?.content).toBe('Hello world!')
+
+    // 3. Degraded resync at seq 53 + metadata patch advancing resident to seq 54 + late page at seq 53
+    // MUST NOT falsely recover (mergeMessagePage keeps existing 'streaming' state when resident.seq > page.seq)
+    // and MUST NOT markSelectedRead early; next attempt returning page at seq 54 recovers cleanly.
+    markReadCalls.length = 0
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 53 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    let degradedAttempt = 0
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 54 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      degradedAttempt += 1
+      if (degradedAttempt === 1) {
+        // Metadata-only patch pushes resident observation to 54 before late page at 53 arrives.
+        h.emit({
+          version: 'conversation-patch-v1',
+          sessionId,
+          observation: { incarnation, sequence: 54 },
+          session: createSession(sessionId),
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        })
+        return {
+          ok: true,
+          value: createMessagePage(sessionId, incarnation, 53, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: assistantMsgId,
+                  sessionId,
+                  role: 'assistant',
+                  content: 'Hello world! Final',
+                  contentRevision: 13,
+                  state: 'complete',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 54, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: assistantMsgId,
+                sessionId,
+                role: 'assistant',
+                content: 'Hello world! Final',
+                contentRevision: 13,
+                state: 'complete',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasComments: false,
+            },
+          ],
+        }),
+      }
+    })
+    await controller.recoverLatest()
+    expect(degradedAttempt).toBe(2)
+    expect(controller.getSnapshot().gapRecoveryPending).toBe(false)
+    expect(controller.getSnapshot().pageError).toBeUndefined()
+    expect(controller.getSnapshot().window?.view.messages[0]?.state).toBe('complete')
+    expect(markReadCalls).toHaveLength(1)
+
+    // 4. Incarnation mismatch mid-flight must NOT falsely recover even though old-incarnation seq 60 >= 55.
+    let mismatchReads = 0
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId,
+            observation: { incarnation, sequence: 60 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      mismatchReads += 1
+      h.emit({
+        version: 'conversation-patch-v1',
+        sessionId,
+        observation: { incarnation: crypto.randomUUID(), sequence: 1 },
+        session: createSession(sessionId),
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      })
+      return {
+        ok: true,
+        value: createMessagePage(sessionId, incarnation, 60, {
+          messages: [
+            {
+              kind: 'complete',
+              message: {
+                id: assistantMsgId,
+                sessionId,
+                role: 'assistant',
+                content: 'Hello world! Still old incarnation',
+                contentRevision: 14,
+                state: 'complete',
+                sequence: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              },
+              hasComments: false,
+            },
+          ],
+        }),
+      }
+    })
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 55 },
+      session: createSession(sessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    await controller.recoverLatest()
+    expect(mismatchReads).toBe(3)
+    expect(controller.getSnapshot().pageError).toBe('Conversation is changing. Try again.')
+
+    // 5. Reconnect initial-page refresh (loadInitial / applyInitialPage) returning a stale page
+    // at seq 53 behind a resident advanced to seq 54 after a degraded resync MUST NOT clear
+    // gapRecoveryPending or advance markSelectedRead until a covering page arrives.
+    const reconnectSessionId = crypto.randomUUID()
+    const reconnectInc = crypto.randomUUID()
+    const reconnectMsgId = crypto.randomUUID()
+    const reconnectMarkRead: Array<{ sessionId: string; sequence: number }> = []
+    const rh = createHarness()
+    let reconnectReadPhase: 'initial' | 'stale53' | 'covering54' = 'initial'
+    rh.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: reconnectSessionId,
+            observation: { incarnation: reconnectInc, sequence: 54 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (reconnectReadPhase === 'initial') {
+        return {
+          ok: true,
+          value: createMessagePage(reconnectSessionId, reconnectInc, 50, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: reconnectMsgId,
+                  sessionId: reconnectSessionId,
+                  role: 'assistant',
+                  content: 'Streaming',
+                  contentRevision: 1,
+                  state: 'streaming',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasComments: false,
+              },
+            ],
+          }),
+        }
+      }
+      if (reconnectReadPhase === 'stale53') {
+        // Metadata-only patch advances resident to 54 while stale reconnect page at 53 is in flight.
+        rh.emit({
+          version: 'conversation-patch-v1',
+          sessionId: reconnectSessionId,
+          observation: { incarnation: reconnectInc, sequence: 54 },
+          session: createSession(reconnectSessionId),
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        })
+        return {
+          ok: true,
+          value: {
+            ...createMessagePage(reconnectSessionId, reconnectInc, 53, {
+              messages: [
+                {
+                  kind: 'complete',
+                  message: {
+                    id: reconnectMsgId,
+                    sessionId: reconnectSessionId,
+                    role: 'assistant',
+                    content: 'Final text',
+                    contentRevision: 2,
+                    state: 'complete',
+                    sequence: 1,
+                    createdAt: timestamp,
+                    updatedAt: timestamp,
+                  },
+                  hasComments: false,
+                },
+              ],
+            }),
+            header: {
+              session: createSession(reconnectSessionId),
+              commentsRevision: 0,
+              latestCompleteAssistantSequence: 1,
+            },
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          ...createMessagePage(reconnectSessionId, reconnectInc, 54, {
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: reconnectMsgId,
+                  sessionId: reconnectSessionId,
+                  role: 'assistant',
+                  content: 'Final text',
+                  contentRevision: 2,
+                  state: 'complete',
+                  sequence: 1,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                },
+                hasComments: false,
+              },
+            ],
+          }),
+          header: {
+            session: createSession(reconnectSessionId),
+            commentsRevision: 0,
+            latestCompleteAssistantSequence: 1,
+          },
+        },
+      }
+    })
+    const reconnectController = new ConversationProjectionController({
+      sessionId: reconnectSessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: rh.onNotice,
+      onErrorNotice: rh.onErrorNotice,
+      transport: {
+        ...rh.transport,
+        markSessionRead: async (input) => {
+          reconnectMarkRead.push({ sessionId: input.sessionId, sequence: input.throughSequence })
+          return { ok: false, error: { code: 'INTERNAL', message: 'ignored' } }
+        },
+      },
+    })
+    reconnectController.startListening()
+    await reconnectController.loadInitial()
+    expect(reconnectMarkRead).toHaveLength(0)
+
+    rh.emit({
+      version: 'conversation-patch-v1',
+      sessionId: reconnectSessionId,
+      observation: { incarnation: reconnectInc, sequence: 53 },
+      session: createSession(reconnectSessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    expect(reconnectController.getSnapshot().gapRecoveryPending).toBe(true)
+
+    reconnectReadPhase = 'stale53'
+    await reconnectController.loadInitial()
+    expect(reconnectController.getSnapshot().gapRecoveryPending).toBe(true)
+    expect(reconnectController.getSnapshot().warmUnverified).toBe(true)
+    expect(reconnectController.getSnapshot().window?.view.messages[0]?.state).toBe('streaming')
+    expect(reconnectMarkRead).toHaveLength(0)
+
+    reconnectReadPhase = 'covering54'
+    await reconnectController.recoverLatest()
+    expect(reconnectController.getSnapshot().gapRecoveryPending).toBe(false)
+    expect(reconnectController.getSnapshot().window?.view.messages[0]?.state).toBe('complete')
+    expect(reconnectMarkRead).toEqual([{ sessionId: reconnectSessionId, sequence: 1 }])
+
+    // 6. Concurrent stale initial refresh during an active automatic gap recovery MUST NOT reset
+    // the 3-attempt recovery budget or emit an extra historyResyncToken, while explicit retry still recovers.
+    const budgetSessionId = crypto.randomUUID()
+    const budgetInc = crypto.randomUUID()
+    const budgetMsgId = crypto.randomUUID()
+    const bh = createHarness()
+    const attempt1Gate = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let budgetReads = 0
+    let budgetMode: 'initial' | 'stale_loop' | 'explicit_recover' = 'initial'
+    const makeBudgetPage = (seq: number, state: 'streaming' | 'complete') =>
+      createMessagePage(budgetSessionId, budgetInc, seq, {
+        messages: [
+          {
+            kind: 'complete',
+            message: {
+              id: budgetMsgId,
+              sessionId: budgetSessionId,
+              role: 'assistant',
+              content: state === 'complete' ? 'Recovered explicitly' : 'Streaming',
+              contentRevision: state === 'complete' ? 3 : 1,
+              state,
+              sequence: 1,
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            },
+            hasComments: false,
+          },
+        ],
+      })
+    bh.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: budgetSessionId,
+            observation: { incarnation: budgetInc, sequence: 54 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (budgetMode === 'initial') return { ok: true, value: makeBudgetPage(50, 'streaming') }
+      if (budgetMode === 'stale_loop') {
+        budgetReads += 1
+        if (budgetReads === 1) return attempt1Gate.promise
+        return { ok: true, value: makeBudgetPage(53, 'complete') }
+      }
+      return { ok: true, value: makeBudgetPage(54, 'complete') }
+    })
+    const budgetController = new ConversationProjectionController({
+      sessionId: budgetSessionId,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: bh.onNotice,
+      onErrorNotice: bh.onErrorNotice,
+      transport: bh.transport,
+    })
+    budgetController.startListening()
+    await budgetController.loadInitial()
+
+    bh.emit({
+      version: 'conversation-patch-v1',
+      sessionId: budgetSessionId,
+      observation: { incarnation: budgetInc, sequence: 53 },
+      session: createSession(budgetSessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      resync: { messages: true, drafts: false, activityRunIds: [] },
+    })
+    bh.emit({
+      version: 'conversation-patch-v1',
+      sessionId: budgetSessionId,
+      observation: { incarnation: budgetInc, sequence: 54 },
+      session: createSession(budgetSessionId),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    const tokenBeforeRecovery = budgetController.getSnapshot().historyResyncToken
+    budgetMode = 'stale_loop'
+    const activeRecovery = budgetController.recoverLatest()
+    // Deliver a concurrent stale initial-refresh page while recoverLatest is in flight.
+    budgetController.applyInitialPage(makeBudgetPage(53, 'complete'), Date.now())
+    expect(budgetController.getSnapshot().historyResyncToken).toBe(tokenBeforeRecovery)
+    attempt1Gate.resolve({ ok: true, value: makeBudgetPage(53, 'complete') })
+    await activeRecovery
+    expect(budgetReads).toBe(3)
+    expect(budgetController.getSnapshot().historyResyncToken).toBe(tokenBeforeRecovery)
+    expect(budgetController.getSnapshot().pageError).toBe('Conversation is changing. Try again.')
+
+    // Even another stale refresh after exhaustion must NOT schedule a 4th automatic token.
+    budgetController.applyInitialPage(makeBudgetPage(53, 'complete'), Date.now())
+    expect(budgetController.getSnapshot().historyResyncToken).toBe(tokenBeforeRecovery)
+
+    // Explicit user retry still resets exhaustion and recovers on covering page.
+    budgetMode = 'explicit_recover'
+    await budgetController.recoverLatest()
+    expect(budgetController.getSnapshot().gapRecoveryPending).toBe(false)
+    expect(budgetController.getSnapshot().pageError).toBeUndefined()
+    expect(budgetController.getSnapshot().window?.view.messages[0]?.state).toBe('complete')
+
+    budgetController.dispose()
+    reconnectController.dispose()
+    controller.dispose()
+  })
 })

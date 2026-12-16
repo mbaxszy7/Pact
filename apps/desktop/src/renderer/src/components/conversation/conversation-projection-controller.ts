@@ -173,6 +173,8 @@ export class ConversationProjectionController {
   private requestGeneration = 0
   private navigationGeneration = 0
   private resyncGeneration = 0
+  private latestResyncObservation: ObservationFloor | undefined
+  private resyncHasIncarnationMismatch = false
   private interestGeneration = 0
   private bodyRequestGeneration = 0
   private activeBodyReads = 0
@@ -240,6 +242,7 @@ export class ConversationProjectionController {
       canStashWarmWindow: options.canStashWarmWindow,
       disableAutoInterest: options.disableAutoInterest,
       ensureSessionInterest: options.ensureSessionInterest,
+      getInterestFailureCode: options.getInterestFailureCode,
       waitForInterest: options.waitForInterest,
     }
     this.snapshot = this.buildSnapshot()
@@ -412,6 +415,8 @@ export class ConversationProjectionController {
     this.windowCachedAt = restoredWarm?.cachedAt
     this.warmGapFloor = undefined
     this.warmGapResyncGeneration = undefined
+    this.latestResyncObservation = undefined
+    this.resyncHasIncarnationMismatch = false
     this.warmDestructiveSequence = undefined
     this.skippedNewerPatch = undefined
     this.removedMessageSequences = EMPTY_REMOVED_MESSAGES
@@ -523,9 +528,17 @@ export class ConversationProjectionController {
       }
     }, INITIAL_SYNC_TIMEOUT_MS)
     this.initialPatches = initialBuffer
-    this.readPending = !(this.window && this.window.view.sessionId === targetSessionId)
-    this.gapRecoveryExhausted = false
-    this.gapRecoveryBudget = undefined
+    const hasSameSessionResident = Boolean(
+      this.window && this.window.view.sessionId === targetSessionId,
+    )
+    this.readPending = !hasSameSessionResident
+    if (
+      !this.gapRecoveryActive &&
+      !(hasSameSessionResident && this.gapRecoveryPending && this.gapRecoveryExhausted)
+    ) {
+      this.gapRecoveryExhausted = false
+      this.gapRecoveryBudget = undefined
+    }
     this.emit()
 
     let expired = false
@@ -579,7 +592,7 @@ export class ConversationProjectionController {
       } else if (this.callbacks.ensureSessionInterest) {
         if (!(await this.callbacks.ensureSessionInterest(targetSessionId ?? ''))) {
           throw new RpcError({
-            code: 'INTERNAL',
+            code: this.callbacks.getInterestFailureCode?.(targetSessionId) ?? 'INTERNAL',
             message: 'Could not subscribe to active sessions.',
             messageKey: 'conversation.error.subscribe_failed',
           })
@@ -587,7 +600,7 @@ export class ConversationProjectionController {
       } else if (this.callbacks.waitForInterest) {
         if (!(await this.callbacks.waitForInterest())) {
           throw new RpcError({
-            code: 'INTERNAL',
+            code: this.callbacks.getInterestFailureCode?.(targetSessionId) ?? 'INTERNAL',
             message: 'Could not subscribe to active sessions.',
             messageKey: 'conversation.error.subscribe_failed',
           })
@@ -725,24 +738,22 @@ export class ConversationProjectionController {
         this.clearInitialPatches()
         this.readPending = false
         this.windowRestoredFromWarm = false
-        this.gapRecoveryExhausted = false
-        this.gapRecoveryBudget = undefined
-        this.historyResyncToken += 1
-        this.gapRecoveryPending = true
-        this.emit()
+        this.scheduleGapRecovery()
         return
       }
-      const next =
-        current && current.view.sessionId === this.sessionId
-          ? mergeMessagePage(
-              current,
-              page,
-              this.readingMessageId &&
-                current.view.observation.incarnation === page.observation.incarnation
-                ? 'older'
-                : 'around',
-            )
-          : windowFromPage(page)
+      const preMergeResident =
+        current && current.view.sessionId === this.sessionId ? current : undefined
+      const hadGapRecoveryPendingBeforeMerge = this.gapRecoveryPending
+      const next = preMergeResident
+        ? mergeMessagePage(
+            preMergeResident,
+            page,
+            this.readingMessageId &&
+              preMergeResident.view.observation.incarnation === page.observation.incarnation
+              ? 'older'
+              : 'around',
+          )
+        : windowFromPage(page)
       if (!next) return
       if (current && current.view.observation.incarnation !== next.view.observation.incarnation) {
         this.resetForIncarnationChange()
@@ -759,6 +770,17 @@ export class ConversationProjectionController {
         hadWarmGap &&
         !warmGapStillUnresolved &&
         this.warmGapResyncGeneration === this.resyncGeneration
+      const initialRecovery = this.evaluatePageRecovery(
+        preMergeResident,
+        page,
+        next,
+        pending ? pending.resyncGeneration : this.resyncGeneration,
+        warmGapStillUnresolved,
+        {
+          allowWarmGapCovered: warmGapCovered,
+          hadGapRecoveryPending: hadGapRecoveryPendingBeforeMerge,
+        },
+      )
       this.warmGapFloor = warmGapStillUnresolved ? this.warmGapFloor : undefined
       if (!warmGapStillUnresolved) this.warmGapResyncGeneration = undefined
       this.warmDestructiveSequence = clearReachedFloor(
@@ -771,7 +793,9 @@ export class ConversationProjectionController {
       this.readPending = false
       this.windowRestoredFromWarm = false
       this.warmWindowVerified =
-        !warmGapStillUnresolved && !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
+        !warmGapStillUnresolved &&
+        initialRecovery.pageCoversRecovery &&
+        !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
       if (this.warmWindowVerified) this.hiddenStaleSessionId = undefined
       this.windowCachedAt = this.now()
       this.failedCommentBatchKey = undefined
@@ -787,57 +811,64 @@ export class ConversationProjectionController {
         // Replay buffered patches into the window only; external receipts and catalog notifications
         // were already dispatched once when each patch arrived.
         for (const patch of queuedPatches) this.applyPatchToProjection(patch)
+        const postReplayRecovery = this.evaluatePageRecovery(
+          preMergeResident,
+          page,
+          this.window ?? next,
+          pending.resyncGeneration,
+          warmGapStillUnresolved,
+          {
+            allowWarmGapCovered: warmGapCovered,
+            hadGapRecoveryPending: hadGapRecoveryPendingBeforeMerge || this.gapRecoveryPending,
+          },
+        )
         if (overflowed || warmGapStillUnresolved) {
           this.warmWindowVerified = false
-          this.gapRecoveryExhausted = false
-          this.gapRecoveryBudget = undefined
-          this.historyResyncToken += 1
-          this.gapRecoveryPending = true
-          this.emit()
-        } else if (
-          (pending.resyncGeneration === this.resyncGeneration || warmGapCovered) &&
-          !Object.values(this.window?.messageMeta ?? {}).some((meta) => meta.bodyResync)
-        ) {
+          this.scheduleGapRecovery()
+        } else if (postReplayRecovery.recovered) {
           this.warmWindowVerified = true
           this.hiddenStaleSessionId = undefined
           if (this.gapRecoveryPending || this.gapRecoveryExhausted) {
             this.gapRecoveryPending = false
             this.gapRecoveryExhausted = false
             this.gapRecoveryBudget = undefined
+            this.latestResyncObservation = undefined
+            this.resyncHasIncarnationMismatch = false
             this.emit()
           }
         } else {
           // A hidden gap may already have consumed the View token. Reuse its
           // recovery owner only when the resumed page has not repaired the gap.
           this.warmWindowVerified = false
-          this.gapRecoveryExhausted = false
-          this.gapRecoveryBudget = undefined
-          this.historyResyncToken += 1
-          this.gapRecoveryPending = true
-          this.emit()
+          this.scheduleGapRecovery()
         }
+      } else if (!initialRecovery.pageCoversRecovery) {
+        this.warmWindowVerified = false
+        this.scheduleGapRecovery()
       }
-      const readThroughSequence = this.latestObservedCompleteAssistantSequence(
-        this.window?.view.sessionId === this.sessionId ? this.window : undefined,
-        page.header.latestCompleteAssistantSequence,
-      )
-      if (
-        this.window?.view.sessionId === page.sessionId &&
-        this.confirmedRead?.sessionId === page.sessionId &&
-        !this.confirmedRead.hasUnread &&
-        readThroughSequence !== undefined &&
-        this.confirmedRead.sequence >= readThroughSequence &&
-        this.window.view.session.hasUnread
-      ) {
-        this.commitWindow({
-          ...this.window,
-          view: {
-            ...this.window.view,
-            session: { ...this.window.view.session, hasUnread: false },
-          },
-        })
+      if (initialRecovery.pageCoversRecovery) {
+        const readThroughSequence = this.latestObservedCompleteAssistantSequence(
+          this.window?.view.sessionId === this.sessionId ? this.window : undefined,
+          page.header.latestCompleteAssistantSequence,
+        )
+        if (
+          this.window?.view.sessionId === page.sessionId &&
+          this.confirmedRead?.sessionId === page.sessionId &&
+          !this.confirmedRead.hasUnread &&
+          readThroughSequence !== undefined &&
+          this.confirmedRead.sequence >= readThroughSequence &&
+          this.window.view.session.hasUnread
+        ) {
+          this.commitWindow({
+            ...this.window,
+            view: {
+              ...this.window.view,
+              session: { ...this.window.view.session, hasUnread: false },
+            },
+          })
+        }
+        void this.markSelectedRead(page.sessionId, readThroughSequence)
       }
-      void this.markSelectedRead(page.sessionId, readThroughSequence)
     }
     this.restoreInitialActivitiesIfVisible(page, dataUpdatedAt)
   }
@@ -1016,6 +1047,17 @@ export class ConversationProjectionController {
     }
     if (merged.resyncMessages) {
       this.resyncGeneration += 1
+      if (merged.applied) {
+        if (!this.resyncHasIncarnationMismatch) {
+          this.latestResyncObservation = advanceObservationFloor(
+            this.latestResyncObservation,
+            patch.observation,
+          )
+        }
+      } else {
+        this.resyncHasIncarnationMismatch = true
+        this.latestResyncObservation = undefined
+      }
       this.activityRequestId += 1
       this.pendingActivityLoads = []
       this.loadingActivityKey = undefined
@@ -1025,13 +1067,7 @@ export class ConversationProjectionController {
         this.warmGapFloor = advanceObservationFloor(this.warmGapFloor, patch.observation)
         this.warmGapResyncGeneration = this.resyncGeneration
       }
-      // Only signal the viewport consumer to start a new gap recovery when one is neither
-      // actively running nor already exhausted (preventing automatic budget resets past 3 attempts).
-      if (!this.gapRecoveryActive && !this.gapRecoveryExhausted) {
-        this.historyResyncToken += 1
-      }
-      this.gapRecoveryPending = true
-      this.emit()
+      this.scheduleGapRecovery()
     }
     for (const target of merged.resyncActivitySegments) {
       const key = activitySegmentKey(target.runId, target.segmentOrdinal)
@@ -1582,13 +1618,18 @@ export class ConversationProjectionController {
             ? page.observation.sequence < this.warmGapFloor.sequence
             : page.observation.incarnation === resident.view.observation.incarnation),
         )
-        const recovered =
-          resyncGeneration === this.resyncGeneration &&
-          !warmGapStillUnresolved &&
-          !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
+        const { recovered } = this.evaluatePageRecovery(
+          resident,
+          page,
+          next,
+          resyncGeneration,
+          warmGapStillUnresolved,
+        )
         if (effectiveDirection === 'around' && recovered) {
           this.warmGapFloor = undefined
           this.warmGapResyncGeneration = undefined
+          this.latestResyncObservation = undefined
+          this.resyncHasIncarnationMismatch = false
           this.warmWindowVerified = true
           this.hiddenStaleSessionId = undefined
           this.windowCachedAt = this.now()
@@ -1976,6 +2017,8 @@ export class ConversationProjectionController {
     this.gapRecoveryActive = false
     this.gapRecoveryExhausted = false
     this.gapRecoveryBudget = undefined
+    this.latestResyncObservation = undefined
+    this.resyncHasIncarnationMismatch = false
     this.pendingAroundMessage = undefined
     this.activityInFlight = undefined
     this.pendingActivityLoads = []
@@ -2056,6 +2099,8 @@ export class ConversationProjectionController {
 
   private resetForIncarnationChange(): void {
     this.skippedNewerPatch = undefined
+    this.latestResyncObservation = undefined
+    this.resyncHasIncarnationMismatch = false
     this.removedMessageSequences = EMPTY_REMOVED_MESSAGES
     this.removedMessagesVersion += 1
     this.activityRequestId += 1
@@ -2069,6 +2114,54 @@ export class ConversationProjectionController {
     this.cancelActiveCommentBatch()
     this.failedCommentBatchKey = undefined
     this.confirmedRead = undefined
+  }
+
+  private scheduleGapRecovery(): void {
+    // Only signal the viewport consumer to start a new gap recovery when one is neither
+    // actively running nor already exhausted (preventing automatic budget resets past 3 attempts).
+    if (!this.gapRecoveryActive && !this.gapRecoveryExhausted) {
+      this.historyResyncToken += 1
+    }
+    this.gapRecoveryPending = true
+    this.emit()
+  }
+
+  private evaluatePageRecovery(
+    preMergeResident: ConversationWindow | undefined,
+    page: Extract<ConversationPage, { scope: 'messages' }>,
+    merged: ConversationWindow,
+    startedResyncGeneration: number,
+    warmGapStillUnresolved: boolean,
+    options?: {
+      readonly allowWarmGapCovered?: boolean | undefined
+      readonly hadGapRecoveryPending?: boolean | undefined
+    },
+  ): { readonly recovered: boolean; readonly pageCoversRecovery: boolean } {
+    const pageCoversResident =
+      !preMergeResident ||
+      preMergeResident.view.observation.incarnation !== page.observation.incarnation ||
+      page.observation.sequence >= preMergeResident.view.observation.sequence
+    const hadBodyResync = preMergeResident
+      ? Object.values(preMergeResident.messageMeta).some((meta) => meta.bodyResync)
+      : false
+    const neededRecovery =
+      hadBodyResync || (options?.hadGapRecoveryPending ?? this.gapRecoveryPending)
+    const pageCoversRecovery = !neededRecovery || pageCoversResident
+    const resyncCovered = Boolean(
+      !this.resyncHasIncarnationMismatch &&
+      this.latestResyncObservation &&
+      page.observation.incarnation === this.latestResyncObservation.incarnation &&
+      page.observation.sequence >= this.latestResyncObservation.sequence &&
+      pageCoversResident,
+    )
+    const recovered =
+      (startedResyncGeneration === this.resyncGeneration ||
+        resyncCovered ||
+        Boolean(options?.allowWarmGapCovered)) &&
+      pageCoversRecovery &&
+      !warmGapStillUnresolved &&
+      !Object.values(merged.messageMeta).some((meta) => meta.bodyResync)
+    return { recovered, pageCoversRecovery }
   }
 
   private latestObservedCompleteAssistantSequence(
