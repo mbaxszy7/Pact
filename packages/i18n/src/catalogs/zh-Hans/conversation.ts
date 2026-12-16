@@ -1331,6 +1331,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.notice.quota_limit': '{agent} 额度已达上限，恢复后可直接继续当前会话。',
   'conversation.notice.permission_blocked': '{agent} 请求已被拦截。',
   'conversation.notice.response_too_large': '{agent} 回复内容过大，无法完整展示。',
+  'conversation.notice.start_failed': '{agent} 启动失败，消息未发出，请重试。',
   'conversation.notice.context_carryover_pending':
     '先前的对话记录已不在本地，再次发送将自动携带前文上下文继续。',
   'conversation.notice.check_setup': '检查设置',

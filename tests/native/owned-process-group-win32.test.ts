@@ -44,6 +44,7 @@ import { OwnedProcessGroup } from '../../apps/desktop/src/utility/owned-process-
 import {
   cleanupWindowsPhysicalReceipt,
   proveWindowsPhysicalRelease,
+  reclaimOrphanedWindowsReceipts,
   WINDOWS_OWNER_WORKSPACE_BYTES,
 } from '../../apps/desktop/src/utility/win32-owned-process-group.js'
 import {
@@ -1592,5 +1593,110 @@ child.stderr.resume();
       await crashHandle.close()
     }
     await unlink(crashPath)
+  })
+
+  it('supports ephemeral Job Object containment with zero receipt files and full descendant teardown', async () => {
+    const root = await scratch(),
+      receipts = join(root, 'receipts'),
+      memory = new NativeWorkingMemory('business')
+    await mkdir(receipts, { recursive: true })
+    const owner = new OwnedProcessGroup({
+      windows: windows(receipts),
+      ephemeral: true,
+      memory,
+    })
+    const child = owner.spawn(process.execPath, [
+      '-e',
+      `const { spawn } = require('node:child_process');
+       const g = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { stdio: 'ignore' });
+       console.log(String(g.pid));
+       setInterval(() => {}, 1000);`,
+    ])
+    child.stderr.resume()
+    let grandchildPid = 0
+    try {
+      grandchildPid = Number(await line(child))
+      expect(grandchildPid).toBeGreaterThan(0)
+      expect(() => process.kill(grandchildPid, 0)).not.toThrow()
+      expect(await readdir(receipts)).toEqual([])
+      expect(memory.bytes).toBe(WINDOWS_OWNER_WORKSPACE_BYTES)
+      await expect(owner.physicalWitness(randomUUID())).rejects.toThrow(
+        'Windows process ownership could not be confirmed.',
+      )
+      const released = owner.whenReleased()
+      await owner.close()
+      await released
+      expect(owner.released).toBe(true)
+      expect(memory.bytes).toBe(0)
+      expect(await readdir(receipts)).toEqual([])
+      expect(() => process.kill(grandchildPid, 0)).toThrowError(
+        expect.objectContaining({ code: 'ESRCH' }),
+      )
+    } finally {
+      await owner.close().catch(() => undefined)
+    }
+  })
+
+  it('reclaims 0-byte and unlocked PACTRUN1 orphan receipts via native FileLock while preserving live receipts', async () => {
+    const root = await scratch(),
+      receipts = join(root, 'receipts')
+    await mkdir(receipts, { recursive: true })
+    const zeroPath = join(receipts, `${randomUUID()}.receipt`)
+    const unsealedPath = join(receipts, `${randomUUID()}.receipt`)
+    await writeFile(zeroPath, '')
+    await writeFile(unsealedPath, 'PACTRUN1')
+
+    // Live receipt-backed process keeps its receipt locked while running.
+    let liveWitness: DecisionWindowsPhysicalWitness | undefined
+    const memory = new DecisionMemoryLease()
+    const liveOwner = new OwnedProcessGroup({
+      windows: windows(receipts),
+      ownerId: randomUUID(),
+      deadlineAt: Date.now() + 15_000,
+      memory,
+      physicalPrepared: (witness) => {
+        if (witness.platform === 'win32') liveWitness = witness
+      },
+    })
+    const liveChild = liveOwner.spawn(process.execPath, [
+      '-e',
+      'console.log("ready"); setInterval(()=>{}, 1000)',
+    ])
+    liveChild.stderr.resume()
+    try {
+      expect(await line(liveChild)).toBe('ready')
+      expect(liveWitness).toBeDefined()
+      const liveReceiptName = `${liveWitness!.receipt.id}.receipt`
+
+      const result = await reclaimOrphanedWindowsReceipts(windows(receipts))
+      expect(result.reclaimed).toBe(2)
+      expect(await readdir(receipts)).toEqual([liveReceiptName])
+
+      // Close live owner (sealed 256B receipt remains because durable ownerId is live current PID).
+      await liveOwner.close()
+      expect(await readdir(receipts)).toEqual([liveReceiptName])
+
+      // Sealed receipt whose owner PID is still alive (process.pid) must NOT be reclaimed.
+      const whileOwnerAlive = await reclaimOrphanedWindowsReceipts(windows(receipts))
+      expect(whileOwnerAlive.reclaimed).toBe(0)
+      expect(whileOwnerAlive.skipped).toBe(1)
+      expect(await readdir(receipts)).toEqual([liveReceiptName])
+
+      // Clean up durable receipt via normal retirement API.
+      expect(
+        await OwnedProcessGroup.cleanupPhysicalReceipt(liveWitness, windows(receipts), memory),
+      ).toBe('removed')
+      expect(await readdir(receipts)).toEqual([])
+    } finally {
+      await liveOwner.close().catch(() => undefined)
+      if (liveWitness) {
+        await OwnedProcessGroup.cleanupPhysicalReceipt(
+          liveWitness,
+          windows(receipts),
+          memory,
+        ).catch(() => undefined)
+      }
+      memory.release()
+    }
   })
 })

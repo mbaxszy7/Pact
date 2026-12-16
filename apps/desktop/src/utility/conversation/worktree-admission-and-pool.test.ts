@@ -509,4 +509,120 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     expect(core.adapters.has(`${sMainId}:claude`)).toBe(true)
     expect(pool.poolSnapshot().map((entry) => entry.canonicalCwd)).toEqual([mainDir])
   })
+
+  it('isolates a poisoned adapter dispose failure in evictIdleAdaptersForCwd and adapterFor slot eviction', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-evict-isolate-')))
+    const wtDir = join(base, 'wt')
+    const mainDir = join(base, 'main')
+    await mkdir(wtDir, { recursive: true })
+    await mkdir(mainDir, { recursive: true })
+
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    cleanups.push(async () => {
+      db.close()
+      await rm(base, { recursive: true, force: true })
+    })
+    const projectId = randomUUID()
+    const createdAt = new Date().toISOString()
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Main',
+      directoryPath: mainDir,
+      kind: 'git',
+      createdAt,
+    })
+    const mkSession = (title: string): string => {
+      const id = randomUUID()
+      db.sessionRepository.create({ id, projectId, title, createdAt }, settings)
+      return id
+    }
+
+    const sPoisonId = mkSession('Poisoned')
+    const sHealthyWtId = mkSession('Healthy WT')
+    const core = new ConversationRuntimeCore(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      {} as RuntimePreparation,
+      {} as ProjectFileReader,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      defaultResolveSessionWorkspaceRoot,
+    )
+    core.gate = new ConversationAdmissionGate(core)
+    core.interactions = {
+      cancelTitleEnrichment: vi.fn<(sessionId: string) => void>(),
+      cancelNativeTitleSync: vi.fn<(sessionId: string) => Promise<void>>(async () => undefined),
+    } as unknown as ConversationRuntimeCore['interactions']
+    core.delegations = {
+      hasActiveSessionDelegation: () => false,
+    } as unknown as ConversationRuntimeCore['delegations']
+
+    const disposePoison = vi.fn<() => Promise<void>>(async () => {
+      throw new Error('Windows process ownership could not be confirmed.')
+    })
+    const disposeHealthy = vi.fn<() => Promise<void>>(async () => undefined)
+    core.adapters.set(`${sPoisonId}:codex`, {
+      sessionId: sPoisonId,
+      agentId: 'codex',
+      executablePath: '/usr/bin/codex',
+      cwd: wtDir,
+      adapter: {
+        executorId: 'poison',
+        hasActiveBackgroundWork: () => false,
+        dispose: disposePoison,
+      } as unknown as AgentAdapter,
+    })
+    core.adapters.set(`${sHealthyWtId}:claude`, {
+      sessionId: sHealthyWtId,
+      agentId: 'claude',
+      executablePath: '/usr/bin/claude',
+      cwd: wtDir,
+      adapter: {
+        executorId: 'healthy-wt',
+        hasActiveBackgroundWork: () => false,
+        dispose: disposeHealthy,
+      } as unknown as AgentAdapter,
+    })
+
+    // 1. evictIdleAdaptersForCwd must still evict the healthy sibling and report drained: false (not throw).
+    const cwdEviction = await core.evictIdleAdaptersForCwd(wtDir)
+    expect(cwdEviction).toEqual({ evictedAdapters: 1, drained: false })
+    expect(disposePoison).toHaveBeenCalledTimes(1)
+    expect(disposeHealthy).toHaveBeenCalledTimes(1)
+    expect(core.adapters.has(`${sHealthyWtId}:claude`)).toBe(false)
+    expect(core.adapters.has(`${sPoisonId}:codex`)).toBe(true)
+
+    // 2. Fill remaining adapter slots (total = 8) with healthy idle adapters; adapterFor for a 9th session
+    //    must skip the poisoned adapter and evict a healthy idle slot cleanly instead of throwing.
+    for (let i = 0; i < 7; i += 1) {
+      const sid = mkSession(`Filler-${i}`)
+      core.adapters.set(`${sid}:claude`, {
+        sessionId: sid,
+        agentId: 'claude',
+        executablePath: '/usr/bin/claude',
+        cwd: mainDir,
+        adapter: {
+          executorId: `filler-${i}`,
+          hasActiveBackgroundWork: () => false,
+          dispose: async () => undefined,
+        } as unknown as AgentAdapter,
+      })
+    }
+    expect(core.adapters.size).toBe(8)
+    const freshSessionId = mkSession('Fresh')
+    const acquired = await core.adapterFor(
+      freshSessionId,
+      'codex',
+      '/usr/bin/codex',
+      undefined,
+      mainDir,
+    )
+    expect(acquired.id).toBe('codex')
+    expect(core.adapters.size).toBe(8)
+    expect(core.adapters.has(`${freshSessionId}:codex`)).toBe(true)
+    expect(core.adapters.has(`${sPoisonId}:codex`)).toBe(true)
+  })
 })

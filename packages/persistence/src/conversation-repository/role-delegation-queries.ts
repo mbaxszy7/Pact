@@ -1013,12 +1013,28 @@ export function isLeadRunSupersededTx(
         ne(agentRuns.id, parentRun.id),
         sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = "agent_runs"."id" OR d.id = "agent_runs"."delegation_id"))`,
         options?.retryDeliveryFor
-          ? sql`NOT EXISTS (
-          SELECT 1 FROM agent_event_journal ev
-          JOIN json_each(ev.payload,'$.batchDelegationIds') member
-          WHERE ev.session_id = ${parentRun.sessionId} AND ev.run_id = ${agentRuns.id}
-            AND ev.event_type='delegation.lead_resume_reverted_unstarted'
-            AND ${agentRuns.status}='failed' AND member.value=${options.retryDeliveryFor}
+          ? sql`NOT (
+          ${agentRuns.status} = 'failed'
+          AND (
+            EXISTS (
+              SELECT 1 FROM agent_event_journal ev
+              JOIN json_each(ev.payload,'$.batchDelegationIds') member
+              WHERE ev.session_id = ${parentRun.sessionId} AND ev.run_id = ${agentRuns.id}
+                AND ev.event_type='delegation.lead_resume_reverted_unstarted'
+                AND member.value=${options.retryDeliveryFor}
+            )
+            OR (
+              ${agentRuns.dispatchPhase} IN ('not_sent', 'rejected')
+              AND ${agentRuns.nativeTurnId} IS NULL
+              AND ${agentRuns.nativeOutcome} IS NULL
+              AND ${agentRuns.nativeEffectsState} IN ('not_dispatched', 'settled')
+              AND EXISTS (
+                SELECT 1 FROM conversation_messages um
+                WHERE um.id = ${agentRuns.userMessageId}
+                  AND um.is_visible = 0
+              )
+            )
+          )
         )`
           : undefined,
         parentRowid !== undefined

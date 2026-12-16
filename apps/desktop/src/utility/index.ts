@@ -31,7 +31,7 @@ import {
   nativeWorkingMemoryDiagnostics,
 } from './conversation/native-working-memory'
 import { DefaultSessionSettings } from './default-session-settings/default-session-settings'
-import { configureOwnedProcessGroups } from './owned-process-group'
+import { configureOwnedProcessGroups, reclaimOrphanedWindowsReceipts } from './owned-process-group'
 import { ProjectCatalog } from './project-catalog/project-catalog'
 import { ProjectFileReader } from './project-file/project-file-reader'
 import { ProviderUsage } from './provider-usage/provider-usage'
@@ -163,6 +163,15 @@ async function bootstrap(
     measurePerformance,
   })
   database = openedDatabase
+  if (process.platform === 'win32') {
+    // Runs after DB open with a single bounded 2s deadline before any provider process starts.
+    // No SQLite table currently persists DecisionWindowsPhysicalWitness; if durable witness
+    // persistence is added, collect unretired witness receipt IDs here before calling reclaim.
+    await reclaimOrphanedWindowsReceipts(undefined, {
+      activeReceiptIds: new Set<string>(),
+      deadlineAt: Date.now() + 2_000,
+    }).catch(() => undefined)
+  }
   if (measurePerformance) {
     workerTraffic = new LogicalIpcWorkerTraffic(
       [

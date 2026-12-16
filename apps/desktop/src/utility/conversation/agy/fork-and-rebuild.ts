@@ -55,7 +55,7 @@ export class AgyLifecycleCoordinator {
         if (isWinCmd && /[&|<>^%!"\r\n]/u.test(this.runtime.executablePath)) {
           return { id: 'agy', available: false, reason: 'Unsafe Antigravity executable path.' }
         }
-        const group = new OwnedProcessGroup()
+        const group = new OwnedProcessGroup({ ephemeral: true })
         const target = isWinCmd ? (process.env.ComSpec ?? 'cmd.exe') : this.runtime.executablePath
         const spawnArgs = isWinCmd
           ? ['/d', '/s', '/c', `""${this.runtime.executablePath}" --version"`]

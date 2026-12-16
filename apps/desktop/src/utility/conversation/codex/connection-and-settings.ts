@@ -507,10 +507,19 @@ class CodexFeatureProbeOwner {
   }
 }
 
+const MAX_UNCONFIRMED_CLOSING_CONNECTIONS = 2
+
 /**
  * Deep connection, process-group, permission-relay, and settings manager for Codex app-server.
  */
 export class CodexConnectionManager implements CodexConnectionManagerPort {
+  private readonly closingConnections = new Map<CodexAppServerConnection, Promise<void>>()
+  private readonly unconfirmedClosingConnections = new Map<CodexAppServerConnection, Error>()
+  private readonly closingOrphanedClosings = new Set<Promise<void>>()
+  private readonly unconfirmedOrphanedClosings = new Map<
+    symbol,
+    { readonly error: Error; readonly isReleased?: (() => boolean) | undefined }
+  >()
   private handshake?:
     | {
         connection: CodexAppServerConnection
@@ -603,9 +612,16 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     await this.handshake?.task.catch(() => undefined)
     if (reader) {
       await reader.task.catch(() => undefined)
-      await attempt(() =>
-        reader.connection?.close(new Error('Native history reader is shutting down.')),
-      )
+      await attempt(async () => {
+        if (
+          reader.connection &&
+          !reader.connection.isPhysicallyReleased &&
+          reader.connection.recheckPhysicalRelease()
+        ) {
+          await reader.connection.whenPhysicallyReleased()
+        }
+        await reader.connection?.close(new Error('Native history reader is shutting down.'))
+      })
     }
     this.runtime.terminalEvidence.clear()
     this.runtime.ephemeralTerminalRunIds.clear()
@@ -617,10 +633,28 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.idleTimer = undefined
     const connection = this.runtime.connection
     if (connection) this.detachConnection(connection)
-    const closing = connection
-      ? this.closeConnection(connection, new Error('Codex connection closed.'))
-      : (foregroundClosing ?? this.runtime.closingConnection)
-    if (closing) await attempt(() => closing)
+    const closings = new Set<Promise<void>>([
+      ...this.closingConnections.values(),
+      ...this.closingOrphanedClosings,
+    ])
+    if (connection) {
+      closings.add(this.closeConnection(connection, new Error('Codex connection closed.')))
+    } else if (foregroundClosing) {
+      closings.add(foregroundClosing)
+    }
+    for (const closing of closings) {
+      // oxlint-disable-next-line no-await-in-loop -- Drain every closing process owner while preserving the first failure.
+      await attempt(() => closing)
+    }
+    await this.reconcileUnconfirmedClosingConnections()
+    if (!failure) {
+      const remainingConnectionError = this.unconfirmedClosingConnections.values().next().value
+      if (remainingConnectionError) failure = { error: remainingConnectionError }
+      else {
+        const remainingOrphan = this.unconfirmedOrphanedClosings.values().next().value
+        if (remainingOrphan) failure = { error: remainingOrphan.error }
+      }
+    }
     for (const background of this.runtime.nativeBackground) {
       background.unknown = true
       this.runtime.settleNativeBackground(background)
@@ -1132,9 +1166,23 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     const previous = this.runtime.connection
     if (previous) {
       this.detachConnection(previous)
+      try {
+        await this.closeConnection(previous, new Error('Codex connection replaced.'))
+      } catch {
+        // Quarantined in unconfirmedClosingConnections when physical release is still pending.
+      }
     }
-    if (previous) await this.closeConnection(previous, new Error('Codex connection replaced.'))
-    await this.runtime.closingConnection
+    if (this.closingConnections.size > 0) {
+      await Promise.allSettled(this.closingConnections.values())
+    }
+    await this.reconcileUnconfirmedClosingConnections()
+    if (this.unconfirmedClosingConnections.size >= MAX_UNCONFIRMED_CLOSING_CONNECTIONS) {
+      throw new AgentExecutionError(
+        'agent_process_crash',
+        'Previous Codex processes are still shutting down. Try again shortly.',
+        true,
+      )
+    }
     if (this.runtime.disposed)
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     if (signal?.aborted)
@@ -1144,22 +1192,50 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       ? await this.injectedProcess(cwd)
       : await this.startProcess(cwd, this.runtime.processStorageRoot, env, signal)
     if (this.runtime.disposed) {
-      const closing = owned.close
-        ? Promise.resolve().then(() => owned.close!(this.runtime.shutdownDeadlineAt))
-        : Promise.resolve().then(() => {
-            const connection = new CodexAppServerConnection(
-              owned.child,
-              undefined,
-              undefined,
-              this.runtime.ipcTraffic,
-            )
-            if (this.runtime.shutdownDeadlineAt !== undefined)
-              connection.capShutdownDeadline(this.runtime.shutdownDeadlineAt)
-            return connection.close(new Error('Injected Codex process arrived during disposal.'))
-          })
-      this.runtime.closingConnection = closing
+      if (!owned.close) {
+        const tempConnection = new CodexAppServerConnection(
+          owned.child,
+          undefined,
+          undefined,
+          this.runtime.ipcTraffic,
+        )
+        if (this.runtime.shutdownDeadlineAt !== undefined)
+          tempConnection.capShutdownDeadline(this.runtime.shutdownDeadlineAt)
+        await this.closeConnection(
+          tempConnection,
+          new Error('Injected Codex process arrived during disposal.'),
+        )
+        throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
+      }
+      const orphanKey = Symbol('codex-disposed-process')
+      let closing!: Promise<void>
+      closing = Promise.resolve()
+        .then(() => owned.close!(this.runtime.shutdownDeadlineAt))
+        .catch((closeFailure: unknown) => {
+          const err = closeFailure instanceof Error ? closeFailure : new Error(String(closeFailure))
+          if (!owned.isReleased?.()) {
+            this.unconfirmedOrphanedClosings.set(orphanKey, {
+              error: err,
+              isReleased: owned.isReleased,
+            })
+            if (owned.whenReleased) {
+              void Promise.resolve(owned.whenReleased()).then(
+                () => {
+                  this.unconfirmedOrphanedClosings.delete(orphanKey)
+                  return undefined
+                },
+                () => undefined,
+              )
+            }
+          }
+          throw err
+        })
+        .finally(() => {
+          this.closingOrphanedClosings.delete(closing)
+        })
+      this.closingOrphanedClosings.add(closing)
+      void closing.catch(() => undefined)
       await closing
-      if (this.runtime.closingConnection === closing) this.runtime.closingConnection = undefined
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     }
     const child = owned.child
@@ -1168,7 +1244,9 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       child,
       () => {
         this.detachConnection(connection)
-        void this.closeConnection(connection, new Error('Codex connection closed.'))
+        void this.closeConnection(connection, new Error('Codex connection closed.')).catch(
+          () => undefined,
+        )
       },
       owned.close,
       this.runtime.ipcTraffic,
@@ -1176,6 +1254,13 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       undefined,
       (requestSignal, physicalCompletion) =>
         this.runtime.nativeCheck.observeRequest(requestSignal, physicalCompletion),
+      owned.isReleased || owned.whenReleased
+        ? {
+            isReleased: owned.isReleased,
+            whenReleased: owned.whenReleased,
+            needsReleaseProbe: owned.needsReleaseProbe,
+          }
+        : undefined,
     )
     connection.setSkillChangeListener(() => this.runtime.skillCatalogChanged?.())
     this.runtime.connection = connection
@@ -1464,19 +1549,79 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     }
   }
 
+  private async reconcileUnconfirmedClosingConnections(): Promise<void> {
+    const settling: Promise<void>[] = []
+    for (const connection of this.unconfirmedClosingConnections.keys()) {
+      if (connection.isPhysicallyReleased) {
+        this.unconfirmedClosingConnections.delete(connection)
+        continue
+      }
+      if (
+        typeof connection.recheckPhysicalRelease === 'function' &&
+        connection.recheckPhysicalRelease()
+      ) {
+        if (typeof connection.whenPhysicallyReleased === 'function') {
+          settling.push(
+            connection.whenPhysicallyReleased().then(() => {
+              this.unconfirmedClosingConnections.delete(connection)
+              return undefined
+            }),
+          )
+        } else {
+          this.unconfirmedClosingConnections.delete(connection)
+        }
+      }
+    }
+    for (const [key, orphan] of this.unconfirmedOrphanedClosings.entries()) {
+      try {
+        if (orphan.isReleased?.()) this.unconfirmedOrphanedClosings.delete(key)
+      } catch {
+        // Keep unconfirmed until release can be positively observed.
+      }
+    }
+    if (settling.length > 0) await Promise.allSettled(settling)
+  }
+
   closeConnection(connection: CodexAppServerConnection, error: Error): Promise<void> {
-    if (this.runtime.closingConnection) return this.runtime.closingConnection
+    const existing = this.closingConnections.get(connection)
+    if (existing) return existing
+    if (connection.isPhysicallyReleased) {
+      this.unconfirmedClosingConnections.delete(connection)
+      return Promise.resolve()
+    }
     // Defer close by one microtask: an internally initiated close invokes onClosed
     // before its shutdown Promise is installed.
-    const closing = Promise.resolve().then(() => connection.close(error))
-    this.runtime.closingConnection = closing
-    void closing.then(
-      () => {
-        if (this.runtime.closingConnection === closing) this.runtime.closingConnection = undefined
-        return undefined
-      },
-      () => undefined,
-    )
+    const closing = Promise.resolve()
+      .then(() => connection.close(error))
+      .then(
+        () => {
+          this.unconfirmedClosingConnections.delete(connection)
+          return undefined
+        },
+        (closeFailure: unknown) => {
+          const err = closeFailure instanceof Error ? closeFailure : new Error(String(closeFailure))
+          if (!connection.isPhysicallyReleased) {
+            this.unconfirmedClosingConnections.set(connection, err)
+            if (typeof connection.whenPhysicallyReleased === 'function') {
+              void connection.whenPhysicallyReleased().then(() => {
+                this.unconfirmedClosingConnections.delete(connection)
+                return undefined
+              })
+            }
+            if (typeof connection.recheckPhysicalRelease === 'function') {
+              connection.recheckPhysicalRelease()
+            }
+          }
+          throw err
+        },
+      )
+      .finally(() => {
+        if (this.closingConnections.get(connection) === closing) {
+          this.closingConnections.delete(connection)
+        }
+      })
+    this.closingConnections.set(connection, closing)
+    void closing.catch(() => undefined)
     return closing
   }
 
@@ -1487,11 +1632,16 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.idleTimer = setTimeout(() => {
       this.runtime.idleTimer = undefined
       const connection = this.runtime.connection
-      if (connection)
-        void this.closeConnection(
-          connection,
-          new Error('Codex connection closed after being idle.'),
-        )
+      if (!connection || this.runtime.disposed || this.runtime.hasActiveBackgroundWork()) return
+      if (this.runtime.shouldDeferIdleDisconnect?.()) {
+        this.scheduleIdleDisconnect()
+        return
+      }
+      this.detachConnection(connection)
+      void this.closeConnection(
+        connection,
+        new Error('Codex connection closed after being idle.'),
+      ).catch(() => undefined)
     }, IDLE_CONNECTION_TIMEOUT_MS)
   }
 
@@ -1690,6 +1840,9 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     physicalWitness?: (
       ownerId: string,
     ) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
+    isReleased?: (() => boolean) | undefined
+    whenReleased?: (() => Promise<void>) | undefined
+    needsReleaseProbe?: boolean | undefined
   }> {
     const supplied = await this.runtime.processFactory!(cwd)
     return 'child' in supplied ? supplied : { child: supplied, close: undefined }
@@ -1700,10 +1853,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     storageRoot?: string,
     env = codexProcessEnvironment(storageRoot),
     signal?: AbortSignal,
+    startOptions?: { readonly ephemeral?: boolean | undefined },
   ): Promise<{
     child: ChildProcessWithoutNullStreams
     close: (deadlineAt?: number) => Promise<void>
     physicalWitness: (ownerId: string) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
+    isReleased?: (() => boolean) | undefined
+    whenReleased?: (() => Promise<void>) | undefined
+    needsReleaseProbe?: boolean | undefined
   }> {
     if (signal?.aborted)
       throw new AgentExecutionError('user_stopped', 'Codex startup was cancelled.', false)
@@ -1738,7 +1895,10 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     if (signal?.aborted)
       throw new AgentExecutionError('user_stopped', 'Codex startup was cancelled.', false)
-    const processGroup = new OwnedProcessGroup({ startupObservationMs: 2_000 })
+    const processGroup = new OwnedProcessGroup({
+      startupObservationMs: 2_000,
+      ephemeral: startOptions?.ephemeral ?? true,
+    })
     const child = processGroup.spawn(
       target,
       isWindowsCommand
@@ -1746,10 +1906,24 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         : runtimeArgs,
       { cwd, env, windowsHide: true, windowsVerbatimArguments: isWindowsCommand },
     )
+    const supportsReleaseHooks =
+      'released' in processGroup &&
+      typeof processGroup.whenReleased === 'function' &&
+      typeof processGroup.settledAfterCloseTimeout === 'function'
     return {
       child,
       close: (deadlineAt) => processGroup.close(deadlineAt),
       physicalWitness: (ownerId) => processGroup.physicalWitness(ownerId),
+      ...(supportsReleaseHooks
+        ? {
+            isReleased:
+              process.platform === 'win32'
+                ? () => processGroup.released
+                : () => processGroup.released || processGroup.settledAfterCloseTimeout(),
+            whenReleased: () => processGroup.whenReleased(),
+            needsReleaseProbe: process.platform !== 'win32',
+          }
+        : {}),
     }
   }
 

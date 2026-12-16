@@ -106,6 +106,7 @@ export class CodexAgentAdapter implements AgentAdapter {
     processFactory?: CodexProcessFactory,
     nativeReadOptions: { storageRoot?: string } = {},
     ipcTraffic?: LogicalIpcWorkerTraffic,
+    shouldDeferIdleDisconnect?: () => boolean,
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const terminalEvidence = new Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>()
@@ -132,6 +133,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       processFactory,
       nativeReadOptions,
       ipcTraffic,
+      shouldDeferIdleDisconnect,
       latestExecutorId: randomUUID(),
       evidenceCacheWork,
       terminalEvidence,
@@ -139,7 +141,6 @@ export class CodexAgentAdapter implements AgentAdapter {
       connection: undefined as CodexAppServerConnection | undefined,
       connectionStarting: undefined,
       featureProbe: undefined,
-      closingConnection: undefined,
       processCwd: undefined,
       processStorageRoot: undefined,
       processEnvironmentKey: undefined,

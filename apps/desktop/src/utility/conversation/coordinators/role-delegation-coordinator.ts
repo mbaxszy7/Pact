@@ -275,6 +275,17 @@ export class RoleDelegationCoordinator {
     return this.advancingSessions.has(sessionId) || this.hasActivePreparationForSession(sessionId)
   }
 
+  hasActiveSessionDelegation(sessionId: string): boolean {
+    if (this.isAdvancingOrPreparing(sessionId)) return true
+    for (const execution of this.core.activeExecutions.values()) {
+      if (execution.run.sessionId === sessionId && Boolean(execution.run.delegationId)) return true
+    }
+    for (const observation of this.core.nativeObservations.values()) {
+      if (observation.sessionId === sessionId && Boolean(observation.delegationId)) return true
+    }
+    return false
+  }
+
   abortPreparationsForShutdown(): Promise<unknown>[] {
     this.prepSlots.abortAll()
     for (const pending of this.pendingResponses.values()) pending.approvalCheck?.abort()

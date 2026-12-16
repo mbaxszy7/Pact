@@ -1473,6 +1473,8 @@ export const enConversationCatalog = {
     '{agent} usage limit reached. Send again once it resets to continue this session.',
   'conversation.notice.permission_blocked': '{agent} request was blocked.',
   'conversation.notice.response_too_large': '{agent} response was too large to display.',
+  'conversation.notice.start_failed':
+    '{agent} couldn’t start before sending. Your message wasn’t sent — try again.',
   'conversation.notice.context_carryover_pending':
     'Previous conversation history is no longer available locally. Send again to continue with prior context.',
   'conversation.notice.check_setup': 'Check setup',

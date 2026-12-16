@@ -540,6 +540,18 @@ export function projectSessionIssues(
         'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.'
       titleKey = 'conversation.notice.interrupted_unconfirmed'
       reason = ''
+    } else if (
+      failed &&
+      !incomplete &&
+      inputDisposition === 'not_submitted' &&
+      (currentFailure === 'agent_process_crash' || currentFailure === 'runtime_incompatible')
+    ) {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'none'
+      title = `${name} couldn’t start before sending. Your message wasn’t sent — try again.`
+      titleKey = 'conversation.notice.start_failed'
+      titleParams = { agent: name }
     } else if (failed || incomplete || blocked || lostForeground) {
       phase = 'notice'
       noticeTone = 'neutral'

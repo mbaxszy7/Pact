@@ -1245,6 +1245,15 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     } = {},
   ): Promise<T> {
     if (
+      this.runtime.nativeInspection?.connection &&
+      !this.runtime.nativeInspection.connection.isOpen
+    ) {
+      const staleConnection = this.runtime.nativeInspection.connection
+      if (staleConnection.isPhysicallyReleased || staleConnection.recheckPhysicalRelease()) {
+        await staleConnection.whenPhysicallyReleased()
+      }
+    }
+    if (
       this.runtime.nativeInspection ||
       this.runtime.disposed ||
       !this.runtime.processStorageRoot ||
@@ -1267,6 +1276,37 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     const physical = Promise.withResolvers<void>()
     this.runtime.nativeCheck.observeRequest(signal, physical.promise)
     this.runtime.nativeInspection = owner
+    let inspectionFinalized = false
+    const finalizeInspectionOwner = (): void => {
+      if (inspectionFinalized) return
+      inspectionFinalized = true
+      if (this.runtime.nativeInspection === owner) this.runtime.nativeInspection = undefined
+      this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
+      physical.resolve()
+    }
+    const closeInspectionConnection = async (): Promise<void> => {
+      const conn = owner.connection
+      if (!conn) {
+        finalizeInspectionOwner()
+        return
+      }
+      try {
+        // A failed physical close keeps this same inspection owner reserved until late release confirms.
+        await conn.close(new Error('Read-only native history inspection finished.'))
+        finalizeInspectionOwner()
+      } catch (closeError) {
+        if (conn.isPhysicallyReleased) {
+          finalizeInspectionOwner()
+        } else {
+          void conn.whenPhysicallyReleased().then(() => {
+            finalizeInspectionOwner()
+            return undefined
+          })
+          conn.recheckPhysicalRelease()
+        }
+        throw closeError
+      }
+    }
     // Install the entire lifecycle task before invoking a possibly asynchronous factory.
     const task = Promise.resolve().then(async () => {
       try {
@@ -1276,6 +1316,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
             'The native history reader was cancelled before preparation.',
             false,
           )
+        const checkContext = this.runtime.nativeCheck.contextFor(signal)
         const owned = this.runtime.processFactory
           ? await this.runtime.connections.injectedProcess(cwd)
           : await this.runtime.connections.startProcess(
@@ -1283,6 +1324,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
               this.runtime.processStorageRoot,
               undefined,
               readSignal,
+              { ephemeral: !checkContext },
             )
         if (owned.child === this.runtime.connectionProcess)
           throw new AgentExecutionError(
@@ -1300,11 +1342,19 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
             !readSignal.aborted &&
             this.runtime.nativeInspection === owner &&
             this.runtime.connection === live,
+          undefined,
+          undefined,
+          owned.isReleased || owned.whenReleased
+            ? {
+                isReleased: owned.isReleased,
+                whenReleased: owned.whenReleased,
+                needsReleaseProbe: owned.needsReleaseProbe,
+              }
+            : undefined,
         )
         if (this.runtime.shutdownDeadlineAt !== undefined)
           connection.capShutdownDeadline(this.runtime.shutdownDeadlineAt)
         owner.connection = connection
-        const checkContext = this.runtime.nativeCheck.contextFor(signal)
         if (checkContext && owned.physicalWitness) {
           try {
             const witness = await owned.physicalWitness(checkContext.operationId)
@@ -1354,11 +1404,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       } finally {
         clearTimeout(deadline)
         controller.abort()
-        // A failed physical close keeps this same inspection owner reserved.
-        await owner.connection?.close(new Error('Read-only native history inspection finished.'))
-        if (this.runtime.nativeInspection === owner) this.runtime.nativeInspection = undefined
-        this.runtime.nativeCheck.recordPhysicalOwner(signal, { kind: 'shared_rpc' })
-        physical.resolve()
+        await closeInspectionConnection()
       }
     })
     owner.task = task

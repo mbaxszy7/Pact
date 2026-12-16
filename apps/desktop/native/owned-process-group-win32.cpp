@@ -135,7 +135,7 @@ struct PinnedFile {
   HANDLE leaf = nullptr;
   bool missing = false;
   FileIdentity identity;
-  void pin(std::wstring_view requested, bool retire = false) {
+  void pin(std::wstring_view requested, bool retire = false, DWORD extraLeafAccess = 0) {
     if (requested.size() < 4 || requested.size() >= workspace.path.size() ||
         requested[1] != L':' || requested[2] != L'\\' ||
         !((requested[0] >= L'A' && requested[0] <= L'Z') ||
@@ -152,10 +152,12 @@ struct PinnedFile {
       if (!length || (length == 1 && workspace.path[start] == L'.') ||
           (length == 2 && workspace.path[start] == L'.' && workspace.path[start + 1] == L'.') ||
           count == components.size()) fail();
+      const bool isLeaf = (index == requested.size());
+      const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | (isLeaf ? FILE_SHARE_DELETE : 0);
       WCHAR saved = workspace.path[index]; workspace.path[index] = 0;
       HANDLE handle = CreateFileW(workspace.path.data(), FILE_READ_ATTRIBUTES |
-          (retire && index == requested.size() ? DELETE : 0),
-          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+          (retire && isLeaf ? (DELETE | extraLeafAccess) : 0),
+          share, nullptr, OPEN_EXISTING,
           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
       workspace.path[index] = saved;
       if (handle == INVALID_HANDLE_VALUE) {
@@ -305,17 +307,28 @@ void seal(HANDLE file, const Request& request, Birth bridge, Birth root, DWORD e
   if (written != kReceiptBytes) fail(ERROR_WRITE_FAULT);
   check(SetEndOfFile(file)); check(FlushFileBuffers(file));
 }
-DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDeadline) {
-  Request request; request.base(reader); request.bound(reader);
-  Handle owner; openOwner(owner, request.owner, true);
-  PinnedFile file; file.validate(receipt, request.path);
-  if (!same(file.identity, request.file)) fail();
-  FileLock receiptLock; receiptLock.acquire(receipt);
-  LARGE_INTEGER receiptSize{}; check(GetFileSizeEx(receipt, &receiptSize));
-  if (receiptSize.QuadPart != 0) fail();
-  // Persist a non-empty, unprovable marker before entering the launch/seal scope so
-  // a crash before seal() cannot allow the same allocated receipt to be replayed.
-  claimReceipt(receipt);
+DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDeadline, bool ephemeral) {
+  Request request{};
+  Handle owner;
+  PinnedFile file;
+  FileLock receiptLock;
+  if (ephemeral) {
+    if (reader.byte() != kProtocol) fail();
+    const DWORD ownerPid = reader.u32();
+    if (!ownerPid || ownerPid > 0x7fffffff) fail();
+    openOwner(owner, Birth{ownerPid, 0}, false);
+  } else {
+    request.base(reader); request.bound(reader);
+    openOwner(owner, request.owner, true);
+    file.validate(receipt, request.path);
+    if (!same(file.identity, request.file)) fail();
+    receiptLock.acquire(receipt);
+    LARGE_INTEGER receiptSize{}; check(GetFileSizeEx(receipt, &receiptSize));
+    if (receiptSize.QuadPart != 0) fail();
+    // Persist a non-empty, unprovable marker before entering the launch/seal scope so
+    // a crash before seal() cannot allow the same allocated receipt to be replayed.
+    claimReceipt(receipt);
+  }
   Handle job, root, thread; Birth rootBirth{}, bridgeBirth = identity(GetCurrentProcess());
   bool created = false, resumed = false, signaled = false, rootObserved = false, terminated = false;
   bool attributesReady = false, failed = false;
@@ -450,8 +463,10 @@ DWORD run(Control& control, HANDLE receipt, Reader& reader, ULONGLONG initialDea
         // Birth failure after creation is never converted into a no-child receipt.
         if (created && !rootBirth.time) fail();
         thread.close(); root.close();
-        seal(receipt, request, bridgeBirth, rootBirth, exitCode);
-        receiptLock.unlock();
+        if (!ephemeral) {
+          seal(receipt, request, bridgeBirth, rootBirth, exitCode);
+          receiptLock.unlock();
+        }
         BYTE bytes[5]; Writer empty{bytes, 0, sizeof(bytes)};
         empty.byte(13); empty.u32(exitCode); control.emit(empty);
         job.close();
@@ -547,6 +562,29 @@ BYTE abortAllocated(HANDLE receipt, Reader& reader) {
   check(SetFileInformationByHandle(file.leaf, FileDispositionInfo, &disposition, sizeof(disposition)));
   return 1; // removed; NTFS unlinks the leaf once the owner closes its receipt handle
 }
+BYTE reclaimOrphan(Reader& reader) {
+  if (reader.byte() != kProtocol) fail();
+  auto path = reader.text();
+  reader.end();
+  // Cold-start reclamation of unsealed (0-byte or 8-byte PACTRUN1) legacy orphan receipts:
+  // pin every parent without reparse traversal, require a non-blocking exclusive FileLock
+  // (refusing any live bridge), verify exact unsealed marker, and unlink strictly via leaf handle.
+  PinnedFile file; file.pin(path, true, FILE_READ_DATA | FILE_WRITE_DATA);
+  if (file.missing) return 2;
+  FileLock lock; lock.acquire(file.leaf);
+  LARGE_INTEGER size{}; check(GetFileSizeEx(file.leaf, &size));
+  if (size.QuadPart != 0) {
+    if (size.QuadPart != 8) return 0;
+    char marker[8]{};
+    DWORD received = 0;
+    check(ReadFile(file.leaf, marker, sizeof(marker), &received, nullptr));
+    if (received != sizeof(marker) || memcmp(marker, "PACTRUN1", 8) != 0) return 0;
+  }
+  FILE_DISPOSITION_INFO disposition{TRUE};
+  check(SetFileInformationByHandle(file.leaf, FileDispositionInfo, &disposition, sizeof(disposition)));
+  lock.unlock();
+  return 1;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -566,8 +604,11 @@ int wmain(int argc, wchar_t** argv) {
   if (argc != 2) return 1;
   HANDLE controlHandle = reinterpret_cast<HANDLE>(_get_osfhandle(3));
   const bool retirement = !wcscmp(argv[1], L"retire");
-  HANDLE receipt = retirement ? nullptr : reinterpret_cast<HANDLE>(_get_osfhandle(4));
-  if (controlHandle == INVALID_HANDLE_VALUE || (!retirement && receipt == INVALID_HANDLE_VALUE)) return 1;
+  const bool ephemeral = !wcscmp(argv[1], L"run-ephemeral");
+  const bool orphanReclaim = !wcscmp(argv[1], L"reclaim-orphan");
+  const bool noReceiptFd = retirement || ephemeral || orphanReclaim;
+  HANDLE receipt = noReceiptFd ? nullptr : reinterpret_cast<HANDLE>(_get_osfhandle(4));
+  if (controlHandle == INVALID_HANDLE_VALUE || (!noReceiptFd && receipt == INVALID_HANDLE_VALUE)) return 1;
   Control control{controlHandle};
   try {
     check(SetHandleInformation(controlHandle, HANDLE_FLAG_INHERIT, 0));
@@ -578,9 +619,16 @@ int wmain(int argc, wchar_t** argv) {
     const ULONGLONG deadline = GetTickCount64() + kPrepareMs;
     auto request = control.read(deadline);
     if (!wcscmp(argv[1], L"prepare")) { prepare(control, receipt, request); return 0; }
-    if (!wcscmp(argv[1], L"run")) return static_cast<int>(run(control, receipt, request, deadline));
+    if (!wcscmp(argv[1], L"run")) return static_cast<int>(run(control, receipt, request, deadline, false));
+    if (ephemeral) return static_cast<int>(run(control, nullptr, request, deadline, true));
     if (retirement) {
       const BYTE result = retire(request);
+      BYTE bytes[] = {17, result}; Writer reply{bytes, 2, 2};
+      const bool emitted = control.emit(reply);
+      return (result && emitted) ? 0 : 1;
+    }
+    if (orphanReclaim) {
+      const BYTE result = reclaimOrphan(request);
       BYTE bytes[] = {17, result}; Writer reply{bytes, 2, 2};
       const bool emitted = control.emit(reply);
       return (result && emitted) ? 0 : 1;

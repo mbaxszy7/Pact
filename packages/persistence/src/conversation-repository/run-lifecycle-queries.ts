@@ -82,7 +82,6 @@ import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import { verifyQueuedStopTargetSettledTx } from './queue-and-steer-queries.js'
-import { clearStaleDelegationResumeFailuresTx } from './role-delegation-resume-queries.js'
 import {
   activeRunStatuses,
   HANDOFF_SOURCE_IDS_BYTES,
@@ -860,7 +859,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     supersededHandoffRunIds = input.leadHandoffRunId
       ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
       : supersedePendingLeadHandoffProposalsTx(transaction, input.sessionId)
-    clearStaleDelegationResumeFailuresTx(transaction, input.sessionId, createdAt)
     transaction
       .insert(agentRuns)
       .values({
@@ -1272,7 +1270,6 @@ export function beginRoutedContinuation(
       input.settingsRevision,
       continuationRoleId,
     )
-    clearStaleDelegationResumeFailuresTx(transaction, input.sessionId, createdAt)
     transaction
       .insert(agentRuns)
       .values({

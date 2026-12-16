@@ -1337,7 +1337,7 @@ export class DefaultSessionSettings {
     }
     if (this.disposed || this.probes.size >= 8)
       throw new Error('Catalog process capacity is unavailable.')
-    const probe = new OwnedProcessGroup({ signal, onCloseInput })
+    const probe = new OwnedProcessGroup({ signal, onCloseInput, ephemeral: true })
     this.probes.add(probe)
     return probe
   }

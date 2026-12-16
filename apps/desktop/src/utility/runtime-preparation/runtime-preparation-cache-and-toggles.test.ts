@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { defaultBuiltInAdvisorRole, type RuntimeAgentId } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
@@ -761,4 +761,68 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     releaseLookup()
     await Promise.all(tasks)
   }, 20_000)
+})
+
+describe('MacOsShellPathGate recovery', () => {
+  it('self-heals after an unconfirmed close timeout once the retained owner releases', async () => {
+    const { MacOsShellPathGate } = await import('./cli-probe-engine.js')
+    const { OwnedProcessGroup } = await import('../owned-process-group.js')
+
+    let released = false
+    const releaseGate = Promise.withResolvers<void>()
+    let closeCalls = 0
+    const spawnSpy = vi.spyOn(OwnedProcessGroup.prototype, 'spawn').mockImplementation(() => {
+      throw new Error('stubbed shell spawn')
+    })
+    const closeSpy = vi.spyOn(OwnedProcessGroup.prototype, 'close').mockImplementation(async () => {
+      closeCalls += 1
+      if (closeCalls === 1) {
+        throw Object.assign(
+          new Error('The owned process scope did not release before its deadline.'),
+          {
+            code: 'unconfirmed_process',
+            retryable: true,
+          },
+        )
+      }
+    })
+    const releasedGetter = vi
+      .spyOn(OwnedProcessGroup.prototype, 'released', 'get')
+      .mockImplementation(() => released)
+    const settledSpy = vi
+      .spyOn(OwnedProcessGroup.prototype, 'settledAfterCloseTimeout')
+      .mockImplementation(() => released)
+    const whenReleasedSpy = vi
+      .spyOn(OwnedProcessGroup.prototype, 'whenReleased')
+      .mockImplementation(() => releaseGate.promise)
+
+    try {
+      const gate = new MacOsShellPathGate({
+        readInheritedPath: () => '/usr/bin:/bin',
+        environmentSignal: new AbortController().signal,
+        isDisposed: () => false,
+        onRefreshStarted: () => undefined,
+      })
+      await expect(gate.prepare()).rejects.toThrow('did not release before its deadline')
+      expect(gate.unconfirmedOwnerError()?.message).toContain('did not release before its deadline')
+      // Still blocked while unreleased.
+      await expect(gate.prepare()).rejects.toThrow('did not release before its deadline')
+      expect(closeCalls).toBe(1)
+
+      // Once the retained owner actually releases, the gate self-heals and allows recovery.
+      released = true
+      releaseGate.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(gate.unconfirmedOwnerError()).toBeUndefined()
+      await expect(gate.prepare()).resolves.toBeUndefined()
+      expect(closeCalls).toBe(2)
+    } finally {
+      spawnSpy.mockRestore()
+      closeSpy.mockRestore()
+      releasedGetter.mockRestore()
+      settledSpy.mockRestore()
+      whenReleasedSpy.mockRestore()
+    }
+  })
 })

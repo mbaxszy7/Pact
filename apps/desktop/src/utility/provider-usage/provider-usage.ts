@@ -2040,7 +2040,7 @@ export class ProviderUsage {
     if (this.disposed || this.probes.size >= MAX_CONCURRENT_APP_PROBES) {
       throw new Error('Provider usage capacity is unavailable.')
     }
-    const probe = new OwnedProcessGroup({ signal, onCloseInput })
+    const probe = new OwnedProcessGroup({ signal, onCloseInput, ephemeral: true })
     this.probes.add(probe)
     return probe
   }

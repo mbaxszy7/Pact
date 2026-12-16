@@ -11,6 +11,7 @@ import {
   type DecisionWindowsPhysicalWitness,
 } from '@pact/contracts/decision-physical-witness'
 
+import { recordDiagnostic } from '../diagnostics/utility-log'
 import {
   NativeWorkingMemory,
   type NativeMemoryAllocator,
@@ -45,6 +46,7 @@ export interface WindowsOwnedProcessOptions {
   windows?: WindowsOwnedProcessConfiguration | undefined
   ownerId?: string | undefined
   physicalPrepared?: ((witness: DecisionPhysicalWitness) => void | Promise<void>) | undefined
+  ephemeral?: boolean | undefined
   deadlineAt?: number | undefined
   memory?: NativeMemoryAllocator | undefined
 }
@@ -57,6 +59,7 @@ export type PhysicalReceiptRetirementResult = 'removed' | 'already_absent' | 'un
 type ReceiptOperationResult = PhysicalReceiptRetirementResult | 'verified'
 let configuration: Readonly<WindowsOwnedProcessConfiguration> | undefined
 let pendingAllocations = 0
+const activeAllocatedReceiptIds = new Set<string>()
 
 /** Bootstrap path configuration only. Admission and persistence retain their existing owners. */
 export function configureOwnedProcessGroups(value: WindowsOwnedProcessConfiguration): void {
@@ -207,9 +210,13 @@ class BridgeControl {
     | { kind: number; resolve: (value: Buffer) => void; reject: (error: Error) => void }
     | undefined
   private failed: Error | undefined
+  private lastErrorCode: number | undefined
   private writing = false
   private stopDeadline: number | undefined
   private stopSent = false
+  get bridgeErrorCode(): number | undefined {
+    return this.lastErrorCode
+  }
   private readonly data = (value: Buffer) => {
     try {
       let offset = 0
@@ -227,6 +234,7 @@ class BridgeControl {
           this.used -= bytes + 4
           if (frame[0] === 16) {
             if (frame.length !== 5) throw failure()
+            this.lastErrorCode = frame.readUInt32LE(1)
             this.reject(failure()) // A following genuine empty receipt still matters.
             continue
           }
@@ -325,7 +333,15 @@ function requirePipedChild(child: ChildProcess): asserts child is ChildProcessWi
 }
 function startHelper(
   config: WindowsOwnedProcessConfiguration,
-  mode: 'prepare' | 'run' | 'prove' | 'retire' | 'verify' | 'abort-allocated',
+  mode:
+    | 'prepare'
+    | 'run'
+    | 'run-ephemeral'
+    | 'prove'
+    | 'retire'
+    | 'verify'
+    | 'abort-allocated'
+    | 'reclaim-orphan',
   file: FileHandle | undefined,
   options: SpawnOptions,
   facts: (frame: Buffer) => boolean,
@@ -333,18 +349,18 @@ function startHelper(
 ): Helper {
   const startup = Promise.withResolvers<void>()
   void startup.promise.catch(() => undefined)
+  const isRunMode = mode === 'run' || mode === 'run-ephemeral'
   const child = spawn(config.windowsBridgeExecutable, [mode], {
     cwd: options.cwd,
     env: options.env,
     windowsHide: true,
     shell: false,
     // The run bridge must survive its owner to seal physical cleanup.
-    detached: mode === 'run',
+    detached: isRunMode,
     // The Node signal is deliberately not forwarded: killing the bridge loses proof.
-    stdio:
-      mode === 'run'
-        ? ['pipe', 'pipe', 'pipe', 'pipe', file?.fd ?? 'ignore']
-        : ['ignore', 'ignore', 'ignore', 'pipe', file?.fd ?? 'ignore'],
+    stdio: isRunMode
+      ? ['pipe', 'pipe', 'pipe', 'pipe', file?.fd ?? 'ignore']
+      : ['ignore', 'ignore', 'ignore', 'pipe', file?.fd ?? 'ignore'],
   })
   const stream = child.stdio[3]
   // Retain the actual child even if an unsupported host cannot supply control.
@@ -439,6 +455,7 @@ export class WindowsOwnedProcess {
   private readonly receiptId = randomUUID()
   private readonly preparationDeadline: number
   private readonly durable: boolean
+  private readonly ephemeral: boolean
   private receipt: FileHandle | undefined
   private receiptAllocated = false
   private witness: DecisionWindowsPhysicalWitness | undefined
@@ -449,6 +466,7 @@ export class WindowsOwnedProcess {
   private receiptClosePromise: Promise<void> | undefined
   private stopRequested = false
   private cleanupDeadline: number | undefined
+  private closeTimedOutAt: number | undefined
   private empty = false
   private rootExited = false
   private startupError: Error | undefined
@@ -481,8 +499,10 @@ export class WindowsOwnedProcess {
       throw failure()
     if (options.physicalPrepared && (!options.memory || options.deadlineAt === undefined))
       throw failure()
+    if (options.ephemeral && options.physicalPrepared) throw failure()
     this.preparationDeadline = Math.min(Date.now() + PREPARE_MS, options.deadlineAt ?? Infinity)
     this.durable = Boolean(options.physicalPrepared)
+    this.ephemeral = Boolean(options.ephemeral)
     this.reservation = (options.memory ?? new NativeWorkingMemory('business')).reserve(
       WINDOWS_OWNER_WORKSPACE_BYTES,
     )
@@ -547,6 +567,7 @@ export class WindowsOwnedProcess {
   }
 
   async physicalWitness(ownerId: string): Promise<DecisionWindowsPhysicalWitness> {
+    if (this.ephemeral) throw failure()
     await within(this.initialization, this.preparationDeadline)
     if (
       this.stopRequested ||
@@ -610,7 +631,58 @@ export class WindowsOwnedProcess {
       this.config.windowsBridgeExecutable.toLowerCase()
     )
       throw failure()
-    this.receipt = await allocateReceipt(this.config, this.receiptId)
+    if (this.ephemeral) {
+      this.checkStarting()
+      const helper = startHelper(
+        this.config,
+        'run-ephemeral',
+        undefined,
+        this.spawnOptions,
+        (frame) => this.fact(frame),
+        () => this.requestStop(),
+      )
+      this.helper = helper
+      this.helperProcessStarted = true
+      await within(helper.startup, this.preparationDeadline)
+      this.checkStarting()
+      const control = controlOf(helper)
+      requirePipedChild(helper.process)
+      this.input.pipe(helper.process.stdin)
+      helper.process.stdout.pipe(this.output)
+      helper.process.stderr.pipe(this.error)
+      void helper.closed.then(() => this.closeFacade())
+      const contained = control.expect(12)
+      const start = new RequestWriter(this.requestBuffer)
+      start.byte(1)
+      start.u32(process.pid)
+      start.u64(BigInt(this.options.deadlineAt ?? 0))
+      start.u64(BigInt(this.preparationDeadline))
+      start.byte(this.spawnOptions.windowsVerbatimArguments ? 1 : 0)
+      start.text(command)
+      start.u32(args.length)
+      for (const argument of args) start.text(argument)
+      const startFrame = start.finish()
+      this.checkStarting()
+      this.startFrameWritten = true
+      await within(control.write(startFrame), this.preparationDeadline)
+      const actual = await within(contained, this.preparationDeadline)
+      if (actual.length !== 25) throw failure()
+      const bridgeBirth = readBirth(actual, 1),
+        root = readBirth(actual, 13)
+      if (bridgeBirth.pid !== helper.process.pid) throw failure()
+      Object.defineProperty(this.child, 'pid', { value: root.pid })
+      this.checkStarting()
+      await within(control.write(Buffer.from([1, 0, 0, 0, 2])), this.preparationDeadline)
+      this.child.emit('spawn')
+      return
+    }
+    activeAllocatedReceiptIds.add(this.receiptId)
+    try {
+      this.receipt = await allocateReceipt(this.config, this.receiptId)
+    } catch (error) {
+      activeAllocatedReceiptIds.delete(this.receiptId)
+      throw error
+    }
     this.receiptAllocated = true
     this.checkStarting()
     const prepare = startHelper(
@@ -749,6 +821,7 @@ export class WindowsOwnedProcess {
 
   private async release(deadline: number): Promise<void> {
     if (this.didRelease) return
+    const startedAt = Date.now()
     const finalization = this.ensurePhysicalFinalization()
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -756,7 +829,21 @@ export class WindowsOwnedProcess {
         finalization,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(unconfirmedReleaseFailure()),
+            () => {
+              this.closeTimedOutAt = Date.now()
+              const nativeErrorCode = this.helper?.control?.bridgeErrorCode
+              recordDiagnostic({
+                scope: 'process',
+                operation: 'process',
+                phase: 'timeout',
+                level: 'warn',
+                durationMs: Math.max(0, Date.now() - startedAt),
+                ...(this.child.pid ? { pid: this.child.pid } : {}),
+                ...(nativeErrorCode !== undefined ? { nativeErrorCode } : {}),
+                code: 'TIMEOUT',
+              })
+              reject(unconfirmedReleaseFailure())
+            },
             Math.max(1, remaining(deadline)),
           )
         }),
@@ -787,6 +874,17 @@ export class WindowsOwnedProcess {
   private markReleased(): void {
     if (this.didRelease) return
     this.didRelease = true
+    activeAllocatedReceiptIds.delete(this.receiptId)
+    if (this.closeTimedOutAt !== undefined) {
+      recordDiagnostic({
+        scope: 'process',
+        operation: 'process',
+        phase: 'closed',
+        level: 'info',
+        durationMs: Math.max(0, Date.now() - this.closeTimedOutAt),
+        ...(this.child.pid ? { pid: this.child.pid } : {}),
+      })
+    }
     this.reservation.release()
     this.releasedWaiter.resolve()
     const listeners = [...this.releaseListeners]
@@ -815,6 +913,32 @@ export class WindowsOwnedProcess {
     if (helper) await helper.closed
     if (this.didRelease) return
 
+    if (this.ephemeral) {
+      if (
+        this.helperProcessStarted &&
+        this.startFrameWritten &&
+        !this.empty &&
+        (helper?.spawned || helper?.process.pid !== undefined)
+      ) {
+        const nativeErrorCode = helper?.control?.bridgeErrorCode
+        recordDiagnostic({
+          scope: 'process',
+          operation: 'process',
+          phase: 'failed',
+          level: 'warn',
+          ...(this.child.pid ? { pid: this.child.pid } : {}),
+          ...(nativeErrorCode !== undefined ? { nativeErrorCode } : {}),
+          code: 'agent_process_crash',
+        })
+        throw unconfirmedReleaseFailure()
+      }
+      this.closeFacade()
+      this.input.off('error', this.ignoreFacadeError)
+      this.child.off('error', this.ignoreFacadeError)
+      this.markReleased()
+      return
+    }
+
     const stepDeadline = (): number => Date.now() + CLEANUP_MS
 
     if (
@@ -837,8 +961,19 @@ export class WindowsOwnedProcess {
           undefined,
           true,
         )) !== 'verified'
-      )
+      ) {
+        const nativeErrorCode = helper?.control?.bridgeErrorCode
+        recordDiagnostic({
+          scope: 'process',
+          operation: 'process',
+          phase: 'failed',
+          level: 'warn',
+          ...(this.child.pid ? { pid: this.child.pid } : {}),
+          ...(nativeErrorCode !== undefined ? { nativeErrorCode } : {}),
+          code: 'agent_process_crash',
+        })
         throw unconfirmedReleaseFailure()
+      }
       this.empty = true
     }
 
@@ -856,6 +991,14 @@ export class WindowsOwnedProcess {
         )
         if (abortResult !== 'removed' && abortResult !== 'already_absent') {
           await this.closeReceipt().catch(() => undefined)
+          recordDiagnostic({
+            scope: 'process',
+            operation: 'process',
+            phase: 'failed',
+            level: 'warn',
+            ...(this.child.pid ? { pid: this.child.pid } : {}),
+            code: 'agent_process_crash',
+          })
           throw unconfirmedReleaseFailure()
         }
         await this.closeReceipt()
@@ -863,17 +1006,37 @@ export class WindowsOwnedProcess {
     } else {
       await this.closeReceipt()
       if (!this.durable && this.witness) {
-        const result = await runReceiptOperation(
-          this.witness,
-          this.config,
-          'retire',
-          stepDeadline(),
-          undefined,
-          true,
-          undefined,
-          true,
-        )
-        if (result !== 'removed' && result !== 'already_absent') throw unconfirmedReleaseFailure()
+        let result: ReceiptOperationResult = 'unconfirmed'
+        const retryBackoffsMs = [0, 100, 250] as const
+        for (const delayMs of retryBackoffsMs) {
+          if (delayMs > 0) {
+            // oxlint-disable-next-line no-await-in-loop -- Bounded short retry against transient Windows Defender / indexer locks on newly flushed receipts.
+            await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+          }
+          // oxlint-disable-next-line no-await-in-loop -- Sequential bounded retirement retries for one receipt.
+          result = await runReceiptOperation(
+            this.witness,
+            this.config,
+            'retire',
+            stepDeadline(),
+            undefined,
+            true,
+            undefined,
+            true,
+          )
+          if (result === 'removed' || result === 'already_absent') break
+        }
+        if (result !== 'removed' && result !== 'already_absent') {
+          recordDiagnostic({
+            scope: 'process',
+            operation: 'process',
+            phase: 'failed',
+            level: 'warn',
+            ...(this.child.pid ? { pid: this.child.pid } : {}),
+            code: 'agent_process_crash',
+          })
+          throw unconfirmedReleaseFailure()
+        }
       }
     }
 
@@ -1112,4 +1275,273 @@ export async function cleanupWindowsPhysicalReceipt(
     operation?.signal,
   )
   return result === 'removed' || result === 'already_absent' ? result : 'unconfirmed'
+}
+
+function formatUuidBytes(bytes: Buffer): string {
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+function parseSealedReceiptWitness(bytes: Buffer): DecisionWindowsPhysicalWitness | undefined {
+  if (bytes.length !== RECEIPT_BYTES) return undefined
+  if (bytes.subarray(0, 8).toString('ascii') !== 'PACTOWN1') return undefined
+  if (bytes.readUInt32LE(8) !== 1 || bytes.readUInt32LE(12) !== RECEIPT_BYTES) return undefined
+  const ownerId = formatUuidBytes(bytes.subarray(16, 32))
+  const generation = formatUuidBytes(bytes.subarray(32, 48))
+  const receiptId = formatUuidBytes(bytes.subarray(48, 64))
+  const volumeSerial = bytes.readBigUInt64LE(64).toString(16).padStart(16, '0')
+  const fileId = bytes.subarray(72, 88).toString('hex')
+  const ownerPid = bytes.readUInt32LE(88)
+  const ownerTime = bytes.readBigUInt64LE(92).toString()
+  const bridgePid = bytes.readUInt32LE(100)
+  const bridgeTime = bytes.readBigUInt64LE(104).toString()
+  const rootPid = bytes.readUInt32LE(112)
+  const rootTime = bytes.readBigUInt64LE(116).toString()
+  const flags = bytes.readUInt32LE(124)
+  if (flags !== 31 || !ownerPid || ownerTime === '0' || !bridgePid || bridgeTime === '0') {
+    return undefined
+  }
+  const base = {
+    version: 2 as const,
+    platform: 'win32' as const,
+    ownerId,
+    generation,
+    protocolVersion: 1 as const,
+    receipt: { id: receiptId, volumeSerial, fileId },
+    owner: { pid: ownerPid, creationFileTime: ownerTime },
+  }
+  const candidate =
+    rootPid > 0 && rootTime !== '0'
+      ? {
+          ...base,
+          phase: 'contained' as const,
+          bridge: { pid: bridgePid, creationFileTime: bridgeTime },
+          root: { pid: rootPid, creationFileTime: rootTime },
+          atomicJob: true as const,
+          noBreakaway: true as const,
+        }
+      : {
+          ...base,
+          phase: 'allocated' as const,
+        }
+  const parsed = decisionPhysicalWitnessSchema.safeParse(candidate)
+  return parsed.success && parsed.data.platform === 'win32' ? parsed.data : undefined
+}
+
+async function readBoundedSealedReceipt(
+  fullPath: string,
+): Promise<DecisionWindowsPhysicalWitness | undefined> {
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(fullPath, constants.O_RDONLY)
+    const info = await handle.stat()
+    if (!info.isFile() || info.nlink !== 1 || info.size !== RECEIPT_BYTES) return undefined
+    const buffer = Buffer.alloc(RECEIPT_BYTES + 1)
+    let total = 0
+    while (total < buffer.length) {
+      // oxlint-disable-next-line no-await-in-loop -- Fixed 257-byte read ceiling on one pinned descriptor.
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total)
+      if (bytesRead === 0) break
+      total += bytesRead
+    }
+    if (total !== RECEIPT_BYTES) return undefined
+    return parseSealedReceiptWitness(buffer.subarray(0, RECEIPT_BYTES))
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+async function runReclaimOrphanOperation(
+  fullPath: string,
+  config: WindowsOwnedProcessConfiguration,
+  deadline: number,
+): Promise<PhysicalReceiptRetirementResult> {
+  if (remaining(deadline) <= 0) return 'unconfirmed'
+  let helper: Helper | undefined
+  let expired = false
+  let result: PhysicalReceiptRetirementResult = 'unconfirmed'
+  let write: Promise<void> | undefined
+  let answer: Promise<Buffer> | undefined
+  let rejectTimeout!: (error: Error) => void
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject
+  })
+  void timeoutPromise.catch(() => undefined)
+  const expire = () => {
+    if (expired) return
+    expired = true
+    helper?.control?.end()
+    rejectTimeout(failure())
+  }
+  const timer = setTimeout(expire, Math.max(1, remaining(deadline)))
+  const checkCurrent = () => {
+    if (remaining(deadline) <= 0) expire()
+    if (expired) throw failure()
+  }
+  try {
+    checkCurrent()
+    const executable = await Promise.race([lstat(config.windowsBridgeExecutable), timeoutPromise])
+    checkCurrent()
+    if (!executable.isFile() || executable.isSymbolicLink()) throw failure()
+    const canonical = await Promise.race([realpath(config.windowsBridgeExecutable), timeoutPromise])
+    checkCurrent()
+    if (canonical.toLowerCase() !== config.windowsBridgeExecutable.toLowerCase()) throw failure()
+    checkCurrent()
+    helper = startHelper(
+      config,
+      'reclaim-orphan',
+      undefined,
+      {},
+      () => false,
+      () => undefined,
+    )
+    checkCurrent()
+    const control = controlOf(helper)
+    answer = control.expect(17)
+    const request = new RequestWriter()
+    request.byte(1)
+    request.text(fullPath)
+    write = control.write(request.finish())
+    await Promise.race([write, timeoutPromise])
+    const response = await Promise.race([answer, timeoutPromise])
+    await Promise.race([helper.closed, timeoutPromise])
+    if (response.length === 2 && helper.process.exitCode === 0) {
+      if (response[1] === 1) result = 'removed'
+      else if (response[1] === 2) result = 'already_absent'
+    }
+  } catch {
+    result = 'unconfirmed'
+  } finally {
+    clearTimeout(timer)
+    helper?.control?.end()
+    const closingHelper = helper
+    if (closingHelper) {
+      void closingHelper.closed.finally(() => {
+        closingHelper.control?.dispose()
+      })
+      if (!expired && remaining(deadline) > 0) {
+        await Promise.race([
+          closingHelper.closed,
+          new Promise<void>((resolve) => setTimeout(resolve, Math.max(1, remaining(deadline)))),
+        ])
+      }
+    }
+    void Promise.allSettled([write, answer].filter((entry) => entry !== undefined))
+  }
+  return result
+}
+
+/**
+ * Cold-start reclamation of orphaned legacy Windows `.receipt` files using the native
+ * reparse-safe helper (zero raw `unlink()`). Sealed 256-byte receipts are removed only after
+ * read-only `prove` confirms old owner/bridge/root absence; 0-byte / 8-byte unsealed files are
+ * removed only when the helper acquires a non-blocking exclusive `FileLock`.
+ */
+export async function reclaimOrphanedWindowsReceipts(
+  selected?: WindowsOwnedProcessConfiguration,
+  options?: {
+    readonly maxEntries?: number | undefined
+    readonly activeReceiptIds?: ReadonlySet<string> | undefined
+    readonly deadlineAt?: number | undefined
+  },
+): Promise<{ readonly reclaimed: number; readonly skipped: number }> {
+  if (process.platform !== 'win32') return { reclaimed: 0, skipped: 0 }
+  const totalDeadlineAt = options?.deadlineAt ?? Date.now() + CLEANUP_MS
+  if (remaining(totalDeadlineAt) <= 0) return { reclaimed: 0, skipped: 0 }
+  let config: Readonly<WindowsOwnedProcessConfiguration>
+  try {
+    config = configured(selected)
+  } catch {
+    return { reclaimed: 0, skipped: 0 }
+  }
+  let dir: Awaited<ReturnType<typeof opendir>>
+  try {
+    const info = await lstat(config.receiptDirectory)
+    if (!info.isDirectory() || info.isSymbolicLink()) return { reclaimed: 0, skipped: 0 }
+    dir = await opendir(config.receiptDirectory)
+  } catch {
+    return { reclaimed: 0, skipped: 0 }
+  }
+  const maxEntries = Math.min(Math.max(1, options?.maxEntries ?? MAX_RECEIPTS * 2), 128)
+  const maxScannedEntries = 256
+  const candidates: string[] = []
+  let scannedEntries = 0
+  try {
+    for await (const entry of dir) {
+      scannedEntries += 1
+      if (scannedEntries > maxScannedEntries || candidates.length >= maxEntries) break
+      if (remaining(totalDeadlineAt) <= 0) break
+      if (!entry.isFile() || !/^[a-f0-9-]{36}\.receipt$/u.test(entry.name)) continue
+      const id = entry.name.slice(0, 36)
+      if (activeAllocatedReceiptIds.has(id) || options?.activeReceiptIds?.has(id)) continue
+      candidates.push(entry.name)
+    }
+  } catch {
+    // Best-effort bounded scan; proceed with entries already collected.
+  }
+  let reclaimed = 0
+  let skipped = 0
+  for (const name of candidates) {
+    if (remaining(totalDeadlineAt) <= 0) break
+    const id = name.slice(0, 36)
+    if (activeAllocatedReceiptIds.has(id) || options?.activeReceiptIds?.has(id)) {
+      skipped += 1
+      continue
+    }
+    const fullPath = join(config.receiptDirectory, name)
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- Bounded serial cold-start receipt reclamation.
+      info = await lstat(fullPath)
+    } catch {
+      continue
+    }
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 2048) {
+      skipped += 1
+      continue
+    }
+    if (info.size === RECEIPT_BYTES) {
+      // oxlint-disable-next-line no-await-in-loop -- Fixed 257-byte single-handle read.
+      const witness = await readBoundedSealedReceipt(fullPath)
+      if (!witness || `${witness.receipt.id}.receipt` !== name) {
+        skipped += 1
+        continue
+      }
+      // oxlint-disable-next-line no-await-in-loop -- Confirm owner/bridge/root absence before retiring.
+      const proven = await proveWindowsPhysicalRelease(witness, config, undefined, {
+        deadlineAt: totalDeadlineAt,
+      }).catch(() => false)
+      if (!proven || remaining(totalDeadlineAt) <= 0) {
+        skipped += 1
+        continue
+      }
+      // oxlint-disable-next-line no-await-in-loop -- Retire proven orphan receipt via native helper.
+      const retired = await cleanupWindowsPhysicalReceipt(witness, config, undefined, {
+        deadlineAt: totalDeadlineAt,
+      }).catch(() => 'unconfirmed' as const)
+      if (retired === 'removed' || retired === 'already_absent') reclaimed += 1
+      else skipped += 1
+      continue
+    }
+    if (info.size === 0 || info.size === 8) {
+      // oxlint-disable-next-line no-await-in-loop -- Reclaim unsealed orphan via native exclusive FileLock helper.
+      const retired = await runReclaimOrphanOperation(fullPath, config, totalDeadlineAt)
+      if (retired === 'removed' || retired === 'already_absent') reclaimed += 1
+      else skipped += 1
+      continue
+    }
+    skipped += 1
+  }
+  if (reclaimed > 0) {
+    recordDiagnostic({
+      scope: 'process',
+      operation: 'process',
+      phase: 'completed',
+      level: 'info',
+      count: reclaimed,
+    })
+  }
+  return { reclaimed, skipped }
 }

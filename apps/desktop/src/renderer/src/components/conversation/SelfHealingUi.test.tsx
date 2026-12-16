@@ -545,4 +545,52 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
     )
     expect(screen.queryByText(/你现在仍可直接发消息/u)).toBeNull()
   })
+
+  it('renders pre-dispatch start_failed warn notice with inline sanitized reason in en & zh-Hans', async () => {
+    const sessionId = crypto.randomUUID()
+    const issues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'codex',
+        generation: 1,
+        runId: 'run-start-failed',
+        phase: 'notice',
+        noticeTone: 'warn',
+        title: 'Codex couldn’t start before sending. Your message wasn’t sent — try again.',
+        titleKey: 'conversation.notice.start_failed',
+        titleParams: { agent: 'Codex' },
+        reason: 'Windows process ownership could not be confirmed.',
+        inputDisposition: 'not_submitted',
+        resultDisposition: 'unavailable',
+        action: 'none',
+      },
+    ])
+
+    stubLocale('en')
+    const { container } = render(
+      <LocaleProvider>
+        <SessionWarningCard value={issues} enabled />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /Codex couldn’t start before sending\. Your message wasn’t sent — try again\./u,
+        ),
+      ).toBeTruthy(),
+    )
+    expect(screen.getByText(/· Windows process ownership could not be confirmed\./u)).toBeTruthy()
+    expect(container.querySelector('[data-pact-session-notice="warn"]')).toBeTruthy()
+    cleanup()
+
+    stubLocale('zh-Hans')
+    render(
+      <LocaleProvider>
+        <SessionWarningCard value={issues} enabled />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(screen.getByText(/Codex 启动失败，消息未发出，请重试。/u)).toBeTruthy(),
+    )
+    expect(screen.getByText(/· Windows process ownership could not be confirmed\./u)).toBeTruthy()
+  })
 })

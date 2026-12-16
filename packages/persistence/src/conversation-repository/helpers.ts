@@ -36,6 +36,7 @@ import {
   conversationMessages,
   nativeAgentContexts,
   nativeRebuildOperations,
+  roleDelegations,
   sessionCheckpoints,
   sessions,
   type agentRunActivities,
@@ -49,6 +50,28 @@ import {
 } from './types.js'
 
 export const CONTEXT_CARRYOVER_MARKER = 'pact:system:context_carryover'
+
+export function clearStaleDelegationResumeFailuresTx(
+  transaction: Pick<PactDrizzleDatabase, 'update'>,
+  sessionId: string,
+  now: string,
+): void {
+  transaction
+    .update(roleDelegations)
+    .set({
+      resumeFailureReason: null,
+      resumeFailedAt: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        isNotNull(roleDelegations.resumeFailedAt),
+        isNull(roleDelegations.resumeLeadRunId),
+      ),
+    )
+    .run()
+}
 
 export function storedReceivedMetadata(json: string) {
   const value: unknown = JSON.parse(json)

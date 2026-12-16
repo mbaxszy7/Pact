@@ -258,7 +258,8 @@ export function SessionWarningCard({
                 {visibleIssues.length > 1 && issue.roleDisplayName
                   ? `${issue.roleDisplayName} · `
                   : null}
-                {titleText}
+                <span className={reasonText ? 'font-medium' : undefined}>{titleText}</span>
+                {reasonText ? <span className="opacity-80"> · {reasonText}</span> : null}
               </span>
               {issue.action === 'open_setup' && onOpenSetup ? (
                 <button

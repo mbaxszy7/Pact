@@ -105,6 +105,7 @@ export interface CodexAdapterRuntime {
   readonly processFactory?: CodexProcessFactory | undefined
   readonly nativeReadOptions: { storageRoot?: string }
   readonly ipcTraffic?: LogicalIpcWorkerTraffic | undefined
+  readonly shouldDeferIdleDisconnect?: (() => boolean) | undefined
   latestExecutorId: string
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
@@ -119,7 +120,6 @@ export interface CodexAdapterRuntime {
       }
     | undefined
   featureProbe: { stop: () => void; task: Promise<string[]> } | undefined
-  closingConnection: Promise<void> | undefined
   processCwd: string | undefined
   processStorageRoot: string | undefined
   processEnvironmentKey: string | undefined
@@ -261,16 +261,23 @@ export interface CodexConnectionManagerPort {
     physicalWitness?: (
       ownerId: string,
     ) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
+    isReleased?: (() => boolean) | undefined
+    whenReleased?: (() => Promise<void>) | undefined
+    needsReleaseProbe?: boolean | undefined
   }>
   startProcess(
     cwd: string,
     storageRoot?: string,
     env?: NodeJS.ProcessEnv,
     signal?: AbortSignal,
+    options?: { readonly ephemeral?: boolean | undefined },
   ): Promise<{
     child: ChildProcessWithoutNullStreams
     close: (deadlineAt?: number) => Promise<void>
     physicalWitness: (ownerId: string) => Promise<import('@pact/contracts').DecisionPhysicalWitness>
+    isReleased?: (() => boolean) | undefined
+    whenReleased?: (() => Promise<void>) | undefined
+    needsReleaseProbe?: boolean | undefined
   }>
   awaitSettingsBarrier(
     connection: CodexAppServerConnection,
@@ -450,6 +457,9 @@ export interface CodexRunConfiguration {
 type OwnedCodexProcess = {
   child: ChildProcessWithoutNullStreams
   close: (deadlineAt?: number) => Promise<void>
+  isReleased?: (() => boolean) | undefined
+  whenReleased?: (() => Promise<void>) | undefined
+  needsReleaseProbe?: boolean | undefined
 }
 export type CodexProcessFactory = (
   cwd: string,
