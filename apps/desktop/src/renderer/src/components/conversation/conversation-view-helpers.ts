@@ -1,4 +1,5 @@
 import { Bot, CornerUpLeft } from 'lucide-react'
+import { useEffect, useState } from 'react'
 
 import type {
   AgentRun,
@@ -53,8 +54,79 @@ export const EMPTY_COMMENTS: AnchoredComment[] = []
 export const ignoreSkillChanges = (_value: SkillSelection[]): void => undefined
 
 export const TRANSCRIPT_OVERSCAN = 4
+const SLOW_LOAD_INDICATOR_DELAY_MS = 180
+const COLD_ARRIVE_DURATION_MS = 160
 export const CONVERSATION_WIDTH = 'w-full max-w-[var(--pact-conversation-max-width)]'
 export const OLDER_HISTORY_SCROLL_THRESHOLD = 160
+
+/** Tracks delayed slow-load placeholder visibility and one-shot cold initial arrival. */
+export function useTranscriptHandoff(options: {
+  readonly hasSnapshot: boolean
+  readonly hasRows: boolean
+  readonly loading: boolean
+  readonly hasReadError: boolean
+  readonly visible: boolean
+  readonly warmRefreshPending: boolean
+}): {
+  readonly showSlowLoading: boolean
+  readonly listArriveClass: string | undefined
+  readonly emptyStateClass: string
+} {
+  const { hasSnapshot, hasRows, loading, hasReadError, visible, warmRefreshPending } = options
+  const [slowLoadingReady, setSlowLoadingReady] = useState(false)
+  const [arrival, setArrival] = useState<'pending' | 'cold-list' | 'cold-empty' | 'settled'>(() =>
+    hasSnapshot ? 'settled' : 'pending',
+  )
+  const waitingForColdSnapshot = !hasSnapshot && loading && !hasReadError && visible
+  if (!waitingForColdSnapshot && slowLoadingReady) setSlowLoadingReady(false)
+  if (arrival === 'pending' && hasSnapshot) {
+    setArrival(warmRefreshPending ? 'settled' : hasRows ? 'cold-list' : 'cold-empty')
+  } else if (arrival === 'cold-empty' && hasRows) {
+    setArrival('settled')
+  }
+  useEffect(() => {
+    if (!waitingForColdSnapshot) return undefined
+    const timer = window.setTimeout(() => setSlowLoadingReady(true), SLOW_LOAD_INDICATOR_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [waitingForColdSnapshot])
+  useEffect(() => {
+    if (arrival !== 'cold-list' && arrival !== 'cold-empty') return undefined
+    const timer = window.setTimeout(() => setArrival('settled'), COLD_ARRIVE_DURATION_MS)
+    return () => window.clearTimeout(timer)
+  }, [arrival])
+  return {
+    showSlowLoading: waitingForColdSnapshot && slowLoadingReady,
+    listArriveClass: arrival === 'cold-list' ? 'pact-transcript-cold-arrive' : undefined,
+    emptyStateClass:
+      arrival === 'cold-empty'
+        ? 'my-auto py-spacious text-center pact-transcript-cold-arrive'
+        : 'my-auto py-spacious text-center',
+  }
+}
+
+/** Computes mounted virtual row indexes, seeding the bottom tail before initial scroll settles. */
+export function buildTranscriptVirtualRange(
+  rangeCount: number,
+  defaultIndexes: readonly number[],
+  pinnedIndexes: readonly number[],
+  maxItems: number,
+  preferInitialTail: boolean,
+): number[] {
+  const indexes = new Set(pinnedIndexes.slice(0, maxItems))
+  if (preferInitialTail && rangeCount > 0) {
+    const tailCount = Math.min(rangeCount, TRANSCRIPT_OVERSCAN * 2 + 4, maxItems)
+    for (let index = rangeCount - tailCount; index < rangeCount; index += 1) {
+      if (indexes.size >= maxItems) break
+      indexes.add(index)
+    }
+    return [...indexes].toSorted((a, b) => a - b)
+  }
+  for (const index of defaultIndexes) {
+    if (indexes.size >= maxItems) break
+    indexes.add(index)
+  }
+  return [...indexes].toSorted((a, b) => a - b)
+}
 const WORKSPACE_FILES_LRU_LIMIT = 8
 const MAX_CONCURRENT_WORKSPACE_FILE_LOADS = 2
 const MAX_WORKSPACE_FILE_LOAD_WAITERS = 12

@@ -21,6 +21,7 @@ import {
   advanceSkippedNewerFloor,
   applyPatchRemovedMessageSequences,
   canReuseActiveLatestRead,
+  canStashWarmWindowEntry,
   clearReachedFloor,
   hasExplicitAroundNavigation,
   INITIAL_SYNC_TIMEOUT_MS,
@@ -31,14 +32,18 @@ import {
   queuePendingPageNavigation,
   readActivityBody,
   readSentComments,
+  type ActiveInitialReadOwner,
   type ActivePageRead,
   type ConversationProjectionCallbacks,
   type ConversationProjectionControllerOptions,
   type ConversationProjectionSnapshot,
   type ConversationReadTransport,
+  type GapRecoveryBudget,
+  type InitialPatchBuffer,
   type NativeInputDraft,
   type ObservationFloor,
   type PendingPageNavigation,
+  type SelectSessionOptions,
   type SkippedNewerPatchFloor,
 } from './conversation-draft-helpers'
 import {
@@ -74,33 +79,6 @@ export type {
 
 const EMPTY_REMOVED_MESSAGES: ReadonlyMap<string, number> = new Map()
 
-interface InitialPatchBuffer {
-  readonly sessionId: string
-  readonly generation: number
-  readonly startedIncarnation: string | undefined
-  readonly startedNavigationGeneration: number
-  readonly aroundMessageId: string | undefined
-  patches: ConversationPatch[]
-  bytes: number
-  overflow: boolean
-  readonly deadline: number
-  expiryTimer?: ReturnType<typeof setTimeout> | undefined
-  receivedAt?: number | undefined
-  readonly resyncGeneration: number
-}
-
-interface GapRecoveryBudget {
-  readonly intentKey: string
-  attemptsUsed: number
-  readonly deadlineAt: number
-}
-
-interface ActiveInitialReadOwner {
-  readonly generation: number
-  readonly cancel: () => void
-  timer: ReturnType<typeof setTimeout> | undefined
-}
-
 // Renderer initial/resume owner: <= 64 early Patches / 1 MiB (docs/technical-foundation.md).
 const EARLY_PATCH_BUFFER_BYTES = CONVERSATION_STREAM_BATCH_BYTES
 
@@ -128,6 +106,7 @@ const DEFAULT_CONVERSATION_READ_TRANSPORT: ConversationReadTransport = {
  */
 export class ConversationProjectionController {
   private sessionId: string | undefined
+  private scopeKey: string | undefined
   private visible: boolean
   private projectionActive: boolean
   private readonly transport: ConversationReadTransport
@@ -236,6 +215,7 @@ export class ConversationProjectionController {
 
   constructor(options: ConversationProjectionControllerOptions) {
     this.sessionId = options.sessionId
+    this.scopeKey = options.scopeKey
     this.visible = options.visible ?? true
     this.projectionActive = options.projectionActive ?? this.visible
     this.transport = options.transport ?? DEFAULT_CONVERSATION_READ_TRANSPORT
@@ -257,6 +237,7 @@ export class ConversationProjectionController {
       onAcknowledgePatch: options.onAcknowledgePatch,
       onReceivedInputIds: options.onReceivedInputIds,
       onWindowCommitted: options.onWindowCommitted,
+      canStashWarmWindow: options.canStashWarmWindow,
       disableAutoInterest: options.disableAutoInterest,
       ensureSessionInterest: options.ensureSessionInterest,
       waitForInterest: options.waitForInterest,
@@ -367,28 +348,41 @@ export class ConversationProjectionController {
     }
   }
 
-  selectSession(
-    nextSessionId: string | undefined,
-    options?: { readonly preserveOutgoing?: boolean | undefined },
-  ): void {
-    if (nextSessionId === this.sessionId) return
+  selectSession(nextSessionId: string | undefined, options?: SelectSessionOptions): void {
+    const forceReset =
+      Boolean(options?.forceReset) ||
+      (options?.scopeKey !== undefined && options.scopeKey !== this.scopeKey)
+    if (nextSessionId === this.sessionId && !forceReset) return
     const previousSessionId = this.sessionId
-    const allowStash =
-      options?.preserveOutgoing !== false &&
-      previousSessionId !== this.suppressStashForSessionId &&
-      previousSessionId !== this.hiddenStaleSessionId
+    const outgoing = this.window
+    const canStashOutgoing = canStashWarmWindowEntry({
+      sessionId: previousSessionId,
+      window: outgoing,
+      forceReset,
+      preserveOutgoing: options?.preserveOutgoing !== false,
+      suppressStashForSessionId: this.suppressStashForSessionId,
+      hiddenStaleSessionId: this.hiddenStaleSessionId,
+      warmWindowVerified: this.warmWindowVerified,
+      gapRecoveryPending: this.gapRecoveryPending,
+      readingPositionLost: this.readingPositionLost,
+      pageError: this.pageError,
+      warmGapFloor: this.warmGapFloor,
+      warmDestructiveSequence: this.warmDestructiveSequence,
+      skippedNewerPatch: this.skippedNewerPatch,
+      policy: this.callbacks.canStashWarmWindow,
+    })
     this.suppressStashForSessionId = undefined
     this.hiddenStaleSessionId = undefined
-    if (
-      allowStash &&
-      previousSessionId &&
-      this.window &&
-      this.window.view.sessionId === previousSessionId
-    ) {
-      this.warmWindows.set(previousSessionId, this.window, this.windowCachedAt ?? this.now())
+    if (forceReset) {
+      this.warmWindows.clear()
+      this.markedRead = undefined
+      this.confirmedRead = undefined
+      if (options?.scopeKey !== undefined) this.scopeKey = options.scopeKey
+    } else if (canStashOutgoing && previousSessionId && outgoing) {
+      this.warmWindows.set(previousSessionId, outgoing, this.windowCachedAt ?? this.now())
     }
     this.sessionId = nextSessionId
-    if (this.initialPatches?.sessionId !== nextSessionId) {
+    if (forceReset || this.initialPatches?.sessionId !== nextSessionId) {
       this.cancelActiveInitialRead()
       this.clearInitialPatches()
     }
@@ -404,7 +398,11 @@ export class ConversationProjectionController {
     this.lastActivityRestoreKey = undefined
     this.loadingArtifacts = undefined
     this.artifactError = undefined
-    const restoredWarm = nextSessionId ? this.warmWindows.take(nextSessionId) : undefined
+    if (nextSessionId && options?.restoreWarm === false) this.warmWindows.delete(nextSessionId)
+    const restoredWarm =
+      !forceReset && nextSessionId && options?.restoreWarm !== false
+        ? this.warmWindows.take(nextSessionId)
+        : undefined
     this.window = restoredWarm?.window
     this.readingMessageId = undefined
     this.readingPositionLost = false
@@ -2462,6 +2460,7 @@ export class ConversationProjectionController {
 
   private buildSnapshot(): ConversationProjectionSnapshot {
     return {
+      scopeKey: this.scopeKey,
       window: this.window,
       readingPositionLost: this.readingPositionLost,
       readPending: this.readPending,

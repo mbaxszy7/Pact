@@ -76,6 +76,10 @@ export function useConversation(
     projectionActive?: boolean | undefined
     maxWarmWindows?: number | undefined
     warmCacheScopeKey?: string | undefined
+    skipWarmRestore?: boolean | undefined
+    canStashWarmWindow?:
+      | ((window: import('./conversation-window').ConversationWindow) => boolean)
+      | undefined
   },
 ): ConversationFlow {
   const { t, tKey } = useI18n()
@@ -121,6 +125,7 @@ export function useConversation(
       composerStore.releaseSupersededQueueReturn(next)
     },
     disableAutoInterest,
+    canStashWarmWindow: hookOptions?.canStashWarmWindow,
     ensureSessionInterest: hookOptions?.ensureSessionInterest,
     waitForInterest: hookOptions?.waitForInterest,
   })
@@ -129,6 +134,7 @@ export function useConversation(
     () =>
       new ConversationProjectionController({
         sessionId,
+        scopeKey: hookOptions?.warmCacheScopeKey,
         visible,
         projectionActive: isProjectionActive,
         maxWarmWindows: hookOptions?.maxWarmWindows,
@@ -165,12 +171,14 @@ export function useConversation(
         composerStore.releaseSupersededQueueReturn(next)
       },
       disableAutoInterest,
+      canStashWarmWindow: hookOptions?.canStashWarmWindow,
       ensureSessionInterest: hookOptions?.ensureSessionInterest,
       waitForInterest: hookOptions?.waitForInterest,
     })
   }, [
     composerStore,
     disableAutoInterest,
+    hookOptions?.canStashWarmWindow,
     hookOptions?.ensureSessionInterest,
     hookOptions?.onCatalogSessionPatch,
     hookOptions?.onCatalogSessionRead,
@@ -193,23 +201,29 @@ export function useConversation(
     }
   }, [composerStore, projection])
 
-  const prevWarmCacheScopeKeyRef = useRef(hookOptions?.warmCacheScopeKey)
+  const warmCacheScopeKey = hookOptions?.warmCacheScopeKey
+  const skipWarmRestore = Boolean(hookOptions?.skipWarmRestore)
   useLayoutEffect(() => {
-    const scopeChanged = prevWarmCacheScopeKeyRef.current !== hookOptions?.warmCacheScopeKey
+    const scopeChanged = projection.getSnapshot().scopeKey !== warmCacheScopeKey
     if (scopeChanged) {
-      prevWarmCacheScopeKeyRef.current = hookOptions?.warmCacheScopeKey
       projection.evictWarmWindows()
     }
     composerStore.setActiveSession(sessionId)
-    projection.selectSession(sessionId, scopeChanged ? { preserveOutgoing: false } : undefined)
+    projection.selectSession(sessionId, {
+      preserveOutgoing: !scopeChanged,
+      restoreWarm: !scopeChanged && !skipWarmRestore,
+      forceReset: scopeChanged,
+      scopeKey: warmCacheScopeKey,
+    })
     projection.setVisibility(visible, isProjectionActive)
   }, [
     composerStore,
-    hookOptions?.warmCacheScopeKey,
     isProjectionActive,
     projection,
     sessionId,
+    skipWarmRestore,
     visible,
+    warmCacheScopeKey,
   ])
 
   const composerSnapshot = useSyncExternalStore(
@@ -240,11 +254,21 @@ export function useConversation(
   })
   const refetchConversation = query.refetch
 
+  const prevRefetchScopeRef = useRef(warmCacheScopeKey)
   useEffect(() => {
+    const scopeSwitched = prevRefetchScopeRef.current !== warmCacheScopeKey
+    prevRefetchScopeRef.current = warmCacheScopeKey
     // Selection changes must activate even a fresh cached page (gcTime:0 is
-    // asynchronous). Join an existing fetch instead of duplicating its read.
+    // asynchronous). Join an existing fetch instead of duplicating its read,
+    // except across a host scope switch where the prior host's fetch must be cancelled.
     if (sessionId && isProjectionActive) {
-      void refetchConversation({ cancelRefetch: false })
+      if (scopeSwitched) {
+        void queryClient.cancelQueries({
+          queryKey: conversationQueryKeys.session(sessionId),
+          exact: true,
+        })
+      }
+      void refetchConversation({ cancelRefetch: scopeSwitched })
     } else {
       projection.deactivate()
       if (sessionId) {
@@ -254,7 +278,14 @@ export function useConversation(
         })
       }
     }
-  }, [isProjectionActive, projection, queryClient, refetchConversation, sessionId])
+  }, [
+    isProjectionActive,
+    projection,
+    queryClient,
+    refetchConversation,
+    sessionId,
+    warmCacheScopeKey,
+  ])
 
   useEffect(() => {
     // Positive durable receipts settle once regardless of subsequent refresh state or errors.
@@ -265,10 +296,11 @@ export function useConversation(
     }
   }, [composerStore, query.data])
 
+  const scopeMatched = projectionSnapshot.scopeKey === warmCacheScopeKey
   useEffect(() => {
-    if (query.isError || query.isFetching) return
+    if (query.isError || query.isFetching || !scopeMatched) return
     projection.applyInitialPage(query.data, query.dataUpdatedAt)
-  }, [projection, query.data, query.dataUpdatedAt, query.isError, query.isFetching])
+  }, [projection, query.data, query.dataUpdatedAt, query.isError, query.isFetching, scopeMatched])
 
   useEffect(
     () => () => {
@@ -448,7 +480,9 @@ export function useConversation(
   const currentOperations = sessionId ? composerSnapshot.operationsBySession[sessionId] : undefined
   const composerDraft = sessionId ? composerSnapshot.draftsBySession[sessionId] : undefined
   const visibleWindow =
-    projectionSnapshot.window?.view.sessionId === sessionId ? projectionSnapshot.window : undefined
+    scopeMatched && projectionSnapshot.window?.view.sessionId === sessionId
+      ? projectionSnapshot.window
+      : undefined
 
   return {
     snapshot: visibleWindow?.view,
@@ -548,7 +582,8 @@ export function useConversation(
       firstDraftPage,
       draftsLoading:
         !visibleWindow ||
-        projectionSnapshot.draftsReadyRevision !== visibleWindow.view.commentsRevision,
+        projectionSnapshot.draftsReadyRevision !== visibleWindow.view.commentsRevision ||
+        (projectionSnapshot.warmUnverified && query.isError),
       draftError: Boolean(visibleWindow && projectionSnapshot.draftError),
       retryDrafts,
       retryComments,

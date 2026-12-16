@@ -44,14 +44,17 @@ import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import {
+  buildTranscriptVirtualRange,
   hasRecordingWarning,
   hasVisibleChanges,
   isDelegatedSpecialistMessage,
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
+  useTranscriptHandoff,
 } from './conversation-view-helpers'
 import { activitySegmentKey, conversationWindowStartOrder } from './conversation-window'
 import {
+  captureTranscriptSelectionRestore,
   clearMessagePulse,
   clearProjectionHighlight,
   focusProjectionRange,
@@ -60,7 +63,6 @@ import {
   pulseMessageTarget,
   reportSelectionSource,
   reportSourceSelector,
-  selectedTextRange,
 } from './message-selection'
 
 const TIMELINE_JUMP_TOP_OFFSET_PX = 28
@@ -163,6 +165,15 @@ export function useConversationTranscriptVirtualizer(
     atLatestTail: true,
   })
   const [focusedRowKey, setFocusedRowKey] = useState<string>()
+  const [initialTailSettledForSession, setInitialTailSettledForSession] = useState<string>()
+  const sessionIdRef = useRef(snapshot?.sessionId)
+  const settleInitialTail = useCallback((): void => {
+    const id = sessionIdRef.current
+    if (id) setInitialTailSettledForSession((current) => (current === id ? current : id))
+  }, [])
+  useLayoutEffect(() => {
+    sessionIdRef.current = snapshot?.sessionId
+  }, [snapshot?.sessionId])
   const olderRequestedRef = useRef(false)
   const scrollIntentRef = useRef<'older' | 'newer' | 'drag' | 'start' | undefined>(undefined)
   const lastScrollRef = useRef({ top: 0, backward: false })
@@ -1219,6 +1230,36 @@ export function useConversationTranscriptVirtualizer(
     activityOwnerMessageByRun,
   ])
 
+  const transcriptHandoff = useTranscriptHandoff({
+    hasSnapshot: Boolean(snapshot),
+    hasRows: rows.length > 0,
+    loading,
+    hasReadError: Boolean(history.readError),
+    visible,
+    warmRefreshPending: Boolean(history.warmRefreshPending),
+  })
+  const hasExplicitNavigation = Boolean(
+    history.window?.sourceMessageId ||
+    requestedResponse ||
+    (messageNavigation &&
+      dismissedNavigation !== messageNavigation &&
+      !messageNavigation.plan &&
+      !isNavigationApplied(messageNavigation)),
+  )
+  if (
+    snapshot?.sessionId &&
+    initialTailSettledForSession !== snapshot.sessionId &&
+    hasExplicitNavigation
+  ) {
+    setInitialTailSettledForSession(snapshot.sessionId)
+  }
+  const needsInitialTailRange = Boolean(
+    snapshot?.sessionId &&
+    rows.length > 0 &&
+    initialTailSettledForSession !== snapshot.sessionId &&
+    !hasExplicitNavigation,
+  )
+
   // oxlint-disable-next-line react/incompatible-library -- The transcript viewport owner consumes this mutable instance directly, never through memoized props.
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -1232,17 +1273,20 @@ export function useConversationTranscriptVirtualizer(
     scrollMargin: listOffset,
     scrollPaddingStart: TIMELINE_JUMP_TOP_OFFSET_PX,
     rangeExtractor: useCallback(
-      (range) => {
-        const indexes = new Set(pinnedIndexes.slice(0, CONVERSATION_WINDOW_MESSAGES))
-        for (const index of defaultRangeExtractor(range)) {
-          if (indexes.size >= CONVERSATION_WINDOW_MESSAGES) break
-          indexes.add(index)
-        }
-        return [...indexes].toSorted((a, b) => a - b)
-      },
-      [pinnedIndexes],
+      (range) =>
+        buildTranscriptVirtualRange(
+          range.count,
+          defaultRangeExtractor(range),
+          pinnedIndexes,
+          CONVERSATION_WINDOW_MESSAGES,
+          needsInitialTailRange,
+        ),
+      [needsInitialTailRange, pinnedIndexes],
     ),
   })
+  if (needsInitialTailRange && snapshot?.sessionId && (virtualizer.scrollOffset ?? 0) > 0) {
+    setInitialTailSettledForSession(snapshot.sessionId)
+  }
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     if (scrollIntentRef.current === 'start') return false
     const top = transcriptRef.current?.scrollTop ?? instance.scrollOffset ?? 0
@@ -1327,6 +1371,7 @@ export function useConversationTranscriptVirtualizer(
         previous?.runId === plan?.runId && previous?.version === plan?.version ? previous : plan,
       )
       if (ids.length > 0) {
+        settleInitialTail()
         stickToBottomRef.current = false
         scrollIntentRef.current = undefined
       }
@@ -1336,7 +1381,7 @@ export function useConversationTranscriptVirtualizer(
     }
     document.addEventListener('selectionchange', protectSelection)
     return () => document.removeEventListener('selectionchange', protectSelection)
-  }, [])
+  }, [settleInitialTail])
 
   useEffect(() => {
     if (historyResyncToken === 0) {
@@ -1364,22 +1409,11 @@ export function useConversationTranscriptVirtualizer(
     clearMessagePulse()
     cancelNavigation?.()
     const transcript = transcriptRef.current
-    const selection = window.getSelection()
-    const host =
-      selection?.anchorNode instanceof HTMLElement
-        ? selection.anchorNode.closest<HTMLElement>('[data-pact-message-content]')
-        : selection?.anchorNode?.parentElement?.closest<HTMLElement>('[data-pact-message-content]')
-    const selectedId = host?.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
-    const plan = host ? planSelectionSource(host) : undefined
-    const report = host ? reportSelectionSource(host) : undefined
-    const selected =
-      snapshot?.messages.find((message) => message.id === selectedId)?.state !== 'streaming' &&
-      selection &&
-      !selection.isCollapsed &&
-      host &&
-      transcript?.contains(host)
-        ? selectedTextRange(host, selection, CONVERSATION_MARKDOWN_BYTES)
-        : undefined
+    const selected = captureTranscriptSelectionRestore(
+      snapshot?.messages,
+      CONVERSATION_MARKDOWN_BYTES,
+      { container: transcript, useAnchorNode: true },
+    )
     const anchor = visibleReadingSource()
     const row = anchor?.element
     if (!anchor || !row || (stickToBottomRef.current && !selected)) {
@@ -1390,22 +1424,11 @@ export function useConversationTranscriptVirtualizer(
       messageId: anchor.messageId,
       top: row.getBoundingClientRect().top,
       ...(anchor.plan ? { plan: anchor.plan } : {}),
-      ...(selected && selectedId
-        ? {
-            selection: {
-              messageId: selectedId,
-              highlight: isProjectionHighlightOwned(),
-              startOffset: selected.startOffset,
-              endOffset: selected.endOffset,
-              ...(plan ? { plan } : {}),
-              ...(report ? { report } : {}),
-            },
-          }
-        : {}),
+      ...(selected ? { selection: selected } : {}),
     }
-    setRestorationMessageIds([anchor.messageId, ...(selected && selectedId ? [selectedId] : [])])
-    setRestorationPlan(anchor.plan ?? (selected ? plan : undefined))
-    setRestorationReport(selected ? report : undefined)
+    setRestorationMessageIds([anchor.messageId, ...(selected ? [selected.messageId] : [])])
+    setRestorationPlan(anchor.plan ?? selected?.plan)
+    setRestorationReport(selected?.report)
     protectReading(anchor.messageId)
     stickToBottomRef.current = false
     scrollIntentRef.current = undefined
@@ -1581,13 +1604,28 @@ export function useConversationTranscriptVirtualizer(
 
   useEffect(() => {
     const token = historyResyncToken
-    if (!visible || !token || token === appliedGapResyncRef.current || historyLoading) return
+    if (
+      !visible ||
+      !token ||
+      token === appliedGapResyncRef.current ||
+      historyLoading ||
+      history.warmRefreshPending
+    ) {
+      return
+    }
     appliedGapResyncRef.current = token
+    if (!gapRecoveryPending) return
     cancelPrepend()
     scrollIntentRef.current = undefined
     const transcript = transcriptRef.current
     const firstVisible = visibleReadingSource()
-    if (!firstVisible || !transcript) {
+    const selected = captureTranscriptSelectionRestore(
+      snapshot?.messages,
+      CONVERSATION_MARKDOWN_BYTES,
+    )
+    const preserveLatestTail =
+      stickToBottomRef.current && !hasNewerHistory && !history.window?.sourceMessageId && !selected
+    if (!firstVisible || !transcript || preserveLatestTail) {
       historyReadDirectionRef.current = { mode: 'gap_latest' }
       gapRestoreRef.current = undefined
       setRestorationPlan(undefined)
@@ -1600,64 +1638,34 @@ export function useConversationTranscriptVirtualizer(
     }
     const row = firstVisible.element
     if (!row) return
-    const selection = window.getSelection()
-    const selectionHost = (() => {
-      if (!selection || selection.rangeCount !== 1) return undefined
-      const node = selection.getRangeAt(0).commonAncestorContainer
-      return (
-        (node instanceof HTMLElement
-          ? node.closest<HTMLElement>('[data-pact-message-content]')
-          : node.parentElement?.closest<HTMLElement>('[data-pact-message-content]')) ?? undefined
-      )
-    })()
-    const selectedMessageId =
-      selectionHost?.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
-    const plan = selectionHost ? planSelectionSource(selectionHost) : undefined
-    const report = selectionHost ? reportSelectionSource(selectionHost) : undefined
-    const selected =
-      selectedMessageId &&
-      snapshot?.messages.find((message) => message.id === selectedMessageId)?.state !==
-        'streaming' &&
-      selection &&
-      selectionHost
-        ? selectedTextRange(selectionHost, selection, CONVERSATION_MARKDOWN_BYTES)
-        : undefined
     gapRestoreRef.current = {
       messageId: firstVisible.messageId,
       top: row.getBoundingClientRect().top,
       ...(firstVisible.plan ? { plan: firstVisible.plan } : {}),
-      ...(selected && selectedMessageId
-        ? {
-            selection: {
-              messageId: selectedMessageId,
-              startOffset: selected.startOffset,
-              endOffset: selected.endOffset,
-              highlight: isProjectionHighlightOwned(),
-              ...(plan ? { plan } : {}),
-              ...(report ? { report } : {}),
-            },
-          }
-        : {}),
+      ...(selected ? { selection: selected } : {}),
     }
-    setRestorationMessageIds([
-      firstVisible.messageId,
-      ...(selected && selectedMessageId ? [selectedMessageId] : []),
-    ])
-    setRestorationPlan(firstVisible.plan ?? (selected ? plan : undefined))
-    setRestorationReport(selected ? report : undefined)
+    setRestorationMessageIds([firstVisible.messageId, ...(selected ? [selected.messageId] : [])])
+    setRestorationPlan(firstVisible.plan ?? selected?.plan)
+    setRestorationReport(selected?.report)
     historyReadDirectionRef.current = { mode: 'gap_around', messageId: firstVisible.messageId }
+    settleInitialTail()
     stickToBottomRef.current = false
     void recoverFromGap(firstVisible.messageId)
   }, [
     historyResyncToken,
     visible,
     historyLoading,
+    history.warmRefreshPending,
+    history.window?.sourceMessageId,
+    gapRecoveryPending,
+    hasNewerHistory,
     recoverFromGap,
     loadLatestForGap,
     protectReading,
     snapshot?.messages,
     visibleReadingSource,
     cancelPrepend,
+    settleInitialTail,
   ])
 
   useEffect(() => {
@@ -1682,18 +1690,22 @@ export function useConversationTranscriptVirtualizer(
             transcript.getBoundingClientRect().top +
             transcript.scrollTop,
         )
-      if (transcript && !document.hidden && stickToBottomRef.current)
+      if (transcript && !document.hidden && stickToBottomRef.current) {
         transcript.scrollTop = transcript.scrollHeight
+        if (transcript.scrollHeight <= transcript.clientHeight + 1) settleInitialTail()
+      }
     })
     observer.observe(content)
     return () => observer.disconnect()
-  }, [])
+  }, [settleInitialTail])
 
   useEffect(() => {
     if (!visible || !messageNavigation || dismissedNavigation === messageNavigation)
       return undefined
     if (isNavigationApplied(messageNavigation)) return undefined
     if (messageNavigation.plan) return undefined
+    if (history.warmRefreshPending) return undefined
+    settleInitialTail()
     cancelPrepend()
     responseNavGenerationRef.current += 1
     setRequestedResponse(undefined)
@@ -1821,6 +1833,7 @@ export function useConversationTranscriptVirtualizer(
     hasProtectedSelection,
     messageNavigation,
     queuedInputId,
+    history.warmRefreshPending,
     history.window?.sourceMessageId,
     visible,
     navigationMessage,
@@ -1829,6 +1842,7 @@ export function useConversationTranscriptVirtualizer(
     runsById,
     virtualizer,
     cancelPrepend,
+    settleInitialTail,
     isNavigationApplied,
     markNavigationApplied,
   ])
@@ -1933,6 +1947,7 @@ export function useConversationTranscriptVirtualizer(
     const element = firstVisible ? messageRefs.current.get(firstVisible.id) : undefined
     if (!firstVisible || !element) return
     olderRequestedRef.current = true
+    settleInitialTail()
     responseNavGenerationRef.current += 1
     setRequestedResponse(undefined)
     scrollIntentRef.current = undefined
@@ -1951,7 +1966,7 @@ export function useConversationTranscriptVirtualizer(
     } finally {
       olderRequestedRef.current = false
     }
-  }, [snapshot, history, hasProtectedSelection, hasOlderHistory])
+  }, [snapshot, history, hasProtectedSelection, hasOlderHistory, settleInitialTail])
 
   const retireNavigationForLatest = useCallback((): void => {
     responseNavGenerationRef.current += 1
@@ -2118,12 +2133,14 @@ export function useConversationTranscriptVirtualizer(
     gapRestoreRef.current?.selection?.startOffset ?? messageNavigation?.startOffset
 
   const beginDetailRead = useCallback((): void => {
+    settleInitialTail()
     stickToBottomRef.current = false
     scrollIntentRef.current = undefined
-  }, [])
+  }, [settleInitialTail])
 
   const viewSavedResponse = useCallback(
     (messageId: string): void => {
+      settleInitialTail()
       cancelPrepend()
       clearMessagePulse()
       stickToBottomRef.current = false
@@ -2137,7 +2154,7 @@ export function useConversationTranscriptVirtualizer(
       setRestorationMessageIds([messageId])
       void history.ensureMessage(messageId)
     },
-    [cancelPrepend, history],
+    [cancelPrepend, history, settleInitialTail],
   )
 
   const syncActiveTimelineAnchor = useCallback(
@@ -2223,6 +2240,7 @@ export function useConversationTranscriptVirtualizer(
   const jumpToTimelineTurn = useCallback(
     (userMessageId: string): void => {
       if (!snapshot) return
+      settleInitialTail()
       cancelPrepend()
       dismissCommentNavigation()
       gapRestoreRef.current = undefined
@@ -2252,7 +2270,7 @@ export function useConversationTranscriptVirtualizer(
       setRestorationMessageIds([userMessageId])
       void history.ensureMessage(userMessageId, { historicalSource: false })
     },
-    [cancelPrepend, dismissCommentNavigation, history, protectReading, snapshot],
+    [cancelPrepend, dismissCommentNavigation, history, protectReading, settleInitialTail, snapshot],
   )
 
   const handleInputHeightDelta = useCallback(
@@ -2303,15 +2321,17 @@ export function useConversationTranscriptVirtualizer(
 
   const handleTranscriptPointerDown = useCallback(
     (event: PointerEvent<HTMLElement>): void => {
+      settleInitialTail()
       cancelPrepend()
       scrollIntentRef.current =
         event.target === event.currentTarget || event.pointerType === 'touch' ? 'drag' : undefined
     },
-    [cancelPrepend],
+    [cancelPrepend, settleInitialTail],
   )
 
   const handleTranscriptWheel = useCallback(
     (event: WheelEvent<HTMLElement>): void => {
+      settleInitialTail()
       cancelPrepend()
       scrollIntentRef.current = event.deltaY < 0 ? 'older' : 'newer'
       if (scrollIntentRef.current === 'older') {
@@ -2319,12 +2339,13 @@ export function useConversationTranscriptVirtualizer(
         requestOlderAtTop(event.currentTarget.scrollTop)
       }
     },
-    [cancelPrepend, requestOlderAtTop],
+    [cancelPrepend, requestOlderAtTop, settleInitialTail],
   )
 
   const handleTranscriptKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>): void => {
       if (event.target !== event.currentTarget) return
+      settleInitialTail()
       cancelPrepend()
       scrollIntentRef.current =
         event.key === 'Home'
@@ -2339,7 +2360,7 @@ export function useConversationTranscriptVirtualizer(
         requestOlderAtTop(event.currentTarget.scrollTop)
       }
     },
-    [cancelPrepend, requestOlderAtTop],
+    [cancelPrepend, requestOlderAtTop, settleInitialTail],
   )
 
   const handleTranscriptScroll = useCallback(
@@ -2354,6 +2375,7 @@ export function useConversationTranscriptVirtualizer(
       else if (intent === 'newer' || intent === 'drag')
         stickToBottomRef.current =
           element.scrollHeight - element.scrollTop - element.clientHeight < 36
+      if (!stickToBottomRef.current) settleInitialTail()
       if (stickToBottomRef.current && !hasProtectedSelection()) {
         protectReading(undefined)
       }
@@ -2366,6 +2388,7 @@ export function useConversationTranscriptVirtualizer(
       hasProtectedSelection,
       protectReading,
       requestOlderAtTop,
+      settleInitialTail,
       syncActiveTimelineAnchor,
     ],
   )
@@ -2417,6 +2440,7 @@ export function useConversationTranscriptVirtualizer(
     queueDockRef,
     listOffset,
     rows,
+    transcriptHandoff,
     virtualizer,
     virtualRows,
     measureRow,

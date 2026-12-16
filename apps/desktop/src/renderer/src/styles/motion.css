@@ -305,10 +305,50 @@
   }
 
   @starting-style {
-    .pact-send-icon {
+    .pact-send-icon[data-animate='true'] {
       opacity: 0;
       transform: scale(0.9);
     }
+  }
+
+  @keyframes pact-transcript-cold-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes pact-transcript-loading-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes pact-transcript-loading-breathe {
+    0%,
+    100% {
+      opacity: 0.45;
+    }
+    50% {
+      opacity: 0.72;
+    }
+  }
+
+  .pact-transcript-cold-arrive {
+    animation: pact-transcript-cold-in 140ms var(--ease-silk-out) both;
+  }
+
+  .pact-transcript-loading-reveal {
+    animation: pact-transcript-loading-in 180ms var(--ease-silk-out) both;
+  }
+
+  .pact-transcript-loading-bar {
+    animation: pact-transcript-loading-breathe 1.6s ease-in-out infinite;
   }
 
   @keyframes pact-composer-handoff-iris {
@@ -736,7 +776,7 @@
 
   @starting-style {
     .pact-selection-surface-actions[data-open='true'],
-    .pact-send-icon,
+    .pact-send-icon[data-animate='true'],
     .pact-composer-popover:popover-open,
     .pact-image-slide[data-visible='true'],
     .workspace-context-dialog[data-open='true'] {
@@ -754,12 +794,19 @@
   .pact-side-chat-origin-enter,
   .pact-side-chat-from-badge,
   .pact-side-chat-sync-bar,
+  .pact-transcript-cold-arrive,
+  .pact-transcript-loading-reveal,
   .workspace-layout[data-context-expanded='true']
     > #workspace-context[data-panel]
     > .workspace-panel-content {
     transform: none !important;
     animation: pact-reduced-fade-in 100ms ease-out both !important;
     animation-delay: 0ms !important;
+  }
+
+  .pact-transcript-loading-bar {
+    animation: none !important;
+    opacity: 0.55;
   }
 
   .group:hover .pact-side-chat-chevron,

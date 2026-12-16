@@ -631,10 +631,9 @@ export function ConversationView({
   const activeRun = resolveActiveConversationRun(snapshot, latestRun)
 
   const sessionIssues = snapshot?.sessionIssues
-  const visibleSessionIssues = sessionIssues
-  const inputGate = sessionIssues?.inputGate ?? 'read_only'
+  const warmError = Boolean(history.warmUnverified && history.readError)
+  const inputGate = warmError ? 'read_only' : (sessionIssues?.inputGate ?? 'read_only')
   const recoveryLocked = inputGate === 'read_only'
-
   const pendingRoutedMessage = snapshot?.messages.find(
     (message) => message.role === 'user' && message.pendingAgentId,
   )
@@ -657,7 +656,7 @@ export function ConversationView({
   )
   const foregroundBusy = Boolean(respondingAgentId || queuedEdit)
   const stopping = Boolean(sessionIssues?.stoppingAgentId) || (stopRequested && foregroundBusy)
-  const backgroundIssues = visibleSessionIssues?.agents ?? []
+  const backgroundIssues = sessionIssues?.agents ?? []
   const backgroundWorking = backgroundIssues.some((issue) => issue.phase === 'background_working')
   const backgroundStopping = backgroundIssues.some((issue) => issue.phase === 'background_stopping')
   const backgroundCheckNeeded = backgroundIssues.some(
@@ -1108,6 +1107,7 @@ export function ConversationView({
     queueDockRef,
     listOffset,
     rows,
+    transcriptHandoff,
     virtualizer,
     virtualRows,
     measureRow,
@@ -1793,16 +1793,11 @@ export function ConversationView({
                 </button>
               </div>
             ) : null}
-
-            {loading && !snapshot ? (
-              <div className="space-y-group" aria-busy="true">
-                <div className="h-20 animate-pulse rounded-2xl bg-surface-muted" />
-                <div className="ml-auto h-16 w-3/4 animate-pulse rounded-2xl bg-surface-muted" />
-              </div>
-            ) : rows.length ? (
+            {rows.length ? (
               <ol
                 ref={messageListRef}
                 data-pact-virtual-transcript
+                className={transcriptHandoff.listArriveClass}
                 aria-busy={history.loadingPage}
                 data-pact-resident-message-count={snapshot?.messages.length ?? 0}
                 data-pact-oldest-sequence={
@@ -1971,8 +1966,17 @@ export function ConversationView({
                   </button>
                 </div>
               </div>
+            ) : !snapshot ? (
+              transcriptHandoff.showSlowLoading ? (
+                <div className="pact-transcript-loading-reveal space-y-group py-2" aria-busy="true">
+                  <div className="pact-transcript-loading-bar ml-auto h-11 w-2/5 rounded-message bg-surface-muted/80" />
+                  <div className="pact-transcript-loading-bar h-16 w-4/5 rounded-message bg-surface-muted/70" />
+                </div>
+              ) : !history.readError ? (
+                <div className="flex-1" aria-busy={loading || undefined} />
+              ) : null
             ) : (
-              <div className="my-auto py-spacious text-center">
+              <div className={transcriptHandoff.emptyStateClass}>
                 <MessageSquareText
                   aria-hidden="true"
                   className="mx-auto size-9 text-tertiary"
@@ -2073,7 +2077,7 @@ export function ConversationView({
           platform={platform}
           planPanelExpanded={planPanelExpanded}
           nativePresentationSuspended={nativePresentationSuspended}
-          visibleSessionIssues={visibleSessionIssues}
+          visibleSessionIssues={sessionIssues}
           stoppingBackgroundRunId={stoppingBackgroundRunId}
           stoppingBackgroundInQueue={stoppingBackgroundInQueue}
           waitingBackgroundIssue={waitingBackgroundIssue}
