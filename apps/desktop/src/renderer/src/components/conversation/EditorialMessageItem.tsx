@@ -99,6 +99,7 @@ export interface ConversationTranscriptRow {
 }
 
 export interface EditorialMessageItemProps {
+  archived?: boolean | undefined
   row: ConversationTranscriptRow
   rows: readonly ConversationTranscriptRow[]
   suppressInlineActions?: boolean | undefined
@@ -289,6 +290,7 @@ function formatExpertRowMeta(
 }
 
 export function EditorialMessageItem({
+  archived,
   row,
   rows,
   suppressInlineActions = false,
@@ -327,19 +329,19 @@ export function EditorialMessageItem({
   onOpenProjectFile,
   onCreateMessageComment,
   onCreatePlanComment,
-  onAskInSideChat,
-  independentCheckRoleSlug,
-  onIndependentCheck,
+  onAskInSideChat: enabledOnAskInSideChat,
+  independentCheckRoleSlug: enabledIndependentCheckRoleSlug,
+  onIndependentCheck: enabledOnIndependentCheck,
   selectedSpecialistRunId,
   pendingApprovalRunIds,
   liveStepByRunId,
   onSelectSpecialistRun,
-  onStopSpecialistRun,
-  onSkipQueuedDelegation,
+  onStopSpecialistRun: enabledOnStopSpecialistRun,
+  onSkipQueuedDelegation: enabledOnSkipQueuedDelegation,
   onFocusPendingForRun,
-  onRetryResumeDelegation,
+  onRetryResumeDelegation: enabledOnRetryResumeDelegation,
   selectedLinkedActionId,
-  onInspectLinkedWorktree,
+  onInspectLinkedWorktree: enabledOnInspectLinkedWorktree,
   onOpenSideChat,
   onOpenSession,
   resolveSideChatTitle,
@@ -348,14 +350,24 @@ export function EditorialMessageItem({
   onOpenRecordedPlan,
   onReportReady,
   onViewSavedResponse,
-  onRequestRestoreCheckpoint,
-  renderWorkspaceChanges,
+  onRequestRestoreCheckpoint: enabledOnRequestRestoreCheckpoint,
+  renderWorkspaceChanges: renderLiveWorkspaceChanges,
   reviewRepairSelection,
-  onReviewRepairSelectionChange,
+  onReviewRepairSelectionChange: enabledOnReviewRepairSelectionChange,
   draftComments,
   activeDockVisible = false,
   findingsRefreshKey,
 }: EditorialMessageItemProps): React.JSX.Element | null {
+  const renderWorkspaceChanges = archived ? () => <></> : renderLiveWorkspaceChanges
+  const onAskInSideChat = archived ? undefined : enabledOnAskInSideChat
+  const independentCheckRoleSlug = archived ? undefined : enabledIndependentCheckRoleSlug
+  const onIndependentCheck = archived ? undefined : enabledOnIndependentCheck
+  const onStopSpecialistRun = archived ? undefined : enabledOnStopSpecialistRun
+  const onSkipQueuedDelegation = archived ? undefined : enabledOnSkipQueuedDelegation
+  const onRetryResumeDelegation = archived ? undefined : enabledOnRetryResumeDelegation
+  const onInspectLinkedWorktree = archived ? undefined : enabledOnInspectLinkedWorktree
+  const onRequestRestoreCheckpoint = archived ? undefined : enabledOnRequestRestoreCheckpoint
+  const onReviewRepairSelectionChange = archived ? undefined : enabledOnReviewRepairSelectionChange
   const { t } = useI18n()
   const { message } = row
   const placeholderRun = row.run ?? activeRun

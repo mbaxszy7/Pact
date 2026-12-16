@@ -11,7 +11,6 @@ import {
 } from '@pact/contracts'
 
 import type { ConversationViewProjection, ConversationWindow } from './conversation-window'
-import type { SpecialistInteractionHandlers } from './ConversationView'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
@@ -31,6 +30,12 @@ import { focusProjectionRange } from './message-selection'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import { outcomeBadgeMeta, ReadOnlyRepoChangedStrip } from './ParallelFanoutCard'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
+
+export interface SpecialistInteractionHandlers {
+  readonly createMessageComment?: ((selection: MessageTextSelection) => void) | undefined
+  readonly independentCheckRoleSlug?: string | undefined
+  readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
+}
 
 export interface SpecialistSelectionOptions {
   readonly messageId?: string | undefined

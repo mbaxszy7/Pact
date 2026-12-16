@@ -9,6 +9,10 @@ import {
   type RequestedAgentsInput,
   type RpcResult,
   type RuntimeAgentId,
+  SESSION_CATALOG_PAGE_BYTES,
+  SessionRestoreInput,
+  WorkspaceSearchResolveInput,
+  WorkspaceSearchResolution,
   SessionArchiveInput,
   SessionPinInput,
   SessionSidebarHiddenInput,
@@ -149,6 +153,56 @@ export class SessionWorkspace {
           message: 'This Session or its Project is archived or no longer available.',
         },
       }
+    }
+  }
+
+  async resolveSearchHit(
+    input: WorkspaceSearchResolveInput,
+  ): Promise<RpcResult<WorkspaceSearchResolution>> {
+    const unavailable: RpcResult<never> = {
+      ok: false,
+      error: { code: 'VALIDATION', message: 'This Session or its Project is unavailable.' },
+    }
+    try {
+      const read = () => {
+        const target = this.sessions.find(input.sessionId)
+        const parent = target?.parentSessionId ? this.sessions.find(target.parentSessionId) : target
+        const project = this.projects.find(input.projectId)
+        return target &&
+          parent &&
+          target.projectId === input.projectId &&
+          parent.projectId === input.projectId &&
+          project &&
+          !project.archivedAt
+          ? { target, parent }
+          : undefined
+      }
+      const initial = read()
+      if (!initial) return unavailable
+      const recreateWorktree =
+        initial.parent.status === 'archived'
+          ? ((await this.sessionWorktrees
+              ?.archiveRestoreNeedsRebuild(initial.parent.id)
+              .catch(() => false)) ?? false)
+          : false
+      const live = read()
+      if (!live) return unavailable
+      const { target, parent } = live
+      if (target.status !== 'archived' && parent.status !== 'archived') {
+        const active = this.resolveNativeSession(target.id)
+        return active.ok
+          ? { ok: true, value: { change: active.value, recreateWorktree: false } }
+          : active
+      }
+      const change = this.sessions.change(parent.id)
+      if (target.parentSessionId) change.resolvedSideChat = target
+      if (Buffer.byteLength(JSON.stringify(change)) > SESSION_CATALOG_PAGE_BYTES) return unavailable
+      return {
+        ok: true,
+        value: { change, recreateWorktree: parent.status === 'archived' && recreateWorktree },
+      }
+    } catch {
+      return unavailable
     }
   }
 
@@ -636,9 +690,44 @@ export class SessionWorkspace {
     }
   }
 
-  restore(input: SessionArchiveInput): RpcResult<SessionCatalogChange> {
+  async restoreRequestedSession(
+    input: SessionRestoreInput,
+  ): Promise<RpcResult<SessionCatalogChange>> {
+    if (!input.searchCheckout) {
+      if (this.sessionWorktrees?.isSessionWorkspaceBusy(input.sessionId)) {
+        return {
+          ok: false,
+          error: {
+            code: 'WORKSPACE_BUSY',
+            message: 'The Session workspace is busy.',
+            messageKey: 'conversation.archive.busy',
+          },
+        }
+      }
+      return this.restore(input)
+    }
     try {
-      const change = this.decorateChange(this.sessions.restore(input.sessionId))
+      this.sessions.assertRestoreAvailable(input.sessionId)
+      const session = this.sessions.find(input.sessionId)
+      if (session?.status === 'archived' && !session.parentSessionId && this.sessionWorktrees) {
+        return await this.sessionWorktrees.withArchiveRestoreCheckout(
+          session.id,
+          input.searchCheckout === 'rebuild',
+          (worktreeId) => this.restore(input, worktreeId),
+        )
+      }
+      return this.restore(input)
+    } catch (error) {
+      return SessionWorkspace.catalogMutationFailure(error, 'Session could not be restored.')
+    }
+  }
+
+  restore(
+    input: SessionRestoreInput,
+    verifiedWorktreeId?: string,
+  ): RpcResult<SessionCatalogChange> {
+    try {
+      const change = this.decorateChange(this.sessions.restore(input.sessionId, verifiedWorktreeId))
       this.publishCatalogPush({ kind: 'session-change', change, created: true })
       return { ok: true, value: change }
     } catch (error) {
@@ -926,7 +1015,22 @@ export class SessionWorkspace {
 
   private static catalogMutationFailure(error: unknown, fallback: string): RpcResult<never> {
     if (error instanceof SessionWorktreeError) {
-      return { ok: false, error: { code: error.code, message: error.message } }
+      return {
+        ok: false,
+        error: { code: error.code, message: error.message, ...error.presentation },
+      }
+    }
+    if (error instanceof SessionWorktreeConflictError && error.presentation) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: error.message, ...error.presentation },
+      }
+    }
+    if (error instanceof WorkspaceArchiveConflictError && error.messageKey) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: error.message, messageKey: error.messageKey },
+      }
     }
     if (error instanceof SessionPermissionConfirmationError) {
       return { ok: false, error: { code: 'VALIDATION', message: error.message } }

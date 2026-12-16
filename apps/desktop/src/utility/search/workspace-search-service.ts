@@ -75,7 +75,10 @@ export class WorkspaceSearchService {
     this.timeoutMs = Math.max(50, options.timeoutMs ?? WORKSPACE_SEARCH_TIMEOUT_MS)
   }
 
-  async search(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>> {
+  async search(
+    input: WorkspaceSearchInput,
+    includeArchived = true,
+  ): Promise<RpcResult<WorkspaceSearchResult>> {
     const startedAt = performance.now()
     const project = this.options.projects.find(input.projectId)
     if (!project) {
@@ -111,13 +114,19 @@ export class WorkspaceSearchService {
       projectId: input.projectId,
       query: trimmedQuery,
       limit,
+      includeArchived,
     })
 
     let fileHits: WorkspaceSearchHit[] = []
     let fileTruncated = false
 
     const remainingMs = Math.floor(this.timeoutMs - (performance.now() - startedAt))
-    if (remainingMs <= 10) {
+    const activeSession = input.activeSessionId
+      ? this.options.sessions.find(input.activeSessionId)
+      : undefined
+    if (activeSession?.status === 'archived') {
+      // A history view does not search live files in its former checkout.
+    } else if (remainingMs <= 10) {
       fileTruncated = true
     } else {
       const effectiveCwd = this.resolveEffectiveCwd(

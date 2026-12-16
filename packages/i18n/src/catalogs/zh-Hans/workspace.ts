@@ -395,6 +395,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'search.group.branches': '分支',
   'search.group.files': '文件',
   'search.group.results': '结果',
+  'search.badge.archived': '已归档',
   'search.badge.side_chat': '侧边对话',
   'search.time.just_now': '刚刚',
   'search.time.minutes_ago': '{count} 分钟前',

@@ -24,6 +24,7 @@ import {
   worktreeDeliveryInspectInputSchema,
   worktreeSquashMergeInputSchema,
   worktreeUndoMergeInputSchema,
+  sessionRestoreInputSchema,
   sessionArchiveInputSchema,
   sessionDeleteConfirmInputSchema,
   sessionDeletePrepareInputSchema,
@@ -565,13 +566,14 @@ export function registerWorkspaceIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.sessionRestore,
-    (event, sessionIdInput: unknown, targetHostKey: unknown) => {
+    (event, sessionIdInput: unknown, targetHostKey: unknown, searchCheckout: unknown) => {
       trust.assertTrustedMainFrame(event)
-      const input = sessionArchiveInputSchema.safeParse({
+      const input = sessionRestoreInputSchema.safeParse({
+        ...(searchCheckout !== undefined ? { searchCheckout } : {}),
         sessionId: sessionIdInput,
         ...(targetHostKey !== undefined ? { targetHostKey } : {}),
       })
-      return input.success
+      return input.success && (!input.data.searchCheckout || targetHostKey === 'local')
         ? utilityClient.restoreSession(input.data)
         : Promise.resolve({
             ok: false as const,

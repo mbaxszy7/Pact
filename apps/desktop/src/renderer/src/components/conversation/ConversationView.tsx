@@ -36,6 +36,7 @@ import {
 } from '@pact/contracts'
 
 import type { ComposerEditorHandle } from './ComposerEditor'
+import type { ArchiveRestoreAction } from './ComposerIsland'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
 import type { ProjectFileTarget } from './MessageMarkdown'
@@ -98,6 +99,7 @@ import { NativeForkRecovery, SessionForkDialog, type SessionForkOpening } from '
 import { useSessionUsage } from './SessionUsageControl'
 import {
   useSpecialistInspectorRegistration,
+  type SpecialistInteractionHandlers,
   type SpecialistSelectionOptions,
 } from './SpecialistDetailPanel'
 import { TaskReplacementConfirmation } from './TaskReplacementConfirmation'
@@ -132,13 +134,8 @@ function isRemoteSchemaMismatchError(
   return Boolean(isRemoteHost && readError && REMOTE_INVALID_RESPONSE_PATTERN.test(readError))
 }
 
-export interface SpecialistInteractionHandlers {
-  readonly createMessageComment?: ((selection: MessageTextSelection) => void) | undefined
-  readonly independentCheckRoleSlug?: string | undefined
-  readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
-}
-
 export interface ConversationViewProps {
+  archiveRestore?: ArchiveRestoreAction | undefined
   planPanelHost?: HTMLElement | null | undefined
   planPanelOpen?: boolean | undefined
   planPanelExpanded?: boolean | undefined
@@ -279,6 +276,7 @@ export interface ConversationViewProps {
 }
 
 export function ConversationView({
+  archiveRestore,
   planPanelHost,
   planPanelOpen,
   planPanelExpanded = false,
@@ -387,6 +385,7 @@ export function ConversationView({
   const isRemoteHost = useIsRemoteHost()
   const isRemoteSchemaMismatch = isRemoteSchemaMismatchError(history.readError, isRemoteHost)
   const [prevSessionId, setPrevSessionId] = useState(session.id)
+  const archived = Boolean(archiveRestore) || session.status === 'archived'
   const [forkPoint, setForkPoint] = useState<{
     sourceSessionId: string
     messageId: string
@@ -632,7 +631,7 @@ export function ConversationView({
 
   const sessionIssues = snapshot?.sessionIssues
   const warmError = Boolean(history.warmUnverified && history.readError)
-  const inputGate = warmError ? 'read_only' : (sessionIssues?.inputGate ?? 'read_only')
+  const inputGate = archived || warmError ? 'read_only' : (sessionIssues?.inputGate ?? 'read_only')
   const recoveryLocked = inputGate === 'read_only'
   const pendingRoutedMessage = snapshot?.messages.find(
     (message) => message.role === 'user' && message.pendingAgentId,
@@ -715,7 +714,7 @@ export function ConversationView({
   )
 
   const isSideChat = Boolean(session.parentSessionId)
-  const effectiveMainSyncEnabled = mainSyncEnabled ?? agentActionsEnabled
+  const effectiveMainSyncEnabled = !archived && (mainSyncEnabled ?? agentActionsEnabled)
   const anyComposerActionEnabled =
     agentActionsEnabled || (isSideChat && effectiveMainSyncEnabled && Boolean(onSyncToMain))
   const composerDisabled =
@@ -973,15 +972,16 @@ export function ConversationView({
 
   const openProjectFile = useCallback(
     (target: ProjectFileTarget): void => {
+      if (archived) return
       recordWorkspaceRecentFile(session.id, target.path)
       messageInteractionRef.current.onOpenProjectFile(target)
     },
-    [session.id],
+    [archived, session.id],
   )
 
   const { renderWorkspaceChanges: internalRenderWorkspaceChanges } =
     useConversationWorkspaceChanges({
-      enabled: !sharedRenderWorkspaceChanges,
+      enabled: !archived && !sharedRenderWorkspaceChanges,
       sessionId: session.id,
       isSideChat,
       visible,
@@ -998,8 +998,6 @@ export function ConversationView({
       onOpenWorkspaceChanges,
       onNotice,
     })
-  const renderWorkspaceChanges = sharedRenderWorkspaceChanges ?? internalRenderWorkspaceChanges
-
   const workspaceRecoveryRequired = Boolean(
     !isSideChat &&
     onRequestRestoreCheckpoint &&
@@ -1329,7 +1327,7 @@ export function ConversationView({
   }, [onRegisterCanAttachTerminal])
   const latestForkableMessageId = findLatestForkableMessageId({
     isSideChat,
-    canFork: Boolean(onForkSessionCreated),
+    canFork: !archived && Boolean(onForkSessionCreated),
     forkBlocked: snapshot?.forkBlocked,
     busy: sending || stopping || responseInProgress || loading,
     hasNewer: Boolean(history.window?.hasNewer),
@@ -1840,6 +1838,7 @@ export function ConversationView({
                         }
                       >
                         <EditorialMessageItem
+                          archived={archived}
                           row={row}
                           rows={rows}
                           suppressInlineActions={placement?.suppressInlineActions}
@@ -1865,7 +1864,7 @@ export function ConversationView({
                           loading={loading}
                           sending={sending}
                           stopping={stopping}
-                          canFork={Boolean(onForkSessionCreated)}
+                          canFork={!archived && Boolean(onForkSessionCreated)}
                           copyFeedback={copyFeedback}
                           revealReport={revealReport}
                           revealReportRequestId={revealReportRequestId}
@@ -1910,7 +1909,9 @@ export function ConversationView({
                           onReportReady={handlePlanReady}
                           onViewSavedResponse={viewSavedResponse}
                           onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
-                          renderWorkspaceChanges={renderWorkspaceChanges}
+                          renderWorkspaceChanges={
+                            sharedRenderWorkspaceChanges ?? internalRenderWorkspaceChanges
+                          }
                           reviewRepairSelection={reviewRepair.activeReviewSelection}
                           onReviewRepairSelectionChange={reviewRepair.setSelectionState}
                           draftComments={draftComments}
@@ -2069,6 +2070,7 @@ export function ConversationView({
         <ConversationTurnTimeline session={session} bindings={timelineBindings} />
 
         <ComposerIsland
+          archiveRestore={archiveRestore}
           session={session}
           snapshot={snapshot}
           history={history}
@@ -2467,7 +2469,7 @@ export function ConversationView({
           />
         ) : null}
 
-        {forkPoint?.sourceSessionId === session.id && onForkSessionCreated ? (
+        {!archived && forkPoint?.sourceSessionId === session.id && onForkSessionCreated ? (
           <SessionForkDialog
             key={`${forkPoint.sourceSessionId}:${forkPoint.messageId}`}
             sourceSessionId={forkPoint.sourceSessionId}

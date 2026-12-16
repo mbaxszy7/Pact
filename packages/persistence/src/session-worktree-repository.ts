@@ -26,7 +26,13 @@ import { projectSessionTitle } from './session-projection.js'
 import { assertProjectAvailable, assertSessionAvailable } from './workspace-archive-repository.js'
 
 export class SessionWorktreeConflictError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly presentation?: {
+      messageKey: string
+      messageParams?: Record<string, string>
+    },
+  ) {
     super(message)
     this.name = 'SessionWorktreeConflictError'
   }
@@ -492,6 +498,17 @@ export class SessionWorktreeRepository {
   }
 
   /** Deletes an unreferenced `'creating'` row after a failed Git creation attempt. */
+  hasBoundSession(worktreeId: string): boolean {
+    return Boolean(
+      this.database
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(eq(sessions.worktreeId, worktreeId))
+        .limit(1)
+        .get(),
+    )
+  }
+
   abortUnboundCreating(worktreeId: string): void {
     this.database.transaction((tx) => {
       const bound = tx

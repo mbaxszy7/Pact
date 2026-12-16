@@ -491,6 +491,11 @@ export function useSideChatFlow({
   }
 
   const maybeDiscardEmptySideChat = (sideChatId: string): boolean => {
+    if (
+      selectedMainSession?.status === 'archived' ||
+      sideChatSessionsById[sideChatId]?.status === 'archived'
+    )
+      return false
     if (!isUntouchedEmptySideChat(sideChatId)) return false
     const parentId = mainParentSessionId
     latestStateRef.current.sideChatConversation.evictWarmWindows?.({ sessionId: sideChatId })
@@ -684,6 +689,7 @@ export function useSideChatFlow({
   }
 
   const openBtwSideChat = async (draft: ComposerDocument): Promise<boolean> => {
+    if (selectedMainSession?.status === 'archived') return false
     const parentSessionId = selectedSessionIdRef.current
     if (!parentSessionId || createSideChatInFlightRef.current) return false
     createSideChatInFlightRef.current = true
@@ -763,6 +769,7 @@ export function useSideChatFlow({
   }
 
   const askInSideChat = (selection: MessageTextSelection): void => {
+    if (selectedMainSession?.status === 'archived') return
     const parentSessionId = selectedSessionIdRef.current
     if (!parentSessionId || createSideChatInFlightRef.current) return
     const quote = selection.quote.slice(0, MAX_COMMENT_QUOTE_LENGTH)
@@ -807,6 +814,7 @@ export function useSideChatFlow({
   }
 
   const createBlankSideChat = (): void => {
+    if (selectedMainSession?.status === 'archived') return
     const parentSessionId = selectedSessionIdRef.current
     if (!parentSessionId || createSideChatInFlightRef.current) return
     const pendingKey = `blank:${parentSessionId}`

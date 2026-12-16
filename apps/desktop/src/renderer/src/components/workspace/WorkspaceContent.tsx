@@ -7,11 +7,11 @@ import type {
   TerminalSummary,
 } from '@pact/contracts'
 
+import type { ConversationViewProps } from '../conversation/ConversationView'
 import type {
-  ConversationViewProps,
   SpecialistInteractionHandlers,
-} from '../conversation/ConversationView'
-import type { SpecialistSelectionOptions } from '../conversation/SpecialistDetailPanel'
+  SpecialistSelectionOptions,
+} from '../conversation/SpecialistDetailPanel'
 import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWorkspaceChanges'
 import type { WorktreeDeliveryController } from '../project-file/WorktreeDeliveryModals'
 import type { ActiveWorkspaceDiffTarget, WorkspaceViewProps } from './WorkspaceView'
@@ -161,6 +161,7 @@ function WorkspaceContent({
               key={`${props.remoteControl?.activeHostKey ?? 'local'}:${selectedSession.id}`}
             >
               <ConversationViewWithDiff
+                archiveRestore={props.archiveRestore}
                 planPanelHost={planPane.host}
                 planPanelOpen={planPane.open}
                 planPanelExpanded={planPane.expanded}

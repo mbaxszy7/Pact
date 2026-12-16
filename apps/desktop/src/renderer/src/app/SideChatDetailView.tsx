@@ -11,6 +11,7 @@ import {
   type SkillSelection,
 } from '@pact/contracts'
 
+import type { ArchiveRestoreAction } from '../components/conversation/ComposerIsland'
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
 import type { RichPreviewPayload } from '../components/conversation/rich-media/rich-media-types'
 import type { ConversationFlow } from '../components/conversation/useConversation'
@@ -37,6 +38,7 @@ const ConversationViewWithDiff: React.ComponentType<
 > = ConversationView
 
 export interface SideChatDetailViewProps {
+  archiveRestore?: ArchiveRestoreAction | undefined
   sideChatId: string
   mainParentSessionId: string
   activeSideChatId: string | undefined
@@ -82,6 +84,7 @@ export interface SideChatDetailViewProps {
 }
 
 export function SideChatDetailView({
+  archiveRestore,
   sideChatId,
   mainParentSessionId,
   activeSideChatId,
@@ -224,6 +227,7 @@ export function SideChatDetailView({
         ) : null}
         <div className="flex min-h-0 flex-1 flex-col">
           <ConversationViewWithDiff
+            archiveRestore={archiveRestore}
             nativePresentationSuspended={nativePresentationSuspended}
             platform={platform}
             session={sideSession}
@@ -257,7 +261,9 @@ export function SideChatDetailView({
             loading={sideChatConversation.loading}
             sending={sideChatConversation.sending}
             stopping={sideChatConversation.stopping}
-            agentActionsEnabled={sideChatAgentActionsEnabled}
+            agentActionsEnabled={
+              !archiveRestore && sideSession.status !== 'archived' && sideChatAgentActionsEnabled
+            }
             runtimePreparation={preparation}
             runtimeRecoveryBar={
               preparation &&

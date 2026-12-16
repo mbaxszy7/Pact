@@ -118,6 +118,7 @@ import {
   type RuntimeHealth,
   type RuntimePreparation,
   type RuntimePreparationGetInput,
+  type SessionRestoreInput,
   type SessionArchiveInput,
   type SessionCatalogChange,
   type SessionCatalogPage,
@@ -214,6 +215,8 @@ import {
   type WorkspaceChangesUndoInput,
   type WorkspaceFileSearchInput,
   type WorkspaceFileSearchResult,
+  type WorkspaceSearchResolveInput,
+  type WorkspaceSearchResolution,
   type WorkspaceSearchInput,
   type WorkspaceSearchResult,
   type WorktreeCommitInput,
@@ -427,7 +430,7 @@ export interface UtilityProcessClient {
   renameSession(input: SessionRenameInput): Promise<RpcResult<SessionCatalogChange>>
   markSessionRead(input: SessionMarkReadInput): Promise<RpcResult<SessionCatalogChange>>
   archiveSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
-  restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>>
+  restoreSession(input: SessionRestoreInput): Promise<RpcResult<SessionCatalogChange>>
   prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
   confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
   setSessionSidebarHidden(
@@ -460,7 +463,10 @@ export interface UtilityProcessClient {
   resolveLeadHandoffProposal(
     input: ResolveLeadHandoffProposalInput,
   ): Promise<RpcResult<ConversationPatch>>
-  getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>>
+  getConversation(
+    input: ConversationGetInput,
+    remoteRestricted?: true,
+  ): Promise<RpcResult<ConversationPage>>
   getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
   respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
   writeConversationImage(
@@ -609,7 +615,13 @@ export interface UtilityProcessClient {
       unconfirmedTerminals?: number | undefined
     }>
   >
-  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
+  resolveWorkspaceSearchHit?(
+    input: WorkspaceSearchResolveInput,
+  ): Promise<RpcResult<WorkspaceSearchResolution>>
+  searchWorkspace(
+    input: WorkspaceSearchInput,
+    remoteRestricted?: true,
+  ): Promise<RpcResult<WorkspaceSearchResult>>
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
@@ -1156,11 +1168,11 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     }
     return ElectronUtilityProcessClient.toSessionCatalogChangeResult(result)
   }
-  async restoreSession(input: SessionArchiveInput): Promise<RpcResult<SessionCatalogChange>> {
+  async restoreSession(input: SessionRestoreInput): Promise<RpcResult<SessionCatalogChange>> {
     const result = await this.transport.request(
       { type: 'session.restore.request', input },
       'session-catalog.response',
-      WORKSPACE_OPERATION_TIMEOUT_MS,
+      WORKTREE_IPC_TIMEOUT_MS,
     )
     if (result.kind === 'unknown-delivery') {
       return {
@@ -1380,9 +1392,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }
-  getConversation(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
+  getConversation(
+    input: ConversationGetInput,
+    remoteRestricted?: true,
+  ): Promise<RpcResult<ConversationPage>> {
     return this.transport.callResult(
-      { type: 'conversation.get.request', input },
+      {
+        type: 'conversation.get.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'conversation.page.response',
       CONVERSATION_READ_IPC_TIMEOUT_MS,
       'Unexpected Conversation page response.',
@@ -2100,9 +2119,26 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   trackedOpenTerminalCount(): number {
     return this.terminalMirror.trackedOpenTerminalCount()
   }
-  searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>> {
+  resolveWorkspaceSearchHit(
+    input: WorkspaceSearchResolveInput,
+  ): Promise<RpcResult<WorkspaceSearchResolution>> {
     return this.transport.callResult(
-      { type: 'workspace-search.query.request', input },
+      { type: 'workspace-search.resolve.request', input },
+      'workspace-search.resolve.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected workspace search target response.',
+    )
+  }
+  searchWorkspace(
+    input: WorkspaceSearchInput,
+    remoteRestricted?: true,
+  ): Promise<RpcResult<WorkspaceSearchResult>> {
+    return this.transport.callResult(
+      {
+        type: 'workspace-search.query.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'workspace-search.query.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected workspace search response.',

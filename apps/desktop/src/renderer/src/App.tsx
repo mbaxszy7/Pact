@@ -9,6 +9,8 @@ import {
   useState,
 } from 'react'
 
+import type { AppError, WorkspaceSearchResolution } from '@pact/contracts'
+
 import {
   isConfirmedHardRuntimeFailure,
   isRuntimeAgentEnabled,
@@ -95,6 +97,9 @@ function App(): React.JSX.Element {
   const queryClient = useQueryClient()
   const [settingsPage, setSettingsPage] = useState<SettingsPage>(null)
   const [returningFromRemote, setReturningFromRemote] = useState(false)
+  const [searchArchiveSelection, setArchiveSearchSelection] = useState<WorkspaceSearchResolution>()
+  const [archiveRestoreError, setArchiveRestoreError] = useState<string>()
+  const archiveRestoreInFlight = useRef(false)
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>()
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>()
   const [dismissedRuntimeNoticeKey, setDismissedRuntimeNoticeKey] = useState<string | undefined>()
@@ -255,11 +260,25 @@ function App(): React.JSX.Element {
         (session) => session.id === selectedSessionId && session.status !== 'archived',
       )
     : undefined
+  const archiveSearchContext =
+    !remoteControl.isRemoteActive &&
+    searchArchiveSelection &&
+    searchArchiveSelection.change.session.id === selectedSessionId &&
+    projectCatalog.catalog?.projects.some(
+      (p) => p.id === searchArchiveSelection.change.session.projectId,
+    )
+      ? searchArchiveSelection
+      : undefined
+  const archivedMainSession =
+    archiveSearchContext?.change.session.status === 'archived'
+      ? archiveSearchContext.change.session
+      : undefined
   const selectedMainSession = remoteControl.isRemoteActive
     ? remoteSelectedSession
-    : sessionWorkspace.catalog?.sessions.find(
+    : (archivedMainSession ??
+      sessionWorkspace.catalog?.sessions.find(
         (session) => session.id === selectedSessionId && session.status !== 'archived',
-      )
+      ))
   const mainParentSessionId =
     selectedMainSession && !selectedMainSession.parentSessionId ? selectedMainSession.id : undefined
 
@@ -285,6 +304,7 @@ function App(): React.JSX.Element {
       ? undefined
       : selectedSessionId
   const skipMainWarmRestore =
+    Boolean(archivedMainSession) ||
     remoteControl.isRemoteActive ||
     returningFromRemote ||
     Boolean(
@@ -598,6 +618,8 @@ function App(): React.JSX.Element {
       skipOpenedRecord?: boolean
     },
   ): void => {
+    setArchiveSearchSelection(undefined)
+    setArchiveRestoreError(undefined)
     if (!options?.native) presence.beginUserSelection()
     bumpInspectorNavigationEpoch()
     presence.setNativeAttentionOpen(false)
@@ -1016,6 +1038,10 @@ function App(): React.JSX.Element {
       ? (remoteControl.remoteCatalog?.sessions ?? [])
       : (sessionWorkspace.catalog?.sessions ?? []),
     isRemoteActive: remoteControl.isRemoteActive,
+    setArchiveSearchSelection: (value) => {
+      setArchiveSearchSelection(value)
+      setArchiveRestoreError(undefined)
+    },
     residentMessages: conversation.snapshot?.messages,
     userSelectionEpochRef: presence.userSelectionEpochRef,
     inspectorNavigationEpochRef,
@@ -1029,6 +1055,110 @@ function App(): React.JSX.Element {
     showWarning: notifications.showWarning,
     showToast: notifications.showToast,
   })
+
+  const restoreSearchArchive = async (): Promise<void> => {
+    if (
+      !archiveSearchContext ||
+      archiveRestoreInFlight.current ||
+      !window.pact.resolveWorkspaceSearchHit
+    )
+      return
+    const { change, recreateWorktree } = archiveSearchContext
+    const sideChat =
+      change.resolvedSideChat?.id === activeSideChatId ? change.resolvedSideChat : undefined
+    const restoreTarget = archivedMainSession ?? sideChat
+    if (!restoreTarget) return
+    const epoch = presence.userSelectionEpochRef.current
+    const isCurrent = () =>
+      selectedSessionIdRef.current === change.session.id &&
+      presence.userSelectionEpochRef.current === epoch
+    const resolve = (sessionId: string) =>
+      window.pact
+        .resolveWorkspaceSearchHit?.({
+          projectId: change.session.projectId,
+          sessionId,
+        })
+        .catch(() => undefined)
+    archiveRestoreInFlight.current = true
+    setArchiveRestoreError(undefined)
+    try {
+      // Verify the saved state before any retry following an uncertain delivery.
+      const targetId = sideChat?.id ?? restoreTarget.id
+      const prior = await resolve(targetId)
+      if (!isCurrent()) return
+      if (!prior?.ok) {
+        setArchiveRestoreError(t('conversation.archive.restore_unconfirmed'))
+        return
+      }
+      const priorChange = prior.value.change
+      if (
+        priorChange.session.status !== 'archived' &&
+        priorChange.resolvedSideChat?.status !== 'archived'
+      ) {
+        acceptSessionCatalogChange(queryClient, priorChange)
+        if (priorChange.resolvedSideChat)
+          sideChatFlow.applyResolvedSideChat(priorChange.resolvedSideChat)
+        setArchiveSearchSelection(undefined)
+        conversation.history.retryRead()
+        if (priorChange.resolvedSideChat) sideChatFlow.conversation.history.retryRead()
+        return
+      }
+      if (recreateWorktree !== prior.value.recreateWorktree) {
+        setArchiveSearchSelection(prior.value)
+        return
+      }
+      let failure: AppError | undefined
+      const restored = await sessionWorkspace.restore(
+        priorChange.session.status === 'archived' ? priorChange.session.id : targetId,
+        'local',
+        (_code, error) => {
+          failure = error
+          return true
+        },
+        recreateWorktree ? 'rebuild' : 'verify',
+      )
+      const saved = await resolve(targetId)
+      if (!isCurrent()) return
+      if (saved?.ok) {
+        const current = saved.value.change
+        if (current.session.status !== 'archived') {
+          acceptSessionCatalogChange(queryClient, current)
+          if (current.resolvedSideChat) sideChatFlow.applyResolvedSideChat(current.resolvedSideChat)
+          conversation.history.retryRead()
+          if (current.resolvedSideChat) sideChatFlow.conversation.history.retryRead()
+        }
+        if (
+          current.session.status !== 'archived' &&
+          current.resolvedSideChat?.status !== 'archived'
+        ) {
+          setArchiveSearchSelection(undefined)
+          return
+        }
+        setArchiveSearchSelection(saved.value)
+      } else if (restored && !sideChat) {
+        setArchiveSearchSelection(undefined)
+        conversation.history.retryRead()
+        return
+      }
+      setArchiveRestoreError(
+        failure?.messageKey
+          ? localizeAppError(failure, tKey, t)
+          : !saved?.ok || failure?.code === 'UNCERTAIN' || restored
+            ? t('conversation.archive.restore_unconfirmed')
+            : t('conversation.archive.restore_failed'),
+      )
+    } finally {
+      archiveRestoreInFlight.current = false
+    }
+  }
+  const archiveRestore = archiveSearchContext
+    ? {
+        recreateWorktree: archiveSearchContext.recreateWorktree,
+        busy: Boolean(sessionWorkspace.restoringSessionId),
+        error: archiveRestoreError,
+        onRestore: () => void restoreSearchArchive(),
+      }
+    : undefined
 
   const toastNotice = notifications.toast ? (
     <AppToast
@@ -1452,6 +1582,7 @@ function App(): React.JSX.Element {
     ),
   )
   const showRuntimeNotice = Boolean(
+    !archivedMainSession &&
     !remoteControl.isRemoteActive &&
     settingsPage !== 'agent-clis' &&
     preparation &&
@@ -1460,6 +1591,7 @@ function App(): React.JSX.Element {
     !runtimeNoticeDismissed,
   )
   const showInlineRuntimeRecovery = Boolean(
+    !archivedMainSession &&
     preparation &&
     !failingLeadHasRunningForegroundTurn &&
     (disabledRelevantAgents.length > 0 ||
@@ -1577,6 +1709,8 @@ function App(): React.JSX.Element {
           onRenameProject={(projectId, name) => projectCatalog.rename(projectId, name)}
           onRetry={() => projectCatalog.retry()}
           onRetrySessions={() => sessionWorkspace.retry()}
+          archivedSession={archivedMainSession}
+          archiveRestore={archivedMainSession ? archiveRestore : undefined}
           selectedSessionId={selectedSessionId}
           selectedProjectId={selectedProjectId}
           creatingProjectId={sessionSettings.creatingProjectId}
@@ -1620,7 +1754,7 @@ function App(): React.JSX.Element {
                 sideChats={sideChatFlow.sideChats}
                 panelOpen={sideChatsOpen && sideChatsTabVisible}
                 creatingSideChat={sideChatFlow.creatingSideChat}
-                onNewSideChat={sideChatFlow.createBlankSideChat}
+                onNewSideChat={archivedMainSession ? undefined : sideChatFlow.createBlankSideChat}
                 onSelectSideChat={(sideChatId) => sideChatFlow.openSideChatDetail(sideChatId)}
                 onBackToList={() => {
                   if (activeSideChatId) sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
@@ -1634,6 +1768,12 @@ function App(): React.JSX.Element {
                     mainParentSessionId={mainParentSessionId}
                     activeSideChatId={activeSideChatId}
                     sideSession={sideChatFlow.resolveSideChatSession(sideChatId)}
+                    archiveRestore={
+                      archivedMainSession ||
+                      archiveSearchContext?.change.resolvedSideChat?.id === sideChatId
+                        ? archiveRestore
+                        : undefined
+                    }
                     lockedSettingsLoaded={sideChatFlow.hasLockedSideChatSettings(sideChatId)}
                     sideChatSettingsState={sideChatFlow.sideChatSettingsState}
                     onRetrySideChatSettings={sideChatFlow.retrySideChatSettings}
@@ -1931,7 +2071,7 @@ function App(): React.JSX.Element {
           toastNotice={toastNotice}
           sessionReminderNotice={sessionReminderNotice}
           settingsButtonRef={settingsButtonRef}
-          agentActionsEnabled={mainActionsEnabled}
+          agentActionsEnabled={!archivedMainSession && mainActionsEnabled}
           runtimeNotice={
             !showRuntimeNotice || !preparation ? undefined : (
               <RuntimeDegradedNotice

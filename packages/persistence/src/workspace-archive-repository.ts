@@ -23,7 +23,14 @@ import {
 } from './schema/index.js'
 import { projectSessionTitle } from './session-projection.js'
 
-export class WorkspaceArchiveConflictError extends Error {}
+export class WorkspaceArchiveConflictError extends Error {
+  constructor(
+    message: string,
+    readonly messageKey?: string,
+  ) {
+    super(message)
+  }
+}
 export class SessionDeleteScopeChangedError extends WorkspaceArchiveConflictError {}
 
 function sessionArchiveScopeFilter(database: PactDrizzleDatabase, sessionId: string) {
@@ -64,7 +71,11 @@ export function workspaceArchiveBlocked(
   )
 }
 
-export function assertProjectAvailable(database: PactDrizzleDatabase, projectId: string): void {
+export function assertProjectAvailable(
+  database: PactDrizzleDatabase,
+  projectId: string,
+  messageKey?: string,
+): void {
   const project = database
     .select({ archivedAt: projects.archivedAt })
     .from(projects)
@@ -85,6 +96,7 @@ export function assertProjectAvailable(database: PactDrizzleDatabase, projectId:
   if (!project || project.archivedAt || projectFence)
     throw new WorkspaceArchiveConflictError(
       'This Project is archived or is being archived. Nothing new was started.',
+      messageKey,
     )
 }
 

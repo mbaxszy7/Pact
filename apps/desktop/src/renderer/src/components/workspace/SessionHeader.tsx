@@ -34,7 +34,7 @@ interface SessionHeaderProps {
   remoteHost?: RemoteActiveHostContext | undefined
   saving: boolean
   onSave: (title: string) => Promise<boolean>
-  onOpenSettings: () => void
+  onOpenSettings: (() => void) | undefined
   settingsButtonRef?: React.RefObject<HTMLButtonElement | null> | undefined
   settingsOpen?: boolean | undefined
   planAvailable?: boolean | undefined
@@ -252,8 +252,14 @@ export function SessionHeader({
             </span>
           </>
         ) : null}
-        <EditableSessionTitle session={session} saving={saving} onSave={onSave} />
-        {session.worktree ? (
+        {session.status === 'archived' ? (
+          <span className="truncate font-medium text-primary">
+            {resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)}
+          </span>
+        ) : (
+          <EditableSessionTitle session={session} saving={saving} onSave={onSave} />
+        )}
+        {session.worktree && session.status !== 'archived' ? (
           isRemote ? (
             <span
               data-session-worktree-pill={session.worktree.status}
@@ -458,17 +464,19 @@ export function SessionHeader({
             ) : null}
           </>
         ) : null}
-        <button
-          ref={settingsButtonRef}
-          className={`${headerButtonClass(settingsOpen)} w-8`}
-          type="button"
-          aria-label={t('session_settings.panel_title')}
-          aria-expanded={settingsOpen}
-          title={t('session_settings.panel_title')}
-          onClick={onOpenSettings}
-        >
-          <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
-        </button>
+        {onOpenSettings ? (
+          <button
+            ref={settingsButtonRef}
+            className={`${headerButtonClass(settingsOpen)} w-8`}
+            type="button"
+            aria-label={t('session_settings.panel_title')}
+            aria-expanded={settingsOpen}
+            title={t('session_settings.panel_title')}
+            onClick={onOpenSettings}
+          >
+            <SlidersHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          </button>
+        ) : null}
       </div>
     </div>
   )

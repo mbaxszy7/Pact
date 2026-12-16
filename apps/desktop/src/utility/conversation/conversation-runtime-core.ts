@@ -1676,13 +1676,25 @@ export class ConversationRuntimeCore {
     }
   }
 
-  async load(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
+  async load(
+    input: ConversationGetInput,
+    allowArchived = false,
+  ): Promise<RpcResult<ConversationPage>> {
     const session = this.sessions.find(input.sessionId)
-    if (!session || session.status === 'archived') {
+    const project = session && this.projects.find(session.projectId)
+    const parent = session?.parentSessionId ? this.sessions.find(session.parentSessionId) : session
+    if (!session || !parent || !project || project.archivedAt) {
+      return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
+    }
+    const archived = session.status === 'archived' || parent.status === 'archived'
+    if (archived && !allowArchived) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
     }
     try {
-      if (input.scope === 'collaboration' || input.scope === 'collaboration-findings') {
+      if (
+        !archived &&
+        (input.scope === 'collaboration' || input.scope === 'collaboration-findings')
+      ) {
         if (input.scope === 'collaboration') {
           await this.sendAndSteer.awaitSettlingExecution(input.sessionId, input.runId)
         } else {
@@ -1721,7 +1733,11 @@ export class ConversationRuntimeCore {
         }
       }
       const page = this.conversations.readPage(input)
-      if (page.scope === 'messages') {
+      if (archived && page.scope === 'messages') {
+        page.header.pendingNativeInteractions = []
+        page.header.forkBlocked = true
+      }
+      if (!archived && page.scope === 'messages') {
         page.header.pendingNativeInteractions = this.interactions.pendingNativeInteractions(
           input.sessionId,
         )

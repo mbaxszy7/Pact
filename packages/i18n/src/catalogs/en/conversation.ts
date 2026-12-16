@@ -1,5 +1,34 @@
 export const enConversationCatalog = {
   // Roles & speakers
+  'conversation.archive.project_unavailable':
+    'Restore or re-add its Project first, then try Undo again.',
+  'conversation.archive.worktree_unavailable':
+    'The saved worktree needs verification. Open the session from Search and try restoring there.',
+  'conversation.archive.undo_sidebar_unconfirmed':
+    'Could not confirm that the Session is back in the sidebar. Try Undo again.',
+  'conversation.archive.busy': 'The workspace is busy. Check its saved state before retrying.',
+  'conversation.archive.worktree_owned': 'This worktree is in use by “{title}”.',
+  'conversation.archive.branch_missing': 'The original branch “{branch}” no longer exists.',
+  'conversation.archive.path_conflict':
+    'The saved worktree path is occupied or could not be verified.',
+  'conversation.archive.branch_changed':
+    'The checkout is no longer attached to its original branch.',
+  'conversation.archive.checkout_incomplete':
+    'The interrupted worktree could not be verified. Inspect it and back up any changes before retrying.',
+  'conversation.archive.checkout_missing': 'The original worktree needs to be recreated.',
+  'conversation.archive.branch_occupied':
+    'The original branch “{branch}” is checked out in another worktree.',
+  'conversation.archive.settling':
+    'The archive is still settling. Check its result before restoring.',
+  'conversation.archive.title': 'This session is archived',
+  'conversation.archive.description': 'Restore this session to continue working.',
+  'conversation.archive.recreate_description': 'Restoring will recreate the original worktree.',
+  'conversation.archive.restore': 'Restore session',
+  'conversation.archive.recreate': 'Restore session and recreate worktree',
+  'conversation.archive.restoring': 'Restoring…',
+  'conversation.archive.restore_failed': 'Couldn’t restore the session.',
+  'conversation.archive.restore_unconfirmed':
+    'The result is unconfirmed. Check the saved session state before retrying.',
   'conversation.role.lead': 'Lead',
   'conversation.role.specialist': 'Specialist',
   'conversation.role.you': 'You',

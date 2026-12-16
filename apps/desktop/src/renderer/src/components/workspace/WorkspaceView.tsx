@@ -42,12 +42,13 @@ import type {
   WorkspaceProjectFilePanelState,
 } from '../../app/useWorkspacePanels'
 import type { ComposerDocument } from '../conversation/composer-document'
+import type { ArchiveRestoreAction } from '../conversation/ComposerIsland'
 import type { ConversationViewProjection } from '../conversation/conversation-window'
-import type { SpecialistInteractionHandlers } from '../conversation/ConversationView'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { MessageTextSelection } from '../conversation/MessageSelectionSurface'
 import type { RichPreviewPayload } from '../conversation/rich-media/rich-media-types'
 import type { SessionForkOpening } from '../conversation/SessionFork'
+import type { SpecialistInteractionHandlers } from '../conversation/SpecialistDetailPanel'
 import type {
   CommentDraftSaveOutcome,
   ConversationComposerMention,
@@ -179,6 +180,8 @@ export interface WorkspaceViewProps {
   sessionReminderNotice?: ReactNode
   agentActionsEnabled: boolean
   settingsButtonRef: React.RefObject<HTMLButtonElement | null>
+  archivedSession?: CollaborationSession | undefined
+  archiveRestore?: ArchiveRestoreAction | undefined
   selectedSessionId?: string | undefined
   selectedProjectId?: string | undefined
   creatingProjectId?: string | undefined
@@ -396,9 +399,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     ? (props.remoteControl?.remoteCatalog?.sessions ?? [])
     : props.sessions
   const visibleProjects = remoteActive ? (remoteCatalogProjects ?? []) : props.projects
-  const selectedSession = visibleSessions.find(
-    (session) => session.id === props.selectedSessionId && session.status !== 'archived',
-  )
+  const selectedSession =
+    props.archivedSession ??
+    visibleSessions.find(
+      (session) => session.id === props.selectedSessionId && session.status !== 'archived',
+    )
   const selectedProject = visibleProjects.find(
     (project) => project.id === selectedSession?.projectId,
   )
@@ -490,6 +495,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${runsChangesSignature}`
   const activeWorktreeSession =
     selectedSession &&
+    selectedSession.status !== 'archived' &&
     !selectedSession.parentSessionId &&
     selectedSession.worktree?.status === 'active'
       ? selectedSession
@@ -573,6 +579,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const isSideChatPreview = Boolean(props.sideChatsOpen && props.onBackToSideChat)
   const canShowUncommittedChanges = Boolean(
     selectedSession &&
+    selectedSession.status !== 'archived' &&
     selectedProject?.kind === 'git' &&
     !isSideChatPreview &&
     typeof window.pact?.readWorkingTreeDiff === 'function',
@@ -934,17 +941,21 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     handlePermissionDenied: handleRemoteTerminalPermissionDenied,
   } = remoteTerminalAccess
 
-  const localScopedProjectId = remoteActive ? undefined : activeProject?.id
-  const terminalScopedProjectId = remoteActive
-    ? remoteTerminalCanView
-      ? activeProject?.id
-      : undefined
-    : activeProject?.id
-  const scriptsScopedProjectId = remoteActive
-    ? remoteTerminalCanRunSavedScripts
-      ? activeProject?.id
-      : undefined
-    : activeProject?.id
+  const localScopedProjectId = remoteActive || props.archivedSession ? undefined : activeProject?.id
+  const terminalScopedProjectId = props.archivedSession
+    ? undefined
+    : remoteActive
+      ? remoteTerminalCanView
+        ? activeProject?.id
+        : undefined
+      : activeProject?.id
+  const scriptsScopedProjectId = props.archivedSession
+    ? undefined
+    : remoteActive
+      ? remoteTerminalCanRunSavedScripts
+        ? activeProject?.id
+        : undefined
+      : activeProject?.id
   const workspaceTerminals = useWorkspaceTerminals(
     terminalScopedProjectId,
     restoreFocusAfterTerminalCollapse,
@@ -1805,11 +1816,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
                   saving={props.renamingSessionId === selectedSession.id}
                   onSave={(title) => props.onRenameSession(selectedSession.id, title)}
                   settingsOpen={isInspectorOpen && effectiveActiveTab === 'settings'}
-                  onOpenSettings={() => {
-                    if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
-                    else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
-                    else props.onOpenSessionSettings(selectedSession.id)
-                  }}
+                  onOpenSettings={
+                    props.archivedSession
+                      ? undefined
+                      : () => {
+                          if (isInspectorOpen && effectiveActiveTab === 'settings') closeInspector()
+                          else if (props.sessionSettingsOpen) handleSelectInspectorTab('settings')
+                          else props.onOpenSessionSettings(selectedSession.id)
+                        }
+                  }
                   settingsButtonRef={sessionSettingsFocusRef}
                   planAvailable={planAvailable}
                   planOpen={isPlanActive}

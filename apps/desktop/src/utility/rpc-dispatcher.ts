@@ -532,8 +532,8 @@ export function dispatchUtilityRpcRequest(
       )
       return
     case 'session.restore.request':
-      replySync('session-catalog.response', request.requestId, () =>
-        sessionWorkspace.restore(request.input),
+      replyAsync('session-catalog.response', request.requestId, () =>
+        sessionWorkspace.restoreRequestedSession(request.input),
       )
       return
     case 'session.delete.prepare.request':
@@ -650,7 +650,7 @@ export function dispatchUtilityRpcRequest(
       replyAsync(
         'conversation.page.response',
         requestId,
-        () => conversation.load(input),
+        () => conversation.load(input, !request.remoteRestricted),
         'Saved conversation history could not be read.',
       )
       return
@@ -1067,7 +1067,12 @@ export function dispatchUtilityRpcRequest(
     // ── Workspace Search ──────────────────────────────────────────────────
     case 'workspace-search.query.request':
       replyAsync('workspace-search.query.response', request.requestId, () =>
-        workspaceSearch.search(request.input),
+        workspaceSearch.search(request.input, !request.remoteRestricted),
+      )
+      return
+    case 'workspace-search.resolve.request':
+      replyAsync('workspace-search.resolve.response', request.requestId, () =>
+        sessionWorkspace.resolveSearchHit(request.input),
       )
       return
     case 'workspace-search.files.request':
