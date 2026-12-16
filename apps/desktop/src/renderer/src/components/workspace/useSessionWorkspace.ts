@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type {
+  SessionRestoreInput,
   AppError,
   CollaborationSession,
   DefaultSessionSettings,
@@ -188,7 +189,8 @@ export interface SessionWorkspaceFlow {
   restore(
     sessionId: string,
     targetHostKey?: string,
-    onErrorCode?: (code: string) => void,
+    onErrorCode?: (code: string, error: AppError) => boolean | void,
+    searchCheckout?: SessionRestoreInput['searchCheckout'],
   ): Promise<CollaborationSession | undefined>
   bindWorktree(
     input: SessionWorktreeBindInput,
@@ -1234,7 +1236,8 @@ export function useSessionWorkspace(
   const restore = async (
     sessionId: string,
     targetHostKey?: string,
-    onErrorCode?: (code: string) => void,
+    onErrorCode?: (code: string, error: AppError) => boolean | void,
+    searchCheckout?: SessionRestoreInput['searchCheckout'],
   ): Promise<CollaborationSession | undefined> => {
     if (restoringSessionId) return undefined
     const originHostKey = targetHostKey ?? currentHostKey()
@@ -1242,15 +1245,21 @@ export function useSessionWorkspace(
     setRestoringSessionId(sessionId)
     setActionError(undefined)
     try {
-      const res = await (remoteHostKey !== undefined
-        ? window.pact.restoreSession(sessionId, remoteHostKey)
-        : window.pact.restoreSession(sessionId))
-      if (!res.ok) onErrorCode?.(res.error.code)
-      const change = unwrapRpcResult(res)
-      applyCatalogChange(change, originHostKey, { allowInsert: true })
+      const res = await (searchCheckout
+        ? window.pact.restoreSession(sessionId, 'local', searchCheckout)
+        : remoteHostKey !== undefined
+          ? window.pact.restoreSession(sessionId, remoteHostKey)
+          : window.pact.restoreSession(sessionId))
+      if (!res.ok) {
+        if (onErrorCode?.(res.error.code, res.error) !== true) setActionError(res.error)
+        return undefined
+      }
+      const change = res.value
+      if (!change.session.parentSessionId)
+        applyCatalogChange(change, originHostKey, { allowInsert: true })
       return change.session
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Session could not be restored.')
+      setActionError(error instanceof Error ? error : undefined)
       return undefined
     } finally {
       setRestoringSessionId(undefined)

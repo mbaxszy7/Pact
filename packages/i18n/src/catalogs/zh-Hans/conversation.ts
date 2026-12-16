@@ -3,6 +3,27 @@ import type { ConversationCatalog } from '../en/conversation.js'
 
 export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   // Roles & speakers
+  'conversation.archive.project_unavailable': '请先恢复或重新添加所属项目，再试一次撤销。',
+  'conversation.archive.worktree_unavailable': '需要验证原工作树。请从搜索中打开该会话并尝试恢复。',
+  'conversation.archive.undo_sidebar_unconfirmed': '无法确认会话是否已回到侧栏。请再试一次撤销。',
+  'conversation.archive.busy': '工作区正在处理其他操作。请核对已保存的状态后重试。',
+  'conversation.archive.worktree_owned': '此工作树正在被「{title}」使用。',
+  'conversation.archive.branch_missing': '原分支「{branch}」已不存在。',
+  'conversation.archive.path_conflict': '原工作树路径已被占用或无法验证。',
+  'conversation.archive.branch_changed': '工作树当前未检出原分支。',
+  'conversation.archive.checkout_incomplete':
+    '无法验证中断留下的工作树。请先检查并备份其中的改动，再重试。',
+  'conversation.archive.checkout_missing': '需要重建原工作树。',
+  'conversation.archive.branch_occupied': '原分支「{branch}」已在另一个工作树中检出。',
+  'conversation.archive.settling': '归档操作尚未完成。恢复前请先核对归档结果。',
+  'conversation.archive.title': '此会话已归档',
+  'conversation.archive.description': '恢复会话后可继续工作。',
+  'conversation.archive.recreate_description': '恢复时将重建原工作树。',
+  'conversation.archive.restore': '恢复会话',
+  'conversation.archive.recreate': '恢复会话并重建工作树',
+  'conversation.archive.restoring': '正在恢复…',
+  'conversation.archive.restore_failed': '无法恢复会话。',
+  'conversation.archive.restore_unconfirmed': '恢复结果尚未确认。重试前请检查已保存的会话状态。',
   'conversation.role.lead': '主 Agent',
   'conversation.role.specialist': '专家角色',
   'conversation.role.you': '你',

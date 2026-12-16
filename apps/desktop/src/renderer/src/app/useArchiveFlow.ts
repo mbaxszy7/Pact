@@ -15,6 +15,7 @@ import type {
 import type { useProjectCatalog } from '../components/workspace/useProjectCatalog'
 import type { SessionWorkspaceFlow } from '../components/workspace/useSessionWorkspace'
 
+import { localizeAppError } from '../components/runtime-preparation/runtime-cli-format'
 import {
   ARCHIVE_RESULT_LIMIT,
   type ArchiveAction,
@@ -669,8 +670,8 @@ export function useArchiveFlow({
     const isRemote = hostKey.startsWith('remote:')
     const targetRemoteHostId = isRemote ? hostKey.slice('remote:'.length) : undefined
     const restoreError = result.sidebarRemoved
-      ? 'Could not confirm that the Session is back in the sidebar. Try Undo again.'
-      : 'Could not confirm the restore. Try Undo again to check its saved state.'
+      ? t('conversation.archive.undo_sidebar_unconfirmed')
+      : t('conversation.archive.restore_unconfirmed')
     const canVerifyProjectsLocally =
       !isRemote ||
       (targetRemoteHostId !== undefined && remoteContext?.remoteHostId === targetRemoteHostId)
@@ -682,7 +683,7 @@ export function useArchiveFlow({
       canVerifyProjectsLocally &&
       !owningProjects.some((project) => project.id === item.projectId)
     ) {
-      setArchiveActionError(result.id, 'Restore or re-add its Project first, then try Undo again.')
+      setArchiveActionError(result.id, t('conversation.archive.project_unavailable'))
       return
     }
     const currentHostKey = remoteContext?.activeHostKey ?? 'local'
@@ -693,14 +694,19 @@ export function useArchiveFlow({
     archiveBusyRef.current = true
     setArchiveAction({ id: result.id, kind: 'restoring' })
     setArchiveActionError(result.id)
-    let restoreConflict = false
+    let restoreFailure: string | undefined
     try {
       const restored =
         item.kind === 'session'
           ? result.sidebarRemoved
             ? await sessionWorkspace.setSidebarHidden(item.id, false, hostKey)
-            : await sessionWorkspace.restore(item.id, hostKey, (code) => {
-                if (code === 'CONFLICT') restoreConflict = true
+            : await sessionWorkspace.restore(item.id, hostKey, (code, error) => {
+                restoreFailure = error.messageKey
+                  ? localizeAppError(error, tKey, t)
+                  : code === 'UNCERTAIN'
+                    ? restoreError
+                    : t('conversation.archive.restore_failed')
+                return true
               })
           : isRemote && targetRemoteHostId
             ? await (async () => {
@@ -714,12 +720,7 @@ export function useArchiveFlow({
               })()
             : await projectCatalog.restore(item.id)
       if (!restored) {
-        setArchiveActionError(
-          result.id,
-          restoreConflict
-            ? 'Restore or re-add its Project first, then try Undo again.'
-            : restoreError,
-        )
+        setArchiveActionError(result.id, restoreFailure ?? restoreError)
         return
       }
       updateArchiveResults((current) =>

@@ -2142,6 +2142,7 @@ export class ConversationProjectionController {
     if (
       !this.visible ||
       !targetSessionId ||
+      this.window?.view.session.status === 'archived' ||
       ownerSessionId !== targetSessionId ||
       sequence === undefined
     ) {

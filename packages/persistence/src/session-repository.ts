@@ -188,6 +188,8 @@ export {
 import {
   assertArchiveCommit,
   assertProjectAvailable,
+  WorkspaceArchiveConflictError,
+  archiveScopeHasNativeWork,
   workspaceArchiveBlocked,
 } from './workspace-archive-repository.js'
 
@@ -1535,7 +1537,36 @@ export class SessionRepository {
     return options?.removeWorktree ? { ...change, worktreeRemoved: true } : change
   }
 
-  restore(sessionId: string): SessionCatalogChange {
+  assertRestoreAvailable(sessionId: string): void {
+    const target = this.find(sessionId)
+    if (!target) throw new WorkspaceArchiveConflictError('Session does not exist.')
+    if (workspaceArchiveBlocked(this.database, target.projectId, sessionId)) {
+      throw new WorkspaceArchiveConflictError(
+        'This archive is still settling. Check its result before restoring.',
+        'conversation.archive.settling',
+      )
+    }
+    if (
+      target.status === 'archived' &&
+      archiveScopeHasNativeWork(this.database, { kind: 'session', sessionId })
+    ) {
+      throw new WorkspaceArchiveConflictError(
+        'This archive is still settling. Check its result before restoring.',
+        'conversation.archive.settling',
+      )
+    }
+    assertProjectAvailable(
+      this.database,
+      target.projectId,
+      'conversation.archive.project_unavailable',
+    )
+    if (target.parentSessionId && this.find(target.parentSessionId)?.status !== 'archived') return
+    if (target.parentSessionId) {
+      throw new WorkspaceArchiveConflictError('Restore the parent Session first.')
+    }
+  }
+
+  restore(sessionId: string, verifiedWorktreeId?: string): SessionCatalogChange {
     const restoredAt = new Date().toISOString()
     this.database.transaction((transaction) => {
       const target = transaction
@@ -1551,9 +1582,17 @@ export class SessionRepository {
         .where(eq(sessions.id, sessionId))
         .get()
       if (!target) throw new Error('Session does not exist.')
-      assertProjectAvailable(transaction, target.projectId)
-      if (workspaceArchiveBlocked(transaction, target.projectId, sessionId))
-        throw new Error('This archive is still settling. Check its result before restoring.')
+      if (workspaceArchiveBlocked(transaction, target.projectId, sessionId)) {
+        throw new WorkspaceArchiveConflictError(
+          'This archive is still settling. Check its result before restoring.',
+          'conversation.archive.settling',
+        )
+      }
+      assertProjectAvailable(
+        transaction,
+        target.projectId,
+        'conversation.archive.project_unavailable',
+      )
       if (target.parentSessionId) {
         const parent = transaction
           .select({ archivedAt: sessions.archivedAt, status: sessions.status })
@@ -1571,9 +1610,15 @@ export class SessionRepository {
           .from(sessionWorktrees)
           .where(eq(sessionWorktrees.id, target.worktreeId))
           .get()
-        if (!worktree || worktree.status === 'removed' || worktree.status === 'removing') {
+        if (
+          !worktree ||
+          worktree.status === 'removed' ||
+          worktree.status === 'removing' ||
+          worktree.status === 'creating'
+        ) {
           throw new SessionWorktreeConflictError(
-            'This Session’s worktree was removed and cannot be restored.',
+            'This Session’s worktree needs verification before it can be restored.',
+            { messageKey: 'conversation.archive.worktree_unavailable' },
           )
         }
         const activeOwner = transaction
@@ -1593,15 +1638,24 @@ export class SessionRepository {
         if (activeOwner) {
           throw new SessionWorktreeConflictError(
             `This Session’s worktree is now in use by “${activeOwner.title}”.`,
+            {
+              messageKey: 'conversation.archive.worktree_owned',
+              messageParams: { title: activeOwner.title },
+            },
           )
         }
-        if (worktree.status === 'preserved') {
+        if (worktree.status === 'preserved' || verifiedWorktreeId === worktree.id) {
           transaction
             .update(sessionWorktrees)
-            .set({ status: 'active', updatedAt: restoredAt })
+            .set({ status: 'active', removedAt: null, updatedAt: restoredAt })
             .where(eq(sessionWorktrees.id, target.worktreeId))
             .run()
         }
+      }
+      if (verifiedWorktreeId && target.worktreeId !== verifiedWorktreeId) {
+        throw new SessionWorktreeConflictError(
+          'This Session’s worktree binding changed during restore.',
+        )
       }
       const cascadeScope = target.parentSessionId
         ? and(eq(sessions.id, sessionId), archivedFilter)

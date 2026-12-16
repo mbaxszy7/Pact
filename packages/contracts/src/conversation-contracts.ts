@@ -211,6 +211,11 @@ export const sessionArchiveInputSchema = z.strictObject({
   worktreeDisposition: sessionWorktreeArchiveDispositionSchema.optional(),
   targetHostKey: targetHostKeySchema,
 })
+export const sessionRestoreInputSchema = sessionArchiveInputSchema
+  .omit({ operationId: true, worktreeDisposition: true })
+  .extend({ searchCheckout: z.enum(['verify', 'rebuild']).optional() })
+export type SessionRestoreInput = z.infer<typeof sessionRestoreInputSchema>
+
 export type SessionArchiveInput = z.infer<typeof sessionArchiveInputSchema>
 
 export const sessionWorktreeMutationResultSchema = z.strictObject({

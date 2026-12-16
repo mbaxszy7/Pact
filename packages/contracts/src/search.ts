@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { titlePlaceholderKindSchema } from './locale.js'
+import { sessionCatalogChangeSchema } from './runtime-and-sessions.js'
 import { SESSION_WORKTREE_BRANCH_LIMIT, sessionWorktreeStatusSchema } from './session-worktrees.js'
 
 /** Total hits returned across SQLite entities and workspace files for one query. */
@@ -50,6 +51,18 @@ export const workspaceSearchInputSchema = z.strictObject({
 })
 export type WorkspaceSearchInput = z.infer<typeof workspaceSearchInputSchema>
 
+export const workspaceSearchResolveInputSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  sessionId: z.string().uuid(),
+})
+export type WorkspaceSearchResolveInput = z.infer<typeof workspaceSearchResolveInputSchema>
+
+export const workspaceSearchResolutionSchema = z.strictObject({
+  change: sessionCatalogChangeSchema,
+  recreateWorktree: z.boolean(),
+})
+export type WorkspaceSearchResolution = z.infer<typeof workspaceSearchResolutionSchema>
+
 export const workspaceSearchHitSchema = z
   .strictObject({
     id: z.string().min(1).max(256),
@@ -58,6 +71,7 @@ export const workspaceSearchHitSchema = z
     sessionId: z.string().uuid().optional(),
     /** Denormalized parent session ID when the hit belongs to a Side Chat. */
     parentSessionId: z.string().uuid().optional(),
+    archived: z.literal(true).optional(),
     messageId: z.string().uuid().optional(),
     messageSequence: z.number().int().min(0).optional(),
     runId: z.string().uuid().optional(),

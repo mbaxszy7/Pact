@@ -416,6 +416,7 @@ export const enWorkspaceCatalog = {
   'search.group.branches': 'Branches',
   'search.group.files': 'Files',
   'search.group.results': 'Results',
+  'search.badge.archived': 'Archived',
   'search.badge.side_chat': 'Side chat',
   'search.time.just_now': 'Just now',
   'search.time.minutes_ago': '{count}m ago',

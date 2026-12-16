@@ -751,6 +751,11 @@ function WorkspaceSearchDialog({
                                 queryTokens,
                               )}
                             </span>
+                            {hit.archived && (
+                              <span className="shrink-0 rounded-control bg-surface-muted px-1.5 py-0.5 text-[11px] leading-none font-medium text-secondary">
+                                {t('search.badge.archived')}
+                              </span>
+                            )}
                             {entry.isSideChat && (
                               <span className="shrink-0 rounded-pill bg-speaker-agy px-1.5 py-0.5 text-[11px] leading-none font-medium text-speaker-agy-foreground">
                                 {t('search.badge.side_chat')}

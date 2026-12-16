@@ -128,7 +128,12 @@ export function registerDesktopModules(
     registerRuntimePreparationIpcHandlers(trust, runtimePreparation),
     registerProviderUsageIpcHandlers(trust, workspaceClient, utilityClient),
     registerSettingsIpcHandlers(trust, utilityClient),
-    registerSearchIpcHandlers(trust, workspaceClient),
+    registerSearchIpcHandlers(
+      trust,
+      workspaceClient,
+      utilityClient,
+      () => activeHostRouter?.isRemoteActive() ?? false,
+    ),
     registerTerminalIpcHandlers(trust, utilityClient, lastExitNotice, {
       workspaceClient,
       isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,

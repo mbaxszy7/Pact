@@ -70,11 +70,13 @@ interface RawSearchRow {
   updatedAt: string
   liveSessionTitle: string | null
   liveSessionTitleSource: SessionTitleSource | null
+  liveSessionArchived: 0 | 1
   liveSessionParentId: string | null
 }
 
 export interface SearchDbQueryInput {
   projectId: string
+  includeArchived?: boolean | undefined
   query: string
   limit?: number | undefined
 }
@@ -270,6 +272,7 @@ function projectRawRowToHit(row: RawSearchRow, lowerTokens: readonly string[]): 
     kind: row.entityKind,
     projectId: row.projectId,
     ...(row.sessionId ? { sessionId: row.sessionId } : {}),
+    ...(row.liveSessionArchived ? { archived: true as const } : {}),
     ...(row.parentSessionId ? { parentSessionId: row.parentSessionId } : {}),
     ...(row.messageId ? { messageId: row.messageId } : {}),
     ...(row.messageSequence !== null && row.messageSequence >= 0
@@ -339,13 +342,18 @@ export class SearchRepository {
     if (!isShortTrigramQuery(tokens)) {
       const ftsMatch = buildFts5MatchExpression(tokens)
       const fetchLimit = limit + 1
-      rawRows = this.queryFtsActive(ftsMatch, input.projectId, fetchLimit)
+      rawRows = this.queryFts(ftsMatch, input.projectId, fetchLimit, input.includeArchived === true)
       if (rawRows.length > limit) {
         truncated = true
         rawRows = rawRows.slice(0, limit)
       }
     } else {
-      const shortResult = this.searchShortQuery(input.projectId, lowerTokens, limit)
+      const shortResult = this.searchShortQuery(
+        input.projectId,
+        lowerTokens,
+        limit,
+        input.includeArchived === true,
+      )
       rawRows = shortResult.rows
       truncated = shortResult.truncated
     }
@@ -358,7 +366,12 @@ export class SearchRepository {
     }
   }
 
-  private queryFtsActive(ftsMatch: string, projectId: string, fetchLimit: number): RawSearchRow[] {
+  private queryFts(
+    ftsMatch: string,
+    projectId: string,
+    fetchLimit: number,
+    includeArchived: boolean,
+  ): RawSearchRow[] {
     return this.database.all<RawSearchRow>(sql`
       SELECT
         d.doc_id AS docId,
@@ -378,22 +391,27 @@ export class SearchRepository {
         d.updated_at AS updatedAt,
         s.title AS liveSessionTitle,
         s.title_source AS liveSessionTitleSource,
-        s.parent_session_id AS liveSessionParentId
+        s.parent_session_id AS liveSessionParentId,
+        CASE WHEN s.archived_at IS NOT NULL OR s.status = 'archived'
+          OR parent.archived_at IS NOT NULL OR parent.status = 'archived'
+          THEN 1 ELSE 0 END AS liveSessionArchived
       FROM search_fts
       INNER JOIN search_documents d ON d.doc_id = search_fts.rowid
       LEFT JOIN sessions s ON s.id = d.session_id
+      LEFT JOIN sessions parent ON parent.id = s.parent_session_id
       WHERE search_fts MATCH ${ftsMatch}
         AND d.project_id = ${projectId}
-        AND d.is_archived = 0
+        AND (${includeArchived ? 1 : 0} OR d.is_archived = 0)
       ORDER BY bm25(search_fts, 4.0, 2.0, 1.0) ASC, d.updated_at DESC, d.doc_id DESC
       LIMIT ${fetchLimit}
     `)
   }
 
-  private queryShortByKindActive(
+  private queryShortByKind(
     projectId: string,
     entityKind: WorkspaceSearchDbEntityKind,
     lowerToken0: string,
+    archived = false,
   ): RawSearchRow[] {
     return this.database.all<RawSearchRow>(sql`
       SELECT
@@ -414,17 +432,21 @@ export class SearchRepository {
         recent.updated_at AS updatedAt,
         s.title AS liveSessionTitle,
         s.title_source AS liveSessionTitleSource,
-        s.parent_session_id AS liveSessionParentId
+        s.parent_session_id AS liveSessionParentId,
+        CASE WHEN s.archived_at IS NOT NULL OR s.status = 'archived'
+          OR parent.archived_at IS NOT NULL OR parent.status = 'archived'
+          THEN 1 ELSE 0 END AS liveSessionArchived
       FROM (
         SELECT *
         FROM search_documents INDEXED BY search_documents_project_kind_archived_updated_idx
         WHERE project_id = ${projectId}
           AND entity_kind = ${entityKind}
-          AND is_archived = 0
+          AND is_archived = ${archived ? 1 : 0}
         ORDER BY updated_at DESC, doc_id DESC
         LIMIT ${SHORT_QUERY_ENTITY_SCAN_LIMIT}
       ) recent
       LEFT JOIN sessions s ON s.id = recent.session_id
+      LEFT JOIN sessions parent ON parent.id = s.parent_session_id
       WHERE instr(lower(recent.title), ${lowerToken0}) > 0
         OR instr(lower(recent.subtitle), ${lowerToken0}) > 0
         OR instr(lower(recent.body_text), ${lowerToken0}) > 0
@@ -432,7 +454,11 @@ export class SearchRepository {
     `)
   }
 
-  private queryShortRecentActive(projectId: string, lowerToken0: string): RawSearchRow[] {
+  private queryShortRecent(
+    projectId: string,
+    lowerToken0: string,
+    archived = false,
+  ): RawSearchRow[] {
     return this.database.all<RawSearchRow>(sql`
       SELECT
         recent.doc_id AS docId,
@@ -452,16 +478,20 @@ export class SearchRepository {
         recent.updated_at AS updatedAt,
         s.title AS liveSessionTitle,
         s.title_source AS liveSessionTitleSource,
-        s.parent_session_id AS liveSessionParentId
+        s.parent_session_id AS liveSessionParentId,
+        CASE WHEN s.archived_at IS NOT NULL OR s.status = 'archived'
+          OR parent.archived_at IS NOT NULL OR parent.status = 'archived'
+          THEN 1 ELSE 0 END AS liveSessionArchived
       FROM (
         SELECT *
         FROM search_documents INDEXED BY search_documents_project_archived_updated_idx
         WHERE project_id = ${projectId}
-          AND is_archived = 0
+          AND is_archived = ${archived ? 1 : 0}
         ORDER BY updated_at DESC, doc_id DESC
         LIMIT ${SHORT_QUERY_RECENT_SCAN_LIMIT}
       ) recent
       LEFT JOIN sessions s ON s.id = recent.session_id
+      LEFT JOIN sessions parent ON parent.id = s.parent_session_id
       WHERE instr(lower(recent.title), ${lowerToken0}) > 0
         OR instr(lower(recent.subtitle), ${lowerToken0}) > 0
         OR instr(lower(recent.body_text), ${lowerToken0}) > 0
@@ -473,6 +503,7 @@ export class SearchRepository {
     projectId: string,
     lowerTokens: readonly string[],
     limit: number,
+    includeArchived: boolean,
   ): { rows: RawSearchRow[]; truncated: boolean } {
     const lowerToken0 = lowerTokens[0] ?? ''
     const seen = new Set<number>()
@@ -487,9 +518,14 @@ export class SearchRepository {
       }
     }
 
-    appendMatches(this.queryShortByKindActive(projectId, 'session', lowerToken0))
-    appendMatches(this.queryShortByKindActive(projectId, 'worktree', lowerToken0))
-    appendMatches(this.queryShortRecentActive(projectId, lowerToken0))
+    appendMatches(this.queryShortByKind(projectId, 'session', lowerToken0))
+    appendMatches(this.queryShortByKind(projectId, 'worktree', lowerToken0))
+    appendMatches(this.queryShortRecent(projectId, lowerToken0))
+
+    if (includeArchived && merged.length <= limit) {
+      appendMatches(this.queryShortByKind(projectId, 'session', lowerToken0, true))
+      appendMatches(this.queryShortRecent(projectId, lowerToken0, true))
+    }
 
     const truncated = merged.length > limit
     return {

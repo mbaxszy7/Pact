@@ -110,6 +110,8 @@ import {
   terminalWriteResultSchema,
   workspaceFileSearchInputSchema,
   workspaceFileSearchResultSchema,
+  workspaceSearchResolveInputSchema,
+  workspaceSearchResolutionSchema,
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
   remoteControlActivateHostInputSchema,
@@ -610,10 +612,12 @@ const bridge: DesktopBridge = {
       : worktreeDisposition !== undefined
         ? invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId, worktreeDisposition)
         : invoke(IPC_CHANNELS.sessionArchive, sessionId, operationId),
-  restoreSession: (sessionId, targetHostKey) =>
-    targetHostKey !== undefined
-      ? invoke(IPC_CHANNELS.sessionRestore, sessionId, targetHostKey)
-      : invoke(IPC_CHANNELS.sessionRestore, sessionId),
+  restoreSession: (sessionId, targetHostKey, searchCheckout) =>
+    searchCheckout
+      ? invoke(IPC_CHANNELS.sessionRestore, sessionId, targetHostKey, searchCheckout)
+      : targetHostKey !== undefined
+        ? invoke(IPC_CHANNELS.sessionRestore, sessionId, targetHostKey)
+        : invoke(IPC_CHANNELS.sessionRestore, sessionId),
   prepareDeleteSession: async (input) => {
     const result = rpcResultSchema(sessionDeletePreviewSchema).safeParse(
       await invoke(IPC_CHANNELS.sessionDeletePrepare, input),
@@ -935,6 +939,13 @@ const bridge: DesktopBridge = {
     ),
   onTerminalOutput,
   onTerminalState,
+  resolveWorkspaceSearchHit: async (input) =>
+    rpcResultSchema(workspaceSearchResolutionSchema).parse(
+      await invoke(
+        IPC_CHANNELS.workspaceSearchResolve,
+        workspaceSearchResolveInputSchema.parse(input),
+      ),
+    ),
   searchWorkspace: async (input) =>
     rpcResultSchema(workspaceSearchResultSchema).parse(
       await invoke(IPC_CHANNELS.workspaceSearch, workspaceSearchInputSchema.parse(input)),

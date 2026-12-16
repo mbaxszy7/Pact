@@ -9,6 +9,7 @@ export class SessionWorktreeError extends Error {
   constructor(
     readonly code: AppError['code'],
     message: string,
+    readonly presentation?: Pick<AppError, 'messageKey' | 'messageParams'>,
   ) {
     super(message)
     this.name = 'SessionWorktreeError'

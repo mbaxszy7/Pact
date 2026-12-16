@@ -61,6 +61,7 @@ import {
   revokeDelegationPolicyInputSchema,
   roleDelegationRespondInputSchema,
   runtimePreparationGetInputSchema,
+  sessionRestoreInputSchema,
   sessionArchiveInputSchema,
   sessionCatalogPageInputSchema,
   sessionCheckpointRestoreAndForkInputSchema,
@@ -916,8 +917,8 @@ export class RemoteRpcExecutor {
           : invalid('Invalid archive session input.')
       }
       case 'session.restore.request': {
-        const parsed = sessionArchiveInputSchema.safeParse(inputRaw)
-        return parsed.success
+        const parsed = sessionRestoreInputSchema.safeParse(inputRaw)
+        return parsed.success && !parsed.data.searchCheckout
           ? this.utilityClient.restoreSession(parsed.data)
           : invalid('Invalid restore session input.')
       }
@@ -990,7 +991,7 @@ export class RemoteRpcExecutor {
       case 'conversation.get.request': {
         const parsed = conversationGetInputSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.getConversation(parsed.data)
+          ? this.utilityClient.getConversation(parsed.data, true)
           : invalid('Invalid conversation get input.')
       }
       case 'conversation.send.request': {
@@ -1611,7 +1612,7 @@ export class RemoteRpcExecutor {
       case 'workspace-search.query.request': {
         const parsed = workspaceSearchInputSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.searchWorkspace(parsed.data)
+          ? this.utilityClient.searchWorkspace(parsed.data, true)
           : invalid('Invalid workspace search input.')
       }
       case 'workspace-search.files.request': {

@@ -3,6 +3,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { useRef } from 'react'
 
 import type { CollaborationSession, ProjectCatalogState, WorkspaceSearchHit } from '@pact/contracts'
+import type { WorkspaceSearchResolution } from '@pact/contracts'
 
 import { MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
 
@@ -24,6 +25,7 @@ export interface WorkspaceSearchNavigationDeps {
   selectedSessionId: string | undefined
   selectedSessionIdRef: React.RefObject<string | undefined>
   catalogSessions: readonly CollaborationSession[]
+  setArchiveSearchSelection?: (value: WorkspaceSearchResolution | undefined) => void
   isRemoteActive?: boolean | undefined
   residentMessages?: readonly ConversationMessageSummary[] | undefined
   userSelectionEpochRef: React.RefObject<number>
@@ -63,6 +65,7 @@ interface OpenedSessionContext {
   parentSessionId: string
   switched: boolean
   isCurrent: () => boolean
+  archived?: boolean
 }
 
 function clearStaleTextSelection(): void {
@@ -82,6 +85,7 @@ export function useWorkspaceSearchNavigation(
     targetSessionId: string,
     isSideChat: boolean,
     seq: number,
+    projectId: string,
     afterOpen?: (context: OpenedSessionContext) => void,
   ): void => {
     const isCurrent = (epoch: number, inspectorEpoch: number | undefined): boolean =>
@@ -90,7 +94,7 @@ export function useWorkspaceSearchNavigation(
       (!deps.inspectorNavigationEpochRef ||
         inspectorEpoch === deps.inspectorNavigationEpochRef.current)
 
-    if (!isSideChat) {
+    if (!isSideChat && (deps.isRemoteActive || !window.pact.resolveWorkspaceSearchHit)) {
       if (deps.selectedSessionIdRef.current === targetSessionId) {
         const epoch = deps.beginUserSelection()
         const inspectorEpoch = deps.inspectorNavigationEpochRef?.current
@@ -136,35 +140,52 @@ export function useWorkspaceSearchNavigation(
     const epoch = deps.beginUserSelection()
     const resolveInspectorEpoch = deps.inspectorNavigationEpochRef?.current
     void (async () => {
-      const resolved = await window.pact
-        .resolveNativeSession({ sessionId: targetSessionId })
+      const searchResolution = await window.pact
+        .resolveWorkspaceSearchHit?.({
+          projectId,
+          sessionId: targetSessionId,
+        })
         .catch(() => undefined)
+      const resolved = window.pact.resolveWorkspaceSearchHit
+        ? searchResolution?.ok
+          ? { ok: true as const, value: searchResolution.value.change }
+          : searchResolution
+        : await window.pact
+            .resolveNativeSession({ sessionId: targetSessionId })
+            .catch(() => undefined)
       if (!isCurrent(epoch, resolveInspectorEpoch)) return
-      if (!resolved || !resolved.ok) {
+      if (!resolved || !resolved.ok || !('session' in resolved.value)) {
+        deps.showWarning(t('search.nav.session_unavailable'))
+        return
+      }
+      const sideChat = resolved.value.resolvedSideChat
+      const archived =
+        resolved.value.session.status === 'archived' || sideChat?.status === 'archived'
+      if (archived && !searchResolution?.ok) {
         deps.showWarning(
-          resolved && !resolved.ok ? resolved.error.message : t('search.nav.session_unavailable'),
+          t(isSideChat ? 'search.nav.side_chat_unavailable' : 'search.nav.session_unavailable'),
         )
         return
       }
-      acceptSessionCatalogChange(deps.queryClient, resolved.value)
-      const accepted = deps.queryClient
-        .getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
-        ?.sessions.find((session) => session.id === resolved.value.session.id)
+      if (!archived) acceptSessionCatalogChange(deps.queryClient, resolved.value)
+      const accepted = archived
+        ? resolved.value.session
+        : deps.queryClient
+            .getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+            ?.sessions.find((session) => session.id === resolved.value.session.id)
       const projects = deps.queryClient.getQueryData<ProjectCatalogState>(
         projectCatalogQueryKeys.catalog,
       )
       if (
         !accepted ||
-        accepted.status === 'archived' ||
         (projects && !projects.projects.some((project) => project.id === accepted.projectId))
       ) {
         deps.showWarning(t('app.notice.session_unavailable'))
         return
       }
 
-      if (isSideChat) {
-        const sideChat = resolved.value.resolvedSideChat
-        if (!sideChat || sideChat.status === 'archived') {
+      if (sideChat || isSideChat) {
+        if (!sideChat) {
           deps.showWarning(t('search.nav.side_chat_unavailable'))
           return
         }
@@ -183,12 +204,16 @@ export function useWorkspaceSearchNavigation(
           deps.clearSessionSettingsState()
           deps.setPreviewBackToSideChatId(undefined)
         }
+        deps.setArchiveSearchSelection?.(
+          archived && searchResolution?.ok ? searchResolution.value : undefined,
+        )
         deps.applyResolvedSideChat(sideChat)
         const postOpenInspectorEpoch = deps.inspectorNavigationEpochRef?.current
         afterOpen?.({
           targetSessionId: sideChat.id,
           parentSessionId: accepted.id,
           switched,
+          archived,
           isCurrent: () => isCurrent(epoch, postOpenInspectorEpoch),
         })
         return
@@ -200,13 +225,18 @@ export function useWorkspaceSearchNavigation(
           projectId: accepted.projectId,
           native: true,
           sidebarHidden: accepted.sidebarHidden,
+          ...(archived ? { skipOpenedRecord: true } : {}),
         })
       }
+      deps.setArchiveSearchSelection?.(
+        archived && searchResolution?.ok ? searchResolution.value : undefined,
+      )
       const postOpenInspectorEpoch = deps.inspectorNavigationEpochRef?.current
       afterOpen?.({
         targetSessionId: accepted.id,
         parentSessionId: accepted.id,
         switched,
+        archived,
         isCurrent: () => isCurrent(epoch, postOpenInspectorEpoch),
       })
     })()
@@ -221,7 +251,7 @@ export function useWorkspaceSearchNavigation(
     if (hit.kind === 'session') {
       if (hit.sessionId) {
         const isSideChat = Boolean(hit.parentSessionId)
-        openSessionForSearch(hit.sessionId, isSideChat, seq, ({ switched }) => {
+        openSessionForSearch(hit.sessionId, isSideChat, seq, hit.projectId, ({ switched }) => {
           if (!isSideChat) {
             if (!switched) {
               deps.bumpInspectorNavigationEpoch()
@@ -240,6 +270,7 @@ export function useWorkspaceSearchNavigation(
         hit.sessionId,
         Boolean(hit.parentSessionId),
         seq,
+        hit.projectId,
         ({ targetSessionId, switched, isCurrent }) => {
           if (!hit.messageId) return
           if (hit.parentSessionId) {
@@ -275,7 +306,8 @@ export function useWorkspaceSearchNavigation(
         hit.sessionId,
         Boolean(hit.parentSessionId),
         seq,
-        ({ targetSessionId, parentSessionId, switched, isCurrent }) => {
+        hit.projectId,
+        ({ targetSessionId, parentSessionId, switched, isCurrent, archived }) => {
           if (commentId) {
             deps.panels.openCommentById(targetSessionId, commentId, {
               expectedParentSessionId: parentSessionId,
@@ -283,14 +315,20 @@ export function useWorkspaceSearchNavigation(
               dismissPanels: true,
               isCurrent,
               onOpenCutoffSideChat: (sideChatId, onOpened) => {
-                openSessionForSearch(sideChatId, true, seq, ({ targetSessionId: resolvedId }) => {
-                  onOpened(resolvedId)
-                })
+                openSessionForSearch(
+                  sideChatId,
+                  true,
+                  seq,
+                  hit.projectId,
+                  ({ targetSessionId: resolvedId }) => {
+                    onOpened(resolvedId)
+                  },
+                )
               },
             })
             return
           }
-          if (hit.filePath) {
+          if (hit.filePath && !archived) {
             const target = {
               path: hit.filePath,
               ...(hit.line ? { lineStart: hit.line, lineEnd: hit.line, clampLineRange: true } : {}),
@@ -337,6 +375,7 @@ export function useWorkspaceSearchNavigation(
         hit.sessionId,
         false,
         seq,
+        hit.projectId,
         ({ targetSessionId, switched, isCurrent }) => {
           if (!hit.runId) return
           void (async () => {
@@ -393,8 +432,9 @@ export function useWorkspaceSearchNavigation(
         hit.sessionId,
         false,
         seq,
-        ({ targetSessionId, switched, isCurrent }) => {
-          if (hit.filePath) {
+        hit.projectId,
+        ({ targetSessionId, switched, isCurrent, archived }) => {
+          if (hit.filePath && !archived) {
             deps.panels.clearInspectionTargets()
             deps.panels.openProjectFile(
               {
@@ -473,7 +513,7 @@ export function useWorkspaceSearchNavigation(
 
     if (hit.kind === 'worktree') {
       if (hit.sessionId) {
-        openSessionForSearch(hit.sessionId, false, seq, ({ switched }) => {
+        openSessionForSearch(hit.sessionId, false, seq, hit.projectId, ({ switched }) => {
           if (!switched) {
             deps.bumpInspectorNavigationEpoch()
             deps.clearSessionSettingsState()
@@ -544,9 +584,15 @@ export function useWorkspaceSearchNavigation(
           deps.showToast(t('search.nav.create_session_for_files'))
           return
         }
-        openSessionForSearch(fallback.id, false, seq, ({ targetSessionId }) => {
-          deps.panels.openProjectFile({ path: filePath }, targetSessionId)
-        })
+        openSessionForSearch(
+          fallback.id,
+          false,
+          seq,
+          hit.projectId,
+          ({ targetSessionId, archived }) => {
+            if (!archived) deps.panels.openProjectFile({ path: filePath }, targetSessionId)
+          },
+        )
       })()
     }
   }

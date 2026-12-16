@@ -343,8 +343,8 @@ export class Conversation {
     return this.fork.forkSession(input)
   }
 
-  load(input: ConversationGetInput): Promise<RpcResult<ConversationPage>> {
-    return this.core.load(input)
+  load(input: ConversationGetInput, allowArchived?: boolean): Promise<RpcResult<ConversationPage>> {
+    return this.core.load(input, allowArchived)
   }
 
   getSessionUsage(input: SessionUsageGetInput): RpcResult<SessionUsageSnapshot> {

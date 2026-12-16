@@ -320,7 +320,15 @@ export function CommentDraftChips({
   )
 }
 
+export interface ArchiveRestoreAction {
+  recreateWorktree: boolean
+  busy: boolean
+  error?: string | undefined
+  onRestore: () => void
+}
+
 export interface ComposerIslandProps {
+  archiveRestore?: ArchiveRestoreAction | undefined
   session: CollaborationSession
   snapshot?: ConversationViewProjection | undefined
   history: ConversationHistoryControls
@@ -510,7 +518,52 @@ const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
 const EMPTY_TERMINAL_ATTACHMENTS: readonly ComposerTerminalAttachmentDraft[] = []
 const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
 
-export function ComposerIsland({
+export function ComposerIsland(props: ComposerIslandProps): React.JSX.Element {
+  return props.archiveRestore || props.session.status === 'archived' ? (
+    <ArchivedComposer archiveRestore={props.archiveRestore} />
+  ) : (
+    <InteractiveComposerIsland {...props} />
+  )
+}
+
+function ArchivedComposer({
+  archiveRestore,
+}: Pick<ComposerIslandProps, 'archiveRestore'>): React.JSX.Element {
+  const { t } = useI18n()
+  return (
+    <section className="mx-section mb-section flex shrink-0 flex-wrap items-center justify-between gap-group rounded-card border border-border bg-surface-raised px-section py-3">
+      <div className="min-w-0 flex-1 basis-48">
+        <p className="font-medium text-primary">{t('conversation.archive.title')}</p>
+        <p className="mt-1 text-caption text-secondary">
+          {archiveRestore?.recreateWorktree
+            ? t('conversation.archive.recreate_description')
+            : t('conversation.archive.description')}
+        </p>
+        {archiveRestore?.error ? (
+          <p role="alert" className="mt-1 text-caption text-danger">
+            {archiveRestore.error}
+          </p>
+        ) : null}
+      </div>
+      {archiveRestore ? (
+        <button
+          type="button"
+          onClick={archiveRestore.onRestore}
+          disabled={archiveRestore.busy}
+          className="pact-pressable min-h-9 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
+        >
+          {archiveRestore.busy
+            ? t('conversation.archive.restoring')
+            : archiveRestore.recreateWorktree
+              ? t('conversation.archive.recreate')
+              : t('conversation.archive.restore')}
+        </button>
+      ) : null}
+    </section>
+  )
+}
+
+function InteractiveComposerIsland({
   session,
   snapshot,
   history,

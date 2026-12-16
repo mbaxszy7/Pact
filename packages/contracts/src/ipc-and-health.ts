@@ -178,6 +178,7 @@ export const IPC_CHANNELS = {
   projectScriptsPreviewPackageJson: 'pact:project-scripts:preview-package-json',
   projectScriptRun: 'pact:project-scripts:run',
   workspaceSearch: 'pact:workspace-search:query',
+  workspaceSearchResolve: 'pact:workspace-search:resolve',
   workspaceSearchFiles: 'pact:workspace-search:files',
   remoteControlGetStatus: 'pact:remote-control:get-status',
   remoteControlChanged: 'pact:remote-control:changed',

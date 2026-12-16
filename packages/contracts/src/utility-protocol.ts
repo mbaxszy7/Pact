@@ -40,6 +40,8 @@ import {
   sessionCreationPrepareInputSchema,
   sessionCreateInputSchema,
   sessionSettingsInputSchema,
+  type SessionRestoreInput,
+  sessionRestoreInputSchema,
   sessionArchiveInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionPinInputSchema,
@@ -336,6 +338,10 @@ import {
 import {
   workspaceFileSearchInputSchema,
   workspaceFileSearchResultSchema,
+  workspaceSearchResolveInputSchema,
+  workspaceSearchResolutionSchema,
+  type WorkspaceSearchResolveInput,
+  type WorkspaceSearchResolution,
   workspaceSearchInputSchema,
   workspaceSearchResultSchema,
   type WorkspaceFileSearchInput,
@@ -802,7 +808,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('session.restore.request'),
     requestId: z.string().uuid(),
-    input: sessionArchiveInputSchema,
+    input: sessionRestoreInputSchema,
   }),
   z.strictObject({
     type: z.literal('session.delete.prepare.request'),
@@ -903,6 +909,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('conversation.get.request'),
     requestId: z.string().uuid(),
     input: conversationGetInputSchema,
+    remoteRestricted: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('conversation.queue.steer.request'),
@@ -1201,6 +1208,12 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-search.query.request'),
     requestId: z.string().uuid(),
     input: workspaceSearchInputSchema,
+    remoteRestricted: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    type: z.literal('workspace-search.resolve.request'),
+    requestId: z.string().uuid(),
+    input: workspaceSearchResolveInputSchema,
   }),
   z.strictObject({
     type: z.literal('workspace-search.files.request'),
@@ -1714,6 +1727,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(workspaceSearchResultSchema),
   }),
   z.strictObject({
+    type: z.literal('workspace-search.resolve.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(workspaceSearchResolutionSchema),
+  }),
+  z.strictObject({
     type: z.literal('workspace-search.files.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(workspaceFileSearchResultSchema),
@@ -1978,6 +1996,7 @@ export interface DesktopBridge {
   restoreSession(
     sessionId: string,
     targetHostKey?: string,
+    searchCheckout?: SessionRestoreInput['searchCheckout'],
   ): Promise<RpcResult<SessionCatalogChange>>
   prepareDeleteSession?(input: SessionDeletePrepareInput): Promise<RpcResult<SessionDeletePreview>>
   confirmDeleteSession?(input: SessionDeleteConfirmInput): Promise<RpcResult<SessionDeleteReceipt>>
@@ -2160,6 +2179,9 @@ export interface DesktopBridge {
   consumeTerminalLastExitNotice(): Promise<RpcResult<TerminalLastExitNotice | null>>
   onTerminalOutput(listener: (event: TerminalOutputEvent) => void): () => void
   onTerminalState(listener: (event: TerminalStateEvent) => void): () => void
+  resolveWorkspaceSearchHit?(
+    input: WorkspaceSearchResolveInput,
+  ): Promise<RpcResult<WorkspaceSearchResolution>>
   searchWorkspace(input: WorkspaceSearchInput): Promise<RpcResult<WorkspaceSearchResult>>
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
