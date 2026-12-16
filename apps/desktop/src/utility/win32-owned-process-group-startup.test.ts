@@ -818,6 +818,9 @@ it.each([
         helper.stdin = stdin
         helper.stdout = stdout
         helper.stderr = stderr
+        helper.stdin = stdin
+        helper.stdout = stdout
+        helper.stderr = stderr
         const control = createControlPipe((frame) => {
           if (frame[0] === 1) {
             const reply = Buffer.alloc(25)
@@ -1453,6 +1456,9 @@ it.each(['cancelled-before-start-frame', 'encoding-failed-before-start-frame'] a
         helper.stdin = stdin
         helper.stdout = stdout
         helper.stderr = stderr
+        helper.stdin = stdin
+        helper.stdout = stdout
+        helper.stderr = stderr
         const control = createControlPipe((frame) => {
           runFrames.push(frame[0] ?? -1)
         })
@@ -1729,6 +1735,206 @@ it('tolerates concurrent receipt retirement (ENOENT on lstat) during allocateRec
     expect(erroredOwner.released).toBe(true)
     expect(memory.bytes).toBe(0)
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('uses run-ephemeral with zero receipt allocation and zero prepare/retire helpers when ephemeral is true', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pact-windows-ephemeral-unit-')))
+  const receiptsDir = join(root, 'receipts')
+  const memory = new NativeWorkingMemory('business')
+  const modes: string[] = []
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    seam.spawn = (_command, args) => {
+      const mode = args?.[0]
+      if (!mode) throw new Error('Expected Windows bridge mode argument')
+      modes.push(mode)
+      const helper = new ChildProcess()
+      if (mode === 'run-ephemeral') {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        helper.stdin = stdin
+        helper.stdout = stdout
+        helper.stderr = stderr
+        const control = createControlPipe((frame) => {
+          if (frame[0] === 1) {
+            const contained = Buffer.alloc(1 + 12 + 12)
+            contained[0] = 12
+            contained.writeUInt32LE(5100, 1)
+            contained.writeBigUInt64LE(10n, 5)
+            contained.writeUInt32LE(5101, 13)
+            contained.writeBigUInt64LE(11n, 17)
+            control.pushFrame(contained)
+          } else if (frame[0] === 3) {
+            const rootExit = Buffer.alloc(5)
+            rootExit[0] = 14
+            rootExit.writeUInt32LE(0, 1)
+            const empty = Buffer.alloc(5)
+            empty[0] = 13
+            empty.writeUInt32LE(0, 1)
+            control.pushFrame(rootExit)
+            control.pushFrame(empty)
+            setImmediate(() => {
+              Object.defineProperty(helper, 'exitCode', { value: 0, configurable: true })
+              helper.emit('close', 0, null)
+            })
+          }
+        })
+        Object.defineProperty(helper, 'pid', { value: 5100 })
+        Object.defineProperty(helper, 'stdio', {
+          value: [stdin, stdout, stderr, control.stream, null],
+        })
+        setImmediate(() => helper.emit('spawn'))
+        return helper
+      }
+      throw new Error(`Unexpected Windows bridge mode: ${mode}`)
+    }
+
+    const group = new OwnedProcessGroup({
+      windows: {
+        windowsBridgeExecutable: await realpath(process.execPath),
+        receiptDirectory: receiptsDir,
+      },
+      ephemeral: true,
+      memory,
+    })
+    const child = group.spawn(process.execPath, [])
+    await new Promise<void>((resolve) => child.once('spawn', resolve))
+    expect(memory.bytes).toBe(WINDOWS_OWNER_WORKSPACE_BYTES)
+    await group.close(Date.now() + 5_000)
+    await group.whenReleased()
+    expect(group.released).toBe(true)
+    expect(memory.bytes).toBe(0)
+    expect(modes).toEqual(['run-ephemeral'])
+    expect(seam.unlinkCalls).toBe(0)
+  } finally {
+    Object.defineProperty(process, 'platform', originalPlatform)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('retries a transient non-durable receipt retire failure and confirms physical release', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pact-windows-retire-retry-')))
+  const receiptsDir = join(root, 'receipts')
+  const memory = new NativeWorkingMemory('business')
+  const modes: string[] = []
+  let retireAttempts = 0
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    seam.spawn = (_command, args) => {
+      const mode = args?.[0]
+      if (!mode) throw new Error('Expected Windows bridge mode argument')
+      modes.push(mode)
+      const helper = new ChildProcess()
+      if (mode === 'prepare') {
+        const control = createControlPipe(() => {
+          const reply = Buffer.alloc(37)
+          reply[0] = 11
+          reply.writeUInt32LE(process.pid, 1)
+          reply.writeBigUInt64LE(123456n, 5)
+          reply.writeBigUInt64LE(0x0102030405060708n, 13)
+          reply.fill(0xab, 21, 37)
+          control.pushFrame(reply)
+          setImmediate(() => {
+            Object.defineProperty(helper, 'exitCode', { value: 0, configurable: true })
+            helper.emit('close', 0, null)
+          })
+        })
+        Object.defineProperty(helper, 'pid', { value: 5200 })
+        Object.defineProperty(helper, 'stdio', { value: [null, null, null, control.stream, null] })
+        setImmediate(() => helper.emit('spawn'))
+        return helper
+      }
+      if (mode === 'run') {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        helper.stdin = stdin
+        helper.stdout = stdout
+        helper.stderr = stderr
+        const control = createControlPipe((frame) => {
+          if (frame[0] === 1) {
+            const contained = Buffer.alloc(1 + 12 + 12)
+            contained[0] = 12
+            contained.writeUInt32LE(5201, 1)
+            contained.writeBigUInt64LE(20n, 5)
+            contained.writeUInt32LE(5202, 13)
+            contained.writeBigUInt64LE(21n, 17)
+            control.pushFrame(contained)
+          } else if (frame[0] === 3) {
+            const rootExit = Buffer.alloc(5)
+            rootExit[0] = 14
+            rootExit.writeUInt32LE(0, 1)
+            const empty = Buffer.alloc(5)
+            empty[0] = 13
+            empty.writeUInt32LE(0, 1)
+            control.pushFrame(rootExit)
+            control.pushFrame(empty)
+            setImmediate(() => {
+              Object.defineProperty(helper, 'exitCode', { value: 0, configurable: true })
+              helper.emit('close', 0, null)
+            })
+          }
+        })
+        Object.defineProperty(helper, 'pid', { value: 5201 })
+        Object.defineProperty(helper, 'stdio', {
+          value: [stdin, stdout, stderr, control.stream, null],
+        })
+        setImmediate(() => helper.emit('spawn'))
+        return helper
+      }
+      if (mode === 'retire') {
+        retireAttempts += 1
+        const attempt = retireAttempts
+        const control = createControlPipe(() => {
+          if (attempt === 1) {
+            const errFrame = Buffer.alloc(5)
+            errFrame[0] = 16
+            errFrame.writeUInt32LE(32, 1)
+            control.pushFrame(errFrame)
+            setImmediate(() => {
+              Object.defineProperty(helper, 'exitCode', { value: 1, configurable: true })
+              helper.emit('close', 1, null)
+            })
+          } else {
+            control.pushFrame(Buffer.from([17, 1]))
+            setImmediate(() => {
+              Object.defineProperty(helper, 'exitCode', { value: 0, configurable: true })
+              helper.emit('close', 0, null)
+            })
+          }
+        })
+        Object.defineProperty(helper, 'pid', { value: 5210 + attempt })
+        Object.defineProperty(helper, 'stdio', { value: [null, null, null, control.stream, null] })
+        setImmediate(() => helper.emit('spawn'))
+        return helper
+      }
+      throw new Error(`Unexpected Windows bridge mode: ${mode}`)
+    }
+
+    const group = new OwnedProcessGroup({
+      windows: {
+        windowsBridgeExecutable: await realpath(process.execPath),
+        receiptDirectory: receiptsDir,
+      },
+      memory,
+    })
+    const child = group.spawn(process.execPath, [])
+    await new Promise<void>((resolve) => child.once('spawn', resolve))
+    await group.close(Date.now() + 5_000)
+    await group.whenReleased()
+    expect(group.released).toBe(true)
+    expect(memory.bytes).toBe(0)
+    expect(retireAttempts).toBe(2)
+    expect(modes).toEqual(['prepare', 'run', 'retire', 'retire'])
+  } finally {
+    Object.defineProperty(process, 'platform', originalPlatform)
     await rm(root, { recursive: true, force: true })
   }
 })

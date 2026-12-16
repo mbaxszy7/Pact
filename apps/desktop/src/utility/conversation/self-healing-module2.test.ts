@@ -1876,4 +1876,155 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       await f.dispose()
     }
   })
+
+  it('pre-dispatch agent_process_crash projects warn start_failed notice with reason, returns composer input, and preserves DelegationResumeRecoveryBar until an accepted run', async () => {
+    const f = await createModule2Fixture('codex')
+    try {
+      // 1. Complete an initial Lead turn + delegation whose automatic Lead resumption fails.
+      expect(enCatalog['conversation.notice.start_failed']).toContain(
+        'couldn’t start before sending',
+      )
+      expect(zhHansCatalog['conversation.notice.start_failed']).toContain('启动失败')
+
+      const send1 = await f.send('Start work with advisor')
+      expect(send1.ok).toBe(true)
+      await f.waitIdle()
+
+      // 1b. Run a Lead turn that enqueues an advisor delegation, completes Lead + advisor, then fails Lead auto-resume.
+      const parentRun = f.repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Ask advisor to review shortcuts',
+        commentIds: [],
+        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      const advisor = f.db.sessionRepository
+        .find(f.sessionId)!
+        .settings.roles.find((r) => r.slug === 'advisor')!
+      const del = f.repo.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parentRun.id,
+        rootUserMessageId: parentRun.userMessageId,
+        nativeCallId: 'call-pre-dispatch-1',
+        roleSlug: advisor.slug,
+        goal: 'Review shortcuts',
+        doneCriteria: 'Provide findings',
+        brief: 'Inspect shortcut handling',
+      })
+      if (!del.ok) throw new Error(`Expected delegation enqueue ok: ${del.code}`)
+      f.repo.applyEvent(f.sessionId, parentRun.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: `lead:${parentRun.id}`,
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(parentRun.id, 'settled', 'native_work_drained')
+      const startedSpec = f.repo.beginDelegatedSpecialistRun({
+        delegationId: del.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!startedSpec.ok) throw new Error('Expected specialist start')
+      f.repo.applyEvent(f.sessionId, startedSpec.run.id, {
+        type: 'turn.completed',
+        agentId: advisor.agentId,
+        turnId: `spec:${startedSpec.run.id}`,
+        outcome: 'completed',
+      })
+      f.repo.recordNativeEffects(startedSpec.run.id, 'settled', 'native_work_drained')
+      f.repo.settleDelegatedSpecialistRun({
+        delegationId: del.delegationId,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Findings ready',
+        expectedSpecialistRunId: startedSpec.run.id,
+      })
+      f.repo.pausePlanOnDelegationResumeFailure({
+        delegationId: del.delegationId,
+        reason: 'Windows process ownership could not be confirmed.',
+      })
+      expect(f.repo.getRoleDelegation(del.delegationId)?.resumeFailedAt).toBeTruthy()
+
+      // 2. User sends "继续" while Codex fails pre-dispatch with agent_process_crash.
+      fakeAdapterState.nextRejectBeforeDispatch = true
+      fakeAdapterState.nextError = new AgentExecutionError(
+        'agent_process_crash',
+        'Windows process ownership could not be confirmed.',
+        true,
+      )
+      const send2 = await f.send('继续')
+      expect(send2.ok).toBe(true)
+      await f.waitIdle()
+
+      // 2a. Issue projects warn `conversation.notice.start_failed` AND preserves single-sentence reason.
+      const loadedAfterFail = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+      if (!loadedAfterFail.ok || loadedAfterFail.value.scope !== 'messages')
+        throw new Error('Expected messages page')
+      const pageAfterFail = loadedAfterFail.value
+      const leadIssue = pageAfterFail.header.sessionIssues?.agents.find(
+        (item) => (item.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID,
+      )
+      expect(leadIssue).toMatchObject({
+        phase: 'notice',
+        noticeTone: 'warn',
+        titleKey: 'conversation.notice.start_failed',
+        titleParams: { agent: 'Codex' },
+        reason: 'Windows process ownership could not be confirmed.',
+        inputDisposition: 'not_submitted',
+        action: 'none',
+      })
+
+      // 2b. Unsent "继续" input was returned to composer (no orphan visible user bubble).
+      expect(
+        pageAfterFail.messages.some(
+          (entry) =>
+            entry.kind === 'complete' &&
+            entry.message.role === 'user' &&
+            entry.message.content === '继续',
+        ),
+      ).toBe(false)
+      expect(pageAfterFail.header.rebuildInputRecovery).toMatchObject({
+        state: 'pending',
+        agentId: 'codex',
+      })
+      const claimedDraft = f.flow.resolveReturnedInput({
+        sessionId: f.sessionId,
+        operationId: pageAfterFail.header.rebuildInputRecovery!.operationId,
+        action: 'claim',
+        expectedGeneration: pageAfterFail.header.rebuildInputRecovery!.bindingGeneration,
+        expectedCommentsRevision: pageAfterFail.header.commentsRevision,
+      })
+      expect(claimedDraft.ok).toBe(true)
+      if (!claimedDraft.ok) throw new Error('Expected returned input claim ok')
+      expect(claimedDraft.value.rebuildInputRecovery?.state).toBe('installed')
+
+      // 2c. DelegationResumeRecoveryBar (`resumeFailedAt`) was NOT wiped by the unstarted send!
+      const delAfterFail = f.repo.getRoleDelegation(del.delegationId)!
+      expect(delAfterFail.resumeFailedAt).toBeTruthy()
+
+      // 2d. Clicking "Resume Lead" (`retryDelegationResume`) MUST STILL SUCCEED despite the unstarted failed run!
+      const retryOutcome = f.repo.retryDelegationResume({
+        sessionId: f.sessionId,
+        delegationId: del.delegationId,
+      })
+      expect(retryOutcome.action).toBe('retried')
+
+      // Re-stamp failure to verify step 3: once a new user send IS accepted, stale resumeFailedAt clears.
+      f.repo.pausePlanOnDelegationResumeFailure({
+        delegationId: del.delegationId,
+        reason: 'Transient Lead failure',
+      })
+      expect(f.repo.getRoleDelegation(del.delegationId)?.resumeFailedAt).toBeTruthy()
+
+      const send3 = await f.send('Move on now')
+      expect(send3.ok).toBe(true)
+      await f.waitIdle()
+      expect(f.repo.getRoleDelegation(del.delegationId)?.resumeFailedAt).toBeNull()
+    } finally {
+      await f.dispose()
+    }
+  })
 })

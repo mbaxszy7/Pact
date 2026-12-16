@@ -60,7 +60,11 @@ import {
   allocateSessionMessageSequence,
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
-import { backgroundReportId, validBodyText } from './helpers.js'
+import {
+  backgroundReportId,
+  clearStaleDelegationResumeFailuresTx,
+  validBodyText,
+} from './helpers.js'
 import {
   hasCommittedUserStop,
   hasOutputUnavailable,
@@ -1103,7 +1107,7 @@ function applyEventWithinTransaction(
           .run()
     }
   } else if (event.type === 'turn.started') {
-    transaction
+    const startedRun = transaction
       .update(agentRuns)
       .set({
         nativeTurnId: sql`COALESCE(${agentRuns.nativeTurnId}, ${event.turnId})`,
@@ -1116,7 +1120,11 @@ function applyEventWithinTransaction(
           : {}),
       })
       .where(eq(agentRuns.id, runId))
-      .run()
+      .returning({ delegationId: agentRuns.delegationId })
+      .get()
+    if (!archive && startedRun && !startedRun.delegationId) {
+      clearStaleDelegationResumeFailuresTx(transaction, sessionId, now)
+    }
   } else if (event.type === 'interaction.requested') {
     // Audited in agent_event_journal above; live session waiting_for_user status is owned
     // synchronously by recordContextPermissions so fast answers or early cancels cannot race.
@@ -1664,6 +1672,7 @@ function applyEventWithinTransaction(
     const existingRunOutcome = transaction
       .select({
         roleId: agentRuns.roleId,
+        delegationId: agentRuns.delegationId,
         rolePersistence: agentRuns.rolePersistence,
         fanoutBatchId: agentRuns.fanoutBatchId,
         turnWriteAccess: agentRuns.turnWriteAccess,
@@ -1746,6 +1755,9 @@ function applyEventWithinTransaction(
       })
       .where(eq(agentRuns.id, runId))
       .run()
+    if (!archive && existingRunOutcome && !existingRunOutcome.delegationId) {
+      clearStaleDelegationResumeFailuresTx(transaction, sessionId, now)
+    }
     if (effectiveOutcome !== 'completed' && !archive) {
       supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, sessionId)
       const failedRun = transaction

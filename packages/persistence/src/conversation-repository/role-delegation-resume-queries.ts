@@ -57,27 +57,7 @@ import {
   RunOperationConflictError,
 } from './types.js'
 
-export function clearStaleDelegationResumeFailuresTx(
-  transaction: ConversationRepositoryHost['database'],
-  sessionId: string,
-  now: string,
-): void {
-  transaction
-    .update(roleDelegations)
-    .set({
-      resumeFailureReason: null,
-      resumeFailedAt: null,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(roleDelegations.sessionId, sessionId),
-        isNotNull(roleDelegations.resumeFailedAt),
-        isNull(roleDelegations.resumeLeadRunId),
-      ),
-    )
-    .run()
-}
+export { clearStaleDelegationResumeFailuresTx } from './helpers.js'
 
 function isDelegationUnsettled(row: typeof roleDelegations.$inferSelect): boolean {
   if (row.status === 'cancelled') return false
@@ -1445,7 +1425,12 @@ export function retryDelegationResume(
         delegationId: activeTargetRow.id,
       })
     if (
-      hasNewerIndependentUserTurnTx(transaction, input.sessionId, activeTargetRow.rootUserMessageId)
+      hasNewerIndependentUserTurnTx(
+        transaction,
+        input.sessionId,
+        activeTargetRow.rootUserMessageId,
+        true,
+      )
     ) {
       throw new RunOperationConflictError(
         'A newer user message has already been sent in this Session.',

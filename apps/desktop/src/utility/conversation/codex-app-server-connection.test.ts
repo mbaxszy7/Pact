@@ -580,6 +580,56 @@ describe('Independent auxiliary native transport', () => {
       child.process.kill()
     }
   })
+
+  it('converges late physical release after owned close rejects, frees decision memory, and lets subsequent close() succeed', async () => {
+    const child = fakeChild()
+    const memory = new DecisionMemoryLease()
+    let ownerReleased = false
+    const ownerReleaseGate = Promise.withResolvers<void>()
+    const connection = new CodexAppServerConnection(
+      child.process,
+      undefined,
+      async () => {
+        throw Object.assign(new Error('Windows process ownership could not be confirmed.'), {
+          code: 'unconfirmed_process',
+          retryable: true,
+        })
+      },
+      undefined,
+      () => true,
+      memory,
+      undefined,
+      {
+        isReleased: () => ownerReleased,
+        whenReleased: () => ownerReleaseGate.promise,
+        needsReleaseProbe: false,
+      },
+    )
+    const dispatched = Promise.withResolvers<void>()
+    child.onRequest(() => dispatched.resolve())
+    const req = connection.requestOwned('initialize', {}, { timeoutMs: 5_000 })
+    const reqResult = req.result.catch(() => undefined)
+    await dispatched.promise
+    await expect(connection.close()).rejects.toThrow(
+      'Windows process ownership could not be confirmed.',
+    )
+    await reqResult
+    expect(connection.isPhysicallyReleased).toBe(false)
+
+    // Late OS exit + owner physical release convergence:
+    Object.assign(child.process, { exitCode: 0 })
+    child.process.emit('exit', 0, null)
+    child.process.emit('close', 0, null)
+    ownerReleased = true
+    ownerReleaseGate.resolve()
+
+    await connection.whenPhysicallyReleased()
+    expect(connection.isPhysicallyReleased).toBe(true)
+    expect(await req.physicalCompletion).toBe('connection_closed')
+    await expect(connection.close()).resolves.toBeUndefined()
+    memory.release()
+    expect(memory.diagnostics()).toMatchObject({ heldBytes: 0, items: 0, released: true })
+  })
 })
 
 async function pauseAtMidWater(

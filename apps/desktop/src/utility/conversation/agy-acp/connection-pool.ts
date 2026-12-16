@@ -1220,7 +1220,7 @@ export class AgyAcpConnectionPool {
       process.platform,
       env,
     )
-    const processGroup = new OwnedProcessGroup({ startupObservationMs: 2_000 })
+    const processGroup = new OwnedProcessGroup({ startupObservationMs: 2_000, ephemeral: true })
     const child = processGroup.spawn(target, spawnArgs, {
       cwd: canonicalCwd,
       env,

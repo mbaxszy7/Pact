@@ -155,9 +155,13 @@ import { CodexAgentAdapter } from './codex-agent-adapter'
 import {
   AGY_PREPARATION_TIMEOUT_MS,
   CAPACITY_NOTICE,
+  computeAdapterEvictionPriority,
+  countOtherAdapterReservations,
+  evictSubtreeIdleAdapters,
   MAX_ADAPTER_SLOTS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   PREPARATION_TIMEOUT_MS,
+  selectIdleAdapterForEviction,
   type AdmissionClass,
 } from './conversation-types'
 import { CrossAgentContextBroker, type CollectedHandoff } from './cross-agent-context-broker'
@@ -1009,34 +1013,19 @@ export class ConversationRuntimeCore {
     await previous
     try {
       const targetCanonical = await realpath(cwd).catch(() => resolvePath(cwd))
-      const idleEntries: Array<[string, CachedAdapter]> = []
-      const busyEntries: Array<[string, CachedAdapter]> = []
-      for (const entry of this.adapters.entries()) {
-        const [key, candidate] = entry
-        const candidateCanonical = canonicalizePathSync(candidate.cwd)
-        if (!isPathInsideRoot(candidateCanonical, targetCanonical)) continue
-        if (this.isCachedAdapterIdleEligible(candidate, key)) {
-          idleEntries.push(entry)
-        } else {
-          busyEntries.push(entry)
-        }
-      }
-      for (const [key, candidate] of idleEntries) {
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Dispose each idle adapter cleanly under the adapter slot gate.
-        await this.disposeIdleCachedAdapter(key, candidate, true)
-      }
-      if (busyEntries.length > 0 || this.hasActiveWorkInSubtree(targetCanonical)) {
-        return { evictedAdapters: idleEntries.length, drained: false }
-      }
+      const { evictedAdapters, hasBusyOrFailed } = await evictSubtreeIdleAdapters({
+        adapters: this.adapters,
+        isInsideSubtree: (candidateCwd) =>
+          isPathInsideRoot(canonicalizePathSync(candidateCwd), targetCanonical),
+        isIdleEligible: (candidate, key) => this.isCachedAdapterIdleEligible(candidate, key),
+        disposeIdle: (key, candidate) => this.disposeIdleCachedAdapter(key, candidate, true),
+      })
+      if (hasBusyOrFailed || this.hasActiveWorkInSubtree(targetCanonical))
+        return { evictedAdapters, drained: false }
       const pools = new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])
-      if (pools.size === 0) {
-        return { evictedAdapters: idleEntries.length, drained: true }
-      }
+      if (pools.size === 0) return { evictedAdapters, drained: true }
       const results = await Promise.all([...pools].map((pool) => pool.retireCwd(targetCanonical)))
-      return {
-        evictedAdapters: idleEntries.length,
-        drained: results.every((result) => result.drained),
-      }
+      return { evictedAdapters, drained: results.every((result) => result.drained) }
     } finally {
       gate.resolve()
     }
@@ -1130,47 +1119,42 @@ export class ConversationRuntimeCore {
           await this.disposeIdleCachedAdapter(key, cached)
         }
         const acquiringParentId = this.sessions.find(sessionId)?.parentSessionId
-        const evictionPriority = (candidateSessionId: string): number => {
-          const isSideChat = Boolean(this.sessions.find(candidateSessionId)?.parentSessionId)
-          const isProtected =
-            this.interestedSessionIds.has(candidateSessionId) ||
-            candidateSessionId === sessionId ||
-            (!isSideChat && candidateSessionId === acquiringParentId)
-          return (isProtected ? 2 : 0) + (isSideChat ? 0 : 1)
-        }
-        const countOtherReservations = (): number => {
-          const otherReservedKeys = new Set<string>()
-          for (const [token, reserved] of this.adapterSlotReservations.entries()) {
-            if (
-              token === allocToken ||
-              token === reservation?.token ||
-              reserved.key === key ||
-              this.adapters.has(reserved.key)
-            )
-              continue
-            otherReservedKeys.add(reserved.key)
-          }
-          return otherReservedKeys.size
-        }
+        const evictionPriority = (candidateSessionId: string): number =>
+          computeAdapterEvictionPriority(
+            candidateSessionId,
+            sessionId,
+            acquiringParentId,
+            this.interestedSessionIds,
+            (id) => this.sessions.find(id)?.parentSessionId,
+          )
+        const countOtherReservations = (): number =>
+          countOtherAdapterReservations(
+            this.adapterSlotReservations,
+            this.adapters,
+            key,
+            allocToken,
+            reservation?.token,
+          )
+        const failedEvictionKeys = new Set<string>()
         while (this.adapters.size >= MAX_ADAPTER_SLOTS - countOtherReservations()) {
+          if (this.disposed || signal?.aborted)
+            throw new Error('Pact is shutting down or recovery was cancelled.')
           if (MAX_ADAPTER_SLOTS - countOtherReservations() <= 0)
             throw new Error('No idle Agent Adapter slot is available.')
-          let idle: [string, CachedAdapter] | undefined
-          let idleScore = Number.POSITIVE_INFINITY
-          for (const entry of this.adapters) {
-            const [entryKey, candidate] = entry
-            if (!this.isCachedAdapterIdleEligible(candidate, entryKey)) continue
-            const score = evictionPriority(candidate.sessionId)
-            if (score < idleScore) {
-              idle = entry
-              idleScore = score
-              if (score === 0) break
-            }
-          }
+          const idle = selectIdleAdapterForEviction(
+            this.adapters,
+            failedEvictionKeys,
+            (candidate, entryKey) => this.isCachedAdapterIdleEligible(candidate, entryKey),
+            evictionPriority,
+          )
           if (!idle) throw new Error('No idle Agent Adapter slot is available.')
           const [idleKey, candidate] = idle
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Reclaim each slot completely before admitting its replacement.
-          await this.disposeIdleCachedAdapter(idleKey, candidate, true)
+          try {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- Reclaim each slot completely before admitting its replacement.
+            await this.disposeIdleCachedAdapter(idleKey, candidate, true)
+          } catch {
+            failedEvictionKeys.add(idleKey)
+          }
         }
         if (this.disposed || signal?.aborted) {
           throw new Error('Pact is shutting down or recovery was cancelled.')
@@ -1184,7 +1168,10 @@ export class ConversationRuntimeCore {
         if (agentId === 'claude') {
           adapter = new ClaudeAgentAdapter(executablePath, undefined, this.ipcTraffic)
         } else if (agentId === 'codex') {
-          adapter = new CodexAgentAdapter(executablePath, undefined, {}, this.ipcTraffic)
+          const keepAlive = slotSuffix
+            ? undefined
+            : () => this.delegations.hasActiveSessionDelegation(sessionId)
+          adapter = new CodexAgentAdapter(executablePath, undefined, {}, this.ipcTraffic, keepAlive)
         } else {
           const resolvedAppDataDir = agyAppDataDir ?? resolveEffectiveAgyAppDataDir()
           const poolKey = JSON.stringify([executablePath, resolvedAppDataDir])

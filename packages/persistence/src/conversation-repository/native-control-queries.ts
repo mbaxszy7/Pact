@@ -42,6 +42,7 @@ import {
 } from '../schema/index.js'
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { preserveMessagesBeforeCutoffMutation } from '../side-chat-persistence.js'
+import { clearStaleDelegationResumeFailuresTx } from './helpers.js'
 import { publicRunColumns, RunOperationConflictError } from './types.js'
 
 /**
@@ -421,6 +422,9 @@ export function recordDispatch(
       })
       .where(eq(agentRuns.id, runId))
       .run()
+    if (phase === 'accepted' && !run.delegationId) {
+      clearStaleDelegationResumeFailuresTx(repo.database, run.sessionId, new Date().toISOString())
+    }
     nativeFact(repo, runId, 'native.dispatch_observed', { phase, nativeSessionId, executorId })
   })
   return repo.runPatch(runId)

@@ -7619,4 +7619,186 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       await adapter.dispose()
     }
   })
+
+  it('quarantines an unconfirmed idle-disconnect close without poisoning the next turn, enforces cap, and converges on late release', async () => {
+    vi.useFakeTimers()
+    let spawnCount = 0
+    const releaseGates: Array<{
+      released: boolean
+      gate: PromiseWithResolvers<void>
+      child: ChildProcessWithoutNullStreams
+    }> = []
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      spawnCount += 1
+      const idx = spawnCount
+      const gate = Promise.withResolvers<void>()
+      const entry = {
+        released: false,
+        gate,
+        child: undefined as unknown as ChildProcessWithoutNullStreams,
+      }
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+        else if (method === 'thread/start')
+          respond({ id, result: { thread: { id: `th-q-${idx}` } } })
+        else if (method === 'thread/resume')
+          respond({ id, result: { thread: { id: `th-q-${idx}` } } })
+        else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: `turn-q-${idx}` } } })
+          notify({
+            method: 'item/agentMessage/delta',
+            params: {
+              threadId: `th-q-${idx}`,
+              turnId: `turn-q-${idx}`,
+              itemId: 'm1',
+              delta: `ok-${idx}`,
+            },
+          })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: `th-q-${idx}`, turn: { id: `turn-q-${idx}`, status: 'completed' } },
+          })
+        }
+      })
+      entry.child = child
+      releaseGates.push(entry)
+      return {
+        child,
+        close: async () => {
+          throw Object.assign(new Error('Windows process ownership could not be confirmed.'), {
+            code: 'unconfirmed_process',
+            retryable: true,
+          })
+        },
+        isReleased: () => entry.released,
+        whenReleased: () => entry.gate.promise,
+      }
+    })
+
+    try {
+      // Turn 1 succeeds and schedules the 5-minute idle disconnect.
+      const events1: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events1.push(e))
+      expect(events1.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(1)
+
+      // 5m idle disconnect fires and fails with unconfirmed_process -> quarantined (1/2).
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      expect(adapter.diagnostics().open).toBe(false)
+
+      // Turn 2 MUST succeed on a fresh connection instead of replaying the stale rejected close promise.
+      const events2: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events2.push(e))
+      expect(events2.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(2)
+
+      // 2nd idle disconnect fails -> quarantined reaches cap (2/2).
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      await expect(collectRun(adapter)).rejects.toMatchObject({
+        kind: 'agent_process_crash',
+        retryable: true,
+        message: expect.stringContaining('still shutting down'),
+      })
+      expect(spawnCount).toBe(2)
+
+      // Late physical release of both quarantined processes clears the quarantine -> Turn 3 & dispose succeed!
+      for (const entry of releaseGates) {
+        Object.assign(entry.child, { exitCode: 0 })
+        entry.child.emit('exit', 0, null)
+        entry.child.emit('close', 0, null)
+        entry.released = true
+        entry.gate.resolve()
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const events3: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events3.push(e))
+      expect(events3.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(3)
+
+      // Release process 3 on dispose so disposal converges cleanly.
+      const p3 = releaseGates[2]!
+      const disposal = adapter.dispose().catch((err: unknown) => err)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(await disposal).toMatchObject({
+        message: 'Windows process ownership could not be confirmed.',
+      })
+      Object.assign(p3.child, { exitCode: 0 })
+      p3.child.emit('exit', 0, null)
+      p3.child.emit('close', 0, null)
+      p3.released = true
+      p3.gate.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+      await expect(adapter.dispose()).resolves.toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers 5-minute Lead idle disconnect while a session delegation is active, then disconnects once settled', async () => {
+    vi.useFakeTimers()
+    let delegationActive = true
+    let closedCount = 0
+    const adapter = new CodexAgentAdapter(
+      '/fake/codex',
+      () => {
+        const child = fakeCodexProcess((request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = Reflect.get(request, 'method')
+          if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+          else if (method === 'thread/start') respond({ id, result: { thread: { id: 'th-ka-1' } } })
+          else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-ka-1' } } })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-ka-1', turn: { id: 'turn-ka-1', status: 'completed' } },
+            })
+          }
+        })
+        return {
+          child,
+          close: async () => {
+            closedCount += 1
+            Object.assign(child, { exitCode: 0 })
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      },
+      {},
+      undefined,
+      () => delegationActive,
+    )
+
+    try {
+      await collectRun(adapter)
+      expect(adapter.diagnostics().open).toBe(true)
+
+      // Advance 11 minutes while delegation is running: connection stays warm (0 idle closes).
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000)
+      expect(closedCount).toBe(0)
+      expect(adapter.diagnostics().open).toBe(true)
+
+      // Delegation finishes -> next idle interval cleanly closes the idle connection.
+      delegationActive = false
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      expect(closedCount).toBe(1)
+      expect(adapter.diagnostics().open).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      await adapter.dispose()
+    }
+  })
 })

@@ -257,6 +257,7 @@ export class MacOsShellPathGate {
   private inheritedPath: string | undefined
   private activeOwner: OwnedProcessGroup | undefined
   private unconfirmedCloseError: Error | undefined
+  private canReconcileUnconfirmedOwner = false
 
   constructor(
     private readonly options: {
@@ -267,7 +268,21 @@ export class MacOsShellPathGate {
     },
   ) {}
 
+  private reconcileActiveOwner(): void {
+    const owner = this.activeOwner
+    if (!owner || !this.canReconcileUnconfirmedOwner) return
+    if (owner.released || owner.settledAfterCloseTimeout()) {
+      this.activeOwner = undefined
+      this.canReconcileUnconfirmedOwner = false
+      if (this.unconfirmedCloseError) {
+        this.unconfirmedCloseError = undefined
+        if (!this.inFlight) this.task = undefined
+      }
+    }
+  }
+
   unconfirmedOwnerError(): Error | undefined {
+    this.reconcileActiveOwner()
     if (this.unconfirmedCloseError) return this.unconfirmedCloseError
     if (this.activeOwner) return new Error('The shell process was not released.')
     return undefined
@@ -287,6 +302,7 @@ export class MacOsShellPathGate {
     if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
       throw new PreSpawnBudgetExhaustedError()
     }
+    this.reconcileActiveOwner()
     if (this.unconfirmedCloseError) {
       throw this.unconfirmedCloseError
     }
@@ -300,6 +316,7 @@ export class MacOsShellPathGate {
           : waitWithAbortAndDeadline(currentTask, signal, deadlineAt))
         signal?.throwIfAborted()
         if (this.options.isDisposed()) throw new Error('Runtime preparation is shutting down.')
+        this.reconcileActiveOwner()
         if (this.unconfirmedCloseError) throw this.unconfirmedCloseError
         // Coalesce onto a refresh started after our call began, then await activeTask below.
         if (this.refreshSeq > requestedSeq) break
@@ -328,9 +345,21 @@ export class MacOsShellPathGate {
     this.inFlight = true
     const run = this.resolveOnce()
       .catch((error: unknown) => {
-        if (this.activeOwner) {
+        const retainedOwner = this.activeOwner
+        if (retainedOwner) {
           this.unconfirmedCloseError =
             error instanceof Error ? error : new Error('The shell process was not released.')
+          const isUnconfirmedClose =
+            typeof error === 'object' &&
+            error !== null &&
+            Reflect.get(error, 'code') === 'unconfirmed_process'
+          this.canReconcileUnconfirmedOwner = isUnconfirmedClose || !retainedOwner.released
+          if (this.canReconcileUnconfirmedOwner) {
+            void retainedOwner.whenReleased().then(() => {
+              if (this.activeOwner === retainedOwner) this.reconcileActiveOwner()
+              return undefined
+            })
+          }
         }
         throw error
       })
@@ -384,7 +413,7 @@ export class MacOsShellPathGate {
       delete environment.ZDOTDIR
       delete environment.PWD
       delete environment.OLDPWD
-      const owner = new OwnedProcessGroup()
+      const owner = new OwnedProcessGroup({ ephemeral: true })
       localOwner = owner
       this.activeOwner = owner
       const child = owner.spawn(
@@ -843,7 +872,7 @@ export class RuntimeCliProbeEngine {
     if (this.host.isDisposed() || this.host.agyProbes.size >= MAX_ACTIVE_AGY_PROBES) {
       throw new AgyProbeError('close_unconfirmed', 'Antigravity probe capacity is unavailable.')
     }
-    const probe = new OwnedProcessGroup({ signal, onCloseInput })
+    const probe = new OwnedProcessGroup({ signal, onCloseInput, ephemeral: true })
     this.host.agyProbes.add(probe)
     return probe
   }
@@ -1575,7 +1604,7 @@ export class RuntimeCliProbeEngine {
     let timedOut = false
     let closeUnconfirmed = false
     const probeAbort = new AbortController()
-    const probe = new OwnedProcessGroup({ signal: probeAbort.signal })
+    const probe = new OwnedProcessGroup({ signal: probeAbort.signal, ephemeral: true })
     activeSet.add(probe)
 
     const onExternalAbort = (): void => {

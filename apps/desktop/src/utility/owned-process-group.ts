@@ -15,7 +15,10 @@ import {
   type WindowsOwnedProcessOptions,
 } from './win32-owned-process-group'
 
-export { configureOwnedProcessGroups } from './win32-owned-process-group'
+export {
+  configureOwnedProcessGroups,
+  reclaimOrphanedWindowsReceipts,
+} from './win32-owned-process-group'
 export type {
   PhysicalReceiptOperation,
   PhysicalReceiptRetirementResult,
@@ -146,6 +149,7 @@ export class OwnedProcessGroup {
   private readonly identities = new Map<number, Identity>()
   private closing = false
   private cleanup: Promise<void> | undefined
+  private cleanupSettled = false
   private childClosed = false
   private inputClosed = false
   private resolvedRoot: Identity | undefined = undefined
@@ -278,6 +282,7 @@ export class OwnedProcessGroup {
       clearTimeout(this.startupTimer)
       this.startupTimer = undefined
       child.off('error', this.ignoreChildError)
+      this.syncPosixLateRelease()
     })
     child.once('error', this.ignoreChildError)
     this.root = !child.pid
@@ -629,12 +634,17 @@ export class OwnedProcessGroup {
       )
     } finally {
       this.signal?.removeEventListener('abort', this.abort)
-      // SDK cancellation is also required after an ownership-observation failure.
-      if (!closeInput) {
-        closeInput = this.startClosingInput()
-        await this.withDeadline(closeInput, deadline)
+      try {
+        // SDK cancellation is also required after an ownership-observation failure.
+        if (!closeInput) {
+          closeInput = this.startClosingInput()
+          await this.withDeadline(closeInput, deadline)
+        }
+      } finally {
+        this.cleanupSettled = true
+        if (this.didRelease) this.identities.clear()
+        else this.syncPosixLateRelease()
       }
-      if (this.didRelease) this.identities.clear()
     }
   }
 
@@ -661,12 +671,20 @@ export class OwnedProcessGroup {
     }
   }
 
+  private syncPosixLateRelease(): void {
+    if (this.didRelease || this.windows || !this.cleanupSettled) return
+    if (this.closing && this.inputClosed && this.childClosed) {
+      this.settledAfterCloseTimeout()
+    }
+  }
+
   private startClosingInput(): Promise<void> {
     this.inputCloseTask ??= Promise.resolve()
       .then(() => this.onCloseInput?.())
       .then(() => {
         this.inputClosed = true
         this.syncWindowsLateRelease()
+        this.syncPosixLateRelease()
         return undefined
       })
     void this.inputCloseTask.catch(() => undefined)

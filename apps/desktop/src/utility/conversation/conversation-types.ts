@@ -74,6 +74,98 @@ export function runAdapterKey(
 ): string {
   return fanoutBatchId ? `${sessionId}:${agentId}:fanout:${runId}` : `${sessionId}:${agentId}`
 }
+
+export function countOtherAdapterReservations(
+  reservations: ReadonlyMap<symbol, { readonly key: string }>,
+  adapters: ReadonlyMap<string, CachedAdapter>,
+  targetKey: string,
+  allocToken: symbol | undefined,
+  reservationToken: symbol | undefined,
+): number {
+  const otherReservedKeys = new Set<string>()
+  for (const [token, reserved] of reservations.entries()) {
+    if (
+      token === allocToken ||
+      token === reservationToken ||
+      reserved.key === targetKey ||
+      adapters.has(reserved.key)
+    )
+      continue
+    otherReservedKeys.add(reserved.key)
+  }
+  return otherReservedKeys.size
+}
+
+export function computeAdapterEvictionPriority(
+  candidateSessionId: string,
+  acquiringSessionId: string,
+  acquiringParentId: string | null | undefined,
+  interestedSessionIds: ReadonlySet<string>,
+  findParentSessionId: (sessionId: string) => string | null | undefined,
+): number {
+  const isSideChat = Boolean(findParentSessionId(candidateSessionId))
+  const isProtected =
+    interestedSessionIds.has(candidateSessionId) ||
+    candidateSessionId === acquiringSessionId ||
+    (!isSideChat && candidateSessionId === acquiringParentId)
+  return (isProtected ? 2 : 0) + (isSideChat ? 0 : 1)
+}
+
+export function selectIdleAdapterForEviction(
+  adapters: ReadonlyMap<string, CachedAdapter>,
+  failedEvictionKeys: ReadonlySet<string>,
+  isIdleEligible: (candidate: CachedAdapter, key: string) => boolean,
+  evictionPriority: (candidateSessionId: string) => number,
+): [string, CachedAdapter] | undefined {
+  let idle: [string, CachedAdapter] | undefined
+  let idleScore = Number.POSITIVE_INFINITY
+  for (const entry of adapters) {
+    const [entryKey, candidate] = entry
+    if (failedEvictionKeys.has(entryKey) || !isIdleEligible(candidate, entryKey)) continue
+    const score = evictionPriority(candidate.sessionId)
+    if (score < idleScore) {
+      idle = entry
+      idleScore = score
+      if (score === 0) break
+    }
+  }
+  return idle
+}
+
+export async function evictSubtreeIdleAdapters(input: {
+  readonly adapters: ReadonlyMap<string, CachedAdapter>
+  readonly isInsideSubtree: (cwd: string) => boolean
+  readonly isIdleEligible: (candidate: CachedAdapter, key: string) => boolean
+  readonly disposeIdle: (key: string, candidate: CachedAdapter) => Promise<void>
+}): Promise<{
+  readonly evictedAdapters: number
+  readonly hasBusyOrFailed: boolean
+}> {
+  const idleEntries: Array<[string, CachedAdapter]> = []
+  let hasBusyOrFailed = false
+  for (const entry of input.adapters.entries()) {
+    const [key, candidate] = entry
+    if (!input.isInsideSubtree(candidate.cwd)) continue
+    if (input.isIdleEligible(candidate, key)) idleEntries.push(entry)
+    else hasBusyOrFailed = true
+  }
+  let evictedAdapters = 0
+  for (const [key, candidate] of idleEntries) {
+    if (input.adapters.get(key) !== candidate) continue
+    if (!input.isIdleEligible(candidate, key)) {
+      hasBusyOrFailed = true
+      continue
+    }
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Dispose each idle adapter cleanly under the adapter slot gate.
+      await input.disposeIdle(key, candidate)
+      evictedAdapters += 1
+    } catch {
+      hasBusyOrFailed = true
+    }
+  }
+  return { evictedAdapters, hasBusyOrFailed }
+}
 export const PREPARATION_TIMEOUT_MS = 20_000
 export const AGY_PREPARATION_TIMEOUT_MS = 38_000
 export const AGY_SKILL_DISCOVERY_OPERATION_MS = 36_000
@@ -224,6 +316,7 @@ export interface NativeObservation {
   streamTrace?: OwnedStreamTrace | undefined
   generation: string
   sessionId: string
+  delegationId?: string | null | undefined
   adapter: AgentAdapter
   backgroundReadOnly?: boolean | undefined
   archiver: RunOutputArchiver
@@ -761,6 +854,10 @@ export function failUnstartedRunBestEffort(
   }
 }
 
+export const RETURNABLE_PRE_DISPATCH_FAILURE_KINDS = new Set<
+  import('@pact/contracts').RunFailureKind
+>(['authentication_required', 'quota_or_rate_limit', 'runtime_incompatible', 'agent_process_crash'])
+
 export function settleRunPreDispatchFailure(input: {
   readonly core: {
     readonly disposed: boolean
@@ -793,11 +890,7 @@ export function settleRunPreDispatchFailure(input: {
   const maybeReturnInput = () => {
     core.publish(core.conversations.returnUnsentRunInput(run.sessionId, savedRun.id))
   }
-  const returnablePreDispatchKind = [
-    'authentication_required',
-    'quota_or_rate_limit',
-    'runtime_incompatible',
-  ].includes(info.kind)
+  const returnablePreDispatchKind = RETURNABLE_PRE_DISPATCH_FAILURE_KINDS.has(info.kind)
   if (isEphemeralCold) {
     if (provenUnsent && returnablePreDispatchKind) maybeReturnInput()
     return

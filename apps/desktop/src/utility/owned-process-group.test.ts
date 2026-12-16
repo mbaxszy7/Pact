@@ -728,4 +728,26 @@ describe('Owned physical process groups', () => {
     expect(lateObserver).toHaveBeenCalledOnce()
     await expectReleased(fixture)
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'auto-resolves whenReleased() on late POSIX child close after close() timeout without external polling',
+    async () => {
+      const fixture = await createFixture('normal')
+      let resolved = false
+      const released = fixture.owner.whenReleased().then(() => {
+        resolved = true
+        return undefined
+      })
+      const closing = fixture.owner.close(Date.now() + 1)
+      await expect(closing).rejects.toMatchObject({
+        code: 'unconfirmed_process',
+        retryable: true,
+      })
+      expect(fixture.owner.released).toBe(false)
+      expect(resolved).toBe(false)
+      await released
+      expect(resolved).toBe(true)
+      expect(fixture.owner.released).toBe(true)
+    },
+  )
 })

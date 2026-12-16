@@ -46,6 +46,7 @@ import {
   applyUnknownNativeEffectsCleanup,
   recordClosingNativeEvidence,
   resolveSessionRoleConfig,
+  RETURNABLE_PRE_DISPATCH_FAILURE_KINDS,
   settleRunPreDispatchFailure,
   type ActiveExecution,
   type AdapterSlotReservation,
@@ -1004,6 +1005,7 @@ export class RunExecutor {
     const owner: NativeObservation = {
       generation,
       sessionId: run.sessionId,
+      ...(run.delegationId ? { delegationId: run.delegationId } : {}),
       adapter,
       backgroundReadOnly: Boolean(run.delegationId && run.turnWriteAccess === 'read_only'),
       archiver,
@@ -2407,9 +2409,7 @@ export class RunExecutor {
           currentContext.nativeSessionId === context.nativeSessionId &&
           currentContext.bindingGeneration === context.bindingGeneration &&
           provenUnsent &&
-          ['authentication_required', 'quota_or_rate_limit', 'runtime_incompatible'].includes(
-            failure.kind,
-          ),
+          RETURNABLE_PRE_DISPATCH_FAILURE_KINDS.has(failure.kind),
         )
         if (confirmedUnsentBinding) {
           this.core.publish(

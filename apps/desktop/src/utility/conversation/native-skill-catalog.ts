@@ -457,7 +457,7 @@ function spawnDefaultAgySkillProbe(
       false,
     )
   }
-  const group = new OwnedProcessGroup()
+  const group = new OwnedProcessGroup({ ephemeral: true })
   probeOwner.trackActive(group)
   const spawnArgs = isWindowsCommand
     ? [

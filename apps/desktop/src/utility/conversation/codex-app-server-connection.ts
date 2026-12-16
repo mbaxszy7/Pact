@@ -163,6 +163,7 @@ export class CodexAppServerConnection {
   private parserCompletion: Promise<void> | undefined
   private outboundWriteTask: Promise<void> | undefined
   private readonly processClosed: Promise<void>
+  private processHasClosed = false
   private frameBytes = 0
   private queuedInboundBytes = 0
   private queuedOutboundBytes = 0
@@ -174,6 +175,14 @@ export class CodexAppServerConnection {
   private closed = false
   private shutdownPromise: Promise<void> | undefined
   private shutdownDeadlineAt: number | undefined
+  private shutdownSucceeded = false
+  private physicalReleaseObserved = false
+  private physicalReleaseFinalized = false
+  private readonly physicalReleaseDeferred = Promise.withResolvers<void>()
+  private physicalFinalizationPromise: Promise<void> | undefined
+  private lateReleaseWatchStarted = false
+  private ownerReleaseListenerStarted = false
+  private ownerReleaseNotified = false
   private closeError: Error | undefined
   private exitRecorded = false
   private observedCloseError: Error | undefined
@@ -231,8 +240,18 @@ export class CodexAppServerConnection {
       signal: AbortSignal | undefined,
       physicalCompletion: Promise<unknown>,
     ) => void,
+    private readonly processOwnerRelease?: {
+      readonly isReleased?: (() => boolean) | undefined
+      readonly whenReleased?: (() => Promise<void>) | undefined
+      readonly needsReleaseProbe?: boolean | undefined
+    },
   ) {
-    this.processClosed = new Promise((resolve) => child.once('close', () => resolve()))
+    this.processClosed = new Promise((resolve) =>
+      child.once('close', () => {
+        this.processHasClosed = true
+        resolve()
+      }),
+    )
     this.memory = decisionMemory ?? new NativeWorkingMemory()
     recordDiagnostic({
       operation: 'process',
@@ -252,6 +271,28 @@ export class CodexAppServerConnection {
 
   get isOpen(): boolean {
     return !this.closed && this.child.exitCode === null
+  }
+
+  get isPhysicallyReleased(): boolean {
+    return this.physicalReleaseFinalized
+  }
+
+  whenPhysicallyReleased(): Promise<void> {
+    return this.physicalReleaseDeferred.promise
+  }
+
+  supportsReleaseProbe(): boolean {
+    return Boolean(
+      this.processOwnerRelease?.needsReleaseProbe && this.processOwnerRelease?.isReleased,
+    )
+  }
+
+  recheckPhysicalRelease(): boolean {
+    if (this.physicalReleaseObserved) return true
+    if (!this.shutdownPromise || !this.processHasClosed) return false
+    if (!this.isOwnerReleaseConfirmed()) return false
+    this.markPhysicalReleaseVerified()
+    return true
   }
 
   /** Adapter-retained facts remain charged to their physical Connection owner. */
@@ -570,18 +611,104 @@ export class CodexAppServerConnection {
   }
 
   async close(error = new Error('Codex connection closed.')): Promise<void> {
-    if (this.shutdownPromise) return this.shutdownPromise
+    if (this.physicalReleaseFinalized) return
+    if (this.shutdownPromise) {
+      if (this.recheckPhysicalRelease() && this.physicalFinalizationPromise) {
+        return this.physicalFinalizationPromise
+      }
+      return this.shutdownPromise
+    }
     // oxlint-disable-next-line promise/no-promise-in-callback -- Publish completion before onClosed can reenter this method.
     const completion = Promise.withResolvers<void>()
     this.shutdownPromise = completion.promise
     if (!this.closed) this.fail(error)
+    const startedAt = Date.now()
     // oxlint-disable-next-line promise/no-promise-in-callback -- This method accepts an Error, not a callback.
     void (async () => {
-      await this.shutdown()
+      try {
+        await this.shutdown()
+        this.shutdownSucceeded = true
+      } catch (shutdownError) {
+        recordDiagnostic({
+          operation: 'process',
+          scope: 'process',
+          phase: 'failed',
+          level: 'warn',
+          agentId: 'codex',
+          executorId: this.executorId,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          code: 'agent_process_crash',
+          ...(this.child.pid ? { pid: this.child.pid } : {}),
+        })
+        this.startWatchingLatePhysicalRelease()
+        throw shutdownError
+      }
       await this.processClosed
-      await this.outboundWriteTask
-      await this.receiveTask
-      await this.parserCompletion
+      this.markPhysicalReleaseVerified()
+      await this.finalizePhysicalRelease()
+    })().then(completion.resolve, completion.reject)
+    return completion.promise
+  }
+
+  private isOwnerReleaseConfirmed(): boolean {
+    if (this.ownerReleaseNotified) return true
+    if (this.processOwnerRelease?.isReleased) {
+      try {
+        return this.processOwnerRelease.isReleased()
+      } catch {
+        return false
+      }
+    }
+    if (this.shutdownSucceeded) return true
+    if (!this.closeOwnedProcess) {
+      return (
+        this.processHasClosed && (this.child.exitCode !== null || this.child.signalCode != null)
+      )
+    }
+    return false
+  }
+
+  private ensureOwnerReleaseListener(): void {
+    if (this.ownerReleaseListenerStarted || !this.processOwnerRelease?.whenReleased) return
+    this.ownerReleaseListenerStarted = true
+    let notification: Promise<void>
+    try {
+      notification = Promise.resolve(this.processOwnerRelease.whenReleased())
+    } catch {
+      return
+    }
+    void notification.then(
+      () => {
+        this.ownerReleaseNotified = true
+        this.recheckPhysicalRelease()
+        return undefined
+      },
+      () => undefined,
+    )
+  }
+
+  private startWatchingLatePhysicalRelease(): void {
+    if (this.lateReleaseWatchStarted || this.physicalReleaseObserved) return
+    this.lateReleaseWatchStarted = true
+    void this.processClosed.then(() => {
+      this.recheckPhysicalRelease()
+      return undefined
+    })
+    this.ensureOwnerReleaseListener()
+    this.recheckPhysicalRelease()
+  }
+
+  private markPhysicalReleaseVerified(): void {
+    if (this.physicalReleaseObserved) return
+    this.physicalReleaseObserved = true
+    void this.finalizePhysicalRelease()
+  }
+
+  private finalizePhysicalRelease(): Promise<void> {
+    this.physicalFinalizationPromise ??= (async () => {
+      await this.processClosed
+      await Promise.allSettled([this.outboundWriteTask, this.receiveTask, this.parserCompletion])
+      this.recordExit(this.child.exitCode)
       if (this.decisionMemory) {
         // Native exit is not a decoder join. The fixed buffer remains charged
         // until the last physical reader has stopped referring to it.
@@ -593,8 +720,10 @@ export class CodexAppServerConnection {
         this.pendingRequests.delete(id)
         pending.physicalResolve('connection_closed')
       }
-    })().then(completion.resolve, completion.reject)
-    return completion.promise
+      this.physicalReleaseFinalized = true
+      this.physicalReleaseDeferred.resolve()
+    })()
+    return this.physicalFinalizationPromise
   }
 
   private async receiveChunk(chunk: Buffer): Promise<void> {
