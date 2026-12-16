@@ -1750,8 +1750,8 @@ function App(): React.JSX.Element {
           onRetrySessionSettings={(sessionId) =>
             void sessionSettings.openSessionSettings(sessionId)
           }
-          onSaveSessionSettings={(sessionId, nextSettings) =>
-            void sessionSettings.saveSessionSettings(sessionId, nextSettings)
+          onSaveSessionSettings={(sessionId, nextSettings, stop) =>
+            void sessionSettings.saveSessionSettings(sessionId, nextSettings, stop)
           }
           onArchiveSession={(sessionId, options) =>
             void archive.requestArchive(

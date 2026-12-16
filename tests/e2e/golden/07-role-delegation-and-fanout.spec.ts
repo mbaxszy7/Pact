@@ -155,7 +155,7 @@ test('parallel read-only fan-out renders ParallelFanoutCard, supports queued Ski
   }
 })
 
-test('Lead delegates read-only consultations through 1-20 auto-dispatch, 20/20 limit Proposal Bar cold restart, Skip, and No-limit override', async () => {
+test('Lead continues past 20 read-only consultations without approval or replay on cold restart', async () => {
   test.setTimeout(240_000)
   const fixture = await createRuntimeFixture({
     mode: 'deterministic',
@@ -194,25 +194,12 @@ test('Lead delegates read-only consultations through 1-20 auto-dispatch, 20/20 l
     await page.getByRole('button', { name: 'Read-only Delegation', exact: true }).click()
 
     await sendPrompt(page, '[delegate:advisor|chain:21|Check architecture invariants]')
-    const limitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
-    await expect(limitBar).toBeVisible({ timeout: 90_000 })
-    await expect(limitBar).toContainText('20 read-only consultations reached')
-    expect((await fixture.readClaudeFacts()).count).toBe(20)
-
-    await limitBar.getByRole('button', { name: 'Skip', exact: true }).click()
-    await expect(limitBar).toHaveCount(0, { timeout: 30_000 })
     await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
-      'Lead finished directly after @advisor was declined (21/21).',
-      { timeout: 30_000 },
+      'Lead synthesized @advisor (21/21): Specialist @advisor report [chain:21|step:21|Check architecture invariants]',
+      { timeout: 90_000 },
     )
-    expect((await fixture.readClaudeFacts()).count).toBe(20)
-
-    // Cold restart while limit_read_only is pending cancels unstarted prompt cleanly.
-    await sendPrompt(page, '[delegate:advisor|chain:21|Cold restart guard]')
-    await expect(page.locator('[data-pact-delegation-bar="limit_read_only"]')).toBeVisible({
-      timeout: 90_000,
-    })
-    expect((await fixture.readClaudeFacts()).count).toBe(40)
+    await expect(page.locator('[data-pact-delegation-bar]')).toHaveCount(0)
+    expect((await fixture.readClaudeFacts()).count).toBe(21)
 
     await quitPact(app)
     app = await fixture.launch()
@@ -222,29 +209,25 @@ test('Lead delegates read-only consultations through 1-20 auto-dispatch, 20/20 l
       timeout: 30_000,
     })
     await expect(page.locator('[data-pact-delegation-bar]')).toHaveCount(0)
-    expect((await fixture.readClaudeFacts()).count).toBe(40)
-
-    // No-limit override completes #21 cleanly.
-    await sendPrompt(page, '[delegate:advisor|chain:21|Deep audit]')
-    const secondLimitBar = page.locator('[data-pact-delegation-bar="limit_read_only"]')
-    await expect(secondLimitBar).toBeVisible({ timeout: 90_000 })
-    await secondLimitBar
-      .getByRole('button', { name: 'No limit in this session', exact: true })
-      .click()
-    await expect(secondLimitBar).toHaveCount(0, { timeout: 30_000 })
+    expect((await fixture.readClaudeFacts()).count).toBe(21)
+    await sendPrompt(page, '[delegate:advisor|chain:27|Deep audit]')
     await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
-      'Lead synthesized @advisor (21/21): Specialist @advisor report [chain:21|step:21|Deep audit]',
-      { timeout: 45_000 },
+      'Lead synthesized @advisor (27/27): Specialist @advisor report [chain:27|step:27|Deep audit]',
+      { timeout: 100_000 },
     )
+    await expect(page.locator('[data-pact-delegation-bar]')).toHaveCount(0)
+    expect((await fixture.readClaudeFacts()).count).toBe(48)
 
     const readonly = ReadonlyFixtureDatabase.open(fixture)
     try {
       const delegations = readonly.drizzle.query.roleDelegations
         .findMany({ where: (fields, { eq }) => eq(fields.sessionId, sessionId) })
         .sync()
-      expect(delegations.filter((row) => row.status === 'completed')).toHaveLength(61)
-      expect(delegations.filter((row) => row.status === 'declined')).toHaveLength(1)
-      expect(delegations.filter((row) => row.status === 'cancelled')).toHaveLength(1)
+      expect(delegations).toHaveLength(48)
+      expect(
+        delegations.every((row) => row.status === 'completed' && row.approvalKind === null),
+      ).toBe(true)
+      expect(new Set(delegations.map((row) => row.rootUserMessageId)).size).toBe(2)
     } finally {
       readonly.close()
     }

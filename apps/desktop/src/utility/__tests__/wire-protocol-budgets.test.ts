@@ -1235,7 +1235,7 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         capability: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
         turnWriteAccess: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
         status: 'awaiting_approval' as const,
-        approvalKind: idx % 2 === 0 ? ('write_git' as const) : ('limit_read_only' as const),
+        approvalKind: idx % 2 === 0 ? ('write_git' as const) : ('read_only_ask' as const),
         goal: 'g'.repeat(240),
         doneCriteria: 'c'.repeat(240),
         createdAt: fixedTimestamp,

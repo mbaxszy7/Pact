@@ -327,6 +327,8 @@ export const diagnosticEventSchema = z.strictObject({
     .enum([
       'prep_timeout',
       'role_cli_unavailable',
+      'codex_unverified_version',
+      'codex_unrecognized_actor',
       'role_definition_changed',
       'background_work_active',
       'background_work_unconfirmed',

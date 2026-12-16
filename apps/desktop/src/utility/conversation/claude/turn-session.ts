@@ -33,7 +33,6 @@ import {
   PermissionModeRejectedError,
 } from '../agent-execution-error'
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
-import { collaborationInstructions, frozenSourceInstructions } from '../collaboration-prompt'
 import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file-changes'
 import { NativePermissionWait } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
@@ -56,6 +55,7 @@ import {
   buildClaudeAllowedToolsOption,
   buildClaudeSystemPromptOption,
   buildClaudeToolPermissionOptions,
+  claudeTurnInstructions,
   configureFastMode,
   confirmAutoMode,
   confirmNativeExecutionMode,
@@ -343,6 +343,7 @@ export class ClaudeTurnSession {
       isTurnStarted: () => this.turnStarted,
       markTurnAccepted: () => {
         this.turnStarted = true
+        this.liveSession?.acknowledgeRoster()
         this.kernel.recordDispatch('accepted', this.resolvedSessionId, this.nativeExecutorId)
         this.recordEvidence({
           kind: 'running',
@@ -397,6 +398,7 @@ export class ClaudeTurnSession {
       },
       onSteeredInputConsumed: (entry) => {
         entry.request.recordConsumption(entry.request.inputId)
+        this.liveSession?.acknowledgeRoster(entry.request.inputId)
         entry.consumed = true
         if (this.pendingInput === entry) this.pendingInput = undefined
         this.wakeInput?.()
@@ -720,6 +722,7 @@ export class ClaudeTurnSession {
     observation: ClaudeNativeWorkObservation,
     message: SDKMessage,
   ): void {
+    this.liveSession?.observeCompaction(message)
     if (!this.terminalKnown || this.transportReleased) return
     if (observation.tasksBecameEmpty && message.type === 'system') {
       const level = message.subtype === 'background_tasks_changed'
@@ -1266,16 +1269,26 @@ export class ClaudeTurnSession {
           (reservation) => bindClaudeSteeringReservation(this.sessionScope, entry, reservation),
           {
             priority: 'next',
-            prefix: envelope.collaboration
-              ? collaborationInstructions(
-                  envelope.collaboration,
-                  envelope.collaborationAuthorization,
-                  undefined,
-                  { leadReadOnly: this.policy.effectiveReadOnly && this.policy.isLeadRoot },
-                )
-              : this.hasSourceReader
-                ? frozenSourceInstructions
-                : undefined,
+            prefix: claudeTurnInstructions(
+              envelope.collaboration,
+              envelope.collaborationAuthorization,
+              this.hasSourceReader,
+              this.policy.effectiveReadOnly && this.policy.isLeadRoot,
+              this.policy.delegateRoleAllowed,
+            ),
+          },
+          {
+            onRosterSent: () => {
+              if (
+                this.policy.delegateRoleAllowed &&
+                envelope.compactRoster === this.input.promptEnvelope.compactRoster
+              )
+                this.liveSession?.markRosterSent(entry.request.inputId)
+            },
+            omitCompactRoster: () =>
+              !this.policy.delegateRoleAllowed ||
+              (this.liveSession?.rosterAccepted === true &&
+                envelope.compactRoster === this.input.promptEnvelope.compactRoster),
           },
         )
         entry.result.resolve(
@@ -1521,8 +1534,9 @@ export class ClaudeTurnSession {
             break
           }
           const hadEnded = this.terminalKnown
-          for (const event of this.projector.projectMessage(result.value))
+          for (const event of this.projector.projectMessage(result.value)) {
             this.input.host?.effects?.recordArchivedEvent?.(event)
+          }
           if (hadEnded) {
             // oxlint-disable-next-line no-await-in-loop -- One background body is durably sealed before reading the next SDK frame.
             await this.projector.backgroundReport(result.value)
@@ -1631,6 +1645,7 @@ export class ClaudeTurnSession {
             this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
             return false
           }
+          this.liveSession?.markRosterSent()
           this.deliveryAttempted = true
           if (this.signal.aborted) this.onAbort()
           return true
@@ -1655,11 +1670,10 @@ export class ClaudeTurnSession {
           )
         },
         undefined,
-        this.policy.isLeadRoot &&
-          this.policy.delegateRoleAllowed &&
-          Boolean(this.input.promptEnvelope.compactRoster?.trim())
-          ? { omitCompactRoster: true }
-          : undefined,
+        {
+          omitCompactRoster: () =>
+            !this.policy.delegateRoleAllowed || (this.liveSession?.canOmitRoster ?? true),
+        },
       )) {
         rootYielded = true
         yield message

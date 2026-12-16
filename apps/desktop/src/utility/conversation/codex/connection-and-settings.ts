@@ -7,8 +7,13 @@ import { resolve as resolvePath } from 'node:path'
 import type { PactMcpServerName, SessionPermissionMode } from '@pact/contracts'
 
 import { resolveReadOnlyModeFlags, type AgentShutdownSettlement } from '@pact/agent-runtime'
-import { PACT_MCP_SERVER_NAMES, nativePermissionRequestSchema } from '@pact/contracts'
+import {
+  MAX_AGENT_OPERATIONS,
+  PACT_MCP_SERVER_NAMES,
+  nativePermissionRequestSchema,
+} from '@pact/contracts'
 
+import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { OwnedProcessGroup } from '../../owned-process-group'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
 import {
@@ -23,6 +28,7 @@ import {
   safeNativePermissionText,
 } from '../native-permission-wait'
 import { codexQuestions, nativeElicitation } from '../native-user-input'
+import { codexConnectionCapabilities } from './connection-capabilities'
 import {
   CODEX_FEATURE_PROBE_BYTES,
   CODEX_FEATURE_PROBE_CACHE_MAX_ENTRIES,
@@ -505,6 +511,16 @@ class CodexFeatureProbeOwner {
  * Deep connection, process-group, permission-relay, and settings manager for Codex app-server.
  */
 export class CodexConnectionManager implements CodexConnectionManagerPort {
+  private handshake?:
+    | {
+        connection: CodexAppServerConnection
+        task: Promise<void>
+        controller: AbortController
+        physicalCompletion: Promise<unknown>
+        waiters: Set<PromiseWithResolvers<void>>
+      }
+    | undefined
+
   constructor(private readonly runtime: CodexAdapterRuntime) {}
 
   rememberThreadOwner(threadId: string, owner: CodexLoadedThreadOwner): void {
@@ -569,6 +585,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     const probe = this.runtime.featureProbe
     probe?.stop()
     this.runtime.connectionStarting?.controller.abort()
+    this.handshake?.controller.abort()
     let foregroundClosing: Promise<void> | undefined
     if (shutdown) {
       if (shutdown.foregroundSettlement) await attempt(() => shutdown.foregroundSettlement!)
@@ -583,6 +600,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     } else this.runtime.disposed = true
     await probe?.task.catch(() => undefined)
     await this.runtime.connectionStarting?.task.catch(() => undefined)
+    await this.handshake?.task.catch(() => undefined)
     if (reader) {
       await reader.task.catch(() => undefined)
       await attempt(() =>
@@ -973,6 +991,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
     if (signal?.aborted)
       throw new AgentExecutionError('user_stopped', 'Codex startup was cancelled.', false)
+    if (this.handshake?.controller.signal.aborted) {
+      await awaitAbortable(
+        this.handshake.task.catch(() => undefined),
+        signal,
+      )
+      if (this.runtime.disposed || this.runtime.disposal)
+        throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
+    }
     const storageRoot = resolvePath(
       cwd,
       this.runtime.nativeReadOptions.storageRoot ??
@@ -981,9 +1007,11 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     )
     const env = codexProcessEnvironment(storageRoot)
     // A bounded digest is retained, never the environment or its credential values.
-    const key = createHash('sha256')
-      .update(JSON.stringify({ executable: this.runtime.executablePath, cwd, env }))
-      .digest('hex')
+    const key =
+      codexFeatureProbeCacheKey(this.runtime.executablePath, cwd, env) ??
+      createHash('sha256')
+        .update(JSON.stringify({ executable: this.runtime.executablePath, cwd, env }))
+        .digest('hex')
     if (
       this.runtime.connection?.isOpen &&
       this.runtime.processCwd === cwd &&
@@ -1093,7 +1121,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     storageRoot: string,
     env: NodeJS.ProcessEnv,
     environmentKey: string,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<CodexAppServerConnection> {
     if (this.runtime.connection?.isOpen && this.runtime.hasActiveBackgroundWork())
       throw new AgentExecutionError(
@@ -1155,8 +1183,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     this.runtime.processCwd = cwd
     this.runtime.processEnvironmentKey = environmentKey
     this.runtime.initialized = false
-    this.runtime.turnSpeedOverrideSupported = false
-    this.runtime.nativeSourceContextSupported = false
+    this.runtime.capabilities = undefined
     this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
     this.runtime.retiredNativeTurns.clear()
     this.runtime.retiredNativeChildren.clear()
@@ -1175,7 +1202,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     acceptanceDeadline: number,
   ): Promise<{ serviceTier?: 'default' | 'priority'; detail?: string }> {
     if (speed === 'native') return {}
-    if (!this.runtime.turnSpeedOverrideSupported)
+    if (this.runtime.capabilities?.turnSpeedOverride !== 'supported')
       return {
         detail:
           'This Codex version cannot safely override speed for one execution. Native speed is unchanged; update Codex to select Standard or Fast.',
@@ -1264,19 +1291,97 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     connection: CodexAppServerConnection,
     signal: AbortSignal,
   ): Promise<void> {
+    if (this.runtime.connection !== connection || !connection.isOpen)
+      throw new AgentExecutionError(
+        'agent_process_crash',
+        'Codex connection retired before initialization.',
+        false,
+      )
     if (this.runtime.initialized) return
-    const response = await connection.request(
-      'initialize',
-      {
-        clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' },
-        capabilities: { experimentalApi: true },
-      },
-      { timeoutMs: CODEX_INITIALIZATION_TIMEOUT_MS, signal },
-    )
-    if (!Reflect.has(response, 'result')) {
-      throw new AgentExecutionError('runtime_incompatible', 'Codex initialization failed.', false)
+    signal.throwIfAborted()
+    // Bind the Run executor before starting initialization. Skill discovery and
+    // other callers join only the handshake belonging to this physical actor.
+    let pending = this.handshake
+    if (!pending || pending.connection !== connection) {
+      const controller = new AbortController()
+      const request = connection.requestOwned(
+        'initialize',
+        {
+          clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' },
+          capabilities: { experimentalApi: true },
+        },
+        { timeoutMs: CODEX_INITIALIZATION_TIMEOUT_MS, signal: controller.signal },
+      )
+      const waiters = new Set<PromiseWithResolvers<void>>()
+      const task = this.performHandshake(connection, controller.signal, request.result).finally(
+        () => {
+          if (this.handshake?.connection === connection) this.handshake = undefined
+        },
+      )
+      pending = {
+        connection,
+        task,
+        controller,
+        waiters,
+        physicalCompletion: request.physicalCompletion,
+      }
+      this.handshake = pending
+      // One completion handler per connection. Cancelled callers can leave the
+      // set immediately instead of accumulating reactions until the RPC ends.
+      void task.then(
+        () => {
+          for (const waiter of waiters) waiter.resolve()
+          return undefined
+        },
+        (error: unknown) => {
+          for (const waiter of waiters) waiter.reject(error)
+          return undefined
+        },
+      )
     }
+    if (pending.waiters.size >= MAX_AGENT_OPERATIONS)
+      throw new AgentExecutionError(
+        'runtime_incompatible',
+        'Codex initialization capacity is full. Nothing was sent.',
+        true,
+      )
+    // Native checks retain ownership through physical settlement, including
+    // when the logical RPC deadline expires and actor shutdown is unconfirmed.
+    this.runtime.nativeCheck.observeRequest(signal, pending.physicalCompletion)
+    const waiter = Promise.withResolvers<void>()
+    pending.waiters.add(waiter)
+    const cancel = () =>
+      waiter.reject(
+        new AgentExecutionError('user_stopped', 'Codex initialization was cancelled.', false),
+      )
+    signal.addEventListener('abort', cancel, { once: true })
+    if (signal.aborted) cancel()
     try {
+      await waiter.promise
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      pending.waiters.delete(waiter)
+      if (pending.waiters.size === 0 && signal.aborted && !this.runtime.initialized)
+        pending.controller.abort()
+    }
+  }
+
+  private async performHandshake(
+    connection: CodexAppServerConnection,
+    signal: AbortSignal,
+    reply: Promise<object>,
+  ): Promise<void> {
+    try {
+      const response = await reply
+      const result: unknown = Reflect.get(response, 'result')
+      if (
+        Reflect.has(response, 'error') ||
+        !result ||
+        typeof result !== 'object' ||
+        Array.isArray(result)
+      ) {
+        throw new AgentExecutionError('runtime_incompatible', 'Codex initialization failed.', false)
+      }
       if (signal.aborted || this.runtime.disposed || this.runtime.connection !== connection)
         throw new AgentExecutionError(
           'agent_process_crash',
@@ -1284,38 +1389,38 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
           false,
         )
       await connection.notify('initialized', {}, { signal })
-      const userAgent = Reflect.get(Reflect.get(response, 'result') ?? {}, 'userAgent')
-      // 0.159.2 is the first installed version whose stable generated schema
-      // proves serviceTierForTurn. Older/unknown actors keep their native tier;
-      // using serviceTier instead would silently change subsequent Native runs.
-      // Our child-only originator override also changes this prefix to "pact".
-      const version =
-        typeof userAgent === 'string'
-          ? /^(?:pact|Codex [^/\r\n]{1,64}|codex_cli_rs)\/(\d+)\.(\d+)\.(\d+)(?:\s|$|\+)/u.exec(
-              userAgent,
-            )
-          : null
-      this.runtime.turnSpeedOverrideSupported = Boolean(
-        version &&
-        (Number(version[1]) > 0 ||
-          Number(version[2]) > 159 ||
-          (Number(version[2]) === 159 && Number(version[3]) >= 2)),
+      if (
+        signal.aborted ||
+        this.runtime.disposed ||
+        this.runtime.connection !== connection ||
+        !connection.isOpen
       )
-      // Only an observed Native generation proves immutable request-level Thread/Turn
-      // metadata. 0.167.0, 0.171.0, and 0.177.3 retain that contract; keep the list exact rather than a range.
-      // Unknown versions select legacy before dispatch; a refused new request is never retried.
-      this.runtime.nativeSourceContextSupported = Boolean(
-        version &&
-        version[1] === '0' &&
-        ((version[2] === '163' && version[3] === '0') ||
-          (version[2] === '167' && version[3] === '0') ||
-          (version[2] === '171' && version[3] === '0') ||
-          (version[2] === '177' && version[3] === '3')),
-      )
+        throw new AgentExecutionError(
+          'agent_process_crash',
+          'Codex connection retired during initialization.',
+          false,
+        )
+      const features = codexConnectionCapabilities(Reflect.get(result, 'userAgent'))
+      this.runtime.capabilities = features
       this.runtime.peerToolServer.setCodexNativeTurnRootSupported(
-        this.runtime.nativeSourceContextSupported,
+        features.nativeTurnIdentity === 'supported',
       )
       this.runtime.initialized = true
+      if (features.identityEvidence !== 'verified_version') {
+        recordDiagnostic({
+          operation: 'readiness',
+          phase: 'ready',
+          level: 'info',
+          agentId: 'codex',
+          nativeMethod: 'initialize',
+          delegationStage: 'admit',
+          delegationReason:
+            features.identityEvidence === 'unverified_version'
+              ? 'codex_unverified_version'
+              : 'codex_unrecognized_actor',
+          ...(features.version ? { cliVersion: features.version } : {}),
+        })
+      }
     } catch (error) {
       // A cancelled acknowledgement cannot leave a half-initialized actor reusable.
       await this.closeConnection(
@@ -1328,14 +1433,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
 
   detachConnection(connection: CodexAppServerConnection): void {
     if (this.runtime.connection !== connection) return
+    if (this.handshake?.connection === connection) this.handshake.controller.abort()
     this.runtime.connection = undefined
     this.runtime.connectionProcess = undefined
     this.runtime.processStorageRoot = undefined
     this.runtime.processCwd = undefined
     this.runtime.processEnvironmentKey = undefined
     this.runtime.initialized = false
-    this.runtime.turnSpeedOverrideSupported = false
-    this.runtime.nativeSourceContextSupported = false
+    this.runtime.capabilities = undefined
     this.runtime.peerToolServer.setCodexNativeTurnRootSupported(false)
     this.runtime.loadedThreadIds.clear()
     this.runtime.loadedThreadConfigurations.clear()

@@ -11,6 +11,7 @@ import {
   COLLABORATION_PAGE_BYTES,
   FROZEN_SOURCE_DOCUMENT_SLICE_BYTES,
   SESSION_SEARCH_MAX_BYTES,
+  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   collaborationSourceAnyReadSchema,
   collaborationSourceAnyReferencePayloadSchema,
   collaborationSourceIndexNavigation,
@@ -154,6 +155,9 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
   private readonly authorizedCutoffs: Set<string>
   private readonly allowSessionSearch: boolean
   private readonly maxSearchSequence?: number | undefined
+  // Per-reader, at most one batch. No eviction while the turn can still
+  // request a page. Overflow uses the existing self-contained reference.
+  private readonly documentReferences = new Map<string, CollaborationSourceAnyRead>()
   private activeRead = false
 
   constructor(
@@ -246,6 +250,16 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     )
     if (bytes.length > PAYLOAD_BYTES)
       throw new Error('Source reference payload exceeds its budget.')
+    if (request.source === 'document' && request.document) {
+      const ref = 'p2.' + createHmac('sha256', this.requireKey()).update(bytes).digest('base64url')
+      if (
+        this.documentReferences.size < MAX_READ_ONLY_DELEGATIONS_PER_TURN ||
+        this.documentReferences.has(ref)
+      ) {
+        this.documentReferences.set(ref, request)
+        return { sourceReference: ref, offset: 0 }
+      }
+    }
     const encoded = bytes.toString('base64url')
     const signature = createHmac('sha256', this.requireKey()).update(encoded).digest('base64url')
     return collaborationSourceReferenceReadSchema.parse({
@@ -697,6 +711,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
 
   retire(): void {
     this.signal?.removeEventListener('abort', this.cancelled)
+    this.documentReferences.clear()
     this.key?.fill(0)
     this.key = undefined
   }
@@ -790,11 +805,18 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         if (!request.query) {
           throw new Error('Supply a non-empty query for session history search.')
         }
-      } else this.sources.readRunSources(request.runId, request.offset)
+      }
+      // handoff_sources has no caller-selected grant. The exact current Run
+      // was checked above and readRunSources validates its cursor on consumption.
     })
   }
 
   private resolveReference(sourceReference: string, offset: number): CollaborationSourceAnyRead {
+    if (sourceReference.startsWith('p2.')) {
+      const target = this.documentReferences.get(sourceReference)
+      if (!target) throw new Error('Source reference authentication failed.')
+      return collaborationSourceAnyReadSchema.parse({ ...target, offset })
+    }
     const parts = /^p1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/u.exec(sourceReference)
     if (!parts) throw new Error('Source reference encoding is unavailable.')
     const encoded = parts[1]!

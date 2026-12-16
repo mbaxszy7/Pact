@@ -48,6 +48,7 @@ import type { NativeCheckOperation } from '../native-check-operation'
 import type { NativeForkFiles } from '../native-fork-files'
 import type { NativeMemoryReservation } from '../native-working-memory'
 import type { PactPeerToolServer } from '../pact-peer-tool-server'
+import type { CodexConnectionCapabilities } from './connection-capabilities'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentAnswerAssembler } from '../agent-answer-assembler'
@@ -131,8 +132,7 @@ export interface CodexAdapterRuntime {
       }
     | undefined
   initialized: boolean
-  turnSpeedOverrideSupported: boolean
-  nativeSourceContextSupported: boolean
+  capabilities: CodexConnectionCapabilities | undefined
   running: boolean
   disposed: boolean
   disposal: Promise<void> | undefined

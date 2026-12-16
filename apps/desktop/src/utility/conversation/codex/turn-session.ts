@@ -43,6 +43,7 @@ import {
   NativeThreadOccupiedError,
 } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
+import { canDelegateOnCodexTurn } from './connection-capabilities'
 
 function extractCodexToolInvocationArgs(item: object): unknown {
   const type = Reflect.get(item, 'type')
@@ -654,7 +655,7 @@ export class CodexTurnSession {
           ? buildDelegateRoleToolDescription(input.promptEnvelope.compactRoster)
           : undefined
       let delegateRoleDescription = computeDelegateRoleDescription(
-        this.runtime.nativeSourceContextSupported,
+        this.runtime.capabilities?.roleDelegation === 'supported',
       )
       let toolConfig:
         | {
@@ -725,7 +726,7 @@ export class CodexTurnSession {
       this.kernel.bindExecutor(connection.executorId)
       await this.runtime.connections.initializeConnection(connection, signal)
       delegateRoleDescription = computeDelegateRoleDescription(
-        this.runtime.nativeSourceContextSupported,
+        this.runtime.capabilities?.roleDelegation === 'supported',
       )
       toolConfig ??= await this.runtime.connections.pactToolConfig(
         connection,
@@ -742,8 +743,11 @@ export class CodexTurnSession {
       )
       background.connection = connection
       this.runtime.nativeBackground.add(background)
+      const capabilities = this.runtime.capabilities
+      const canDelegate =
+        mcpServerName === PACT_MCP_SERVER_NAMES.lead && canDelegateOnCodexTurn(capabilities, input)
       background.sourceReadForm =
-        this.runtime.nativeSourceContextSupported &&
+        capabilities?.nativeSourceRead === 'supported' &&
         input.host?.workflow?.sourceReader?.readNativeRoot
           ? 'nativeRoot'
           : 'legacy'
@@ -781,29 +785,11 @@ export class CodexTurnSession {
           roleId,
           subagentDepth,
           delegationId: input.delegationId,
-          validateDelegation:
-            this.runtime.nativeSourceContextSupported &&
-            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
-            isLeadRoot &&
-            !isSideChat
-              ? input.host?.workflow?.validateDelegation
-              : undefined,
-          enqueueDelegation:
-            this.runtime.nativeSourceContextSupported &&
-            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
-            isLeadRoot &&
-            !isSideChat
-              ? input.host?.workflow?.enqueueDelegation
-              : undefined,
-          compactRoster:
-            this.runtime.nativeSourceContextSupported &&
-            mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
-            isLeadRoot &&
-            !isSideChat
-              ? input.promptEnvelope.compactRoster
-              : undefined,
+          validateDelegation: canDelegate ? input.host?.workflow?.validateDelegation : undefined,
+          enqueueDelegation: canDelegate ? input.host?.workflow?.enqueueDelegation : undefined,
+          compactRoster: canDelegate ? input.promptEnvelope.compactRoster : undefined,
           sessionControl:
-            this.runtime.nativeSourceContextSupported &&
+            capabilities?.nativeTurnIdentity === 'supported' &&
             !input.delegationId &&
             subagentDepth === 0 &&
             ((!isSideChat &&
@@ -816,7 +802,7 @@ export class CodexTurnSession {
                   mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)))
               ? input.host?.sessionControl
               : undefined,
-          requireNativeTurnRoot: this.runtime.nativeSourceContextSupported,
+          requireNativeTurnRoot: capabilities?.nativeTurnIdentity === 'supported',
         },
       )
       const activePeerReceipt = peerReceipt
@@ -1170,7 +1156,7 @@ export class CodexTurnSession {
         modeModel,
         modeEffort: modeConfiguration?.effort,
         serviceTier: speed.serviceTier,
-        omitCompactRoster: !this.runtime.nativeSourceContextSupported,
+        omitCompactRoster: !canDelegate,
       })
       const rootOperation = connection.requestOwned('turn/start', turnStartParams, {
         timeoutMs: Math.max(1, acceptanceDeadline - Date.now()),

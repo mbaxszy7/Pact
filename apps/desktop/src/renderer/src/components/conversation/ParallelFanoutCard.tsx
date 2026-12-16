@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleMinus,
   MessageSquare,
   RotateCcw,
   Square,
@@ -13,6 +14,7 @@ import { useEffect, useId, useState } from 'react'
 
 import {
   decodeDelegationResumeFailure,
+  fanoutTerminationReason,
   stripSpecialistOutcomeTag,
   USER_SKIPPED_QUEUED_REASON,
   type AgentRun,
@@ -25,7 +27,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { agentName, speakerCrestClasses } from './conversation-view-helpers'
+import { agentName, speakerCrestClasses, speakerForegroundClass } from './conversation-view-helpers'
 import { formatCompactDuration } from './SessionUsageControl'
 
 export interface ParallelFanoutEntry {
@@ -76,7 +78,7 @@ export function outcomeBadgeMeta(
   }
   return {
     label: t('conversation.fanout.status.done'),
-    className: 'bg-surface-muted text-secondary',
+    className: 'text-status-ready-foreground',
     icon: 'check',
   }
 }
@@ -95,21 +97,21 @@ export function ReadOnlyRepoChangedStrip({
   return (
     <div
       data-pact-readonly-dirty-strip
-      className="flex flex-wrap items-center gap-1.5 border-t border-status-warning/30 bg-status-warning-muted/55 px-3.5 py-2 text-[11.5px] text-status-warning-foreground"
+      className="flex flex-wrap items-center gap-1.5 border-t border-status-warning/30 bg-status-warning-muted/55 px-3.5 py-2 text-caption text-status-warning-foreground"
     >
       <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.85} />
       <span>{t('conversation.fanout.dirty_notice')}</span>
       {paths.map((filePath) => (
         <code
           key={filePath}
-          className="max-w-[28ch] truncate rounded bg-code-surface px-1.5 py-0.5 font-mono text-[11px] text-primary"
+          className="max-w-[28ch] truncate rounded bg-code-surface px-1.5 py-0.5 font-mono text-caption text-primary"
           title={filePath}
         >
           {filePath}
         </code>
       ))}
       {extraCount > 0 ? (
-        <span className="text-[11px] font-medium">
+        <span className="text-caption font-medium">
           {t('conversation.fanout.dirty_more', { count: extraCount })}
         </span>
       ) : null}
@@ -187,7 +189,7 @@ export function DelegationResumeRecoveryBar({
               ? t('conversation.delegation.resume_paused_title')
               : t('conversation.delegation.resume_failed_title')}
           </div>
-          <p className="mt-0.5 break-words text-[12px] leading-snug text-secondary">{reason}</p>
+          <p className="mt-0.5 break-words text-caption leading-snug text-secondary">{reason}</p>
         </div>
       </div>
       <button
@@ -215,6 +217,14 @@ function isEntryStoppable(entry: ParallelFanoutEntry): boolean {
 function resolveClarificationStatus(
   entry: ParallelFanoutEntry,
 ): 'pending_lead' | 'pending_user' | 'answered' | undefined {
+  const status = authoritativeMemberStatus(entry)
+  if (
+    status === 'cancelled' ||
+    status === 'failed' ||
+    status === 'declined' ||
+    status === 'completed'
+  )
+    return undefined
   return entry.delegation?.clarification?.status ?? entry.member?.clarificationStatus
 }
 
@@ -242,11 +252,12 @@ function isEntryQueued(entry: ParallelFanoutEntry): boolean {
 
 function isEntryAwaitingApproval(entry: ParallelFanoutEntry): boolean {
   if (isEntryRunning(entry)) return false
-  const status = entry.member?.status ?? entry.delegation?.status
+  const status = authoritativeMemberStatus(entry)
   return status === 'awaiting_approval'
 }
 
 function isEntrySkipped(entry: ParallelFanoutEntry): boolean {
+  if (authoritativeMemberStatus(entry) !== 'declined') return false
   if (entry.member?.skipped) return true
   return (
     entry.delegation?.status === 'declined' &&
@@ -292,10 +303,13 @@ function resolveEntryDetailLine(
   liveStep: string | undefined,
   t: ReturnType<typeof useI18n>['t'],
 ): string {
-  if (entry.delegation?.clarification?.status === 'pending_user') {
-    const q = entry.delegation.clarification.question.trim()
+  if (resolveClarificationStatus(entry) === 'pending_user') {
+    const q = entry.delegation?.clarification?.question.trim()
+    if (!q) return t('conversation.fanout.status.needs_decision')
     return q.length > 110 ? `${q.slice(0, 109)}…` : q
   }
+  if (resolveClarificationStatus(entry) === 'pending_lead')
+    return t('conversation.fanout.silent_qa_pending')
   if (isEntrySkipped(entry)) {
     return t('conversation.fanout.default_skipped_summary')
   }
@@ -323,11 +337,31 @@ function resolveEntryDetailLine(
         return firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine
       }
     }
+    if (settledOutcome === 'partial') return t('conversation.fanout.status.partial')
+    if (settledOutcome === 'blocked') return t('conversation.fanout.status.blocked')
     return t('conversation.fanout.default_done_summary')
   }
-  if (settledOutcome === 'stopped') {
-    return t('conversation.fanout.default_stopped_summary')
+  switch (terminationReason(entry)) {
+    case 'user_stopped_role':
+      return t('conversation.fanout.role_stopped')
+    case 'user_stopped_specialist':
+      return t('conversation.fanout.default_stopped_summary')
+    case 'user_stopped_session':
+      return t('conversation.fanout.session_stopped')
+    case 'role_definition_changed':
+      return t('conversation.fanout.role_changed')
+    case 'role_retired':
+      return t('conversation.fanout.role_retired')
+    case 'turn_superseded':
+      return t('conversation.fanout.turn_superseded')
+    case 'authorization_revoked':
+      return t('conversation.fanout.authorization_revoked')
+    case 'user_declined':
+      return t('conversation.fanout.declined')
   }
+  if (settledOutcome === 'stopped') return t('conversation.fanout.status.stopped')
+  if (settledOutcome === 'cancelled') return t('conversation.fanout.cancelled')
+  if (settledOutcome === 'declined') return t('conversation.fanout.status.declined')
   const rawDeclineReason = entry.delegation?.declineReason?.trim()
   const displayDeclineReason =
     rawDeclineReason && !/^[a-z0-9_:-]+$/u.test(rawDeclineReason) ? rawDeclineReason : undefined
@@ -351,7 +385,23 @@ function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string
   return formatCompactDuration(delta) ?? ''
 }
 
-type SettledEntryOutcome = 'done' | 'partial' | 'blocked' | 'stopped' | 'skipped' | 'failed'
+function terminationReason(entry: ParallelFanoutEntry) {
+  const reason =
+    fanoutTerminationReason(entry.delegation?.declineReason) ?? entry.member?.terminationReason
+  if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped')
+    return 'user_stopped'
+  return reason
+}
+
+type SettledEntryOutcome =
+  | 'done'
+  | 'partial'
+  | 'blocked'
+  | 'stopped'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled'
+  | 'declined'
 
 function classifySettledEntry(entry: ParallelFanoutEntry): SettledEntryOutcome {
   if (isEntrySkipped(entry)) return 'skipped'
@@ -363,8 +413,15 @@ function classifySettledEntry(entry: ParallelFanoutEntry): SettledEntryOutcome {
       if (outcome === 'partial') return 'partial'
       return 'done'
     }
-    if (memberStatus === 'cancelled' || memberStatus === 'declined') {
-      return 'stopped'
+    if (memberStatus === 'declined') return 'declined'
+    if (memberStatus === 'cancelled') {
+      const reason = terminationReason(entry)
+      return reason === 'user_stopped' ||
+        reason === 'user_stopped_session' ||
+        reason === 'user_stopped_role' ||
+        reason === 'user_stopped_specialist'
+        ? 'stopped'
+        : 'cancelled'
     }
     return 'failed'
   }
@@ -380,6 +437,10 @@ function classifySettledEntry(entry: ParallelFanoutEntry): SettledEntryOutcome {
   return 'failed'
 }
 
+function resolveEntryAgentId(entry: ParallelFanoutEntry): RuntimeAgentId {
+  return entry.run?.agentId ?? entry.member?.agentId ?? entry.delegation?.targetAgentId ?? 'claude'
+}
+
 function statusBadgeMeta(
   entry: ParallelFanoutEntry,
   hasPendingApproval: boolean,
@@ -389,62 +450,169 @@ function statusBadgeMeta(
   readonly className: string
   readonly actionable?: 'approval' | 'decision' | undefined
   readonly icon?: 'check' | 'warn' | undefined
+  readonly leadIndicator:
+    | 'running'
+    | 'waiting'
+    | 'waiting_lead'
+    | 'queued'
+    | 'done'
+    | 'warn'
+    | 'cancelled'
+    | 'failed'
 } {
   if (hasPendingApproval) {
     return {
       label: t('conversation.fanout.status.needs_approval'),
       className:
-        'border border-status-warning/40 bg-status-warning-muted text-status-warning-foreground',
+        'rounded-control border border-status-warning/40 bg-status-warning-muted px-2 py-0.5 text-status-warning-foreground',
       actionable: 'approval',
+      leadIndicator: 'waiting',
     }
   }
   if (resolveClarificationStatus(entry) === 'pending_user') {
     return {
       label: t('conversation.fanout.status.needs_decision'),
       className:
-        'border border-status-warning/40 bg-status-warning-muted text-status-warning-foreground',
+        'rounded-control border border-status-warning/40 bg-status-warning-muted px-2 py-0.5 text-status-warning-foreground',
       actionable: 'decision',
+      leadIndicator: 'waiting',
+    }
+  }
+  if (resolveClarificationStatus(entry) === 'pending_lead') {
+    return {
+      label: t('conversation.fanout.status.waiting_lead'),
+      className: 'text-secondary',
+      leadIndicator: 'waiting_lead',
     }
   }
   if (isEntryAwaitingApproval(entry)) {
     return {
       label: t('conversation.fanout.status.needs_approval'),
       className:
-        'border border-status-warning/40 bg-status-warning-muted text-status-warning-foreground',
+        'rounded-control border border-status-warning/40 bg-status-warning-muted px-2 py-0.5 text-status-warning-foreground',
+      leadIndicator: 'waiting',
     }
   }
   if (isEntryRunning(entry)) {
     return {
       label: t('conversation.fanout.status.running'),
-      className: 'bg-status-info-muted text-status-info-foreground',
+      className: 'text-status-info-foreground',
+      leadIndicator: 'running',
     }
   }
   if (isEntryQueued(entry)) {
     return {
       label: t('conversation.fanout.status.queued'),
-      className: 'bg-surface-muted text-secondary',
+      className: 'text-tertiary',
+      leadIndicator: 'queued',
     }
   }
   switch (classifySettledEntry(entry)) {
     case 'skipped':
       return {
         label: t('conversation.fanout.status.skipped'),
-        className: 'bg-surface-muted text-secondary',
+        className: 'text-tertiary',
+        leadIndicator: 'cancelled',
       }
     case 'done':
     case 'partial':
-    case 'blocked':
-      return outcomeBadgeMeta(entry.delegation?.outcomeKind ?? entry.member?.outcomeKind, t)
+    case 'blocked': {
+      const outcomeKind = entry.delegation?.outcomeKind ?? entry.member?.outcomeKind
+      const meta = outcomeBadgeMeta(outcomeKind, t)
+      return {
+        ...meta,
+        className:
+          outcomeKind === 'blocked' || outcomeKind === 'partial'
+            ? 'rounded-control bg-status-warning-muted px-1.5 py-0.5 text-status-warning-foreground'
+            : 'text-status-ready-foreground',
+        leadIndicator: outcomeKind === 'blocked' || outcomeKind === 'partial' ? 'warn' : 'done',
+      }
+    }
+    case 'cancelled':
+    case 'declined':
+      return {
+        label:
+          authoritativeMemberStatus(entry) === 'declined'
+            ? t('conversation.fanout.status.declined')
+            : t('conversation.fanout.status.cancelled'),
+        className: 'text-tertiary',
+        leadIndicator: 'cancelled',
+      }
     case 'stopped':
       return {
         label: t('conversation.fanout.status.stopped'),
-        className: 'bg-surface-muted text-secondary',
+        className: 'text-tertiary',
+        leadIndicator: 'cancelled',
       }
     default:
       return {
         label: t('conversation.fanout.status.failed'),
-        className: 'bg-status-danger-muted text-status-danger-foreground',
+        className: 'text-status-danger-foreground',
+        leadIndicator: 'failed',
       }
+  }
+}
+
+function renderEntryLeadIndicator(
+  indicator: ReturnType<typeof statusBadgeMeta>['leadIndicator'],
+): React.JSX.Element {
+  switch (indicator) {
+    case 'running':
+      return (
+        <span className="grid size-4 shrink-0 place-items-center" aria-hidden="true">
+          <span className="size-2 animate-pulse rounded-full bg-focus" />
+        </span>
+      )
+    case 'waiting':
+      return (
+        <span className="grid size-4 shrink-0 place-items-center" aria-hidden="true">
+          <span className="size-2 rounded-full bg-status-warning" />
+        </span>
+      )
+    case 'waiting_lead':
+      return (
+        <span className="grid size-4 shrink-0 place-items-center" aria-hidden="true">
+          <span className="size-2 animate-pulse rounded-full bg-secondary" />
+        </span>
+      )
+    case 'queued':
+      return (
+        <span className="grid size-4 shrink-0 place-items-center" aria-hidden="true">
+          <span className="size-2 rounded-full border-[1.5px] border-tertiary" />
+        </span>
+      )
+    case 'done':
+      return (
+        <Check
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-status-ready-foreground"
+          strokeWidth={2.2}
+        />
+      )
+    case 'warn':
+      return (
+        <AlertTriangle
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-status-warning-foreground"
+          strokeWidth={2}
+        />
+      )
+    case 'cancelled':
+      return (
+        <CircleMinus
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-tertiary"
+          strokeWidth={1.8}
+        />
+      )
+    default:
+      return (
+        <XCircle
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-status-danger-foreground"
+          strokeWidth={2}
+        />
+      )
   }
 }
 
@@ -466,76 +634,72 @@ export function ParallelFanoutCard({
   const qaId = useId()
 
   const totalCount = entries.length
-  const runningCount = entries.filter(isEntryRunning).length
-  const queuedCount = entries.filter(isEntryQueued).length
-  const activeCount = entries.filter(isEntryActive).length
-  const settledCount = totalCount - activeCount
-  const allSettled = activeCount === 0
-  let doneCount = 0
-  let failedCount = 0
-  let partialCount = 0
-  let blockedCount = 0
-  let stoppedOrSkippedCount = 0
-  if (allSettled) {
-    for (const entry of entries) {
-      switch (classifySettledEntry(entry)) {
-        case 'done':
-          doneCount += 1
-          break
-        case 'partial':
-          partialCount += 1
-          break
-        case 'blocked':
-          blockedCount += 1
-          break
-        case 'stopped':
-        case 'skipped':
-          stoppedOrSkippedCount += 1
-          break
-        case 'failed':
-          failedCount += 1
-          break
-      }
-    }
+  const counts = {
+    running: 0,
+    queued: 0,
+    waiting: 0,
+    done: 0,
+    partial: 0,
+    blocked: 0,
+    failed: 0,
+    stopped: 0,
+    skipped: 0,
+    cancelled: 0,
+    declined: 0,
   }
-  const hasAttentionOutcome =
-    allSettled && (failedCount > 0 || blockedCount > 0 || partialCount > 0)
+  for (const entry of entries) {
+    if (!isEntryActive(entry)) counts[classifySettledEntry(entry)] += 1
+    else if (isEntryQueued(entry)) counts.queued += 1
+    else if (
+      isEntryAwaitingApproval(entry) ||
+      resolveClarificationStatus(entry) === 'pending_user' ||
+      resolveClarificationStatus(entry) === 'pending_lead' ||
+      (entry.run && pendingApprovalRunIds?.has(entry.run.id))
+    )
+      counts.waiting += 1
+    else counts.running += 1
+  }
+  const allSettled = counts.running + counts.queued + counts.waiting === 0
+  const hasAttentionOutcome = allSettled && counts.failed + counts.blocked + counts.partial > 0
   const settledOutcome = !allSettled
     ? 'running'
-    : totalCount > 0 && failedCount === totalCount
+    : totalCount > 0 && counts.failed === totalCount
       ? 'all_failed'
       : hasAttentionOutcome
         ? 'mixed_attention'
-        : totalCount > 0 && stoppedOrSkippedCount === totalCount
+        : totalCount > 0 && counts.stopped === totalCount
           ? 'all_stopped'
-          : stoppedOrSkippedCount > 0
+          : counts.stopped + counts.skipped + counts.cancelled + counts.declined > 0
             ? 'mixed_stopped'
             : 'all_done'
-  const settledSummary = (() => {
-    if (!allSettled) return ''
-    const parts: string[] = []
-    if (doneCount > 0) parts.push(t('conversation.fanout.summary_done', { count: doneCount }))
-    if (partialCount > 0) {
-      parts.push(t('conversation.fanout.summary_partial', { count: partialCount }))
-    }
-    if (blockedCount > 0) {
-      parts.push(t('conversation.fanout.summary_blocked', { count: blockedCount }))
-    }
-    if (failedCount > 0) parts.push(t('conversation.fanout.summary_failed', { count: failedCount }))
-    if (stoppedOrSkippedCount > 0) {
-      parts.push(t('conversation.fanout.summary_stopped', { count: stoppedOrSkippedCount }))
-    }
-    return parts.join(' · ')
-  })()
-  const headerTitle = !allSettled
-    ? t('conversation.fanout.running_title', { done: settledCount, total: totalCount })
-    : settledOutcome === 'all_failed'
-      ? t('conversation.fanout.failed_title', { total: totalCount })
-      : settledOutcome === 'all_stopped'
-        ? t('conversation.fanout.stopped_title', { total: totalCount })
-        : settledOutcome === 'mixed_attention' || stoppedOrSkippedCount > 0
-          ? t('conversation.fanout.finished_title', { summary: settledSummary })
-          : t('conversation.fanout.done_title', { total: totalCount })
+  const progress = [
+    counts.running && t('conversation.fanout.summary_running', { count: counts.running }),
+    counts.waiting && t('conversation.fanout.summary_waiting', { count: counts.waiting }),
+    counts.queued && t('conversation.fanout.summary_queued', { count: counts.queued }),
+    counts.done && t('conversation.fanout.summary_done', { count: counts.done }),
+  ].filter(Boolean)
+  const outcomes = [
+    counts.partial && t('conversation.fanout.summary_partial', { count: counts.partial }),
+    counts.blocked && t('conversation.fanout.summary_blocked', { count: counts.blocked }),
+    counts.failed && t('conversation.fanout.summary_failed', { count: counts.failed }),
+    counts.stopped && t('conversation.fanout.summary_stopped', { count: counts.stopped }),
+    counts.skipped && t('conversation.fanout.summary_skipped', { count: counts.skipped }),
+    counts.cancelled && t('conversation.fanout.summary_cancelled', { count: counts.cancelled }),
+    counts.declined && t('conversation.fanout.summary_declined', { count: counts.declined }),
+  ].filter(Boolean)
+  const details = [...progress, ...outcomes].join(' · ')
+  const collapsedOutcomeParts =
+    outcomes.length < 2
+      ? outcomes
+      : [
+          t('conversation.fanout.summary_other', {
+            count: totalCount - counts.running - counts.queued - counts.waiting - counts.done,
+          }),
+        ]
+  const headerSummary =
+    allSettled && settledOutcome === 'all_done'
+      ? t('conversation.fanout.status.done')
+      : [...progress, ...collapsedOutcomeParts].join(' · ')
   const cardBorderClass =
     settledOutcome === 'all_failed'
       ? 'border-status-danger/35'
@@ -624,13 +788,24 @@ export function ParallelFanoutCard({
     })
   }
 
+  const firstEntry = entries[0]
+  const firstRoleKey = firstEntry
+    ? `${resolveEntryAgentId(firstEntry)}:${resolveRoleLabel(firstEntry)}`
+    : undefined
+  const isSingleRoleBatch =
+    entries.length > 0 &&
+    entries.every((e) => `${resolveEntryAgentId(e)}:${resolveRoleLabel(e)}` === firstRoleKey)
+  const sharedRoleAgent = firstEntry ? resolveEntryAgentId(firstEntry) : 'codex'
+  const sharedRoleLabel = firstEntry ? resolveRoleLabel(firstEntry) : '@advisor'
+  const attentionSegmentCount = counts.failed + counts.blocked + counts.partial
+
   return (
     <section
       aria-label={t('conversation.fanout.card_aria')}
       data-pact-fanout-card={batchId}
       data-pact-fanout-state={allSettled ? 'settled' : 'running'}
       data-pact-fanout-outcome={settledOutcome}
-      className={`overflow-hidden rounded-panel border ${cardBorderClass} bg-surface-raised/85 shadow-xs`}
+      className={`overflow-hidden rounded-panel border ${cardBorderClass} bg-surface-raised shadow-xs`}
     >
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
         <button
@@ -638,7 +813,7 @@ export function ParallelFanoutCard({
           aria-expanded={expanded}
           aria-controls={detailsId}
           onClick={toggleExpanded}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-caption font-medium text-primary focus-visible:outline-2 focus-visible:outline-focus"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 overflow-hidden text-left text-caption font-medium text-primary focus-visible:outline-2 focus-visible:outline-focus"
         >
           {!allSettled ? (
             <span
@@ -666,18 +841,29 @@ export function ParallelFanoutCard({
               strokeWidth={2.2}
             />
           )}
-          <span className="truncate">{headerTitle}</span>
-          {!allSettled && queuedCount > 0 ? (
-            <span className="hidden shrink-0 text-[11.5px] font-normal text-tertiary sm:inline tabular-nums">
-              {t('conversation.fanout.running_queued_meta', {
-                running: runningCount,
-                queued: queuedCount,
-              })}
+          <span className="shrink-0 font-semibold tracking-tight text-primary">
+            {t('conversation.fanout.heading')}
+          </span>
+          {totalCount > 0 ? (
+            <span className="shrink-0 rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-caption font-normal text-secondary tabular-nums">
+              {counts.done}/{totalCount}
             </span>
           ) : null}
-          {!expanded ? (
-            <span className="hidden truncate text-[11.5px] font-normal text-tertiary sm:inline">
-              · {entries.map(resolveRoleLabel).join(' ')}
+          {isSingleRoleBatch ? (
+            <span
+              title={sharedRoleLabel}
+              className={`inline-flex h-5 max-w-[11rem] min-w-[4.5rem] flex-[0_3_auto] items-center gap-1.5 overflow-hidden rounded-pill px-2 text-caption font-medium ${speakerCrestClasses(sharedRoleAgent)}`}
+            >
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+              <span className="truncate">{sharedRoleLabel}</span>
+            </span>
+          ) : null}
+          {headerSummary ? (
+            <span title={details} className="min-w-0 shrink truncate font-normal text-secondary">
+              · {headerSummary}
+              {!expanded && !isSingleRoleBatch ? (
+                <span className="text-tertiary"> · {entries.map(resolveRoleLabel).join(' ')}</span>
+              ) : null}
             </span>
           ) : null}
         </button>
@@ -686,7 +872,7 @@ export function ParallelFanoutCard({
           aria-expanded={expanded}
           aria-controls={detailsId}
           onClick={toggleExpanded}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-control px-1.5 py-0.5 text-[11.5px] text-secondary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-control px-2 py-1 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
         >
           <span>
             {expanded ? t('conversation.fanout.collapse') : t('conversation.fanout.expand')}
@@ -699,10 +885,39 @@ export function ParallelFanoutCard({
         </button>
       </div>
 
+      {totalCount > 0 && (!allSettled || expanded) ? (
+        <div aria-hidden="true" className="flex h-[2px] w-full bg-surface-muted">
+          {counts.done > 0 ? (
+            <div
+              className="bg-status-ready transition-[width] duration-200"
+              style={{ width: `${(counts.done / totalCount) * 100}%` }}
+            />
+          ) : null}
+          {counts.running > 0 ? (
+            <div
+              className="bg-focus transition-[width] duration-200"
+              style={{ width: `${(counts.running / totalCount) * 100}%` }}
+            />
+          ) : null}
+          {counts.waiting > 0 ? (
+            <div
+              className="bg-status-warning transition-[width] duration-200"
+              style={{ width: `${(counts.waiting / totalCount) * 100}%` }}
+            />
+          ) : null}
+          {attentionSegmentCount > 0 ? (
+            <div
+              className="bg-status-danger/70 transition-[width] duration-200"
+              style={{ width: `${(attentionSegmentCount / totalCount) * 100}%` }}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
       {expanded ? (
-        <div id={detailsId} className="border-t border-border/75">
+        <div id={detailsId} className="border-t border-border/65">
           <ul
-            className={`divide-y divide-border/60 ${
+            className={`divide-y divide-border/55 ${
               entries.length > 6 ? 'max-h-[340px] overflow-y-auto' : ''
             }`}
           >
@@ -716,46 +931,56 @@ export function ParallelFanoutCard({
               const slug = resolveRoleSlug(entry)
               const label = resolveRoleLabel(entry)
               const hasPendingApproval = Boolean(run && pendingApprovalRunIds?.has(run.id))
+              const badge = statusBadgeMeta(entry, hasPendingApproval, t)
               const goalLine = resolveEntryGoal(entry, t)
               const detailLine = resolveEntryDetailLine(
                 entry,
                 run ? liveStepByRunId?.get(run.id) : undefined,
                 t,
               )
-              const showSecondLine = detailLine !== goalLine
+              const showSecondLine = Boolean(
+                detailLine && detailLine !== goalLine && detailLine !== badge.label,
+              )
               const duration = resolveDurationLabel(entry, nowMs)
-              const badge = statusBadgeMeta(entry, hasPendingApproval, t)
               const selected = Boolean(run && selectedRunId === run.id)
               const stoppingThis = Boolean(run && stoppingRunIds.has(run.id))
               const skippingThis = Boolean(
                 skippableDelegationId && skippingDelegationIds.has(skippableDelegationId),
               )
-              const agentId: RuntimeAgentId =
-                run?.agentId ?? entry.member?.agentId ?? entry.delegation?.targetAgentId ?? 'claude'
+              const agentId: RuntimeAgentId = resolveEntryAgentId(entry)
+              const isMutedOutcome =
+                skipped || badge.leadIndicator === 'cancelled' || badge.leadIndicator === 'queued'
               const rowContent = (
                 <>
-                  <span
-                    className={`inline-flex h-5 shrink-0 items-center gap-1.5 rounded-pill px-2 text-[11.5px] font-medium ${speakerCrestClasses(agentId)}`}
-                  >
-                    <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-                    <span>{label}</span>
-                  </span>
+                  {renderEntryLeadIndicator(badge.leadIndicator)}
                   <span className="min-w-0 flex-1">
                     <span
-                      className={`block truncate text-caption ${
-                        skipped ? 'text-tertiary line-through' : 'text-primary'
+                      className={`block truncate text-session font-medium ${
+                        skipped
+                          ? 'text-tertiary line-through'
+                          : isMutedOutcome
+                            ? 'text-secondary'
+                            : 'text-primary'
                       }`}
                     >
+                      {!isSingleRoleBatch ? (
+                        <span
+                          className={`mr-1.5 inline-flex items-center gap-1 text-caption font-medium ${speakerForegroundClass(agentId)}`}
+                        >
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                          <span>{label}</span>
+                        </span>
+                      ) : null}
                       {goalLine}
                     </span>
                     {showSecondLine ? (
-                      <span className="mt-0.5 block truncate font-mono text-[11px] text-secondary">
+                      <span className="mt-0.5 block truncate text-caption text-secondary">
                         {detailLine}
                       </span>
                     ) : null}
                   </span>
                   {duration ? (
-                    <span className="shrink-0 font-mono text-[11.5px] text-tertiary tabular-nums">
+                    <span className="shrink-0 font-mono text-caption text-tertiary tabular-nums">
                       {duration}
                     </span>
                   ) : null}
@@ -766,26 +991,28 @@ export function ParallelFanoutCard({
                   key={entryKey}
                   data-pact-fanout-row={run?.id ?? entryKey}
                   data-pact-fanout-role={slug}
-                  className={`flex items-center gap-2.5 px-3.5 py-2 transition-colors ${
+                  className={`flex items-center gap-3 px-3.5 py-2.5 transition-colors ${
                     selected
                       ? 'bg-accent-soft/45'
-                      : skipped
-                        ? 'opacity-70'
-                        : run
-                          ? 'hover:bg-surface-muted/50'
-                          : ''
+                      : badge.actionable
+                        ? 'bg-accent-soft/20'
+                        : skipped
+                          ? 'opacity-75'
+                          : run
+                            ? 'hover:bg-row-hover'
+                            : ''
                   }`}
                 >
                   {run ? (
                     <button
                       type="button"
                       onClick={() => onSelectSpecialist?.(run.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left focus-visible:outline-2 focus-visible:outline-focus"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-focus"
                     >
                       {rowContent}
                     </button>
                   ) : (
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
+                    <div className="flex min-w-0 flex-1 items-center gap-3 text-left">
                       {rowContent}
                     </div>
                   )}
@@ -794,23 +1021,14 @@ export function ParallelFanoutCard({
                       type="button"
                       data-pact-fanout-pending-jump={run.id}
                       onClick={() => onFocusPendingForRun(run.id)}
-                      className={`pact-pressable inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus ${badge.className}`}
+                      className={`pact-pressable inline-flex shrink-0 cursor-pointer items-center gap-1 text-caption font-medium transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-focus ${badge.className}`}
                     >
                       <span>{badge.label}</span>
                     </button>
                   ) : (
                     <span
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium ${badge.className}`}
+                      className={`inline-flex shrink-0 items-center gap-1 text-caption font-medium ${badge.className}`}
                     >
-                      {badge.icon === 'check' ? (
-                        <Check aria-hidden="true" className="size-3 shrink-0" strokeWidth={2.2} />
-                      ) : badge.icon === 'warn' ? (
-                        <AlertTriangle
-                          aria-hidden="true"
-                          className="size-3 shrink-0"
-                          strokeWidth={2}
-                        />
-                      ) : null}
                       <span>{badge.label}</span>
                     </span>
                   )}
@@ -854,7 +1072,7 @@ export function ParallelFanoutCard({
                 aria-controls={qaId}
                 data-pact-fanout-silent-qa-toggle
                 onClick={() => setQaExpanded((current) => !current)}
-                className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-secondary hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-secondary hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
               >
                 <MessageSquare aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
                 <span>
@@ -873,14 +1091,14 @@ export function ParallelFanoutCard({
                       key={`${resolveEntryKey(entry, qaIndex)}:qa`}
                       className="rounded-control border border-border/70 bg-surface px-2.5 py-2"
                     >
-                      <div className="text-[11.5px] text-secondary">
+                      <div className="text-caption text-secondary">
                         <strong className="font-medium text-primary">
                           {resolveRoleLabel(entry)}
                         </strong>
                         {': '}
                         {clarification.question}
                       </div>
-                      <div className="mt-1 text-[11.5px] text-tertiary">
+                      <div className="mt-1 text-caption text-tertiary">
                         {clarification.answer ? (
                           <>
                             <span className="font-medium text-secondary">

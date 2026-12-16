@@ -21,7 +21,7 @@ import { LEAD_ROLE_ID } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
-import type { AdapterSlotReservation } from '../conversation-types'
+import type { ActiveExecution, AdapterSlotReservation } from '../conversation-types'
 import type { NativeObservation } from '../conversation-types'
 
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
@@ -123,6 +123,51 @@ export class NativeRecoveryCoordinator {
     owner.backgroundStop = undefined
   }
 
+  stopRoleBackground(run: AgentRun, owner: NativeObservation): void {
+    if (
+      !run.executorId ||
+      run.nativeEffectsState !== 'pending' ||
+      owner.backgroundStop ||
+      owner.backgroundStopUnconfirmed ||
+      !owner.adapter.stopBackgroundWork ||
+      this.core.gate.ownedBackground(run) !== owner ||
+      owner.adapter.backgroundWork?.(run.id, run.executorId) !== 'stoppable'
+    )
+      return
+    this.stopBackgroundOnly(run.sessionId, run.id, run.executorId, owner)
+  }
+
+  private stopBackgroundOnly(
+    sessionId: string,
+    runId: string,
+    executorId: string,
+    foregroundOwner: NativeObservation,
+  ): void {
+    // Independent background-task Stop while a foreground Turn is running in the same
+    // persistent session: stop ONLY the background task(s), never aborting the foreground Turn.
+    const controller = new AbortController()
+    const unconfirmed = (): void => {
+      if (this.core.disposed || foregroundOwner.backgroundStop?.controller !== controller) return
+      this.clearBackgroundStop(foregroundOwner)
+      foregroundOwner.backgroundStopUnconfirmed = true
+      this.core.publish(this.core.conversations.metadataPatch(sessionId))
+    }
+    foregroundOwner.backgroundStop = {
+      controller,
+      deadline: setTimeout(unconfirmed, BACKGROUND_STOP_TIMEOUT_MS),
+    }
+
+    void foregroundOwner.adapter.stopBackgroundWork!(runId, executorId, controller.signal)
+      .then(() => {
+        if (foregroundOwner.backgroundStop?.controller === controller) {
+          this.clearBackgroundStop(foregroundOwner)
+          this.core.publish(this.core.conversations.metadataPatch(sessionId))
+        }
+        return undefined
+      })
+      .catch(() => unconfirmed())
+  }
+
   private stopBackground(
     sessionId: string,
     target: NonNullable<ConversationStopInput['background']>,
@@ -155,31 +200,8 @@ export class NativeRecoveryCoordinator {
       foregroundOwner.adapter.stopBackgroundWork &&
       foregroundOwner.adapter.backgroundWork?.(runId, executorId) === 'stoppable'
     ) {
-      // Independent background-task Stop while a foreground Turn is running in the same
-      // persistent session: stop ONLY the background task(s), never aborting the foreground Turn.
-      const controller = new AbortController()
-      const unconfirmed = (): void => {
-        if (this.core.disposed || foregroundOwner.backgroundStop?.controller !== controller) return
-        this.clearBackgroundStop(foregroundOwner)
-        foregroundOwner.backgroundStopUnconfirmed = true
-        this.core.publish(this.core.conversations.metadataPatch(sessionId))
-      }
-      foregroundOwner.backgroundStop = {
-        controller,
-        deadline: setTimeout(unconfirmed, BACKGROUND_STOP_TIMEOUT_MS),
-      }
-      const result = this.core.recoveryResult(sessionId)
-      void foregroundOwner.adapter
-        .stopBackgroundWork(runId, executorId, controller.signal)
-        .then(() => {
-          if (foregroundOwner.backgroundStop?.controller === controller) {
-            this.clearBackgroundStop(foregroundOwner)
-            this.core.publish(this.core.conversations.metadataPatch(sessionId))
-          }
-          return undefined
-        })
-        .catch(() => unconfirmed())
-      return result
+      this.stopBackgroundOnly(sessionId, runId, executorId, foregroundOwner)
+      return this.core.recoveryResult(sessionId)
     }
     const owner = targetMatchesRun && run ? this.core.gate.ownedBackground(run) : undefined
     if (dispatchQueuedInput) {
@@ -323,6 +345,53 @@ export class NativeRecoveryCoordinator {
     }
   }
 
+  // Role-save cancellation has already committed the delegation decision.
+  // The same Run still needs its output frozen and a durable terminal state.
+  stopSpecialist(target: ActiveExecution, alreadyCancelled: boolean): ConversationPatch {
+    const beforeStop = this.core.conversations.findRun(target.run.id)
+    const alreadyCompleted =
+      !beforeStop ||
+      beforeStop.status === 'completed' ||
+      beforeStop.status === 'failed' ||
+      beforeStop.status === 'interrupted' ||
+      (beforeStop.dispatchPhase === 'ended' && beforeStop.nativeOutcome === 'completed')
+    if (alreadyCompleted) {
+      const patch = this.core.conversations.metadataPatch(target.run.sessionId)
+      return patch
+    }
+    let streamSaved = true
+    try {
+      streamSaved = target.lastArchiver
+        ? target.lastArchiver.freezeForeground()
+        : (target.streamBuffer?.dispose() ?? true)
+    } finally {
+      target.streamBuffer = undefined
+      target.cancelledByUser = true
+      target.abortController.abort(createRunStopAbortReason('user_stop'))
+    }
+    if (!alreadyCancelled)
+      this.core.delegations.cancelForRunStop(target.run.sessionId, target.run.id, 'specialist')
+    const current = this.core.conversations.findRun(target.run.id)
+    if (current && ['starting', 'running', 'recovering'].includes(current.status)) {
+      const outputFailure = target.lastArchiver?.outputFailure
+      const patch = !streamSaved
+        ? this.core.conversations.failRun(
+            current.id,
+            outputFailure?.kind ?? 'protocol_error',
+            outputFailure?.message ??
+              'The specialist stopped, but its latest output could not be saved.',
+            true,
+            { userStopped: true },
+          )
+        : this.core.conversations.failRun(current.id, 'user_stopped', 'Stopped by the user.', true)
+      this.core.publish(patch)
+      return patch
+    }
+    const patch = this.core.conversations.metadataPatch(target.run.sessionId)
+    this.core.publish(patch)
+    return patch
+  }
+
   stop(input: ConversationStopInput): RpcResult<ConversationPatch> {
     if (this.core.disposed) return this.core.shuttingDown()
     try {
@@ -339,52 +408,7 @@ export class NativeRecoveryCoordinator {
           target.run.fanoutBatchId &&
           target.run.turnWriteAccess === 'read_only'
         ) {
-          const beforeStop = this.core.conversations.findRun(target.run.id)
-          const alreadyCompleted =
-            !beforeStop ||
-            beforeStop.status === 'completed' ||
-            beforeStop.status === 'failed' ||
-            beforeStop.status === 'interrupted' ||
-            (beforeStop.dispatchPhase === 'ended' && beforeStop.nativeOutcome === 'completed')
-          if (alreadyCompleted) {
-            const patch = this.core.conversations.metadataPatch(input.sessionId)
-            return { ok: true, value: patch }
-          }
-          let streamSaved = true
-          try {
-            streamSaved = target.lastArchiver
-              ? target.lastArchiver.freezeForeground()
-              : (target.streamBuffer?.dispose() ?? true)
-          } finally {
-            target.streamBuffer = undefined
-            target.cancelledByUser = true
-            target.abortController.abort(createRunStopAbortReason('user_stop'))
-          }
-          this.core.delegations.cancelForRunStop(input.sessionId, target.run.id)
-          const current = this.core.conversations.findRun(target.run.id)
-          if (current && ['starting', 'running', 'recovering'].includes(current.status)) {
-            const outputFailure = target.lastArchiver?.outputFailure
-            const patch = !streamSaved
-              ? this.core.conversations.failRun(
-                  current.id,
-                  outputFailure?.kind ?? 'protocol_error',
-                  outputFailure?.message ??
-                    'The specialist stopped, but its latest output could not be saved.',
-                  true,
-                  { userStopped: true },
-                )
-              : this.core.conversations.failRun(
-                  current.id,
-                  'user_stopped',
-                  'Stopped by the user.',
-                  true,
-                )
-            this.core.publish(patch)
-            return { ok: true, value: patch }
-          }
-          const patch = this.core.conversations.metadataPatch(input.sessionId)
-          this.core.publish(patch)
-          return { ok: true, value: patch }
+          return { ok: true, value: this.stopSpecialist(target, false) }
         }
         // Targeted stop with an explicit runId MUST NEVER fall through to full-session stop-all!
         const savedTarget = this.core.conversations.findRun(input.runId)

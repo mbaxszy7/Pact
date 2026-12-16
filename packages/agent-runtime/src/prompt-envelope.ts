@@ -101,13 +101,6 @@ export interface AgentDelegationResolution {
         resolvedBy?: 'lead' | 'user' | undefined
       }
     | undefined
-  remainingQuota: {
-    readOnlyUsed: number
-    readOnlyLimit: number
-    writeUsed: number
-    writeLimit: number
-    limitDisabled: boolean
-  }
 }
 
 export interface AgentPromptEnvelope {
@@ -593,12 +586,23 @@ export function serializeAgentPromptEnvelope(
     supplementPlanAnswerReceiptId: _supplementPlanAnswerReceiptId,
     ...visibleAuthorization
   } = envelope.collaborationAuthorization ?? {}
+  // Keep each batch report beside its result. A second navigation list would
+  // duplicate the full document identity (and, for legacy readers, the grant).
+  const batch =
+    envelope.delegationResolutions && envelope.delegationResolutions.length > 1
+      ? envelope.delegationResolutions.map((entry) => {
+          if (!navigate || !entry.reportRef) return entry
+          const { reportRef, ...result } = entry
+          return { ...result, reportRead: navigate({ source: 'document', document: reportRef }) }
+        })
+      : undefined
   const sourceNavigation = navigate
     ? [
         ...(envelope.collaborationAuthorization
           ? [{ kind: 'workflow_inputs', read: navigate({ source: 'inputs' }) }]
           : []),
         ...(envelope.collaborationAuthorization?.planRevisionContextRef ||
+        envelope.delegationResolution?.microLedger ||
         envelope.handoffSourceRefs?.length ||
         envelope.handoffContext?.length ||
         envelope.handoffSpine?.length ||
@@ -613,7 +617,7 @@ export function serializeAgentPromptEnvelope(
           envelope.collaborationAuthorization?.planRevisionContextRef,
           envelope.collaborationAuthorization?.targetedRepairRef,
           envelope.collaboration?.planReference?.document,
-          envelope.delegationResolution?.reportRef,
+          batch ? undefined : envelope.delegationResolution?.reportRef,
           ...(envelope.handoffSourceRefs ?? []),
           ...Object.values(envelope.collaborationBasis ?? {}).map((entry) => entry.document),
           ...(envelope.handoffContext ?? []).map((entry) => entry.document),
@@ -678,12 +682,10 @@ export function serializeAgentPromptEnvelope(
       : {}),
     ...(envelope.handoffSourceRefs ? { handoffSourceRefs: envelope.handoffSourceRefs } : {}),
     ...(envelope.planSummary ? { planSummary: envelope.planSummary } : {}),
-    ...(envelope.delegationResolution
+    ...(!batch && envelope.delegationResolution
       ? { delegationResolution: envelope.delegationResolution }
       : {}),
-    ...(envelope.delegationResolutions && envelope.delegationResolutions.length > 1
-      ? { delegationResolutions: envelope.delegationResolutions }
-      : {}),
+    ...(batch ? { delegationResolutions: batch } : {}),
     ...(envelope.originCrossSession
       ? {
           originCrossSession: {

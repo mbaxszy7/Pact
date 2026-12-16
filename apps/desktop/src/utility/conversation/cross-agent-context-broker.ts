@@ -208,6 +208,7 @@ export class CrossAgentContextBroker {
     targetRolePersistence?: RolePersistence | undefined
     contextMode?: ContextMode | undefined
     activityThroughSequence?: number | undefined
+    resumeParentRunId?: string | undefined
   }): Promise<CollectedHandoff> {
     const {
       sessionId,
@@ -338,6 +339,7 @@ export class CrossAgentContextBroker {
       workflow,
       targetRoleId,
       targetRolePersistence,
+      input.resumeParentRunId,
     )) {
       checkDeadline()
       ingestBundle(message)

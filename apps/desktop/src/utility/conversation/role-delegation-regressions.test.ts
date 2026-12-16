@@ -444,6 +444,14 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
         })
       ).ok,
     ).toBe(true)
+    // The decision receipt can precede launch. Idle alone is also true while queued.
+    await vi.waitFor(
+      () =>
+        expect(gitFix.db.conversationRepository.getRoleDelegation(pendingBefore.id)?.status).toBe(
+          'completed',
+        ),
+      { timeout: 5000 },
+    )
     await gitFix.waitForIdle()
     const specialistRun = harness.runs.find((r) => r.roleSlug === 'coder')
     expect(specialistRun).toBeDefined()

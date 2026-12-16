@@ -508,6 +508,7 @@ function rolesEqual(left: readonly DefaultRole[], right: readonly DefaultRole[])
       a.agentId !== b.agentId ||
       a.model !== b.model ||
       a.effort !== b.effort ||
+      (a.speed ?? 'native') !== (b.speed ?? 'native') ||
       a.instructions !== b.instructions ||
       a.position !== b.position ||
       JSON.stringify(a.writeScope ?? null) !== JSON.stringify(b.writeScope ?? null)

@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   ConversationSendInput,
   DiagnosticEvent,
@@ -15,6 +14,7 @@ import type {
   SessionRoleInput,
 } from '@pact/contracts'
 
+import { serializeAgentPromptEnvelope, type AgentRunInput } from '@pact/agent-runtime'
 import {
   CONVERSATION_PATCH_BYTES,
   defaultBuiltInAdvisorRole,
@@ -29,6 +29,8 @@ import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
+import * as dirtyCheck from './coordinators/read-only-dirty-check.js'
+import { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
 interface DelegationCall {
@@ -42,6 +44,7 @@ interface DelegationCall {
 interface TurnDirective {
   readonly delegates?: readonly DelegationCall[]
   readonly answer?: string
+  readonly omitResponse?: boolean
   readonly hold?: Promise<void>
   readonly triggerBreakerLoopAfterHold?: boolean
   readonly onRun?: (input: AgentRunInput) => unknown
@@ -203,13 +206,14 @@ async function* runMockAgent(
     }
 
     const answer = directive?.answer ?? `${input.roleSlug ?? agentId} completed.`
-    yield {
-      agentId,
-      type: 'text.completed',
-      turnId: input.runId,
-      outputId: input.runId,
-      text: answer,
-    }
+    if (!directive?.omitResponse)
+      yield {
+        agentId,
+        type: 'text.completed',
+        turnId: input.runId,
+        outputId: input.runId,
+        text: answer,
+      }
     yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
     input.host?.effects?.reportNativeEffects?.({
       runId: input.runId,
@@ -302,7 +306,7 @@ async function createFanoutFixture(options?: {
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)
   vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
   vi.spyOn(preparation, 'findRecoveryExecutable').mockResolvedValue(process.execPath)
-  vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+  const readiness = vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
     ok: true as const,
     value: {
       firstUse: false,
@@ -362,7 +366,17 @@ async function createFanoutFixture(options?: {
     )
   }
 
-  return { db, flow, preparation, projectId, sessionId, makeSendInput, waitForIdle }
+  return {
+    db,
+    flow,
+    preparation,
+    readiness,
+    directory,
+    projectId,
+    sessionId,
+    makeSendInput,
+    waitForIdle,
+  }
 }
 
 describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clarification', () => {
@@ -382,6 +396,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const startedSpecialists = new Set<string>()
     let leadTurnCount = 0
     let resumePrompt: AgentRunInput['promptEnvelope'] | undefined
+    let serializedBatch = ''
+    const readArguments: string[] = []
+    const reports = new Map<string, string>()
 
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
@@ -409,7 +426,20 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           }
         }
         resumePrompt = input.promptEnvelope
-        return { answer: 'Merged all 3 specialist reports cleanly.' }
+        return {
+          answer: 'Merged all 3 specialist reports cleanly.',
+          onRun: () => {
+            const reader = input.host!.workflow!.sourceReader!
+            serializedBatch = serializeAgentPromptEnvelope(input.promptEnvelope, (target) => {
+              const read = reader.navigation(target, 'legacy')
+              if (target.source === 'document' && target.document) {
+                readArguments.push(JSON.stringify(read))
+                reports.set(target.document.id, reader.read(read).page.text)
+              }
+              return read
+            })
+          },
+        }
       }
       if (input.roleSlug === 'advisor') {
         return {
@@ -457,6 +487,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
 
     expect(leadTurnCount).toBe(2)
     expect(resumePrompt?.delegationResolutions).toHaveLength(3)
+    expect(readArguments).toHaveLength(3)
+    for (const args of readArguments) expect(serializedBatch).toContain('"reportRead":' + args)
     const slugs = (resumePrompt?.delegationResolutions ?? [])
       .map((r) => r.targetRoleSlug)
       .toSorted()
@@ -464,6 +496,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     for (const res of resumePrompt?.delegationResolutions ?? []) {
       expect(res.status).toBe('completed')
       expect(res.reportRef?.id).toBeTruthy()
+      expect(serializedBatch.split(res.reportRef!.id)).toHaveLength(2)
+      expect(reports.get(res.reportRef!.id)).toContain(res.summary!)
+      expect(serializedBatch.split(res.summary!)).toHaveLength(2)
     }
     const snapshot = f.db.conversationRepository.read(f.sessionId)
     const specialistRuns = snapshot.runs.filter((r) => r.roleId !== LEAD_ROLE_ID)
@@ -651,6 +686,364 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(leadTurns2).toBe(1)
   })
 
+  it.each([false, true])(
+    'edits a read-only role at six running and ten queued (stop %s)',
+    async (stop) => {
+      const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+      const hold = Promise.withResolvers<void>()
+      const seen: string[] = []
+      let leads = 0
+      harness.handler = (input) => {
+        if (input.roleId === LEAD_ROLE_ID) {
+          leads++
+          return leads === 1
+            ? {
+                delegates: Array.from({ length: 16 }, (_, idx) => ({
+                  roleSlug: 'advisor',
+                  goal: 'Source ' + idx,
+                  doneCriteria: 'Cite evidence',
+                })),
+              }
+            : { answer: 'Merged' }
+        }
+        seen.push(input.roleInstructions ?? '')
+        return { hold: hold.promise, answer: 'Reviewed' }
+      }
+      try {
+        await f.flow.send(f.makeSendInput('Compare the sources'))
+        await vi.waitFor(() => expect(seen).toHaveLength(6), { timeout: 6000 })
+        const session = f.db.sessionRepository.find(f.sessionId)!
+        f.db.sessionRepository.saveSettings(
+          f.sessionId,
+          {
+            lead: session.settings.lead,
+            roles: session.settings.roles.map((r) => ({
+              ...r,
+              instructions: 'Only new tasks see this instruction.',
+            })),
+          },
+          session.settingsRevision,
+          stop ? session.settings.roles.map((r) => r.id) : [],
+        )
+        await f.flow.reconcileSessionSettingsChanged(f.sessionId)
+        const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+        expect(rows.filter((row) => row.status === 'queued_on_turn')).toHaveLength(stop ? 0 : 10)
+        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(stop ? 0 : 6), {
+          timeout: 6000,
+        })
+      } finally {
+        hold.resolve()
+      }
+      await f.waitForIdle()
+      expect(seen).toHaveLength(stop ? 6 : 16)
+      expect(new Set(seen).size).toBe(1)
+      expect(seen[0]).not.toContain('Only new tasks')
+      expect(leads).toBe(stop ? 1 : 2)
+      const final = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+      expect(final.filter((row) => row.status === (stop ? 'cancelled' : 'completed'))).toHaveLength(
+        16,
+      )
+    },
+  )
+
+  it('settles the pre-dispatch Run without releasing its execution while a Git baseline is pending', async () => {
+    const f = await createFanoutFixture({ gitRepo: true })
+    const repo = f.db.conversationRepository
+    const entered = Promise.withResolvers<string>()
+    const release = Promise.withResolvers<void>()
+    const original = dirtyCheck.prepareReadOnlyGitAuditBaseline
+    const spy = vi
+      .spyOn(dirtyCheck, 'prepareReadOnlyGitAuditBaseline')
+      .mockImplementationOnce(async (options) => {
+        entered.resolve(options.run.id)
+        await release.promise
+        return original(options)
+      })
+    harness.handler = () => ({
+      delegates: [{ roleSlug: 'advisor', goal: 'Check files', doneCriteria: 'Review sources' }],
+    })
+    try {
+      await f.flow.send(f.makeSendInput('Review the project'))
+      const runId = await entered.promise
+      expect(repo.findRun(runId)).toMatchObject({ status: 'running', dispatchPhase: 'not_sent' })
+      expect(harness.runs.some((input) => input.runId === runId)).toBe(false)
+      const live = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.saveSettings(
+        f.sessionId,
+        {
+          lead: live.settings.lead,
+          roles: live.settings.roles.map((r) => ({ ...r, instructions: 'For new work only' })),
+        },
+        live.settingsRevision,
+        [live.settings.roles[0]!.id],
+      )
+      await f.flow.reconcileSessionSettingsChanged(f.sessionId)
+      expect(repo.findRun(runId)).toMatchObject({
+        status: 'interrupted',
+        failureKind: 'user_stopped',
+      })
+      expect(f.flow.diagnostics().activeExecutions).toBe(1)
+    } finally {
+      release.resolve()
+      spy.mockRestore()
+    }
+    await f.waitForIdle()
+    expect(harness.runs).toHaveLength(1)
+  })
+
+  it('closes an entirely cancelled batch without waking Lead while all background slots are occupied', async () => {
+    const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sid = randomUUID()
+    f.db.sessionRepository.create(
+      { id: sid, projectId: f.projectId, title: 'Waiting', createdAt: new Date().toISOString() },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const hold = Promise.withResolvers<void>()
+    let resumes = 0
+    let specialists = 0
+    let active = 0
+    const requests = Array.from({ length: 6 }, (_, i) => ({
+      roleSlug: 'advisor',
+      goal: 'Check ' + i,
+      doneCriteria: 'List sources',
+    }))
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        if (input.promptEnvelope.delegationResolutions) {
+          if (input.sessionId === sid) resumes++
+          return { answer: 'Summarized.' }
+        }
+        return { delegates: requests, omitResponse: input.sessionId === sid }
+      }
+      if (input.sessionId === sid) specialists++
+      return {
+        hold: hold.promise,
+        onStarted: () => {
+          active++
+        },
+        answer: 'Reviewed.',
+      }
+    }
+    try {
+      await f.flow.send(f.makeSendInput('Occupy all background slots'))
+      await vi.waitFor(() => expect(active).toBe(6), { timeout: 6000 })
+      await f.flow.send(f.makeSendInput('Check the remaining sources', sid))
+      await vi.waitFor(
+        () => expect(f.db.conversationRepository.listDelegationsForSession(sid)).toHaveLength(6),
+        { timeout: 6000 },
+      )
+      const queue = f.db.conversationRepository
+      const message = f.makeSendInput('Wait for confirmation', sid)
+      const owner = randomUUID()
+      const { inputId } = queue.writeConversationInput(
+        { type: 'begin', sessionId: sid, clientMessageId: message.clientMessageId },
+        owner,
+      )
+      queue.writeConversationInput(
+        { type: 'append', sessionId: sid, inputId, offset: 0, text: message.content },
+        owner,
+      )
+      queue.writeConversationInput({ type: 'seal', sessionId: sid, inputId }, owner)
+      queue.receiveQueuedInput(
+        { ...message, inputId, content: '' },
+        inputId,
+        'claude',
+        owner,
+        queue.listDelegationsForSession(sid)[0]!.parentRunId,
+        true,
+      )
+      expect(queue.queueState(sid).input?.state).toBe('queued')
+      const session = f.db.sessionRepository.find(sid)!
+      f.db.sessionRepository.saveSettings(
+        sid,
+        {
+          lead: session.settings.lead,
+          roles: session.settings.roles.map((role) => ({ ...role, agentId: 'agy' as const })),
+        },
+        session.settingsRevision,
+      )
+      await f.flow.reconcileSessionSettingsChanged(sid)
+      await vi.waitFor(() => expect(queue.queueState(sid).input?.state).toBe('paused'), {
+        timeout: 4000,
+      })
+      expect(
+        f.db.conversationRepository
+          .listDelegationsForSession(sid)
+          .every((row) => row.status === 'cancelled'),
+      ).toBe(true)
+    } finally {
+      hold.resolve()
+    }
+    await f.waitForIdle()
+    await f.waitForIdle(sid)
+    expect(specialists).toBe(0)
+    expect(resumes).toBe(0)
+  })
+
+  it('refills all six slots while waiting for a user and never treats a second question as done', async () => {
+    const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>()
+    const live = new Set<string>()
+    let leadTurns = 0
+    let asks = 0
+    let questionId = ''
+    const question =
+      '<pact_needs_lead>{"question":"Which time zone?","needsUserDecision":true}</pact_needs_lead>'
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        leadTurns++
+        return leadTurns === 1
+          ? {
+              delegates: Array.from({ length: 9 }, (_, idx) => ({
+                roleSlug: 'advisor',
+                goal: 'Review source ' + idx,
+                doneCriteria: 'List gaps',
+              })),
+            }
+          : { answer: 'Merged.' }
+      }
+      const text = input.promptEnvelope.message.content
+      if (text.includes('Goal: Review source 0')) {
+        questionId = input.delegationId!
+        asks++
+        return { answer: question }
+      }
+      return {
+        onStarted: () => live.add(input.runId),
+        hold: hold.promise,
+        answer:
+          'Evidence missing for one entry.\n<pact_outcome status="partial" reason="missing entry"/>',
+      }
+    }
+    try {
+      await f.flow.send(f.makeSendInput('Compare nine sources'))
+      await vi.waitFor(
+        () => {
+          expect(repo.getRoleDelegation(questionId)?.clarification?.status).toBe('pending_user')
+          expect(live.size).toBe(6)
+          expect(harness.activeRunIds.size).toBe(6)
+        },
+        { timeout: 5000 },
+      )
+    } finally {
+      hold.resolve()
+    }
+    await vi.waitFor(
+      () =>
+        expect(
+          repo.listDelegationsForSession(f.sessionId).filter((d) => d.outcomeKind === 'partial'),
+        ).toHaveLength(8),
+      { timeout: 5000 },
+    )
+    expect(leadTurns).toBe(1)
+    expect(harness.activeRunIds.size).toBe(0)
+    const answer = {
+      sessionId: f.sessionId,
+      delegationId: questionId,
+      decision: 'answer_clarification',
+      answer: 'UTC',
+    } as const
+    const replies = await Promise.all([
+      f.flow.respondRoleDelegation(answer),
+      f.flow.respondRoleDelegation(answer),
+    ])
+    expect(replies.every((reply) => reply.ok)).toBe(true)
+    await f.waitForIdle()
+    expect(asks).toBe(2)
+    const results = harness.runs.at(-1)?.promptEnvelope.delegationResolutions
+    expect(results).toHaveLength(9)
+    expect(
+      results?.filter(
+        (result) => result.outcomeKind === 'partial' && result.summary?.includes('missing entry'),
+      ),
+    ).toHaveLength(8)
+    expect(results?.find((result) => result.delegationId === questionId)).toMatchObject({
+      outcomeKind: 'blocked',
+      summary: 'Which time zone?',
+    })
+    expect(leadTurns).toBe(2)
+    expect(repo.getRoleDelegation(questionId)).toMatchObject({
+      status: 'completed',
+      outcomeKind: 'blocked',
+      clarification: { status: 'answered', resolvedBy: 'user', answer: 'UTC' },
+    })
+    expect((await f.flow.respondRoleDelegation({ ...answer, answer: 'Local' })).ok).toBe(false)
+    expect(harness.runs.filter((r) => r.roleId === LEAD_ROLE_ID && r.delegationId)).toHaveLength(0)
+  }, 15000)
+
+  it('keeps a non-blocking uncertainty in the result without an extra Lead turn', async () => {
+    const f = await createFanoutFixture()
+    let turns = 0
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID)
+        return { answer: 'Compared public sources. One estimate remains unverified.' }
+      return ++turns === 1
+        ? {
+            delegates: [
+              {
+                roleSlug: 'advisor',
+                goal: 'Compare public sources',
+                doneCriteria: 'Identify estimates',
+              },
+            ],
+          }
+        : { answer: 'Done' }
+    }
+    await f.flow.send(f.makeSendInput('Compare public sources'))
+    await vi.waitFor(() => expect(turns).toBe(2), { timeout: 5000 })
+    await f.waitForIdle()
+    const specialist = harness.runs.find((r) => r.roleId !== LEAD_ROLE_ID)!
+    expect(specialist.promptEnvelope.message.content).toContain('Continue unaffected work')
+    expect(harness.runs).toHaveLength(3)
+    expect(harness.runs.at(-1)?.promptEnvelope.delegationResolution).toMatchObject({
+      outcomeKind: 'done',
+      summary: expect.stringContaining('unverified'),
+    })
+  }, 10000)
+
+  it('returns the original blocker without asking the user on an invalid Lead reply', async () => {
+    const f = await createFanoutFixture()
+    let turns = 0
+    let specialists = 0
+    let silent = 0
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID) {
+        specialists++
+        return {
+          answer: '<pact_needs_lead>{"question":"Which edition is in scope?"}</pact_needs_lead>',
+        }
+      }
+      if (input.delegationId) {
+        silent++
+        return {
+          answer: '<pact_lead_clarification>{"answer":"Unfinished</pact_lead_clarification>',
+        }
+      }
+      turns++
+      if (turns > 1) return { answer: 'Unresolved edition reported' }
+      return {
+        delegates: [
+          { roleSlug: 'advisor', goal: 'Verify publication dates', doneCriteria: 'Check editions' },
+        ],
+      }
+    }
+    await f.flow.send(f.makeSendInput('Verify publication dates'))
+    await vi.waitFor(() => expect(turns).toBe(2), { timeout: 5000 })
+    await f.waitForIdle()
+    expect([turns, silent, specialists]).toEqual([2, 1, 1])
+    expect(harness.runs.at(-1)?.promptEnvelope.delegationResolution).toMatchObject({
+      outcomeKind: 'blocked',
+      summary: 'Which edition is in scope?',
+    })
+    expect(
+      f.db.conversationRepository.listDelegationsForSession(f.sessionId)[0]?.clarification,
+    ).toBeUndefined()
+  }, 10000)
+
   it('runs deadlock-free <pact_needs_lead> silent Lead Q&A and user-decision escalation to Barrier convergence', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
@@ -834,6 +1227,95 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(directFanoutRuns[0]!.fanoutBatchId).toBe(directFanoutRuns[1]!.fanoutBatchId)
     expect(directFanoutRuns.every((r) => r.contextMode === 'clean_brief')).toBe(true)
   })
+
+  it.each(['release', 'stop', 'workspace change'])(
+    'persists a write decision with eight busy slots and honors %s before dispatch',
+    async (action) => {
+      const f = await createFanoutFixture({
+        gitRepo: true,
+        leadPermissionMode: 'ask',
+        extraRoles: [
+          makeRole({ slug: 'editor', agentId: 'codex', capability: 'write', position: 2 }),
+        ],
+      })
+      const busy: string[] = Array.from({ length: 8 }, () => randomUUID())
+      const hold = Promise.withResolvers<void>()
+      let turns = 0
+      harness.handler = (input) => {
+        if (busy.includes(input.sessionId)) return { hold: hold.promise, answer: 'Done' }
+        if (input.roleId === LEAD_ROLE_ID && ++turns === 1)
+          return {
+            delegates: [{ roleSlug: 'editor', goal: 'Update README', doneCriteria: 'Check text' }],
+          }
+        return { answer: 'Done' }
+      }
+      const repo = f.db.conversationRepository
+      expect((await f.flow.send(f.makeSendInput('Update README'))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(repo.findPendingDelegationForSession(f.sessionId)?.approvalKind).toBe('write_git'),
+        { timeout: 5000 },
+      )
+      const request = {
+        sessionId: f.sessionId,
+        delegationId: repo.findPendingDelegationForSession(f.sessionId)!.id,
+        decision: 'allow_once',
+        expectedApprovalKind: 'write_git',
+      } as const
+      for (const id of busy)
+        f.db.sessionRepository.create(
+          { id, projectId: f.projectId, title: id, createdAt: new Date().toISOString() },
+          {
+            lead: { agentId: 'claude', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('codex')],
+          },
+        )
+      try {
+        const sends = await Promise.all(busy.map((id) => f.flow.send(f.makeSendInput('Busy', id))))
+        expect(sends.every((r) => r.ok)).toBe(true)
+        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(8), { timeout: 5000 })
+        expect(await f.flow.respondRoleDelegation(request)).toMatchObject({ ok: true })
+        expect(repo.getRoleDelegation(request.delegationId)).toMatchObject({
+          status: 'approved',
+        })
+        expect(repo.getRoleDelegation(request.delegationId)?.specialistRunId).toBeUndefined()
+        expect((await f.flow.respondRoleDelegation(request)).ok).toBe(true)
+        expect(harness.runs.filter((r) => r.roleSlug === 'editor')).toHaveLength(0)
+        if (action === 'stop') f.flow.stop({ sessionId: f.sessionId })
+        if (action === 'workspace change')
+          await rm(join(f.directory, '.git'), { recursive: true, force: true })
+      } finally {
+        hold.resolve()
+      }
+      if (action === 'workspace change') {
+        await vi.waitFor(
+          () => {
+            if (repo.getRoleDelegation(request.delegationId)?.approvalKind !== 'write_non_git')
+              throw new Error('Expected reclassification')
+          },
+          { timeout: 5000 },
+        )
+        await f.flow.respondRoleDelegation({
+          sessionId: f.sessionId,
+          delegationId: request.delegationId,
+          decision: 'allow_once',
+        })
+        if (repo.getRoleDelegation(request.delegationId)?.status !== 'awaiting_approval')
+          throw new Error('Stale decision accepted')
+        f.flow.stop({ sessionId: f.sessionId })
+      }
+      await f.waitForIdle()
+      expect(repo.getRoleDelegation(request.delegationId)?.status).toBe(
+        action === 'release' ? 'completed' : 'cancelled',
+      )
+      expect(harness.runs.filter((r) => r.roleSlug === 'editor')).toHaveLength(
+        action === 'release' ? 1 : 0,
+      )
+      expect(harness.peakConcurrency).toBeLessThanOrEqual(8)
+      expect(turns).toBe(action === 'release' ? 2 : 1)
+    },
+    20000,
+  )
 
   it('enforces unified 8/6/2 global admission without starving foreground sessions, then drains remaining fan-out specialists', async () => {
     const f = await createFanoutFixture({
@@ -1023,6 +1505,151 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(normalLeadTurns).toBe(2)
   })
 
+  it.each([27, 100])(
+    'executes %i independent checks once with one resume per batch and no quota prompt',
+    async (total) => {
+      const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+      let submitted = 0
+      let priorReport: NonNullable<
+        AgentRunInput['promptEnvelope']['delegationResolution']
+      >['reportRef']
+      let priorText: string | undefined
+      let previousHandle: unknown
+      let oldRejected = false
+      let indexedText: string | undefined
+      let firstText: string | undefined
+      const tail = 'REPORT_ONLY_TAIL'
+      harness.handler = (input) => {
+        if (input.roleId !== LEAD_ROLE_ID)
+          return { answer: 'Finding recorded at source.txt:3 ' + 'evidence '.repeat(200) + tail }
+        if (submitted === total)
+          return {
+            answer: 'All results checked',
+            onRun: () => {
+              const reader = input.host!.workflow!.sourceReader!
+              const encoded = serializeAgentPromptEnvelope(input.promptEnvelope, (t) =>
+                reader.navigation(t, 'sourceReference'),
+              )
+              const lookup = reader.navigation({ source: 'handoff_sources' }, 'sourceReference')
+              if (!encoded.includes(JSON.stringify(lookup))) throw new Error('Missing report index')
+              let page = reader.read(lookup).page
+              for (let count = 0; count < 32; count++) {
+                const index: {
+                  items: Array<{ documents: Array<{ source: { id: string }; read: unknown }> }>
+                } = JSON.parse(page.text)
+                const found = index.items
+                  .flatMap((row) => row.documents)
+                  .find((doc) => doc.source.id === priorReport?.id)
+                if (found) {
+                  indexedText = reader.read(found.read).page.text
+                  break
+                }
+                if (!page.nextRead) break
+                page = reader.read(page.nextRead).page
+              }
+              try {
+                reader.read(previousHandle)
+              } catch {
+                oldRejected = true
+              }
+              priorText = input.host!.workflow!.sourceReader!.read({
+                ...input.promptEnvelope.sourceGrant,
+                document: priorReport,
+                offset: 0,
+              }).page.text
+            },
+          }
+        if (!priorReport && input.promptEnvelope.delegationResolutions) {
+          priorReport = input.promptEnvelope.delegationResolutions[0]?.reportRef
+          const reader = input.host!.workflow!.sourceReader!
+          const serialized = serializeAgentPromptEnvelope(input.promptEnvelope, (t) =>
+            reader.navigation(t, 'sourceReference'),
+          )
+          const handle = reader.navigation(
+            { source: 'document', document: priorReport! },
+            'sourceReference',
+          )
+          if (!serialized.includes('"reportRead":' + JSON.stringify(handle)))
+            throw new Error('Missing report read')
+          previousHandle = handle
+          firstText = reader.read(handle).page.text
+        }
+        return {
+          delegates: Array.from({ length: Math.min(16, total - submitted) }, () => ({
+            roleSlug: 'advisor',
+            goal: 'Check ' + ++submitted,
+            doneCriteria: 'Report evidence',
+          })),
+        }
+      }
+      expect((await f.flow.send(f.makeSendInput('Check independent sources'))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(harness.runs.filter((r) => r.roleId === LEAD_ROLE_ID)).toHaveLength(
+            1 + Math.ceil(total / 16),
+          ),
+        { timeout: 45000 },
+      )
+      await f.waitForIdle()
+      const entries = f.db.conversationRepository.listDelegationsForSession(f.sessionId, total)
+      expect(entries).toHaveLength(total)
+      expect(new Set(entries.map((e) => e.goal)).size).toBe(total)
+      expect(entries.every((e) => e.status === 'completed' && !e.approvalKind)).toBe(true)
+      expect(harness.runs.filter((r) => r.roleId !== LEAD_ROLE_ID)).toHaveLength(total)
+      expect(harness.peakConcurrency).toBeLessThanOrEqual(6)
+      const preparations = f.readiness.mock.calls.filter(([, agents]) => agents?.includes('codex'))
+      expect(preparations).toHaveLength(total)
+      expect(priorText).toContain(tail)
+      expect(firstText).toContain(tail)
+      expect(indexedText).toContain(tail)
+      expect(oldRejected).toBe(true)
+      expect(JSON.stringify(previousHandle).length).toBeLessThan(100)
+      const reportCount = f.db.drizzle.get<{ total: number }>(
+        sql`SELECT count(*) AS total FROM conversation_run_source_refs ref JOIN conversation_messages m ON m.id=ref.source_message_id JOIN agent_runs a ON a.id=m.run_id WHERE a.delegation_id IS NOT NULL AND m.role='assistant' AND ref.batch_id IS NULL`,
+      )
+      expect(reportCount?.total).toBe(total)
+      const resumes = harness.runs.filter((r) => r.roleId === LEAD_ROLE_ID).slice(1)
+      for (const [idx, run] of resumes.entries()) {
+        const envelope = run.promptEnvelope
+        const results = envelope.delegationResolutions!
+        expect(results).toHaveLength(Math.min(16, total - idx * 16))
+        const serialized = serializeAgentPromptEnvelope(envelope)
+        expect(serialized).not.toMatch(
+          /remainingQuota|readOnlyLimit|writeLimit|"delegationResolution":/,
+        )
+        expect(serialized).toContain('address remaining work')
+        expect(serialized).toContain('By default, use delegate_role for substantive work')
+        expect(
+          serializeAgentPromptEnvelope(envelope, undefined, { omitCompactRoster: true }),
+        ).not.toContain('delegate_role')
+        expect(serialized).toContain('Respect user instructions, skips and declines')
+        expect(serialized).not.toContain(tail)
+        expect(
+          envelope.handoffContext?.filter((entry) => entry.speaker === 'codex') ?? [],
+        ).toHaveLength(0)
+        for (const item of results) expect(serialized.split(item.delegationId)).toHaveLength(2)
+        const ledger = results[0]!.microLedger ?? ''
+        expect(Buffer.byteLength(ledger)).toBeLessThanOrEqual(2048)
+        expect(ledger.length === 0).toBe(idx === 0)
+        expect(ledger).toContain(idx === 0 ? '' : '#' + idx * 16 + ' ')
+        expect(ledger).not.toContain('#' + (idx * 16 + 1) + ' ')
+      }
+      harness.handler = () => ({ answer: 'Follow-up complete.' })
+      await f.flow.send(f.makeSendInput('Continue from the last summary'))
+      await f.waitForIdle()
+      const follow = harness.runs.at(-1)!
+      expect(follow.roleId).toBe(LEAD_ROLE_ID)
+      expect(
+        follow.promptEnvelope.handoffContext?.filter((entry) => entry.speaker === 'codex') ?? [],
+      ).toHaveLength(0)
+      expect(serializeAgentPromptEnvelope(follow.promptEnvelope)).not.toContain(tail)
+      expect(f.db.conversationRepository.sourceDocumentAuthorized(follow.runId, priorReport!)).toBe(
+        false,
+      )
+    },
+    60000,
+  )
+
   it('converges fan-out batches when one sibling declines and resumes Lead through the single barrier funnel', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
@@ -1034,9 +1661,6 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ],
     })
 
-    // Turn 1 (16) + Turn 2 (4) burn all 20 automatic read-only quota slots in parallel on Claude;
-    // Turn 3 fans out 2 more read-only Claude roles so both enter awaiting_approval (limit_read_only).
-    // Approving one and declining the other must converge cleanly through advanceFanoutBatchAfterSettlement.
     const roleCycle = ['advisor', 'perf', 'triage', 'docs'] as const
     let leadTurns = 0
     harness.handler = (input) => {
@@ -1071,6 +1695,15 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         }
         return { answer: 'Converged after declined sibling.' }
       }
+      if (
+        leadTurns === 3 &&
+        input.promptEnvelope.message.content.includes('Goal: Follow-up') &&
+        !input.promptEnvelope.message.content.includes('Resolved clarification')
+      )
+        return {
+          answer:
+            '<pact_needs_lead>{"question":"Which period?","needsUserDecision":true}</pact_needs_lead>',
+        }
       return { answer: `${input.roleSlug} done` }
     }
 
@@ -1103,7 +1736,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const approveRes = await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: awaitingTriageId!,
-      decision: 'allow_once',
+      decision: 'answer_clarification',
+      answer: 'First quarter',
     })
     expect(approveRes.ok).toBe(true)
     const declineRes = await f.flow.respondRoleDelegation({
@@ -1601,7 +2235,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     ).toBe('declined')
   }, 20_000)
 
-  it('reclassifies limit_read_only siblings atomically on disable_limit_and_allow and uses indexed SQLite query plans on 10x historical fixtures', async () => {
+  it('continues read-only batches past twenty without overriding edit limits and uses indexed SQLite query plans on historical fixtures', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -1642,32 +2276,17 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
             ],
           }
         }
-        return { answer: 'All 23 delegations completed after disable_limit_and_allow.' }
+        return { answer: 'All 23 delegations completed.' }
       }
       return { answer: `${input.roleSlug} ok` }
     }
 
     expect((await f.flow.send(f.makeSendInput('Test batch limit reclassification'))).ok).toBe(true)
 
-    let firstLimitId: string | undefined
-    await vi.waitFor(
-      () => {
-        const rows = f.db.conversationRepository
-          .listDelegationsForSession(f.sessionId)
-          .filter((d) => d.status === 'awaiting_approval' && d.approvalKind === 'limit_read_only')
-        expect(rows.length).toBeGreaterThanOrEqual(2)
-        firstLimitId = rows[0]?.id
-      },
-      { timeout: 10_000 },
+    await vi.waitFor(() => expect(leadTurns).toBe(4), { timeout: 10000 })
+    expect(f.db.sessionRepository.readDelegationPolicy(f.sessionId).delegationLimitDisabled).toBe(
+      false,
     )
-
-    // Single disable_limit_and_allow atomically reclassifies remaining awaiting limit_read_only siblings!
-    const overrideRes = await f.flow.respondRoleDelegation({
-      sessionId: f.sessionId,
-      delegationId: firstLimitId!,
-      decision: 'disable_limit_and_allow',
-    })
-    expect(overrideRes.ok).toBe(true)
     await f.waitForIdle()
     expect(leadTurns).toBe(4)
     const allCompleted = f.db.conversationRepository
@@ -1686,6 +2305,11 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     )
     expect(batchPlan.some((line) => /SEARCH role_delegations USING INDEX/u.test(line))).toBe(true)
 
+    const ledgerPlan = planDetails(
+      sql`SELECT goal,result_summary FROM role_delegations WHERE session_id = ${f.sessionId} AND root_user_message_id = ${allCompleted[0]!.rootUserMessageId} AND turn_sequence_ordinal < 21 ORDER BY turn_sequence_ordinal DESC LIMIT 16`,
+    )
+    expect(ledgerPlan.join(' ')).toContain('role_delegations_session_root_ordinal_idx')
+    expect(ledgerPlan.join(' ')).not.toContain('TEMP B-TREE')
     const quotaPlan = planDetails(
       sql`SELECT count(*) FROM role_delegations WHERE session_id = ${f.sessionId} AND root_user_message_id = 'msg-x' AND capability = 'read_only' AND status = 'completed'`,
     )
@@ -1698,11 +2322,17 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       true,
     )
 
-    const refillPlan = planDetails(
-      sql`SELECT id, created_at FROM role_delegations WHERE (status IN ('queued_on_turn', 'approved', 'running') OR (status IN ('completed', 'declined', 'failed') AND resume_claimed_at IS NULL)) ORDER BY created_at ASC, id ASC LIMIT 128`,
-    )
-    expect(refillPlan.length).toBeGreaterThan(0)
-    expect(refillPlan.some((line) => /USE TEMP B-TREE|USING INDEX/u.test(line))).toBe(true)
+    for (const cursor of [
+      sql``,
+      sql`AND (d.created_at, d.id) > (${allCompleted[0]!.createdAt}, ${allCompleted[0]!.id})`,
+    ]) {
+      const refillPlan =
+        planDetails(sql`SELECT d.id, d.created_at, d.status FROM role_delegations d JOIN sessions s ON s.id=d.session_id
+        WHERE s.status <> 'archived' AND s.archived_at IS NULL AND (d.status IN ('queued_on_turn','approved','running') OR (d.status IN ('completed','declined','failed') AND d.resume_claimed_at IS NULL))
+        ${cursor} ORDER BY d.created_at,d.id LIMIT 129`)
+      expect(refillPlan.join(' ')).toContain('role_delegations_executable_idx')
+      expect(refillPlan.join(' ')).not.toContain('TEMP B-TREE')
+    }
   }, 20_000)
 
   it('closes Astra R1 runtime invariants: fair cross-session refill (B6), archive-Undo zero-restart on queued delegations (B3), auto-pause cancelling parked pending_user (B5), and Codex staged 256 KiB byte cap + legacy prompt gating (B9/B-Adv1)', async () => {
@@ -1971,7 +2601,6 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           targetRoleSlug: 'advisor',
           capability: 'read_only',
           idempotentReplay: false,
-          remainingQuota: { readOnly: 19, write: 1 },
         }),
       },
     )
@@ -2501,4 +3130,28 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     )
     expect(completedDiagnostics).toHaveLength(1)
   }, 20_000)
+
+  it('coalesces DB-stopped batches and runtime-aborted fanoutBatchId when deciding resyncMessages on settings save', async () => {
+    const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const spy = vi.spyOn(f.db.conversationRepository, 'metadataPatch')
+    const abortSpy = vi
+      .spyOn(RoleDelegationCoordinator.prototype, 'abortInvalidatedWork')
+      .mockReturnValueOnce('batch-running')
+      .mockReturnValueOnce('batch-same')
+
+    await f.flow.reconcileSessionSettingsChanged(f.sessionId, ['batch-queued'])
+    expect(spy).toHaveBeenLastCalledWith(f.sessionId, {
+      fanoutBatchId: 'batch-queued',
+      resyncMessages: true,
+    })
+
+    await f.flow.reconcileSessionSettingsChanged(f.sessionId, ['batch-same'])
+    expect(spy).toHaveBeenLastCalledWith(f.sessionId, {
+      fanoutBatchId: 'batch-same',
+      resyncMessages: false,
+    })
+
+    abortSpy.mockRestore()
+    spy.mockRestore()
+  })
 })

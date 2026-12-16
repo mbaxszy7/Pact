@@ -77,6 +77,53 @@ function makeDelegation(
 }
 
 describe('Phase 2 Parallel Fan-Out UI', () => {
+  it('keeps remote and compact role changes distinct from explicit and unknown stops', () => {
+    const entries: ParallelFanoutEntry[] = Array.from({ length: 16 }, (_, index) => {
+      const id = String(index)
+      if (index < 6) return { run: makeRun({ id, status: 'running' }) }
+      if (index === 6)
+        return {
+          member: {
+            delegationId: id,
+            ordinal: 7,
+            roleSlug: 'advisor',
+            agentId: 'claude',
+            status: 'cancelled',
+            terminationReason: 'role_definition_changed',
+            canSkip: false,
+          },
+        }
+      return {
+        delegation: makeDelegation({
+          id,
+          status: 'cancelled',
+          declineReason: index === 7 ? 'unknown_reason' : 'role_definition_changed',
+        }),
+      }
+    })
+    const view = render(<ParallelFanoutCard batchId="batch" entries={entries} />)
+    expect(view.container.textContent).toContain('6 running · 10 cancelled')
+    expect(view.getAllByText('Role settings changed')).toHaveLength(9)
+    expect(view.getByText('Task cancelled')).toBeTruthy()
+    expect(view.queryByText('Stopped individually')).toBeNull()
+    view.rerender(
+      <ParallelFanoutCard
+        batchId="batch"
+        entries={[
+          entries[0]!,
+          ...['user_stopped_specialist', 'user_stopped_session', 'user_stopped'].map(
+            (declineReason) => ({
+              delegation: makeDelegation({ id: declineReason, status: 'cancelled', declineReason }),
+            }),
+          ),
+        ]}
+      />,
+    )
+    expect(view.getAllByText('Stopped individually')).toHaveLength(1)
+    expect(view.getByText('Session stopped by the user')).toBeTruthy()
+    expect(view.container.textContent).toContain('1 running · 3 stopped')
+  })
+
   it('renders ParallelFanoutCard with independent per-row Stop only on active rows, row inspection, and Silent Lead Q&A', () => {
     const onSelect = vi.fn<(runId: string) => void>()
     const onStop = vi.fn<(runId: string) => void>()
@@ -150,7 +197,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
           delegationId: string,
           decision: RoleDelegationDecision,
           expectedApprovalKind?: RoleDelegationApprovalKind,
-          answer?: string,
+          answer?: string | { optionIndex: number },
         ) => Promise<boolean>
       >()
       .mockResolvedValue(true)
@@ -166,22 +213,31 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       },
     })
 
-    const { getByText, getByPlaceholderText } = render(
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: delegation.sessionId,
+          delegationId: delegation.id,
+          clarification: delegation.clarification,
+        },
+      }),
+    })
+    const { findByText, getByPlaceholderText } = render(
       <LocaleProvider>
         <DelegationClarificationDock delegation={delegation} onRespond={onRespond} />
       </LocaleProvider>,
     )
 
+    const choice = await findByText('Revoke family now')
     await act(async () => {
-      fireEvent.click(getByText('Revoke family now'))
+      fireEvent.click(choice)
       await Promise.resolve()
     })
-    expect(onRespond).toHaveBeenCalledWith(
-      'del-sec',
-      'answer_clarification',
-      undefined,
-      'Revoke family now',
-    )
+    expect(onRespond).toHaveBeenCalledWith('del-sec', 'answer_clarification', undefined, {
+      optionIndex: 0,
+    })
 
     onRespond.mockClear()
     const input = getByPlaceholderText('Or enter another decision…')
@@ -196,6 +252,72 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       undefined,
       'Allow 1s read-only grace',
     )
+
+    // Only options with explicit `recommended: true` show the Recommended badge (never fabricate on index 0)
+    cleanup()
+    const secondOnlyDelegation = makeDelegation({
+      id: 'del-sec-2',
+      clarification: {
+        status: 'pending_user',
+        question: 'Which cutoff date should be used?',
+        options: [
+          { label: 'Quarter end Sept 30' },
+          { label: 'Monthly snapshot Nov 30', recommended: true },
+          { label: 'Dual appendix' },
+        ],
+      },
+    })
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: secondOnlyDelegation.sessionId,
+          delegationId: secondOnlyDelegation.id,
+          clarification: secondOnlyDelegation.clarification,
+        },
+      }),
+    })
+    const secondView = render(
+      <LocaleProvider>
+        <DelegationClarificationDock delegation={secondOnlyDelegation} onRespond={onRespond} />
+      </LocaleProvider>,
+    )
+    await secondView.findByText('Monthly snapshot Nov 30')
+    expect(secondView.getAllByText('Recommended')).toHaveLength(1)
+    const optionButtons = secondView.container.querySelectorAll(
+      '[data-pact-clarification-dock="del-sec-2"] > div button',
+    )
+    expect(optionButtons[0]?.textContent).not.toContain('Recommended')
+    expect(optionButtons[1]?.textContent).toContain('Recommended')
+
+    cleanup()
+    const noneRecommendedDelegation = makeDelegation({
+      id: 'del-sec-none',
+      clarification: {
+        status: 'pending_user',
+        question: 'Pick a branch target:',
+        options: [{ label: 'main' }, { label: 'dev' }],
+      },
+    })
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: noneRecommendedDelegation.sessionId,
+          delegationId: noneRecommendedDelegation.id,
+          clarification: noneRecommendedDelegation.clarification,
+        },
+      }),
+    })
+    const noneView = render(
+      <LocaleProvider>
+        <DelegationClarificationDock delegation={noneRecommendedDelegation} onRespond={onRespond} />
+      </LocaleProvider>,
+    )
+    await noneView.findByText('main')
+    expect(noneView.queryByText('Recommended')).toBeNull()
   })
 
   it('preserves useScopedCleanBriefState when appending a second read-only @role and resets on unrelated role switch or session change', () => {
@@ -559,7 +681,9 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       </LocaleProvider>,
     )
 
-    expect(container.textContent).toContain('Parallel checks running (3/12 done)')
+    expect(container.textContent).toContain('Parallel checks')
+    expect(container.textContent).toContain('2/12')
+    expect(container.textContent).toContain('· 6 running · 3 queued · 2 done · 1 skipped')
     expect(container.textContent).toContain('6 running · 3 queued')
     expect(container.querySelectorAll('[data-pact-fanout-stop]')).toHaveLength(6)
     expect(container.querySelectorAll('[data-pact-fanout-skip]')).toHaveLength(3)
@@ -588,7 +712,11 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     const failedCard = failedView.container.querySelector('[data-pact-fanout-card="batch-fail"]')!
     expect(failedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_failed')
-    expect(failedCard.textContent).toContain('Parallel checks failed (2 specialists)')
+    expect(failedCard.textContent).toContain('Parallel checks')
+    expect(failedCard.textContent).toContain('0/2')
+    expect(failedCard.textContent).toContain('@aide')
+    expect(failedCard.textContent).toContain('· 2 failed')
+    expect(failedCard.querySelector('[title="@aide"]')).not.toBeNull()
     expect(failedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
       'true',
     )
@@ -605,7 +733,9 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     const mixedCard = mixedView.container.querySelector('[data-pact-fanout-card="batch-mixed"]')!
     expect(mixedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_attention')
-    expect(mixedCard.textContent).toContain('Parallel checks finished (1 done · 1 failed)')
+    expect(mixedCard.textContent).toContain('1/2')
+    expect(mixedCard.textContent).toContain('@aide')
+    expect(mixedCard.textContent).toContain('· 1 done · 1 failed')
     expect(mixedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
       'true',
     )
@@ -641,8 +771,11 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     const stoppedCard = stoppedView.container.querySelector(
       '[data-pact-fanout-card="batch-stopped"]',
     )!
-    expect(stoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_stopped')
-    expect(stoppedCard.textContent).toContain('Parallel checks stopped (2 specialists)')
+    expect(stoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
+    expect(stoppedCard.textContent).toContain('0/2')
+    expect(stoppedCard.textContent).toContain('@aide')
+    expect(stoppedCard.textContent).toContain('· 2 incomplete')
+    expect(stoppedCard.querySelector('[title="1 stopped · 1 skipped"]')).not.toBeNull()
     expect(stoppedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
       'false',
     )
@@ -658,7 +791,10 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     const doneCard = doneView.container.querySelector('[data-pact-fanout-card="batch-done"]')!
     expect(doneCard.getAttribute('data-pact-fanout-outcome')).toBe('all_done')
-    expect(doneCard.textContent).toContain('Parallel checks complete (1 specialists)')
+    expect(doneCard.textContent).toContain('1/1')
+    expect(doneCard.textContent).toContain('@aide')
+    expect(doneCard.textContent).toContain('· Done')
+    expect(doneCard.querySelector('[title="@aide"]')).not.toBeNull()
     expect(doneCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
       'false',
     )
@@ -705,7 +841,8 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       '[data-pact-fanout-card="batch-mixed-stopped"]',
     )!
     expect(mixedStoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
-    expect(mixedStoppedCard.textContent).toContain('Parallel checks finished (1 done · 1 stopped)')
+    expect(mixedStoppedCard.textContent).toContain('1/2')
+    expect(mixedStoppedCard.textContent).toContain('· 1 done · 1 cancelled')
     cleanup()
 
     const requeuedWithHistoricalRun: ParallelFanoutEntry[] = [

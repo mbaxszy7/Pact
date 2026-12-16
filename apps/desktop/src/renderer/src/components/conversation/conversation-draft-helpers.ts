@@ -553,7 +553,7 @@ export interface ConversationFlow {
     delegationId: string,
     decision: RoleDelegationDecision,
     expectedApprovalKind?: RoleDelegationApprovalKind,
-    answer?: string,
+    answer?: string | { optionIndex: number },
   ): Promise<boolean>
   revokeDelegationPolicy?(input: Omit<RevokeDelegationPolicyInput, 'sessionId'>): Promise<boolean>
   nativeInputDrafts: Record<string, NativeInputDraft>

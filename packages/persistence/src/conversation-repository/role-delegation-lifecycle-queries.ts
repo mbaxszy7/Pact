@@ -2,7 +2,9 @@ import { and, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
+  delegationPermissionMode,
   defaultDelegationContextMode,
+  type SessionRole,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
@@ -31,15 +33,18 @@ import {
   collaborationInputs,
   nativeAgentContexts,
   roleDelegations,
-  sessionRoles,
   sessions,
   sessionSettingsRevisions,
   workflowTurns,
 } from '../schema/index.js'
-import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
+import {
+  buildResetRoleNativeContextValues,
+  resolveDelegationRoleTx,
+} from '../session-repository/session-role-queries.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { cancelSupersededClarificationTx } from './fanout-delegation-queries.js'
 import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import {
@@ -107,6 +112,64 @@ export function markDelegationAwaitingApproval(
   }
 }
 
+function checkDelegationParent(
+  host: ConversationRepositoryHost,
+  transaction: ConversationRepositoryHost['database'],
+  delegation: typeof roleDelegations.$inferSelect,
+) {
+  const parentRun = transaction
+    .select({
+      id: agentRuns.id,
+      sessionId: agentRuns.sessionId,
+      status: agentRuns.status,
+      userMessageId: agentRuns.userMessageId,
+      agentId: agentRuns.agentId,
+      bindingGeneration: agentRuns.bindingGeneration,
+      controlDisposition: agentRuns.controlDisposition,
+      roleId: agentRuns.roleId,
+      delegationId: agentRuns.delegationId,
+      collaborationStage: agentRuns.collaborationStage,
+      turnWriteAccess: agentRuns.turnWriteAccess,
+      permissionMode: agentRuns.permissionMode,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+    })
+    .from(agentRuns)
+    .where(eq(agentRuns.id, delegation.parentRunId))
+    .get()
+
+  // Defence-in-depth (M4 + delayed refill): evaluate full parent-turn supersession (including
+  // Lead CLI switches, binding-generation changes, newer foreign runs, and pending user turns
+  // for background wakes) BEFORE capacity/unknown-effects conflicts so stale delegations
+  // deterministically settle as `turn_superseded` with zero quota consumed.
+  const isWakeDelegation = delegation.nativeCallId.startsWith('claude:wake:')
+  if (
+    !parentRun ||
+    parentRun.status !== 'completed' ||
+    isLeadRunSupersededTx(host, transaction, parentRun, {
+      checkPendingQueue: isWakeDelegation,
+    })
+  ) {
+    const currentTask = collaboration(host, delegation.sessionId)
+    const cleared = supersedeUnstartedDelegationsForParentRun(
+      host,
+      delegation.parentRunId,
+      currentTask,
+      'turn_superseded',
+    )
+    if (cleared && currentTask) {
+      currentTask.revision += 1
+      saveCollaboration(host, currentTask)
+    }
+    const cancelled = transaction
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, delegation.id))
+      .get()
+    return { cancelled: cancelled ?? delegation }
+  }
+  return { parentRun }
+}
+
 export type DelegationDecisionOutcome = {
   readonly action:
     | 'approved'
@@ -117,6 +180,41 @@ export type DelegationDecisionOutcome = {
     | 'reclassified'
   readonly delegation: StoredRoleDelegationRecord
   readonly patch: ConversationPatch
+}
+
+// The same consent can become stale before the click or while the approved
+// delegation is waiting for a slot. Journal both so a legacy replay without
+// expectedApprovalKind cannot approve the replacement prompt.
+function reclassifyApprovalTx(
+  transaction: ConversationRepositoryHost['database'],
+  row: typeof roleDelegations.$inferSelect,
+  required: RoleDelegationApprovalKind | undefined,
+  now: string,
+) {
+  if (required === row.approvalKind || (required !== 'write_non_git' && required !== 'limit_write'))
+    return undefined
+  const updated = transaction
+    .update(roleDelegations)
+    .set({ status: 'awaiting_approval', approvalKind: required, updatedAt: now })
+    .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, row.status)))
+    .returning()
+    .get()
+  if (!updated)
+    throw new RunOperationConflictError(
+      'The delegation changed before its approval could be updated.',
+    )
+  appendAgentEvent(transaction, {
+    sessionId: row.sessionId,
+    runId: row.parentRunId,
+    eventType: 'delegation.prompt_reclassified',
+    payload: JSON.stringify({
+      delegationId: row.id,
+      previousApprovalKind: row.approvalKind,
+      nextApprovalKind: required,
+    }),
+    createdAt: now,
+  })
+  return updated
 }
 
 /**
@@ -235,6 +333,19 @@ export function recordDelegationDecision(
       if (!declined) {
         throw new RunOperationConflictError('This delegation prompt already settled.')
       }
+      const lead = transaction
+        .select({
+          agentId: nativeAgentContexts.agentId,
+          bindingGeneration: nativeAgentContexts.bindingGeneration,
+        })
+        .from(nativeAgentContexts)
+        .where(
+          and(
+            eq(nativeAgentContexts.sessionId, row.sessionId),
+            eq(nativeAgentContexts.roleId, LEAD_ROLE_ID),
+          ),
+        )
+        .get()
       appendAgentEvent(transaction, {
         sessionId: row.sessionId,
         runId: row.parentRunId,
@@ -243,30 +354,19 @@ export function recordDelegationDecision(
           delegationId: row.id,
           targetRoleSlug: row.targetRoleSlug,
           reason: 'user_declined',
+          lead,
         }),
         createdAt: now,
       })
       return { action: 'declined' as const, row: declined }
     }
 
-    // Verify target role matches the exact frozen (roleId, definitionRevision, agentId, capability) tuple.
-    const activeRole = transaction
-      .select()
-      .from(sessionRoles)
-      .where(
-        and(
-          eq(sessionRoles.sessionId, row.sessionId),
-          eq(sessionRoles.id, row.targetRoleId),
-          isNull(sessionRoles.retiredAt),
-        ),
-      )
-      .get()
-    if (
-      !activeRole ||
-      activeRole.definitionRevision !== row.targetRoleRevision ||
-      activeRole.agentId !== row.targetAgentId ||
-      activeRole.capability !== row.capability
-    ) {
+    // Check ownership before the first durable policy side effect, even
+    // when no physical slot is available for the approved work.
+    const { cancelled } = checkDelegationParent(host, transaction, row)
+    if (cancelled) return { action: 'stale_cancelled' as const, row: cancelled }
+    const activeRole = resolveDelegationRoleTx(transaction, row)
+    if (!activeRole) {
       return {
         action: 'stale_cancelled' as const,
         row: cancelStaleRoleDelegationTx(host, transaction, row, 'awaiting_approval', now),
@@ -276,9 +376,7 @@ export function recordDelegationDecision(
     const sessionRow = transaction
       .select({
         id: sessions.id,
-        autoApproveReadOnlyDelegations: sessions.autoApproveReadOnlyDelegations,
         autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
-        delegationLimitDisabled: sessions.delegationLimitDisabled,
       })
       .from(sessions)
       .where(eq(sessions.id, row.sessionId))
@@ -289,46 +387,12 @@ export function recordDelegationDecision(
 
     // Re-evaluate live Git and quota conditions so stale approval prompts cannot grant invalid
     // session policies or launch non-Git writes under an outdated Git-with-Undo prompt (I12).
-    const liveApprovalKind = evaluateRequiredApprovalKindTx(
-      transaction,
-      sessionRow,
-      activeRole,
-      row,
-      input.isGitRepo,
-    )
-    const downgradedToNonGit =
-      row.capability === 'write' &&
-      liveApprovalKind === 'write_non_git' &&
-      row.approvalKind !== 'write_non_git'
-    const escalatedToLimit =
-      (liveApprovalKind === 'limit_read_only' || liveApprovalKind === 'limit_write') &&
-      row.approvalKind !== liveApprovalKind
-    if (downgradedToNonGit || escalatedToLimit) {
-      const updatedPrompt = transaction
-        .update(roleDelegations)
-        .set({
-          approvalKind: liveApprovalKind,
-          updatedAt: now,
-        })
-        .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, 'awaiting_approval')))
-        .returning()
-        .get()
-      appendAgentEvent(transaction, {
-        sessionId: row.sessionId,
-        runId: row.parentRunId,
-        eventType: 'delegation.prompt_reclassified',
-        payload: JSON.stringify({
-          delegationId: row.id,
-          previousApprovalKind: row.approvalKind,
-          nextApprovalKind: liveApprovalKind,
-        }),
-        createdAt: now,
-      })
-      return { action: 'reclassified' as const, row: updatedPrompt ?? row }
-    }
+    const liveApprovalKind = evaluateRequiredApprovalKindTx(transaction, row, input.isGitRepo)
+    const updatedPrompt = reclassifyApprovalTx(transaction, row, liveApprovalKind, now)
+    if (updatedPrompt) return { action: 'reclassified' as const, row: updatedPrompt }
 
     if (input.decision === 'allow_session') {
-      if (row.approvalKind === 'limit_read_only' || row.approvalKind === 'limit_write') {
+      if (row.approvalKind === 'limit_write') {
         throw new RunOperationConflictError(
           'Use Allow once or No limit in this session to continue past the turn limit.',
         )
@@ -364,7 +428,7 @@ export function recordDelegationDecision(
           .run()
       }
     } else if (input.decision === 'disable_limit_and_allow') {
-      if (row.approvalKind !== 'limit_read_only' && row.approvalKind !== 'limit_write') {
+      if (row.capability !== 'write' || row.approvalKind !== 'limit_write') {
         throw new RunOperationConflictError(
           'Session limit override is only available when a delegation limit has been reached.',
         )
@@ -393,13 +457,7 @@ export function recordDelegationDecision(
     if (!approvedRow) {
       throw new RunOperationConflictError('This delegation prompt already settled.')
     }
-    const reclassifiableApprovalKinds: RoleDelegationApprovalKind[] =
-      input.decision === 'disable_limit_and_allow' && row.capability === 'read_only'
-        ? ['limit_read_only', 'read_only_ask']
-        : input.decision === 'allow_session' && row.capability === 'read_only'
-          ? ['read_only_ask']
-          : []
-    if (reclassifiableApprovalKinds.length > 0) {
+    if (input.decision === 'allow_session' && row.capability === 'read_only') {
       transaction
         .update(roleDelegations)
         .set({
@@ -418,13 +476,13 @@ export function recordDelegationDecision(
             eq(roleDelegations.status, 'awaiting_approval'),
             eq(roleDelegations.capability, 'read_only'),
             eq(roleDelegations.turnWriteAccess, 'read_only'),
-            inArray(roleDelegations.approvalKind, reclassifiableApprovalKinds),
+            eq(roleDelegations.approvalKind, 'read_only_ask'),
             isNull(roleDelegations.specialistRunId),
             isNull(roleDelegations.clarificationJson),
             isNull(roleDelegations.resumeClaimedAt),
             isNull(roleDelegations.resumeLeadRunId),
             sql`NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = ${roleDelegations.sessionId} AND r.delegation_id = ${roleDelegations.id} AND r.role_id <> ${LEAD_ROLE_ID})`,
-            sql`EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${roleDelegations.sessionId} AND sr.id = ${roleDelegations.targetRoleId} AND sr.retired_at IS NULL AND sr.definition_revision = ${roleDelegations.targetRoleRevision} AND sr.agent_id = ${roleDelegations.targetAgentId} AND sr.capability = ${roleDelegations.capability})`,
+            sql`EXISTS (SELECT 1 FROM session_roles sr WHERE sr.session_id = ${roleDelegations.sessionId} AND sr.id = ${roleDelegations.targetRoleId} AND sr.retired_at IS NULL AND (sr.definition_revision = ${roleDelegations.targetRoleRevision} OR (sr.definition_revision > ${roleDelegations.targetRoleRevision} AND EXISTS (SELECT 1 FROM delegation_role_snapshots snap WHERE snap.session_id=sr.session_id AND snap.role_id=sr.id AND snap.revision=${roleDelegations.targetRoleRevision}))) AND sr.agent_id = ${roleDelegations.targetAgentId} AND sr.capability = ${roleDelegations.capability})`,
           ),
         )
         .run()
@@ -628,6 +686,7 @@ export type BeginDelegatedSpecialistRunResult =
   | {
       readonly ok: true
       readonly run: AgentRun
+      readonly executionRole: SessionRole
       readonly delegation: StoredRoleDelegationRecord
       readonly patch?: ConversationPatch | undefined
     }
@@ -683,60 +742,9 @@ export function beginDelegatedSpecialistRun(
       )
     }
 
-    const parentRun = transaction
-      .select({
-        id: agentRuns.id,
-        sessionId: agentRuns.sessionId,
-        status: agentRuns.status,
-        userMessageId: agentRuns.userMessageId,
-        agentId: agentRuns.agentId,
-        bindingGeneration: agentRuns.bindingGeneration,
-        controlDisposition: agentRuns.controlDisposition,
-        roleId: agentRuns.roleId,
-        delegationId: agentRuns.delegationId,
-        collaborationStage: agentRuns.collaborationStage,
-        turnWriteAccess: agentRuns.turnWriteAccess,
-        nativeEffectsState: agentRuns.nativeEffectsState,
-      })
-      .from(agentRuns)
-      .where(eq(agentRuns.id, delegation.parentRunId))
-      .get()
-
-    // Defence-in-depth (M4 + delayed refill): evaluate full parent-turn supersession (including
-    // Lead CLI switches, binding-generation changes, newer foreign runs, and pending user turns
-    // for background wakes) BEFORE capacity/unknown-effects conflicts so stale delegations
-    // deterministically settle as `turn_superseded` with zero quota consumed.
-    const isWakeDelegation = delegation.nativeCallId.startsWith('claude:wake:')
-    if (
-      !parentRun ||
-      parentRun.status === 'failed' ||
-      parentRun.status === 'interrupted' ||
-      isLeadRunSupersededTx(host, transaction, parentRun, {
-        checkPendingQueue: isWakeDelegation,
-      })
-    ) {
-      const currentTask = collaboration(host, delegation.sessionId)
-      const cleared = supersedeUnstartedDelegationsForParentRun(
-        host,
-        delegation.parentRunId,
-        currentTask,
-        'turn_superseded',
-      )
-      if (cleared && currentTask) {
-        currentTask.revision += 1
-        saveCollaboration(host, currentTask)
-      }
-      const cancelled = transaction
-        .select()
-        .from(roleDelegations)
-        .where(eq(roleDelegations.id, delegation.id))
-        .get()
-      return {
-        kind: 'blocked' as const,
-        reason: 'plan_superseded' as const,
-        delegation: cancelled ?? delegation,
-      }
-    }
+    const { parentRun, cancelled: stale } = checkDelegationParent(host, transaction, delegation)
+    if (stale)
+      return { kind: 'blocked' as const, reason: 'plan_superseded' as const, delegation: stale }
 
     const activeRuns = transaction
       .select({
@@ -783,9 +791,6 @@ export function beginDelegatedSpecialistRun(
         status: sessions.status,
         parentSessionId: sessions.parentSessionId,
         settingsRevision: sessions.settingsRevision,
-        autoApproveReadOnlyDelegations: sessions.autoApproveReadOnlyDelegations,
-        autoApproveWriteGrantsJson: sessions.autoApproveWriteGrantsJson,
-        delegationLimitDisabled: sessions.delegationLimitDisabled,
       })
       .from(sessions)
       .where(eq(sessions.id, delegation.sessionId))
@@ -904,24 +909,8 @@ export function beginDelegatedSpecialistRun(
       }
     }
 
-    // Re-verify frozen approval tuple inside the dispatch transaction (Invariant I12).
-    const activeRole = transaction
-      .select()
-      .from(sessionRoles)
-      .where(
-        and(
-          eq(sessionRoles.sessionId, delegation.sessionId),
-          eq(sessionRoles.id, delegation.targetRoleId),
-          isNull(sessionRoles.retiredAt),
-        ),
-      )
-      .get()
-    if (
-      !activeRole ||
-      activeRole.definitionRevision !== delegation.targetRoleRevision ||
-      activeRole.agentId !== delegation.targetAgentId ||
-      activeRole.capability !== delegation.capability
-    ) {
+    const activeRole = resolveDelegationRoleTx(transaction, delegation)
+    if (!activeRole) {
       return {
         kind: 'blocked' as const,
         reason: 'role_changed' as const,
@@ -936,36 +925,16 @@ export function beginDelegatedSpecialistRun(
       const liveIsGitRepo = input.authorization.isGitRepo ?? true
       const requiredApprovalKind = evaluateRequiredApprovalKindTx(
         transaction,
-        session,
-        activeRole,
         delegation,
         liveIsGitRepo,
       )
-      const needsGitReapproval =
-        delegation.capability === 'write' &&
-        requiredApprovalKind === 'write_non_git' &&
-        delegation.approvalKind !== 'write_non_git'
-      const needsLimitReapproval =
-        (requiredApprovalKind === 'limit_write' || requiredApprovalKind === 'limit_read_only') &&
-        delegation.approvalKind !== requiredApprovalKind
-      if (needsGitReapproval || needsLimitReapproval) {
-        const nextApprovalKind = needsGitReapproval ? 'write_non_git' : requiredApprovalKind
-        const reverted = transaction
-          .update(roleDelegations)
-          .set({
-            status: 'awaiting_approval',
-            approvalKind: nextApprovalKind,
-            updatedAt: now,
-          })
-          .where(and(eq(roleDelegations.id, delegation.id), eq(roleDelegations.status, 'approved')))
-          .returning()
-          .get()
+      const reverted = reclassifyApprovalTx(transaction, delegation, requiredApprovalKind, now)
+      if (reverted)
         return {
           kind: 'blocked' as const,
           reason: 'reapproval_required' as const,
-          delegation: reverted ?? delegation,
+          delegation: reverted,
         }
-      }
     }
     if (input.authorization.mode === 'auto') {
       if (
@@ -978,8 +947,6 @@ export function beginDelegatedSpecialistRun(
       }
       const requiredApprovalKind = evaluateRequiredApprovalKindTx(
         transaction,
-        session,
-        activeRole,
         delegation,
         input.authorization.isGitRepo,
       )
@@ -1033,7 +1000,10 @@ export function beginDelegatedSpecialistRun(
       Boolean(parentWfTurn && !['implement', 'repair', 'collaborate'].includes(parentWfTurn.stage))
     const computedPermissionMode: SessionPermissionMode = isStrictFrozen
       ? 'ask'
-      : (revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId))
+      : delegationPermissionMode(
+          revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId),
+          parentRun.permissionMode,
+        )
     const effectiveContextMode: ContextMode = input.inheritWorkflowScope
       ? 'incremental_handoff'
       : (delegation.contextMode ?? defaultDelegationContextMode(activeRole.capability))
@@ -1125,7 +1095,7 @@ export function beginDelegatedSpecialistRun(
         permissionMode: computedPermissionMode,
         model: activeRole.model,
         effort: activeRole.effort,
-        speed: activeRole.speed,
+        speed: activeRole.speed ?? 'native',
         handoffSourceIds,
         handoffMessageCount: input.handoffSourceRefs?.length ?? 0,
         createdAt: now,
@@ -1179,6 +1149,7 @@ export function beginDelegatedSpecialistRun(
         delegationId: delegation.id,
         targetRoleId: activeRole.id,
         targetRoleSlug: activeRole.slug,
+        targetRoleRevision: activeRole.definitionRevision,
         capability: activeRole.capability,
       }),
       createdAt: now,
@@ -1188,7 +1159,12 @@ export function beginDelegatedSpecialistRun(
     if (!startedRun) {
       throw new RunOperationConflictError('The delegated specialist Run could not be loaded.')
     }
-    return { kind: 'started' as const, run: startedRun, delegation: updatedDelegation }
+    return {
+      kind: 'started' as const,
+      run: startedRun,
+      executionRole: activeRole,
+      delegation: updatedDelegation,
+    }
   })
 
   if (created.kind === 'blocked') {
@@ -1215,6 +1191,7 @@ export function beginDelegatedSpecialistRun(
   return {
     ok: true,
     run: created.run,
+    executionRole: created.executionRole,
     delegation: toDelegationRecord(created.delegation),
     patch,
   }
@@ -1230,6 +1207,7 @@ export function settleDelegatedSpecialistRun(
     readonly repoModifiedPathHashes?: readonly string[] | undefined
     readonly repoModifiedTotalCount?: number | undefined
     readonly expectedSpecialistRunId?: string | undefined
+    readonly unansweredLead?: true
     readonly resultSummary?: string | undefined
     readonly declineReason?: string | undefined
     readonly suppressLeadResume?: boolean | undefined
@@ -1249,6 +1227,10 @@ export function settleDelegatedSpecialistRun(
         : undefined
     const existingRow = transaction
       .select({
+        id: roleDelegations.id,
+        parentRunId: roleDelegations.parentRunId,
+        nativeCallId: roleDelegations.nativeCallId,
+        resumeClaimedAt: roleDelegations.resumeClaimedAt,
         sessionId: roleDelegations.sessionId,
         status: roleDelegations.status,
         specialistRunId: roleDelegations.specialistRunId,
@@ -1268,13 +1250,33 @@ export function settleDelegatedSpecialistRun(
       return undefined
     }
     const existingClarStatus = parseStoredClarification(existingRow.clarificationJson)?.status
+    // Only the clarification owner may finish a parked attempt without an
+    // answer. A replayed specialist callback must remain evidence-only.
+    if (
+      input.unansweredLead &&
+      (!input.expectedSpecialistRunId ||
+        input.status !== 'completed' ||
+        input.outcomeKind !== 'blocked' ||
+        existingRow.status !== 'running' ||
+        existingRow.resumeClaimedAt !== null ||
+        existingClarStatus !== 'pending_lead')
+    )
+      return undefined
+    if (input.unansweredLead && cancelSupersededClarificationTx(host, transaction, existingRow)) {
+      const row = transaction
+        .select()
+        .from(roleDelegations)
+        .where(eq(roleDelegations.id, input.delegationId))
+        .get()!
+      return { kind: 'settled' as const, row }
+    }
     const awaitingClarification =
       existingClarStatus === 'pending_lead' || existingClarStatus === 'pending_user'
     // A specialist turn that ended in `pending_lead`/`pending_user` has NOT finished the
     // delegation; replaying its completion callback must never settle `completed`/`failed` or
     // emit `delegation.completed` (only idempotently merge Layer-3 Git evidence). Explicit Stop
     // cancellation (`status === 'cancelled'`) still cancels and strips pending prompts.
-    if (awaitingClarification && input.status !== 'cancelled') {
+    if (awaitingClarification && input.status !== 'cancelled' && !input.unansweredLead) {
       if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
         const merged = mergeDelegationRepoModifiedPathsTx(
           transaction,
@@ -1317,7 +1319,7 @@ export function settleDelegatedSpecialistRun(
       .update(roleDelegations)
       .set({
         status: input.status,
-        ...(input.status === 'cancelled' && awaitingClarification
+        ...(input.unansweredLead || (input.status === 'cancelled' && awaitingClarification)
           ? { clarificationJson: null }
           : {}),
         ...(input.outcomeKind !== undefined ? { outcomeKind: input.outcomeKind } : {}),
@@ -1336,11 +1338,16 @@ export function settleDelegatedSpecialistRun(
         and(
           eq(roleDelegations.id, input.delegationId),
           inArray(roleDelegations.status, [...allowedStatuses]),
-          ...(input.status !== 'cancelled'
+          ...(input.unansweredLead
             ? [
-                sql`(${roleDelegations.clarificationJson} IS NULL OR json_extract(${roleDelegations.clarificationJson}, '$.status') NOT IN ('pending_lead', 'pending_user'))`,
+                isNull(roleDelegations.resumeClaimedAt),
+                sql`json_extract(${roleDelegations.clarificationJson}, '$.status')='pending_lead'`,
               ]
-            : []),
+            : input.status !== 'cancelled'
+              ? [
+                  sql`(${roleDelegations.clarificationJson} IS NULL OR json_extract(${roleDelegations.clarificationJson}, '$.status') NOT IN ('pending_lead', 'pending_user'))`,
+                ]
+              : []),
           ...(input.expectedSpecialistRunId
             ? [eq(roleDelegations.specialistRunId, input.expectedSpecialistRunId)]
             : []),

@@ -13,7 +13,7 @@ import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   LEAD_ROLE_ID,
-  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  LEAD_DELEGATION_MCP_INSTRUCTION,
   PACT_MCP_SERVER_NAMES,
   readParentSessionToolInputShape,
   admitCollaborationReviewInput,
@@ -45,13 +45,12 @@ import type { NativePermissionWait } from '../native-permission-wait'
 import {
   collaborationInputResultDescription,
   collaborationInputResultReceiptText,
-  collaborationInstructions,
   collaborationPlanRetentionReceiptText,
   collaborationSourceToolDescription,
-  frozenSourceInstructions,
 } from '../collaboration-prompt'
 import { readFrozenSourceTool } from '../frozen-source-reader'
 import { BoundedSourceReadQueue } from '../source-read-queue'
+import { claudeTurnInstructions } from './permissions-and-settings'
 
 interface ClaudeOpenPlanPublishState {
   chunks: Buffer[]
@@ -278,13 +277,17 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     name: serverName,
     version: '1.0.0',
     timeout: 10_000,
-    instructions: workflow
-      ? collaborationInstructions(workflow, authorization, undefined, { leadReadOnly })
-      : hasSourceReader
-        ? frozenSourceInstructions
-        : allowDelegateRole
-          ? `Coordinate the user request: proactively delegate matching subtasks to active session roles via delegate_role (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only specialists per turn, or 1 write specialist per turn); pass full multi-line context directly in brief (up to 16 KiB).`
-          : 'Complete the current user request directly.',
+    instructions:
+      claudeTurnInstructions(
+        workflow,
+        authorization,
+        hasSourceReader,
+        Boolean(leadReadOnly),
+        allowDelegateRole,
+      ) ??
+      (allowDelegateRole
+        ? LEAD_DELEGATION_MCP_INSTRUCTION
+        : 'Complete the current user request directly.'),
     tools: [
       ...(allowInputResultTool
         ? [

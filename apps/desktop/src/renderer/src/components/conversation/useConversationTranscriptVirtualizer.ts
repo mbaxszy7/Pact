@@ -26,6 +26,8 @@ import type {
 
 import {
   buildBoundedFanoutBatchProjection,
+  fanoutTerminationReason,
+  fanoutDeclineReason,
   compareConversationDisplayOrder,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
@@ -641,6 +643,7 @@ export function useConversationTranscriptVirtualizer(
           delegationId: delegation.id,
           ordinal: delegation.turnSequenceOrdinal,
           roleSlug: delegation.targetRoleSlug,
+          roleId: delegation.targetRoleId,
           agentId: delegation.targetAgentId,
           status,
           goal: delegation.goal,
@@ -649,6 +652,9 @@ export function useConversationTranscriptVirtualizer(
           ...(clarificationStatus ? { clarificationStatus } : {}),
           ...(outcomeKind ? { outcomeKind } : {}),
           ...(skipped ? { skipped: true } : {}),
+          terminationReason: isTerminal
+            ? fanoutTerminationReason(delegation.declineReason)
+            : undefined,
         })
       }
 
@@ -669,6 +675,7 @@ export function useConversationTranscriptVirtualizer(
           delegationId: run.delegationId,
           ordinal: maxOrdinal + extraIndex,
           roleSlug: latest.roleSlug ?? 'advisor',
+          roleId: latest.roleId ?? undefined,
           agentId: latest.agentId,
           status: resolveRunMappedDelegationStatus(latest),
           specialistRunId: latest.id,
@@ -733,9 +740,7 @@ export function useConversationTranscriptVirtualizer(
                 return undefined
               })()
               const nextOutcome = member.outcomeKind ?? rawDelegation.outcomeKind
-              const nextDecline = member.skipped
-                ? USER_SKIPPED_QUEUED_REASON
-                : rawDelegation.declineReason
+              const nextDecline = fanoutDeclineReason(member, rawDelegation)
               return {
                 ...rest,
                 status: member.status,

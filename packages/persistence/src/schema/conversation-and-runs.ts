@@ -701,6 +701,20 @@ export const nativeRebuildOperations = sqliteTable(
   ],
 )
 
+// Only superseded read-only definitions with a live delegation are retained.
+export const delegationRoleSnapshots = sqliteTable(
+  'delegation_role_snapshots',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    roleId: text('role_id').notNull(),
+    revision: integer('revision').notNull(),
+    roleJson: text('role_json').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.roleId, table.revision] })],
+)
+
 export const roleDelegations = sqliteTable(
   'role_delegations',
   {
@@ -744,7 +758,7 @@ export const roleDelegations = sqliteTable(
     outcomeKind: text('outcome_kind', { enum: ['done', 'partial', 'blocked'] }),
     repoModifiedPathsJson: text('repo_modified_paths_json'),
     approvalKind: text('approval_kind', {
-      enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_read_only', 'limit_write'],
+      enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_write'],
     }),
     specialistRunId: text('specialist_run_id').references(() => agentRuns.id, {
       onDelete: 'set null',
@@ -763,6 +777,17 @@ export const roleDelegations = sqliteTable(
   },
   (table) => [
     uniqueIndex('role_delegations_parent_call_unique').on(table.parentRunId, table.nativeCallId),
+    index('role_delegations_resume_ordinal_idx')
+      .on(table.resumeLeadRunId, table.turnSequenceOrdinal)
+      .where(sql`${table.resumeLeadRunId} IS NOT NULL`),
+    index('role_delegations_active_role_revision_idx')
+      .on(table.sessionId, table.targetRoleId, table.targetRoleRevision)
+      .where(sql`${table.status} IN ('queued_on_turn','approved','awaiting_approval','running')`),
+    index('role_delegations_executable_idx')
+      .on(table.createdAt, table.id)
+      .where(
+        sql`(${table.status} IN ('queued_on_turn','approved','running') OR (${table.status} IN ('completed','declined','failed') AND ${table.resumeClaimedAt} IS NULL))`,
+      ),
     index('role_delegations_session_status_created_idx').on(
       table.sessionId,
       table.status,

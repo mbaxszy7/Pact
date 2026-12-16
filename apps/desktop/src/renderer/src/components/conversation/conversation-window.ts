@@ -32,7 +32,7 @@ import {
   CONVERSATION_WORK_LOG_ITEMS,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
-  USER_SKIPPED_QUEUED_REASON,
+  fanoutDeclineReason,
 } from '@pact/contracts'
 
 export interface ActivityBodySource {
@@ -372,7 +372,7 @@ function reconcileResidentDelegationItem(
       ...rest
     } = current
     const nextOutcome = member.outcomeKind ?? current.outcomeKind
-    const nextDecline = member.skipped ? USER_SKIPPED_QUEUED_REASON : current.declineReason
+    const nextDecline = fanoutDeclineReason(member, current)
     current = {
       ...rest,
       status: member.status,

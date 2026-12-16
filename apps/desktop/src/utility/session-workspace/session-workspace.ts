@@ -733,6 +733,7 @@ export class SessionWorkspace {
 
   async saveSettings(
     input: SessionSettingsSaveInput,
+    onBatches?: (ids: readonly string[]) => void,
   ): Promise<RpcResult<SessionSettingsSaveResult>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
@@ -784,6 +785,8 @@ export class SessionWorkspace {
                 roles: input.settings.roles,
               },
               input.expectedRevision,
+              input.stopReadOnlyRoleIds,
+              onBatches,
             ),
           ),
           modelCatalogs: resolvedCatalogs,
@@ -798,13 +801,16 @@ export class SessionWorkspace {
 
   async saveSettingsAndReconcile(
     input: SessionSettingsSaveInput,
-    reconcile: (sessionId: string) => Promise<void>,
+    reconcile: (sessionId: string, batchIds?: readonly string[]) => Promise<void>,
     onResult: (result: RpcResult<SessionSettingsSaveResult>) => void,
   ): Promise<void> {
-    let result = await this.saveSettings(input)
+    let affected: readonly string[] = []
+    let result = await this.saveSettings(input, (ids) => {
+      affected = ids
+    })
     if (result.ok || result.error.code === 'UNCERTAIN') {
       try {
-        await reconcile(input.sessionId)
+        await reconcile(input.sessionId, affected)
       } catch {
         recordDiagnostic({ operation: 'utility', phase: 'failed', level: 'warn' })
         if (result.ok) {

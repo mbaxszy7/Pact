@@ -21,6 +21,7 @@ import type {
 
 import { agentPromptImageGroups } from '@pact/agent-runtime'
 import {
+  LEAD_DELEGATION_MCP_INSTRUCTION,
   nativeInputDetailsSchema,
   nativeInputValueSchema,
   nativePermissionRequestSchema,
@@ -490,6 +491,7 @@ export function buildAgyTurnSystemAppend(params: {
   readonly compactRoster?: string | undefined
 }): {
   readonly systemAppend: string
+  readonly includedRoster: string | undefined
   readonly systemPromptMeta: Record<string, unknown>
 } {
   const {
@@ -505,9 +507,16 @@ export function buildAgyTurnSystemAppend(params: {
   } = params
   const systemAppendParts: string[] = []
   const effectiveReadOnly = readOnlyStage || roleReadOnly
+  const canDelegate = mcpServer.allowedToolNames.has('delegate_role')
+  const includedRoster = canDelegate ? compactRoster?.trim() : undefined
   const delegateRoleLine =
-    effectiveReadOnly && mcpServer.allowedToolNames.has('delegate_role')
-      ? '- When delegation is helpful or file edits are needed, invoke Pact’s MCP tool delegate_role (never native subagents) targeting a matching session role.'
+    effectiveReadOnly && canDelegate
+      ? [
+          !includedRoster && !workflow ? LEAD_DELEGATION_MCP_INSTRUCTION : undefined,
+          'Never use native subagents.',
+        ]
+          .filter(Boolean)
+          .join(' ')
       : undefined
   const readOnlyBlock = readOnlyStage
     ? AGY_READ_ONLY_STAGE_INSTRUCTIONS
@@ -518,6 +527,7 @@ export function buildAgyTurnSystemAppend(params: {
     systemAppendParts.push(
       collaborationInstructions(workflow, authorization, mcpServer.sourceCapability, {
         leadReadOnly,
+        delegationAvailable: canDelegate,
       }),
     )
     if (readOnlyBlock) {
@@ -538,12 +548,7 @@ export function buildAgyTurnSystemAppend(params: {
   if (trimmedRoleInstructions) {
     systemAppendParts.push(`Role instructions:\n${trimmedRoleInstructions}`)
   }
-  const trimmedCompactRoster = mcpServer.allowedToolNames.has('delegate_role')
-    ? compactRoster?.trim()
-    : undefined
-  if (trimmedCompactRoster) {
-    systemAppendParts.push(trimmedCompactRoster)
-  }
+  if (includedRoster) systemAppendParts.push(includedRoster)
   if (mcpServer.hasTools) {
     systemAppendParts.push(mcpServer.formatToolUsageInstructions())
   }
@@ -551,7 +556,7 @@ export function buildAgyTurnSystemAppend(params: {
   const systemPromptMeta = systemAppend
     ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
     : {}
-  return { systemAppend, systemPromptMeta }
+  return { systemAppend, systemPromptMeta, includedRoster }
 }
 
 export async function prepareAgyTurnPromptBlocks(params: {
@@ -560,6 +565,7 @@ export async function prepareAgyTurnPromptBlocks(params: {
   readonly runSignal: AbortSignal
   readonly workflow: CollaborationTask | undefined
   readonly systemAppend: string
+  readonly includedRoster: string | undefined
   readonly mcpServer: AgyRunMcpServer
   readonly sourceReader: AgentCollaborationSourceReader | undefined
   readonly reservePromptMemory: (bytes: number) => void
@@ -599,11 +605,15 @@ export async function prepareAgyTurnPromptBlocks(params: {
   reservePromptMemory(
     64 * 1024 + Buffer.byteLength(systemAppend, 'utf8') * 2 + nativeImagePreparationBytes(images),
   )
-  const omitCompactRoster = Boolean(
-    mcpServer.allowedToolNames.has('delegate_role') &&
-    currentEnvelope.compactRoster?.trim() &&
-    systemAppend,
-  )
+  // Only remove a current-turn copy when this exact roster is in the trusted
+  // append. Arbitrary role instructions containing similar text are not proof.
+  const omitCompactRoster =
+    !mcpServer.allowedToolNames.has('delegate_role') ||
+    Boolean(
+      params.includedRoster &&
+      params.includedRoster === currentEnvelope.compactRoster?.trim() &&
+      systemAppend,
+    )
   const promptBlocks = await agyPromptInput(currentEnvelope, runSignal, navigate, navigateCutoff, {
     pactRunId: runId,
     ...(omitCompactRoster ? { omitCompactRoster: true } : {}),

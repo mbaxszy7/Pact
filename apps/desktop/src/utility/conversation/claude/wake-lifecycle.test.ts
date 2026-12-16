@@ -24,9 +24,11 @@ import { ClaudeAgentAdapter } from '../claude-agent-adapter'
 import { Conversation } from '../conversation'
 import {
   CLAUDE_IDLE_SESSION_TTL_MS,
+  ClaudeLiveSession,
   decideClaudeSessionTransition,
   type ClaudeSessionReuseSignature,
 } from './live-session'
+import { promptMessages } from './permissions-and-settings'
 import { CLAUDE_WAKE_LEASE_MS, ClaudeNativeWork } from './wake-lease'
 
 function makeRunInput(overrides: Partial<AgentRunInput> = {}): AgentRunInput {
@@ -240,6 +242,45 @@ describe('Claude persistent live session & slim wake lease', () => {
     vi.unstubAllEnvs()
   })
 
+  it('accepts only the matching roster echo after steering and invalidates late acknowledgements', async () => {
+    const input = makeRunInput()
+    const live = new ClaudeLiveSession(
+      {
+        key: 's:lead',
+        sessionId: input.sessionId,
+        roleId: 'lead',
+        cwd: input.cwd,
+        nativeSessionId: input.nativeSessionId!,
+        configHash: 'same',
+        model: input.model!,
+        effort: 'medium',
+        speed: 'native',
+        permissionMode: 'ask',
+        requestSessionTitle: true,
+        chromeEnabled: false,
+      },
+      () => undefined,
+    )
+    try {
+      live.markRosterSent()
+      live.acknowledgeRoster()
+      expect(live.canOmitRoster).toBe(true)
+      const boundary = { type: 'system', subtype: 'compact_boundary' } as SDKMessage
+      live.observeCompaction(boundary)
+      live.markRosterSent('first')
+      live.acknowledgeRoster('foreign')
+      expect(live.canOmitRoster).toBe(false)
+      live.observeCompaction(boundary)
+      live.acknowledgeRoster('first')
+      expect(live.canOmitRoster).toBe(false)
+      live.markRosterSent('second')
+      live.acknowledgeRoster('second')
+      expect(live.canOmitRoster).toBe(true)
+    } finally {
+      await live.close()
+    }
+  })
+
   it('decides reuse, in-session model update, or restart_and_resume purely from session signature', () => {
     const base: ClaudeSessionReuseSignature = {
       key: 's1:lead:main::0',
@@ -398,6 +439,128 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
   })
 
+  it('rebuilds once before delivery when roster retention expires during encoding', async () => {
+    const input = makeRunInput()
+    input.promptEnvelope.compactRoster = 'Available session roles: @researcher'
+    const gate = Promise.withResolvers<boolean>()
+    const dispatch = vi.fn<() => boolean>(() => true)
+    let retained = true
+    const frames = promptMessages(
+      input,
+      input.nativeSessionId!,
+      dispatch,
+      gate.promise,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        omitCompactRoster: () => {
+          const snapshot = retained
+          queueMicrotask(() => {
+            retained = false
+          })
+          return snapshot
+        },
+      },
+    )
+    const messages: SDKUserMessage[] = []
+    const read = (async () => {
+      for await (const message of frames) messages.push(message)
+    })()
+    expect(dispatch).not.toHaveBeenCalled()
+    gate.resolve(true)
+    await read
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    expect(messages).toHaveLength(1)
+    expect(JSON.stringify(messages[0]).split('@researcher')).toHaveLength(2)
+  })
+
+  it.each(['before ACK', 'after ACK'] as const)(
+    'reuses an accepted Claude roster and resends after compaction %s',
+    async (order) => {
+      const harness = createControlledLiveHarness()
+      const adapter = new ClaudeAgentAdapter('/fake/claude', {
+        query: harness.query,
+        spawn: harness.spawn as never,
+        getSessionInfo: vi.fn() as never,
+      })
+      const sessionId = randomUUID(),
+        nativeSessionId = randomUUID()
+      const run = async (compactRoster: string, compact = false) => {
+        const input = makeRunInput({
+          sessionId,
+          nativeSessionId,
+          host: {
+            workflow: {
+              validateDelegation: (req) => ({
+                ok: true,
+                targetRoleSlug: req.roleSlug,
+                capability: 'read_only',
+              }),
+              enqueueDelegation: (req) => ({
+                ok: true,
+                targetRoleSlug: req.roleSlug,
+                delegationId: randomUUID(),
+                status: 'queued_on_turn',
+                idempotentReplay: false,
+              }),
+            },
+          },
+        })
+        input.promptEnvelope.compactRoster = compactRoster
+        const index = harness.receivedPrompts.length
+        const work = (async () => {
+          for await (const ev of adapter.run(input, new AbortController().signal)) void ev
+        })()
+        await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(index + 1))
+        const root = { session_id: nativeSessionId, user_message_uuid: input.runId }
+        if (compact) {
+          if (order === 'after ACK')
+            harness.push({
+              ...root,
+              uuid: randomUUID(),
+              type: 'assistant',
+              parent_tool_use_id: null,
+              message: {
+                id: randomUUID(),
+                role: 'assistant',
+                content: [{ type: 'text', text: 'Done' }],
+              },
+            } as unknown as SDKMessage)
+          harness.push({
+            ...root,
+            uuid: randomUUID(),
+            type: 'system',
+            subtype: 'compact_boundary',
+          } as unknown as SDKMessage)
+        }
+        harness.push({
+          ...root,
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Done',
+        } as SDKMessage)
+        await work
+        return JSON.stringify(harness.receivedPrompts[index])
+      }
+      try {
+        const roster = 'Available session roles: @researcher'
+        expect(await run(roster)).not.toContain(roster)
+        expect(await run(roster, true)).not.toContain(roster)
+        expect(await run(roster)).toContain(roster)
+        expect(await run(roster)).not.toContain(roster)
+        expect(harness.spawnCount()).toBe(1)
+        await run('Available session roles: @editor')
+        expect(harness.spawnCount()).toBe(2)
+      } finally {
+        await adapter.dispose()
+      }
+    },
+  )
+
   it('updates model in-session on Turn 2 and restarts cleanly when permissionMode changes', async () => {
     const harness = createControlledLiveHarness()
     const adapter = new ClaudeAgentAdapter('/fake/claude', {
@@ -445,6 +608,10 @@ describe('Claude persistent live session & slim wake lease', () => {
       // Permission mode switch forces clean restart_and_resume.
       await runTurn({ model: 'claude-opus-5-5', permissionMode: 'full' })
       expect(harness.spawnCount()).toBe(2)
+      // A new binding must reconstruct the native system append, even with
+      // identical CLI, session, permissions, model and role configuration.
+      await runTurn({ model: 'claude-opus-5-5', permissionMode: 'full', bindingGeneration: 2 })
+      expect(harness.spawnCount()).toBe(3)
     } finally {
       await adapter.dispose()
     }

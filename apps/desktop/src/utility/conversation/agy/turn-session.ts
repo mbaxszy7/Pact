@@ -778,7 +778,7 @@ export class AgyTurnSession {
 
       const mcpDescriptor = mcpServer.hasTools ? await mcpServer.start() : undefined
 
-      const { systemAppend, systemPromptMeta } = buildAgyTurnSystemAppend({
+      const { systemAppend, systemPromptMeta, includedRoster } = buildAgyTurnSystemAppend({
         workflow,
         authorization,
         readOnlyStage: strictFrozenReadOnly,
@@ -1205,6 +1205,7 @@ export class AgyTurnSession {
         runSignal,
         workflow,
         systemAppend,
+        includedRoster,
         mcpServer,
         sourceReader: input.host?.workflow?.sourceReader,
         reservePromptMemory: (bytes) => {

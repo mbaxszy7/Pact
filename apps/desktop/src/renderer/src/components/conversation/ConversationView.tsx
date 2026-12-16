@@ -13,8 +13,6 @@ import { createPortal } from 'react-dom'
 import type {
   AnchoredComment,
   CollaborationSession,
-  RoleDelegationApprovalKind,
-  RoleDelegationDecision,
   RuntimeAgentId,
   SessionCatalogChange,
   SessionCreateWorktreeInput,
@@ -244,14 +242,7 @@ export interface ConversationViewProps {
     permissionId: string,
     decision: import('@pact/contracts').NativePermissionDecision,
   ) => Promise<boolean>
-  onRespondRoleDelegation?:
-    | ((
-        delegationId: string,
-        decision: RoleDelegationDecision,
-        expectedApprovalKind?: RoleDelegationApprovalKind,
-        answer?: string,
-      ) => Promise<boolean>)
-    | undefined
+  onRespondRoleDelegation?: ConversationFlow['respondRoleDelegation']
   onOpenWorkspaceChanges: (
     changeSetId: string,
     path: string,
@@ -656,8 +647,16 @@ export function ConversationView({
     activeRun?.agentId ??
     sessionIssues?.stoppingAgentId ??
     (!recoveryLocked ? pendingRoutedAgentId : undefined)
-  const foregroundStopping =
-    Boolean(sessionIssues?.stoppingAgentId) || (stopRequested && Boolean(respondingAgentId))
+  // An accepted edit may be waiting for a slot without an active specialist Run.
+  const queuedEdit = snapshot?.delegations?.find(
+    (item) =>
+      item.capability === 'write' &&
+      item.status === 'approved' &&
+      !item.specialistRunId &&
+      !item.fanoutBatchId,
+  )
+  const foregroundBusy = Boolean(respondingAgentId || queuedEdit)
+  const stopping = Boolean(sessionIssues?.stoppingAgentId) || (stopRequested && foregroundBusy)
   const backgroundIssues = visibleSessionIssues?.agents ?? []
   const backgroundWorking = backgroundIssues.some((issue) => issue.phase === 'background_working')
   const backgroundStopping = backgroundIssues.some((issue) => issue.phase === 'background_stopping')
@@ -665,15 +664,16 @@ export function ConversationView({
     (issue) => issue.phase === 'background_check' || issue.phase === 'background_checking',
   )
   const backgroundStopIssue = backgroundIssues.find((issue) => issue.backgroundStop)
-  const stopping = foregroundStopping
-  const responseInProgress = Boolean(respondingAgentId) || foregroundStopping
-  const showStop = foregroundStopping || (!recoveryLocked && Boolean(respondingAgentId))
+  const responseInProgress = foregroundBusy || stopping
+  const showStop = stopping || (!recoveryLocked && foregroundBusy)
   const respondingRoleLabel = activeRun
     ? resolveSessionRoleLabel(session.settings, activeRun, { t })
-    : respondingAgentId
-      ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId }, { t })
-      : undefined
-  const stopLabel = foregroundStopping
+    : queuedEdit
+      ? queuedEdit.targetRoleDisplayName
+      : respondingAgentId
+        ? resolveSessionRoleLabel(session.settings, { agentId: respondingAgentId }, { t })
+        : undefined
+  const stopLabel = stopping
     ? t('conversation.stop.stopping')
     : respondingRoleLabel
       ? t('conversation.stop.role', { role: respondingRoleLabel })

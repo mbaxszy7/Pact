@@ -9,6 +9,8 @@ import { join, resolve as resolvePath } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { NativeCheckOperation } from './native-check-operation'
+
 const nativeLaunch = vi.hoisted(() => ({
   spawn: vi.fn<typeof import('node:child_process').spawn>(),
   waitForHelpers: undefined as
@@ -89,7 +91,11 @@ import {
 } from './codex-agent-adapter.js'
 import { CODEX_MAX_FRAME_BYTES } from './codex-app-server-connection.js'
 import { codexProcessEnvironment } from './codex-process-environment.js'
-import { resetCodexFeatureProbeCacheForTests } from './codex/connection-and-settings'
+import {
+  CodexConnectionManager,
+  resetCodexFeatureProbeCacheForTests,
+} from './codex/connection-and-settings'
+import { codexConnectionCapabilities } from './codex/connection-capabilities'
 import {
   CODEX_FEATURE_PROBE_EXIT_MS,
   CODEX_FEATURE_PROBE_RETRY_DELAY_MS,
@@ -3638,6 +3644,28 @@ describe('Codex Agent lifecycle', () => {
 })
 
 describe('Codex native Steer receipts', () => {
+  it.each([
+    [-32601, 'unsupported', 'unsupported'],
+    [-32000, 'rejected', 'unknown'],
+  ] as const)(
+    'isolates steering evidence for RPC error %i without replay',
+    async (code, status, evidence) => {
+      const fixture = codexSteerFixture((request, respond) =>
+        respond({ id: Reflect.get(request, 'id'), error: { code, message: 'declined' } }),
+      )
+      try {
+        await fixture.ready()
+        expect(await fixture.steer()).toMatchObject({ status })
+        expect(fixture.adapter.diagnostics().capabilities?.steering).toBe(evidence)
+        expect(fixture.methods.filter((method) => method === 'turn/steer')).toHaveLength(1)
+        expect(fixture.phases).toEqual(['possibly_sent', 'rejected'])
+        await fixture.finish()
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+
   it('keeps an ACK accepted until the exact root Turn and clientId are incorporated once', async () => {
     const fixture = codexSteerFixture((request, respond) =>
       respond({ id: Reflect.get(request, 'id'), result: { turnId: 'turn-1' } }),
@@ -5311,6 +5339,12 @@ it.each(['cold', 'loaded'] as const)(
       })
       expect(methods).not.toContain('mcpServerStatus/list')
       expect(methods).not.toContain('config/mcpServer/reload')
+      expect(adapter.diagnostics().capabilities).toMatchObject({
+        nativeTurnIdentity: 'unknown',
+        roleDelegation: 'unknown',
+        nativeSourceRead: 'unknown',
+        steering: 'unknown',
+      })
       expect(navigation.mock.calls.length).toBeGreaterThan(0)
       expect(navigation.mock.calls.every((call) => call[1] === 'legacy')).toBe(true)
       const text = blocks.find((block) =>
@@ -5479,10 +5513,178 @@ it('keeps Codex root and Steer source arguments bound to the exact current owner
       params: { threadId: 'encoding-thread', turn: { id: 'encoding-turn', status: 'completed' } },
     })
     expect(await result).toBeUndefined()
+    expect(adapter.diagnostics().capabilities?.steering).toBe('supported')
   } finally {
     controller.abort()
     await adapter.dispose()
     await result
+  }
+})
+
+it('keeps an unanswered initialize physically owned after shutdown rejects', async () => {
+  const physical = Promise.withResolvers<'connection_closed'>()
+  const nativeCheck = new NativeCheckOperation(() => true)
+  const shutdownFailed = new Error('Shutdown unconfirmed')
+  const connection = {
+    isOpen: true,
+    requestOwned: () => ({
+      requestId: 1,
+      result: Promise.reject(new Error('Timed out')),
+      physicalCompletion: physical.promise,
+    }),
+    close: () => Promise.reject(shutdownFailed),
+  } as unknown as import('./codex-app-server-connection').CodexAppServerConnection
+  const manager = new CodexConnectionManager({
+    connection,
+    nativeCheck,
+  } as unknown as import('./codex/types').CodexAdapterRuntime)
+  const operation = nativeCheck.begin(new AbortController().signal, (signal) =>
+    manager.initializeConnection(connection, signal),
+  )
+  try {
+    await expect(operation.result).rejects.toBe(shutdownFailed)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(nativeCheck.active).toBe(true)
+  } finally {
+    physical.resolve('connection_closed')
+    await operation.physicalCompletion
+  }
+  expect(nativeCheck.active).toBe(false)
+})
+
+it.each([false, true])(
+  'shares the Codex handshake across concurrent skill readers (cancel first: %s)',
+  async (cancelFirst) => {
+    const ack = Promise.withResolvers<void>()
+    let initializes = 0,
+      lists = 0
+    const child = fakeCodexProcess((request, respond) => {
+      const method = Reflect.get(request, 'method'),
+        id = Reflect.get(request, 'id')
+      if (method === 'initialize') {
+        initializes++
+        void ack.promise.then(() => {
+          return respond({ id, result: { userAgent: 'pact/0.177.3' } })
+        })
+      } else if (method === 'skills/list') {
+        lists++
+        respond({ id, result: { data: [{ cwd: '/project', skills: [], errors: [] }] } })
+      }
+    })
+    const adapter = new CodexAgentAdapter(process.execPath, forkingFactory(child))
+    const controller = new AbortController()
+    try {
+      const first = adapter.discoverSkills('/project', controller.signal).catch(() => null)
+      await vi.waitFor(() => expect(initializes).toBe(1))
+      const second = adapter
+        .discoverSkills('/project', new AbortController().signal)
+        .catch(() => null)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (cancelFirst) controller.abort()
+      ack.resolve()
+      expect(await second).toEqual([])
+      expect(await first).toEqual(cancelFirst ? null : [])
+      expect(initializes).toBe(1)
+      expect(lists).toBe(cancelFirst ? 1 : 2)
+    } finally {
+      ack.resolve()
+      await adapter.dispose()
+    }
+  },
+)
+
+it.each([7, [], null])(
+  'rejects malformed initialize results before dispatch: %j',
+  async (result) => {
+    const calls: string[] = []
+    const child = fakeCodexProcess((request, respond) => {
+      const method = String(Reflect.get(request, 'method'))
+      calls.push(method)
+      respond({ id: Reflect.get(request, 'id'), result })
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await expect(collectRun(adapter)).rejects.toThrow('Codex initialization failed')
+      expect(calls).toEqual(['initialize'])
+      expect(adapter.diagnostics().capabilities).toBeUndefined()
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+it('retires an unsuccessful Codex handshake and reassesses the replacement process without replay', async () => {
+  const versions = [undefined, 'codex_cli_rs/0.178.0', 'pact/0.177.3']
+  let launches = 0,
+    turns = 0
+  const adapter = new CodexAgentAdapter('/fake/codex', () => {
+    const userAgent = versions[launches++]
+    return fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = Reflect.get(request, 'method')
+      if (method === 'initialize') {
+        respond(
+          userAgent
+            ? { id, result: { userAgent } }
+            : { id, error: { code: -32000, message: 'Startup unavailable' } },
+        )
+      } else if (method === 'thread/start')
+        respond({ id, result: { thread: { id: 'fresh-thread' } } })
+      else if (method === 'turn/start') {
+        turns++
+        respond({ id, result: { turn: { id: 'fresh-turn' } } })
+        notify({
+          method: 'turn/completed',
+          params: { threadId: 'fresh-thread', turn: { id: 'fresh-turn', status: 'completed' } },
+        })
+      }
+    })
+  })
+  try {
+    await expect(collectRun(adapter)).rejects.toThrow('Codex initialization failed')
+    expect(adapter.diagnostics().capabilities).toBeUndefined()
+    expect(turns).toBe(0)
+    await collectRun(adapter, { runId: randomUUID() })
+    expect(adapter.diagnostics().capabilities?.identityEvidence).toBe('unverified_version')
+    await collectRun(adapter, { runId: randomUUID(), cwd: '/different-project' })
+    expect(adapter.diagnostics().capabilities?.roleDelegation).toBe('supported')
+    expect(launches).toBe(3)
+    expect(turns).toBe(2)
+  } finally {
+    await adapter.dispose()
+  }
+  expect(adapter.diagnostics().capabilities).toBeUndefined()
+})
+
+it('keeps the speed threshold separate from verified turn identity and per-connection evidence', () => {
+  expect(codexConnectionCapabilities('pact/0.159.1').turnSpeedOverride).toBe('unsupported')
+  expect(codexConnectionCapabilities('pact/0.159.2')).toMatchObject({
+    turnSpeedOverride: 'supported',
+    roleDelegation: 'unknown',
+  })
+  expect(codexConnectionCapabilities('pact/0.177.3+build.4')).toMatchObject({
+    nativeTurnIdentity: 'unknown',
+    roleDelegation: 'unknown',
+    turnSpeedOverride: 'supported',
+    identityEvidence: 'unverified_version',
+  })
+  const future = codexConnectionCapabilities('codex_cli_rs/0.178.0')
+  expect(future).toMatchObject({
+    turnSpeedOverride: 'supported',
+    identityEvidence: 'unverified_version',
+    nativeTurnIdentity: 'unknown',
+  })
+  future.steering = 'unsupported'
+  expect(codexConnectionCapabilities('pact/0.177.3')).toMatchObject({
+    steering: 'unknown',
+    roleDelegation: 'supported',
+  })
+  for (const unknown of [undefined, 'pact/0.177.3-rc.1', 'other/0.177.3', {}]) {
+    expect(codexConnectionCapabilities(unknown)).toMatchObject({
+      identityEvidence: 'unrecognized_actor',
+      nativeTurnIdentity: 'unknown',
+      turnSpeedOverride: 'unknown',
+    })
   }
 })
 
@@ -5497,6 +5699,10 @@ it.each([
   'codex_cli_rs/0.177.3',
   'pact/0.162.1',
   'pact/0.164.0',
+  'pact/0.177.4',
+  'pact/0.178.0',
+  'pact/0.177.3+local',
+  'codex_cli_rs/0.177.3-beta.1',
   'unknown',
 ])(
   'selects the source contract from the initialized native actor without a probe: %s',
@@ -5571,6 +5777,12 @@ it.each([
       })
       expect(methods).not.toContain('mcpServerStatus/list')
       expect(methods).not.toContain('config/mcpServer/reload')
+      expect(adapter.diagnostics().capabilities).toMatchObject({
+        nativeTurnIdentity: supported ? 'supported' : 'unknown',
+        roleDelegation: supported ? 'supported' : 'unknown',
+        nativeSourceRead: supported ? 'supported' : 'unknown',
+        steering: 'unknown',
+      })
       expect(navigation.mock.calls.length).toBeGreaterThan(0)
       expect(
         navigation.mock.calls.every((call) => call[1] === (supported ? 'nativeRoot' : 'legacy')),

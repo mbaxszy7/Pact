@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, isNull, ne } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   roleWriteScopeSchema,
+  sessionRoleSchema,
   writeApprovalGrantSchema,
   type RuntimeAgentId,
   type SessionRole,
@@ -14,8 +15,10 @@ import {
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
+import { appendAgentEvent } from '../agent-event-journal.js'
 import {
   collaborationTasks,
+  delegationRoleSnapshots,
   nativeAgentContexts,
   roleDelegations,
   sessionRoles,
@@ -205,22 +208,164 @@ function sameWriteScope(
   return a.length === b.length && a.every((value, idx) => value === b[idx])
 }
 
-function roleMateriallyChanged(
+// A snapshot can supply execution settings only. Live identity and capability
+// remain mandatory, and write grants always require an exact current revision.
+export function resolveDelegationRoleTx(
+  transaction: RoleReadDb,
+  delegation: typeof roleDelegations.$inferSelect,
+): SessionRole | undefined {
+  const active = transaction
+    .select()
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, delegation.sessionId),
+        eq(sessionRoles.id, delegation.targetRoleId),
+        isNull(sessionRoles.retiredAt),
+      ),
+    )
+    .get()
+  if (
+    !active ||
+    active.agentId !== delegation.targetAgentId ||
+    active.capability !== delegation.capability
+  )
+    return undefined
+  if (active.definitionRevision === delegation.targetRoleRevision) return toSessionRole(active)
+  if (
+    active.definitionRevision < delegation.targetRoleRevision ||
+    active.capability !== 'read_only' ||
+    delegation.turnWriteAccess !== 'read_only' ||
+    delegation.rolePersistence !== 'ephemeral_cold'
+  )
+    return undefined
+  const snapshots = delegationRoleSnapshots
+  const saved = transaction
+    .select({ roleJson: snapshots.roleJson })
+    .from(snapshots)
+    .where(
+      and(
+        eq(snapshots.sessionId, delegation.sessionId),
+        eq(snapshots.roleId, active.id),
+        eq(snapshots.revision, delegation.targetRoleRevision),
+      ),
+    )
+    .get()
+  if (!saved) return undefined
+  try {
+    const role = sessionRoleSchema.parse(JSON.parse(saved.roleJson))
+    if (
+      role.id === active.id &&
+      role.definitionRevision === delegation.targetRoleRevision &&
+      !role.retiredAt &&
+      role.agentId === active.agentId &&
+      role.capability === 'read_only' &&
+      role.slug === delegation.targetRoleSlug &&
+      role.displayName === delegation.targetRoleDisplayName
+    )
+      return role
+  } catch {
+    // A damaged snapshot must never fall through to the latest instructions.
+  }
+  return undefined
+}
+
+function changedRoleFields(
   existing: SessionRoleRow,
   next: SessionSettingsSavePayload['roles'][number],
-): boolean {
-  return (
-    existing.slug !== next.slug ||
-    existing.displayName !== next.displayName ||
-    existing.specialty !== next.specialty ||
-    existing.capability !== next.capability ||
-    !sameWriteScope(parseSessionWriteScope(existing.writeScopeJson), next.writeScope) ||
-    existing.agentId !== next.agentId ||
-    existing.model !== next.model ||
-    existing.effort !== next.effort ||
-    existing.speed !== (next.speed ?? 'native') ||
-    existing.instructions !== next.instructions
-  )
+): string[] {
+  const fields: string[] = []
+  for (const key of [
+    'slug',
+    'displayName',
+    'specialty',
+    'capability',
+    'agentId',
+    'model',
+    'effort',
+    'instructions',
+  ] as const) {
+    if (existing[key] !== next[key]) fields.push(key)
+  }
+  if (existing.speed !== (next.speed ?? 'native')) fields.push('speed')
+  if (!sameWriteScope(parseSessionWriteScope(existing.writeScopeJson), next.writeScope))
+    fields.push('writeScope')
+  return fields
+}
+
+// Group by the referenced revision first to use the active-only index even on long Sessions.
+// Only names and counts leave the settings row, never instructions or paths.
+function recordRoleImpact(
+  transaction: DrizzleTransaction,
+  existing: SessionRoleRow,
+  changedFields: readonly string[],
+  nextRevision: number | null,
+  action: 'keep' | 'stop' | 'invalidate',
+  createdAt: string,
+): void {
+  const d = roleDelegations
+  const grouped = transaction
+    .select({
+      delegationRevision: d.targetRoleRevision,
+      parentRunId: d.parentRunId,
+      batchId: d.fanoutBatchId,
+      running: sql<number>`sum(${d.status} = 'running')`,
+      parked: sql<number>`sum(${d.status} = 'running' AND json_extract(${d.clarificationJson}, '$.status') IS 'pending_lead')`,
+      queued: sql<number>`sum(${d.status} = 'queued_on_turn')`,
+      awaitingApproval: sql<number>`sum(${d.status} = 'awaiting_approval')`,
+      approved: sql<number>`sum(${d.status} = 'approved')`,
+    })
+    .from(d)
+    .where(
+      and(
+        eq(d.sessionId, existing.sessionId),
+        eq(d.targetRoleId, existing.id),
+        sql`${d.status} IN ('queued_on_turn','approved','awaiting_approval','running')`,
+      ),
+    )
+    .groupBy(d.targetRoleRevision, d.parentRunId, d.fanoutBatchId)
+    .orderBy(d.targetRoleRevision, d.parentRunId, d.fanoutBatchId)
+  // A save may encounter multiple outstanding batches after recovery. Journal
+  // writes do not alter the delegation groups while this transaction is open.
+  const pageSize = 16
+  for (let offset = 0; ; offset += pageSize) {
+    const groups = grouped.limit(pageSize).offset(offset).all()
+    for (const {
+      delegationRevision,
+      parentRunId,
+      batchId,
+      running,
+      parked,
+      queued,
+      awaitingApproval,
+      approved,
+    } of groups) {
+      appendAgentEvent(transaction, {
+        sessionId: existing.sessionId,
+        runId: parentRunId,
+        eventType: 'delegation.role_changed',
+        createdAt,
+        payload: JSON.stringify({
+          roleId: existing.id,
+          delegationRevision,
+          previousRevision: existing.definitionRevision,
+          nextRevision,
+          changedFields,
+          batchId,
+          running,
+          queued,
+          awaitingApproval,
+          approved,
+          action,
+          cancelled:
+            action === 'keep'
+              ? 0
+              : queued + awaitingApproval + approved + (action === 'stop' ? running : parked),
+        }),
+      })
+    }
+    if (groups.length < pageSize) break
+  }
 }
 
 export interface SessionRoleReconciliationPlan {
@@ -314,11 +459,19 @@ export function applySessionRoleReconciliationTx(
   plan: SessionRoleReconciliationPlan,
   currentGrantsJson: string,
   updatedAt: string,
-): { nextGrantsJson: string } {
+  stopReadOnlyRoleIds: readonly string[] = [],
+): { nextGrantsJson: string; affectedBatchIds: string[] } {
+  const affectedBatchIds = new Set<string>()
+  function trackCancellation(row: { id: string; fanoutBatchId: string | null }) {
+    cancelledDelegationIds.add(row.id)
+    if (row.fanoutBatchId && affectedBatchIds.size < 2) affectedBatchIds.add(row.fanoutBatchId)
+  }
   const invalidatedRoleIds = new Set<string>()
+  const changedRoleIds = new Set<string>()
   const cancelledDelegationIds = new Set<string>()
   for (const removed of plan.removedActiveRoles) {
-    invalidatedRoleIds.add(removed.id)
+    changedRoleIds.add(removed.id)
+    recordRoleImpact(transaction, removed, ['retiredAt'], null, 'invalidate', updatedAt)
     transaction
       .update(sessionRoles)
       .set({ retiredAt: updatedAt, updatedAt })
@@ -329,6 +482,7 @@ export function applySessionRoleReconciliationTx(
       .set({
         status: 'cancelled',
         declineReason: 'role_retired',
+        clarificationJson: null,
         resumeClaimedAt: updatedAt,
         updatedAt,
       })
@@ -336,12 +490,12 @@ export function applySessionRoleReconciliationTx(
         and(
           eq(roleDelegations.sessionId, sessionId),
           eq(roleDelegations.targetRoleId, removed.id),
-          inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+          sql`(${roleDelegations.status} IN ('queued_on_turn','awaiting_approval','approved') OR (${roleDelegations.status}='running' AND json_extract(${roleDelegations.clarificationJson}, '$.status')='pending_lead'))`,
         ),
       )
-      .returning({ id: roleDelegations.id })
+      .returning({ id: roleDelegations.id, fanoutBatchId: roleDelegations.fanoutBatchId })
       .all()
-    for (const row of retiredDelegations) cancelledDelegationIds.add(row.id)
+    for (const row of retiredDelegations) trackCancellation(row)
   }
 
   // Park changing custom slugs first to avoid transient unique collisions during slug swaps.
@@ -366,8 +520,82 @@ export function applySessionRoleReconciliationTx(
         : null
     const existing = plan.activeRolesById.get(targetId)
     if (existing) {
-      if (roleMateriallyChanged(existing, role)) {
-        invalidatedRoleIds.add(targetId)
+      const changedFields = changedRoleFields(existing, role)
+      if (changedFields.length > 0) {
+        changedRoleIds.add(targetId)
+        const compatible =
+          existing.capability === 'read_only' &&
+          role.capability === 'read_only' &&
+          existing.agentId === role.agentId &&
+          !changedFields.includes('writeScope')
+        const action = compatible
+          ? stopReadOnlyRoleIds.includes(targetId)
+            ? 'stop'
+            : 'keep'
+          : 'invalidate'
+        recordRoleImpact(
+          transaction,
+          existing,
+          changedFields,
+          existing.definitionRevision + 1,
+          action,
+          updatedAt,
+        )
+        if (action === 'keep') {
+          const d = roleDelegations
+          const live = transaction
+            .select({ id: d.id })
+            .from(d)
+            .where(
+              and(
+                eq(d.sessionId, sessionId),
+                eq(d.targetRoleId, targetId),
+                eq(d.targetRoleRevision, existing.definitionRevision),
+                sql`${d.status} IN ('queued_on_turn','approved','awaiting_approval','running')`,
+                eq(d.capability, 'read_only'),
+                eq(d.turnWriteAccess, 'read_only'),
+              ),
+            )
+            .limit(1)
+            .get()
+          if (live)
+            transaction
+              .insert(delegationRoleSnapshots)
+              .values({
+                sessionId,
+                roleId: targetId,
+                revision: existing.definitionRevision,
+                roleJson: JSON.stringify(toSessionRole(existing)),
+              })
+              .run()
+        } else if (action === 'stop') {
+          const stopped = transaction
+            .update(roleDelegations)
+            .set({
+              status: 'cancelled',
+              declineReason: 'user_stopped_role',
+              clarificationJson: null,
+              resumeClaimedAt: updatedAt,
+              updatedAt,
+            })
+            .where(
+              and(
+                eq(roleDelegations.sessionId, sessionId),
+                eq(roleDelegations.targetRoleId, targetId),
+                eq(roleDelegations.capability, 'read_only'),
+                eq(roleDelegations.turnWriteAccess, 'read_only'),
+                inArray(roleDelegations.status, [
+                  'queued_on_turn',
+                  'approved',
+                  'awaiting_approval',
+                  'running',
+                ]),
+              ),
+            )
+            .returning({ id: roleDelegations.id, fanoutBatchId: roleDelegations.fanoutBatchId })
+            .all()
+          for (const row of stopped) trackCancellation(row)
+        } else invalidatedRoleIds.add(targetId)
         if (
           existing.agentId !== role.agentId ||
           (existing.capability === 'write' && role.capability === 'read_only')
@@ -438,15 +666,29 @@ export function applySessionRoleReconciliationTx(
 
   const currentGrants = parseWriteApprovalGrants(currentGrantsJson)
   const nextGrants =
-    invalidatedRoleIds.size > 0
-      ? currentGrants.filter((grant) => !invalidatedRoleIds.has(grant.roleId))
+    changedRoleIds.size > 0
+      ? currentGrants.filter((grant) => !changedRoleIds.has(grant.roleId))
       : currentGrants
+  for (const roleId of changedRoleIds) {
+    if (!invalidatedRoleIds.has(roleId) && !plan.removedActiveRoles.some((r) => r.id === roleId))
+      continue
+    transaction
+      .delete(delegationRoleSnapshots)
+      .where(
+        and(
+          eq(delegationRoleSnapshots.sessionId, sessionId),
+          eq(delegationRoleSnapshots.roleId, roleId),
+        ),
+      )
+      .run()
+  }
   if (invalidatedRoleIds.size > 0) {
     const invalidatedDelegations = transaction
       .update(roleDelegations)
       .set({
         status: 'cancelled',
         declineReason: 'role_definition_changed',
+        clarificationJson: null,
         resumeClaimedAt: updatedAt,
         updatedAt,
       })
@@ -454,12 +696,12 @@ export function applySessionRoleReconciliationTx(
         and(
           eq(roleDelegations.sessionId, sessionId),
           inArray(roleDelegations.targetRoleId, [...invalidatedRoleIds]),
-          inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
+          sql`(${roleDelegations.status} IN ('queued_on_turn','awaiting_approval','approved') OR (${roleDelegations.status}='running' AND json_extract(${roleDelegations.clarificationJson}, '$.status')='pending_lead'))`,
         ),
       )
-      .returning({ id: roleDelegations.id })
+      .returning({ id: roleDelegations.id, fanoutBatchId: roleDelegations.fanoutBatchId })
       .all()
-    for (const row of invalidatedDelegations) cancelledDelegationIds.add(row.id)
+    for (const row of invalidatedDelegations) trackCancellation(row)
   }
 
   // Reconcile active /plan task when (a) its awaitingDelegationId was just cancelled by role edit/retire
@@ -709,5 +951,5 @@ export function applySessionRoleReconciliationTx(
     refreshRoleMessageSearchDocsTx(transaction, sessionId, renamed.roleId, renamed.displayName)
   }
 
-  return { nextGrantsJson: JSON.stringify(nextGrants) }
+  return { nextGrantsJson: JSON.stringify(nextGrants), affectedBatchIds: [...affectedBatchIds] }
 }

@@ -203,8 +203,8 @@ export class Conversation {
     this.collaboration.schedulePendingRoutedContinuations()
   }
 
-  reconcileSessionSettingsChanged(sessionId: string): Promise<void> {
-    return this.core.reconcileSessionSettingsChanged(sessionId)
+  reconcileSessionSettingsChanged(sessionId: string, batches?: readonly string[]): Promise<void> {
+    return this.core.reconcileSessionSettingsChanged(sessionId, batches)
   }
 
   evictIdleAdaptersForCwd(

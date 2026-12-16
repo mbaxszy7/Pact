@@ -66,6 +66,7 @@ import {
 import { createClaudeTurnMcpServer } from './claude/turn-mcp-server.js'
 import { CodexAgentAdapter } from './codex-agent-adapter.js'
 import { applyCodexWorkflowMcpToolCall, confirmPermissionMode } from './codex/types.js'
+import { planRunInput } from './collaboration-fixture.test-support.js'
 import {
   CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
   collaborationToolAllowed,
@@ -7707,6 +7708,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       }),
     ])
     expect(compactRoster).toContain('codex · gpt-5.4')
+    expect(compactRoster).toContain('By default, use delegate_role for substantive work')
     expect(compactRoster).toContain('custom playbook')
 
     // 1. Claude: systemPrompt.append receives compactRoster, MCP instructions proactive, tool description names @advisor,
@@ -7899,8 +7901,11 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(capturedSystemAppend).toContain('codex · gpt-5.4')
       // Carbon M3 #5a: Claude user message omits duplicate compactRoster when already in systemPrompt.append.
       expect(capturedClaudeUserPrompt).not.toContain('Available session roles')
-      expect(capturedMcpInstructions).toContain('proactively delegate')
+      expect(capturedMcpInstructions).toContain(
+        'Use delegate_role only with the current authorized role roster',
+      )
       expect(capturedDelegateDesc).toContain('@advisor (read-only)')
+      expect(capturedDelegateDesc).toContain('completion criteria')
       expect(structuredReceipts).toHaveLength(4)
       for (const receipt of structuredReceipts) {
         const pactDeleg = getField(receipt, 'pactDelegation')
@@ -7965,7 +7970,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         },
       })
       expect(getStringField(getField(initRes, 'result'), 'instructions')).toContain(
-        'proactively delegate',
+        'Use delegate_role only with the current authorized role roster',
       )
       const listRes = await postJsonRpc(leadUrl, {
         jsonrpc: '2.0',
@@ -7978,6 +7983,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         ? toolsList.find((t) => getStringField(t, 'name') === 'delegate_role')
         : undefined
       expect(getStringField(codexDelegateTool, 'description')).toContain('@advisor (read-only)')
+      expect(getStringField(codexDelegateTool, 'description')).toContain('completion criteria')
       const callRes = await postJsonRpc(leadUrl, {
         jsonrpc: '2.0',
         id: 3,
@@ -8006,6 +8012,49 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       const committed = peerServer.commitStagedDelegation(receipt, stageToken)
       expect(committed?.brief).toBe('Line A\nLine B')
       peerServer.endTurn(receipt)
+
+      const plan = planRunInput('codex').promptEnvelope
+      const planReceipt = peerServer.beginTurn(
+        'codex',
+        false,
+        plan.collaboration,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        plan.collaborationAuthorization,
+        undefined,
+        {
+          compactRoster,
+          requireNativeTurnRoot: true,
+          validateDelegation: (req) => ({
+            ok: true,
+            targetRoleSlug: req.roleSlug,
+            capability: 'read_only',
+          }),
+          enqueueDelegation: (req) => ({
+            ok: true,
+            delegationId: randomUUID(),
+            targetRoleSlug: req.roleSlug,
+            status: 'queued_on_turn',
+            idempotentReplay: false,
+          }),
+        },
+      )
+      const planInit = await postJsonRpc(leadUrl, {
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'codex', version: '1' },
+        },
+      })
+      expect(getStringField(getField(planInit, 'result'), 'instructions')).toContain(
+        'Use delegate_role only with the current authorized role roster',
+      )
+      peerServer.endTurn(planReceipt)
 
       // Codex nativeRootSupported === false MUST hide delegate_role from initialize & tools/list.
       peerServer.setCodexNativeTurnRootSupported(false)
@@ -8109,6 +8158,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         ? agyTools.find((t) => getStringField(t, 'name') === 'delegate_role')
         : undefined
       expect(getStringField(agyDelegateTool, 'description')).toContain('@advisor (read-only)')
+      expect(getStringField(agyDelegateTool, 'description')).toContain('completion criteria')
       expect(agyMcp.formatToolUsageInstructions()).toContain('brief?: string')
 
       // Carbon M3 #1: prepareAgyTurnPromptBlocks preserves WeakMap cutoff supplement while deduplicating compactRoster.
@@ -8123,7 +8173,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         cutoffIds: ['cut-1'],
         inlineTails: [{ cutoffId: 'cut-1', text: 'cutoff-sentinel-tail-text' }],
       })
-      const { systemAppend: agySysAppend } = buildAgyTurnSystemAppend({
+      const { systemAppend: agySysAppend, includedRoster } = buildAgyTurnSystemAppend({
         workflow: undefined,
         authorization: undefined,
         readOnlyStage: false,
@@ -8131,16 +8181,24 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         mcpServer: agyMcp,
         compactRoster,
       })
-      const { expectedFullPromptText } = await prepareAgyTurnPromptBlocks({
+      const agyPromptOptions = {
         currentEnvelope: agyEnv,
         runId: randomUUID(),
         runSignal: new AbortController().signal,
         workflow: undefined,
         systemAppend: agySysAppend,
+        includedRoster,
         mcpServer: agyMcp,
         sourceReader: undefined,
         reservePromptMemory: () => undefined,
+      }
+      const { expectedFullPromptText } = await prepareAgyTurnPromptBlocks(agyPromptOptions)
+      const fallback = await prepareAgyTurnPromptBlocks({
+        ...agyPromptOptions,
+        systemAppend: 'Only source instructions',
+        includedRoster: undefined,
       })
+      expect(fallback.expectedFullPromptText).toContain(compactRoster)
       expect(expectedFullPromptText).toContain('cutoff-sentinel-tail-text')
       expect(expectedFullPromptText.split('Available session roles').length - 1).toBe(1)
 

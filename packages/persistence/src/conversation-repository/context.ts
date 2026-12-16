@@ -116,7 +116,11 @@ export interface ConversationRepositoryHost {
   forkOperation(sessionId: string): SessionForkOperation | undefined
   metadataPatch(
     sessionId: string,
-    options?: { draftsChanged?: boolean; fanoutBatchId?: string | undefined },
+    options?: {
+      draftsChanged?: boolean
+      fanoutBatchId?: string | undefined
+      resyncMessages?: boolean
+    },
   ): ConversationPatch
   sessionHasNativeWork(sessionId: string): boolean
   inputBatchForMessage(

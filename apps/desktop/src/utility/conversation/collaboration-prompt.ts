@@ -12,7 +12,7 @@ import {
   hasAnyWritableParticipant,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
-  MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  resolveLeadDelegationPolicy,
   SESSION_CONTROL_READ_TOOL_NAMES,
   SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   type CollaborationTask,
@@ -47,7 +47,7 @@ export function buildCollaborationSourceToolDescription(
     ? 'sourceReference is an opaque, host-signed token ({sourceReference, offset}) and context=native-root-v1 is host-bound: never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null.'
     : 'sourceReference is an opaque, host-signed token ({sourceReference, offset}): never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null.'
   return [
-    'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Pass supplied read objects unchanged (sourceReadArguments, sourceNavigation[].read, bodyRead, userInformationRead, clarificationAnswerRead, batchRead, nextRead).',
+    'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Pass supplied read objects unchanged (sourceReadArguments, sourceNavigation[].read, reportRead, bodyRead, userInformationRead, clarificationAnswerRead, batchRead, nextRead).',
     tokenLine,
     LEGACY_SOURCE_DESCRIPTION,
   ].join('\n')
@@ -177,7 +177,15 @@ export function collaborationInstructions(
   const stage = authorization?.stage ?? task.stage
   const askOnly = collaborationAskMode(task, authorization)
   const leadReadOnly = options?.leadReadOnly === true
-  const delegationAvailable = options?.delegationAvailable !== false
+  const authority = authorization ?? task.authorization
+  const delegationAvailable =
+    options?.delegationAvailable !== false &&
+    resolveLeadDelegationPolicy({
+      stage,
+      roleId: authority?.roleId,
+      openMode: isCollaborationOpenMode(task),
+      replyIntentKind: authority?.replyIntentBasis?.kind,
+    }) !== 'none'
   const duty = {
     plan: collaborationPlanningInstructions,
     plan_review: [
@@ -221,9 +229,9 @@ export function collaborationInstructions(
             ? delegationAvailable
               ? '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and cannot edit files directly—delegate edits via Pact’s delegate_role tool (never a native subagent) only to a write-capable role whose declared specialty and scope cover the target files; if none matches, explain what is missing and guide the user to Session settings.'
               : '- For requests to implement features, continue staged work or fix issues: you are in Read-only mode and role delegation is unavailable on this CLI version—explain what is missing and guide the user to update the CLI or switch Lead to Can edit files in Session settings.'
-            : '- For requests to implement features, continue staged work or fix issues: edit the repository files directly using your normal execution tools.',
+            : '- For requests to implement features, continue staged work or fix issues: complete authorized edits within the requested scope.',
           '- Only when the user asks to revise or update the Plan itself: call publish_plan with the updated Markdown plan (you may pass full markdown with offset=0 and complete=true, or split UTF-8 chunks of at most 48 KiB using monotonic byte offsets ending with complete=true).',
-          '- Never start an automatic review or invoke the other agent; Pact surfaces explicit user controls after your turn.',
+          '- Never start an automatic review or directly invoke the workflow reviewer. Pact handles stage transitions.',
         ].join('\n'),
   }[stage]
   const openMode = isCollaborationOpenMode(task) || stage === 'collaborate'
@@ -237,13 +245,10 @@ export function collaborationInstructions(
     COLLABORATION_DISPLAY_TEXT_RULES,
     stage === 'plan'
       ? delegationAvailable
-        ? 'This root turn has one responsibility: draft or revise the official plan. You may consult read-only custom roles via delegate_role before submitting the plan (never write roles or native subagents), and never start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
+        ? 'This root turn has one responsibility: draft or revise the official plan. Use delegate_role for distinct read-only investigations. Pact schedules independent plan review after submission. Do not request that same review while drafting. Never use write roles or native subagents, start implementation or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
         : 'This root turn has one responsibility: draft or revise the official plan. Never call native subagents, start implementation, or manufacture user approval. Pact arranges the next turn and binds any result to its sources.'
-      : leadReadOnly &&
-          delegationAvailable &&
-          ['implement', 'repair', 'collaborate'].includes(stage) &&
-          !askOnly
-        ? `This root turn is in Read-only coordinator mode. You may delegate tasks via Pact’s delegate_role tool (up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only roles per turn or at most 1 write-capable role per turn, never native subagents) to matching roles; Pact arranges the next turn and binds any result to its sources.`
+      : delegationAvailable
+        ? `Stay within this stage. Never use native subagents or start another stage. Pact arranges the next turn and binds results to their sources.`
         : 'This root turn has one responsibility. Do not call another agent, delegate native subagents, start another stage or manufacture user approval. Pact arranges the next turn and binds any result to its sources.',
     !openMode && task.kind === 'plan'
       ? `In initial planning phase: Lead authors the plan and /plan @<read_only_role> chooses the independent reviewer (default @advisor); implementation remains locked until the plan is accepted and explicitly approved.`

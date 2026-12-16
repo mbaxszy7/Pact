@@ -677,7 +677,11 @@ export interface SessionSettingsFlow {
     options?: SessionCreateOptions,
   ) => Promise<void>
   openSessionSettings: (sessionId: string) => Promise<void>
-  saveSessionSettings: (sessionId: string, nextSettings: DefaultSessionSettings) => Promise<void>
+  saveSessionSettings: (
+    sessionId: string,
+    nextSettings: DefaultSessionSettings,
+    stopReadOnlyRoleIds?: string[],
+  ) => Promise<void>
   clearCreationState: () => void
   clearSessionSettingsState: () => void
 }
@@ -972,13 +976,19 @@ export function useSessionSettingsFlow({
   const saveSessionSettings = async (
     sessionId: string,
     nextSettings: DefaultSessionSettings,
+    stopReadOnlyRoleIds?: string[],
   ): Promise<void> => {
     const selectionEpoch = userSelectionEpochRef.current
     const expectedRevision =
       sessionSettingsEditorState?.session.id === sessionId
         ? sessionSettingsEditorState.session.settingsRevision
         : undefined
-    const editor = await sessionWorkspace.saveSettings(sessionId, nextSettings, expectedRevision)
+    const editor = await sessionWorkspace.saveSettings(
+      sessionId,
+      nextSettings,
+      expectedRevision,
+      stopReadOnlyRoleIds,
+    )
     if (editor && selectionEpoch === userSelectionEpochRef.current)
       setSessionSettingsEditorState(editor)
   }

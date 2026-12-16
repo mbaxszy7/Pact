@@ -1270,7 +1270,10 @@ export class CollaborationAndHandoffCoordinator {
         this.core.queueCandidateRescan = true
       }
     }
+    // A queued immediate already sees all changes. Only a scan in progress can
+    // have passed the affected item and require another wake.
     if (this.core.pendingContinuationScheduled) {
+      if (this.core.pendingContinuationImmediate) return
       this.core.pendingContinuationWakeAgain = true
       return
     }

@@ -519,8 +519,12 @@ export class ConversationRuntimeCore {
     return title.trimEnd() || fallback
   }
 
-  async reconcileSessionSettingsChanged(sessionId: string): Promise<void> {
+  async reconcileSessionSettingsChanged(
+    sessionId: string,
+    batches: readonly string[] = [],
+  ): Promise<void> {
     if (this.disposed) return
+    const fanoutBatchId = this.delegations.abortInvalidatedWork(sessionId)
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
     const parentSession = session?.parentSessionId
@@ -552,21 +556,17 @@ export class ConversationRuntimeCore {
     if (!agyFullAccess) {
       const retireTasks: Promise<void>[] = []
       const cached = this.adapters.get(`${sessionId}:agy`)
-      if (cached?.retireFullAccess) {
+      if (cached?.retireFullAccess)
         retireTasks.push(cached.retireFullAccess({ cwd: cached.cwd, sessionId }))
-      }
       for (const pool of new Set([...this.agyConnectionPools.values(), ...this.retiringAgyPools])) {
         retireTasks.push(pool.retireFullAccess({ sessionId }))
       }
-      if (retireTasks.length) {
-        await Promise.all(retireTasks)
-      }
+      if (retireTasks.length) await Promise.all(retireTasks)
     }
-    // Always publish metadataPatch for non-archived sessions so role edits/retirements
-    // immediately push invalidated Proposal Bars, write-grant revocations, and rebind_plan_reviewer (B2).
     if (!isArchived && !this.disposed) {
-      this.delegations.abortInvalidatedPreparations(sessionId)
-      this.publish(this.conversations.metadataPatch(sessionId))
+      const affected = [...new Set(fanoutBatchId ? [...batches, fanoutBatchId] : batches)]
+      const options = { fanoutBatchId: affected[0], resyncMessages: affected.length > 1 }
+      this.publish(this.conversations.metadataPatch(sessionId, options))
       this.collaboration.schedulePendingRoutedContinuations()
     }
   }
@@ -582,6 +582,7 @@ export class ConversationRuntimeCore {
     targetRolePersistence?: RolePersistence,
     contextMode?: ContextMode,
     activityThroughSequence?: number,
+    resumeParentRunId?: string,
   ): Promise<CollectedHandoff> {
     return this.contextBroker.collectHandoff({
       sessionId,
@@ -594,6 +595,7 @@ export class ConversationRuntimeCore {
       targetRolePersistence,
       contextMode,
       activityThroughSequence,
+      resumeParentRunId,
     })
   }
 
