@@ -1,5 +1,6 @@
 import type {
   AnchoredComment,
+  AppError,
   CollaborationDecisionQuestions,
   CollaborationSession,
   ConversationGetInput,
@@ -1060,6 +1061,7 @@ export interface ConversationProjectionCallbacks {
   canStashWarmWindow?: ((window: ConversationWindow) => boolean) | undefined
   disableAutoInterest: boolean
   ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
+  getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
 }
 

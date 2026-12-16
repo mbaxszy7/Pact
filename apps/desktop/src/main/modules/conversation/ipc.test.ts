@@ -917,4 +917,307 @@ describe('Conversation interest IPC owner', () => {
     f.dispose()
     expect(harness.handlers.has(IPC_CHANNELS.conversationResolveLeadHandoff)).toBe(false)
   })
+
+  it('deduplicates identical remote interests within the same connected epoch while resyncing across reconnects and avoiding redundant local Utility calls', async () => {
+    const trust = createRendererTrust({ isPackaged: true })
+    const remoteClient = createUtilityProcessClient()
+    const localClient = createUtilityProcessClient()
+    const remoteUpdate = vi.spyOn(remoteClient, 'setConversationInterests').mockResolvedValue(ready)
+    const localUpdate = vi.spyOn(localClient, 'setConversationInterests').mockResolvedValue(ready)
+    vi.spyOn(remoteClient, 'subscribeConversation').mockReturnValue(() => undefined)
+    vi.spyOn(localClient, 'subscribeConversation').mockReturnValue(() => undefined)
+
+    let remoteActive = true
+    let remoteEpoch: string | undefined = 'host-a:1:1'
+    const registration = registerConversationIpcHandlers(trust, remoteClient, () => 'en', {
+      localUtilityClient: localClient,
+      isRemoteActive: () => remoteActive,
+      getRemoteSyncEpoch: () => remoteEpoch,
+    })
+    disposers.push(registration)
+
+    const sender = new Contents()
+    const window = {
+      webContents: sender,
+      isDestroyed: () => false,
+      isVisible: () => sender.visible,
+      isMinimized: () => sender.minimized,
+      on: sender.nativeEvents.on.bind(sender.nativeEvents),
+      removeListener: sender.nativeEvents.removeListener.bind(sender.nativeEvents),
+      once: sender.nativeEvents.once.bind(sender.nativeEvents),
+    }
+    harness.windows.set(sender, window)
+    disposers.push(trust.registerWindow(window))
+
+    const interestHandler = harness.handlers.get(IPC_CHANNELS.conversationInterest)!
+    const sessionA = randomUUID()
+    const sessionB = randomUUID()
+
+    // 1. Reconnect storm: first sync starts while reconnecting (epoch undefined), then transport connects
+    // on host-a:1:1 and both resyncInterests() + Renderer duplicate generation join the in-flight sync.
+    remoteEpoch = undefined
+    const firstGate = Promise.withResolvers<RpcResult<{ ready: true }>>()
+    remoteUpdate.mockReturnValueOnce(firstGate.promise)
+    const firstCall = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: sessionA, generation: 1 },
+    )
+    expect(remoteUpdate).toHaveBeenCalledTimes(1)
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+    expect(localUpdate).toHaveBeenLastCalledWith([], expect.any(Number))
+
+    remoteEpoch = 'host-a:1:1'
+    const resyncCall = registration.resyncInterests()
+    const duplicateRendererCall = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: sessionA, generation: 2 },
+    )
+    firstGate.resolve(ready)
+    await expect(Promise.all([firstCall, resyncCall, duplicateRendererCall])).resolves.toEqual([
+      ready,
+      ready,
+      ready,
+    ])
+    // Must NOT fire a redundant 2nd remote RPC for the identical [sessionA] on the same connected epoch!
+    expect(remoteUpdate).toHaveBeenCalledTimes(1)
+    // Local Utility already synced [] and must NOT be called again until inbound peers or mode change.
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+
+    // 2. Switching to sessionB on the same connected epoch MUST send to remote, without touching local Utility.
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: sessionB, generation: 3 },
+      ),
+    ).resolves.toEqual(ready)
+    expect(remoteUpdate).toHaveBeenCalledTimes(2)
+    expect(remoteUpdate).toHaveBeenLastCalledWith([sessionB], expect.any(Number))
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+
+    // 3. Reconnect to a new transport epoch MUST re-send [sessionB] even though IDs didn't change.
+    remoteEpoch = 'host-a:1:2'
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: sessionB, generation: 4 },
+      ),
+    ).resolves.toEqual(ready)
+    expect(remoteUpdate).toHaveBeenCalledTimes(3)
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+
+    // 4. Explicit resyncInterests() when idle MUST force a fresh remote sync without redundant local Utility calls.
+    await expect(registration.resyncInterests()).resolves.toEqual(ready)
+    expect(remoteUpdate).toHaveBeenCalledTimes(4)
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+
+    // 5. Switching back to local mode clears remote epoch cache and routes to local Utility.
+    remoteActive = false
+    remoteEpoch = undefined
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: sessionA, generation: 5 },
+      ),
+    ).resolves.toEqual(ready)
+    expect(remoteUpdate).toHaveBeenCalledTimes(4)
+    expect(localUpdate).toHaveBeenCalledTimes(2)
+    expect(localUpdate).toHaveBeenLastCalledWith([sessionA], expect.any(Number))
+  })
+
+  it('isolates inbound setRemoteInterests from outbound remote state and honors mid-flight resyncInterests on a fixed connected epoch', async () => {
+    const trust = createRendererTrust({ isPackaged: true })
+    const remoteClient = createUtilityProcessClient()
+    const localClient = createUtilityProcessClient()
+    const remoteUpdate = vi.spyOn(remoteClient, 'setConversationInterests').mockResolvedValue(ready)
+    const localUpdate = vi.spyOn(localClient, 'setConversationInterests').mockResolvedValue(ready)
+    vi.spyOn(remoteClient, 'subscribeConversation').mockReturnValue(() => undefined)
+    vi.spyOn(localClient, 'subscribeConversation').mockReturnValue(() => undefined)
+
+    const remoteEpoch = 'host-b:1:1'
+    const registration = registerConversationIpcHandlers(trust, remoteClient, () => 'en', {
+      localUtilityClient: localClient,
+      isRemoteActive: () => true,
+      getRemoteSyncEpoch: () => remoteEpoch,
+    })
+    disposers.push(registration)
+
+    const sender = new Contents()
+    const window = {
+      webContents: sender,
+      isDestroyed: () => false,
+      isVisible: () => sender.visible,
+      isMinimized: () => sender.minimized,
+      on: sender.nativeEvents.on.bind(sender.nativeEvents),
+      removeListener: sender.nativeEvents.removeListener.bind(sender.nativeEvents),
+      once: sender.nativeEvents.once.bind(sender.nativeEvents),
+    }
+    harness.windows.set(sender, window)
+    disposers.push(trust.registerWindow(window))
+
+    const interestHandler = harness.handlers.get(IPC_CHANNELS.conversationInterest)!
+    const outboundSession = randomUUID()
+    const inboundSessionC = randomUUID()
+    const inboundSessionD = randomUUID()
+
+    // Establish outbound remote cache on host-b:1:1.
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: outboundSession, generation: 1 },
+      ),
+    ).resolves.toEqual(ready)
+    expect(remoteUpdate).toHaveBeenCalledTimes(1)
+    expect(localUpdate).toHaveBeenCalledTimes(1)
+
+    // 1. Outbound remote is cached, but local Utility rejects inbound peer C -> setRemoteInterests MUST return failure (never cached remote ready!) and MUST NOT touch outbound remote.
+    localUpdate.mockResolvedValueOnce(timedOut)
+    await expect(registration.setRemoteInterests([inboundSessionC])).resolves.toEqual(timedOut)
+    expect(remoteUpdate).toHaveBeenCalledTimes(1)
+    expect(localUpdate).toHaveBeenCalledTimes(2)
+    // Retrying the same inbound peer C succeeds and does NOT hit a false local cache.
+    await expect(registration.setRemoteInterests([inboundSessionC])).resolves.toEqual(ready)
+    expect(localUpdate).toHaveBeenCalledTimes(3)
+    expect(localUpdate).toHaveBeenLastCalledWith([inboundSessionC], expect.any(Number))
+
+    // 2. Outbound remote B fails / hangs, while inbound peer D subscribes locally -> inbound peer D MUST succeed independently!
+    const outboundFail: RpcResult<{ ready: true }> = {
+      ok: false,
+      error: { code: 'RUNTIME_UNAVAILABLE', message: 'Host B disconnected.' },
+    }
+    remoteUpdate.mockResolvedValueOnce(outboundFail)
+    const outboundRes = await interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: randomUUID(), generation: 2 },
+    )
+    expect(outboundRes).toEqual(outboundFail)
+    await expect(registration.setRemoteInterests([inboundSessionD])).resolves.toEqual(ready)
+    expect(localUpdate).toHaveBeenLastCalledWith([inboundSessionD], expect.any(Number))
+
+    // 3. On a fixed connected epoch, resyncInterests() called while an already-sent remote RPC is in flight
+    // MUST invalidate the cache boundary and force a follow-up remote send once the old RPC settles.
+    const inFlightGate = Promise.withResolvers<RpcResult<{ ready: true }>>()
+    const callsBefore = remoteUpdate.mock.calls.length
+    remoteUpdate.mockReturnValueOnce(inFlightGate.promise).mockResolvedValueOnce(ready)
+    const pendingSelect = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: outboundSession, generation: 3 },
+    )
+    expect(remoteUpdate).toHaveBeenCalledTimes(callsBefore + 1)
+    const forcedResync = registration.resyncInterests()
+    inFlightGate.resolve(ready)
+    await expect(Promise.all([pendingSelect, forcedResync])).resolves.toEqual([ready, ready])
+    expect(remoteUpdate).toHaveBeenCalledTimes(callsBefore + 2)
+  })
+
+  it('delivers synchronous follow-up updates after cache hits and drops stale local window interests when switching into remoteMode mid-flight', async () => {
+    const trust = createRendererTrust({ isPackaged: true })
+    const remoteClient = createUtilityProcessClient()
+    const localClient = createUtilityProcessClient()
+    const remoteUpdate = vi.spyOn(remoteClient, 'setConversationInterests').mockResolvedValue(ready)
+    const localUpdate = vi.spyOn(localClient, 'setConversationInterests').mockResolvedValue(ready)
+    vi.spyOn(remoteClient, 'subscribeConversation').mockReturnValue(() => undefined)
+    vi.spyOn(localClient, 'subscribeConversation').mockReturnValue(() => undefined)
+
+    let remoteActive = true
+    let remoteEpoch: string | undefined = 'host-b:1:1'
+    const registration = registerConversationIpcHandlers(trust, remoteClient, () => 'en', {
+      localUtilityClient: localClient,
+      isRemoteActive: () => remoteActive,
+      getRemoteSyncEpoch: () => remoteEpoch,
+    })
+    disposers.push(registration)
+
+    const sender = new Contents()
+    const window = {
+      webContents: sender,
+      isDestroyed: () => false,
+      isVisible: () => sender.visible,
+      isMinimized: () => sender.minimized,
+      on: sender.nativeEvents.on.bind(sender.nativeEvents),
+      removeListener: sender.nativeEvents.removeListener.bind(sender.nativeEvents),
+      once: sender.nativeEvents.once.bind(sender.nativeEvents),
+    }
+    harness.windows.set(sender, window)
+    disposers.push(trust.registerWindow(window))
+
+    const interestHandler = harness.handlers.get(IPC_CHANNELS.conversationInterest)!
+    const peerSession = randomUUID()
+    const localWindowSession = randomUUID()
+    const remoteSessionA = randomUUID()
+    const remoteSessionB = randomUUID()
+
+    // 1. Synchronous cache hit followed immediately by empty teardown (teardownAllPeers pattern)
+    // MUST deliver [] to local Utility without losing the update to a stale finally slot.
+    await expect(registration.setRemoteInterests([peerSession])).resolves.toEqual(ready)
+    const localCallsBefore = localUpdate.mock.calls.length
+    const cacheHitLocal = registration.setRemoteInterests([peerSession])
+    const clearLocal = registration.setRemoteInterests([])
+    await expect(Promise.all([cacheHitLocal, clearLocal])).resolves.toEqual([ready, ready])
+    expect(localUpdate).toHaveBeenCalledTimes(localCallsBefore + 1)
+    expect(localUpdate).toHaveBeenLastCalledWith([], expect.any(Number))
+
+    // Symmetric check on remote cache hit followed synchronously by replacement ID.
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: remoteSessionA, generation: 1 },
+      ),
+    ).resolves.toEqual(ready)
+    const remoteCallsBefore = remoteUpdate.mock.calls.length
+    const cacheHitRemote = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: remoteSessionA, generation: 2 },
+    )
+    const replaceRemote = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: remoteSessionB, generation: 3 },
+    )
+    await expect(Promise.all([cacheHitRemote, replaceRemote])).resolves.toEqual([ready, ready])
+    expect(remoteUpdate).toHaveBeenCalledTimes(remoteCallsBefore + 1)
+    expect(remoteUpdate).toHaveBeenLastCalledWith([remoteSessionB], expect.any(Number))
+
+    // 2. Local mode confirmed [P], local window starts sending [A, P] (in flight), then switches
+    // to remoteMode before [A, P] settles -> local Utility MUST re-confirm [P] and drop A.
+    remoteActive = false
+    remoteEpoch = undefined
+    await expect(
+      interestHandler(
+        { sender, senderFrame: sender.mainFrame },
+        { sessionId: null, generation: 4 },
+      ),
+    ).resolves.toEqual(ready)
+    await expect(registration.setRemoteInterests([peerSession])).resolves.toEqual(ready)
+    expect(localUpdate).toHaveBeenLastCalledWith([peerSession], expect.any(Number))
+
+    const inFlightLocalGate = Promise.withResolvers<RpcResult<{ ready: true }>>()
+    localUpdate.mockReturnValueOnce(inFlightLocalGate.promise).mockResolvedValueOnce(ready)
+    const localSelectA = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: localWindowSession, generation: 5 },
+    )
+    expect(localUpdate).toHaveBeenLastCalledWith(
+      [localWindowSession, peerSession],
+      expect.any(Number),
+    )
+
+    // Switch to already-connected remote host while [A, P] is still in flight.
+    remoteActive = true
+    remoteEpoch = 'host-b:2:1'
+    const resyncPromise = registration.resyncInterests()
+    const remoteWindowSelect = interestHandler(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId: remoteSessionA, generation: 6 },
+    )
+    inFlightLocalGate.resolve(ready)
+    await expect(Promise.all([localSelectA, resyncPromise, remoteWindowSelect])).resolves.toEqual([
+      ready,
+      ready,
+      ready,
+    ])
+    // Wait a microtask for background local sync to finish settling after [A, P] resolved.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(localUpdate).toHaveBeenLastCalledWith([peerSession], expect.any(Number))
+    expect(remoteUpdate).toHaveBeenLastCalledWith([remoteSessionA], expect.any(Number))
+  })
 })

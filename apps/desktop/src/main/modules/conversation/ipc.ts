@@ -64,6 +64,7 @@ export function registerConversationIpcHandlers(
   routing?: {
     readonly localUtilityClient?: UtilityProcessClient | undefined
     readonly isRemoteActive?: (() => boolean) | undefined
+    readonly getRemoteSyncEpoch?: (() => string | undefined) | undefined
   },
 ): ConversationIpcRegistration {
   const localUtilityClient = routing?.localUtilityClient ?? utilityClient
@@ -269,68 +270,186 @@ export function registerConversationIpcHandlers(
           error: { code: 'VALIDATION' as const, message: 'Choose a valid fork action.' },
         })
   })
-  let revision = 0,
-    appliedRevision = 0,
+  let localRevision = 0,
+    localAppliedRevision = 0,
+    localForceGen = 0,
+    remoteRevision = 0,
+    remoteAppliedRevision = 0,
+    remoteForceGen = 0,
     disposed = false
   let remoteSessionIds: string[] = []
-  let syncing: Promise<RpcResult<{ ready: true }>> | undefined
-  const syncInterests = (): Promise<RpcResult<{ ready: true }>> => {
-    syncing ??= (async () => {
-      const deadline = performance.now() + 10_000
-      while (appliedRevision !== revision) {
-        if (performance.now() >= deadline)
-          return {
-            ok: false as const,
-            error: { code: 'TIMEOUT' as const, message: 'Session interest update timed out.' },
+  let lastSyncedRemote: { epoch: string; forceGen: number; idsKey: string } | undefined
+  let lastSyncedLocal: { forceGen: number; idsKey: string } | undefined
+  let localInFlightIdsKey: string | undefined
+  let localSyncing: Promise<RpcResult<{ ready: true }>> | undefined
+  let remoteSyncing: Promise<RpcResult<{ ready: true }>> | undefined
+  const currentWindowIds = (): string[] => [
+    ...new Set(
+      [...interests.values()].flatMap((entry) => (entry.visible() ? entry.sessionIds : [])),
+    ),
+  ]
+  const syncLocalInterests = (): Promise<RpcResult<{ ready: true }>> => {
+    if (localSyncing) return localSyncing
+    let run: Promise<RpcResult<{ ready: true }>> | undefined
+    let settled = false
+    run = (async (): Promise<RpcResult<{ ready: true }>> => {
+      try {
+        const deadline = performance.now() + 10_000
+        while (localAppliedRevision !== localRevision) {
+          if (performance.now() >= deadline)
+            return {
+              ok: false as const,
+              error: { code: 'TIMEOUT' as const, message: 'Session interest update timed out.' },
+            }
+          const target = localRevision
+          const startForceGen = localForceGen
+          const remoteMode = Boolean(routing?.isRemoteActive?.())
+          const sessionIds: string[] = []
+          if (remoteMode) {
+            // Local window is viewing a remote host: keep only inbound remote-host peer interests on local Utility.
+            sessionIds.push(...remoteSessionIds)
+          } else {
+            lastSyncedRemote = undefined
+            // Local visible sessions ALWAYS take priority inside CONVERSATION_INTEREST_ITEMS = 8.
+            sessionIds.push(...currentWindowIds())
+            for (const remoteId of remoteSessionIds) {
+              if (sessionIds.length >= CONVERSATION_INTEREST_ITEMS) break
+              if (!sessionIds.includes(remoteId)) sessionIds.push(remoteId)
+            }
           }
-        const target = revision
-        const windowIds = [
-          ...new Set(
-            [...interests.values()].flatMap((entry) => (entry.visible() ? entry.sessionIds : [])),
-          ),
-        ]
-        const remoteMode = Boolean(routing?.isRemoteActive?.())
-        let result: RpcResult<{ ready: true }>
-        if (remoteMode) {
-          // Local window is viewing a remote host: forward window session IDs to remote host and
-          // keep any inbound remote-host peer interests strictly on local Utility.
-          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner.
-          const [remoteRes] = await Promise.all([
-            utilityClient.setConversationInterests(windowIds, deadline - performance.now()),
-            localUtilityClient !== utilityClient
-              ? localUtilityClient.setConversationInterests(
-                  remoteSessionIds,
-                  deadline - performance.now(),
-                )
-              : Promise.resolve({ ok: true as const, value: { ready: true as const } }),
-          ])
-          result = remoteRes
-        } else {
-          // Local visible sessions ALWAYS take priority inside CONVERSATION_INTEREST_ITEMS = 8.
-          const sessionIds = [...windowIds]
-          for (const remoteId of remoteSessionIds) {
-            if (sessionIds.length >= CONVERSATION_INTEREST_ITEMS) break
-            if (!sessionIds.includes(remoteId)) sessionIds.push(remoteId)
+          const localIdsKey = sessionIds.toSorted().join(',')
+          if (
+            remoteMode &&
+            localUtilityClient !== utilityClient &&
+            lastSyncedLocal?.forceGen === startForceGen &&
+            lastSyncedLocal.idsKey === localIdsKey
+          ) {
+            localInFlightIdsKey = undefined
+            localAppliedRevision = target
+            continue
           }
-          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner.
-          result = await localUtilityClient.setConversationInterests(
+          localInFlightIdsKey = localIdsKey
+          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner for local Utility.
+          const result = await localUtilityClient.setConversationInterests(
             sessionIds,
             deadline - performance.now(),
           )
+          localInFlightIdsKey = undefined
+          if (result.ok && !disposed && localForceGen === startForceGen) {
+            lastSyncedLocal = { forceGen: startForceGen, idsKey: localIdsKey }
+          } else {
+            lastSyncedLocal = undefined
+          }
+          if (!result.ok) {
+            // A failed obsolete update must not swallow replacement or release.
+            // Send the latest state within this deadline; never retry unchanged state.
+            if (target === localRevision) return result
+            continue
+          }
+          localAppliedRevision = target
         }
-        if (!result.ok) {
-          // A failed obsolete update must not swallow replacement or release.
-          // Send the latest state within this deadline; never retry unchanged state.
-          if (target === revision) return result
-          continue
-        }
-        appliedRevision = target
+        return { ok: true as const, value: { ready: true as const } }
+      } finally {
+        settled = true
+        localInFlightIdsKey = undefined
+        if (run && localSyncing === run) localSyncing = undefined
       }
-      return { ok: true as const, value: { ready: true as const } }
-    })().finally(() => {
-      syncing = undefined
-    })
-    return syncing
+    })()
+    if (!settled) localSyncing = run
+    return run
+  }
+  const syncRemoteInterests = (): Promise<RpcResult<{ ready: true }>> => {
+    if (remoteSyncing) return remoteSyncing
+    let run: Promise<RpcResult<{ ready: true }>> | undefined
+    let settled = false
+    run = (async (): Promise<RpcResult<{ ready: true }>> => {
+      try {
+        const deadline = performance.now() + 10_000
+        while (remoteAppliedRevision !== remoteRevision) {
+          if (performance.now() >= deadline)
+            return {
+              ok: false as const,
+              error: { code: 'TIMEOUT' as const, message: 'Session interest update timed out.' },
+            }
+          const target = remoteRevision
+          if (!routing?.isRemoteActive?.()) {
+            lastSyncedRemote = undefined
+            remoteAppliedRevision = target
+            continue
+          }
+          const epochBefore = routing.getRemoteSyncEpoch?.()
+          const startForceGen = remoteForceGen
+          const windowIds = currentWindowIds()
+          const windowIdsKey = windowIds.toSorted().join(',')
+          if (
+            epochBefore !== undefined &&
+            lastSyncedRemote?.epoch === epochBefore &&
+            lastSyncedRemote.forceGen === startForceGen &&
+            lastSyncedRemote.idsKey === windowIdsKey
+          ) {
+            remoteAppliedRevision = target
+            continue
+          }
+          // oxlint-disable-next-line no-await-in-loop -- One ordered latest-state propagation owner for active remote host.
+          const result = await utilityClient.setConversationInterests(
+            windowIds,
+            deadline - performance.now(),
+          )
+          const epochAfter = routing.getRemoteSyncEpoch?.()
+          const forceBoundaryValid =
+            !disposed &&
+            (epochBefore === undefined
+              ? remoteForceGen <= startForceGen + 1
+              : epochAfter === epochBefore && remoteForceGen === startForceGen)
+          if (result.ok && epochAfter !== undefined && forceBoundaryValid) {
+            lastSyncedRemote = {
+              epoch: epochAfter,
+              forceGen: remoteForceGen,
+              idsKey: windowIdsKey,
+            }
+          } else {
+            lastSyncedRemote = undefined
+          }
+          if (!result.ok) {
+            // A failed obsolete update must not swallow replacement or release.
+            // Send the latest state within this deadline; never retry unchanged state.
+            if (target === remoteRevision) return result
+            continue
+          }
+          remoteAppliedRevision = target
+        }
+        return { ok: true as const, value: { ready: true as const } }
+      } finally {
+        settled = true
+        if (run && remoteSyncing === run) remoteSyncing = undefined
+      }
+    })()
+    if (!settled) remoteSyncing = run
+    return run
+  }
+  const ensureLocalRemoteModeSync = (): void => {
+    if (localUtilityClient === utilityClient) return
+    const remotePeersKey = remoteSessionIds.toSorted().join(',')
+    const localTargetMatches = localSyncing
+      ? localInFlightIdsKey === remotePeersKey
+      : lastSyncedLocal?.idsKey === remotePeersKey
+    if (!localTargetMatches) {
+      if (localSyncing) {
+        lastSyncedLocal = undefined
+        localForceGen += 1
+      }
+      localRevision += 1
+      void syncLocalInterests()
+    }
+  }
+  const syncWindowInterests = (advance: boolean): Promise<RpcResult<{ ready: true }>> => {
+    if (routing?.isRemoteActive?.()) {
+      if (advance) remoteRevision += 1
+      ensureLocalRemoteModeSync()
+      return syncRemoteInterests()
+    }
+    if (advance) localRevision += 1
+    return syncLocalInterests()
   }
   ipcMain.handle(IPC_CHANNELS.conversationInterest, async (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -353,7 +472,7 @@ export function registerConversationIpcHandlers(
       }
     const sender = event.sender
     let entry = interests.get(sender)
-    if (entry && input.data.generation <= entry.generation) return syncInterests()
+    if (entry && input.data.generation <= entry.generation) return syncWindowInterests(false)
     const totalUniqueSessionIds = new Set(nextSessionIds)
     for (const [owner, existing] of interests) {
       if (owner === sender) continue
@@ -387,9 +506,8 @@ export function registerConversationIpcHandlers(
         ownerWindow.removeListener('focus', focusChanged)
         ownerWindow.removeListener('blur', focusChanged)
         interests.delete(sender)
-        revision += 1
         if (!disposed) {
-          void syncInterests()
+          void syncWindowInterests(true)
           notifyVisibility()
         }
       }
@@ -397,8 +515,7 @@ export function registerConversationIpcHandlers(
         notifyVisibility()
       }
       const visibilityChanged = (): void => {
-        revision += 1
-        void syncInterests()
+        void syncWindowInterests(true)
         notifyVisibility()
       }
       const navigate = (
@@ -429,9 +546,8 @@ export function registerConversationIpcHandlers(
     }
     entry.sessionIds = nextSessionIds
     entry.generation = input.data.generation
-    revision += 1
     notifyVisibility()
-    return syncInterests()
+    return syncWindowInterests(true)
   })
   ipcMain.handle(IPC_CHANNELS.conversationGet, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -720,8 +836,16 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.conversationInput)
     interests.clear()
     remoteSessionIds = []
-    revision += 1
-    void syncInterests()
+    lastSyncedRemote = undefined
+    lastSyncedLocal = undefined
+    localForceGen += 1
+    remoteForceGen += 1
+    localRevision += 1
+    void syncLocalInterests()
+    if (routing?.isRemoteActive?.()) {
+      remoteRevision += 1
+      void syncRemoteInterests()
+    }
     ipcMain.removeHandler(IPC_CHANNELS.conversationInterest)
     ipcMain.removeHandler(IPC_CHANNELS.sessionFork)
     ipcMain.removeHandler(IPC_CHANNELS.skillCatalogCancel)
@@ -767,13 +891,22 @@ export function registerConversationIpcHandlers(
   }
   const setRemoteInterests = (nextIds: string[]): Promise<RpcResult<{ ready: true }>> => {
     remoteSessionIds = [...new Set(nextIds)].slice(0, CONVERSATION_INTEREST_ITEMS)
-    revision += 1
-    return syncInterests()
+    localRevision += 1
+    return syncLocalInterests()
   }
   const resyncInterests = (): Promise<RpcResult<{ ready: true }>> => {
     if (disposed) return Promise.resolve({ ok: true, value: { ready: true } })
-    revision += 1
-    return syncInterests()
+    lastSyncedRemote = undefined
+    remoteForceGen += 1
+    if (routing?.isRemoteActive?.()) {
+      ensureLocalRemoteModeSync()
+      remoteRevision += 1
+      return syncRemoteInterests()
+    }
+    lastSyncedLocal = undefined
+    localForceGen += 1
+    localRevision += 1
+    return syncLocalInterests()
   }
   return Object.assign(dispose, {
     isSessionVisible,

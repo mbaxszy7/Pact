@@ -1035,30 +1035,7 @@ export function useSessionWorkspace(
     const originHostKey = currentHostKey()
     setActionError(undefined)
     try {
-      let editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
-      if (originHostKey !== currentHostKey()) return undefined
-      if (
-        originHostKey.startsWith('remote:') &&
-        !editor.session.parentSessionId &&
-        editor.effectiveDefaultPermissionMode === undefined &&
-        editor.session.settings.lead.permissionMode === 'full' &&
-        typeof window.pact.getProjectSessionDefaultsEditorState === 'function'
-      ) {
-        const defaultsRes = await window.pact
-          .getProjectSessionDefaultsEditorState({
-            projectId: editor.session.projectId,
-            requestedAgents: [editor.session.settings.lead.agentId],
-          })
-          .catch(() => undefined)
-        if (originHostKey !== currentHostKey()) return undefined
-        const fallbackMode =
-          defaultsRes && defaultsRes.ok
-            ? defaultsRes.value.effective?.settings.permissionMode
-            : undefined
-        if (fallbackMode !== undefined) {
-          editor = { ...editor, effectiveDefaultPermissionMode: fallbackMode }
-        }
-      }
+      const editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
       if (originHostKey !== currentHostKey()) return undefined
       queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
       return editor

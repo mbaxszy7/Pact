@@ -99,6 +99,7 @@ export function registerDesktopModules(
   const conversation = registerConversationIpcHandlers(trust, workspaceClient, getLocale, {
     localUtilityClient: utilityClient,
     isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+    getRemoteSyncEpoch: () => activeHostRouter?.getRemoteInterestSyncEpoch(),
   })
   conversationRef = conversation
   const sessionNotifications = nativePresence

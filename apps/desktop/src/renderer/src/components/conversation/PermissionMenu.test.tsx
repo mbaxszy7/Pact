@@ -469,7 +469,7 @@ it('renders a quiet Read-only trigger opening Session settings when Lead is read
   expect(panel.textContent).toMatch(/Project changes are blocked/iu)
 })
 
-it('hydrates effectiveDefaultPermissionMode only for remote full sessions, preserves it across saveSettings, and guards host switches', async () => {
+it('preserves effectiveDefaultPermissionMode from getSessionSettings across saveSettings and guards host switches without extra renderer probes', async () => {
   const baseSession = session()
   const fullSession: CollaborationSession = {
     ...baseSession,
@@ -515,24 +515,10 @@ it('hydrates effectiveDefaultPermissionMode only for remote full sessions, prese
     value: {
       session: fullSession,
       modelCatalogs,
+      effectiveDefaultPermissionMode: 'full',
     },
   })
-  const getProjectSessionDefaultsEditorState = vi.fn<() => Promise<unknown>>().mockResolvedValue({
-    ok: true,
-    value: {
-      projectId: project.id,
-      mode: 'inherit',
-      effective: {
-        settings: {
-          lead: { agentId: 'claude', model: null, effort: null },
-          roles: fullSession.settings.roles,
-          permissionMode: 'full',
-        },
-        updatedAt: fullSession.updatedAt,
-      },
-      modelCatalogs,
-    },
-  })
+  const getProjectSessionDefaultsEditorState = vi.fn<() => Promise<unknown>>()
   const savedSession = { ...fullSession, settingsRevision: fullSession.settingsRevision + 1 }
   const saveSessionSettings = vi.fn<() => Promise<unknown>>().mockResolvedValue({
     ok: true,
@@ -577,24 +563,13 @@ it('hydrates effectiveDefaultPermissionMode only for remote full sessions, prese
   }
   const { rerender } = render(
     <QueryClientProvider client={client}>
-      <Harness activeHostKey="local" />
-    </QueryClientProvider>,
-  )
-  fireEvent.click(screen.getByRole('button', { name: 'Capture' }))
-  const localLoaded = await workspaceRef.current!.loadSettings(fullSession.id)
-  expect(localLoaded?.effectiveDefaultPermissionMode).toBeUndefined()
-  expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(0)
-
-  // Remote Wire v1 host hydrates effectiveDefaultPermissionMode from project defaults and preserves across saveSettings.
-  rerender(
-    <QueryClientProvider client={client}>
       <Harness activeHostKey="remote:host-1" />
     </QueryClientProvider>,
   )
   fireEvent.click(screen.getByRole('button', { name: 'Capture' }))
   const remoteLoaded = await workspaceRef.current!.loadSettings(fullSession.id)
   expect(remoteLoaded?.effectiveDefaultPermissionMode).toBe('full')
-  expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(1)
+  expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(0)
 
   const saved = await workspaceRef.current!.saveSettings(fullSession.id, {
     lead: fullSession.settings.lead,
@@ -602,7 +577,7 @@ it('hydrates effectiveDefaultPermissionMode only for remote full sessions, prese
   })
   expect(saved?.effectiveDefaultPermissionMode).toBe('full')
 
-  // Host switch mid-flight prevents cross-host fallback probes and stale cache writes.
+  // Host switch mid-flight discards stale settings and prevents stale cache writes.
   let resolveSlowSettings!: (value: unknown) => void
   getSessionSettings.mockImplementationOnce(
     () =>
@@ -616,9 +591,12 @@ it('hydrates effectiveDefaultPermissionMode only for remote full sessions, prese
       <Harness activeHostKey="remote:host-2" />
     </QueryClientProvider>,
   )
-  resolveSlowSettings({ ok: true, value: { session: fullSession, modelCatalogs } })
+  resolveSlowSettings({
+    ok: true,
+    value: { session: fullSession, modelCatalogs, effectiveDefaultPermissionMode: 'full' },
+  })
   const staleResult = await pendingLoad
   expect(staleResult).toBeUndefined()
-  expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(1)
+  expect(getProjectSessionDefaultsEditorState).toHaveBeenCalledTimes(0)
   client.clear()
 })

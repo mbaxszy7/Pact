@@ -12,6 +12,7 @@ import type {
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
+import type { DiagnosticEvent, DiagnosticFailureSource } from '@pact/contracts/diagnostics'
 import type {
   EphemeralX25519KeyPair,
   RemoteDeviceIdentityMaterial,
@@ -19,11 +20,13 @@ import type {
 
 import {
   appErrorSchema,
+  CONVERSATION_PAGE_ITEMS,
   conversationPageSchema,
   conversationPatchSchema,
   defaultSessionSettingsEditorStateSchema,
   imageReadPartSchema,
   locatedSessionNavigationSchema,
+  MAX_DELEGATION_PATCH_ITEMS,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
   projectNameChangeSchema,
@@ -32,6 +35,7 @@ import {
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
+  REMOTE_CONVERSATION_PATCH_RPC_METHODS,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PROTOCOL_VERSION,
@@ -50,6 +54,7 @@ import {
   sessionGroupPageSchema,
   sessionMembershipSchema,
   sessionPageSchema,
+  sessionSettingsEditorStateSchema,
   terminalClaimControlResultSchema,
   terminalCloseResultSchema,
   terminalListResultSchema,
@@ -62,6 +67,7 @@ import {
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
 } from '@pact/contracts'
+import { diagnosticRequestTypeSchema } from '@pact/contracts/diagnostics'
 import {
   computeSessionTranscriptHash,
   computeX25519SharedSecret,
@@ -285,10 +291,22 @@ const SIDEBAR_RESPONSE_VALIDATORS: Record<SidebarValidatedRemoteRpcMethod, Respo
   'session-pin.set.request': sessionCatalogChangeSchema,
 }
 
+const READY_ACK_VALIDATOR: ResponseValidator = {
+  safeParse: (value: unknown) =>
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Reflect.get(value, 'ready') === true
+      ? { success: true, data: { ready: true as const } }
+      : { success: false },
+}
+
 const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   'native-input.read.request': nativeInteractionDetailsSchema,
+  'conversation.interests.request': READY_ACK_VALIDATOR,
   'conversation.image.read.request': imageReadPartSchema,
   'conversation.get.request': conversationPageSchema,
+  'session-settings.get.request': sessionSettingsEditorStateSchema,
   ...SIDEBAR_RESPONSE_VALIDATORS,
   'terminal.capabilities.request': remoteTerminalCapabilitiesSchema,
   'terminal.list.request': terminalListResultSchema,
@@ -312,6 +330,140 @@ function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
   return REMOTE_RPC_TIMEOUT_MS.read
 }
 
+const MAX_CONVERSATION_PATCH_BATCH_ITEMS = 64
+
+/**
+ * Strips the retired `'limit_read_only'` approvalKind from non-awaiting delegation summaries sent
+ * by pre-migration-0132 remote hosts (mirroring `0132_delegation_lifecycle.sql` without ever
+ * rewriting an active `'awaiting_approval'` prompt or loosening `@pact/contracts` schemas).
+ */
+function normalizeLegacyDelegationArray(raw: unknown, maxItems: number): unknown[] | undefined {
+  if (!Array.isArray(raw) || raw.length > maxItems) return undefined
+  let changed = false
+  for (const entry of raw) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      Reflect.get(entry, 'approvalKind') === 'limit_read_only' &&
+      Reflect.get(entry, 'status') !== 'awaiting_approval'
+    ) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return undefined
+  return raw.map((entry) => {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      Reflect.get(entry, 'approvalKind') === 'limit_read_only' &&
+      Reflect.get(entry, 'status') !== 'awaiting_approval'
+    ) {
+      return Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'approvalKind'))
+    }
+    return entry
+  })
+}
+
+function normalizeLegacyConversationPatchForClient(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw
+  const nextDelegations = normalizeLegacyDelegationArray(
+    Reflect.get(raw, 'delegations'),
+    MAX_DELEGATION_PATCH_ITEMS,
+  )
+  const nextTerminalPreStart = normalizeLegacyDelegationArray(
+    Reflect.get(raw, 'terminalPreStartDelegations'),
+    MAX_DELEGATION_PATCH_ITEMS,
+  )
+  if (!nextDelegations && !nextTerminalPreStart) return raw
+  return {
+    ...Object.fromEntries(Object.entries(raw)),
+    ...(nextDelegations ? { delegations: nextDelegations } : {}),
+    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+  }
+}
+
+function normalizeLegacyConversationPageForClient(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Reflect.get(raw, 'scope') !== 'messages') return raw
+  const rawHeader: unknown = Reflect.get(raw, 'header')
+  const nextHeaderDelegations =
+    rawHeader && typeof rawHeader === 'object'
+      ? normalizeLegacyDelegationArray(
+          Reflect.get(rawHeader, 'delegations'),
+          MAX_DELEGATION_PATCH_ITEMS,
+        )
+      : undefined
+  const nextPageDelegations = normalizeLegacyDelegationArray(
+    Reflect.get(raw, 'pageDelegations'),
+    CONVERSATION_PAGE_ITEMS,
+  )
+  const nextTerminalPreStart = normalizeLegacyDelegationArray(
+    Reflect.get(raw, 'terminalPreStartDelegations'),
+    CONVERSATION_PAGE_ITEMS,
+  )
+  if (!nextHeaderDelegations && !nextPageDelegations && !nextTerminalPreStart) return raw
+  return {
+    ...Object.fromEntries(Object.entries(raw)),
+    ...(nextHeaderDelegations && rawHeader && typeof rawHeader === 'object'
+      ? {
+          header: {
+            ...Object.fromEntries(Object.entries(rawHeader)),
+            delegations: nextHeaderDelegations,
+          },
+        }
+      : {}),
+    ...(nextPageDelegations ? { pageDelegations: nextPageDelegations } : {}),
+    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
+  }
+}
+
+export function normalizeLegacyRemoteWireAppMessage(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw
+  const kind = Reflect.get(raw, 'kind')
+  if (kind === 'push.conversation_patch') {
+    const rawPatch: unknown = Reflect.get(raw, 'patch')
+    const nextPatch = normalizeLegacyConversationPatchForClient(rawPatch)
+    return nextPatch === rawPatch
+      ? raw
+      : { ...Object.fromEntries(Object.entries(raw)), patch: nextPatch }
+  }
+  if (kind === 'push.conversation_patch_batch') {
+    const rawItems: unknown = Reflect.get(raw, 'items')
+    if (!Array.isArray(rawItems) || rawItems.length > MAX_CONVERSATION_PATCH_BATCH_ITEMS) return raw
+    let nextItems: unknown[] | undefined
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const item: unknown = rawItems[i]
+      if (!item || typeof item !== 'object') {
+        if (nextItems) nextItems.push(item)
+        continue
+      }
+      const rawPatch: unknown = Reflect.get(item, 'patch')
+      const nextPatch = normalizeLegacyConversationPatchForClient(rawPatch)
+      if (nextPatch === rawPatch) {
+        if (nextItems) nextItems.push(item)
+        continue
+      }
+      if (!nextItems) nextItems = rawItems.slice(0, i)
+      nextItems.push(Object.assign({}, item, { patch: nextPatch }))
+    }
+    return nextItems ? Object.assign({}, raw, { items: nextItems }) : raw
+  }
+  return raw
+}
+
+export function normalizeLegacyRemoteWireRpcValue(
+  method: RemoteAllowedRpcMethod,
+  value: unknown,
+): unknown {
+  if (method === 'conversation.get.request') {
+    return normalizeLegacyConversationPageForClient(value)
+  }
+  if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
+    return normalizeLegacyConversationPatchForClient(value)
+  }
+  return value
+}
+
 function openRelayWebSocket(url: string, token?: string): WebSocket {
   const args: unknown[] = token ? [url, { headers: { Authorization: `Bearer ${token}` } }] : [url]
   const ws: unknown = Reflect.construct(globalThis.WebSocket, args)
@@ -332,6 +484,7 @@ interface PendingRemoteRpc {
   readonly requestId: string
   readonly method: RemoteAllowedRpcMethod
   readonly sentOverWire: boolean
+  readonly startedAtMs: number
   readonly timer: ReturnType<typeof setTimeout>
   readonly resolve: (result: RpcResult<unknown>) => void
 }
@@ -348,6 +501,7 @@ export interface RemoteClientTransportOptions {
   readonly onRuntimePreparationInvalidated?:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
+  readonly recordDiagnostic?: ((event: DiagnosticEvent) => void) | undefined
 }
 
 /**
@@ -371,6 +525,7 @@ export class RemoteClientTransport {
   private readonly onRuntimePreparationInvalidated:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
+  private readonly recordDiagnostic: ((event: DiagnosticEvent) => void) | undefined
 
   readonly imageCache = new RemoteImageCache()
   private ws: WebSocket | undefined
@@ -416,7 +571,41 @@ export class RemoteClientTransport {
     this.onConversationPatch = options.onConversationPatch
     this.onSessionCatalogPush = options.onSessionCatalogPush
     this.onRuntimePreparationInvalidated = options.onRuntimePreparationInvalidated
+    this.recordDiagnostic = options.recordDiagnostic
     this.connect()
+  }
+
+  private emitRpcFailureDiagnostic(
+    method: RemoteAllowedRpcMethod | undefined,
+    phase: 'failed' | 'timeout' | 'dropped',
+    code: DiagnosticEvent['code'],
+    failureSource: DiagnosticFailureSource,
+    startedAtMs?: number,
+  ): void {
+    if (!this.recordDiagnostic) return
+    try {
+      const parsedRequestType = method ? diagnosticRequestTypeSchema.safeParse(method) : undefined
+      const durationMs =
+        startedAtMs !== undefined
+          ? Math.max(0, Math.round(performance.now() - startedAtMs))
+          : undefined
+      this.recordDiagnostic({
+        operation: 'ipc',
+        phase,
+        level: 'warn',
+        scope: 'request',
+        ...(parsedRequestType?.success ? { requestType: parsedRequestType.data } : {}),
+        ...(code ? { code } : {}),
+        failureSource,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      })
+    } catch {
+      // Diagnostics are best-effort observation and must never block RPC settlement or teardown.
+    }
+  }
+
+  private emitProtocolDropDiagnostic(): void {
+    this.emitRpcFailureDiagnostic(undefined, 'dropped', 'protocol_error', 'transport_failure')
   }
 
   getState(): RemoteHostConnectionState {
@@ -488,24 +677,30 @@ export class RemoteClientTransport {
     payload?: Record<string, unknown>,
     explicitTimeoutMs?: number,
   ): Promise<RpcResult<unknown>> {
+    const startedAtMs = performance.now()
+    const failBeforeSend = (
+      code: 'TIMEOUT' | 'RUNTIME_UNAVAILABLE',
+      message: string,
+    ): RpcResult<never> => {
+      this.emitRpcFailureDiagnostic(
+        method,
+        code === 'TIMEOUT' ? 'timeout' : 'failed',
+        code,
+        code === 'TIMEOUT' ? 'timeout' : 'transport_failure',
+        startedAtMs,
+      )
+      return { ok: false, error: { code, message } }
+    }
+
     if (this.disposed) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host disconnected before request was sent.',
-        },
-      }
+      return failBeforeSend(
+        'RUNTIME_UNAVAILABLE',
+        'Remote host disconnected before request was sent.',
+      )
     }
 
     if (this.pendingRpcs.size + this.uploadPacingQueue.length >= MAX_PENDING_RPCS) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Too many concurrent remote requests in flight.',
-        },
-      }
+      return failBeforeSend('RUNTIME_UNAVAILABLE', 'Too many concurrent remote requests in flight.')
     }
 
     const isPacedUpload = REMOTE_PACED_UPLOAD_METHODS.has(method)
@@ -518,17 +713,11 @@ export class RemoteClientTransport {
       1,
       explicitTimeoutMs !== undefined ? Math.min(explicitTimeoutMs, maxTimeout) : methodTimeout,
     )
-    const deadlineAt = performance.now() + totalTimeoutMs
+    const deadlineAt = startedAtMs + totalTimeoutMs
 
     const pacingOutcome = await this.acquireUploadBudget(method, payload, deadlineAt, callEpoch)
     if (pacingOutcome === 'timeout') {
-      return {
-        ok: false,
-        error: {
-          code: 'TIMEOUT',
-          message: `Remote upload pacing timed out before sending (${method}).`,
-        },
-      }
+      return failBeforeSend('TIMEOUT', `Remote upload pacing timed out before sending (${method}).`)
     }
     if (
       pacingOutcome === 'disconnected' ||
@@ -536,26 +725,20 @@ export class RemoteClientTransport {
       this.haltReconnect ||
       (isPacedUpload && this.socketEpoch !== callEpoch)
     ) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host disconnected before upload pacing completed.',
-        },
-      }
+      return failBeforeSend(
+        'RUNTIME_UNAVAILABLE',
+        'Remote host disconnected before upload pacing completed.',
+      )
     }
 
     if (
       REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method) &&
       (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
     ) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host is currently offline or reconnecting.',
-        },
-      }
+      return failBeforeSend(
+        'RUNTIME_UNAVAILABLE',
+        'Remote host is currently offline or reconnecting.',
+      )
     }
 
     if (this.state !== 'connected' || !this.channel) {
@@ -567,48 +750,30 @@ export class RemoteClientTransport {
         !this.channel ||
         (isPacedUpload && this.socketEpoch !== callEpoch)
       ) {
-        return {
-          ok: false,
-          error: {
-            code: 'RUNTIME_UNAVAILABLE',
-            message: 'Remote host is currently offline or reconnecting.',
-          },
-        }
+        return failBeforeSend(
+          'RUNTIME_UNAVAILABLE',
+          'Remote host is currently offline or reconnecting.',
+        )
       }
     }
 
     const remainingMs = Math.ceil(deadlineAt - performance.now())
     if (remainingMs <= 0) {
-      return {
-        ok: false,
-        error: {
-          code: 'TIMEOUT',
-          message: `Remote request timed out before sending (${method}).`,
-        },
-      }
+      return failBeforeSend('TIMEOUT', `Remote request timed out before sending (${method}).`)
     }
 
     if (this.pendingRpcs.size >= MAX_PENDING_RPCS) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Too many concurrent remote requests in flight.',
-        },
-      }
+      return failBeforeSend('RUNTIME_UNAVAILABLE', 'Too many concurrent remote requests in flight.')
     }
 
     if (
       (isPacedUpload || REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method)) &&
       (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
     ) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host disconnected before request was sent.',
-        },
-      }
+      return failBeforeSend(
+        'RUNTIME_UNAVAILABLE',
+        'Remote host disconnected before request was sent.',
+      )
     }
 
     const requestId = randomUUID()
@@ -619,28 +784,27 @@ export class RemoteClientTransport {
       ...(payload ? { payload } : {}),
     })
     if (!sent) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host disconnected or outbound buffer saturated before request was sent.',
-        },
-      }
+      return failBeforeSend(
+        'RUNTIME_UNAVAILABLE',
+        'Remote host disconnected or outbound buffer saturated before request was sent.',
+      )
     }
 
     return new Promise<RpcResult<unknown>>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(requestId)
         const isMutation = REMOTE_MUTATION_METHODS.has(method)
+        const code = isMutation ? 'UNCERTAIN' : 'TIMEOUT'
         resolve({
           ok: false,
           error: {
-            code: isMutation ? 'UNCERTAIN' : 'TIMEOUT',
+            code,
             message: isMutation
               ? `Remote request timed out after sending (${method}); status uncertain.`
               : `Remote request timed out (${method}).`,
           },
         })
+        this.emitRpcFailureDiagnostic(method, 'timeout', code, 'timeout', startedAtMs)
       }, remainingMs)
       timer.unref()
 
@@ -648,6 +812,7 @@ export class RemoteClientTransport {
         requestId,
         method,
         sentOverWire: true,
+        startedAtMs,
         timer,
         resolve,
       })
@@ -767,14 +932,19 @@ export class RemoteClientTransport {
     try {
       raw = JSON.parse(text)
     } catch {
+      this.emitProtocolDropDiagnostic()
       return
     }
     const parsed = remoteRelayServerMessageSchema.safeParse(raw)
-    if (!parsed.success) return
+    if (!parsed.success) {
+      this.emitProtocolDropDiagnostic()
+      return
+    }
     const msg = parsed.data
 
     if (msg.type === 'relay.challenge') {
       if (!this.expectedRelayOrigin || msg.relayOrigin !== this.expectedRelayOrigin) {
+        this.emitProtocolDropDiagnostic()
         this.haltReconnect = true
         this.pendingCloseState = 'error'
         this.setState('error')
@@ -840,7 +1010,11 @@ export class RemoteClientTransport {
       return
     }
 
-    if (msg.type !== 'relay.frame' || msg.peerId !== this.host.hostId) return
+    if (msg.type !== 'relay.frame') return
+    if (msg.peerId !== this.host.hostId) {
+      this.emitProtocolDropDiagnostic()
+      return
+    }
 
     // Phase 1: Expect plaintext JSON `session.host_hello` before AEAD channel begins
     if (!this.channel) {
@@ -853,6 +1027,7 @@ export class RemoteClientTransport {
     try {
       decrypted = this.channel.decryptFrame(Buffer.from(msg.payload, 'base64'))
     } catch {
+      this.emitProtocolDropDiagnostic()
       this.ws?.close()
       return
     }
@@ -861,6 +1036,7 @@ export class RemoteClientTransport {
     try {
       logicalBytes = this.reassembler.admit(decrypted)
     } catch {
+      this.emitProtocolDropDiagnostic()
       this.ws?.close()
       return
     }
@@ -870,29 +1046,40 @@ export class RemoteClientTransport {
     try {
       appRaw = JSON.parse(logicalBytes.toString('utf8'))
     } catch {
+      this.emitProtocolDropDiagnostic()
       return
     }
-    const appChecked = remoteEncryptedAppMessageSchema.safeParse(appRaw)
-    if (!appChecked.success) return
+    const appChecked = remoteEncryptedAppMessageSchema.safeParse(
+      normalizeLegacyRemoteWireAppMessage(appRaw),
+    )
+    if (!appChecked.success) {
+      this.emitProtocolDropDiagnostic()
+      return
+    }
     this.handleEncryptedAppMessage(appChecked.data)
+  }
+
+  private rejectHandshakeFrame(): void {
+    this.emitProtocolDropDiagnostic()
+    this.ws?.close()
   }
 
   private completeHandshake(payloadText: string): void {
     const hs = this.pendingHandshake
     if (!hs) {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
     let raw: unknown
     try {
       raw = JSON.parse(payloadText)
     } catch {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
     const parsed = remoteSessionHandshakeMessageSchema.safeParse(raw)
     if (!parsed.success || parsed.data.kind !== 'session.host_hello') {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
     const hostHello = parsed.data
@@ -901,7 +1088,7 @@ export class RemoteClientTransport {
       hostHello.clientId !== this.clientIdentity.deviceId ||
       Math.abs(Date.now() - hostHello.timestampMs) > REMOTE_HOST_AUTH_MAX_SKEW_MS
     ) {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
 
@@ -925,7 +1112,7 @@ export class RemoteClientTransport {
         hostHello.hostSignature,
       )
     ) {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
 
@@ -936,7 +1123,7 @@ export class RemoteClientTransport {
         hostHello.hostEphemeralPublicKey,
       )
     } catch {
-      this.ws?.close()
+      this.rejectHandshakeFrame()
       return
     }
 
@@ -960,33 +1147,52 @@ export class RemoteClientTransport {
       if (msg.ok) {
         const validator = RESPONSE_VALIDATORS[pending.method]
         const missingValue = msg.value === undefined
-        const parsed = validator && !missingValue ? validator.safeParse(msg.value) : undefined
+        const normalizedValue = missingValue
+          ? msg.value
+          : normalizeLegacyRemoteWireRpcValue(pending.method, msg.value)
+        const parsed = validator && !missingValue ? validator.safeParse(normalizedValue) : undefined
         if (missingValue || (parsed && !parsed.success)) {
           const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
+          const code = isMutation ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'
           pending.resolve({
             ok: false,
             error: {
-              code: isMutation ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE',
+              code,
               message: `Remote host returned an invalid response for ${pending.method}.`,
             },
           })
+          this.emitRpcFailureDiagnostic(
+            pending.method,
+            'failed',
+            code,
+            'transport_failure',
+            pending.startedAtMs,
+          )
           return
         }
-        pending.resolve({ ok: true, value: parsed ? parsed.data : msg.value })
+        pending.resolve({ ok: true, value: parsed ? parsed.data : normalizedValue })
       } else {
         const parsedCode = appErrorSchema.shape.code.safeParse(msg.error?.code)
         const rawCode = parsedCode.success ? parsedCode.data : 'RUNTIME_UNAVAILABLE'
         const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
+        const effectiveCode =
+          isMutation && (rawCode === 'RUNTIME_UNAVAILABLE' || rawCode === 'TIMEOUT')
+            ? 'UNCERTAIN'
+            : rawCode
         pending.resolve({
           ok: false,
           error: {
-            code:
-              isMutation && (rawCode === 'RUNTIME_UNAVAILABLE' || rawCode === 'TIMEOUT')
-                ? 'UNCERTAIN'
-                : rawCode,
+            code: effectiveCode,
             message: msg.error?.message ?? 'Remote request failed.',
           },
         })
+        this.emitRpcFailureDiagnostic(
+          pending.method,
+          effectiveCode === 'TIMEOUT' ? 'timeout' : 'failed',
+          effectiveCode,
+          effectiveCode === 'TIMEOUT' ? 'timeout' : 'classified_error',
+          pending.startedAtMs,
+        )
       }
       return
     }
@@ -1127,21 +1333,30 @@ export class RemoteClientTransport {
   }
 
   private rejectAllPending(): void {
-    for (const pending of this.pendingRpcs.values()) {
+    const entries = [...this.pendingRpcs.values()]
+    this.pendingRpcs.clear()
+    for (const pending of entries) {
       clearTimeout(pending.timer)
       const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
       const uncertain = pending.sentOverWire && isMutation
+      const code = uncertain ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'
       pending.resolve({
         ok: false,
         error: {
-          code: uncertain ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE',
+          code,
           message: uncertain
             ? 'Remote connection interrupted after sending write request; status uncertain.'
             : 'Remote host disconnected before response completed.',
         },
       })
+      this.emitRpcFailureDiagnostic(
+        pending.method,
+        'failed',
+        code,
+        'transport_failure',
+        pending.startedAtMs,
+      )
     }
-    this.pendingRpcs.clear()
   }
 
   private notifyReadyWaiters(ok: boolean): void {

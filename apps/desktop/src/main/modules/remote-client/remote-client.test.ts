@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
+  conversationPageSchema,
   defaultBuiltInAdvisorRole,
+  defaultBuiltInSessionAdvisorRole,
   REMOTE_ALLOWED_RPC_METHODS,
   remoteEncryptedAppMessageSchema,
   remoteImageWriteInputSchema,
@@ -17,6 +19,7 @@ import {
   type RemoteImageWriteInput,
   type SessionCatalogPushEvent,
 } from '@pact/contracts'
+import { diagnosticEventSchema, type DiagnosticEvent } from '@pact/contracts/diagnostics'
 import { PactDatabase } from '@pact/persistence'
 import { createRemoteRelayServer } from '@pact/remote-relay'
 import {
@@ -37,6 +40,8 @@ import { RemoteHostService } from '../remote-host/remote-host-service'
 import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-executor'
 import { ActiveHostRouter, REMOTE_WORKSPACE_RPC_METHODS } from './active-host-router'
 import {
+  normalizeLegacyRemoteWireAppMessage,
+  normalizeLegacyRemoteWireRpcValue,
   REMOTE_MEDIA_TIMEOUT_METHODS,
   REMOTE_MUTATION_METHODS,
   REMOTE_SEND_TIMEOUT_METHODS,
@@ -1996,6 +2001,805 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       clientService.dispose()
       hostService.dispose()
       db.close()
+      await relay.close()
+    }
+  })
+
+  it('normalizes retired limit_read_only approvalKind on settled legacy remote wire delegations without rewriting live awaiting prompts', () => {
+    const now = '2026-12-16T10:00:00.000Z'
+    const sessionId = randomUUID()
+    const rootMsgId = randomUUID()
+    const parentRunId = randomUUID()
+    const incarnation = randomUUID()
+    const baseSession = {
+      id: sessionId,
+      title: 'Legacy remote session',
+      titleSource: 'user' as const,
+      status: 'idle' as const,
+      activity: { state: 'idle' as const },
+      hasUnread: false,
+      updatedAt: now,
+    }
+    const makeLegacyDelegation = (status: 'completed' | 'cancelled' | 'awaiting_approval') => ({
+      id: randomUUID(),
+      sessionId,
+      rootUserMessageId: rootMsgId,
+      parentRunId,
+      turnSequenceOrdinal: 1,
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRoleSlug: 'advisor',
+      targetRoleDisplayName: 'Advisor',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex' as const,
+      capability: 'read_only' as const,
+      turnWriteAccess: 'read_only' as const,
+      contextMode: 'clean_brief' as const,
+      status,
+      approvalKind: 'limit_read_only',
+      goal: 'Inspect architecture',
+      doneCriteria: 'Return findings',
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    // 1. Settled legacy limit_read_only in conversation.get.request is normalized and passes strict schema.
+    const legacyPage = {
+      scope: 'messages',
+      sessionId,
+      observation: { incarnation, sequence: 5 },
+      header: {
+        session: baseSession,
+        commentsRevision: 0,
+        delegations: [makeLegacyDelegation('completed')],
+      },
+      messages: [],
+      runs: [],
+      pageDelegations: [makeLegacyDelegation('completed')],
+      terminalPreStartDelegations: [makeLegacyDelegation('cancelled')],
+      hasOlder: false,
+      hasNewer: false,
+    }
+    expect(conversationPageSchema.safeParse(legacyPage).success).toBe(false)
+    const normalizedPage = normalizeLegacyRemoteWireRpcValue('conversation.get.request', legacyPage)
+    const parsedPage = conversationPageSchema.safeParse(normalizedPage)
+    expect(parsedPage.success).toBe(true)
+
+    // 2. Settled legacy limit_read_only in push.conversation_patch and batch passes strict schema.
+    const legacyPatch = {
+      version: 'conversation-patch-v1',
+      sessionId,
+      observation: { incarnation, sequence: 6 },
+      session: baseSession,
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+      delegations: [makeLegacyDelegation('completed')],
+      terminalPreStartDelegations: [makeLegacyDelegation('cancelled')],
+    }
+    const pushSingle = { kind: 'push.conversation_patch', patch: legacyPatch, progress: false }
+    expect(remoteEncryptedAppMessageSchema.safeParse(pushSingle).success).toBe(false)
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(pushSingle))
+        .success,
+    ).toBe(true)
+
+    const pushBatch = {
+      kind: 'push.conversation_patch_batch',
+      items: [{ patch: legacyPatch, progress: false }],
+    }
+    expect(remoteEncryptedAppMessageSchema.safeParse(pushBatch).success).toBe(false)
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(pushBatch))
+        .success,
+    ).toBe(true)
+
+    // 3. Adversarial invariant: an active awaiting_approval limit_read_only prompt MUST NOT be rewritten.
+    const livePromptPage = {
+      ...legacyPage,
+      header: {
+        ...legacyPage.header,
+        delegations: [makeLegacyDelegation('awaiting_approval')],
+      },
+      pageDelegations: [],
+      terminalPreStartDelegations: [],
+    }
+    const untouchedLivePrompt = normalizeLegacyRemoteWireRpcValue(
+      'conversation.get.request',
+      livePromptPage,
+    )
+    expect(untouchedLivePrompt).toBe(livePromptPage)
+    expect(conversationPageSchema.safeParse(untouchedLivePrompt).success).toBe(false)
+
+    // 4. Zero-copy fast path when no legacy approvalKind exists, plus mixed batch & direct patch RPC.
+    const modernPage = {
+      ...legacyPage,
+      header: { session: baseSession, commentsRevision: 0 },
+      pageDelegations: [],
+      terminalPreStartDelegations: [],
+    }
+    expect(normalizeLegacyRemoteWireRpcValue('conversation.get.request', modernPage)).toBe(
+      modernPage,
+    )
+    const modernPatch = {
+      ...legacyPatch,
+      delegations: undefined,
+      terminalPreStartDelegations: undefined,
+    }
+    const modernBatch = {
+      kind: 'push.conversation_patch_batch',
+      items: [{ patch: modernPatch, progress: true }],
+    }
+    expect(normalizeLegacyRemoteWireAppMessage(modernBatch)).toBe(modernBatch)
+
+    const mixedBatch = {
+      kind: 'push.conversation_patch_batch',
+      items: [
+        { patch: modernPatch, progress: true },
+        { patch: legacyPatch, progress: false },
+      ],
+    }
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(mixedBatch))
+        .success,
+    ).toBe(true)
+
+    const directPatchRpc = normalizeLegacyRemoteWireRpcValue(
+      'conversation.send.request',
+      legacyPatch,
+    )
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse({
+        kind: 'push.conversation_patch',
+        patch: directPatchRpc,
+        progress: false,
+      }).success,
+    ).toBe(true)
+
+    const mixedWithLivePromptBatch = {
+      kind: 'push.conversation_patch_batch',
+      items: [
+        { patch: legacyPatch, progress: false },
+        {
+          patch: { ...legacyPatch, delegations: [makeLegacyDelegation('awaiting_approval')] },
+          progress: false,
+        },
+      ],
+    }
+    expect(
+      remoteEncryptedAppMessageSchema.safeParse(
+        normalizeLegacyRemoteWireAppMessage(mixedWithLivePromptBatch),
+      ).success,
+    ).toBe(false)
+
+    // Oversized delegation arrays (> MAX_DELEGATION_PATCH_ITEMS) are left untouched for strict schema rejection.
+    const oversizedPatch = {
+      ...legacyPatch,
+      delegations: Array.from({ length: 5 }, () => makeLegacyDelegation('completed')),
+      terminalPreStartDelegations: undefined,
+    }
+    expect(normalizeLegacyRemoteWireRpcValue('conversation.send.request', oversizedPatch)).toBe(
+      oversizedPatch,
+    )
+  })
+
+  it('hydrates remote full-session effectiveDefaultPermissionMode on the same connection only, without reconnecting on 4003 or disturbing host switches', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'settings-hydrate-token',
+    })
+    const hostADir = await makeTempDir()
+    const hostBDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const now = '2026-12-16T11:00:00.000Z'
+    const projectId = randomUUID()
+    const fullSessionId = randomUUID()
+    const askSessionId = randomUUID()
+    const modelCatalogs = {
+      claude: {
+        agentId: 'claude' as const,
+        status: 'available' as const,
+        models: [],
+        checkedAt: now,
+      },
+      codex: {
+        agentId: 'codex' as const,
+        status: 'available' as const,
+        models: [],
+        checkedAt: now,
+      },
+    }
+    const makeSession = (id: string, permissionMode: 'full' | 'ask') => ({
+      id,
+      projectId,
+      title: `Session ${permissionMode}`,
+      titleSource: 'user' as const,
+      status: 'idle' as const,
+      activity: { state: 'idle' as const },
+      hasUnread: false,
+      settings: {
+        lead: { agentId: 'claude' as const, model: null, effort: null, permissionMode },
+        roles: [defaultBuiltInSessionAdvisorRole('codex')],
+      },
+      settingsRevision: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    let defaultsCallsA = 0
+    let settingsModeA: 'normal' | 'disconnect_after_reply' | 'switch_to_b_after_reply' = 'normal'
+    let onHostASettingsGate: (() => Promise<void>) | undefined
+    const hostAUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+      getSessionSettings: async (input) => {
+        if (onHostASettingsGate) await onHostASettingsGate()
+        const session =
+          input.sessionId === fullSessionId
+            ? makeSession(fullSessionId, 'full')
+            : makeSession(askSessionId, 'ask')
+        return { ok: true, value: { session, modelCatalogs } }
+      },
+      getProjectSessionDefaultsEditorState: async () => {
+        defaultsCallsA += 1
+        return {
+          ok: true,
+          value: {
+            projectId,
+            mode: 'inherit',
+            effective: {
+              settings: {
+                lead: { agentId: 'claude', model: null, effort: null },
+                roles: [defaultBuiltInAdvisorRole('codex')],
+                permissionMode: 'full',
+              },
+              updatedAt: now,
+            },
+            modelCatalogs: {
+              ...modelCatalogs,
+              agy: { agentId: 'agy', status: 'available', models: [], checkedAt: now },
+            },
+          },
+        }
+      },
+    })
+    const hostBUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+    })
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+    const hostAService = new RemoteHostService({
+      userDataDir: hostADir,
+      utilityClient: hostAUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'HostA',
+      hostPlatform: 'win32',
+    })
+    const hostBService = new RemoteHostService({
+      userDataDir: hostBDir,
+      utilityClient: hostBUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'HostB',
+      hostPlatform: 'win32',
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'ClientMac',
+      hostPlatform: 'darwin',
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService)
+
+    try {
+      const relayUrl = `ws://127.0.0.1:${relay.port}/v1`
+      await hostAService.saveRelaySettings({ relayUrl, relayToken: 'settings-hydrate-token' })
+      hostAService.setHostEnabled(true)
+      await hostBService.saveRelaySettings({ relayUrl, relayToken: 'settings-hydrate-token' })
+      hostBService.setHostEnabled(true)
+      await clientService.saveRelaySettings({ relayUrl, relayToken: 'settings-hydrate-token' })
+
+      const snapA = hostAService.store.getSnapshot()
+      const snapB = hostBService.store.getSnapshot()
+      const snapC = clientService.store.getSnapshot()
+      for (const svc of [hostAService, hostBService]) {
+        svc.store.upsertAuthorizedClient({
+          deviceId: snapC.identity.deviceId,
+          name: 'ClientMac',
+          platform: 'darwin',
+          ed25519PublicKey: snapC.identity.ed25519PublicKey,
+          x25519PublicKey: snapC.identity.x25519PublicKey,
+          pairedAt: now,
+        })
+      }
+      clientService.store.upsertAddedHost({
+        hostId: snapA.identity.deviceId,
+        name: 'HostA',
+        platform: 'win32',
+        ed25519PublicKey: snapA.identity.ed25519PublicKey,
+        x25519PublicKey: snapA.identity.x25519PublicKey,
+        pairedAt: now,
+      })
+      clientService.store.upsertAddedHost({
+        hostId: snapB.identity.deviceId,
+        name: 'HostB',
+        platform: 'win32',
+        ed25519PublicKey: snapB.identity.ed25519PublicKey,
+        x25519PublicKey: snapB.identity.x25519PublicKey,
+        pairedAt: now,
+      })
+      expect(
+        await waitFor(
+          () => hostAService.getStatus().relayConnected && hostBService.getStatus().relayConnected,
+        ),
+      ).toBe(true)
+      expect(await router.activateHost(snapA.identity.deviceId)).toBe(true)
+      const routed = router.createRoutedWorkspaceClient()
+
+      // 1. Remote full-access session hydrates effectiveDefaultPermissionMode on the same connection.
+      const fullRes = await routed.getSessionSettings({ sessionId: fullSessionId })
+      expect(fullRes.ok).toBe(true)
+      if (!fullRes.ok) throw new Error(fullRes.error.message)
+      expect(fullRes.value.effectiveDefaultPermissionMode).toBe('full')
+      expect(defaultsCallsA).toBe(1)
+
+      // Non-full session does NOT issue a defaults fallback RPC.
+      const askRes = await routed.getSessionSettings({ sessionId: askSessionId })
+      expect(askRes.ok).toBe(true)
+      expect(defaultsCallsA).toBe(1)
+
+      // 2. Host switch A -> B mid-flight MUST NOT reconnect A or tear down B.
+      settingsModeA = 'switch_to_b_after_reply'
+      const switchGate = Promise.withResolvers<void>()
+      onHostASettingsGate = async () => {
+        if (settingsModeA === 'switch_to_b_after_reply') {
+          await switchGate.promise
+        }
+      }
+      const staleSettingsPromise = routed.getSessionSettings({ sessionId: fullSessionId })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(await router.activateHost(snapB.identity.deviceId)).toBe(true)
+      const transportB = Reflect.get(router, 'activeTransport')
+      switchGate.resolve()
+      const staleRes = await staleSettingsPromise
+      expect(staleRes.ok).toBe(false)
+      expect(Reflect.get(router, 'activeHostId')).toBe(snapB.identity.deviceId)
+      expect(Reflect.get(router, 'activeTransport')).toBe(transportB)
+      expect(defaultsCallsA).toBe(1)
+
+      // 3. Explicit 4003 disconnect from Host A MUST NOT be reconnected by fallback probe.
+      onHostASettingsGate = undefined
+      expect(await router.activateHost(snapA.identity.deviceId)).toBe(true)
+      const transportA = Reflect.get(router, 'activeTransport')
+      const disconnectGate = Promise.withResolvers<void>()
+      settingsModeA = 'disconnect_after_reply'
+      onHostASettingsGate = async () => {
+        if (settingsModeA === 'disconnect_after_reply') {
+          await disconnectGate.promise
+        }
+      }
+      const settingsBefore4003 = routed.getSessionSettings({ sessionId: fullSessionId })
+      await new Promise((r) => setTimeout(r, 30))
+      hostAService.disconnectClient(snapC.identity.deviceId)
+      disconnectGate.resolve()
+      await settingsBefore4003
+      expect(
+        await waitFor(
+          () =>
+            transportA instanceof RemoteClientTransport && transportA.getState() === 'disconnected',
+        ),
+      ).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(transportA)
+      expect(defaultsCallsA).toBe(1)
+    } finally {
+      router.dispose()
+      clientService.dispose()
+      hostBService.dispose()
+      hostAService.dispose()
+      await relay.close()
+    }
+  })
+
+  it('isolates throwing recordDiagnostic across RPC failures/dispose and records protocol drops across all invalid frame paths', async () => {
+    const clientIdentity = generateDeviceIdentity()
+    const hostIdentity = generateDeviceIdentity()
+    const droppedEvents: DiagnosticEvent[] = []
+    const transport = new RemoteClientTransport({
+      relayUrl: 'wss://relay.example.invalid/ws',
+      relayToken: 'test-token',
+      clientIdentity,
+      host: {
+        hostId: hostIdentity.deviceId,
+        name: 'DiagDropHost',
+        platform: 'win32',
+        ed25519PublicKey: hostIdentity.ed25519PublicKey,
+        x25519PublicKey: hostIdentity.x25519PublicKey,
+        pairedAt: '2026-12-16T10:00:00.000Z',
+      },
+      onStateChange: () => undefined,
+      onConversationPatch: () => undefined,
+      onSessionCatalogPush: () => undefined,
+      recordDiagnostic: (event) => droppedEvents.push(event),
+    })
+
+    const handleRelayMsg: unknown = Reflect.get(transport, 'handleRelayMessage')
+    if (typeof handleRelayMsg !== 'function') throw new Error('expected handleRelayMessage')
+
+    // 1. Invalid Relay JSON & invalid Relay envelope both record dropped protocol_error.
+    Reflect.apply(handleRelayMsg, transport, ['{not-json'])
+    Reflect.apply(handleRelayMsg, transport, [JSON.stringify({ type: 'relay.unknown_kind' })])
+    expect(droppedEvents).toHaveLength(2)
+    expect(
+      droppedEvents.every(
+        (d) =>
+          d.phase === 'dropped' &&
+          d.code === 'protocol_error' &&
+          d.failureSource === 'transport_failure' &&
+          diagnosticEventSchema.safeParse(d).success,
+      ),
+    ).toBe(true)
+
+    // 2. Decrypt failure, reassembler failure, invalid app JSON, and invalid app schema all emit dropped;
+    // incomplete multi-frame fragment emits ZERO dropped events.
+    let decryptMode: 'throw' | 'ok' = 'throw'
+    let admitMode: 'incomplete' | 'throw' | 'bad_json' | 'bad_schema' = 'incomplete'
+    let closeCalls = 0
+    Reflect.set(transport, 'ws', {
+      close: () => {
+        closeCalls += 1
+      },
+    })
+    Reflect.set(transport, 'channel', {
+      decryptFrame: () => {
+        if (decryptMode === 'throw') throw new Error('bad tag')
+        return { plaintext: Buffer.from('part1'), flags: 0 }
+      },
+    })
+    Reflect.set(transport, 'reassembler', {
+      clear: () => undefined,
+      admit: () => {
+        if (admitMode === 'incomplete') return undefined
+        if (admitMode === 'throw') throw new Error('bad stream')
+        if (admitMode === 'bad_json') return Buffer.from('{bad-app-json', 'utf8')
+        return Buffer.from(JSON.stringify({ kind: 'push.unknown' }), 'utf8')
+      },
+    })
+    const relayFrame = JSON.stringify({
+      type: 'relay.frame',
+      peerId: hostIdentity.deviceId,
+      payload: Buffer.from('x').toString('base64'),
+    })
+    Reflect.apply(handleRelayMsg, transport, [relayFrame])
+    expect(droppedEvents).toHaveLength(3)
+    expect(closeCalls).toBe(1)
+
+    // Normal incomplete fragment -> zero new dropped events.
+    decryptMode = 'ok'
+    admitMode = 'incomplete'
+    Reflect.apply(handleRelayMsg, transport, [relayFrame])
+    expect(droppedEvents).toHaveLength(3)
+
+    // Reassembler error -> dropped.
+    admitMode = 'throw'
+    Reflect.apply(handleRelayMsg, transport, [relayFrame])
+    expect(droppedEvents).toHaveLength(4)
+    expect(closeCalls).toBe(2)
+
+    // Invalid decrypted JSON -> dropped.
+    admitMode = 'bad_json'
+    Reflect.apply(handleRelayMsg, transport, [relayFrame])
+    expect(droppedEvents).toHaveLength(5)
+
+    // Invalid decrypted app schema -> dropped.
+    admitMode = 'bad_schema'
+    Reflect.apply(handleRelayMsg, transport, [relayFrame])
+    expect(droppedEvents).toHaveLength(6)
+
+    // Wrong peerId on relay.frame -> dropped without closing socket.
+    const wrongPeerFrame = JSON.stringify({
+      type: 'relay.frame',
+      peerId: 'f'.repeat(32),
+      payload: Buffer.from('x').toString('base64'),
+    })
+    Reflect.apply(handleRelayMsg, transport, [wrongPeerFrame])
+    expect(droppedEvents).toHaveLength(7)
+    expect(closeCalls).toBe(2)
+
+    // Normal relay.peer_disconnected closes cleanly WITHOUT emitting a protocol drop.
+    Reflect.apply(handleRelayMsg, transport, [
+      JSON.stringify({
+        type: 'relay.peer_disconnected',
+        peerId: hostIdentity.deviceId,
+        reason: 'host_closed',
+      }),
+    ])
+    expect(droppedEvents).toHaveLength(7)
+    expect(closeCalls).toBe(3)
+
+    // Wrong relayOrigin on relay.challenge -> dropped + closes + halts reconnect.
+    const badOriginChallenge = JSON.stringify({
+      type: 'relay.challenge',
+      version: 1,
+      challenge: randomNonce32(),
+      timestampMs: Date.now(),
+      relayOrigin: 'https://evil.example',
+      maxFrameBytes: 65_536,
+    })
+    Reflect.apply(handleRelayMsg, transport, [badOriginChallenge])
+    expect(droppedEvents).toHaveLength(8)
+    expect(closeCalls).toBe(4)
+
+    // Handshake rejection paths (missing pendingHandshake, bad JSON, bad schema/signature) -> dropped + closes.
+    Reflect.set(transport, 'channel', undefined)
+    Reflect.set(transport, 'pendingHandshake', undefined)
+    Reflect.apply(handleRelayMsg, transport, [
+      JSON.stringify({ type: 'relay.frame', peerId: hostIdentity.deviceId, payload: '{}' }),
+    ])
+    expect(droppedEvents).toHaveLength(9)
+    expect(closeCalls).toBe(5)
+
+    Reflect.set(transport, 'pendingHandshake', {
+      relayOrigin: 'https://relay.example.invalid',
+      clientEphemeral: createEphemeralX25519KeyPair(),
+      clientNonce: randomNonce32(),
+      clientTimestampMs: Date.now(),
+    })
+    Reflect.apply(handleRelayMsg, transport, [
+      JSON.stringify({ type: 'relay.frame', peerId: hostIdentity.deviceId, payload: '{bad-hs' }),
+    ])
+    expect(droppedEvents).toHaveLength(10)
+    expect(closeCalls).toBe(6)
+    Reflect.apply(handleRelayMsg, transport, [
+      JSON.stringify({
+        type: 'relay.frame',
+        peerId: hostIdentity.deviceId,
+        payload: JSON.stringify({ kind: 'session.host_hello', version: 1 }),
+      }),
+    ])
+    expect(droppedEvents).toHaveLength(11)
+    expect(closeCalls).toBe(7)
+
+    // Invalid conversation.interests.request ({} and { ready: false }) and invalid session-settings.get.request
+    // responses MUST be rejected and each emit one metadata-only failure diagnostic.
+    const transportPending: unknown = Reflect.get(transport, 'pendingRpcs')
+    const transportHandleApp: unknown = Reflect.get(transport, 'handleEncryptedAppMessage')
+    if (!(transportPending instanceof Map) || typeof transportHandleApp !== 'function') {
+      throw new Error('expected RemoteClientTransport internals')
+    }
+    const rpcFailuresBefore = droppedEvents.length
+    const rpcDiagnostics: DiagnosticEvent[] = []
+    Reflect.set(transport, 'recordDiagnostic', (event: DiagnosticEvent) => {
+      rpcDiagnostics.push(event)
+    })
+    for (const badCase of [
+      { id: 'bad-int-empty', method: 'conversation.interests.request', value: {} },
+      { id: 'bad-int-false', method: 'conversation.interests.request', value: { ready: false } },
+      { id: 'bad-settings', method: 'session-settings.get.request', value: { session: 'bad' } },
+    ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- Assert each response validator case sequentially.
+      const settled = await new Promise<{ ok: boolean; error?: { code: string } }>((resolve) => {
+        const timer = setTimeout(() => undefined, 10_000)
+        transportPending.set(badCase.id, {
+          requestId: badCase.id,
+          method: badCase.method,
+          sentOverWire: true,
+          startedAtMs: performance.now(),
+          timer,
+          resolve,
+        })
+        Reflect.apply(transportHandleApp, transport, [
+          { kind: 'rpc.response', requestId: badCase.id, ok: true, value: badCase.value },
+        ])
+      })
+      expect(settled.ok).toBe(false)
+      expect(settled.error?.code).toBe('RUNTIME_UNAVAILABLE')
+    }
+    expect(droppedEvents).toHaveLength(rpcFailuresBefore)
+    expect(rpcDiagnostics).toHaveLength(3)
+    expect(rpcDiagnostics.map((d) => d.requestType)).toEqual([
+      'conversation.interests.request',
+      'conversation.interests.request',
+      'session-settings.get.request',
+    ])
+    for (const ev of rpcDiagnostics) {
+      expect(diagnosticEventSchema.safeParse(ev).success).toBe(true)
+      expect(ev.phase).toBe('failed')
+      expect(ev.code).toBe('RUNTIME_UNAVAILABLE')
+    }
+    transport.dispose()
+
+    // 3. Synchronously throwing recordDiagnostic MUST NEVER block RPC settlement, handshake cleanup, or rejectAllPending.
+    const throwingTransport = new RemoteClientTransport({
+      relayUrl: 'wss://relay.example.invalid/ws',
+      relayToken: 'test-token',
+      clientIdentity,
+      host: {
+        hostId: hostIdentity.deviceId,
+        name: 'ThrowDiagHost',
+        platform: 'win32',
+        ed25519PublicKey: hostIdentity.ed25519PublicKey,
+        x25519PublicKey: hostIdentity.x25519PublicKey,
+        pairedAt: '2026-12-16T10:00:00.000Z',
+      },
+      onStateChange: () => undefined,
+      onConversationPatch: () => undefined,
+      onSessionCatalogPush: () => undefined,
+      recordDiagnostic: () => {
+        throw new Error('diagnostic sink exploded')
+      },
+    })
+    let throwWsCloseCalls = 0
+    Reflect.set(throwingTransport, 'ws', {
+      close: () => {
+        throwWsCloseCalls += 1
+      },
+    })
+    const throwHandleRelay: unknown = Reflect.get(throwingTransport, 'handleRelayMessage')
+    if (typeof throwHandleRelay !== 'function') {
+      throw new Error('expected handleRelayMessage')
+    }
+    Reflect.apply(throwHandleRelay, throwingTransport, [badOriginChallenge])
+    expect(throwWsCloseCalls).toBe(1)
+    expect(throwingTransport.getState()).toBe('error')
+    const pendingRpcs: unknown = Reflect.get(throwingTransport, 'pendingRpcs')
+    const handleAppMsg: unknown = Reflect.get(throwingTransport, 'handleEncryptedAppMessage')
+    if (!(pendingRpcs instanceof Map) || typeof handleAppMsg !== 'function') {
+      throw new Error('expected RemoteClientTransport internals')
+    }
+
+    const invalidRespPromise = new Promise<{ ok: boolean; error?: { code: string } }>((resolve) => {
+      const timer = setTimeout(() => undefined, 10_000)
+      pendingRpcs.set('req-invalid', {
+        requestId: 'req-invalid',
+        method: 'conversation.get.request',
+        sentOverWire: true,
+        startedAtMs: performance.now(),
+        timer,
+        resolve,
+      })
+      Reflect.apply(handleAppMsg, throwingTransport, [
+        { kind: 'rpc.response', requestId: 'req-invalid', ok: true, value: { bad: true } },
+      ])
+    })
+    const invalidRes = await invalidRespPromise
+    expect(invalidRes.ok).toBe(false)
+    expect(invalidRes.error?.code).toBe('RUNTIME_UNAVAILABLE')
+
+    const readPending = new Promise<{ ok: boolean; error?: { code: string } }>((resolve) => {
+      const timer = setTimeout(() => undefined, 10_000)
+      pendingRpcs.set('req-read', {
+        requestId: 'req-read',
+        method: 'conversation.get.request',
+        sentOverWire: true,
+        startedAtMs: performance.now(),
+        timer,
+        resolve,
+      })
+    })
+    const writePending = new Promise<{ ok: boolean; error?: { code: string } }>((resolve) => {
+      const timer = setTimeout(() => undefined, 10_000)
+      pendingRpcs.set('req-write', {
+        requestId: 'req-write',
+        method: 'conversation.send.request',
+        sentOverWire: true,
+        startedAtMs: performance.now(),
+        timer,
+        resolve,
+      })
+    })
+    // dispose() invokes rejectAllPending() -> both read and write MUST settle despite throwing sink.
+    throwingTransport.dispose()
+    const [readSettled, writeSettled] = await Promise.all([readPending, writePending])
+    expect(readSettled.error?.code).toBe('RUNTIME_UNAVAILABLE')
+    expect(writeSettled.error?.code).toBe('UNCERTAIN')
+    expect(pendingRpcs.size).toBe(0)
+
+    // Pre-send failure after dispose also settles cleanly without throwing.
+    const postDispose = await throwingTransport.call('conversation.get.request')
+    expect(postDispose.ok).toBe(false)
+  })
+
+  it('records schema-valid metadata-only diagnostics for remote RPC failures without leaking payloads', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'diag-test-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const diagnostics: DiagnosticEvent[] = []
+    const hostUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+      getConversation: async () => ({
+        ok: true,
+        // Deliberately return an invalid page shape so RemoteClientTransport fails response validation.
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Intentional schema violation test double.
+        value: { scope: 'messages', invalid: true } as unknown as never,
+      }),
+    })
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'DiagHost',
+      hostPlatform: 'win32',
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'DiagClient',
+      hostPlatform: 'darwin',
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService, {
+      recordDiagnostic: (event) => diagnostics.push(event),
+    })
+
+    try {
+      const relayUrl = `ws://127.0.0.1:${relay.port}/v1`
+      await hostService.saveRelaySettings({ relayUrl, relayToken: 'diag-test-token' })
+      hostService.setHostEnabled(true)
+      await clientService.saveRelaySettings({ relayUrl, relayToken: 'diag-test-token' })
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      const hostId = hostSnap.identity.deviceId
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'DiagClient',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: new Date().toISOString(),
+      })
+      clientService.store.upsertAddedHost({
+        hostId,
+        name: 'DiagHost',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: new Date().toISOString(),
+      })
+
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+      expect(await router.activateHost(hostId)).toBe(true)
+
+      const res = await router.createRoutedWorkspaceClient().getConversation({
+        scope: 'messages',
+        sessionId: randomUUID(),
+      })
+      expect(res.ok).toBe(false)
+      expect(diagnostics.length).toBeGreaterThanOrEqual(1)
+      const invalidRespEvent = diagnostics.find(
+        (d) =>
+          d.operation === 'ipc' &&
+          d.phase === 'failed' &&
+          d.requestType === 'conversation.get.request' &&
+          d.code === 'RUNTIME_UNAVAILABLE' &&
+          d.failureSource === 'transport_failure',
+      )
+      expect(invalidRespEvent).toBeDefined()
+      expect(diagnosticEventSchema.safeParse(invalidRespEvent).success).toBe(true)
+      expect(JSON.stringify(invalidRespEvent)).not.toContain('diag-test-token')
+      expect(JSON.stringify(invalidRespEvent)).not.toContain(hostId)
+    } finally {
+      router.dispose()
+      clientService.dispose()
+      hostService.dispose()
       await relay.close()
     }
   })
