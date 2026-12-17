@@ -25,6 +25,7 @@ import {
   conversationReturnedInputActionSchema,
   conversationSendInputSchema,
   conversationStopInputSchema,
+  recoverOccupiedContextInputSchema,
   createSideChatInputSchema,
   createSessionGroupInputSchema,
   defaultSessionSettingsGetInputSchema,
@@ -44,6 +45,7 @@ import {
   projectContextInputSchema,
   projectFileReadInputSchema,
   projectImageReadInputSchema,
+  remoteProjectImageChunkInputSchema,
   projectNameChangeSchema,
   projectScriptRunInputSchema,
   projectScriptsListInputSchema,
@@ -120,6 +122,8 @@ import {
 } from '@pact/contracts'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
+
+import { RemoteProjectImageStreamHost } from './remote-project-image-streams'
 
 const MAX_ACTIVE_BODY_INPUTS = 32
 const BODY_INPUT_IDLE_TTL_MS = 10 * 60_000
@@ -543,7 +547,17 @@ export class RemoteRpcExecutor {
     string,
     { readonly connOwnerKey: string; readonly hostRequestId: string }
   >()
+  private readonly activePreviewReads = new Map<
+    string,
+    { readonly connOwnerKey: string; readonly hostRequestId: string }
+  >()
   private readonly activeTerminalReadsByOwner = new Set<string>()
+  private readonly remoteImageStreams = new RemoteProjectImageStreamHost()
+  private readonly inFlightProjectImageReads = new Set<{
+    readonly connOwnerKey: string
+    cancelled: boolean
+  }>()
+  private disposed = false
   private terminalWireBucketTokens = REMOTE_TERMINAL_WIRE_BURST_BYTES
   private terminalWireBucketRefilledAtMs = Date.now()
   private lastObservedTerminalAccess: RemoteTerminalAccessMode = 'readonly'
@@ -646,9 +660,26 @@ export class RemoteRpcExecutor {
     void this.utilityClient.releaseRemoteTerminalControl?.({})
   }
 
+  dispose(): void {
+    this.disposed = true
+    for (const entry of this.queuedProjectFileEntries) {
+      entry.cancelled = true
+    }
+    for (const entry of this.inFlightProjectImageReads) {
+      entry.cancelled = true
+    }
+    this.remoteImageStreams.dispose()
+  }
+
   async cleanupConnection(connOwnerKey: string): Promise<void> {
     this.activeTerminalReadsByOwner.delete(connOwnerKey)
+    this.remoteImageStreams.revokeForConnection(connOwnerKey)
     for (const entry of this.queuedProjectFileEntries) {
+      if (entry.connOwnerKey === connOwnerKey) {
+        entry.cancelled = true
+      }
+    }
+    for (const entry of this.inFlightProjectImageReads) {
       if (entry.connOwnerKey === connOwnerKey) {
         entry.cancelled = true
       }
@@ -660,8 +691,18 @@ export class RemoteRpcExecutor {
         skillCancels.push(this.utilityClient.cancelSkillDocument(entry.hostRequestId))
       }
     }
+    const previewCancels: Promise<unknown>[] = []
+    for (const [key, entry] of Array.from(this.activePreviewReads)) {
+      if (entry.connOwnerKey === connOwnerKey) {
+        this.activePreviewReads.delete(key)
+        if (this.utilityClient.cancelProjectPreviewRead) {
+          previewCancels.push(this.utilityClient.cancelProjectPreviewRead(entry.hostRequestId))
+        }
+      }
+    }
     await Promise.allSettled([
       ...skillCancels,
+      ...previewCancels,
       this.utilityClient.releaseConversationInputs(connOwnerKey),
       this.utilityClient.releaseProviderUsageOwner(connOwnerKey),
       this.utilityClient.releaseRemoteTerminalControl?.({ ownerKey: connOwnerKey }),
@@ -1242,6 +1283,12 @@ export class RemoteRpcExecutor {
           ? this.utilityClient.stopConversation(parsed.data)
           : invalid('Invalid conversation stop input.')
       }
+      case 'conversation.recover-occupied-context.request': {
+        const parsed = recoverOccupiedContextInputSchema.safeParse(inputRaw)
+        return parsed.success && this.utilityClient.recoverOccupiedNativeContext
+          ? this.utilityClient.recoverOccupiedNativeContext(parsed.data)
+          : invalid('Invalid occupied context recovery input.')
+      }
       case 'conversation.returned-input.request': {
         const parsed = conversationReturnedInputActionSchema.safeParse(inputRaw)
         return parsed.success
@@ -1469,15 +1516,119 @@ export class RemoteRpcExecutor {
       case 'project-file.read.request': {
         const parsed = projectFileReadInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid project file read input.')
-        return this.enqueueProjectFileRead(quota.connOwnerKey, () =>
-          this.utilityClient.readProjectFile(parsed.data),
-        )
+        const hostRequestId = parsed.data.requestId ? randomUUID() : undefined
+        const previewKey = parsed.data.requestId
+          ? `${quota.connOwnerKey}:${parsed.data.requestId}`
+          : undefined
+        if (previewKey && hostRequestId) {
+          this.activePreviewReads.set(previewKey, {
+            connOwnerKey: quota.connOwnerKey,
+            hostRequestId,
+          })
+        }
+        try {
+          return await this.enqueueProjectFileRead(quota.connOwnerKey, async () => {
+            const res = await this.utilityClient.readProjectFile({
+              ...parsed.data,
+              ...(hostRequestId ? { requestId: hostRequestId } : {}),
+              workspaceOnly: true,
+            })
+            if (!res.ok) return res
+            const { absolutePath: _hostAbsolutePath, ...sanitized } = res.value
+            return { ok: true, value: sanitized }
+          })
+        } finally {
+          if (
+            previewKey &&
+            this.activePreviewReads.get(previewKey)?.hostRequestId === hostRequestId
+          ) {
+            this.activePreviewReads.delete(previewKey)
+          }
+        }
       }
       case 'project-image.read.request': {
+        if (this.disposed) return unavailable('Remote host is shutting down.')
         const parsed = projectImageReadInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.readProjectImage(parsed.data, true)
-          : invalid('Invalid project image read input.')
+        if (!parsed.success) return invalid('Invalid project image read input.')
+        const inFlight = { connOwnerKey: quota.connOwnerKey, cancelled: false }
+        this.inFlightProjectImageReads.add(inFlight)
+        const hostRequestId = parsed.data.requestId ? randomUUID() : undefined
+        const previewKey = parsed.data.requestId
+          ? `${quota.connOwnerKey}:${parsed.data.requestId}`
+          : undefined
+        if (previewKey && hostRequestId) {
+          this.activePreviewReads.set(previewKey, {
+            connOwnerKey: quota.connOwnerKey,
+            hostRequestId,
+          })
+        }
+        try {
+          const res = await this.utilityClient.readProjectImage(
+            {
+              ...parsed.data,
+              ...(hostRequestId ? { requestId: hostRequestId } : {}),
+            },
+            true,
+            {
+              streamGrant: true,
+            },
+          )
+          if (inFlight.cancelled || this.disposed) {
+            return unavailable('Remote connection closed before image read completed.')
+          }
+          if (!res.ok) return res
+          const {
+            absolutePath: _hostAbsolutePath,
+            streamGrantMeta,
+            remoteStreamId: _ignoredRemoteStreamId,
+            ...sanitized
+          } = res.value
+          if (streamGrantMeta) {
+            const remoteStreamId = this.remoteImageStreams.mint(quota.connOwnerKey, streamGrantMeta)
+            if (!remoteStreamId) {
+              return {
+                ok: false,
+                error: {
+                  code: 'RUNTIME_UNAVAILABLE',
+                  message: 'Remote image streaming is unavailable.',
+                },
+              }
+            }
+            return { ok: true, value: { ...sanitized, remoteStreamId } }
+          }
+          return { ok: true, value: sanitized }
+        } finally {
+          this.inFlightProjectImageReads.delete(inFlight)
+          if (
+            previewKey &&
+            this.activePreviewReads.get(previewKey)?.hostRequestId === hostRequestId
+          ) {
+            this.activePreviewReads.delete(previewKey)
+          }
+        }
+      }
+      case 'project-preview.cancel.request': {
+        const inputObj =
+          inputRaw && typeof inputRaw === 'object'
+            ? Object.fromEntries(Object.entries(inputRaw))
+            : {}
+        const requestId = parseUuid(inputObj.requestId)
+        if (!requestId) return invalid('Invalid project preview cancel input.')
+        const key = `${quota.connOwnerKey}:${requestId}`
+        const active = this.activePreviewReads.get(key)
+        if (!active) return { ok: true, value: { ready: true } }
+        this.activePreviewReads.delete(key)
+        return (
+          this.utilityClient.cancelProjectPreviewRead?.(active.hostRequestId) ?? {
+            ok: true,
+            value: { ready: true },
+          }
+        )
+      }
+      case 'project-image.chunk.request': {
+        const parsed = remoteProjectImageChunkInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid project image chunk input.')
+        return this.remoteImageStreams.readChunk(quota.connOwnerKey, parsed.data)
       }
       case 'workspace-changes.read.request': {
         const parsed = workspaceChangesReadInputSchema.safeParse(inputRaw)

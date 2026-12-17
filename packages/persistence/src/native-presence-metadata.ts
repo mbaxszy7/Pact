@@ -117,6 +117,8 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       state: nativeAgentContexts.state,
       recoveryFailureKind: nativeAgentContexts.recoveryFailureKind,
       recoveryAction: nativeAgentContexts.recoveryAction,
+      recoveryReason: nativeAgentContexts.recoveryReason,
+      recoveryFailureMessage: nativeAgentContexts.recoveryFailureMessage,
       permissionRequestsJson: nativeAgentContexts.permissionRequestsJson,
       lastRunId: nativeAgentContexts.lastRunId,
       executorId: nativeAgentContexts.executorId,
@@ -138,6 +140,8 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       state: row.state,
       recoveryFailureKind: row.recoveryFailureKind ?? undefined,
       recoveryAction: row.recoveryAction ?? undefined,
+      recoveryReason: row.recoveryReason ?? undefined,
+      recoveryFailureMessage: row.recoveryFailureMessage ?? undefined,
       hasPendingPermission:
         row.permissionRequestsJson !== null && row.permissionRequestsJson !== '[]',
       lastRunId: row.lastRunId ?? undefined,
@@ -338,7 +342,17 @@ export function refreshNativeSessionMetadata(
   updateSessionNativeMetadata(
     database,
     sessionId,
-    unreadyFork || facts.issues.agents.some((issue) => issue.phase !== 'resolved'),
+    unreadyFork ||
+      facts.issues.agents.some(
+        (issue) =>
+          issue.phase !== 'resolved' &&
+          !(
+            issue.phase === 'notice' &&
+            (issue.noticeTone === 'neutral' ||
+              issue.titleKey === 'conversation.notice.session_occupied' ||
+              issue.titleKey === 'conversation.notice.session_archived')
+          ),
+      ),
   )
 }
 

@@ -37,6 +37,7 @@ import type {
 import type { RemoteControlFlow } from '../../app/useRemoteControl'
 import type {
   CreateFileCommentOptions,
+  PreviewWorkbenchFlow,
   WorkspaceChangesNavigationGuard,
   WorkspaceChangesNavigationTarget,
   WorkspaceProjectFilePanelState,
@@ -81,6 +82,7 @@ import {
   type SpecialistSelectionOptions,
 } from '../conversation/SpecialistDetailPanel'
 import { useConversationWorkspaceChanges } from '../conversation/useConversationWorkspaceChanges'
+import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { ProjectFilePanel } from '../project-file/ProjectFilePanel'
 import {
   WorkspaceChangesPanel,
@@ -225,6 +227,7 @@ export interface WorkspaceViewProps {
   projectFilePanel?: WorkspaceProjectFilePanelState | undefined
   projectFileSessionId?: string | undefined
   richPreviewPanel?: RichPreviewPayload | undefined
+  previewWorkbench?: PreviewWorkbenchFlow | undefined
   workspaceChangesPanel?: WorkspaceChangesPanelState | undefined
   projectFilePanelExpanded: boolean
   conversation?: ConversationViewProjection | undefined
@@ -1556,6 +1559,9 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
 
   let filePanelNode: ReactNode
   let fileStageKey: string | undefined
+  const previewTabStrip = props.previewWorkbench?.tabs.length ? (
+    <PreviewTabStrip {...props.previewWorkbench} />
+  ) : undefined
   if (selectedSession && !props.settingsPage) {
     if (props.skillDocumentPanel) {
       if (isSideChatPreview) {
@@ -1579,6 +1585,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         <RichPreviewInspectorPanel
           payload={props.richPreviewPanel}
           expanded={props.projectFilePanelExpanded}
+          tabStrip={previewTabStrip}
           onExpandedChange={props.onProjectFilePanelExpandedChange}
           onClose={closeInspector}
           onBackToSideChat={props.onBackToSideChat}
@@ -1588,6 +1595,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       if (isSideChatPreview) {
         fileStageKey = `file:${props.projectFilePanel.target.path}`
       }
+      const activeTab = props.previewWorkbench?.activeTab
       filePanelNode = (
         <ProjectFilePanel
           state={props.projectFilePanel}
@@ -1596,6 +1604,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           sessionId={props.projectFileSessionId ?? selectedSession.id}
           worktreeId={selectedSession.worktree?.id}
           platform={props.platform}
+          tabStrip={previewTabStrip}
+          viewMode={activeTab?.viewMode}
+          onViewModeChange={props.previewWorkbench?.onViewModeChange}
+          htmlViewport={activeTab?.htmlViewport}
+          onHtmlViewportChange={props.previewWorkbench?.onHtmlViewportChange}
+          dirtyOnDisk={activeTab?.dirtyOnDisk}
+          reloadNonce={activeTab?.reloadNonce}
+          onOpenProjectFile={props.onOpenProjectFile}
+          onStartComment={props.previewWorkbench?.onStartComment}
           onClose={closeInspector}
           onBackToSideChat={
             activeSpecialistFileBackOrigin ? handleBackToSpecialist : props.onBackToSideChat

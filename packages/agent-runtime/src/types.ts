@@ -304,6 +304,13 @@ export interface RunLifecycleSink {
       ) => void)
     | undefined
   recordNativeEvidence?: ((evidence: NativeProbeResult) => void) | undefined
+  commitOccupiedForkRebind?:
+    | ((input: {
+        readonly oldNativeSessionId: string
+        readonly newNativeSessionId: string
+        readonly executorId: string
+      }) => { readonly ok: true; readonly bindingGeneration: number } | { readonly ok: false })
+    | undefined
   recordInputConsumption?:
     | ((
         inputId: string,

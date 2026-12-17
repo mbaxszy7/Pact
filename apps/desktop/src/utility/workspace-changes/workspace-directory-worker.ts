@@ -1,19 +1,27 @@
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open, readlink, stat } from 'node:fs/promises'
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { lstat, open, readlink, realpath, stat, type FileHandle } from 'node:fs/promises'
+import { basename, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
+import {
+  hasWindowsReservedDeviceSegment,
+  isRemoteSensitivePath,
+  isUncOrDevicePath,
+} from '@pact/contracts'
 import {
   directoryFileOperationInputSchema,
   directoryFileOperationResultSchema,
   MAX_DIRECTORY_DEPTH,
   PROJECT_FILE_PREVIEW_BYTES,
+  PROJECT_IMAGE_INSPECT_HEADER_BYTES,
   PROJECT_IMAGE_PREVIEW_BYTES,
+  PROJECT_IMAGE_STREAM_BYTES,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts/directory-file-operations'
 
 import {
+  inspectRasterImageFromHandle,
   parseRasterImageHeader,
   withinRasterDecodeBudget,
   type RasterImageMimeType,
@@ -21,12 +29,67 @@ import {
 
 const MAX_SYMLINK_HOPS = 16
 const IMAGE_READ_CHUNK_BYTES = 64 * 1024
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.bz2',
+  '.xz',
+  '.7z',
+  '.rar',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.dmg',
+  '.pkg',
+  '.msi',
+  '.appimage',
+  '.wasm',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.eot',
+  '.mp3',
+  '.wav',
+  '.flac',
+  '.ogg',
+  '.m4a',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.bin',
+  '.dat',
+  '.class',
+  '.jar',
+  '.pyc',
+  '.o',
+  '.a',
+  '.lib',
+])
 const IMAGE_EXTENSION_MIME: Readonly<Record<string, RasterImageMimeType>> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
 }
 
 type FailureCode = Extract<DirectoryFileOperationResult, { ok: false }>['code']
@@ -110,11 +173,13 @@ async function enterDirectory(input: DirectoryFileOperationInput): Promise<void>
 async function readPreview(
   leaf: string,
   deadlineAt: number,
+  allowBinaryFallback = false,
 ): Promise<DirectoryFileOperationResult> {
   if (Date.now() >= deadlineAt) throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
   const named = await lstat(leaf, { bigint: true })
   if (!named.isFile() || named.isSymbolicLink())
     throw new DirectoryFileError('UNSUPPORTED', 'This link does not point to a file.')
+  const ext = extname(leaf).toLowerCase()
   const handle = await open(
     leaf,
     constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
@@ -123,6 +188,30 @@ async function readPreview(
     const before = await handle.stat({ bigint: true })
     if (!before.isFile() || !sameObject(named, before))
       throw new DirectoryFileError('PATH_CHANGED', 'This file changed while being read. Try again.')
+    if (allowBinaryFallback && KNOWN_BINARY_EXTENSIONS.has(ext)) {
+      const stillNamed = await lstat(leaf, { bigint: true })
+      if (!stableVersion(before, stillNamed) || stillNamed.isSymbolicLink()) {
+        throw new DirectoryFileError(
+          'PATH_CHANGED',
+          'This file changed while being read. Try again.',
+        )
+      }
+      const byteLength = Number(before.size)
+      return {
+        ok: true,
+        existed: true,
+        hash: null,
+        bytes: byteLength,
+        mode: Number(before.mode & 0o7777n),
+        device: before.dev.toString(),
+        inode: before.ino.toString(),
+        binary: {
+          byteLength,
+          extension: ext.slice(0, 32),
+          updatedAt: new Date(Number(before.mtimeMs)).toISOString(),
+        },
+      }
+    }
     if (before.size > BigInt(PROJECT_FILE_PREVIEW_BYTES))
       throw new DirectoryFileError('TOO_LARGE', 'This file is too large to preview.')
     const buffer = Buffer.alloc(Number(before.size) + 1)
@@ -145,12 +234,45 @@ async function readPreview(
     )
       throw new DirectoryFileError('PATH_CHANGED', 'This file changed while being read. Try again.')
     const bytes = buffer.subarray(0, length)
-    if (bytes.includes(0))
+    if (bytes.includes(0)) {
+      if (allowBinaryFallback) {
+        return {
+          ok: true,
+          existed: true,
+          hash: null,
+          bytes: length,
+          mode: Number(after.mode & 0o7777n),
+          device: after.dev.toString(),
+          inode: after.ino.toString(),
+          binary: {
+            byteLength: length,
+            extension: ext.slice(0, 32),
+            updatedAt: new Date(Number(after.mtimeMs)).toISOString(),
+          },
+        }
+      }
       throw new DirectoryFileError('UNSUPPORTED', 'Binary files cannot be previewed.')
+    }
     let content: string
     try {
       content = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     } catch {
+      if (allowBinaryFallback) {
+        return {
+          ok: true,
+          existed: true,
+          hash: null,
+          bytes: length,
+          mode: Number(after.mode & 0o7777n),
+          device: after.dev.toString(),
+          inode: after.ino.toString(),
+          binary: {
+            byteLength: length,
+            extension: ext.slice(0, 32),
+            updatedAt: new Date(Number(after.mtimeMs)).toISOString(),
+          },
+        }
+      }
       throw new DirectoryFileError('UNSUPPORTED', 'This file is not valid UTF-8 text.')
     }
     const preview: DirectoryFileOperationResult = {
@@ -226,6 +348,12 @@ async function enterContainedImagePath(
     // oxlint-disable-next-line no-await-in-loop -- Each component is checked against the anchored cwd before stepping.
     const named = await lstat(`./${component}`, { bigint: true })
     if (named.isSymbolicLink()) {
+      if (input.forbidSymlinks) {
+        throw new DirectoryFileError(
+          'UNSUPPORTED',
+          'Linked paths cannot be traversed for external image previews.',
+        )
+      }
       hops += 1
       if (hops > MAX_SYMLINK_HOPS)
         throw new DirectoryFileError('UNSUPPORTED', 'Too many symbolic links.')
@@ -295,6 +423,163 @@ async function enterContainedImagePath(
   throw new DirectoryFileError('UNSUPPORTED', 'This path does not point to an image file.')
 }
 
+const PACT_INTERNAL_SQLITE_FILE_RE =
+  /^(?:pact\.sqlite(?:-wal|-shm)?|\.pact-writer\.sqlite(?:-wal|-shm)?)$/iu
+
+function isBlockedExternalTargetPath(
+  candidatePath: string,
+  blockedRoots: readonly string[] | undefined,
+): boolean {
+  const resolvedCandidate = resolve(candidatePath)
+  if (PACT_INTERNAL_SQLITE_FILE_RE.test(basename(resolvedCandidate))) return true
+  for (const blockedRoot of blockedRoots ?? []) {
+    if (!blockedRoot) continue
+    const lhs =
+      process.platform === 'win32' ? resolve(blockedRoot).toLowerCase() : resolve(blockedRoot)
+    const rhs = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate
+    const rel = relative(lhs, rhs)
+    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Resolves an explicit external target path inside this killable worker process so slow or
+ * unresponsive mounted filesystems never block Utility's main event loop or concurrency slots.
+ */
+async function resolveExternalTargetInput(input: DirectoryFileOperationInput): Promise<{
+  readonly effectiveInput: DirectoryFileOperationInput
+  readonly canonicalPath?: string
+}> {
+  if (!input.externalTargetPath) return { effectiveInput: input }
+  let canonicalPath: string
+  try {
+    canonicalPath = await realpath(input.externalTargetPath)
+  } catch {
+    throw new DirectoryFileError('PATH_CHANGED', 'This file could not be found.')
+  }
+  if (Date.now() >= input.deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
+  }
+  if (isUncOrDevicePath(canonicalPath) || hasWindowsReservedDeviceSegment(canonicalPath)) {
+    throw new DirectoryFileError(
+      'PERMISSION_DENIED',
+      'Network share or system device paths cannot be previewed.',
+    )
+  }
+  if (isBlockedExternalTargetPath(canonicalPath, input.blockedExternalRoots)) {
+    throw new DirectoryFileError('PERMISSION_DENIED', 'Pact internal files cannot be previewed.')
+  }
+  if (input.remoteRestricted && isRemoteSensitivePath(canonicalPath)) {
+    throw new DirectoryFileError(
+      'PERMISSION_DENIED',
+      'Access to sensitive or system paths is blocked remotely.',
+    )
+  }
+  const volumeRoot = parse(canonicalPath).root
+  if (!volumeRoot) {
+    throw new DirectoryFileError('UNSUPPORTED', 'The file root is unavailable.')
+  }
+  const rootStat = await lstat(volumeRoot, { bigint: true })
+  if (Date.now() >= input.deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new DirectoryFileError('UNSUPPORTED', 'The file root is unavailable.')
+  }
+  const relFromVolume = relative(volumeRoot, canonicalPath)
+  if (!isContainedRelativePath(relFromVolume)) {
+    throw new DirectoryFileError('UNSUPPORTED', 'This file path is invalid.')
+  }
+  const parts = relFromVolume.split(sep).filter(Boolean)
+  const name = parts.pop()
+  if (!name || parts.length > MAX_DIRECTORY_DEPTH) {
+    throw new DirectoryFileError('UNSUPPORTED', 'This file path is too deeply nested to preview.')
+  }
+  process.chdir(volumeRoot)
+  return {
+    canonicalPath,
+    effectiveInput: {
+      ...input,
+      rootPath: volumeRoot,
+      rootDevice: rootStat.dev.toString(),
+      rootInode: rootStat.ino.toString(),
+      directories: parts,
+      name,
+      forbidSymlinks: true,
+    },
+  }
+}
+
+async function inspectOpenImageHandle(
+  handle: FileHandle,
+  before: BigIntStats,
+  leaf: string,
+  leafName: string,
+  relativePath: string,
+  expectedMime: RasterImageMimeType,
+  deadlineAt: number,
+): Promise<DirectoryFileOperationResult> {
+  const totalBytes = Number(before.size)
+  const inspected = await inspectRasterImageFromHandle(handle, totalBytes, {
+    prefixBytes: PROJECT_IMAGE_INSPECT_HEADER_BYTES,
+    chunkBytes: IMAGE_READ_CHUNK_BYTES,
+    deadlineAt,
+  })
+  if (inspected.timedOut || Date.now() >= deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+  }
+  const after = await handle.stat({ bigint: true })
+  const stillNamed = await lstat(leaf, { bigint: true })
+  if (
+    inspected.truncated ||
+    inspected.prefixLength <= 0 ||
+    !stableVersion(before, after) ||
+    !stableVersion(after, stillNamed) ||
+    stillNamed.isSymbolicLink()
+  ) {
+    throw new DirectoryFileError('PATH_CHANGED', 'This image changed while being read. Try again.')
+  }
+  const header = inspected.header
+  if (!header || header.mimeType !== expectedMime) {
+    throw new DirectoryFileError(
+      'UNSUPPORTED',
+      'File contents do not match a valid supported image.',
+    )
+  }
+  if (!withinRasterDecodeBudget(totalBytes, header)) {
+    throw new DirectoryFileError(
+      'TOO_LARGE',
+      'Image dimensions exceed the preview decoding budget.',
+    )
+  }
+  if (Date.now() >= deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+  }
+  const canonicalPath = resolve(process.cwd(), leafName)
+  return {
+    ok: true,
+    existed: true,
+    hash: null,
+    bytes: totalBytes,
+    mode: Number(after.mode & 0o7777n),
+    device: after.dev.toString(),
+    inode: after.ino.toString(),
+    resolvedPath: canonicalPath,
+    imageInspect: {
+      relativePath,
+      canonicalPath,
+      mimeType: header.mimeType,
+      width: header.width,
+      height: header.height,
+      mtimeNs: after.mtimeNs.toString(),
+      ctimeNs: after.ctimeNs.toString(),
+    },
+  }
+}
+
 async function readImagePreview(
   input: DirectoryFileOperationInput,
 ): Promise<DirectoryFileOperationResult> {
@@ -319,8 +604,27 @@ async function readImagePreview(
         'This image changed while being read. Try again.',
       )
     if (before.size <= 0n) throw new DirectoryFileError('UNSUPPORTED', 'This image file is empty.')
-    if (before.size > BigInt(PROJECT_IMAGE_PREVIEW_BYTES))
+    const maxBytes = Math.min(
+      input.maxBytes ?? PROJECT_IMAGE_PREVIEW_BYTES,
+      PROJECT_IMAGE_PREVIEW_BYTES,
+    )
+    if (before.size > BigInt(maxBytes)) {
+      if (input.fallbackToInspect) {
+        if (before.size > BigInt(PROJECT_IMAGE_STREAM_BYTES)) {
+          throw new DirectoryFileError('TOO_LARGE', 'Image exceeds the 32 MiB preview limit.')
+        }
+        return await inspectOpenImageHandle(
+          handle,
+          before,
+          leaf,
+          leafName,
+          relativePath,
+          expectedMime,
+          input.deadlineAt,
+        )
+      }
       throw new DirectoryFileError('TOO_LARGE', 'Image exceeds the 4 MiB preview limit.')
+    }
 
     const targetBytes = Number(before.size)
     const buffer = Buffer.allocUnsafe(targetBytes + 1)
@@ -366,6 +670,7 @@ async function readImagePreview(
     if (Date.now() >= input.deadlineAt)
       throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
 
+    const canonicalPath = resolve(process.cwd(), leafName)
     return {
       ok: true,
       existed: true,
@@ -374,14 +679,62 @@ async function readImagePreview(
       mode: Number(after.mode & 0o7777n),
       device: after.dev.toString(),
       inode: after.ino.toString(),
+      resolvedPath: canonicalPath,
       imagePreview: {
         relativePath,
         mimeType: header.mimeType,
         width: header.width,
         height: header.height,
         dataBase64: bytes.toString('base64'),
+        mtimeNs: after.mtimeNs.toString(),
+        ctimeNs: after.ctimeNs.toString(),
       },
     }
+  } finally {
+    await handle.close()
+  }
+}
+
+async function inspectImageFile(
+  input: DirectoryFileOperationInput,
+): Promise<DirectoryFileOperationResult> {
+  const { leafName, named, relativePath } = await enterContainedImagePath(input)
+  if (Date.now() >= input.deadlineAt)
+    throw new DirectoryFileError('CANCELLED', 'Image preview timed out.')
+  const expectedMime = IMAGE_EXTENSION_MIME[extname(leafName).toLowerCase()]
+  if (!expectedMime) throw new DirectoryFileError('UNSUPPORTED', 'Unsupported image format.')
+  if (!named.isFile() || named.isSymbolicLink())
+    throw new DirectoryFileError('UNSUPPORTED', 'This path is not a regular image file.')
+
+  const maxBytes = Math.min(
+    input.maxBytes ?? PROJECT_IMAGE_STREAM_BYTES,
+    PROJECT_IMAGE_STREAM_BYTES,
+  )
+  const leaf = `./${leafName}`
+  const handle = await open(
+    leaf,
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+  )
+  try {
+    const before = await handle.stat({ bigint: true })
+    if (!before.isFile() || !sameObject(named, before))
+      throw new DirectoryFileError(
+        'PATH_CHANGED',
+        'This image changed while being read. Try again.',
+      )
+    if (before.size <= 0n) throw new DirectoryFileError('UNSUPPORTED', 'This image file is empty.')
+    if (before.size > BigInt(maxBytes))
+      throw new DirectoryFileError('TOO_LARGE', 'Image exceeds the 32 MiB preview limit.')
+
+    return await inspectOpenImageHandle(
+      handle,
+      before,
+      leaf,
+      leafName,
+      relativePath,
+      expectedMime,
+      input.deadlineAt,
+    )
   } finally {
     await handle.close()
   }
@@ -390,11 +743,24 @@ async function readImagePreview(
 async function execute(input: DirectoryFileOperationInput): Promise<DirectoryFileOperationResult> {
   if (Date.now() >= input.deadlineAt)
     throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
-  if (input.operation === 'imagePreview') {
-    return readImagePreview(input)
+  const { effectiveInput, canonicalPath } = await resolveExternalTargetInput(input)
+  let result: DirectoryFileOperationResult
+  if (effectiveInput.operation === 'imagePreview') {
+    result = await readImagePreview(effectiveInput)
+  } else if (effectiveInput.operation === 'imageInspect') {
+    result = await inspectImageFile(effectiveInput)
+  } else {
+    await enterDirectory(effectiveInput)
+    result = await readPreview(
+      `./${effectiveInput.name}`,
+      effectiveInput.deadlineAt,
+      Boolean(effectiveInput.allowBinaryFallback),
+    )
   }
-  await enterDirectory(input)
-  return readPreview(`./${input.name}`, input.deadlineAt)
+  if (result.ok && canonicalPath && !result.resolvedPath) {
+    return { ...result, resolvedPath: canonicalPath }
+  }
+  return result
 }
 
 const parentPort = process.parentPort

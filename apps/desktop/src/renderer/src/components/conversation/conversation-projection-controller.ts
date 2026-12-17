@@ -1,5 +1,4 @@
 import type {
-  AnchoredComment,
   ConversationPage,
   ConversationPatch,
   NativePermissionRequest,
@@ -19,10 +18,13 @@ import { RpcError, unwrapRpcResult } from '../../rpc-result'
 import {
   advanceObservationFloor,
   advanceSkippedNewerFloor,
+  applyActivityReadingWindowUpdate,
   applyPatchRemovedMessageSequences,
   canReuseActiveLatestRead,
   canStashWarmWindowEntry,
   clearReachedFloor,
+  collectActiveActivityTargets,
+  evaluateConversationPageRecovery,
   hasExplicitAroundNavigation,
   INITIAL_SYNC_TIMEOUT_MS,
   isBeforeObservationFloor,
@@ -31,7 +33,11 @@ import {
   pruneRemovedMessageSequences,
   queuePendingPageNavigation,
   readActivityBody,
+  readDraftComments,
+  readRunArtifactsPage,
   readSentComments,
+  resolveLatestCompleteAssistantSequence,
+  retainLiveNativeInputDrafts,
   type ActiveInitialReadOwner,
   type ActivePageRead,
   type ConversationProjectionCallbacks,
@@ -49,18 +55,15 @@ import {
 import {
   activitySegmentKey,
   closeRunArtifacts as closeWindowRunArtifacts,
-  collectActiveProtectedSegmentKeys,
   conversationWindowStartOrder,
   DEFAULT_MAX_WARM_WINDOW_BYTES,
   isRunResponseComplete,
-  MAX_RESIDENT_ACTIVITY_SEGMENTS,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
   mergeRunArtifactPage,
   mergeSentComments,
   nativeInputRequests,
-  pruneResidentActivityState,
   WarmWindowCache,
   windowFromPage,
   withCommentError,
@@ -881,20 +884,10 @@ export class ConversationProjectionController {
     const activeWindow = this.window?.view.sessionId === page.sessionId ? this.window : undefined
     const latestRun = activeWindow?.latestRun ?? page.header.latestRun
     const candidateRuns = activeWindow?.view.runs ?? page.runs
-    const activeTargets: Array<{ runId: string; segmentOrdinal: number; key: string }> = []
-    const seenKeys = new Set<string>()
-    const addActiveRun = (
-      candidate: Extract<ConversationPage, { scope: 'messages' }>['runs'][number] | undefined,
-    ): void => {
-      if (!candidate || !['starting', 'running', 'recovering'].includes(candidate.status)) return
-      const segmentOrdinal = candidate.steerSummary?.activeSegmentOrdinal ?? 0
-      const segKey = activitySegmentKey(candidate.id, segmentOrdinal)
-      if (seenKeys.has(segKey) || activeTargets.length >= MAX_RESIDENT_ACTIVITY_SEGMENTS) return
-      seenKeys.add(segKey)
-      activeTargets.push({ runId: candidate.id, segmentOrdinal, key: segKey })
-    }
-    addActiveRun(latestRun)
-    for (const candidate of candidateRuns) addActiveRun(candidate)
+    const { targets: activeTargets, seenKeys } = collectActiveActivityTargets(
+      candidateRuns,
+      latestRun,
+    )
 
     const activeIdsSignature = activeTargets.map((item) => item.key).join(',')
     const key = `${page.sessionId}:${dataUpdatedAt}:${activeWindow?.view.observation.incarnation ?? page.observation.incarnation}:${activeWindow?.view.observation.sequence ?? page.observation.sequence}:${activeIdsSignature}`
@@ -1189,54 +1182,28 @@ export class ConversationProjectionController {
     const current = this.window
     if (!current || ((reading || automatic) && !this.visible)) return
     const key = activitySegmentKey(runId, segmentOrdinal)
-    const existing = current.activitySegments[key]
-    if (!reading && !automatic && !existing) return
-    const activeKeys = collectActiveProtectedSegmentKeys(current.view.runs, current.latestRun)
-    const nextSegments: Record<string, ResidentActivitySegment> = { ...current.activitySegments }
-    let clock = current.activitySegmentClock
+    if (!reading && !automatic && !current.activitySegments[key]) return
     if (!reading && !automatic) {
       this.pendingActivityLoads = this.pendingActivityLoads.filter((entry) => entry.key !== key)
-      if (activeKeys.has(key) && existing) {
-        nextSegments[key] = { ...existing, manual: undefined }
-      } else {
-        delete nextSegments[key]
-      }
-      if (this.activityError?.key === key) this.activityError = undefined
-    } else {
-      clock += 1
-      nextSegments[key] = {
-        key,
-        runId,
-        segmentOrdinal,
-        manual: reading || (automatic && existing?.manual) ? true : undefined,
-        truncated: existing?.truncated ?? false,
-        observation: existing?.observation ?? current.view.observation,
-        lastUsedAt: clock,
-      }
     }
-    const pruned = pruneResidentActivityState({
-      activities: current.view.activities,
-      activityMeta: current.activityMeta,
-      activityBodyResync: current.activityBodyResync,
-      activitySegments: nextSegments,
-      retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
-      protectedSegmentKeys: activeKeys,
+    const { nextWindow, clearError } = applyActivityReadingWindowUpdate({
+      current,
+      runId,
+      segmentOrdinal,
+      reading,
+      automatic,
     })
+    if (clearError && this.activityError?.key === key) this.activityError = undefined
     if (
       this.expandedActivityBody &&
-      !pruned.activities.some((activity) => activity.id === this.expandedActivityBody?.activityId)
+      !nextWindow.view.activities.some(
+        (activity) => activity.id === this.expandedActivityBody?.activityId,
+      )
     ) {
       this.bodyRequestGeneration += 1
       this.expandedActivityBody = undefined
     }
-    this.commitWindow({
-      ...current,
-      view: { ...current.view, activities: pruned.activities },
-      activityMeta: pruned.activityMeta,
-      activityBodyResync: pruned.activityBodyResync,
-      activitySegments: pruned.activitySegments,
-      activitySegmentClock: clock,
-    })
+    this.commitWindow(nextWindow)
   }
 
   selectActivityReading(runId: string, reading: boolean, segmentOrdinal = 0): void {
@@ -1688,24 +1655,12 @@ export class ConversationProjectionController {
           )
         }
         if (isGapRecoveryRun || incarnationChanged) {
-          const activeSeen = new Set<string>()
-          const activeList: Array<{ runId: string; ordinal: number; key: string }> = []
-          const addActive = (
-            candidate: ConversationWindow['view']['runs'][number] | undefined,
-          ): void => {
-            if (!candidate || !['starting', 'running', 'recovering'].includes(candidate.status))
-              return
-            const ordinal = candidate.steerSummary?.activeSegmentOrdinal ?? 0
-            const segKey = activitySegmentKey(candidate.id, ordinal)
-            if (activeSeen.has(segKey) || activeList.length >= MAX_RESIDENT_ACTIVITY_SEGMENTS)
-              return
-            activeSeen.add(segKey)
-            activeList.push({ runId: candidate.id, ordinal, key: segKey })
-          }
-          addActive(next.latestRun)
-          for (const candidate of next.view.runs) addActive(candidate)
+          const { targets: activeList, seenKeys: activeSeen } = collectActiveActivityTargets(
+            next.view.runs,
+            next.latestRun,
+          )
           for (const item of activeList) {
-            void this.loadActivities(item.runId, item.ordinal, true)
+            void this.loadActivities(item.runId, item.segmentOrdinal, true)
           }
           for (const segment of Object.values(next.activitySegments)) {
             if (!segment.manual || activeSeen.has(segment.key)) continue
@@ -1863,44 +1818,25 @@ export class ConversationProjectionController {
     this.loadingArtifacts = { userMessageId, agentId, ...(roleId ? { roleId } : {}) }
     this.artifactError = undefined
     this.emit()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let rejectCancelled: (() => void) | undefined
     try {
-      const cancelled = new Promise<never>((_resolve, reject) => {
-        rejectCancelled = () => reject(new Error('Saved change history loading was cancelled.'))
-        controller.signal.addEventListener('abort', rejectCancelled, { once: true })
-        timer = this.setTimeoutFn(
-          () => reject(new Error('Saved change history took too long. Try again.')),
-          30_000,
-        )
+      const page = await readRunArtifactsPage({
+        sessionId: targetSessionId,
+        userMessageId,
+        agentId,
+        roleId,
+        before,
+        incarnation: current.view.observation.incarnation,
+        signal: controller.signal,
+        getConversation: (input) => this.transport.getConversation(input),
+        setTimeoutFn: this.setTimeoutFn,
+        clearTimeoutFn: this.clearTimeoutFn,
       })
-      const page = unwrapRpcResult(
-        await Promise.race([
-          this.transport.getConversation({
-            scope: 'run-artifacts',
-            sessionId: targetSessionId,
-            userMessageId,
-            agentId,
-            ...(roleId ? { roleId } : {}),
-            ...(before ? { before } : {}),
-            incarnation: current.view.observation.incarnation,
-          }),
-          cancelled,
-        ]),
-      )
       if (
         controller.signal.aborted ||
         generation !== this.requestGeneration ||
         this.artifactRequest !== controller
       ) {
         return
-      }
-      if (
-        page.scope !== 'run-artifacts' ||
-        page.userMessageId !== userMessageId ||
-        page.agentId !== agentId
-      ) {
-        throw new Error('Unexpected saved change history.')
       }
       const resident = this.window
       if (resident?.view.sessionId === targetSessionId) {
@@ -1922,8 +1858,6 @@ export class ConversationProjectionController {
         this.emit()
       }
     } finally {
-      if (timer !== undefined) this.clearTimeoutFn(timer)
-      if (rejectCancelled) controller.signal.removeEventListener('abort', rejectCancelled)
       if (this.artifactRequest === controller) {
         this.artifactRequest = undefined
         this.loadingArtifacts = undefined
@@ -2137,50 +2071,25 @@ export class ConversationProjectionController {
       readonly hadGapRecoveryPending?: boolean | undefined
     },
   ): { readonly recovered: boolean; readonly pageCoversRecovery: boolean } {
-    const pageCoversResident =
-      !preMergeResident ||
-      preMergeResident.view.observation.incarnation !== page.observation.incarnation ||
-      page.observation.sequence >= preMergeResident.view.observation.sequence
-    const hadBodyResync = preMergeResident
-      ? Object.values(preMergeResident.messageMeta).some((meta) => meta.bodyResync)
-      : false
-    const neededRecovery =
-      hadBodyResync || (options?.hadGapRecoveryPending ?? this.gapRecoveryPending)
-    const pageCoversRecovery = !neededRecovery || pageCoversResident
-    const resyncCovered = Boolean(
-      !this.resyncHasIncarnationMismatch &&
-      this.latestResyncObservation &&
-      page.observation.incarnation === this.latestResyncObservation.incarnation &&
-      page.observation.sequence >= this.latestResyncObservation.sequence &&
-      pageCoversResident,
-    )
-    const recovered =
-      (startedResyncGeneration === this.resyncGeneration ||
-        resyncCovered ||
-        Boolean(options?.allowWarmGapCovered)) &&
-      pageCoversRecovery &&
-      !warmGapStillUnresolved &&
-      !Object.values(merged.messageMeta).some((meta) => meta.bodyResync)
-    return { recovered, pageCoversRecovery }
+    return evaluateConversationPageRecovery({
+      preMergeResident,
+      page,
+      merged,
+      startedResyncGeneration,
+      currentResyncGeneration: this.resyncGeneration,
+      resyncHasIncarnationMismatch: this.resyncHasIncarnationMismatch,
+      latestResyncObservation: this.latestResyncObservation,
+      warmGapStillUnresolved,
+      hadGapRecoveryPending: options?.hadGapRecoveryPending ?? this.gapRecoveryPending,
+      allowWarmGapCovered: options?.allowWarmGapCovered,
+    })
   }
 
   private latestObservedCompleteAssistantSequence(
     resident: ConversationWindow | undefined,
     headerSequence?: number,
   ): number | undefined {
-    const windowLatestAssistantSeq = resident?.view.messages.findLast(
-      (message) =>
-        message.role === 'assistant' &&
-        message.state === 'complete' &&
-        !resident.messageMeta[message.id]?.bodyResync,
-    )?.sequence
-    const headerCandidate = this.gapRecoveryPending
-      ? undefined
-      : (headerSequence ?? resident?.latestCompleteAssistantSequence)
-    if (headerCandidate !== undefined && windowLatestAssistantSeq !== undefined) {
-      return Math.max(headerCandidate, windowLatestAssistantSeq)
-    }
-    return windowLatestAssistantSeq ?? headerCandidate
+    return resolveLatestCompleteAssistantSequence(resident, this.gapRecoveryPending, headerSequence)
   }
 
   private commitWindow(next: ConversationWindow | undefined): void {
@@ -2205,17 +2114,9 @@ export class ConversationProjectionController {
     }
     this.window = next
     if (next) {
-      const now = this.now()
-      const live = nativeInputRequests(next.view)
-      const currentDrafts = this.nativeInputDrafts
-      const retained = Object.entries(currentDrafts).filter(([id, draft]) =>
-        live.some(
-          (interaction) =>
-            interaction.request.id === id && liveNativeDraft(interaction, draft, now),
-        ),
-      )
-      if (retained.length !== Object.keys(currentDrafts).length) {
-        this.nativeInputDrafts = Object.fromEntries(retained)
+      const retained = retainLiveNativeInputDrafts(this.nativeInputDrafts, next.view, this.now())
+      if (retained.changed) {
+        this.nativeInputDrafts = retained.drafts
         this.rescheduleNativeDraftExpiry()
       }
     }
@@ -2305,59 +2206,28 @@ export class ConversationProjectionController {
     this.activeDraftFetch = token
 
     void (async () => {
-      const drafts: AnchoredComment[] = []
-      let afterPosition = startAfterPosition
-      const deadline = this.now() + 10_000
       try {
-        for (let pageCount = 0; pageCount < 3; pageCount += 1) {
-          if (
-            token.cancelled ||
-            this.disposed ||
-            generation !== this.requestGeneration ||
-            reloadToken !== this.draftReloadToken
-          ) {
-            return
-          }
-          if (this.now() > deadline) {
-            throw new Error('Comment drafts timed out. Try again.')
-          }
-          const page = unwrapRpcResult(
-            // oxlint-disable-next-line eslint/no-await-in-loop -- Every keyset page depends on the previous position.
-            await this.transport.getConversation({
-              scope: 'drafts',
-              sessionId: targetSessionId,
-              expectedRevision: revision,
-              ...(afterPosition === undefined ? {} : { afterPosition }),
-            }),
-          )
-          if (page.scope !== 'drafts') throw new Error('Unexpected Comment draft page.')
-          drafts.push(...page.comments)
-          if (
-            token.cancelled ||
-            this.disposed ||
-            generation !== this.requestGeneration ||
-            reloadToken !== this.draftReloadToken
-          ) {
-            return
-          }
-          if (this.now() > deadline) {
-            throw new Error('Comment drafts timed out. Try again.')
-          }
-          if (!page.hasMore || pageCount === 2) {
-            const current = this.window
-            if (current?.view.commentsRevision !== revision) return
-            this.draftLimitExceeded = false
-            this.draftHasMore = page.hasMore
-            this.draftHasEarlier = startAfterPosition !== undefined
-            this.draftsReadyRevision = revision
-            this.draftError = false
-            this.commitWindow({ ...current, view: { ...current.view, draftComments: drafts } })
-            return
-          }
-          afterPosition = page.comments.at(-1)?.position
-          if (afterPosition === undefined) throw new Error('Comment draft page did not advance.')
-        }
-        throw new Error('Comment drafts exceeded the page limit.')
+        const result = await readDraftComments(
+          targetSessionId,
+          revision,
+          startAfterPosition,
+          () =>
+            !token.cancelled &&
+            !this.disposed &&
+            generation === this.requestGeneration &&
+            reloadToken === this.draftReloadToken,
+          (input) => this.transport.getConversation(input),
+          this.now,
+        )
+        if (result.cancelled) return
+        const current = this.window
+        if (current?.view.commentsRevision !== revision) return
+        this.draftLimitExceeded = false
+        this.draftHasMore = result.hasMore
+        this.draftHasEarlier = startAfterPosition !== undefined
+        this.draftsReadyRevision = revision
+        this.draftError = false
+        this.commitWindow({ ...current, view: { ...current.view, draftComments: result.drafts } })
       } catch {
         if (
           !token.cancelled &&

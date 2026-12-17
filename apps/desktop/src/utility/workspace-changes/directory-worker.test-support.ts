@@ -13,7 +13,7 @@ export type DirectoryWorkerFault = 'preview-grow' | 'preview-leaf-swap' | 'previ
 
 const leafSwapSource = `import fs from 'node:fs';
 const real = fs.promises;
-export const link = real.link, lstat = real.lstat, readlink = real.readlink, rename = real.rename, stat = real.stat;
+export const link = real.link, lstat = real.lstat, readlink = real.readlink, realpath = real.realpath, rename = real.rename, stat = real.stat;
 let swapped = false;
 export async function open(path, ...args) {
   if (!swapped && path === './' + process.env.PACT_TEST_FAULT_LEAF) {

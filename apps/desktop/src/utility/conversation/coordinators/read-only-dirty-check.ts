@@ -2154,7 +2154,9 @@ export async function finalizeReadOnlyGitSnapshotEntry<TPatch>(options: {
   readonly activeWriteCheckouts: ReadonlyMap<string, string>
   readonly settledAudits: Map<string, ReadOnlyGitAuditOutcome>
   readonly conversations: Parameters<typeof persistReadOnlyGitAuditOutcome<TPatch>>[0] & {
-    findRun(runId: string): Pick<AgentRun, 'nativeEffectsState'> | undefined
+    findRun(
+      runId: string,
+    ): Pick<AgentRun, 'nativeEffectsState' | 'dispatchPhase' | 'nativeEffectsReason'> | undefined
   }
   readonly publishIfOpen: (patch: TPatch) => void
   readonly run: AgentRun
@@ -2168,6 +2170,17 @@ export async function finalizeReadOnlyGitSnapshotEntry<TPatch>(options: {
     return
   }
   if (options.isClosedWithoutDrain()) return
+  const latestRun = options.conversations.findRun(options.run.id)
+  if (
+    latestRun &&
+    latestRun.nativeEffectsState === 'not_dispatched' &&
+    (latestRun.dispatchPhase === 'rejected' || latestRun.dispatchPhase === 'not_sent') &&
+    (latestRun.nativeEffectsReason === 'native_turn_not_started' ||
+      latestRun.nativeEffectsReason === 'workflow_input_withheld')
+  ) {
+    options.snapshots.delete(options.run.id)
+    return
+  }
   const baselineUnavailable = entry.baseline.status === 'unavailable'
   const audit = await evaluateReadOnlyGitAuditEntry(
     entry,

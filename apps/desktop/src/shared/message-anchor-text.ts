@@ -3,6 +3,8 @@ import remarkParse from 'remark-parse'
 import remarkRehype from 'remark-rehype'
 import { unified } from 'unified'
 
+import { remarkKeepWindowsPaths } from './remark-windows-paths'
+
 export const MESSAGE_ANCHOR_TEXT_BASIS = 'markdown-visible-v2' as const
 
 interface HastNode {
@@ -16,6 +18,7 @@ interface HastNode {
 const markdownToHast = unified()
   .use(remarkParse)
   .use(remarkGfm)
+  .use(remarkKeepWindowsPaths)
   .use(remarkRehype, { allowDangerousHtml: true })
   .use(markdownProjectionRehypePlugin)
 

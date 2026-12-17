@@ -114,6 +114,29 @@ function issueDisplayPriority(
   return issue.phase === 'resolved' ? 4 : 3
 }
 
+function defaultIsCodexArchivedSessionRejection(error: unknown, nativeSessionId: string): boolean {
+  if (typeof error !== 'string' || !nativeSessionId) return false
+  const prefix = 'Codex thread/resume rejected: '
+  if (!error.startsWith(prefix) || error.length > 1024) return false
+  const rest = error.slice(prefix.length)
+  let message = rest
+  try {
+    const parsed: unknown = JSON.parse(rest)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const candidate = Reflect.get(parsed, 'message')
+      if (typeof candidate === 'string') message = candidate
+    }
+  } catch {
+    /* Non-JSON rejection string; check raw statement directly. */
+  }
+  return ['session', 'thread'].some((subject) => {
+    const statement = `${subject} ${nativeSessionId} is archived`
+    return (
+      message === statement || message === `${statement}.` || message.startsWith(`${statement}. `)
+    )
+  })
+}
+
 /** Pure, bounded projection of durable facts; never dispatches or infers an ending. */
 export function projectSessionIssues(
   sessionId: string,
@@ -132,7 +155,8 @@ export function projectSessionIssues(
     priorityRunIds?: ReadonlySet<string> | undefined
   },
 ): SessionIssues {
-  const isCodexArchivedSessionRejection = presentation?.isArchivedRejection ?? (() => false)
+  const isCodexArchivedSessionRejection =
+    presentation?.isArchivedRejection ?? defaultIsCodexArchivedSessionRejection
   const safeNativePermissionText = presentation?.sanitize ?? (() => '')
   const activeRoleSet = presentation?.activeRoleIds
     ? new Set(presentation.activeRoleIds)
@@ -361,6 +385,22 @@ export function projectSessionIssues(
                 run.nativeEffectsState === 'not_dispatched' ||
                 run.nativeEffectsState === 'settled')))))
     if (cleanUserStop) continue
+    const supersededPreDispatchRun = Boolean(
+      contextHealthy &&
+      context &&
+      context.bindingGeneration !== undefined &&
+      run &&
+      run.bindingGeneration !== undefined &&
+      run.bindingGeneration < context.bindingGeneration &&
+      !blocked &&
+      !lostForeground &&
+      !uncertainWork &&
+      !unsettledEffects &&
+      !incomplete &&
+      !hasPendingPermission &&
+      ['not_sent', 'rejected'].includes(run.dispatchPhase ?? ''),
+    )
+    if (supersededPreDispatchRun) continue
     const carryoverPending = Boolean(
       context &&
       context.state === 'missing' &&
@@ -431,6 +471,22 @@ export function projectSessionIssues(
           : 'conversation.issue.session_checking.title'
       if (phase !== 'background_checking') titleParams = { agent: name }
       reason = ''
+    } else if (currentFailure === 'native_session_occupied') {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = agentId === 'codex' && context?.nativeSessionId ? 'fork_continue' : 'none'
+      title = `${name} is busy in another window.`
+      titleKey = 'conversation.notice.session_occupied'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (isArchivedCodexNotice) {
+      phase = 'notice'
+      noticeTone = 'warn'
+      action = 'continue_fresh'
+      title = `This ${name} thread is archived.`
+      titleKey = 'conversation.notice.session_archived'
+      titleParams = { agent: name }
+      reason = ''
     } else if (carryoverPending) {
       phase = 'notice'
       noticeTone = 'neutral'
@@ -438,22 +494,6 @@ export function projectSessionIssues(
       title =
         'Previous conversation history is no longer available locally. Send again to continue with prior context.'
       titleKey = 'conversation.notice.context_carryover_pending'
-      reason = ''
-    } else if (currentFailure === 'native_session_occupied') {
-      phase = 'notice'
-      noticeTone = 'warn'
-      action = 'none'
-      title = `This ${name} session is open in another window or terminal. Close it there, then send again.`
-      titleKey = 'conversation.notice.session_occupied'
-      titleParams = { agent: name }
-      reason = ''
-    } else if (isArchivedCodexNotice) {
-      phase = 'notice'
-      noticeTone = 'warn'
-      action = 'none'
-      title = `This ${name} session is archived. Unarchive it in ${name} or update ${name}, then send again.`
-      titleKey = 'conversation.notice.session_archived'
-      titleParams = { agent: name }
       reason = ''
     } else if (currentFailure === 'authentication_required') {
       phase = 'notice'

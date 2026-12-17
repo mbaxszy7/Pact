@@ -24,6 +24,11 @@ import {
   projectContextSchema,
   projectImageReadInputSchema,
   projectImageSchema,
+  recoverOccupiedContextInputSchema,
+  localFileRevealInputSchema,
+  localFileRevealResultSchema,
+  localHtmlBrowserOpenInputSchema,
+  localHtmlBrowserOpenResultSchema,
   projectDirectoryOpenResultSchema,
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
@@ -793,6 +798,13 @@ const bridge: DesktopBridge = {
   resumeConversationQueue: (input) => invoke(IPC_CHANNELS.resumeConversationQueue, input),
   setConversationQueueEnabled: (input) => invoke(IPC_CHANNELS.setConversationQueueEnabled, input),
   stopConversation: (input) => invoke(IPC_CHANNELS.conversationStop, input),
+  recoverOccupiedNativeContext: async (input) =>
+    rpcResultSchema(conversationPatchSchema).parse(
+      await invoke(
+        IPC_CHANNELS.conversationRecoverOccupiedContext,
+        recoverOccupiedContextInputSchema.parse(input),
+      ),
+    ),
   saveCommentDraft: (input) => invoke(IPC_CHANNELS.commentDraftSave, input),
   removeCommentDraft: (input) => invoke(IPC_CHANNELS.commentDraftRemove, input),
   resolveCommentSource: (sessionId, commentId) =>
@@ -802,6 +814,15 @@ const bridge: DesktopBridge = {
   readProjectImage: async (input) =>
     rpcResultSchema(projectImageSchema).parse(
       await invoke(IPC_CHANNELS.projectImageRead, projectImageReadInputSchema.parse(input)),
+    ),
+  cancelProjectPreviewRead: (requestId) => invoke(IPC_CHANNELS.projectPreviewCancel, requestId),
+  revealLocalFile: async (input) =>
+    rpcResultSchema(localFileRevealResultSchema).parse(
+      await invoke(IPC_CHANNELS.localFileReveal, localFileRevealInputSchema.parse(input)),
+    ),
+  openLocalHtmlInBrowser: async (input) =>
+    rpcResultSchema(localHtmlBrowserOpenResultSchema).parse(
+      await invoke(IPC_CHANNELS.localHtmlBrowserOpen, localHtmlBrowserOpenInputSchema.parse(input)),
     ),
   readWorkspaceChanges: (input) => invoke(IPC_CHANNELS.workspaceChangesRead, input),
   readWorkspaceChangeFile: (input) => invoke(IPC_CHANNELS.workspaceChangeFileRead, input),

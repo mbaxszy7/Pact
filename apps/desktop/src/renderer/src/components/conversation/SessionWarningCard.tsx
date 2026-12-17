@@ -1,9 +1,10 @@
-import { AlertCircle, Clock, Info, LoaderCircle, Square, X } from 'lucide-react'
+import { AlertCircle, Clock, GitFork, Info, LoaderCircle, Square, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import {
   agentDisplayName,
   type BackgroundStopTarget,
+  type RecoverOccupiedContextInput,
   type SessionIssue,
   type SessionIssues,
 } from '@pact/contracts'
@@ -36,16 +37,21 @@ export function SessionWarningCard({
   stoppingBackgroundRunId,
   onStopBackground,
   onOpenSetup,
+  onRecoverOccupiedContext,
+  onNotice,
 }: {
   value: SessionIssues
   enabled: boolean
   stoppingBackgroundRunId?: string | undefined
   onStopBackground?: ((target: BackgroundStopTarget) => Promise<boolean>) | undefined
   onOpenSetup?: (() => void) | undefined
+  onRecoverOccupiedContext?: ((input: RecoverOccupiedContextInput) => Promise<boolean>) | undefined
+  onNotice?: ((message: string) => void) | undefined
 }): React.JSX.Element | null {
   const { t, tKey } = useI18n()
   const [dismissedNotices, setDismissedNotices] = useState<ReadonlySet<string>>(() => new Set())
   const [stoppingTargetKey, setStoppingTargetKey] = useState<string>()
+  const [recoveringKey, setRecoveringKey] = useState<string>()
   const [error, setError] = useState<string>()
   const inFlight = useRef(false)
 
@@ -87,8 +93,61 @@ export function SessionWarningCard({
     }
   }
 
+  const performRecoverOccupied = async (
+    issue: SessionIssue,
+    mode: 'fork' | 'carryover',
+  ): Promise<void> => {
+    if (inFlight.current) return
+    const key = issueKeyOf(value.sessionId, issue)
+    const payload: RecoverOccupiedContextInput = {
+      sessionId: value.sessionId,
+      agentId: issue.agentId,
+      ...(issue.roleId ? { roleId: issue.roleId } : {}),
+      expectedGeneration: issue.generation,
+      mode,
+    }
+    inFlight.current = true
+    setRecoveringKey(key)
+    setError(undefined)
+    try {
+      if (onRecoverOccupiedContext) {
+        const ok = await onRecoverOccupiedContext(payload)
+        if (ok) {
+          onNotice?.(
+            mode === 'fork'
+              ? t('conversation.notice.fork_continue_done')
+              : t('conversation.notice.continue_fresh_done'),
+          )
+        }
+        return
+      }
+      if (typeof window === 'undefined' || !window.pact?.recoverOccupiedNativeContext) {
+        setError(t('conversation.warning.request_failed'))
+        return
+      }
+      const result = await window.pact.recoverOccupiedNativeContext(payload)
+      if (!result.ok) {
+        setError(result.error.message)
+        return
+      }
+      onNotice?.(
+        mode === 'fork'
+          ? t('conversation.notice.fork_continue_done')
+          : t('conversation.notice.continue_fresh_done'),
+      )
+    } catch (failure) {
+      setError(
+        failure instanceof Error ? failure.message : t('conversation.warning.request_failed'),
+      )
+    } finally {
+      inFlight.current = false
+      setRecoveringKey(undefined)
+    }
+  }
+
   const busy =
     Boolean(stoppingTargetKey) ||
+    Boolean(recoveringKey) ||
     visibleIssues.some((issue) => ['checking', 'background_checking'].includes(issue.phase))
   const allBackground = visibleIssues.every((issue) => issue.phase.startsWith('background_'))
 
@@ -255,12 +314,46 @@ export function SessionWarningCard({
                 />
               )}
               <span className="min-w-0 flex-1 break-words">
-                {visibleIssues.length > 1 && issue.roleDisplayName
-                  ? `${issue.roleDisplayName} · `
-                  : null}
+                {issue.roleDisplayName ? `${issue.roleDisplayName} · ` : null}
                 <span className={reasonText ? 'font-medium' : undefined}>{titleText}</span>
                 {reasonText ? <span className="opacity-80"> · {reasonText}</span> : null}
               </span>
+              {(issue.action === 'fork_continue' || issue.action === 'continue_fresh') &&
+              (onRecoverOccupiedContext ||
+                (typeof window !== 'undefined' &&
+                  typeof window.pact?.recoverOccupiedNativeContext === 'function')) ? (
+                <button
+                  type="button"
+                  data-pact-notice-recover={issue.action}
+                  disabled={!enabled || busy}
+                  onClick={() =>
+                    void performRecoverOccupied(
+                      issue,
+                      issue.action === 'fork_continue' ? 'fork' : 'carryover',
+                    )
+                  }
+                  className="pact-pressable inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-surface-inverse px-2.5 text-[12px] font-medium text-inverse transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                >
+                  {recoveringKey === key ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                      strokeWidth={2}
+                    />
+                  ) : issue.action === 'fork_continue' ? (
+                    <GitFork aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+                  ) : null}
+                  <span>
+                    {recoveringKey === key
+                      ? issue.action === 'fork_continue'
+                        ? t('conversation.notice.fork_continue_pending')
+                        : t('conversation.notice.continue_fresh_pending')
+                      : issue.action === 'fork_continue'
+                        ? t('conversation.notice.fork_continue_button')
+                        : t('conversation.notice.continue_fresh_button')}
+                  </span>
+                </button>
+              ) : null}
               {issue.action === 'open_setup' && onOpenSetup ? (
                 <button
                   type="button"

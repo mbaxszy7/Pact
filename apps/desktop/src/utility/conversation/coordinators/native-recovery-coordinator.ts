@@ -7,6 +7,7 @@ import type {
   ConversationStopInput,
   NativeAgentContext,
   NativeContinuationState,
+  RecoverOccupiedContextInput,
   RpcResult,
   RuntimeAgentId,
 } from '@pact/contracts'
@@ -33,9 +34,11 @@ import {
   resolveSessionRoleConfig,
 } from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
+import { executeRecoverOccupiedNativeContext } from './occupied-context-recovery'
 import { setBoundedMapEntry } from './read-only-dirty-check'
 
 export class NativeRecoveryCoordinator {
+  private readonly activeOccupiedRecoveries = new Set<string>()
   private readonly pendingStopRevocations = new Map<
     string,
     {
@@ -2053,5 +2056,11 @@ export class NativeRecoveryCoordinator {
       checkSignal.removeEventListener('abort', interrupted)
       controller.signal.removeEventListener('abort', ownerAborted)
     }
+  }
+
+  recoverOccupiedNativeContext(
+    input: RecoverOccupiedContextInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return executeRecoverOccupiedNativeContext(this.core, this.activeOccupiedRecoveries, input)
   }
 }

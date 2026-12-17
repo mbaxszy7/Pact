@@ -1,21 +1,31 @@
-import { ExternalLink, ImageOff, RotateCcw, X } from 'lucide-react'
+import { ExternalLink, ImageOff, Maximize2, PanelRight, RotateCcw, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
-import type { CollaborationSession } from '@pact/contracts'
+import {
+  formatLocalImageBytes,
+  isLocalImagePath,
+  isLocalSvgImagePath,
+  normalizeLocalMediaPath,
+  type CollaborationSession,
+  type ProjectPreviewRootScope,
+} from '@pact/contracts'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import {
+  isRichPayloadWithinBudget,
+  readCurrentDocumentTheme,
   RichPreviewContext,
   useRichPreviewContext,
+  utf8ByteLength,
   type LocalWorkspaceImageItem,
   type RichPreviewPayload,
 } from './rich-media-types'
+import { sanitizeSvgDocument } from './svg-sanitizer'
 
-export type { RichPreviewPayload }
+export type { LocalWorkspaceImageItem, RichPreviewPayload }
 
-const ALLOWED_LOCAL_IMAGE_EXT = /\.(?:png|jpe?g|webp|gif)$/iu
-const MAX_CACHE_ENTRIES = 24
-/** Resident cap billed against stored encoded `dataUrl` character bytes. */
+const MAX_CACHE_ENTRIES = 64
+/** Resident cap billed against stored encoded `src` string bytes (tiny for `pact-media://`). */
 const MAX_CACHE_BYTES = 16 * 1024 * 1024
 const IMAGE_CACHE_TTL_MS = 30_000
 const MAX_CLIENT_CONCURRENT_READS = 3
@@ -23,20 +33,102 @@ export const MAX_PENDING_IMAGE_QUEUE = 24
 export const MAX_DEFERRED_IMAGE_WAITERS = 64
 const IMAGE_QUEUE_WAIT_TIMEOUT_MS = 10_000
 
-interface CachedImage {
-  dataUrl: string
+export interface CachedWorkspaceImage {
+  src: string
   path: string
+  width?: number | undefined
+  height?: number | undefined
+  mimeType?: string | undefined
+  byteLength?: number | undefined
   encodedBytes: number
   version: number
   expiresAt: number
 }
 
-type ImageReadOutcome = { ok: true; dataUrl: string; path: string; version: number } | { ok: false }
+export type WorkspaceImageReadOutcome =
+  | {
+      ok: true
+      src: string
+      path: string
+      width?: number | undefined
+      height?: number | undefined
+      mimeType?: string | undefined
+      byteLength?: number | undefined
+      version: number
+    }
+  | { ok: false; errorMessage?: string | undefined }
 
-const imageCache = new Map<string, CachedImage>()
+type CacheLifecycleEvent = 'evicted' | 'expired'
+
+const imageCache = new Map<string, CachedWorkspaceImage>()
+const cacheEvictionListeners = new Map<string, Set<(reason: CacheLifecycleEvent) => void>>()
 let imageCacheBytes = 0
+let activeLightboxBytes = 0
 let cacheGeneration = 0
+let schedulerResetEpoch = 0
 let nextReadVersion = 1
+
+function subscribeCacheKeyEviction(
+  key: string,
+  onEvent: (reason: CacheLifecycleEvent) => void,
+): () => void {
+  let set = cacheEvictionListeners.get(key)
+  if (!set) {
+    set = new Set()
+    cacheEvictionListeners.set(key, set)
+  }
+  set.add(onEvent)
+  return () => {
+    const current = cacheEvictionListeners.get(key)
+    if (!current) return
+    current.delete(onEvent)
+    if (current.size === 0) cacheEvictionListeners.delete(key)
+  }
+}
+
+function notifyCacheKeyLifecycle(key: string, reason: CacheLifecycleEvent): void {
+  const listeners = cacheEvictionListeners.get(key)
+  if (!listeners || listeners.size === 0) return
+  for (const listener of listeners) {
+    listener(reason)
+  }
+}
+
+let sharedIntersectionObserver: IntersectionObserver | undefined
+const sharedObserverCallbacks = new WeakMap<Element, (isIntersecting: boolean) => void>()
+let sharedObservedElementCount = 0
+
+function observeSharedVisibility(
+  element: Element,
+  onChange: (isIntersecting: boolean) => void,
+): () => void {
+  if (typeof IntersectionObserver !== 'function') {
+    onChange(true)
+    return () => undefined
+  }
+  if (!sharedIntersectionObserver) {
+    sharedIntersectionObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          sharedObserverCallbacks.get(entry.target)?.(entry.isIntersecting)
+        }
+      },
+      { rootMargin: '200px 0px' },
+    )
+  }
+  sharedObserverCallbacks.set(element, onChange)
+  sharedObservedElementCount += 1
+  sharedIntersectionObserver.observe(element)
+  return () => {
+    sharedObserverCallbacks.delete(element)
+    sharedIntersectionObserver?.unobserve(element)
+    sharedObservedElementCount = Math.max(0, sharedObservedElementCount - 1)
+    if (sharedObservedElementCount === 0 && sharedIntersectionObserver) {
+      sharedIntersectionObserver.disconnect()
+      sharedIntersectionObserver = undefined
+    }
+  }
+}
 
 interface QueuedWaiter {
   wake: () => void
@@ -49,7 +141,7 @@ interface InFlightImageRead {
   version: number
   invalidated: boolean
   generation: number
-  promise: Promise<ImageReadOutcome>
+  promise: Promise<WorkspaceImageReadOutcome>
   cancelQueued?: (() => void) | undefined
 }
 
@@ -78,40 +170,95 @@ export function getWorkspaceImageSchedulerStatsForTests(): {
   queued: number
   deferred: number
   wakes: number
+  cacheEntries: number
+  cacheBytes: number
+  lightboxBytes: number
+  observedElements: number
 } {
   return {
     active: activeClientReads,
     queued: pendingQueue.length,
     deferred: deferredWaiters.size,
     wakes: deferredWakeCountForTests,
+    cacheEntries: imageCache.size,
+    cacheBytes: imageCacheBytes,
+    lightboxBytes: activeLightboxBytes,
+    observedElements: sharedObservedElementCount,
   }
 }
 
+/**
+ * Clears cached image payloads and cancels un-dispatched queued/deferred work (used on host switch).
+ * Already-dispatched bridge calls retain their physical concurrency slot until actual settlement so
+ * switching hosts never allows overlapping hosts to exceed `MAX_CLIENT_CONCURRENT_READS` or corrupt
+ * the new host's slot accounting.
+ */
 export function clearWorkspaceImageCache(): void {
-  resetWorkspaceImageCacheForTests()
+  cacheGeneration += 1
+  // Clear deferred waiters BEFORE cancelling queued items so cancel callbacks cannot wake and
+  // re-enqueue stale host waiters during teardown.
+  deferredWaiters.clear()
+  for (const entry of inFlightReads.values()) {
+    entry.invalidated = true
+  }
+  inFlightReads.clear()
+  for (const waiter of pendingQueue.splice(0)) waiter.cancel()
+  const evictedKeys = [...imageCache.keys()]
+  imageCache.clear()
+  imageCacheBytes = 0
+  for (const key of evictedKeys) {
+    notifyCacheKeyLifecycle(key, 'evicted')
+  }
 }
 
 export function resetWorkspaceImageCacheForTests(): void {
-  cacheGeneration += 1
-  for (const waiter of pendingQueue.splice(0)) waiter.cancel()
-  for (const entry of inFlightReads.values()) {
-    entry.invalidated = true
-    entry.state = 'settled'
-  }
-  imageCache.clear()
-  imageCacheBytes = 0
-  inFlightReads.clear()
-  deferredWaiters.clear()
+  schedulerResetEpoch += 1
+  clearWorkspaceImageCache()
+  activeLightboxBytes = 0
   activeClientReads = 0
   deferredWakeCountForTests = 0
+  cacheEvictionListeners.clear()
+  sharedIntersectionObserver?.disconnect()
+  sharedIntersectionObserver = undefined
+  sharedObservedElementCount = 0
 }
 
-function readCachedImage(key: string): CachedImage | undefined {
+function enforceImageCacheBudget(incomingBytes = 0): void {
+  const maxCacheableBytes = Math.max(0, MAX_CACHE_BYTES - activeLightboxBytes)
+  const evictedKeys: string[] = []
+  while (
+    imageCache.size > 0 &&
+    (imageCache.size >= (incomingBytes > 0 ? MAX_CACHE_ENTRIES : MAX_CACHE_ENTRIES + 1) ||
+      imageCacheBytes + incomingBytes > maxCacheableBytes)
+  ) {
+    const oldestKey = imageCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = imageCache.get(oldestKey)
+    if (oldest) imageCacheBytes -= oldest.encodedBytes
+    imageCache.delete(oldestKey)
+    evictedKeys.push(oldestKey)
+  }
+  for (const key of evictedKeys) {
+    notifyCacheKeyLifecycle(key, 'evicted')
+  }
+}
+
+function setActiveLightboxPayloadBytes(bytes: number): void {
+  const normalized = Math.max(0, bytes)
+  if (activeLightboxBytes === normalized) return
+  activeLightboxBytes = normalized
+  enforceImageCacheBudget(0)
+}
+
+export function readCachedWorkspaceImage(key: string): CachedWorkspaceImage | undefined {
   const hit = imageCache.get(key)
   if (!hit) return undefined
   if (Date.now() > hit.expiresAt) {
     imageCacheBytes -= hit.encodedBytes
     imageCache.delete(key)
+    // Defer notification to a microtask so reads occurring inside React render never trigger
+    // synchronous cross-component setState while still releasing expired DOM `img.src` refs.
+    queueMicrotask(() => notifyCacheKeyLifecycle(key, 'expired'))
     return undefined
   }
   imageCache.delete(key)
@@ -119,10 +266,18 @@ function readCachedImage(key: string): CachedImage | undefined {
   return hit
 }
 
-/**
- * Invalidates only the specific image version that failed decoding so a newer retry IPC
- * or freshly populated cache entry for the same path is never clobbered.
- */
+export function invalidateWorkspaceImageCacheKey(key: string): void {
+  const existing = imageCache.get(key)
+  if (existing) {
+    imageCacheBytes -= existing.encodedBytes
+    imageCache.delete(key)
+  }
+  const inFlight = inFlightReads.get(key)
+  if (inFlight) {
+    inFlight.invalidated = true
+  }
+}
+
 function invalidateCachedImageVersion(key: string, expectedVersion: number): void {
   const existing = imageCache.get(key)
   if (existing && existing.version === expectedVersion) {
@@ -135,31 +290,31 @@ function invalidateCachedImageVersion(key: string, expectedVersion: number): voi
   }
 }
 
-function writeCachedImage(key: string, dataUrl: string, path: string, version: number): void {
-  const encodedBytes = dataUrl.length
+function writeCachedImage(
+  key: string,
+  entry: Omit<CachedWorkspaceImage, 'encodedBytes' | 'expiresAt'>,
+): boolean {
+  const encodedBytes = entry.src.length
+  const maxCacheableBytes = Math.max(0, MAX_CACHE_BYTES - activeLightboxBytes)
+  if (encodedBytes > maxCacheableBytes) {
+    return false
+  }
   const existing = imageCache.get(key)
   if (existing) {
     imageCacheBytes -= existing.encodedBytes
     imageCache.delete(key)
   }
-  while (
-    imageCache.size > 0 &&
-    (imageCache.size >= MAX_CACHE_ENTRIES || imageCacheBytes + encodedBytes > MAX_CACHE_BYTES)
-  ) {
-    const oldestKey = imageCache.keys().next().value
-    if (oldestKey === undefined) break
-    const oldest = imageCache.get(oldestKey)
-    if (oldest) imageCacheBytes -= oldest.encodedBytes
-    imageCache.delete(oldestKey)
+  enforceImageCacheBudget(encodedBytes)
+  if (imageCacheBytes + encodedBytes > maxCacheableBytes) {
+    return false
   }
   imageCache.set(key, {
-    dataUrl,
-    path,
+    ...entry,
     encodedBytes,
-    version,
     expiresAt: Date.now() + IMAGE_CACHE_TTL_MS,
   })
   imageCacheBytes += encodedBytes
+  return true
 }
 
 function releaseClientSlot(): void {
@@ -173,16 +328,35 @@ function releaseClientSlot(): void {
   wakeNextDeferredWaiter()
 }
 
-type ImageReadSubscription =
-  | { status: 'subscribed'; promise: Promise<ImageReadOutcome>; release: () => void }
+export type WorkspaceImageReadSubscription =
+  | { status: 'subscribed'; promise: Promise<WorkspaceImageReadOutcome>; release: () => void }
   | { status: 'deferred' }
   | { status: 'saturated' }
+
+export function registerDeferredWorkspaceImageWaiter(onWake: () => void): () => void {
+  deferredWaiters.add(onWake)
+  return () => {
+    deferredWaiters.delete(onWake)
+  }
+}
+
+export function subscribeSharedProjectImageRead(
+  cacheKey: string,
+  sessionId: string,
+  path: string,
+  isSvg: boolean,
+  rootScope?: ProjectPreviewRootScope,
+): WorkspaceImageReadSubscription {
+  return subscribeWorkspaceImageRead(cacheKey, sessionId, path, isSvg, rootScope)
+}
 
 function subscribeWorkspaceImageRead(
   cacheKey: string,
   sessionId: string,
   path: string,
-): ImageReadSubscription {
+  isSvg: boolean,
+  rootScope?: ProjectPreviewRootScope,
+): WorkspaceImageReadSubscription {
   let entry = inFlightReads.get(cacheKey)
   if (entry && entry.state !== 'settled' && !entry.invalidated) {
     entry.refs += 1
@@ -197,6 +371,7 @@ function subscribeWorkspaceImageRead(
     }
 
     const generation = cacheGeneration
+    const resetEpoch = schedulerResetEpoch
     const version = nextReadVersion++
     const created: InFlightImageRead = {
       state: 'queued',
@@ -207,9 +382,11 @@ function subscribeWorkspaceImageRead(
       promise: Promise.resolve({ ok: false }),
     }
 
+    let ownsActiveSlot = false
     let slotPromise: Promise<boolean> | undefined
     if (activeClientReads < MAX_CLIENT_CONCURRENT_READS) {
       activeClientReads += 1
+      ownsActiveSlot = true
       created.state = 'dispatched'
     } else {
       slotPromise = new Promise<boolean>((resolve) => {
@@ -233,6 +410,7 @@ function subscribeWorkspaceImageRead(
           if (settled) return
           settled = true
           window.clearTimeout(waitTimer)
+          ownsActiveSlot = true
           created.state = 'dispatched'
           created.cancelQueued = undefined
           resolve(true)
@@ -244,23 +422,88 @@ function subscribeWorkspaceImageRead(
       })
     }
 
-    created.promise = (async (): Promise<ImageReadOutcome> => {
+    created.promise = (async (): Promise<WorkspaceImageReadOutcome> => {
       if (slotPromise) {
         const acquired = await slotPromise
         if (!acquired) return { ok: false }
       }
       try {
-        const result = await window.pact?.readProjectImage?.({ sessionId, path })
-        if (!result?.ok) return { ok: false }
-        const { dataUrl, relativePath } = result.value
+        if (created.invalidated || created.generation !== cacheGeneration) {
+          return { ok: false }
+        }
+        if (isSvg) {
+          const fileResult = await window.pact?.readProjectFile?.({
+            sessionId,
+            path,
+            ...(rootScope ? { rootScope } : {}),
+          })
+          if (!fileResult?.ok) {
+            return { ok: false, errorMessage: fileResult?.error.message }
+          }
+          const contentBytes = utf8ByteLength(fileResult.value.content)
+          if (!isRichPayloadWithinBudget(fileResult.value.content, contentBytes)) {
+            return { ok: false, errorMessage: 'SVG exceeds the 1 MiB preview limit.' }
+          }
+          const sanitized = sanitizeSvgDocument(fileResult.value.content, {
+            theme: readCurrentDocumentTheme(),
+          })
+          if (!sanitized) {
+            return { ok: false, errorMessage: 'This SVG file cannot be rendered safely.' }
+          }
+          const resolvedPath = fileResult.value.absolutePath || fileResult.value.relativePath
+          const payload = {
+            src: sanitized.dataUrl,
+            path: resolvedPath,
+            mimeType: 'image/svg+xml',
+            byteLength: contentBytes,
+            version: created.version,
+          }
+          if (
+            !created.invalidated &&
+            created.generation === cacheGeneration &&
+            inFlightReads.get(cacheKey) === created
+          ) {
+            const admitted = writeCachedImage(cacheKey, payload)
+            if (!admitted) {
+              return { ok: false, errorMessage: 'Preview memory budget reached.' }
+            }
+          }
+          return { ok: true, ...payload }
+        }
+
+        const result = await window.pact?.readProjectImage?.({
+          sessionId,
+          path,
+          literalPath: true,
+          ...(rootScope ? { rootScope } : {}),
+        })
+        if (!result?.ok) {
+          return { ok: false, errorMessage: result?.error.message }
+        }
+        const image = result.value
+        const src = image.mediaUrl ?? image.dataUrl
+        if (!src) return { ok: false }
+        const resolvedPath = image.absolutePath ?? image.relativePath
+        const payload = {
+          src,
+          path: resolvedPath,
+          width: image.width,
+          height: image.height,
+          mimeType: image.mimeType,
+          byteLength: image.byteLength,
+          version: created.version,
+        }
         if (
           !created.invalidated &&
           created.generation === cacheGeneration &&
           inFlightReads.get(cacheKey) === created
         ) {
-          writeCachedImage(cacheKey, dataUrl, relativePath, created.version)
+          const admitted = writeCachedImage(cacheKey, payload)
+          if (!admitted) {
+            return { ok: false, errorMessage: 'Preview memory budget reached.' }
+          }
         }
-        return { ok: true, dataUrl, path: relativePath, version: created.version }
+        return { ok: true, ...payload }
       } catch {
         return { ok: false }
       } finally {
@@ -268,7 +511,10 @@ function subscribeWorkspaceImageRead(
         if (inFlightReads.get(cacheKey) === created) {
           inFlightReads.delete(cacheKey)
         }
-        releaseClientSlot()
+        if (ownsActiveSlot && resetEpoch === schedulerResetEpoch) {
+          ownsActiveSlot = false
+          releaseClientSlot()
+        }
       }
     })()
 
@@ -285,8 +531,6 @@ function subscribeWorkspaceImageRead(
       if (released) return
       released = true
       bound.refs = Math.max(0, bound.refs - 1)
-      // Drop unmounted queued entries immediately; keep already-dispatched IPCs owned
-      // until settlement so remounts share them and late responses cannot clobber newer reads.
       if (bound.refs === 0 && bound.state === 'queued') {
         bound.cancelQueued?.()
       }
@@ -294,21 +538,32 @@ function subscribeWorkspaceImageRead(
   }
 }
 
-function cleanLocalImagePath(src: string): string {
-  return src.split(/[?#]/u)[0] ?? ''
-}
-
-function isLocalWorkspaceImagePath(src: string): boolean {
-  if (!src || src.startsWith('#')) return false
-  // Reject network URLs, data/blob/script schemes, and Windows/POSIX UNC network shares.
-  if (/^(?:\\\\|\/\/)/u.test(src)) return false
-  if (/^(?:https?|data|blob|javascript|vbscript|mailto):/iu.test(src)) return false
-  return ALLOWED_LOCAL_IMAGE_EXT.test(cleanLocalImagePath(src))
-}
-
 function basenameOf(path: string): string {
   const parts = path.split(/[\\/]/u).filter(Boolean)
   return parts.at(-1) ?? path
+}
+
+function mimeShortLabel(mimeType: string | undefined): string | undefined {
+  switch (mimeType) {
+    case 'image/png':
+      return 'PNG'
+    case 'image/jpeg':
+      return 'JPEG'
+    case 'image/webp':
+      return 'WEBP'
+    case 'image/gif':
+      return 'GIF'
+    case 'image/avif':
+      return 'AVIF'
+    case 'image/bmp':
+      return 'BMP'
+    case 'image/x-icon':
+      return 'ICO'
+    case 'image/svg+xml':
+      return 'SVG'
+    default:
+      return undefined
+  }
 }
 
 export function WorkspaceImageEmbed({
@@ -319,47 +574,113 @@ export function WorkspaceImageEmbed({
   alt?: string | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
-  const { sessionId, cacheScope, cacheVersion, onOpenLocalImage } = useRichPreviewContext()
+  const { sessionId, cacheScope, cacheVersion, rootScope, onOpenLocalImage, onOpenProjectFile } =
+    useRichPreviewContext()
   const rawSrc = (src ?? '').trim()
   const isWeb = /^https?:/iu.test(rawSrc)
-  const isLocal = isLocalWorkspaceImagePath(rawSrc)
-  const cleanPath = isLocal ? cleanLocalImagePath(rawSrc) : ''
+  const isLocal = isLocalImagePath(rawSrc)
+  const isSvg = isLocal && isLocalSvgImagePath(rawSrc)
+  const cleanPath = isLocal ? (normalizeLocalMediaPath(rawSrc) ?? '') : ''
   const [retryCount, setRetryCount] = useState(0)
   const [visible, setVisible] = useState(() => typeof IntersectionObserver !== 'function')
-  const placeholderRef = useRef<HTMLSpanElement>(null)
+  const [visibilityCycle, setVisibilityCycle] = useState(0)
+  const containerRef = useRef<HTMLSpanElement>(null)
+  const rootScopeKey = rootScope
+    ? rootScope.kind === 'main'
+      ? 'main'
+      : `wt:${rootScope.worktreeId}`
+    : 'current'
   const cacheKey =
-    sessionId && isLocal
-      ? `${sessionId}:${cacheScope ?? 'root'}:${cacheVersion ?? 0}:${cleanPath}`
+    sessionId && isLocal && cleanPath
+      ? `${sessionId}:${cacheScope ?? 'root'}:${rootScopeKey}:${cacheVersion ?? 0}:${cleanPath}`
       : undefined
   const requestKey = cacheKey ? `${cacheKey}#${retryCount}` : undefined
-  const cached = cacheKey ? readCachedImage(cacheKey) : undefined
+  // Read payload directly from the bounded cache (sole owner of large SVG / dataUrl strings).
+  const cached = visible && cacheKey ? readCachedWorkspaceImage(cacheKey) : undefined
+  const hasCached = Boolean(cached)
   const canReadBridge =
-    typeof window !== 'undefined' && typeof window.pact?.readProjectImage === 'function'
+    typeof window !== 'undefined' &&
+    (isSvg
+      ? typeof window.pact?.readProjectFile === 'function'
+      : typeof window.pact?.readProjectImage === 'function')
 
-  const [fetched, setFetched] = useState<
-    | { key: string; status: 'error' }
-    | { key: string; status: 'ready'; dataUrl: string; path: string; version: number }
+  // Component state holds ONLY lightweight metadata & lifecycle status — NEVER `src` payload strings.
+  const [embedState, setEmbedState] = useState<
+    | { key: string; status: 'error'; errorMessage?: string | undefined }
+    | {
+        key: string
+        status: 'evicted'
+        cycle: number
+        width?: number | undefined
+        height?: number | undefined
+      }
+    | {
+        key: string
+        status: 'ready'
+        cycle: number
+        path: string
+        width?: number | undefined
+        height?: number | undefined
+        mimeType?: string | undefined
+        byteLength?: number | undefined
+        version: number
+      }
     | undefined
   >()
 
-  const needsPlaceholder =
-    isLocal && Boolean(sessionId) && canReadBridge && !cached && fetched?.key !== requestKey
+  const shouldObserve = isLocal && Boolean(sessionId) && canReadBridge
 
   useEffect(() => {
-    if (!needsPlaceholder || typeof IntersectionObserver !== 'function') return undefined
-    const element = placeholderRef.current
+    if (!shouldObserve || typeof IntersectionObserver !== 'function') return undefined
+    const element = containerRef.current
     if (!element) return undefined
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries.at(-1)
-        if (!entry) return
-        setVisible(entry.isIntersecting)
-      },
-      { rootMargin: '200px 0px' },
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [needsPlaceholder])
+    return observeSharedVisibility(element, (isIntersecting) => {
+      setVisible((prev) => {
+        if (!prev && isIntersecting) {
+          setVisibilityCycle((cycle) => cycle + 1)
+        }
+        return isIntersecting
+      })
+    })
+  }, [shouldObserve])
+
+  // Subscribe to capacity eviction & TTL expiry notifications so visible embeds immediately drop
+  // stale `img.src` / closure references on eviction and perform a controlled reload on TTL expiry.
+  useEffect(() => {
+    if (!cacheKey || !requestKey) return undefined
+    return subscribeCacheKeyEviction(cacheKey, (reason) => {
+      if (reason === 'expired') {
+        setEmbedState((prev) => {
+          if (!prev || prev.key !== requestKey || prev.status !== 'ready') return prev
+          // Clear ready status so the visible effect performs one fresh reload & unmounts stale DOM src.
+          return undefined
+        })
+        return
+      }
+      setEmbedState((prev) => {
+        if (prev?.key === requestKey && prev.status === 'error') return prev
+        const width =
+          prev && (prev.status === 'ready' || prev.status === 'evicted') ? prev.width : undefined
+        const height =
+          prev && (prev.status === 'ready' || prev.status === 'evicted') ? prev.height : undefined
+        return {
+          key: requestKey,
+          status: 'evicted',
+          cycle: visibilityCycle,
+          width,
+          height,
+        }
+      })
+    })
+  }, [cacheKey, requestKey, visibilityCycle])
+
+  const isErrorForRequest =
+    embedState !== undefined && embedState.key === requestKey && embedState.status === 'error'
+  const isCapacityEvictedForCycle =
+    embedState !== undefined &&
+    embedState.key === requestKey &&
+    embedState.status === 'evicted' &&
+    embedState.cycle === visibilityCycle
 
   useEffect(() => {
     if (
@@ -367,22 +688,25 @@ export function WorkspaceImageEmbed({
       !sessionId ||
       !cacheKey ||
       !requestKey ||
-      cached ||
+      !cleanPath ||
+      hasCached ||
       !canReadBridge ||
-      !visible
+      !visible ||
+      isErrorForRequest ||
+      isCapacityEvictedForCycle
     ) {
       return undefined
     }
-    if (fetched?.key === requestKey) return undefined
+
     let active = true
     let releaseSub: (() => void) | undefined
     let onDeferredWake: (() => void) | undefined
 
     const startRead = (): void => {
       if (!active) return
-      const sub = subscribeWorkspaceImageRead(cacheKey, sessionId, cleanPath)
+      const sub = subscribeWorkspaceImageRead(cacheKey, sessionId, cleanPath, isSvg, rootScope)
       if (sub.status === 'saturated') {
-        setFetched({ key: requestKey, status: 'error' })
+        setEmbedState({ key: requestKey, status: 'error' })
         return
       }
       if (sub.status === 'deferred') {
@@ -400,14 +724,18 @@ export function WorkspaceImageEmbed({
         const outcome = await sub.promise
         if (!active) return
         if (!outcome.ok) {
-          setFetched({ key: requestKey, status: 'error' })
+          setEmbedState({ key: requestKey, status: 'error', errorMessage: outcome.errorMessage })
           return
         }
-        setFetched({
+        setEmbedState({
           key: requestKey,
           status: 'ready',
-          dataUrl: outcome.dataUrl,
+          cycle: visibilityCycle,
           path: outcome.path,
+          width: outcome.width,
+          height: outcome.height,
+          mimeType: outcome.mimeType,
+          byteLength: outcome.byteLength,
           version: outcome.version,
         })
       })()
@@ -421,13 +749,17 @@ export function WorkspaceImageEmbed({
     }
   }, [
     cacheKey,
-    cached,
     canReadBridge,
     cleanPath,
-    fetched?.key,
+    hasCached,
+    isCapacityEvictedForCycle,
+    isErrorForRequest,
     isLocal,
+    isSvg,
     requestKey,
+    rootScope,
     sessionId,
+    visibilityCycle,
     visible,
   ])
 
@@ -446,36 +778,32 @@ export function WorkspaceImageEmbed({
     )
   }
 
-  const resolved =
-    fetched && fetched.key === requestKey && fetched.status === 'error'
-      ? fetched
-      : cached
-        ? {
-            status: 'ready' as const,
-            dataUrl: cached.dataUrl,
-            path: cached.path,
-            version: cached.version,
-          }
-        : fetched && fetched.key === requestKey
-          ? fetched
-          : undefined
-
-  if (!isLocal || !sessionId || !canReadBridge || resolved?.status === 'error') {
-    const canRetry = isLocal && Boolean(sessionId) && canReadBridge && resolved?.status === 'error'
+  if (!isLocal || !sessionId || !canReadBridge || isErrorForRequest) {
+    const canRetry = isLocal && Boolean(sessionId) && canReadBridge && isErrorForRequest
+    const errorDetail =
+      embedState !== undefined && embedState.key === requestKey && embedState.status === 'error'
+        ? embedState.errorMessage
+        : undefined
+    const label = alt?.trim() || basenameOf(rawSrc) || t('message.preview.image_unavailable')
     return (
-      <span className="my-1.5 inline-flex items-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-secondary">
+      <span
+        ref={containerRef}
+        className="my-1.5 inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-secondary"
+      >
         <ImageOff
           aria-hidden="true"
           className="size-3.5 shrink-0 text-tertiary"
           strokeWidth={1.75}
         />
-        <span>{alt?.trim() || basenameOf(rawSrc) || t('message.preview.image_unavailable')}</span>
+        <span className="truncate font-medium text-primary">{label}</span>
+        {errorDetail ? <span className="truncate text-tertiary">· {errorDetail}</span> : null}
         {canRetry ? (
           <button
             type="button"
-            className="ml-1 inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-medium text-primary hover:bg-surface-raised"
+            className="ml-0.5 inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-medium text-primary hover:bg-surface-raised"
             onClick={() => {
               setVisible(true)
+              setVisibilityCycle((cycle) => cycle + 1)
               setRetryCount((n) => n + 1)
             }}
           >
@@ -487,47 +815,122 @@ export function WorkspaceImageEmbed({
     )
   }
 
-  if (resolved?.status !== 'ready') {
+  // Off-screen, capacity-evicted, or not yet hydrated in cache: preserve dimensions if known and drop <img> / src ref.
+  if (!visible || !cached) {
+    const knownDims =
+      embedState &&
+      (embedState.status === 'ready' || embedState.status === 'evicted') &&
+      embedState.width &&
+      embedState.height
+        ? {
+            width: `${Math.min(embedState.width, 512)}px`,
+            height: `${Math.min(embedState.height, 256)}px`,
+          }
+        : undefined
     return (
       <span
-        ref={placeholderRef}
-        className="my-1.5 inline-flex items-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-tertiary"
+        ref={containerRef}
+        data-pact-image-placeholder={
+          !visible ? 'offscreen' : isCapacityEvictedForCycle ? 'evicted' : 'loading'
+        }
+        style={knownDims}
+        className="my-1.5 inline-flex items-center justify-center gap-1.5 rounded-control border border-border bg-surface-muted px-2.5 py-1.5 text-caption text-tertiary"
       >
-        {t('message.preview.image_loading')}
+        {visible ? (
+          isCapacityEvictedForCycle ? (
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-medium text-primary hover:bg-surface-raised"
+              onClick={() => {
+                setVisibilityCycle((cycle) => cycle + 1)
+                setRetryCount((n) => n + 1)
+              }}
+            >
+              <RotateCcw aria-hidden="true" className="size-3" strokeWidth={1.75} />
+              <span>{t('common.retry')}</span>
+            </button>
+          ) : (
+            t('message.preview.image_loading')
+          )
+        ) : null}
       </span>
     )
   }
 
-  const name = alt?.trim() || basenameOf(resolved.path)
-  const resolvedVersion = resolved.version
+  const name = alt?.trim() || basenameOf(cached.path)
+  const resolvedVersion = cached.version
+  const openLightbox = (): void => {
+    // Always read live cache on click; if TTL expired without a prior re-render, trigger reload.
+    const liveCached = cacheKey ? readCachedWorkspaceImage(cacheKey) : undefined
+    if (!liveCached) {
+      setEmbedState(undefined)
+      setRetryCount((n) => n + 1)
+      return
+    }
+    onOpenLocalImage?.({
+      id: `${cacheKey ?? liveCached.path}@${liveCached.version}`,
+      name,
+      path: liveCached.path,
+      src: liveCached.src,
+      width: liveCached.width,
+      height: liveCached.height,
+      mimeType: liveCached.mimeType,
+      byteLength: liveCached.byteLength,
+    })
+  }
   const handleDecodeError = (): void => {
     if (cacheKey) invalidateCachedImageVersion(cacheKey, resolvedVersion)
-    if (requestKey) setFetched({ key: requestKey, status: 'error' })
+    if (requestKey) setEmbedState({ key: requestKey, status: 'error' })
   }
 
   return (
-    <button
-      type="button"
-      className="my-2 block max-w-full cursor-pointer overflow-hidden rounded-card border border-border bg-surface-muted transition-colors hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
-      aria-label={t('message.preview.image_open_aria', { name })}
-      title={resolved.path}
-      onClick={() =>
-        onOpenLocalImage?.({
-          id: `${cacheKey ?? resolved.path}@${resolvedVersion}`,
-          name,
-          path: resolved.path,
-          dataUrl: resolved.dataUrl,
-        })
-      }
-    >
-      <img
-        src={resolved.dataUrl}
-        alt={name}
-        className="block max-h-60 max-w-full object-contain"
-        loading="lazy"
-        onError={handleDecodeError}
-      />
-    </button>
+    <span ref={containerRef} className="group relative my-2 inline-block max-w-full align-top">
+      <button
+        type="button"
+        className="block max-w-full cursor-pointer overflow-hidden rounded-card border border-border bg-surface-muted transition-colors hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
+        aria-label={t('message.preview.image_open_aria', { name })}
+        title={cached.path}
+        onClick={openLightbox}
+      >
+        <img
+          src={cached.src}
+          alt={name}
+          width={cached.width}
+          height={cached.height}
+          className="block max-h-64 max-w-full object-contain"
+          loading="lazy"
+          onError={handleDecodeError}
+        />
+      </button>
+      <span className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+        <button
+          type="button"
+          className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg border border-border-strong bg-surface-raised/95 text-primary shadow-xs hover:bg-surface"
+          aria-label={t('message.preview.image_open_aria', { name })}
+          title={t('message.preview.image_fullscreen_title')}
+          onClick={(event) => {
+            event.stopPropagation()
+            openLightbox()
+          }}
+        >
+          <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+        </button>
+        {onOpenProjectFile ? (
+          <button
+            type="button"
+            className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg border border-border-strong bg-surface-raised/95 text-primary shadow-xs hover:bg-surface"
+            aria-label={t('message.preview.image_open_panel_aria', { name })}
+            title={t('message.preview.image_open_panel_title')}
+            onClick={(event) => {
+              event.stopPropagation()
+              onOpenProjectFile(cleanPath)
+            }}
+          >
+            <PanelRight aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+          </button>
+        ) : null}
+      </span>
+    </span>
   )
 }
 
@@ -539,7 +942,7 @@ function parseVersionedImageId(id: string): { cacheKey: string; version: number 
   return { cacheKey: id.slice(0, idx), version }
 }
 
-function LocalImageLightbox({
+export function LocalImageLightbox({
   image,
   suspended = false,
   onClose,
@@ -553,6 +956,19 @@ function LocalImageLightbox({
   const { t } = useI18n()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [failedId, setFailedId] = useState<string | undefined>()
+  const [zoomState, setZoomState] = useState<{ id: string; pct: number }>({
+    id: image?.id ?? '',
+    pct: 100,
+  })
+  const zoomPct = zoomState.id === (image?.id ?? '') ? zoomState.pct : 100
+
+  useEffect(() => {
+    const payloadBytes = image && !suspended ? image.src.length : 0
+    setActiveLightboxPayloadBytes(payloadBytes)
+    return () => {
+      setActiveLightboxPayloadBytes(0)
+    }
+  }, [image, suspended])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -571,6 +987,20 @@ function LocalImageLightbox({
   }, [image, suspended])
 
   if (!image) return null
+
+  const metaParts: string[] = []
+  if (image.width && image.height) metaParts.push(`${image.width} × ${image.height}`)
+  const format = mimeShortLabel(image.mimeType)
+  if (format) metaParts.push(format)
+  if (image.byteLength) metaParts.push(formatLocalImageBytes(image.byteLength))
+  const metaText = metaParts.length > 0 ? metaParts.join(' · ') : image.path
+
+  const adjustZoom = (delta: number): void => {
+    setZoomState({
+      id: image.id,
+      pct: Math.max(50, Math.min(300, zoomPct + delta)),
+    })
+  }
 
   return (
     <dialog
@@ -593,11 +1023,13 @@ function LocalImageLightbox({
           onClose()
         }}
       />
-      <div className="relative z-10 flex max-h-[88dvh] max-w-[90dvw] flex-col overflow-hidden rounded-panel border border-border-strong bg-surface shadow-dialog">
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-3.5 py-2.5">
+      <div className="relative z-10 flex max-h-[90dvh] max-w-[92dvw] flex-col overflow-hidden rounded-panel border border-border-strong bg-surface shadow-dialog">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-2.5">
           <div className="min-w-0">
             <div className="truncate text-body font-medium text-primary">{image.name}</div>
-            <div className="truncate font-mono text-caption text-tertiary">{image.path}</div>
+            <div className="truncate font-mono text-caption text-tertiary" title={image.path}>
+              {metaText}
+            </div>
           </div>
           <button
             type="button"
@@ -611,7 +1043,7 @@ function LocalImageLightbox({
             <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto bg-canvas/60 p-4">
+        <div className="relative min-h-0 flex-1 overflow-auto bg-canvas/60 p-6">
           {failedId === image.id ? (
             <div className="flex items-center justify-center gap-2 p-8 text-body text-secondary">
               <ImageOff aria-hidden="true" className="size-4 text-tertiary" strokeWidth={1.75} />
@@ -619,9 +1051,10 @@ function LocalImageLightbox({
             </div>
           ) : (
             <img
-              src={image.dataUrl}
+              src={image.src}
               alt={image.name}
-              className="mx-auto block max-h-[74dvh] max-w-full rounded-control object-contain"
+              style={{ transform: `scale(${zoomPct / 100})`, transformOrigin: 'center center' }}
+              className="mx-auto block max-h-[74dvh] max-w-full rounded-control object-contain transition-transform duration-150"
               onError={() => {
                 const parsed = parseVersionedImageId(image.id)
                 if (parsed) invalidateCachedImageVersion(parsed.cacheKey, parsed.version)
@@ -630,6 +1063,34 @@ function LocalImageLightbox({
               }}
             />
           )}
+          {failedId !== image.id ? (
+            <div className="sticky bottom-1 mx-auto mt-3 flex w-fit items-center gap-0.5 rounded-full border border-border-strong bg-surface-raised/95 px-1.5 py-1 text-caption shadow-popover">
+              <button
+                type="button"
+                aria-label={t('file.image.zoom_out_aria')}
+                className="pact-pressable grid size-6 cursor-pointer place-items-center rounded-full text-secondary hover:bg-surface-muted hover:text-primary"
+                onClick={() => adjustZoom(-25)}
+              >
+                −
+              </button>
+              <button
+                type="button"
+                title={t('file.image.zoom_toggle_title')}
+                className="pact-pressable h-6 cursor-pointer rounded-full px-2 font-mono tabular-nums text-primary hover:bg-surface-muted"
+                onClick={() => setZoomState({ id: image.id, pct: 100 })}
+              >
+                {zoomPct}%
+              </button>
+              <button
+                type="button"
+                aria-label={t('file.image.zoom_in_aria')}
+                className="pact-pressable grid size-6 cursor-pointer place-items-center rounded-full text-secondary hover:bg-surface-muted hover:text-primary"
+                onClick={() => adjustZoom(25)}
+              >
+                +
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     </dialog>
@@ -640,16 +1101,24 @@ export function RichPreviewProvider({
   session,
   cacheVersion,
   onExpandPreview,
+  onOpenProjectFile,
   suspended,
   children,
 }: {
   session: Pick<CollaborationSession, 'id' | 'worktree'>
   cacheVersion?: number | undefined
   onExpandPreview?: ((payload: RichPreviewPayload) => void) | undefined
+  onOpenProjectFile?: ((path: string) => void) | undefined
   suspended?: boolean | undefined
   children: ReactNode
 }): React.JSX.Element {
-  const [localImage, setLocalImage] = useState<LocalWorkspaceImageItem | undefined>()
+  const [localImageState, setLocalImageState] = useState<
+    { sessionId: string; image: LocalWorkspaceImageItem } | undefined
+  >()
+  if (localImageState && localImageState.sessionId !== session.id) {
+    setLocalImageState(undefined)
+  }
+  const localImage = localImageState?.sessionId === session.id ? localImageState.image : undefined
   const cacheScope = session.worktree?.id ?? session.worktree?.canonicalPath ?? 'root'
   const value = useMemo(
     () => ({
@@ -657,9 +1126,11 @@ export function RichPreviewProvider({
       cacheScope,
       cacheVersion,
       onExpandPreview,
-      onOpenLocalImage: setLocalImage,
+      onOpenLocalImage: (nextImage: LocalWorkspaceImageItem) =>
+        setLocalImageState({ sessionId: session.id, image: nextImage }),
+      onOpenProjectFile,
     }),
-    [session.id, cacheScope, cacheVersion, onExpandPreview],
+    [session.id, cacheScope, cacheVersion, onExpandPreview, onOpenProjectFile],
   )
   return (
     <RichPreviewContext.Provider value={value}>
@@ -667,7 +1138,7 @@ export function RichPreviewProvider({
       <LocalImageLightbox
         image={localImage}
         suspended={suspended}
-        onClose={() => setLocalImage(undefined)}
+        onClose={() => setLocalImageState(undefined)}
       />
     </RichPreviewContext.Provider>
   )

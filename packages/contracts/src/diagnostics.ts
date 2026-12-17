@@ -107,8 +107,10 @@ export const diagnosticRequestTypeSchema = z.enum([
   'native-input.respond.request',
   'native-input.opened.request',
   'conversation.stop.request',
+  'conversation.recover-occupied-context.request',
   'project-file.read.request',
   'project-image.read.request',
+  'project-preview.cancel.request',
   'workspace-changes.read.request',
   'workspace-changes.file-read.request',
   'workspace-changes.undo.request',
@@ -178,6 +180,7 @@ export const diagnosticNativeMethodSchema = z.enum([
   'thread/resume',
   'thread/read',
   'thread/fork',
+  'thread/unsubscribe',
   'thread/items/list',
   'thread/inject_items',
   'thread/name/set',
@@ -500,6 +503,45 @@ export const diagnosticEventSchema = z.strictObject({
       wallMs: boundedCount.optional(),
     })
     .optional(),
+  mediaPreview: z
+    .strictObject({
+      failureReason: z
+        .enum([
+          'network_share_blocked',
+          'device_path_blocked',
+          'internal_path_blocked',
+          'unsupported_format',
+          'too_large',
+          'decode_budget_exceeded',
+          'outside_workspace',
+          'not_found',
+          'timeout',
+          'busy',
+          'io_error',
+        ])
+        .optional(),
+      isExternalTarget: z.boolean().optional(),
+      transportKind: z.enum(['pact_media', 'data_url']).optional(),
+    })
+    .optional(),
+  codexOccupied: z
+    .strictObject({
+      nativeSessionHash: z
+        .string()
+        .regex(/^[a-f\d]{16,64}$/u)
+        .optional(),
+      bindingGeneration: boundedCount.optional(),
+      occupiedRecoveryMode: z
+        .enum(['internal_retry', 'auto_fork', 'manual_fork', 'carryover_detach'])
+        .optional(),
+      occupiedRemoteStatus: z
+        .enum(['idle', 'active', 'not_loaded', 'system_error', 'unknown'])
+        .optional(),
+      evictionReason: z
+        .enum(['idle_timeout', 'capacity_eviction', 'connection_replace', 'shutdown', 'other'])
+        .optional(),
+    })
+    .optional(),
   scope: z.enum(['request', 'run', 'process']).optional(),
   requestType: diagnosticRequestTypeSchema.optional(),
   nativeMethod: diagnosticNativeMethodSchema.optional(),
@@ -548,6 +590,7 @@ export const diagnosticEventSchema = z.strictObject({
     'loop_breaker',
     'shutdown',
     'process',
+    'media_preview',
   ]),
   phase: z.enum([
     'started',

@@ -1636,6 +1636,7 @@ export function ConversationView({
       session={session}
       cacheVersion={snapshot?.runs.length}
       onExpandPreview={onExpandPreview}
+      onOpenProjectFile={(path) => onOpenProjectFile({ path })}
       suspended={nativePresentationSuspended}
     >
       <main className="@container/conversation relative flex h-full min-h-0 flex-col">
@@ -2436,7 +2437,6 @@ export function ConversationView({
           onJumpToSession={onJumpToSession}
           worktreeDelivery={worktreeDelivery}
         />
-
         {replacement && replacementTask ? (
           <TaskReplacementConfirmation
             task={replacementTask}
@@ -2468,7 +2468,6 @@ export function ConversationView({
             onConfirm={() => void confirmReplacement()}
           />
         ) : null}
-
         {!archived && forkPoint?.sourceSessionId === session.id && onForkSessionCreated ? (
           <SessionForkDialog
             key={`${forkPoint.sourceSessionId}:${forkPoint.messageId}`}
@@ -2483,7 +2482,6 @@ export function ConversationView({
             suspended={nativePresentationSuspended}
           />
         ) : null}
-
         {gallery ? (
           <ImageGallery
             key={gallery.initialId}

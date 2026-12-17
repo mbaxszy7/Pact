@@ -15,6 +15,7 @@ import {
   resolveApplicationIdentity,
   resolveNativeApplicationIdentity,
 } from './application-identity'
+import { MediaPreviewGrantRegistry } from './media-preview-grant-registry'
 import { registerDesktopModules } from './modules'
 import { ApplicationUpdates } from './modules/app-updates'
 import {
@@ -63,6 +64,7 @@ let lastExitNotice: NativeLastExitNoticeStore | undefined
 let applicationMenu: ApplicationMenu | undefined
 let applicationUpdates: ApplicationUpdates | undefined
 let nativePresence: NativePresence | undefined
+let mediaPreviewGrants: MediaPreviewGrantRegistry | undefined
 let startupFailureShown = false
 
 function createPactWindow(): BrowserWindow {
@@ -151,7 +153,8 @@ async function bootstrap(): Promise<void> {
   if (process.platform === 'win32') app.setAppUserModelId(nativeIdentity.appId)
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
   if (completePackagedProductionPathProbe()) return
-  registerAppProtocol(join(__dirname, '../renderer'))
+  mediaPreviewGrants = new MediaPreviewGrantRegistry()
+  registerAppProtocol(join(__dirname, '../renderer'), mediaPreviewGrants)
   const paths = resolveRuntimePaths()
   let traffic: LogicalIpcWorkerTraffic | undefined
   if (
@@ -355,6 +358,7 @@ async function bootstrap(): Promise<void> {
     app.getPath('userData'),
     identity.macSigning,
     localTelemetry,
+    mediaPreviewGrants,
   )
 
   app.on('browser-window-created', (_, window) => {
@@ -436,6 +440,7 @@ app.once('will-quit', () => {
   applicationUpdates?.dispose()
   applicationMenu?.dispose()
   removeDesktopModules?.()
+  mediaPreviewGrants?.dispose()
   localeSettings?.dispose()
   appearanceSettings?.dispose()
 })

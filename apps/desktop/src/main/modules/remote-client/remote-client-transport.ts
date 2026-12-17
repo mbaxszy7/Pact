@@ -41,6 +41,7 @@ import {
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RPC_TIMEOUT_MS,
   remoteEncryptedAppMessageSchema,
+  remoteProjectImageWireSchema,
   remoteRelayServerMessageSchema,
   remoteSessionHandshakeMessageSchema,
   remoteTerminalCapabilitiesSchema,
@@ -108,6 +109,7 @@ const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = n
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'project-file.read.request',
   'project-image.read.request',
+  'project-image.chunk.request',
   'conversation.image.write.request',
   'conversation.image.read.request',
   'conversation.input.request',
@@ -181,6 +183,7 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'conversation.input.request',
   'conversation.image.write.request',
   'conversation.stop.request',
+  'conversation.recover-occupied-context.request',
   'conversation.returned-input.request',
   'conversation.breaker.respond.request',
   'conversation.queue.steer.request',
@@ -305,6 +308,7 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'native-input.read.request': nativeInteractionDetailsSchema,
   'conversation.interests.request': READY_ACK_VALIDATOR,
   'conversation.image.read.request': imageReadPartSchema,
+  'project-image.read.request': remoteProjectImageWireSchema,
   'conversation.get.request': conversationPageSchema,
   'session-settings.get.request': sessionSettingsEditorStateSchema,
   ...SIDEBAR_RESPONSE_VALIDATORS,
@@ -486,6 +490,7 @@ interface PendingRemoteRpc {
   readonly sentOverWire: boolean
   readonly startedAtMs: number
   readonly timer: ReturnType<typeof setTimeout>
+  readonly cleanupAbort?: (() => void) | undefined
   readonly resolve: (result: RpcResult<unknown>) => void
 }
 
@@ -616,18 +621,21 @@ export class RemoteClientTransport {
     return this.latencyMs
   }
 
-  async waitUntilConnected(timeoutMs: number = 10_000): Promise<boolean> {
-    if (this.disposed || this.haltReconnect) return false
+  async waitUntilConnected(timeoutMs: number = 10_000, signal?: AbortSignal): Promise<boolean> {
+    if (this.disposed || this.haltReconnect || signal?.aborted) return false
     if (this.state === 'connected' && this.channel) return true
     if (timeoutMs <= 0 || this.readyWaiters.size >= MAX_READY_WAITERS) return false
     return new Promise<boolean>((resolve) => {
       const done = (ok: boolean): void => {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
         this.readyWaiters.delete(done)
         resolve(ok)
       }
+      const onAbort = (): void => done(false)
       const timer = setTimeout(() => done(false), timeoutMs)
       timer.unref()
+      signal?.addEventListener('abort', onAbort, { once: true })
       this.readyWaiters.add(done)
     })
   }
@@ -676,6 +684,7 @@ export class RemoteClientTransport {
     method: RemoteAllowedRpcMethod,
     payload?: Record<string, unknown>,
     explicitTimeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<RpcResult<unknown>> {
     const startedAtMs = performance.now()
     const failBeforeSend = (
@@ -697,6 +706,10 @@ export class RemoteClientTransport {
         'RUNTIME_UNAVAILABLE',
         'Remote host disconnected before request was sent.',
       )
+    }
+
+    if (signal?.aborted) {
+      return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
     }
 
     if (this.pendingRpcs.size + this.uploadPacingQueue.length >= MAX_PENDING_RPCS) {
@@ -743,7 +756,10 @@ export class RemoteClientTransport {
 
     if (this.state !== 'connected' || !this.channel) {
       const waitBudget = Math.min(8_000, Math.max(0, Math.ceil(deadlineAt - performance.now())))
-      const ready = await this.waitUntilConnected(waitBudget)
+      const ready = await this.waitUntilConnected(waitBudget, signal)
+      if (signal?.aborted) {
+        return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
+      }
       if (
         !ready ||
         this.disposed ||
@@ -755,6 +771,10 @@ export class RemoteClientTransport {
           'Remote host is currently offline or reconnecting.',
         )
       }
+    }
+
+    if (signal?.aborted) {
+      return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
     }
 
     const remainingMs = Math.ceil(deadlineAt - performance.now())
@@ -791,8 +811,30 @@ export class RemoteClientTransport {
     }
 
     return new Promise<RpcResult<unknown>>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.pendingRpcs.delete(requestId)) return
+        clearTimeout(timer)
+        const isMutation = REMOTE_MUTATION_METHODS.has(method)
+        const code = isMutation ? 'UNCERTAIN' : 'TIMEOUT'
+        resolve({
+          ok: false,
+          error: {
+            code,
+            message: isMutation
+              ? `Remote request cancelled after sending (${method}); status uncertain.`
+              : `Remote request cancelled (${method}).`,
+          },
+        })
+        this.emitRpcFailureDiagnostic(method, 'timeout', code, 'timeout', startedAtMs)
+      }
+      const cleanupAbort = signal
+        ? () => {
+            signal.removeEventListener('abort', onAbort)
+          }
+        : undefined
       const timer = setTimeout(() => {
-        this.pendingRpcs.delete(requestId)
+        if (!this.pendingRpcs.delete(requestId)) return
+        cleanupAbort?.()
         const isMutation = REMOTE_MUTATION_METHODS.has(method)
         const code = isMutation ? 'UNCERTAIN' : 'TIMEOUT'
         resolve({
@@ -814,8 +856,10 @@ export class RemoteClientTransport {
         sentOverWire: true,
         startedAtMs,
         timer,
+        cleanupAbort,
         resolve,
       })
+      signal?.addEventListener('abort', onAbort, { once: true })
     })
   }
 
@@ -1144,6 +1188,7 @@ export class RemoteClientTransport {
       if (!pending) return
       this.pendingRpcs.delete(msg.requestId)
       clearTimeout(pending.timer)
+      pending.cleanupAbort?.()
       if (msg.ok) {
         const validator = RESPONSE_VALIDATORS[pending.method]
         const missingValue = msg.value === undefined
@@ -1337,6 +1382,7 @@ export class RemoteClientTransport {
     this.pendingRpcs.clear()
     for (const pending of entries) {
       clearTimeout(pending.timer)
+      pending.cleanupAbort?.()
       const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
       const uncertain = pending.sentOverWire && isMutation
       const code = uncertain ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'

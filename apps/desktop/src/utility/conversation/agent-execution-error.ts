@@ -31,12 +31,17 @@ export class PermissionModeRejectedError extends AgentExecutionError {
 
 /** Native resume was explicitly refused by an existing writer; no User Turn was submitted. */
 export class NativeThreadOccupiedError extends AgentExecutionError {
-  constructor() {
+  readonly remoteActive: boolean
+
+  constructor(options?: { readonly remoteActive?: boolean | undefined }) {
     super(
       'native_session_occupied',
-      'Another Codex client is using this session. Your message wasn’t sent. Rebuild to continue in Pact without affecting the other session.',
+      options?.remoteActive
+        ? 'Another Codex window is actively running this thread. Your message was not sent. Fork to continue in Pact without affecting the other window.'
+        : 'Another Codex client holds the writer lock on this thread. Your message was not sent. Fork to continue in Pact without affecting the other client.',
       false,
     )
+    this.remoteActive = options?.remoteActive === true
   }
 }
 

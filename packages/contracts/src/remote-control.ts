@@ -1,6 +1,8 @@
 import { z } from 'zod'
 
 import { conversationPatchSchema } from './conversation-contracts.js'
+import { PROJECT_IMAGE_STREAM_BYTES } from './directory-file-operations.js'
+import { hasWindowsReservedDeviceSegment, isUncOrDevicePath } from './local-image-path.js'
 import {
   collaborationSessionSchema,
   projectSchema,
@@ -31,6 +33,10 @@ export const REMOTE_CLIENT_IMAGE_CACHE_MAX_BYTES = 128 * 1024 * 1024
 export const REMOTE_CLIENT_IMAGE_ITEM_MAX_BYTES = 64 * 1024 * 1024
 export const REMOTE_CLIENT_IMAGE_CACHE_TTL_MS = 60_000
 export const REMOTE_IMAGE_PREFETCH_CHUNK_BYTES = 256 * 1024
+export const REMOTE_PROJECT_IMAGE_CHUNK_BYTES = 256 * 1024
+export const REMOTE_PROJECT_IMAGE_STREAM_TTL_MS = 5 * 60 * 1000
+export const REMOTE_PROJECT_IMAGE_MAX_GRANTS_PER_CONN = 64
+export const REMOTE_PROJECT_IMAGE_MAX_TOTAL_GRANTS = 128
 export const REMOTE_HOST_AUTH_MAX_SKEW_MS = 120_000
 export const REMOTE_DEFAULT_MONTHLY_LIMIT_BYTES = 20 * 1024 * 1024 * 1024
 
@@ -703,6 +709,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'conversation.image.write.request',
   'conversation.image.read.request',
   'conversation.stop.request',
+  'conversation.recover-occupied-context.request',
   'conversation.returned-input.request',
   'conversation.usage.get.request',
   'conversation.breaker.respond.request',
@@ -736,6 +743,8 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   // Workspace files (strictly workspaceOnly + sensitive-file deny), diffs, checkpoints & worktree delivery
   'project-file.read.request',
   'project-image.read.request',
+  'project-image.chunk.request',
+  'project-preview.cancel.request',
   'workspace-changes.read.request',
   'workspace-changes.file-read.request',
   'workspace-changes.undo.request',
@@ -780,6 +789,7 @@ export const REMOTE_ALLOWED_RPC_METHODS = new Set<string>(REMOTE_ALLOWED_RPC_MET
 export const REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST = [
   'conversation.send.request',
   'conversation.stop.request',
+  'conversation.recover-occupied-context.request',
   'conversation.returned-input.request',
   'conversation.queue.steer.request',
   'conversation.queue.return.request',
@@ -804,9 +814,12 @@ export const REMOTE_CONVERSATION_PATCH_RPC_METHODS = new Set<string>(
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
 
-const REMOTE_WORKSPACE_PATH_METHODS = new Set<string>([
+const REMOTE_PROJECT_PREVIEW_PATH_METHODS = new Set<string>([
   'project-file.read.request',
   'project-image.read.request',
+])
+
+const REMOTE_WORKSPACE_PATH_METHODS = new Set<string>([
   'working-tree-diff.file-read.request',
   'session-diff.file-read.request',
   'workspace-changes.file-read.request',
@@ -843,6 +856,9 @@ const SENSITIVE_BASENAME_PATTERNS = [
   /^\.netrc$/iu,
   /^\.pypirc$/iu,
   /^\.dockercfg$/iu,
+  /^shadow$/iu,
+  /^master\.passwd$/iu,
+  /^sudoers$/iu,
   /\.(?:pem|key|p12|pfx|jks|keystore)$/iu,
 ]
 
@@ -850,7 +866,48 @@ const SENSITIVE_PATH_PATTERNS = [
   /(?:^|\/)\.git\/(?:config|credentials|hooks(?:\/|$))/iu,
   /(?:^|\/)\.ssh(?:\/|$)/iu,
   /(?:^|\/)\.aws(?:\/|$)/iu,
+  /(?:^|\/)\.gnupg(?:\/|$)/iu,
+  /(?:^|\/)\.kube(?:\/|$)/iu,
+  /(?:^|\/)\.docker(?:\/|$)/iu,
+  /(?:^|\/)(?:private\/)?etc\/(?:passwd|shadow|master\.passwd|sudoers|ssh(?:\/|$)|ssl\/private(?:\/|$))/iu,
+  /(?:^|\/)windows\/system32\/config(?:\/|$)/iu,
+  /^proc\//iu,
+  /^sys\//iu,
 ]
+
+/**
+ * Single-source-of-truth sensitive path check for both pre-audit and post-`realpath`
+ * enforcement on Host (relative or absolute local paths).
+ */
+export function isRemoteSensitivePath(rawPath: string): boolean {
+  const slashNormalized = rawPath.trim().replaceAll('\\', '/')
+  if (!slashNormalized) return false
+  const body = /^[A-Za-z]:\//u.test(slashNormalized)
+    ? slashNormalized.slice(3)
+    : slashNormalized.startsWith('/')
+      ? slashNormalized.slice(1)
+      : slashNormalized.replace(/^\.\//u, '')
+  if (!body) return false
+  if (SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(body))) return true
+  const baseName = body.split('/').findLast(Boolean) ?? ''
+  return SENSITIVE_BASENAME_PATTERNS.some((pattern) => pattern.test(baseName))
+}
+
+export const remoteProjectImageChunkInputSchema = z.strictObject({
+  streamId: z.string().uuid(),
+  offset: z.number().int().nonnegative().max(PROJECT_IMAGE_STREAM_BYTES),
+  length: z.number().int().positive().max(REMOTE_PROJECT_IMAGE_CHUNK_BYTES),
+})
+export type RemoteProjectImageChunkInput = z.infer<typeof remoteProjectImageChunkInputSchema>
+
+export const remoteProjectImageChunkResultSchema = z.strictObject({
+  streamId: z.string().uuid(),
+  offset: z.number().int().nonnegative().max(PROJECT_IMAGE_STREAM_BYTES),
+  totalBytes: z.number().int().positive().max(PROJECT_IMAGE_STREAM_BYTES),
+  dataBase64: z.string().max(Math.ceil((REMOTE_PROJECT_IMAGE_CHUNK_BYTES * 4) / 3) + 16),
+  eof: z.boolean(),
+})
+export type RemoteProjectImageChunkResult = z.infer<typeof remoteProjectImageChunkResultSchema>
 
 /**
  * Lexically validates a remote workspace file path before it reaches Host `ProjectFileReader`.
@@ -906,6 +963,132 @@ export function validateRemoteWorkspaceRelativePath(
     }
   }
   return { ok: true, normalized: slashNormalized }
+}
+
+const FORBIDDEN_ENCODED_PATH_SEQUENCE_RE = /%(?:00|0a|0d|2e|2f|5c)/iu
+
+/**
+ * Validates a remote read-only preview path (`project-file.read.request` / `project-image.read.request`).
+ * Permits either a valid workspace-relative path OR a structurally safe local `file:///` / absolute path
+ * that Host Utility must then match against the same Project's allowlisted roots (never probing unmatched
+ * paths on disk). Always blocks UNC/device paths, home-relative paths, non-`file:` schemes, traversal,
+ * encoded separator/dot tricks, query/fragment injection, and sensitive credential/key files.
+ */
+export function validateRemoteProjectPreviewPath(
+  rawPath: unknown,
+):
+  | { readonly ok: true; readonly normalized: string }
+  | { readonly ok: false; readonly reason: string } {
+  if (typeof rawPath !== 'string') {
+    return { ok: false, reason: 'File path must be a path string.' }
+  }
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.length > 4096 || /[\0\r\n?#]/u.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'File path contains forbidden control or query characters or is empty.',
+    }
+  }
+  if (isUncOrDevicePath(trimmed) || trimmed.startsWith('~')) {
+    return {
+      ok: false,
+      reason: 'Network share, device, and home-relative paths are forbidden over remote control.',
+    }
+  }
+
+  const isFileUrl = /^file:/iu.test(trimmed)
+  const isWinAbs = /^[A-Za-z]:[\\/]/u.test(trimmed)
+  const isPosixAbs = trimmed.startsWith('/') && !trimmed.startsWith('//')
+
+  if (!isFileUrl && !isWinAbs && !isPosixAbs) {
+    return validateRemoteWorkspaceRelativePath(trimmed)
+  }
+
+  let checkPath: string
+  if (isFileUrl) {
+    if (!/^file:\/\/(?:localhost)?\//iu.test(trimmed)) {
+      return {
+        ok: false,
+        reason: 'Only local file:/// URLs are permitted for same-Project remote previews.',
+      }
+    }
+    if (FORBIDDEN_ENCODED_PATH_SEQUENCE_RE.test(trimmed)) {
+      return {
+        ok: false,
+        reason: 'Encoded path separators or traversal sequences are forbidden over remote control.',
+      }
+    }
+    const rawPathname = trimmed.replace(/^file:\/\/(?:localhost)?/iu, '')
+    try {
+      checkPath = decodeURIComponent(rawPathname)
+    } catch {
+      return {
+        ok: false,
+        reason: 'File URL contains invalid percent-encoding.',
+      }
+    }
+    if (/[\0\r\n]/u.test(checkPath)) {
+      return {
+        ok: false,
+        reason: 'File URL decodes to forbidden control characters.',
+      }
+    }
+    if (/^\/[A-Za-z]:[\\/]/u.test(checkPath)) {
+      checkPath = checkPath.slice(1)
+    }
+  } else {
+    if (trimmed.includes('%')) {
+      return {
+        ok: false,
+        reason: 'Encoded characters are forbidden in literal remote paths.',
+      }
+    }
+    if (isPosixAbs && trimmed.includes('\\')) {
+      return {
+        ok: false,
+        reason: 'Backslashes are forbidden in POSIX remote paths.',
+      }
+    }
+    checkPath = trimmed
+  }
+
+  if (isUncOrDevicePath(checkPath) || hasWindowsReservedDeviceSegment(checkPath)) {
+    return {
+      ok: false,
+      reason: 'Network share or system device paths are forbidden over remote control.',
+    }
+  }
+
+  const slashNormalized = checkPath.replaceAll('\\', '/')
+  const bodyAfterRoot = /^[A-Za-z]:\//u.test(slashNormalized)
+    ? slashNormalized.slice(3)
+    : slashNormalized.startsWith('/')
+      ? slashNormalized.slice(1)
+      : ''
+  const segments = bodyAfterRoot.split('/')
+  if (
+    segments.length === 0 ||
+    segments.some((segment) => segment === '' || segment === '.' || segment === '..')
+  ) {
+    return {
+      ok: false,
+      reason: 'Path traversal and empty segments are forbidden over remote control.',
+    }
+  }
+  if (SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(bodyAfterRoot))) {
+    return {
+      ok: false,
+      reason: 'Access to sensitive repository or credential paths is blocked remotely.',
+    }
+  }
+  const baseName = segments.at(-1) ?? ''
+  if (SENSITIVE_BASENAME_PATTERNS.some((pattern) => pattern.test(baseName))) {
+    return {
+      ok: false,
+      reason: 'Access to sensitive environment or key files is blocked remotely.',
+    }
+  }
+  return { ok: true, normalized: trimmed }
 }
 
 export type RemoteRpcAuditResult =
@@ -964,7 +1147,21 @@ export function auditRemoteRpcRequest(
   }
   const basePayload: Record<string, unknown> = rawPayload ? { ...rawPayload } : {}
 
-  // Guard 1: Workspace-only file/image/diff/undo/comment reads + sensitive file blocklist
+  // Guard 1a: Read-only same-Project preview paths (relative or controlled absolute/file:/// verified on Host)
+  if (REMOTE_PROJECT_PREVIEW_PATH_METHODS.has(method)) {
+    const input = unwrapInputRecord(basePayload)
+    const checked = validateRemoteProjectPreviewPath(input.path)
+    if (!checked.ok) {
+      return { ok: false, code: 'FORBIDDEN', message: checked.reason }
+    }
+    input.path = checked.normalized
+    if (method === 'project-file.read.request') {
+      input.workspaceOnly = true
+    }
+    return { ok: true, payload: wrapInputRecord(basePayload, input) }
+  }
+
+  // Guard 1b: Strict current-workspace relative paths across diff/undo/change-file RPCs
   if (REMOTE_WORKSPACE_PATH_METHODS.has(method)) {
     const input = unwrapInputRecord(basePayload)
     const checked = validateRemoteWorkspaceRelativePath(input.path)

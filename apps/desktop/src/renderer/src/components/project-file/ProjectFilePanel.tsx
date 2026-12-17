@@ -1,10 +1,17 @@
 import {
   AlertTriangle,
   ChevronLeft,
+  Code2,
   FileText,
+  FileWarning,
+  FolderOpen,
+  Image as ImageIcon,
   Maximize2,
   Minimize2,
+  Monitor,
   RotateCcw,
+  RotateCw,
+  Smartphone,
   TextWrap,
   X,
 } from 'lucide-react'
@@ -23,19 +30,33 @@ import type { I18nRuntime } from '@pact/i18n'
 
 import {
   buildFileLineRangeCommentAnchor,
+  formatLocalImageBytes,
+  isLocalSvgImagePath,
   type FileCommentAnchor,
   type ProjectFile,
+  type ProjectImage,
 } from '@pact/contracts'
 
+import type { PreviewTabViewMode } from '../../app/preview-tabs'
 import type { ProjectFileTarget } from '../conversation/MessageMarkdown'
 import type { FileLocation } from './file-location'
 
+import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
-import { HtmlSandboxEmbed } from '../conversation/rich-media/HtmlSandboxEmbed'
-import { isRichPayloadWithinBudget } from '../conversation/rich-media/rich-media-types'
+import {
+  isRichPayloadWithinBudget,
+  readCurrentDocumentTheme,
+  utf8ByteLength,
+} from '../conversation/rich-media/rich-media-types'
+import { sanitizeSvgDocument } from '../conversation/rich-media/svg-sanitizer'
+import { FileMoreMenu } from './FileMoreMenu'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { NATIVE_PLAIN_LINE_LIMIT, PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
+import { ProjectBinaryFallback } from './ProjectBinaryFallback'
+import { ProjectHtmlViewer, type HtmlViewportMode } from './ProjectHtmlViewer'
+import { ProjectImageViewer, revealLabelForPlatform } from './ProjectImageViewer'
+import { evaluateMarkdownPreviewAdmission, ProjectMarkdownViewer } from './ProjectMarkdownViewer'
 
 const ProjectCodeViewer = lazy(async () => {
   const module = await import('./ProjectCodeViewer')
@@ -47,6 +68,7 @@ export type FileCommentSaveOutcome = boolean | string | { conflict: true }
 export interface ProjectFilePanelState {
   target: ProjectFileTarget
   file?: ProjectFile | undefined
+  image?: ProjectImage | undefined
   loading: boolean
   error?: string | undefined
   requestId?: number | undefined
@@ -66,6 +88,15 @@ interface ProjectFilePanelProps {
   sessionId?: string | undefined
   worktreeId?: string | undefined
   platform?: string | undefined
+  tabStrip?: ReactNode | undefined
+  viewMode?: PreviewTabViewMode | undefined
+  onViewModeChange?: ((mode: PreviewTabViewMode) => void) | undefined
+  htmlViewport?: HtmlViewportMode | undefined
+  onHtmlViewportChange?: ((viewport: HtmlViewportMode) => void) | undefined
+  dirtyOnDisk?: boolean | undefined
+  reloadNonce?: number | undefined
+  onOpenProjectFile?: ((target: ProjectFileTarget) => void) | undefined
+  onStartComment?: (() => void) | undefined
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
   backLabel?: string | undefined
@@ -172,6 +203,15 @@ export function ProjectFilePanel({
   sessionId,
   worktreeId,
   platform,
+  tabStrip,
+  viewMode: controlledViewMode,
+  onViewModeChange,
+  htmlViewport: controlledHtmlViewport,
+  onHtmlViewportChange,
+  dirtyOnDisk = false,
+  reloadNonce = 0,
+  onOpenProjectFile,
+  onStartComment,
   onClose,
   onBackToSideChat,
   backLabel,
@@ -182,32 +222,149 @@ export function ProjectFilePanel({
   commentingDisabled = false,
 }: ProjectFilePanelProps): React.JSX.Element {
   const { t } = useI18n()
+  const isRemoteHost = useIsRemoteHost()
   const [wrapPlain, setWrapPlain] = useState(false)
-  const viewerLanguage = resolveViewerLanguage(state.file)
+  const [svgCheckerboard, setSvgCheckerboard] = useState(false)
+  const [uncontrolledViewport, setUncontrolledViewport] = useState<HtmlViewportMode>('desktop')
+  const htmlViewport = controlledHtmlViewport ?? uncontrolledViewport
+  const setHtmlViewport = (next: HtmlViewportMode): void => {
+    if (onHtmlViewportChange) onHtmlViewportChange(next)
+    else setUncontrolledViewport(next)
+  }
+
+  const isBinaryFile = Boolean(state.file?.binaryFallback)
+  const viewerLanguage = isBinaryFile ? undefined : resolveViewerLanguage(state.file)
+  const isHtmlPath = Boolean(state.file && /\.html?$/iu.test(state.file.relativePath))
+  const isMarkdownPath = Boolean(state.file && /\.mdx?$/iu.test(state.file.relativePath))
+  const isSvgPath = Boolean(state.file && isLocalSvgImagePath(state.file.relativePath))
+
+  // Compute exact UTF-8 byte length and Markdown complexity admission ONCE per immutable `state.file`.
+  const fileContentBytes = useMemo(
+    () =>
+      state.file && !state.file.binaryFallback ? utf8ByteLength(state.file.content) : undefined,
+    [state.file],
+  )
+  const markdownAdmission = useMemo(
+    () =>
+      state.file && !state.file.binaryFallback && isMarkdownPath
+        ? evaluateMarkdownPreviewAdmission(state.file.content, fileContentBytes)
+        : undefined,
+    [state.file, isMarkdownPath, fileContentBytes],
+  )
+
   const canPreviewHtml = Boolean(
+    state.file && !state.loading && !state.error && !isBinaryFile && isHtmlPath,
+  )
+  const canPreviewMarkdown = Boolean(
+    state.file && !state.loading && !state.error && !isBinaryFile && isMarkdownPath,
+  )
+  const canPreviewSvg = Boolean(
     state.file &&
     !state.loading &&
     !state.error &&
-    /\.html?$/iu.test(state.file.relativePath) &&
-    isRichPayloadWithinBudget(state.file.content),
+    !isBinaryFile &&
+    isSvgPath &&
+    isRichPayloadWithinBudget(state.file.content, fileContentBytes),
   )
-  const htmlRequestKey = `${state.requestId ?? ''}:${state.target.path}:${state.target.initialView ?? ''}`
-  const [htmlViewState, setHtmlViewState] = useState<{
-    key: string
-    mode: 'preview' | 'code'
-  }>({
-    key: htmlRequestKey,
-    mode: state.target.initialView === 'preview' ? 'preview' : 'code',
+  const targetIsSvg = isLocalSvgImagePath(state.target.path, {
+    literalPath: !/^file:/iu.test(state.target.path),
   })
-  if (htmlViewState.key !== htmlRequestKey) {
-    setHtmlViewState({
-      key: htmlRequestKey,
-      mode: state.target.initialView === 'preview' ? 'preview' : 'code',
+  const targetIsHtml = /\.html?$/iu.test(state.target.path)
+  const targetIsMarkdown = /\.mdx?$/iu.test(state.target.path)
+  const isLargeMarkdown = Boolean(
+    canPreviewMarkdown && markdownAdmission && !markdownAdmission.withinRenderBudget,
+  )
+
+  const previewRequestKey = `${state.requestId ?? ''}:${state.target.path}:${state.target.initialView ?? ''}`
+  const defaultPreviewMode: PreviewTabViewMode =
+    targetIsHtml || targetIsSvg
+      ? state.target.initialView === 'code' || state.target.lineStart !== undefined
+        ? 'code'
+        : 'preview'
+      : targetIsMarkdown
+        ? state.target.initialView === 'code' ||
+          state.target.lineStart !== undefined ||
+          isLargeMarkdown
+          ? 'code'
+          : 'preview'
+        : state.target.initialView === 'preview'
+          ? 'preview'
+          : 'code'
+  const [uncontrolledViewState, setUncontrolledViewState] = useState<{
+    key: string
+    mode: PreviewTabViewMode
+  }>({
+    key: previewRequestKey,
+    mode: defaultPreviewMode,
+  })
+  if (uncontrolledViewState.key !== previewRequestKey) {
+    setUncontrolledViewState({
+      key: previewRequestKey,
+      mode: defaultPreviewMode,
     })
   }
-  const showingHtmlPreview = canPreviewHtml && htmlViewState.mode === 'preview'
-  // Retain the last loaded Monaco file across transient loading transitions so the persistent
-  // Monaco editor stays mounted and swaps pooled ITextModels without a blank flash.
+  const activeViewMode: PreviewTabViewMode = controlledViewMode ?? uncontrolledViewState.mode
+  const setActiveViewMode = (mode: PreviewTabViewMode): void => {
+    if (onViewModeChange) onViewModeChange(mode)
+    else setUncontrolledViewState({ key: previewRequestKey, mode })
+  }
+
+  const supportsPreviewToggle = canPreviewHtml || canPreviewMarkdown || canPreviewSvg
+  const showingHtmlPreview = canPreviewHtml && activeViewMode === 'preview'
+  const showingMarkdownPreview = canPreviewMarkdown && activeViewMode === 'preview'
+  const showingSvgPreview = canPreviewSvg && activeViewMode === 'preview'
+
+  const sanitizedSvg = useMemo(() => {
+    if (!showingSvgPreview || !state.file) return null
+    return sanitizeSvgDocument(state.file.content, { theme: readCurrentDocumentTheme() })
+  }, [showingSvgPreview, state.file])
+
+  const fileMetaLine = useMemo(() => {
+    if (!state.file) return undefined
+    if (state.file.binaryFallback) {
+      const ext = state.file.binaryFallback.extension.replace(/^\./u, '').toUpperCase() || 'BIN'
+      return `${ext} · ${formatLocalImageBytes(state.file.binaryFallback.byteLength)}`
+    }
+    const sizeText = formatLocalImageBytes(fileContentBytes ?? 0)
+    if (canPreviewHtml) return `HTML · ${sizeText} · ${t('file.preview.meta_html_sandbox')}`
+    if (canPreviewMarkdown) {
+      return `Markdown · ${sizeText} · ${t('file.preview.meta_lines', { count: state.file.lineCount })}`
+    }
+    if (canPreviewSvg) return `SVG · ${sizeText}`
+    return `${sizeText} · ${t('file.preview.meta_lines', { count: state.file.lineCount })}`
+  }, [canPreviewHtml, canPreviewMarkdown, canPreviewSvg, fileContentBytes, state.file, t])
+
+  const showContent = Boolean(state.file && !state.loading && !state.error)
+  const showImage = Boolean(state.image && !state.loading && !state.error)
+  const isShowingRichPreview = showingHtmlPreview || showingMarkdownPreview || showingSvgPreview
+  const currentFileKey =
+    state.file && !state.file.binaryFallback
+      ? `${state.file.relativePath}:${state.file.contentHash}`
+      : undefined
+  const [activatedCodeFileKey, setActivatedCodeFileKey] = useState<string | undefined>()
+  const [hasActiveCommentDrafts, setHasActiveCommentDrafts] = useState(false)
+
+  const wantsCodeViewerVisible =
+    !isBinaryFile &&
+    !isShowingRichPreview &&
+    (showContent ||
+      (state.loading &&
+        activeViewMode === 'code' &&
+        !targetIsHtml &&
+        !targetIsSvg &&
+        !targetIsMarkdown))
+  if (
+    showContent &&
+    currentFileKey &&
+    !isShowingRichPreview &&
+    !isBinaryFile &&
+    activatedCodeFileKey !== currentFileKey
+  ) {
+    setActivatedCodeFileKey(currentFileKey)
+  }
+
+  // Retain the last loaded Monaco file ONLY once code mode has been entered so Preview-only
+  // Markdown/HTML/SVG documents never lazily import or mount hidden Monaco editors.
   const [retained, setRetained] = useState<
     | {
         file: ProjectFile
@@ -217,7 +374,14 @@ export function ProjectFilePanel({
       }
     | undefined
   >(undefined)
+  const canHydrateRetained = Boolean(
+    showContent &&
+    state.file &&
+    !state.file.binaryFallback &&
+    (!isShowingRichPreview || activatedCodeFileKey === currentFileKey),
+  )
   if (
+    canHydrateRetained &&
     state.file &&
     (retained?.file !== state.file ||
       retained.target !== state.target ||
@@ -232,24 +396,140 @@ export function ProjectFilePanel({
     })
   }
 
-  const activeContent = state.file
-    ? {
-        file: state.file,
-        target: state.target,
-        language: viewerLanguage,
-        requestId: state.requestId,
+  const shouldMountCodeViewer =
+    wantsCodeViewerVisible ||
+    (currentFileKey !== undefined && activatedCodeFileKey === currentFileKey) ||
+    hasActiveCommentDrafts
+  const activeContent = shouldMountCodeViewer
+    ? canHydrateRetained && state.file && !state.file.binaryFallback
+      ? {
+          file: state.file,
+          target: state.target,
+          language: viewerLanguage,
+          requestId: state.requestId,
+        }
+      : !isBinaryFile && retained && (Boolean(retained.language) || hasActiveCommentDrafts)
+        ? retained
+        : undefined
+    : undefined
+
+  const editorTarget = useMemo(() => {
+    if (!state.file || state.file.binaryFallback || !projectId) return undefined
+    const kind = state.file.sourceKind
+    if (kind === 'external') return undefined
+    if (kind === 'worktree') {
+      if (!state.file.sourceWorktreeId || !state.file.sourceRelativePath) return undefined
+      return {
+        projectId,
+        sessionId: undefined,
+        worktreeId: state.file.sourceWorktreeId,
+        relativePath: state.file.sourceRelativePath,
       }
-    : retained?.language
-      ? retained
-      : undefined
-  const showContent = Boolean(state.file && !state.loading && !state.error)
-  const workspacePath =
-    state.file && !state.file.isExternal
-      ? (state.file.anchorPath ?? state.file.relativePath.replaceAll('\\', '/'))
-      : undefined
-  const displayPath = state.file?.absolutePath ?? state.target.path
-  const fileLabel = state.file?.relativePath ?? state.target.path
+    }
+    if (kind === 'main') {
+      if (!state.file.sourceRelativePath) return undefined
+      return {
+        projectId,
+        sessionId: undefined,
+        worktreeId: undefined,
+        relativePath: state.file.sourceRelativePath,
+      }
+    }
+    if (state.file.isExternal) return undefined
+    const rel =
+      state.file.sourceRelativePath ??
+      state.file.anchorPath ??
+      state.file.relativePath.replaceAll('\\', '/')
+    if (!rel) return undefined
+    return {
+      projectId,
+      sessionId,
+      worktreeId,
+      relativePath: rel,
+    }
+  }, [projectId, sessionId, state.file, worktreeId])
+
+  const displayPath =
+    state.image?.absolutePath ??
+    state.file?.absolutePath ??
+    state.image?.relativePath ??
+    state.file?.relativePath ??
+    state.target.path
+  const fileLabel = state.image?.relativePath ?? state.file?.relativePath ?? state.target.path
+  const subtitlePath = (
+    state.file?.sourceKind === 'main' ||
+    state.file?.sourceKind === 'worktree' ||
+    state.file?.sourceKind === 'current'
+      ? state.file.relativePath
+      : displayPath
+  ).replaceAll('\\', '/')
   const lineLabel = formatLineLabel(state.file?.lineStart, state.file?.lineEnd, t)
+  const canRevealLocal = Boolean(
+    !isRemoteHost &&
+    sessionId &&
+    typeof window !== 'undefined' &&
+    typeof window.pact?.revealLocalFile === 'function',
+  )
+  const canOpenHtmlBrowser = Boolean(
+    !isRemoteHost &&
+    canPreviewHtml &&
+    sessionId &&
+    typeof window !== 'undefined' &&
+    typeof window.pact?.openLocalHtmlInBrowser === 'function',
+  )
+
+  const handleCopyPath = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(displayPath)
+      onNotice?.(t('file.image.copied_path'))
+    } catch {
+      onNotice?.(t('file.image.copy_failed'))
+    }
+  }
+
+  const handleRevealTarget = async (): Promise<void> => {
+    if (!sessionId || !window.pact?.revealLocalFile) return
+    try {
+      const targetPath = state.file?.absolutePath ?? state.file?.sourceRelativePath ?? displayPath
+      const targetWorktree =
+        state.file?.sourceKind === 'worktree'
+          ? state.file.sourceWorktreeId
+          : state.file?.sourceKind === 'main'
+            ? undefined
+            : worktreeId
+      const result = await window.pact.revealLocalFile({
+        sessionId,
+        path: targetPath,
+        ...(projectId ? { projectId } : {}),
+        ...(targetWorktree ? { worktreeId: targetWorktree } : {}),
+      })
+      if (!result.ok) onNotice?.(result.error.message)
+    } catch {
+      onNotice?.(t('file.preview.unavailable'))
+    }
+  }
+
+  const handleOpenInBrowser = async (): Promise<void> => {
+    if (!sessionId || !window.pact?.openLocalHtmlInBrowser) return
+    try {
+      const targetPath = state.file?.absolutePath ?? state.file?.sourceRelativePath ?? displayPath
+      const targetWorktree =
+        state.file?.sourceKind === 'worktree'
+          ? state.file.sourceWorktreeId
+          : state.file?.sourceKind === 'main'
+            ? undefined
+            : worktreeId
+      const result = await window.pact.openLocalHtmlInBrowser({
+        sessionId,
+        path: targetPath,
+        ...(projectId ? { projectId } : {}),
+        ...(targetWorktree ? { worktreeId: targetWorktree } : {}),
+      })
+      if (!result.ok) onNotice?.(result.error.message)
+    } catch {
+      onNotice?.(t('file.preview.unavailable'))
+    }
+  }
 
   return (
     <section className="flex h-full min-h-0 flex-col" aria-labelledby="project-file-title">
@@ -265,169 +545,361 @@ export function ProjectFilePanel({
           </button>
         </div>
       ) : null}
-      <header className="flex shrink-0 items-start justify-between gap-group border-b border-border px-panel py-group">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-status-info-muted text-status-info-foreground">
-            <FileText aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          </span>
-          <div className="min-w-0">
-            <h2 id="project-file-title" className="truncate text-body font-medium text-primary">
-              {fileName(fileLabel)}
-            </h2>
-            <p className="mt-0.5 truncate font-mono text-caption text-tertiary" title={displayPath}>
-              {displayPath}
-              {lineLabel ? ` · ${lineLabel}` : ''}
-            </p>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {showContent && workspacePath && projectId ? (
-            <OpenInSplitButton
-              projectId={projectId}
-              sessionId={sessionId}
-              worktreeId={worktreeId}
-              targetKind="file"
-              relativePath={workspacePath}
-              line={state.file?.lineStart ?? state.target.lineStart}
-              column={state.target.startColumn}
-              copyText={workspacePath}
+      {tabStrip}
+      {showImage && state.image ? (
+        <ProjectImageViewer
+          image={state.image}
+          targetPath={state.target.path}
+          requestId={state.requestId}
+          sessionId={sessionId}
+          projectId={projectId}
+          worktreeId={worktreeId}
+          platform={platform}
+          dirtyOnDisk={dirtyOnDisk}
+          onClose={onClose}
+          onRetry={onRetry}
+          onNotice={onNotice}
+        />
+      ) : (
+        <>
+          <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`grid size-7 shrink-0 place-items-center rounded-lg ${
+                  isBinaryFile
+                    ? 'bg-status-warning-muted text-status-warning-foreground'
+                    : 'bg-status-info-muted text-status-info-foreground'
+                }`}
+              >
+                {canPreviewSvg ? (
+                  <ImageIcon aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                ) : canPreviewHtml ? (
+                  <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                ) : isBinaryFile ? (
+                  <FileWarning aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                ) : (
+                  <FileText aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                )}
+              </span>
+              <div className="min-w-0">
+                <h2 id="project-file-title" className="truncate text-body font-medium text-primary">
+                  {fileName(fileLabel)}
+                </h2>
+                <p
+                  className="mt-0.5 truncate font-mono text-caption text-tertiary"
+                  title={displayPath}
+                >
+                  {subtitlePath}
+                  {lineLabel ? ` · ${lineLabel}` : ''}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {supportsPreviewToggle ? (
+                <div
+                  data-pact-preview-mode-switch
+                  className="mr-0.5 inline-flex rounded-lg bg-surface-muted p-0.5 ring-1 ring-inset ring-border"
+                >
+                  <button
+                    type="button"
+                    data-pact-preview-mode="preview"
+                    aria-pressed={activeViewMode === 'preview'}
+                    className={`h-6 cursor-pointer rounded-md px-1.5 text-[11.5px] font-medium transition-colors ${
+                      activeViewMode === 'preview'
+                        ? 'bg-surface-raised text-primary shadow-xs'
+                        : 'text-secondary hover:text-primary'
+                    }`}
+                    onClick={() => setActiveViewMode('preview')}
+                  >
+                    {t('message.preview.tab_preview')}
+                  </button>
+                  <button
+                    type="button"
+                    data-pact-preview-mode="code"
+                    aria-pressed={activeViewMode === 'code'}
+                    className={`h-6 cursor-pointer rounded-md px-1.5 text-[11.5px] font-medium transition-colors ${
+                      activeViewMode === 'code'
+                        ? 'bg-surface-raised text-primary shadow-xs'
+                        : 'text-secondary hover:text-primary'
+                    }`}
+                    onClick={() => setActiveViewMode('code')}
+                  >
+                    {t('message.preview.tab_code')}
+                  </button>
+                </div>
+              ) : null}
+
+              {showingHtmlPreview ? (
+                <button
+                  type="button"
+                  data-pact-html-viewport-toggle
+                  aria-pressed={htmlViewport === 'mobile'}
+                  aria-label={
+                    htmlViewport === 'mobile'
+                      ? t('file.preview.viewport_desktop_aria')
+                      : t('file.preview.viewport_mobile_aria')
+                  }
+                  title={
+                    htmlViewport === 'mobile'
+                      ? t('file.preview.viewport_desktop_aria')
+                      : t('file.preview.viewport_mobile_aria')
+                  }
+                  className={`pact-pressable grid size-7 cursor-pointer place-items-center rounded-control transition-colors ${
+                    htmlViewport === 'mobile'
+                      ? 'bg-status-info-muted text-status-info-foreground'
+                      : 'text-secondary hover:bg-surface-muted hover:text-primary'
+                  }`}
+                  onClick={() => setHtmlViewport(htmlViewport === 'mobile' ? 'desktop' : 'mobile')}
+                >
+                  {htmlViewport === 'mobile' ? (
+                    <Monitor aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Smartphone aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  )}
+                </button>
+              ) : null}
+
+              {showContent && !supportsPreviewToggle && !isBinaryFile && editorTarget ? (
+                <OpenInSplitButton
+                  projectId={editorTarget.projectId}
+                  sessionId={editorTarget.sessionId}
+                  worktreeId={editorTarget.worktreeId}
+                  targetKind="file"
+                  relativePath={editorTarget.relativePath}
+                  line={state.file?.lineStart ?? state.target.lineStart}
+                  column={state.target.startColumn}
+                  copyText={displayPath}
+                  platform={platform}
+                  onNotice={onNotice}
+                />
+              ) : null}
+
+              {showContent && dirtyOnDisk ? (
+                <button
+                  type="button"
+                  data-pact-preview-reload
+                  aria-label={t('file.preview.reload_aria')}
+                  title={t('file.preview.updated_notice')}
+                  className="pact-pressable relative grid size-7 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
+                  onClick={onRetry}
+                >
+                  <RotateCw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  <span
+                    data-pact-reload-dirty-dot
+                    aria-hidden="true"
+                    className="absolute top-1 right-1 size-1.5 rounded-full bg-status-info"
+                  />
+                </button>
+              ) : null}
+
+              {showContent ? (
+                <FileMoreMenu
+                  copyPath={displayPath}
+                  metaLine={fileMetaLine}
+                  platform={platform}
+                  canOpenInBrowser={canOpenHtmlBrowser}
+                  onOpenInBrowser={() => void handleOpenInBrowser()}
+                  canRevealFile={canRevealLocal}
+                  onRevealFile={() => void handleRevealTarget()}
+                  showCheckerboardOption={showingSvgPreview}
+                  checkerboard={svgCheckerboard}
+                  onToggleCheckerboard={() => setSvgCheckerboard((current) => !current)}
+                  onReload={onRetry}
+                  onNotice={onNotice}
+                />
+              ) : null}
+
+              {!supportsPreviewToggle &&
+              !isBinaryFile &&
+              state.file &&
+              !state.loading &&
+              !state.error &&
+              !viewerLanguage ? (
+                <button
+                  className={`pact-pressable grid size-7 cursor-pointer place-items-center rounded-control hover:bg-surface-muted hover:text-primary ${wrapPlain ? 'bg-surface-muted text-primary' : 'text-secondary'}`}
+                  type="button"
+                  aria-label={wrapPlain ? t('file.wrap.stop_aria') : t('file.wrap.start_aria')}
+                  aria-pressed={wrapPlain}
+                  title={wrapPlain ? t('file.wrap.stop_title') : t('file.wrap.start_title')}
+                  onClick={() => setWrapPlain((current) => !current)}
+                >
+                  <TextWrap aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                </button>
+              ) : null}
+
+              <button
+                className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
+                type="button"
+                aria-label={
+                  expanded ? t('file.preview.restore_aria') : t('file.preview.expand_aria')
+                }
+                title={expanded ? t('file.preview.restore_title') : t('file.preview.expand_title')}
+                onClick={() => onExpandedChange(!expanded)}
+              >
+                {expanded ? (
+                  <Minimize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+              <button
+                className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
+                type="button"
+                aria-label={t('file.preview.close_aria')}
+                title={t('file.preview.close_title')}
+                onClick={onClose}
+              >
+                <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          </header>
+
+          {dirtyOnDisk && showContent ? (
+            <div
+              data-pact-file-dirty-strip
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-status-info-muted px-3 py-1.5 text-caption text-status-info-foreground"
+            >
+              <span>{t('file.preview.updated_notice')}</span>
+              <button
+                type="button"
+                data-pact-file-dirty-refresh
+                className="cursor-pointer rounded-md bg-focus px-2 py-0.5 text-[11.5px] font-medium text-white hover:opacity-90"
+                onClick={onRetry}
+              >
+                {t('file.preview.refresh_now')}
+              </button>
+            </div>
+          ) : isLargeMarkdown && activeViewMode === 'code' && showContent ? (
+            <div className="flex shrink-0 items-center border-b border-border bg-surface-muted/60 px-3 py-1.5 text-caption text-secondary">
+              <span>{t('file.preview.markdown_large_notice')}</span>
+            </div>
+          ) : null}
+
+          {state.loading && (!activeContent || !wantsCodeViewerVisible) ? (
+            <FileLoadingState label={t('file.preview.loading')} />
+          ) : null}
+          {state.error && !state.loading ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center p-section">
+              <div className="w-full max-w-72 text-center" role="alert">
+                <span className="mx-auto grid size-10 place-items-center rounded-pill bg-status-warning-muted text-status-warning-foreground">
+                  <AlertTriangle aria-hidden="true" className="size-5" strokeWidth={1.65} />
+                </span>
+                <h3 className="mt-group text-body font-medium text-primary">
+                  {t('file.preview.unavailable')}
+                </h3>
+                <p className="mt-1 text-caption leading-relaxed text-secondary">{state.error}</p>
+                <div className="mt-section flex flex-wrap items-center justify-center gap-2">
+                  {canRevealLocal ? (
+                    <button
+                      className="pact-pressable inline-flex h-9 cursor-pointer items-center gap-2 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90"
+                      type="button"
+                      onClick={() => void handleRevealTarget()}
+                    >
+                      <FolderOpen aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      {revealLabelForPlatform(platform, t)}
+                    </button>
+                  ) : null}
+                  <button
+                    className="pact-pressable inline-flex h-9 cursor-pointer items-center gap-2 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-surface-muted"
+                    type="button"
+                    onClick={onRetry}
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                    {t('common.retry')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+          {showContent && isBinaryFile && state.file ? (
+            <ProjectBinaryFallback
+              file={state.file}
               platform={platform}
+              onCopyPath={() => void handleCopyPath()}
+              onRevealFile={canRevealLocal ? () => void handleRevealTarget() : undefined}
+            />
+          ) : null}
+          {showingHtmlPreview && state.file ? (
+            <ProjectHtmlViewer
+              html={state.file.content}
+              title={fileName(fileLabel)}
+              viewport={htmlViewport}
+              reloadKey={reloadNonce}
+              onOpenInBrowser={canOpenHtmlBrowser ? () => void handleOpenInBrowser() : undefined}
+              onShortcut={(action) => {
+                if (action === 'escape') onClose()
+                else if (action === 'toggle-expand') onExpandedChange(!expanded)
+              }}
               onNotice={onNotice}
             />
           ) : null}
-          {state.file && !state.loading && !state.error && !viewerLanguage ? (
-            <button
-              className={`pact-pressable grid size-8 cursor-pointer place-items-center rounded-control hover:bg-surface-muted hover:text-primary ${wrapPlain ? 'bg-surface-muted text-primary' : 'text-secondary'}`}
-              type="button"
-              aria-label={wrapPlain ? t('file.wrap.stop_aria') : t('file.wrap.start_aria')}
-              aria-pressed={wrapPlain}
-              title={wrapPlain ? t('file.wrap.stop_title') : t('file.wrap.start_title')}
-              onClick={() => setWrapPlain((current) => !current)}
-            >
-              <TextWrap aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            </button>
-          ) : null}
-          <button
-            className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
-            type="button"
-            aria-label={expanded ? t('file.preview.restore_aria') : t('file.preview.expand_aria')}
-            title={expanded ? t('file.preview.restore_title') : t('file.preview.expand_title')}
-            onClick={() => onExpandedChange(!expanded)}
-          >
-            {expanded ? (
-              <Minimize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            ) : (
-              <Maximize2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            )}
-          </button>
-          <button
-            className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary"
-            type="button"
-            aria-label={t('file.preview.close_aria')}
-            title={t('file.preview.close_title')}
-            onClick={onClose}
-          >
-            <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          </button>
-        </div>
-      </header>
-      {canPreviewHtml ? (
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-muted/50 px-panel text-caption">
-          <span className="truncate font-mono text-[11.5px] text-tertiary">
-            {t('message.preview.kind_html')}
-          </span>
-          <div className="inline-flex rounded-md bg-surface-muted p-0.5 ring-1 ring-inset ring-border">
-            <button
-              type="button"
-              aria-pressed={showingHtmlPreview}
-              className={`h-5 rounded px-2 text-[11.5px] font-medium transition-colors ${
-                showingHtmlPreview
-                  ? 'bg-surface-raised text-primary shadow-xs'
-                  : 'text-secondary hover:text-primary'
-              }`}
-              onClick={() => setHtmlViewState({ key: htmlRequestKey, mode: 'preview' })}
-            >
-              {t('message.preview.tab_preview')}
-            </button>
-            <button
-              type="button"
-              aria-pressed={!showingHtmlPreview}
-              className={`h-5 rounded px-2 text-[11.5px] font-medium transition-colors ${
-                !showingHtmlPreview
-                  ? 'bg-surface-raised text-primary shadow-xs'
-                  : 'text-secondary hover:text-primary'
-              }`}
-              onClick={() => setHtmlViewState({ key: htmlRequestKey, mode: 'code' })}
-            >
-              {t('message.preview.tab_code')}
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {state.loading && !activeContent ? (
-        <FileLoadingState label={t('file.preview.loading')} />
-      ) : null}
-      {state.error && !state.loading ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center p-section">
-          <div className="w-full max-w-72 text-center" role="alert">
-            <span className="mx-auto grid size-10 place-items-center rounded-pill bg-status-warning-muted text-status-warning-foreground">
-              <AlertTriangle aria-hidden="true" className="size-5" strokeWidth={1.65} />
-            </span>
-            <h3 className="mt-group text-body font-medium text-primary">
-              {t('file.preview.unavailable')}
-            </h3>
-            <p className="mt-1 text-caption leading-relaxed text-secondary">{state.error}</p>
-            <button
-              className="pact-pressable mt-section inline-flex h-9 cursor-pointer items-center gap-2 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-surface-muted"
-              type="button"
-              onClick={onRetry}
-            >
-              <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              {t('common.retry')}
-            </button>
-          </div>
-        </div>
-      ) : null}
-      {showingHtmlPreview && state.file ? (
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
-          <HtmlSandboxEmbed html={state.file.content} title={fileName(fileLabel)} fullHeight />
-        </div>
-      ) : null}
-      {activeContent ? (
-        <div
-          className={
-            !showingHtmlPreview &&
-            (showContent || (state.loading && Boolean(activeContent.language)))
-              ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden'
-              : 'hidden'
-          }
-          aria-busy={state.loading ? 'true' : undefined}
-        >
-          <div
-            className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
-            inert={state.loading && activeContent.target.path !== state.target.path}
-            aria-hidden={
-              state.loading && activeContent.target.path !== state.target.path ? 'true' : undefined
-            }
-          >
-            <FileContent
-              file={activeContent.file}
-              target={activeContent.target}
-              requestId={activeContent.requestId}
-              language={activeContent.language}
-              wrapPlain={wrapPlain}
-              onCreateComment={onCreateComment}
-              commentingDisabled={commentingDisabled || state.loading}
+          {showingMarkdownPreview && state.file ? (
+            <ProjectMarkdownViewer
+              file={state.file}
+              admission={markdownAdmission}
+              onOpenProjectFile={(target) => onOpenProjectFile?.(target)}
+              onSwitchToCode={() => setActiveViewMode('code')}
             />
-          </div>
-          {state.loading && activeContent.target.path !== state.target.path ? (
-            <div className="absolute inset-0 z-10 flex bg-surface" aria-busy="true">
-              <FileLoadingState label={t('file.preview.loading')} />
+          ) : null}
+          {showingSvgPreview && state.file ? (
+            <div
+              data-pact-svg-file-preview
+              className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-6 ${
+                svgCheckerboard ? 'pact-image-checkerboard' : 'bg-canvas/40'
+              }`}
+            >
+              {sanitizedSvg ? (
+                <div className="rounded-xl border border-border bg-surface-raised p-4 shadow-xs">
+                  <img
+                    src={sanitizedSvg.dataUrl}
+                    alt={fileName(fileLabel)}
+                    className="block max-h-[70dvh] max-w-full object-contain"
+                  />
+                </div>
+              ) : (
+                <p className="text-caption text-secondary">{t('file.image.svg_invalid')}</p>
+              )}
             </div>
           ) : null}
-        </div>
-      ) : null}
+          {activeContent ? (
+            <div
+              className={
+                wantsCodeViewerVisible
+                  ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden'
+                  : 'hidden'
+              }
+              aria-busy={state.loading ? 'true' : undefined}
+            >
+              <div
+                className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+                inert={state.loading && activeContent.target.path !== state.target.path}
+                aria-hidden={
+                  state.loading && activeContent.target.path !== state.target.path
+                    ? 'true'
+                    : undefined
+                }
+              >
+                <FileContent
+                  file={activeContent.file}
+                  target={activeContent.target}
+                  requestId={activeContent.requestId}
+                  language={activeContent.language}
+                  wrapPlain={wrapPlain}
+                  onCreateComment={onCreateComment}
+                  onStartComment={onStartComment}
+                  onDraftsPresenceChange={setHasActiveCommentDrafts}
+                  commentingDisabled={commentingDisabled || state.loading}
+                />
+              </div>
+              {state.loading && activeContent.target.path !== state.target.path ? (
+                <div className="absolute inset-0 z-10 flex bg-surface" aria-busy="true">
+                  <FileLoadingState label={t('file.preview.loading')} />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
     </section>
   )
 }
@@ -439,6 +911,8 @@ function FileContent({
   language,
   wrapPlain,
   onCreateComment,
+  onStartComment,
+  onDraftsPresenceChange,
   commentingDisabled,
 }: {
   file: ProjectFile
@@ -451,6 +925,8 @@ function FileContent({
     body: string,
     options?: ProjectFileCommentOptions,
   ) => Promise<FileCommentSaveOutcome>
+  onStartComment?: (() => void) | undefined
+  onDraftsPresenceChange?: ((hasDrafts: boolean) => void) | undefined
   commentingDisabled: boolean
 }): React.JSX.Element {
   const { t } = useI18n()
@@ -557,6 +1033,7 @@ function FileContent({
     quote: string,
     meta?: { findingId?: string | undefined; changedAfterReview?: boolean | undefined },
   ): void => {
+    onStartComment?.()
     const existing = draftsByKey.get(fileKey)
     if (existing && existing.body.trim().length > 0) {
       setPendingReplacement({
@@ -622,6 +1099,17 @@ function FileContent({
       })
     }
   }
+
+  useEffect(() => {
+    let hasUnsaved = false
+    for (const draft of draftsByKey.values()) {
+      if (draft.body.trim().length > 0 || Boolean(draft.pendingSubmit)) {
+        hasUnsaved = true
+        break
+      }
+    }
+    onDraftsPresenceChange?.(hasUnsaved)
+  }, [draftsByKey, onDraftsPresenceChange])
 
   useEffect(() => {
     if (selection?.draftId) {
@@ -942,8 +1430,9 @@ function FileLoadingState({ label }: { label: string }): React.JSX.Element {
 }
 
 function fileName(path: string): string {
-  const name = path.split(/[\\/]/u).at(-1)
-  return name || path
+  const cleaned = path.replace(/^\[[^\]]+\]\s*/u, '')
+  const name = cleaned.split(/[\\/]/u).at(-1)
+  return name || cleaned || path
 }
 
 function formatLineLabel(

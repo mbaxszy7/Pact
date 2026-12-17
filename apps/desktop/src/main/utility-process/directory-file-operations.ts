@@ -34,6 +34,10 @@ interface DirectoryWorker {
   resolvePhysical: () => void
 }
 
+function isImageDirectoryOperation(op: DirectoryFileOperationInput['operation']): boolean {
+  return op === 'imagePreview' || op === 'imageInspect'
+}
+
 /** Main owns only process control; the anchored child owns filesystem effects. */
 export class DirectoryFileOperations {
   private readonly workers = new Map<UtilityProcess, DirectoryWorker>()
@@ -90,9 +94,9 @@ export class DirectoryFileOperations {
         message: 'A previous file worker has not confirmed exit. This Project remains blocked.',
       })
     if (
-      parsed.data.operation === 'imagePreview' &&
-      [...this.workers.values()].filter((worker) => worker.operation === 'imagePreview').length >=
-        MAX_IMAGE_PREVIEW_WORKERS
+      isImageDirectoryOperation(parsed.data.operation) &&
+      [...this.workers.values()].filter((worker) => isImageDirectoryOperation(worker.operation))
+        .length >= MAX_IMAGE_PREVIEW_WORKERS
     )
       return Promise.resolve({
         ok: false,

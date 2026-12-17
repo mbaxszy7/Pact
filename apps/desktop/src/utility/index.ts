@@ -11,7 +11,18 @@ import {
   utilityResponseSchema,
   workspaceStorageRootSchema,
 } from '@pact/contracts'
-import { DatabaseOpenError, PactDatabase } from '@pact/persistence'
+import {
+  DatabaseOpenError,
+  PactDatabase,
+  readSessionAssistantBatchedHeads,
+  readSessionAssistantCitationSignature,
+  readSessionAssistantCitationSnapshot,
+  readSessionAssistantFullMessageText,
+  readSessionAssistantGiantMessageHeadAndTail,
+  readSessionAssistantGiantMessageSlice,
+  readSessionAssistantMessageHeaderPage,
+  resolveSessionCitationScopes,
+} from '@pact/persistence'
 
 import type { SessionWorkspaceRootResolver } from './session-workspace/session-workspace-root'
 
@@ -34,6 +45,7 @@ import { DefaultSessionSettings } from './default-session-settings/default-sessi
 import { configureOwnedProcessGroups, reclaimOrphanedWindowsReceipts } from './owned-process-group'
 import { ProjectCatalog } from './project-catalog/project-catalog'
 import { ProjectFileReader } from './project-file/project-file-reader'
+import { SessionCitedExternalPathIndex } from './project-file/session-cited-external-paths'
 import { ProviderUsage } from './provider-usage/provider-usage'
 import { dispatchUtilityRpcRequest } from './rpc-dispatcher'
 import { RuntimePreparation } from './runtime-preparation/runtime-preparation'
@@ -298,11 +310,62 @@ async function bootstrap(
     openedDatabase.sessionWorktreeRepository,
   )
   await projectCatalog.reconcileProjectKinds()
+  const internalBlockedRoots = [
+    runtimeWorkspaceStorageRoot,
+    ...(runtimeDatabaseFile !== ':memory:' ? [join(dirname(runtimeDatabaseFile), 'backups')] : []),
+  ]
+  const sessionCitedExternalPaths = new SessionCitedExternalPathIndex({
+    resolveScopes: (sessionId) => resolveSessionCitationScopes(openedDatabase.drizzle, sessionId),
+    readSignature: (sessionId) =>
+      readSessionAssistantCitationSignature(openedDatabase.drizzle, sessionId),
+    readSnapshot: (sessionId) =>
+      readSessionAssistantCitationSnapshot(openedDatabase.drizzle, sessionId),
+    readHeaderPage: (scopeSessionId, beforeSequence, limit) =>
+      readSessionAssistantMessageHeaderPage(
+        openedDatabase.drizzle,
+        scopeSessionId,
+        beforeSequence,
+        limit,
+      ),
+    readBatchedHeads: (messageIds) =>
+      readSessionAssistantBatchedHeads(openedDatabase.drizzle, messageIds),
+    readFullMessage: (messageId) =>
+      readSessionAssistantFullMessageText(openedDatabase.drizzle, messageId),
+    readGiantHeadAndTail: (messageId) =>
+      readSessionAssistantGiantMessageHeadAndTail(openedDatabase.drizzle, messageId),
+    readGiantSlice: (messageId, byteOffset, requestBytes) =>
+      readSessionAssistantGiantMessageSlice(
+        openedDatabase.drizzle,
+        messageId,
+        byteOffset,
+        requestBytes,
+      ),
+  })
   const projectFileReader = new ProjectFileReader(
     openedDatabase.sessionRepository,
     openedDatabase.projectCatalogRepository,
     (input, signal) => directoryOwner.run(input, signal),
     resolveSessionWorkspaceRoot,
+    {
+      listProjectWorktreePaths: (projectId) =>
+        sessionWorktrees.listWorktreePathsForProject(projectId),
+      listProjectWorktrees: (projectId) =>
+        openedDatabase.sessionWorktreeRepository
+          .listForProject(projectId)
+          .filter(
+            (item) =>
+              item.removedAt === null && (item.status === 'active' || item.status === 'preserved'),
+          )
+          .map(({ id, canonicalPath, branchName }) => ({
+            id,
+            canonicalPath,
+            branchName,
+          })),
+      internalBlockedRoots,
+      isSessionCitedExternalPath: (sessionId, localPath, checkOptions) =>
+        sessionCitedExternalPaths.isCitedExternalPath(sessionId, localPath, checkOptions),
+      clearCitationCache: () => sessionCitedExternalPaths.clear(),
+    },
   )
   const sessionWorkspace = new SessionWorkspace(
     openedDatabase.projectCatalogRepository,

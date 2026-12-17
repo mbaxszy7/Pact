@@ -53,7 +53,9 @@ function buildThemeCss(fullHeight: boolean): string {
     `  font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased;`,
     fullHeight ? `  min-height: 100%;` : `  overflow-x: auto;`,
     `}`,
-    `body { padding: 12px; box-sizing: border-box; display: flow-root; }`,
+    fullHeight
+      ? `body { box-sizing: border-box; display: flow-root; }`
+      : `body { padding: 12px; box-sizing: border-box; display: flow-root; }`,
   ].join('\n')
 }
 
@@ -77,6 +79,33 @@ function buildBridgeScript(token: string, fullHeight: boolean): string {
     `    if (data.type === 'pact-theme' && (data.theme === 'light' || data.theme === 'dark')) {`,
     `      applyTheme(data.theme);`,
     `    }`,
+    `  });`,
+    `  document.addEventListener('click', function (event) {`,
+    `    var target = event.target;`,
+    `    if (!target || typeof target.closest !== 'function') return;`,
+    `    var anchor = target.closest('a[href]');`,
+    `    if (!anchor) return;`,
+    `    var href = (anchor.getAttribute('href') || '').trim();`,
+    `    if (/^(?:https?:|mailto:|\\/\\/)/i.test(href)) {`,
+    `      event.preventDefault();`,
+    `      try { window.parent.postMessage({ type: 'pact-sandbox-external-link', token: token, href: href.slice(0, 512) }, '*'); } catch (_) {}`,
+    `    }`,
+    `  }, true);`,
+    `  document.addEventListener('keydown', function (event) {`,
+    `    var active = document.activeElement;`,
+    `    var tag = active && active.tagName ? String(active.tagName).toLowerCase() : '';`,
+    `    var isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(active && active.isContentEditable);`,
+    `    if (isEditable) return;`,
+    `    var isEscape = event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey;`,
+    `    var isExpand = (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && String(event.key).toLowerCase() === 'f';`,
+    `    if (!isEscape && !isExpand) return;`,
+    `    try {`,
+    `      window.parent.postMessage({`,
+    `        type: 'pact-sandbox-shortcut',`,
+    `        token: token,`,
+    `        action: isEscape ? 'escape' : 'toggle-expand',`,
+    `      }, '*');`,
+    `    } catch (_) {}`,
     `  });`,
     `  if (fullHeight) return;`,
     `  var scheduled = false;`,
@@ -208,4 +237,47 @@ export function parseEmbedHeightMessage(
   const height: unknown = Reflect.get(data, 'height')
   if (typeof height !== 'number' || !Number.isFinite(height)) return undefined
   return Math.max(HTML_SANDBOX_MIN_HEIGHT, Math.min(HTML_SANDBOX_MAX_HEIGHT, Math.ceil(height)))
+}
+
+export type HtmlSandboxShortcutAction = 'escape' | 'toggle-expand'
+
+export function parseSandboxShortcutMessage(
+  event: Pick<MessageEvent, 'source' | 'data'>,
+  expectedWindow: Window | null,
+  expectedToken: string,
+): HtmlSandboxShortcutAction | undefined {
+  if (!expectedWindow || event.source !== expectedWindow) return undefined
+  const data: unknown = event.data
+  if (!data || typeof data !== 'object') return undefined
+  if (Reflect.get(data, 'type') !== 'pact-sandbox-shortcut') return undefined
+  if (Reflect.get(data, 'token') !== expectedToken) return undefined
+  const action: unknown = Reflect.get(data, 'action')
+  return action === 'escape' || action === 'toggle-expand' ? action : undefined
+}
+
+export function parseSandboxExternalLinkMessage(
+  event: Pick<MessageEvent, 'source' | 'data'>,
+  expectedWindow: Window | null,
+  expectedToken: string,
+): string | undefined {
+  if (!expectedWindow || event.source !== expectedWindow) return undefined
+  const data: unknown = event.data
+  if (!data || typeof data !== 'object') return undefined
+  if (Reflect.get(data, 'type') !== 'pact-sandbox-external-link') return undefined
+  if (Reflect.get(data, 'token') !== expectedToken) return undefined
+  const href: unknown = Reflect.get(data, 'href')
+  return typeof href === 'string' && href.trim().length > 0 ? href.trim().slice(0, 512) : undefined
+}
+
+const EXTERNAL_RESOURCE_TAG_RE =
+  /<(?:script|img|iframe|audio|video|source)\b[^>]{0,1024}\bsrc\s*=\s*(?:"(?:https?:)?\/\/[^"\s]+"|'(?:https?:)?\/\/[^'\s]+')|<link\b[^>]{0,1024}\bhref\s*=\s*(?:"(?:https?:)?\/\/[^"\s]+"|'(?:https?:)?\/\/[^'\s]+')|@import\s+(?:url\(\s*)?["']?(?:https?:)?\/\/[^"')\s]+/giu
+
+/**
+ * Lightweight static probe counting external CDN/network resource references blocked by
+ * the offline `pact-sandbox://` CSP so the viewer can surface a calm notice strip.
+ */
+export function countExternalHtmlResources(html: string): number {
+  const sample = html.length > 256 * 1024 ? html.slice(0, 256 * 1024) : html
+  const matches = sample.match(EXTERNAL_RESOURCE_TAG_RE)
+  return matches ? matches.length : 0
 }

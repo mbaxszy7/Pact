@@ -152,6 +152,7 @@ import {
 } from './agy/native-storage-client'
 import { ClaudeAgentAdapter } from './claude-agent-adapter'
 import { CodexAgentAdapter } from './codex-agent-adapter'
+import { boundConversationPatchToBudget } from './conversation-patch-budget'
 import {
   AGY_PREPARATION_TIMEOUT_MS,
   CAPACITY_NOTICE,
@@ -168,6 +169,7 @@ import {
   type AdapterSlotRunRef,
   type AdmissionClass,
 } from './conversation-types'
+import { createCodexWriterReleaseTrackerForCore } from './coordinators/occupied-context-recovery'
 import { CrossAgentContextBroker, type CollectedHandoff } from './cross-agent-context-broker'
 import { type DiagnosticLogReaderFn } from './diagnostic-log-client'
 import { NativeForkFiles } from './native-fork-files'
@@ -284,6 +286,7 @@ export class ConversationRuntimeCore {
   readonly settledDelegationBreakerIds = new Set<string>()
   readonly seenBreakerToolStarts = new Set<string>()
   readonly seenBreakerToolEnds = new Set<string>()
+  readonly codexWriterReleaseTracker = createCodexWriterReleaseTrackerForCore(this.adapters)
 
   gate!: ConversationAdmissionGate
   archiveAndQuit!: ArchiveAndQuitCoordinator
@@ -1170,7 +1173,14 @@ export class ConversationRuntimeCore {
           const keepAlive = slotSuffix
             ? undefined
             : () => this.delegations.hasActiveSessionDelegation(sessionId)
-          adapter = new CodexAgentAdapter(executablePath, undefined, {}, this.ipcTraffic, keepAlive)
+          adapter = new CodexAgentAdapter(
+            executablePath,
+            undefined,
+            {},
+            this.ipcTraffic,
+            keepAlive,
+            this.codexWriterReleaseTracker,
+          )
         } else {
           const resolvedAppDataDir = agyAppDataDir ?? resolveEffectiveAgyAppDataDir()
           const poolKey = JSON.stringify([executablePath, resolvedAppDataDir])
@@ -2424,11 +2434,9 @@ export class ConversationRuntimeCore {
   loopBreakerFor(sessionId: string): LoopCircuitBreaker {
     return loopBreakerForSession(this, sessionId)
   }
-
   loopBreakerState(sessionId: string): LoopBreakerState | undefined {
     return loopBreakerStateForSession(this, sessionId)
   }
-
   observeBreakerEvent(
     sessionId: string,
     runId: string,
@@ -2438,11 +2446,9 @@ export class ConversationRuntimeCore {
   ): void {
     observeSessionBreakerEvent(this, sessionId, runId, roleId, roleSlug, event)
   }
-
   clearLoopBreakerRun(sessionId: string, runId: string): void {
     clearSessionLoopBreakerRun(this, sessionId, runId)
   }
-
   observeBreakerDelegationSettlement(
     sessionId: string,
     delegationId: string,
@@ -2462,15 +2468,12 @@ export class ConversationRuntimeCore {
       options,
     )
   }
-
   abortActiveExecutionsForAutoPause(sessionId: string): void {
     abortActiveExecutionsForSessionAutoPause(this, sessionId)
   }
-
   resetBreakerOnUserInput(sessionId: string): void {
     resetSessionLoopBreakerOnUserInput(this, sessionId)
   }
-
   clearSessionBreaker(sessionId: string): void {
     this.loopBreakers.delete(sessionId)
     const prefix = `${sessionId}:`
@@ -2478,20 +2481,15 @@ export class ConversationRuntimeCore {
       if (key.startsWith(prefix)) this.recentCompactions.delete(key)
     }
   }
-
   getSessionUsage(input: SessionUsageGetInput): RpcResult<SessionUsageSnapshot> {
     return readSessionUsageWithCompactions(this, input)
   }
-
   respondLoopBreaker(input: LoopBreakerActionInput): RpcResult<LoopBreakerActionResult> {
     return respondSessionLoopBreaker(this, input)
   }
-
   getLoopBreakerTelemetrySnapshot(sessionId: string | null) {
     return readSessionLoopBreakerTelemetry(this, sessionId)
   }
 }
-
-import { boundConversationPatchToBudget } from './conversation-patch-budget'
 
 export { boundConversationPatchToBudget }

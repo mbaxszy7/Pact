@@ -1224,7 +1224,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'message.preview.expand_title': '在右侧放大查看',
   'message.preview.copy_code': '复制',
   'message.preview.copied_code': '已复制',
-  'message.preview.too_large': '内容超过 256 KiB，仅显示源码',
+  'message.preview.too_large': '内容超过 1 MiB，仅显示源码',
   'message.preview.render_error': '预览渲染失败',
   'message.preview.streaming': '消息生成完成后显示预览',
   'message.preview.paused_offscreen': '已移出视口，暂缓渲染',
@@ -1242,6 +1242,9 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'message.preview.image_loading': '正在加载图片…',
   'message.preview.image_unavailable': '无法预览该图片',
   'message.preview.image_open_aria': '放大查看图片 {name}',
+  'message.preview.image_open_panel_aria': '在右侧面板打开 {name}',
+  'message.preview.image_open_panel_title': '在右侧打开',
+  'message.preview.image_fullscreen_title': '全屏查看',
 
   // Cross-session provenance & Lead session control receipts
   'conversation.cross_session.from': '来自 {source}',
@@ -1349,10 +1352,14 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '连接中断，未能收到完整回复。原会话上下文已保留，可直接继续发送。',
   'conversation.notice.interrupted_unconfirmed':
     '上次中断前未确认是否已完成，不会自动重发；可直接继续输入。',
-  'conversation.notice.session_occupied':
-    '{agent} 正在另一个窗口或终端中打开此会话，关闭后直接再次发送即可。',
-  'conversation.notice.session_archived':
-    '此 {agent} 会话已处于归档状态，请更新 {agent} 或先在其中取消归档，再重新发送。',
+  'conversation.notice.session_occupied': '另一窗口正在运行此 {agent} 对话',
+  'conversation.notice.session_archived': '此 {agent} 线程已归档，无法继续',
+  'conversation.notice.fork_continue_button': '分叉继续',
+  'conversation.notice.fork_continue_pending': '正在分叉…',
+  'conversation.notice.fork_continue_done': '已无损分叉为独立线程，可直接发送',
+  'conversation.notice.continue_fresh_button': '新线程继续',
+  'conversation.notice.continue_fresh_pending': '正在切换…',
+  'conversation.notice.continue_fresh_done': '已切换为新线程，下次发送将自动携带历史上下文',
   'conversation.notice.auth_expired': '{agent} 登录已失效，重新登录后可直接继续当前会话。',
   'conversation.notice.quota_limit': '{agent} 额度已达上限，恢复后可直接继续当前会话。',
   'conversation.notice.permission_blocked': '{agent} 请求已被拦截。',

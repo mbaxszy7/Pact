@@ -1,6 +1,8 @@
 import { createContext, useContext } from 'react'
 
-export const MAX_RICH_PAYLOAD_BYTES = 256 * 1024
+import type { ProjectPreviewRootScope } from '@pact/contracts'
+
+export const MAX_RICH_PAYLOAD_BYTES = 1024 * 1024
 
 export type RichPreviewKind = 'html' | 'mermaid' | 'chart' | 'svg'
 
@@ -15,15 +17,21 @@ export interface LocalWorkspaceImageItem {
   id: string
   name: string
   path: string
-  dataUrl: string
+  src: string
+  width?: number | undefined
+  height?: number | undefined
+  mimeType?: string | undefined
+  byteLength?: number | undefined
 }
 
 export interface RichPreviewContextValue {
   sessionId?: string | undefined
   cacheScope?: string | undefined
   cacheVersion?: number | undefined
+  rootScope?: ProjectPreviewRootScope | undefined
   onExpandPreview?: ((payload: RichPreviewPayload) => void) | undefined
   onOpenLocalImage?: ((image: LocalWorkspaceImageItem) => void) | undefined
+  onOpenProjectFile?: ((path: string) => void) | undefined
 }
 
 export const RichPreviewContext = createContext<RichPreviewContextValue>({})
@@ -34,11 +42,15 @@ export function useRichPreviewContext(): RichPreviewContextValue {
 
 const utf8Encoder = new TextEncoder()
 
-function utf8ByteLength(text: string): number {
+export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength
 }
 
-export function isRichPayloadWithinBudget(text: string): boolean {
+export function isRichPayloadWithinBudget(text: string, knownByteLength?: number): boolean {
+  if (knownByteLength !== undefined) return knownByteLength <= MAX_RICH_PAYLOAD_BYTES
+  // Every UTF-16 code unit encodes to 1..3 UTF-8 bytes, so check O(1) bounds before allocating.
+  if (text.length > MAX_RICH_PAYLOAD_BYTES) return false
+  if (text.length * 3 <= MAX_RICH_PAYLOAD_BYTES) return true
   return utf8ByteLength(text) <= MAX_RICH_PAYLOAD_BYTES
 }
 

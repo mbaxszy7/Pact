@@ -20,7 +20,12 @@ import {
   useState,
 } from 'react'
 
-import { WORKSPACE_CHANGE_FILES, type FileCommentAnchor, type ProjectFile } from '@pact/contracts'
+import {
+  isLocalRasterImagePath,
+  WORKSPACE_CHANGE_FILES,
+  type FileCommentAnchor,
+  type ProjectFile,
+} from '@pact/contracts'
 
 import type {
   DiffHunkState,
@@ -33,6 +38,7 @@ import { useI18n } from '../../i18n/LocaleProvider'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
+import { InlineChangesImagePreview } from './ProjectImageViewer'
 import {
   readError,
   useChangedFilesList,
@@ -1774,34 +1780,44 @@ function SavedChangesPanel({
                 {t('changes.loading_saved')}
               </div>
             ) : (error || unavailable) && !showRetainedWhileLoading ? (
-              <div
-                className="flex min-h-0 flex-1 items-center justify-center p-section"
-                role="alert"
-              >
-                <div className="w-full max-w-72 text-center">
-                  <AlertTriangle
-                    aria-hidden="true"
-                    className="mx-auto size-5 text-status-warning-foreground"
-                    strokeWidth={1.75}
-                  />
-                  <h3 className="mt-group text-body font-medium text-primary">
-                    {t('changes.saved_unavailable_title')}
-                  </h3>
-                  <p className="mt-1 text-caption leading-relaxed text-secondary">
-                    {error?.message ?? unavailable}
-                  </p>
-                  {error?.retryable ? (
-                    <button
-                      className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
-                      type="button"
-                      onClick={selectedRead.retry}
-                    >
-                      <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                      {t('common.retry')}
-                    </button>
-                  ) : null}
+              currentFile?.kind !== 'deleted' &&
+              isLocalRasterImagePath(effectiveState.path) &&
+              afterRead.preview?.status === 'unavailable' &&
+              afterRead.preview.reason === 'unsupported_encoding' ? (
+                <InlineChangesImagePreview
+                  sessionId={effectiveState.sessionId}
+                  path={effectiveState.path}
+                />
+              ) : (
+                <div
+                  className="flex min-h-0 flex-1 items-center justify-center p-section"
+                  role="alert"
+                >
+                  <div className="w-full max-w-72 text-center">
+                    <AlertTriangle
+                      aria-hidden="true"
+                      className="mx-auto size-5 text-status-warning-foreground"
+                      strokeWidth={1.75}
+                    />
+                    <h3 className="mt-group text-body font-medium text-primary">
+                      {t('changes.saved_unavailable_title')}
+                    </h3>
+                    <p className="mt-1 text-caption leading-relaxed text-secondary">
+                      {error?.message ?? unavailable}
+                    </p>
+                    {error?.retryable ? (
+                      <button
+                        className="pact-pressable mt-section inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border px-3 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+                        type="button"
+                        onClick={selectedRead.retry}
+                      >
+                        <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                        {t('common.retry')}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
+              )
             ) : displayPreviewFile ? (
               <div
                 ref={viewportRef}

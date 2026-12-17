@@ -1,6 +1,7 @@
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import type { MacSigningKind } from '../application-identity'
+import type { MediaPreviewGrantRegistry } from '../media-preview-grant-registry'
 import type { RendererTrust } from '../renderer-trust'
 import type { UtilityProcessClient } from '../utility-process/client'
 import type { AppearanceController } from './appearance/controller'
@@ -33,6 +34,8 @@ import {
   NativeLaunchSlot,
 } from './workspace/external-editor-launcher'
 import { createLocalOnlyWorkspaceClient, registerWorkspaceIpcHandlers } from './workspace/ipc'
+import { createLocalFileRevealer } from './workspace/local-file-reveal'
+import { createLocalHtmlBrowserOpener } from './workspace/local-html-browser'
 import { createProjectCatalogController } from './workspace/project-catalog-controller'
 
 export function registerDesktopModules(
@@ -46,6 +49,7 @@ export function registerDesktopModules(
   userDataDir?: string,
   macSigning?: MacSigningKind,
   localTelemetry?: LocalTelemetryController,
+  mediaPreviewGrants?: MediaPreviewGrantRegistry,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
   const nativeLaunchSlot = new NativeLaunchSlot()
@@ -79,6 +83,9 @@ export function registerDesktopModules(
     ? new ActiveHostRouter(utilityClient, remoteHostService, {
         onInterestsResyncNeeded: () => {
           void conversationRef?.resyncInterests()
+        },
+        onRemoteMediaInvalidated: () => {
+          mediaPreviewGrants?.revokeAllRemote()
         },
         ...(recordDiagnostic ? { recordDiagnostic } : {}),
       })
@@ -141,6 +148,22 @@ export function registerDesktopModules(
     }),
     registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors, {
       remoteRoutingEnabled: Boolean(activeHostRouter),
+      isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+      getActiveRemoteHostId: () => activeHostRouter?.getActiveHostId() ?? null,
+      getRemoteSyncEpoch: () => activeHostRouter?.getRemoteInterestSyncEpoch(),
+      readRemoteProjectImageChunk: activeHostRouter
+        ? (hostId, syncEpoch, input, signal) =>
+            activeHostRouter.readRemoteProjectImageChunk(hostId, syncEpoch, input, signal)
+        : undefined,
+      mediaPreviewGrants,
+      localFileRevealer: createLocalFileRevealer(utilityClient, {
+        launchSlot: nativeLaunchSlot,
+        isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+      }),
+      localHtmlBrowserOpener: createLocalHtmlBrowserOpener(utilityClient, {
+        launchSlot: nativeLaunchSlot,
+        isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+      }),
     }),
     registerLocalTelemetryIpcHandlers(trust, localTelemetry),
   ]

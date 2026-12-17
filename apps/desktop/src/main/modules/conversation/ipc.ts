@@ -31,6 +31,7 @@ import {
   conversationInputWriteSchema,
   CONVERSATION_INPUT_WRITE_BYTES,
   conversationStopInputSchema,
+  recoverOccupiedContextInputSchema,
   conversationQueueActionInputSchema,
   conversationQueueReturnInputSchema,
   conversationQueueEnabledInputSchema,
@@ -623,6 +624,17 @@ export function registerConversationIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.conversationRecoverOccupiedContext, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = recoverOccupiedContextInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.recoverOccupiedNativeContext
+      ? utilityClient.recoverOccupiedNativeContext(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid thread to recover.' },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.conversationReturnedInput, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = conversationReturnedInputActionSchema.safeParse(rawInput)
@@ -866,6 +878,7 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.resumeConversationQueue)
     ipcMain.removeHandler(IPC_CHANNELS.setConversationQueueEnabled)
     ipcMain.removeHandler(IPC_CHANNELS.conversationStop)
+    ipcMain.removeHandler(IPC_CHANNELS.conversationRecoverOccupiedContext)
     ipcMain.removeHandler(IPC_CHANNELS.conversationReturnedInput)
     ipcMain.removeHandler(IPC_CHANNELS.commentDraftSave)
     ipcMain.removeHandler(IPC_CHANNELS.commentDraftRemove)

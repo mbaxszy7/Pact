@@ -67,10 +67,11 @@ import {
   conversationSendInputSchema,
   conversationReturnedInputActionSchema,
   conversationStopInputSchema,
+  recoverOccupiedContextInputSchema,
   projectFileReadInputSchema,
   projectFileSchema,
   projectImageReadInputSchema,
-  projectImageSchema,
+  utilityProjectImageSchema,
   workspaceChangeFilePreviewSchema,
   appearanceSettingsSchema,
   appearanceSettingsUpdateSchema,
@@ -111,10 +112,15 @@ import {
   type ConversationSendInput,
   type ConversationReturnedInputActionInput,
   type ConversationStopInput,
+  type RecoverOccupiedContextInput,
   type ProjectFileReadInput,
   type ProjectFile,
   type ProjectImageReadInput,
   type ProjectImage,
+  type LocalFileRevealInput,
+  type LocalFileRevealResult,
+  type LocalHtmlBrowserOpenInput,
+  type LocalHtmlBrowserOpenResult,
   type WorkspaceChangeFilePreview,
   type AppearanceSettingsUpdate,
   type AppearanceSettingsReset,
@@ -993,6 +999,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: conversationStopInputSchema,
   }),
   z.object({
+    type: z.literal('conversation.recover-occupied-context.request'),
+    requestId: z.string().uuid(),
+    input: recoverOccupiedContextInputSchema,
+  }),
+  z.object({
     type: z.literal('project-file.read.request'),
     requestId: z.string().uuid(),
     input: projectFileReadInputSchema,
@@ -1002,6 +1013,12 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: projectImageReadInputSchema,
     remoteRestricted: z.boolean().optional(),
+    streamGrant: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('project-preview.cancel.request'),
+    requestId: z.string().uuid(),
+    input: z.object({ requestId: z.string().uuid() }),
   }),
   z.object({
     type: z.literal('workspace-changes.read.request'),
@@ -1317,6 +1334,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(z.object({ ready: z.literal(true) })),
   }),
   z.object({
+    type: z.literal('project-preview.cancel.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(z.object({ ready: z.literal(true) })),
+  }),
+  z.object({
     type: z.literal('session.fork.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionForkResultSchema),
@@ -1554,7 +1576,7 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('project-image.response'),
     requestId: z.string().uuid(),
-    result: rpcResultSchema(projectImageSchema),
+    result: rpcResultSchema(utilityProjectImageSchema),
   }),
   z.object({
     type: z.literal('workspace-changes.response'),
@@ -2113,12 +2135,20 @@ export interface DesktopBridge {
     commentId: string,
   ): Promise<RpcResult<CommentSourceResolution>>
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>>
+  recoverOccupiedNativeContext?(
+    input: RecoverOccupiedContextInput,
+  ): Promise<RpcResult<ConversationPatch>>
   resolveReturnedInput(
     input: ConversationReturnedInputActionInput,
   ): Promise<RpcResult<ConversationPatch>>
   onConversationChanged(listener: (patch: ConversationPatch) => void): () => void
   readProjectFile(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>>
   readProjectImage?(input: ProjectImageReadInput): Promise<RpcResult<ProjectImage>>
+  cancelProjectPreviewRead?(requestId: string): Promise<RpcResult<{ ready: true }>>
+  revealLocalFile?(input: LocalFileRevealInput): Promise<RpcResult<LocalFileRevealResult>>
+  openLocalHtmlInBrowser?(
+    input: LocalHtmlBrowserOpenInput,
+  ): Promise<RpcResult<LocalHtmlBrowserOpenResult>>
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
