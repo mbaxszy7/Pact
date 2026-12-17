@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type {
+  AgentRun,
   AnchoredComment,
   CollaborationSession,
   CollaborationTask,
@@ -22,12 +23,12 @@ import {
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveLegacyCompatibleTaskStageRoles,
+  resolveRoleById,
   resolveRoleBySlug,
   validateSideChatMainSyncContent,
 } from '@pact/contracts'
 
 import type { useI18n } from '../../i18n/LocaleProvider'
-import type { ComposerQuoteChip } from './ComposerCleanBriefStrip'
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
@@ -50,6 +51,14 @@ import {
   resolveComposerRoute,
   type ComposerDocument,
 } from './composer-document'
+import {
+  buildResumableThreadSummaryForRun,
+  deriveResumableThreadsForRole,
+  rewriteDraftForFollowUpRole,
+  type ComposerQuoteChip,
+  type ComposerReadOnlyThreadControl,
+  type ResumableReadOnlyThread,
+} from './ComposerCleanBriefStrip'
 import {
   localizeBuiltinAdvisorName,
   mentionQueryAt,
@@ -82,6 +91,7 @@ export interface UseConversationComposerControllerOptions {
   draftComments: readonly AnchoredComment[]
   composerDisabled: boolean
   disabled: boolean
+  resendFreshBlocked?: boolean | undefined
   commonComposerBlocked: boolean
   mainSyncComposerBlocked: boolean
   sending: boolean
@@ -182,6 +192,7 @@ export function useConversationComposerController({
   draftComments,
   composerDisabled,
   disabled,
+  resendFreshBlocked,
   commonComposerBlocked,
   mainSyncComposerBlocked,
   sending,
@@ -330,6 +341,8 @@ export function useConversationComposerController({
   ])
   const parallelReadOnlyRoleSlugs =
     readOnlyTargetRoles.length >= 2 ? readOnlyTargetRoles.map((role) => role.slug) : undefined
+  const singleReadOnlyTargetRole =
+    readOnlyTargetRoles.length === 1 ? readOnlyTargetRoles[0] : undefined
   const cleanBriefTargetRole = hasPriorMessages ? readOnlyTargetRoles[0] : undefined
   const cleanBriefRoleKey =
     hasPriorMessages && readOnlyTargetRoles.length > 0
@@ -349,12 +362,403 @@ export function useConversationComposerController({
   const [scopedQuoteChip, setScopedQuoteChip] = useState<
     (ComposerQuoteChip & { readonly sessionId: string }) | undefined
   >(undefined)
+  const [scopedResumeTarget, setScopedResumeTarget] = useState<
+    | {
+        readonly sessionId: string
+        readonly roleId: string
+        readonly agentId: RuntimeAgentId
+        readonly runId: string
+        readonly summary?: ResumableReadOnlyThread | undefined
+      }
+    | undefined
+  >(undefined)
+  const resumeStateEpochRef = useRef(0)
+  const bumpResumeStateEpoch = (): void => {
+    resumeStateEpochRef.current += 1
+  }
+  const [authoritativeResumeState, setAuthoritativeResumeState] = useState<
+    | {
+        readonly key: string
+        readonly incarnation: string
+        readonly observationSequence: number
+        readonly threads: readonly ResumableReadOnlyThread[]
+        readonly selectedRun?: ResumableReadOnlyThread | undefined
+      }
+    | undefined
+  >(undefined)
+  const acceptedAuthoritativeSeqRef = useRef<
+    { readonly key: string; readonly incarnation: string; readonly sequence: number } | undefined
+  >(undefined)
+  const resumableReadOwnerRef = useRef<{
+    active: boolean
+    pending: boolean
+    desired?:
+      | {
+          readonly sessionId: string
+          readonly incarnation: string
+          readonly roleId: string
+          readonly agentId: RuntimeAgentId
+          readonly runId?: string | undefined
+          readonly lookupKey: string
+          readonly refreshKey: string
+        }
+      | undefined
+  }>({ active: true, pending: false })
+  useEffect(() => {
+    const owner = resumableReadOwnerRef.current
+    owner.active = true
+    return () => {
+      owner.active = false
+      owner.desired = undefined
+    }
+  }, [])
   const quoteChip: ComposerQuoteChip | undefined =
     scopedQuoteChip?.sessionId === session.id
       ? { messageId: scopedQuoteChip.messageId, quote: scopedQuoteChip.quote }
       : undefined
+  const hasQuoteChip = Boolean(quoteChip)
   const clearQuoteChip = (): void => {
+    bumpResumeStateEpoch()
     setScopedQuoteChip(undefined)
+    resetCleanBrief()
+  }
+  useEffect(() => {
+    if (
+      scopedResumeTarget &&
+      (scopedResumeTarget.sessionId !== session.id ||
+        scopedResumeTarget.roleId !== singleReadOnlyTargetRole?.id ||
+        scopedResumeTarget.agentId !== singleReadOnlyTargetRole?.agentId ||
+        hasQuoteChip)
+    ) {
+      bumpResumeStateEpoch()
+      setScopedResumeTarget(undefined)
+    }
+  }, [
+    scopedResumeTarget,
+    session.id,
+    singleReadOnlyTargetRole?.id,
+    singleReadOnlyTargetRole?.agentId,
+    hasQuoteChip,
+  ])
+  const activeScopedResumeRunId =
+    singleReadOnlyTargetRole &&
+    !hasQuoteChip &&
+    scopedResumeTarget?.sessionId === session.id &&
+    scopedResumeTarget.roleId === singleReadOnlyTargetRole.id &&
+    scopedResumeTarget.agentId === singleReadOnlyTargetRole.agentId
+      ? scopedResumeTarget.runId
+      : undefined
+  const activeIncarnation =
+    snapshot?.sessionId === session.id ? snapshot.observation.incarnation : ''
+  const authoritativeLookupKey =
+    !isSideChat && singleReadOnlyTargetRole && !hasQuoteChip
+      ? `${session.id}:${activeIncarnation}:${singleReadOnlyTargetRole.id}:${singleReadOnlyTargetRole.agentId}:${activeScopedResumeRunId ?? ''}`
+      : undefined
+  const resumableEligibilitySignature = useMemo(() => {
+    if (isSideChat || !singleReadOnlyTargetRole || hasQuoteChip) return ''
+    const roleId = singleReadOnlyTargetRole.id
+    const agentId = singleReadOnlyTargetRole.agentId
+    const runParts: string[] = []
+    for (const run of snapshot?.runs ?? []) {
+      if (run.roleId === roleId || run.agentId === agentId) {
+        runParts.push(
+          `${run.id}:${run.status}:${run.resumable ? '1' : '0'}:${run.controlDisposition ?? ''}:${run.delegationId ?? ''}`,
+        )
+      }
+    }
+    const delegationParts: string[] = []
+    for (const del of snapshot?.delegations ?? []) {
+      if (del.targetRoleId === roleId || del.targetAgentId === agentId) {
+        delegationParts.push(`${del.id}:${del.status}:${del.specialistRunId ?? ''}`)
+      }
+    }
+    return `${session.settingsRevision}|${runParts.join(',')}|${delegationParts.join(',')}`
+  }, [
+    isSideChat,
+    singleReadOnlyTargetRole,
+    hasQuoteChip,
+    session.settingsRevision,
+    snapshot?.runs,
+    snapshot?.delegations,
+  ])
+  const resumableRefreshKey = authoritativeLookupKey
+    ? `${authoritativeLookupKey}|${resumableEligibilitySignature}`
+    : undefined
+  useEffect(() => {
+    const owner = resumableReadOwnerRef.current
+    const pactApi = typeof window !== 'undefined' ? window.pact : undefined
+    if (
+      !authoritativeLookupKey ||
+      !resumableRefreshKey ||
+      !singleReadOnlyTargetRole ||
+      !pactApi ||
+      typeof pactApi.getConversation !== 'function'
+    ) {
+      owner.desired = undefined
+      return
+    }
+    owner.desired = {
+      sessionId: session.id,
+      incarnation: activeIncarnation,
+      roleId: singleReadOnlyTargetRole.id,
+      agentId: singleReadOnlyTargetRole.agentId,
+      runId: activeScopedResumeRunId,
+      lookupKey: authoritativeLookupKey,
+      refreshKey: resumableRefreshKey,
+    }
+    const invalidateStaleForKey = (lookupKey: string): void => {
+      if (acceptedAuthoritativeSeqRef.current?.key === lookupKey) {
+        acceptedAuthoritativeSeqRef.current = undefined
+      }
+      setAuthoritativeResumeState((current) => (current?.key === lookupKey ? undefined : current))
+    }
+    const runRead = async (): Promise<void> => {
+      if (!owner.active || owner.pending || !owner.desired) return
+      owner.pending = true
+      const requested = owner.desired
+      try {
+        const result = await pactApi.getConversation({
+          scope: 'resumable-readonly-threads',
+          sessionId: requested.sessionId,
+          roleId: requested.roleId,
+          agentId: requested.agentId,
+          ...(requested.runId ? { runId: requested.runId } : {}),
+        })
+        if (!owner.active || owner.desired !== requested) return
+        if (
+          !result ||
+          !result.ok ||
+          result.value.scope !== 'resumable-readonly-threads' ||
+          result.value.sessionId !== requested.sessionId ||
+          (requested.incarnation && result.value.observation.incarnation !== requested.incarnation)
+        ) {
+          invalidateStaleForKey(requested.lookupKey)
+          return
+        }
+        const nextThreads: ResumableReadOnlyThread[] = result.value.threads.map((entry) => ({
+          runId: entry.runId,
+          title: entry.title,
+          updatedAt: entry.updatedAt,
+        }))
+        const nextSelectedRun: ResumableReadOnlyThread | undefined = result.value.selectedRun
+          ? {
+              runId: result.value.selectedRun.runId,
+              title: result.value.selectedRun.title,
+              updatedAt: result.value.selectedRun.updatedAt,
+            }
+          : undefined
+        const responseIncarnation = result.value.observation.incarnation
+        const responseSequence = result.value.observation.sequence
+        const prevAccepted = acceptedAuthoritativeSeqRef.current
+        if (
+          prevAccepted &&
+          prevAccepted.key === requested.lookupKey &&
+          prevAccepted.incarnation === responseIncarnation &&
+          responseSequence < prevAccepted.sequence
+        ) {
+          return
+        }
+        acceptedAuthoritativeSeqRef.current = {
+          key: requested.lookupKey,
+          incarnation: responseIncarnation,
+          sequence: responseSequence,
+        }
+        setAuthoritativeResumeState({
+          key: requested.lookupKey,
+          incarnation: responseIncarnation,
+          observationSequence: responseSequence,
+          threads: nextThreads,
+          selectedRun: nextSelectedRun,
+        })
+        if (requested.runId && !nextSelectedRun) {
+          setScopedResumeTarget((current) => {
+            if (
+              current &&
+              current.sessionId === requested.sessionId &&
+              current.roleId === requested.roleId &&
+              current.agentId === requested.agentId &&
+              current.runId === requested.runId
+            ) {
+              bumpResumeStateEpoch()
+              return undefined
+            }
+            return current
+          })
+        }
+      } catch {
+        if (owner.active && owner.desired === requested) {
+          invalidateStaleForKey(requested.lookupKey)
+        }
+      } finally {
+        owner.pending = false
+        if (owner.active && owner.desired && owner.desired !== requested) {
+          void runRead()
+        }
+      }
+    }
+    void runRead()
+  }, [
+    authoritativeLookupKey,
+    resumableRefreshKey,
+    session.id,
+    activeIncarnation,
+    singleReadOnlyTargetRole,
+    activeScopedResumeRunId,
+  ])
+  const fallbackResumableThreads = useMemo(
+    () =>
+      singleReadOnlyTargetRole && !hasQuoteChip
+        ? deriveResumableThreadsForRole({
+            role: singleReadOnlyTargetRole,
+            runs: snapshot?.runs,
+            messages: snapshot?.messages,
+            delegations: snapshot?.delegations,
+          })
+        : [],
+    [
+      singleReadOnlyTargetRole,
+      hasQuoteChip,
+      snapshot?.runs,
+      snapshot?.messages,
+      snapshot?.delegations,
+    ],
+  )
+  const matchedAuthoritative =
+    authoritativeLookupKey && authoritativeResumeState?.key === authoritativeLookupKey
+      ? authoritativeResumeState
+      : undefined
+  const resumableThreads = matchedAuthoritative
+    ? matchedAuthoritative.threads
+    : fallbackResumableThreads
+  const localSelectedRunSummary = useMemo(() => {
+    if (!activeScopedResumeRunId || !singleReadOnlyTargetRole) return undefined
+    const inList = resumableThreads.find((thread) => thread.runId === activeScopedResumeRunId)
+    if (inList) return inList
+    const localRun = snapshot?.runs.find((run) => run.id === activeScopedResumeRunId)
+    if (!localRun) return undefined
+    return buildResumableThreadSummaryForRun({
+      run: localRun,
+      roleSlug: singleReadOnlyTargetRole.slug,
+      messages: snapshot?.messages,
+      delegations: snapshot?.delegations,
+    })
+  }, [
+    activeScopedResumeRunId,
+    singleReadOnlyTargetRole,
+    resumableThreads,
+    snapshot?.runs,
+    snapshot?.messages,
+    snapshot?.delegations,
+  ])
+  const selectedResumeThread = activeScopedResumeRunId
+    ? (matchedAuthoritative?.selectedRun ?? localSelectedRunSummary ?? scopedResumeTarget?.summary)
+    : undefined
+  // Keep an explicit binding active across pagination evictions until authoritative validation
+  // confirms it is no longer eligible; never silently downgrade a bound follow-up to a fresh chat.
+  const selectedResumeRunId =
+    activeScopedResumeRunId && (!matchedAuthoritative || Boolean(matchedAuthoritative.selectedRun))
+      ? activeScopedResumeRunId
+      : undefined
+  const selectResumeRunId = (runId: string | undefined): void => {
+    bumpResumeStateEpoch()
+    if (!runId || !singleReadOnlyTargetRole) {
+      setScopedResumeTarget(undefined)
+      return
+    }
+    const summary = resumableThreads.find((thread) => thread.runId === runId)
+    setScopedQuoteChip(undefined)
+    resetCleanBrief()
+    setScopedResumeTarget({
+      sessionId: session.id,
+      roleId: singleReadOnlyTargetRole.id,
+      agentId: singleReadOnlyTargetRole.agentId,
+      runId,
+      summary,
+    })
+  }
+  const startFollowUpOnRun = (run: AgentRun): void => {
+    if (isSideChat || unfinishedTask || sending || inputTakeover || !run.resumable || !run.roleId) {
+      return
+    }
+    const linkedDelegation = run.delegationId
+      ? snapshot?.delegations?.find((candidate) => candidate.id === run.delegationId)
+      : undefined
+    if (
+      linkedDelegation &&
+      (linkedDelegation.status !== 'completed' || linkedDelegation.specialistRunId !== run.id)
+    ) {
+      return
+    }
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const targetRole = resolveRoleById(activeRoles, run.roleId)
+    if (
+      !targetRole ||
+      targetRole.capability !== 'read_only' ||
+      targetRole.agentId !== run.agentId
+    ) {
+      return
+    }
+    const currentDocument = composerRef.current?.document() ?? editorValue
+    const rewritten = rewriteDraftForFollowUpRole(currentDocument, targetRole)
+    if (!rewritten.ok) {
+      if (rewritten.reason === 'incompatible_command') {
+        onNotice(t('conversation.context_mode.followup_incompatible_command'))
+      } else if (rewritten.reason === 'capacity') {
+        onNotice(t('conversation.composer.exceeds_capacity'))
+      }
+      return
+    }
+    const nextDocument = rewritten.document
+    const caret = nextDocument.text.length
+    const accepted = composerRef.current
+      ? composerRef.current.apply(nextDocument, { start: caret, end: caret })
+      : acceptComposerDocument(nextDocument, caret, false)
+    if (!accepted) return
+    const summary = buildResumableThreadSummaryForRun({
+      run,
+      roleSlug: targetRole.slug,
+      messages: snapshot?.messages,
+      delegations: snapshot?.delegations,
+    })
+    bumpResumeStateEpoch()
+    setScopedQuoteChip(undefined)
+    resetCleanBrief()
+    setScopedResumeTarget({
+      sessionId: session.id,
+      roleId: targetRole.id,
+      agentId: targetRole.agentId,
+      runId: run.id,
+      summary,
+    })
+    setMentionQuery(undefined)
+    skillComposer.close()
+    composerRef.current?.focus()
+  }
+  const resendFreshDisabled = Boolean(
+    isSideChat ||
+    unfinishedTask ||
+    (resendFreshBlocked ?? disabled) ||
+    sending ||
+    responseInProgress ||
+    inputTakeover,
+  )
+  const resendInFreshThread = async (failedRun: AgentRun): Promise<void> => {
+    if (resendFreshDisabled) return
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const targetRole = failedRun.roleId ? resolveRoleById(activeRoles, failedRun.roleId) : undefined
+    if (!targetRole || targetRole.capability !== 'read_only') {
+      onNotice(t('conversation.context_mode.resend_fresh_unavailable'))
+      return
+    }
+    await onSend(
+      '',
+      [],
+      { type: 'agent', agentId: targetRole.agentId },
+      undefined,
+      undefined,
+      undefined,
+      { standalone: true, resendFreshFromRunId: failedRun.id },
+    )
   }
   const startIndependentCheck = (selection: MessageTextSelection, roleSlug: string): void => {
     const trimmedQuote = selection.quote.trim()
@@ -374,6 +778,8 @@ export function useConversationComposerController({
       },
       route: { type: 'role', roleSlug: targetRole.slug, agentId: targetRole.agentId },
     }
+    bumpResumeStateEpoch()
+    setScopedResumeTarget(undefined)
     setScopedQuoteChip({
       sessionId: session.id,
       messageId: selection.messageId,
@@ -932,6 +1338,7 @@ export function useConversationComposerController({
     const submittedDecisionKey = decisionKey
     const targetRoute = sendRoute
     const submitCleanBrief = Boolean(
+      quoteChip &&
       cleanBriefTargetRole &&
       cleanBriefEnabled &&
       !isSideChat &&
@@ -939,6 +1346,16 @@ export function useConversationComposerController({
       !prefix.pact &&
       prefix.roleSlug === cleanBriefTargetRole.slug,
     )
+    const submitResumeFromRunId =
+      !submitCleanBrief &&
+      selectedResumeRunId &&
+      singleReadOnlyTargetRole &&
+      !isSideChat &&
+      !unfinishedTask &&
+      !prefix.pact &&
+      prefix.roleSlug === singleReadOnlyTargetRole.slug
+        ? selectedResumeRunId
+        : undefined
     let submittedText = document.text
     let submittedSkills = document.skills.map((entry) =>
       Object.assign({}, entry, { start: entry.start - removed, end: entry.end - removed }),
@@ -961,6 +1378,7 @@ export function useConversationComposerController({
           : entry,
       )
     }
+    const submittedEpoch = resumeStateEpochRef.current
     const sent = submitCleanBrief
       ? await onSend(
           submittedText,
@@ -971,15 +1389,28 @@ export function useConversationComposerController({
           undefined,
           { contextMode: 'clean_brief' },
         )
-      : await onSend(
-          submittedText,
-          draftComments.map((comment) => comment.id),
-          targetRoute,
-          submittedSkills,
-        )
+      : submitResumeFromRunId
+        ? await onSend(
+            submittedText,
+            draftComments.map((comment) => comment.id),
+            targetRoute,
+            submittedSkills,
+            undefined,
+            undefined,
+            { resumeFromRunId: submitResumeFromRunId },
+          )
+        : await onSend(
+            submittedText,
+            draftComments.map((comment) => comment.id),
+            targetRoute,
+            submittedSkills,
+          )
     if (sent) {
-      resetCleanBrief()
-      clearQuoteChip()
+      if (resumeStateEpochRef.current === submittedEpoch) {
+        resetCleanBrief()
+        setScopedQuoteChip(undefined)
+        setScopedResumeTarget(undefined)
+      }
       setAnsweredDecisionKey(submittedDecisionKey)
       refreshTaskPlan()
       skillComposer.close()
@@ -1052,6 +1483,10 @@ export function useConversationComposerController({
       ? queueActions?.restoreReturned()
       : queueActions?.returnToComposer())
     if (restored) {
+      bumpResumeStateEpoch()
+      setScopedResumeTarget(undefined)
+      setScopedQuoteChip(undefined)
+      resetCleanBrief()
       setCommentEditorUndefined()
       setMentionQuery(undefined)
       skillComposer.close()
@@ -1059,6 +1494,29 @@ export function useConversationComposerController({
     }
     return Boolean(restored)
   }
+
+  const readOnlyThreadControl: ComposerReadOnlyThreadControl = {
+    targetRoleSlug: singleReadOnlyTargetRole?.slug ?? cleanBriefTargetRole?.slug,
+    parallelRoleSlugs: parallelReadOnlyRoleSlugs,
+    showCleanBriefToggle: Boolean(quoteChip && cleanBriefTargetRole),
+    cleanBriefEnabled: Boolean(quoteChip && cleanBriefTargetRole && cleanBriefEnabled),
+    onToggleCleanBrief: toggleCleanBrief,
+    quoteChip,
+    onRemoveQuoteChip: clearQuoteChip,
+    resumableThreads,
+    selectedResumeRunId,
+    selectedResumeThread,
+    onSelectResumeRunId: selectResumeRunId,
+  }
+
+  const activeReadOnlyRoleAgentById = useMemo(() => {
+    const map = new Map<string, RuntimeAgentId>()
+    if (isSideChat || unfinishedTask) return map
+    for (const role of resolveActiveRoles(session.settings.roles)) {
+      if (role.capability === 'read_only') map.set(role.id, role.agentId)
+    }
+    return map
+  }, [isSideChat, session.settings.roles, unfinishedTask])
 
   return {
     btwSubmitting,
@@ -1070,12 +1528,12 @@ export function useConversationComposerController({
     replacementFailed,
     editorValue,
     pactCommandHint,
-    cleanBriefTargetRoleSlug: cleanBriefTargetRole?.slug,
-    parallelReadOnlyRoleSlugs,
-    cleanBriefEnabled: Boolean(cleanBriefTargetRole && cleanBriefEnabled),
-    toggleCleanBrief,
-    quoteChip,
-    clearQuoteChip,
+    readOnlyThreadControl,
+    activeReadOnlyRoleAgentById,
+    selectedResumeRunId,
+    startFollowUpOnRun,
+    resendFreshDisabled,
+    resendInFreshThread,
     startIndependentCheck,
     dismissMentionMenu,
     acceptComposerDocument,

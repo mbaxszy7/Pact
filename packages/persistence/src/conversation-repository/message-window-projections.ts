@@ -170,6 +170,7 @@ export function toRun(
     typeof agentRuns.$inferSelect,
     | 'handoffSourceIds'
     | 'nativeInputIdsJson'
+    | 'nativeThreadPersisted'
     | 'answerFormat'
     | 'automaticRecoveryRevoked'
     | 'peerProposalId'
@@ -185,6 +186,7 @@ export function toRun(
     steerSummaryJson?: string | null
     resumeFromDelegationId?: string | null
     resumeFromRunId?: string | null
+    resumable?: number | boolean | null
   },
   preloadedWorkLogSummaries?: ReadonlyMap<string, WorkLogSegmentSummary>,
 ): AgentRun {
@@ -240,6 +242,7 @@ export function toRun(
     ...(row.delegationId ? { delegationId: row.delegationId } : {}),
     ...(row.resumeFromDelegationId ? { resumeFromDelegationId: row.resumeFromDelegationId } : {}),
     ...(row.resumeFromRunId ? { resumeFromRunId: row.resumeFromRunId } : {}),
+    ...(row.resumable ? { resumable: true } : {}),
     ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
     status: row.status,
     attemptCount: row.attemptCount,

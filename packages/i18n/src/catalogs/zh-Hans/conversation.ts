@@ -166,6 +166,17 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.context_mode.fresh_view_badge': '独立视角 · 未读前文',
   'conversation.context_mode.resumed_review': '续接上轮审查',
   'conversation.context_mode.view_previous_review': '查看上一轮审查',
+  'conversation.context_mode.new_chat': '新对话',
+  'conversation.context_mode.new_chat_desc': '开启新线程，自动带入当前主聊天上下文',
+  'conversation.context_mode.thread_picker_aria': '选择 @{role} 的审查线程',
+  'conversation.context_mode.thread_clear_aria': '切回新对话',
+  'conversation.context_mode.just_now': '刚刚',
+  'conversation.context_mode.resume_failed_title': '之前的审查线程已不可用。',
+  'conversation.context_mode.resend_fresh_thread': '新开对话重新发送',
+  'conversation.context_mode.followup_incompatible_command':
+    '请先发送或清空当前输入框中的 /plan、/review 或 /btw 命令，再继续追问审查线程。',
+  'conversation.context_mode.resend_fresh_unavailable':
+    '原始请求内容或当前只读角色已不可用，无法重新发送。',
   'conversation.context_mode.parallel_hint': '将并行发给 {roles}（只读独立核查）',
   'conversation.context_mode.quote_chip_label': '引用片段',
   'conversation.context_mode.quote_chip_remove_aria': '移除引用片段',
@@ -242,6 +253,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.specialist_pane.no_steps_completed': '未记录工具调用。',
   'conversation.specialist_pane.no_findings': '专家回复后会在此展示完整结论。',
   'conversation.specialist_pane.stop_only': '仅停止 @{slug}（不影响其他并行专家）',
+  'conversation.specialist_pane.follow_up': '继续追问 @{slug}',
+  'conversation.specialist_pane.follow_up_selected': '已选定追问 @{slug}',
   'conversation.delegation.resume_failed_title': '主 Agent 自动续跑失败',
   'conversation.delegation.resume_paused_title': '主 Agent 自动续跑已暂停',
   'conversation.delegation.resume_failed_default':

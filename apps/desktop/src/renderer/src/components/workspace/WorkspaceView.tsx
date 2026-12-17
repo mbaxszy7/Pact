@@ -467,7 +467,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
       setSpecialistInteractions((prev) =>
         prev?.createMessageComment === next?.createMessageComment &&
         prev?.independentCheckRoleSlug === next?.independentCheckRoleSlug &&
-        prev?.onIndependentCheck === next?.onIndependentCheck
+        prev?.onIndependentCheck === next?.onIndependentCheck &&
+        prev?.activeReadOnlyRoleAgentById === next?.activeReadOnlyRoleAgentById &&
+        prev?.selectedResumeRunId === next?.selectedResumeRunId &&
+        prev?.onFollowUpSpecialistRun === next?.onFollowUpSpecialistRun
           ? prev
           : next,
       )
@@ -1674,6 +1677,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         navigation={inspectedSpecialist?.navigation}
         onNavigationApplied={inspectedSpecialist?.onNavigationApplied}
         disabled={!props.agentActionsEnabled || props.stoppingMessage}
+        followUpDisabled={props.sendingMessage}
         renderWorkspaceChanges={(changeSet) =>
           sharedRenderWorkspaceChanges(changeSet, {
             allowRestore: false,
@@ -1704,6 +1708,9 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         onAskInSideChat={!selectedSession?.parentSessionId ? props.onAskInSideChat : undefined}
         independentCheckRoleSlug={specialistInteractions?.independentCheckRoleSlug}
         onIndependentCheck={specialistInteractions?.onIndependentCheck}
+        activeReadOnlyRoleAgentById={specialistInteractions?.activeReadOnlyRoleAgentById}
+        selectedResumeRunId={specialistInteractions?.selectedResumeRunId}
+        onFollowUpSpecialistRun={specialistInteractions?.onFollowUpSpecialistRun}
         onStopSpecialist={props.onStopSpecialistRun}
       />
     )

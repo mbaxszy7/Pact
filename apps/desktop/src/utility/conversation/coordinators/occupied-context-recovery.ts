@@ -36,6 +36,23 @@ export function createCodexWriterReleaseTrackerForCore(
   })
 }
 
+export function createCommitOccupiedForkRebind(
+  core: ConversationRuntimeCore,
+  run: AgentRun,
+):
+  | ((input: {
+      readonly oldNativeSessionId: string
+      readonly newNativeSessionId: string
+      readonly executorId: string
+    }) => { readonly ok: true; readonly bindingGeneration: number } | { readonly ok: false })
+  | undefined {
+  // Ephemeral read-only runs (including resumed review threads) never own a row in
+  // `native_agent_contexts`; skip Codex auto-fork rebind so occupied threads fail cleanly
+  // without spawning orphan rollouts.
+  if (run.rolePersistence !== 'persistent') return undefined
+  return (rebind) => commitAutoForkRebindForRun(core, run, rebind)
+}
+
 export function commitAutoForkRebindForRun(
   core: ConversationRuntimeCore,
   run: AgentRun,
@@ -45,7 +62,7 @@ export function commitAutoForkRebindForRun(
     readonly executorId: string
   },
 ): { readonly ok: true; readonly bindingGeneration: number } | { readonly ok: false } {
-  if (core.disposed) return { ok: false }
+  if (core.disposed || run.rolePersistence !== 'persistent') return { ok: false }
   const result = core.conversations.rebindOccupiedThreadToFork({
     sessionId: run.sessionId,
     agentId: run.agentId,

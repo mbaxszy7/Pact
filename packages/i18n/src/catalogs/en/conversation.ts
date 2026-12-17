@@ -186,6 +186,17 @@ export const enConversationCatalog = {
   'conversation.context_mode.fresh_view_badge': 'Fresh view · no prior chat',
   'conversation.context_mode.resumed_review': 'Continued review',
   'conversation.context_mode.view_previous_review': 'View previous review',
+  'conversation.context_mode.new_chat': 'New chat',
+  'conversation.context_mode.new_chat_desc': 'Start a fresh thread with current session context',
+  'conversation.context_mode.thread_picker_aria': 'Choose review thread for @{role}',
+  'conversation.context_mode.thread_clear_aria': 'Switch back to a new chat',
+  'conversation.context_mode.just_now': 'Just now',
+  'conversation.context_mode.resume_failed_title': 'Previous review thread is no longer available.',
+  'conversation.context_mode.resend_fresh_thread': 'Resend in a fresh thread',
+  'conversation.context_mode.followup_incompatible_command':
+    'Send or clear your current /plan, /review, or /btw command before following up on a review thread.',
+  'conversation.context_mode.resend_fresh_unavailable':
+    'This failed review cannot be resent because its original input or active read-only role is no longer available.',
   'conversation.context_mode.parallel_hint': 'Parallel read-only check by {roles}',
   'conversation.context_mode.quote_chip_label': 'Quoted excerpt',
   'conversation.context_mode.quote_chip_remove_aria': 'Remove quoted excerpt',
@@ -264,6 +275,8 @@ export const enConversationCatalog = {
   'conversation.specialist_pane.no_findings':
     'Output will appear here once the specialist responds.',
   'conversation.specialist_pane.stop_only': 'Stop only @{slug} (keep other specialists running)',
+  'conversation.specialist_pane.follow_up': 'Follow up with @{slug}',
+  'conversation.specialist_pane.follow_up_selected': 'Following up with @{slug}',
   'conversation.delegation.resume_failed_title': 'Automatic Lead resumption failed',
   'conversation.delegation.resume_paused_title': 'Automatic Lead resumption paused',
   'conversation.delegation.resume_failed_default':

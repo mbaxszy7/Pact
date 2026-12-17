@@ -45,6 +45,7 @@ import {
   parseSpecialistOutcomeTag,
   pendingNativeInteractionSchema,
   requestedAgentsInputSchema,
+  resolveRoleExecutionPolicy,
   roleDelegationRespondInputSchema,
   roleDelegationSummarySchema,
   USER_SKIPPED_QUEUED_REASON,
@@ -1966,5 +1967,154 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         identity: over2049Utf8,
       }).success,
     ).toBe(false)
+  })
+
+  it('validates direct read-only thread persistence and resumeFromRunId contracts', () => {
+    const baseSend = {
+      sessionId: uuid(801),
+      clientMessageId: uuid(802),
+      content: '@security Follow up on sandbox isolation',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+    }
+    expect(
+      conversationSendInputSchema.safeParse({ ...baseSend, resumeFromRunId: uuid(803) }).success,
+    ).toBe(true)
+    expect(
+      conversationSendInputSchema.safeParse({
+        ...baseSend,
+        resumeFromRunId: uuid(803),
+        contextMode: 'clean_brief',
+      }).success,
+    ).toBe(false)
+    expect(
+      conversationSendInputSchema.safeParse({
+        ...baseSend,
+        resumeFromRunId: uuid(803),
+        contextMode: 'incremental_handoff',
+      }).success,
+    ).toBe(false)
+    expect(
+      conversationSendInputSchema.safeParse({
+        ...baseSend,
+        resumeFromRunId: uuid(803),
+        route: { type: 'all' },
+      }).success,
+    ).toBe(false)
+    expect(
+      conversationSendInputSchema.safeParse({
+        sessionId: uuid(801),
+        clientMessageId: uuid(804),
+        content: '',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        freezeDrafts: false,
+        resendFreshFromRunId: uuid(803),
+      }).success,
+    ).toBe(true)
+    expect(
+      conversationSendInputSchema.safeParse({
+        ...baseSend,
+        freezeDrafts: false,
+        resendFreshFromRunId: uuid(803),
+      }).success,
+    ).toBe(false)
+    expect(
+      conversationSendInputSchema.safeParse({
+        sessionId: uuid(801),
+        clientMessageId: uuid(804),
+        content: '',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        freezeDrafts: true,
+        resendFreshFromRunId: uuid(803),
+      }).success,
+    ).toBe(false)
+
+    // Direct non-Lead read-only role persists in main session, stays ephemeral in side chat / strictFrozenReadOnly.
+    const directReadOnly = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+    })
+    expect(directReadOnly).toEqual({
+      ok: true,
+      threadMode: 'fresh_thread',
+      rolePersistence: 'ephemeral_cold',
+      contextMode: 'incremental_handoff',
+      persistNativeThread: true,
+    })
+    const directSideChat = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+      isSideChat: true,
+    })
+    expect(directSideChat.ok && directSideChat.persistNativeThread).toBe(false)
+    const directStrictFrozen = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+      strictFrozenReadOnly: true,
+    })
+    expect(directStrictFrozen.ok && directStrictFrozen.persistNativeThread).toBe(false)
+    // Delegated read-only specialist under a frozen workflow (/plan) must stay non-persisted and forbid resume even with normalizeLegacy.
+    const delegatedStrictFrozenFresh = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: true,
+      strictFrozenReadOnly: true,
+      normalizeLegacy: true,
+    })
+    expect(delegatedStrictFrozenFresh.ok && delegatedStrictFrozenFresh.persistNativeThread).toBe(
+      false,
+    )
+    const delegatedStrictFrozenResume = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: true,
+      strictFrozenReadOnly: true,
+      resumeDelegationId: uuid(803),
+      normalizeLegacy: true,
+    })
+    expect(delegatedStrictFrozenResume.ok).toBe(false)
+
+    // Standalone read-only turn on a writable role stays non-persisted and rejects resumeFromRunId.
+    const writeRoleReadOnly = resolveRoleExecutionPolicy({
+      roleId: uuid(811),
+      capability: 'write',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+    })
+    expect(writeRoleReadOnly.ok && writeRoleReadOnly.persistNativeThread).toBe(false)
+    const writeRoleResume = resolveRoleExecutionPolicy({
+      roleId: uuid(811),
+      capability: 'write',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+      resumeFromRunId: uuid(803),
+    })
+    expect(writeRoleResume.ok).toBe(false)
+
+    // Direct read-only resume resolves to resume_delegation + clean_brief + persisted thread.
+    const directResumed = resolveRoleExecutionPolicy({
+      roleId: uuid(810),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      delegated: false,
+      resumeFromRunId: uuid(803),
+    })
+    expect(directResumed).toEqual({
+      ok: true,
+      threadMode: 'resume_delegation',
+      rolePersistence: 'ephemeral_cold',
+      contextMode: 'clean_brief',
+      persistNativeThread: true,
+    })
   })
 })

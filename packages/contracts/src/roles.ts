@@ -126,7 +126,7 @@ export function buildDelegateRoleToolDescription(compactRoster?: string): string
       ? 'with file-editing roles disabled during planning.'
       : 'or 1 exclusive write role per turn.',
     'Give each call one narrow, self-contained scope, goal and done criteria. Keep brief concise (16 KiB max). Reference evidence via suggestedPaths.',
-    'Writable roles automatically continue their persistent session thread with incremental handoff (omit contextMode and resumeDelegationId). Ordinary read-only calls default to clean_brief on a fresh independent thread (supports parallel scopes); pass resumeDelegationId (without contextMode) to natively resume a completed read-only delegation for targeted follow-up re-reviews or questions, or omit it for a fresh independent review. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
+    'Writable roles automatically continue their persistent session thread with incremental handoff (omit contextMode and resumeDelegationId). Ordinary read-only calls default to clean_brief on a fresh independent thread (supports parallel scopes); pass resumeDelegationId (a completed read-only delegationId or direct read-only resume_id from handoff, without contextMode) to natively continue that review thread for targeted follow-up re-reviews or questions, or omit it for a fresh independent review. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
   ].join(' ')
   if (!compactRoster) return base
   const roleBadges: string[] = []
@@ -281,9 +281,11 @@ export interface RoleExecutionPolicyInput {
   readonly delegated: boolean
   readonly requestedContextMode?: ContextMode | null | undefined
   readonly resumeDelegationId?: string | null | undefined
+  readonly resumeFromRunId?: string | null | undefined
   readonly inheritWorkflowScope?: boolean | undefined
   readonly collaborationStage?: RolePersistenceContext['collaborationStage'] | null | undefined
   readonly planReviewReply?: boolean | undefined
+  readonly strictFrozenReadOnly?: boolean | undefined
   readonly isSideChat?: boolean | undefined
   readonly isClarificationLead?: boolean | undefined
   /** Normalize legacy pre-upgrade queued rows instead of rejecting them at launch. */
@@ -338,13 +340,15 @@ export function resolveRoleExecutionPolicy(
     },
   )
 
+  const hasResumeTarget = Boolean(input.resumeDelegationId || input.resumeFromRunId)
+
   if (basePersistence === 'persistent') {
-    if (input.resumeDelegationId && !input.normalizeLegacy) {
+    if (hasResumeTarget && !input.normalizeLegacy) {
       return {
         ok: false,
         code: 'invalid_arguments',
         message:
-          'resumeDelegationId is only supported for read-only delegations; writable roles continue their persistent session thread automatically.',
+          'Resuming a prior review thread is only supported for read-only roles; writable roles continue their persistent session thread automatically.',
         nextStep: 'Omit resumeDelegationId to continue this role’s persistent session context.',
       }
     }
@@ -366,27 +370,32 @@ export function resolveRoleExecutionPolicy(
     }
   }
 
-  // Read-only ephemeral non-Lead role (direct @role or delegated read-only specialist).
-  if (input.resumeDelegationId) {
-    if (!input.delegated && !input.normalizeLegacy) {
+  // Ephemeral non-Lead role (direct @role, delegated read-only specialist, or read-only stage on write role).
+  const isReadOnlyRole = input.capability === 'read_only' && input.roleId !== LEAD_ROLE_ID
+  const canPersistReadOnlyThread =
+    isReadOnlyRole && !input.isSideChat && !input.strictFrozenReadOnly && !input.collaborationStage
+  if (hasResumeTarget) {
+    if (!canPersistReadOnlyThread) {
       return {
         ok: false,
         code: 'invalid_arguments',
-        message: 'resumeDelegationId is only supported for delegated read-only roles.',
-        nextStep: 'Omit resumeDelegationId.',
+        message:
+          'Resuming a read-only review thread is only supported for read-only roles in main sessions outside frozen workflows.',
+        nextStep: 'Omit resume target to start a fresh independent check.',
       }
     }
     if (
       !input.inheritWorkflowScope &&
-      input.requestedContextMode === 'incremental_handoff' &&
-      !input.normalizeLegacy
+      !input.normalizeLegacy &&
+      (input.requestedContextMode === 'incremental_handoff' ||
+        (!input.delegated && input.requestedContextMode !== undefined))
     ) {
       return {
         ok: false,
         code: 'invalid_arguments',
         message:
-          'Cannot combine resumeDelegationId with incremental_handoff; a resumed read-only review already retains its prior review thread.',
-        nextStep: 'Omit contextMode when resuming a prior read-only review delegation.',
+          'Cannot combine a resumed review thread with an explicit context mode; a resumed read-only review already retains its prior review thread.',
+        nextStep: 'Omit contextMode when resuming a prior read-only review.',
       }
     }
     return {
@@ -406,7 +415,7 @@ export function resolveRoleExecutionPolicy(
     threadMode: 'fresh_thread',
     rolePersistence: 'ephemeral_cold',
     contextMode,
-    persistNativeThread: input.delegated && !input.isSideChat,
+    persistNativeThread: canPersistReadOnlyThread,
   }
 }
 
@@ -1424,6 +1433,33 @@ export interface RolePersistenceContext {
     | undefined
   readonly planReviewReply?: boolean | undefined
   readonly delegated?: boolean | undefined
+}
+
+export function isPlanReviewReplyTurn(params: {
+  readonly targetRoleId: string
+  readonly collaboration:
+    | {
+        readonly kind: string
+        readonly stage: string
+        readonly reviewerRoleId?: string | null | undefined
+        readonly codeRunId?: string | null | undefined
+        readonly review?: { readonly stage?: string | null | undefined } | null | undefined
+      }
+    | null
+    | undefined
+  readonly replyDecisionStage?: string | null | undefined
+}): boolean {
+  const { collaboration, targetRoleId, replyDecisionStage } = params
+  return Boolean(
+    collaboration &&
+    collaboration.kind === 'plan' &&
+    collaboration.stage === 'reply' &&
+    targetRoleId === (collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID) &&
+    replyDecisionStage !== 'code_review' &&
+    (replyDecisionStage === 'plan_review' ||
+      collaboration.review?.stage === 'plan_review' ||
+      !collaboration.codeRunId),
+  )
 }
 
 export function deriveRolePersistence(

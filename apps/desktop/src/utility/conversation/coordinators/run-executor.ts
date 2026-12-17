@@ -61,7 +61,7 @@ import {
 } from '../local-telemetry-tracker'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { RunOutputArchiver, type CompletedNativeReceipt } from '../run-output-archiver'
-import { commitAutoForkRebindForRun } from './occupied-context-recovery'
+import { createCommitOccupiedForkRebind } from './occupied-context-recovery'
 import {
   awaitOverlappingReadOnlyAuditEntries,
   finalizeReadOnlyGitSnapshotEntry,
@@ -1609,7 +1609,7 @@ export class RunExecutor {
               }
             }
           },
-          commitOccupiedForkRebind: (rebind) => commitAutoForkRebindForRun(this.core, run, rebind),
+          commitOccupiedForkRebind: createCommitOccupiedForkRebind(this.core, run),
           recordNativeEvidence: (evidence) => {
             if (this.core.disposed) {
               recordClosingNativeEvidence(

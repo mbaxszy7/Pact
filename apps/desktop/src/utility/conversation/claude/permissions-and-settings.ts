@@ -1664,6 +1664,7 @@ export function resolveClaudeTurnPolicy(
     delegated: Boolean(input.delegationId),
     ...(workflow?.stage ? { collaborationStage: workflow.stage } : {}),
     ...(input.isSideChat ? { isSideChat: true } : {}),
+    ...(roFlags.strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
     ...(isClarificationLead ? { isClarificationLead: true } : {}),
     normalizeLegacy: true,
   })

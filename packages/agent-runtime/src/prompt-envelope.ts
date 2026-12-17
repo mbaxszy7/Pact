@@ -40,6 +40,8 @@ export interface HandoffSpineEntry {
   sequence: number
   speaker: string
   originCrossSession?: HandoffCrossSessionOrigin | undefined
+  resumableRoleSlug?: string | undefined
+  resumableRunId?: string | undefined
   chars: number
   preview: string
 }
@@ -194,6 +196,8 @@ export interface AgentPromptEnvelope {
     messageId: string
     speaker: 'user' | 'cross_session_peer' | AgentId
     originCrossSession?: HandoffCrossSessionOrigin | undefined
+    resumableRoleSlug?: string | undefined
+    resumableRunId?: string | undefined
     content: string
     images?: AgentPromptImage[]
     terminalAttachments?: TerminalAttachmentSnapshot[]
@@ -349,6 +353,12 @@ function formatPeerWorkspaceChangesSection(
   return lines.join('\n')
 }
 
+function formatResumableDirectAttrs(resumableRoleSlug?: string, resumableRunId?: string): string {
+  const roleAttr = resumableRoleSlug ? ` role="@${escapeXmlAttr(resumableRoleSlug)}"` : ''
+  const resumeAttr = resumableRunId ? ` resume_id="${escapeXmlAttr(resumableRunId)}"` : ''
+  return `${roleAttr}${resumeAttr}`
+}
+
 function formatHandoffSpineSection(
   spine: readonly HandoffSpineEntry[] | undefined,
   earlierOmittedCount: number | undefined,
@@ -369,8 +379,12 @@ function formatHandoffSpineSection(
     const originPart = entry.originCrossSession
       ? ` [from session ${neutralizeUntrustedBoundaryTags(entry.originCrossSession.sourceSessionId)}]`
       : ''
+    const resumePart =
+      entry.resumableRoleSlug && entry.resumableRunId
+        ? formatResumableDirectAttrs(entry.resumableRoleSlug, entry.resumableRunId)
+        : ''
     lines.push(
-      `- seq=${entry.sequence} message_id=${entry.messageId} speaker=${neutralizeUntrustedBoundaryTags(entry.speaker)}${originPart} (${entry.chars} chars): ${neutralizeUntrustedBoundaryTags(entry.preview)}`,
+      `- seq=${entry.sequence} message_id=${entry.messageId} speaker=${neutralizeUntrustedBoundaryTags(entry.speaker)}${resumePart}${originPart} (${entry.chars} chars): ${neutralizeUntrustedBoundaryTags(entry.preview)}`,
     )
   }
   if (hasSourceGrant) {
@@ -394,12 +408,13 @@ function formatHandoffMessagesSection(
     const originAttr = entry.originCrossSession
       ? ` cross_session="${escapeXmlAttr(entry.originCrossSession.sourceSessionId)}"`
       : ''
+    const resumableAttrs = formatResumableDirectAttrs(entry.resumableRoleSlug, entry.resumableRunId)
     const docAttr = entry.document ? ` document_id="${escapeXmlAttr(entry.document.id)}"` : ''
     const batchAttr = entry.inputBatchRef
       ? ` batch_id="${escapeXmlAttr(entry.inputBatchRef.id)}"`
       : ''
     lines.push(
-      `<turn message_id="${escapeXmlAttr(entry.messageId)}" speaker="${escapeXmlAttr(entry.speaker)}"${originAttr}${docAttr}${batchAttr}>`,
+      `<turn message_id="${escapeXmlAttr(entry.messageId)}" speaker="${escapeXmlAttr(entry.speaker)}"${resumableAttrs}${originAttr}${docAttr}${batchAttr}>`,
     )
     if (entry.document) {
       lines.push(

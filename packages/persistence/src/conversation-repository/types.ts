@@ -95,7 +95,8 @@ export const publicRunColumns = {
   >`(SELECT d.resume_from_delegation_id FROM role_delegations d WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold')`,
   resumeFromRunId: sql<
     string | null
-  >`(SELECT src.specialist_run_id FROM role_delegations d JOIN role_delegations src ON src.id = d.resume_from_delegation_id WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold' AND src.session_id = "agent_runs"."session_id")`,
+  >`coalesce("agent_runs"."resume_from_run_id", (SELECT coalesce(d.resume_from_run_id, src.specialist_run_id) FROM role_delegations d LEFT JOIN role_delegations src ON src.id = d.resume_from_delegation_id AND src.session_id = "agent_runs"."session_id" WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold'))`,
+  resumable: sql<number>`CASE WHEN "agent_runs"."native_thread_persisted" = 1 AND "agent_runs"."fork_source_run_id" IS NULL AND "agent_runs"."native_session_id" IS NOT NULL AND length(trim("agent_runs"."native_session_id")) > 0 AND "agent_runs"."status" = 'completed' AND "agent_runs"."control_disposition" <> 'abandoned' AND "agent_runs"."native_effects_state" = 'settled' AND "agent_runs"."role_id" IS NOT NULL AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold' AND "agent_runs"."collaboration_stage" IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = "agent_runs"."session_id" AND s.parent_session_id IS NULL) AND ("agent_runs"."delegation_id" IS NULL OR EXISTS (SELECT 1 FROM role_delegations d WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND d.status = 'completed' AND d.specialist_run_id = "agent_runs"."id" AND d.target_role_id = "agent_runs"."role_id" AND d.target_agent_id = "agent_runs"."agent_id" AND d.capability = 'read_only' AND d.turn_write_access = 'read_only' AND d.role_persistence = 'ephemeral_cold')) THEN 1 ELSE 0 END`,
   fanoutBatchId: agentRuns.fanoutBatchId,
   status: agentRuns.status,
   attemptCount: agentRuns.attemptCount,
@@ -184,6 +185,8 @@ export interface HandoffBundle {
   contextVersion?: 'native_workflow_v1'
   speaker: 'user' | 'cross_session_peer' | RuntimeAgentId
   originCrossSession?: HandoffCrossSessionOrigin
+  resumableRoleSlug?: string
+  resumableRunId?: string
   handledBy: RuntimeAgentId
   content: string
   comments: Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>>
@@ -363,6 +366,9 @@ export interface BeginRunInput {
   turnWriteAccess?: TurnWriteAccess | undefined
   contextMode?: ContextMode | undefined
   delegationId?: string | undefined
+  resumeFromRunId?: string | undefined
+  resendFreshFromRunId?: string | undefined
+  resendSourceMessageId?: string | undefined
   fanoutBatchId?: string | undefined
   settingsRevision: number
   model: string | null
@@ -383,6 +389,31 @@ export interface BeginRunResult {
   created: boolean
 }
 
+export type SubmittedRunReceiptInput = Pick<
+  BeginRunInput,
+  | 'sessionId'
+  | 'clientMessageId'
+  | 'content'
+  | 'commentIds'
+  | 'expectedCommentsRevision'
+  | 'skills'
+  | 'route'
+  | 'imageIds'
+  | 'batchId'
+  | 'freezeDrafts'
+  | 'preserveDraftComments'
+  | 'receivedInputId'
+  | 'contextMode'
+  | 'resumeFromRunId'
+  | 'resendFreshFromRunId'
+  | 'replyToDecision'
+  | 'replaceTask'
+  | 'userInformation'
+> & {
+  terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+  terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+}
+
 export interface BeginRoutedContinuationInput {
   sessionId: string
   userMessageId: string
@@ -395,6 +426,9 @@ export interface BeginRoutedContinuationInput {
   turnWriteAccess?: TurnWriteAccess | undefined
   contextMode?: ContextMode | undefined
   delegationId?: string | undefined
+  resumeFromRunId?: string | undefined
+  resendFreshFromRunId?: string | undefined
+  resendSourceMessageId?: string | undefined
   fanoutBatchId?: string | undefined
   settingsRevision: number
   model: string | null

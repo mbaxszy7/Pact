@@ -772,6 +772,8 @@ export const agentRunSchema = z.strictObject({
   delegationId: z.string().uuid().optional(),
   resumeFromDelegationId: z.string().uuid().optional(),
   resumeFromRunId: z.string().uuid().optional(),
+  /** True only when this completed read-only run holds a resumable persisted native thread. */
+  resumable: z.boolean().optional(),
   fanoutBatchId: z.string().uuid().optional(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
   attemptCount: z.number().int().positive(),
@@ -1263,8 +1265,26 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
   conversationPageBaseInputSchema.extend({
     scope: z.literal('timeline'),
   }),
+  conversationPageBaseInputSchema.extend({
+    scope: z.literal('resumable-readonly-threads'),
+    roleId: roleIdSchema,
+    agentId: runtimeAgentIdSchema,
+    runId: z.string().uuid().optional(),
+  }),
 ])
 export type ConversationGetInput = z.infer<typeof conversationGetInputSchema>
+
+export const resumableReadOnlyThreadSummarySchema = z.strictObject({
+  runId: z.string().uuid(),
+  roleId: roleIdSchema,
+  roleSlug: z.string().min(1).max(32),
+  agentId: runtimeAgentIdSchema,
+  title: z.string().max(160),
+  updatedAt: z.string().min(1),
+  source: z.enum(['direct', 'delegated']),
+  delegationId: z.string().uuid().optional(),
+})
+export type ResumableReadOnlyThreadSummary = z.infer<typeof resumableReadOnlyThreadSummarySchema>
 
 export const conversationTimelineTurnSchema = z.strictObject({
   userMessageId: z.string().uuid(),
@@ -1575,6 +1595,13 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     turns: z.array(conversationTimelineTurnSchema).max(CONVERSATION_TIMELINE_MAX_ITEMS),
     hasOlderTurns: z.boolean(),
   }),
+  z.strictObject({
+    scope: z.literal('resumable-readonly-threads'),
+    sessionId: z.string().uuid(),
+    observation: conversationObservationSchema,
+    threads: z.array(resumableReadOnlyThreadSummarySchema).max(5),
+    selectedRun: resumableReadOnlyThreadSummarySchema.optional(),
+  }),
 ])
 export type ConversationPage = z.infer<typeof conversationPageSchema>
 
@@ -1855,6 +1882,10 @@ export const conversationSendInputSchema = z
       .optional(),
     /** Optional per-turn context delivery mode (clean_brief is only valid for read-only non-Lead roles). */
     contextMode: contextModeSchema.optional(),
+    /** Optional completed read-only run ID to natively continue for direct `@<read_only_role>` follow-ups. */
+    resumeFromRunId: z.string().uuid().optional(),
+    /** Optional failed direct-resumed read-only run ID to resend faithfully in a fresh native thread. */
+    resendFreshFromRunId: z.string().uuid().optional(),
     /** The Composer's confirmed reference to the unfinished task this command replaces. */
     replaceTask: collaborationReplacementSchema.optional(),
   })
@@ -1864,6 +1895,8 @@ export const conversationSendInputSchema = z
       (input.freezeDrafts !== false ||
         input.route ||
         input.contextMode ||
+        input.resumeFromRunId ||
+        input.resendFreshFromRunId ||
         input.userInformation ||
         input.replyToDecision ||
         input.returnedInputOperationId ||
@@ -1878,6 +1911,46 @@ export const conversationSendInputSchema = z
         message: 'Ask only sends the question text and preserves other drafts.',
         path: ['askOnly'],
       })
+    if (
+      input.resumeFromRunId &&
+      (input.replyToDecision ||
+        input.replaceTask ||
+        input.resendFreshFromRunId ||
+        input.contextMode !== undefined ||
+        input.route?.type === 'all')
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'Resuming a review thread is only available for direct messages to one read-only role.',
+        path: ['resumeFromRunId'],
+      })
+    }
+    if (
+      input.resendFreshFromRunId &&
+      (input.freezeDrafts !== false ||
+        input.content.length > 0 ||
+        input.inputId ||
+        input.skills?.length ||
+        input.imageIds?.length ||
+        input.terminalAttachments?.length ||
+        input.commentIds.length > 0 ||
+        input.contextMode !== undefined ||
+        input.resumeFromRunId ||
+        input.replyToDecision ||
+        input.replaceTask ||
+        input.userInformation ||
+        input.returnedInputOperationId ||
+        input.queueReturnOperationId ||
+        input.route?.type === 'all')
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'Resending a failed review in a fresh thread reuses the original persisted input only.',
+        path: ['resendFreshFromRunId'],
+      })
+    }
     if (input.routeIntent === 'implicit' && input.route && input.route.type !== 'primary')
       context.addIssue({
         code: 'custom',
@@ -1893,6 +1966,7 @@ export const conversationSendInputSchema = z
     if (
       !input.content &&
       !input.inputId &&
+      !input.resendFreshFromRunId &&
       !input.imageIds?.length &&
       !input.terminalAttachments?.length &&
       input.commentIds.length === 0 &&
@@ -1955,6 +2029,7 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
     .max(MAX_PARALLEL_READ_ONLY_FANOUT)
     .optional(),
   contextMode: contextModeSchema.optional(),
+  resumeFromRunId: z.string().uuid().optional(),
   planReviewerRoleId: roleIdSchema.optional(),
   replyToDecision: conversationSendInputSchema.shape.replyToDecision,
   replaceTask: conversationSendInputSchema.shape.replaceTask,

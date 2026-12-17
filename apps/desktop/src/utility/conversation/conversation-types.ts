@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+
 import type { AgentAdapter, AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
   AgentRun,
@@ -43,6 +45,8 @@ import {
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleBySlug,
+  resolveRoleExecutionPolicy,
+  ROLE_SLUG_PATTERN,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -84,6 +88,21 @@ export function isDelegatedReadOnlySpecialistRun(
   )
 }
 
+export function isDirectReadOnlySpecialistRun(
+  run: Pick<
+    AgentRun,
+    'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
+  >,
+): boolean {
+  return (
+    !run.delegationId &&
+    (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+    run.roleCapability === 'read_only' &&
+    run.turnWriteAccess === 'read_only' &&
+    run.rolePersistence === 'ephemeral_cold'
+  )
+}
+
 export type AdapterSlotRunRef = Pick<
   AgentRun,
   | 'id'
@@ -104,7 +123,48 @@ export function runAdapterSlotSuffix(
   if (run.agentId === 'codex' && isDelegatedReadOnlySpecialistRun(run)) {
     return `delegation:${run.id}`
   }
+  if (run.agentId === 'codex' && isDirectReadOnlySpecialistRun(run)) {
+    return `readonly:${run.id}`
+  }
   return undefined
+}
+
+export function resolveIsolatedPreSendSlotPrefix(params: {
+  readonly isPreDirectFanout: boolean
+  readonly agentId: RuntimeAgentId
+  readonly roleId: string
+  readonly roleCapability: RoleCapability
+  readonly turnWriteAccess: 'read_only' | 'write'
+  readonly rolePersistence: RolePersistence
+}): 'fanout-init' | 'readonly-init' | undefined {
+  if (params.isPreDirectFanout) return 'fanout-init'
+  if (
+    params.agentId === 'codex' &&
+    params.roleId !== LEAD_ROLE_ID &&
+    params.roleCapability === 'read_only' &&
+    params.turnWriteAccess === 'read_only' &&
+    params.rolePersistence === 'ephemeral_cold'
+  ) {
+    return 'readonly-init'
+  }
+  return undefined
+}
+
+export function canRebindIsolatedAdapterSlot(
+  liveReservationEntry:
+    | { readonly key: string; readonly allowFanoutRebind?: boolean | undefined }
+    | undefined,
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  key: string,
+): boolean {
+  if (!liveReservationEntry?.allowFanoutRebind) return false
+  return (
+    (liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:fanout-`) &&
+      key.startsWith(`${sessionId}:${agentId}:fanout:`)) ||
+    (liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:readonly-`) &&
+      key.startsWith(`${sessionId}:${agentId}:readonly:`))
+  )
 }
 
 export function runAdapterKey(
@@ -309,6 +369,341 @@ export function hasPendingIsolatedAdapterForNativeSession(
   return false
 }
 
+export function resolveDirectFanoutRolesOrThrow(params: {
+  readonly isCrossSession: boolean
+  readonly hasCollaboration: boolean
+  readonly isSideChat: boolean
+  readonly settings: SessionSettings
+  readonly commandPrefix: import('@pact/contracts').ComposerCommandPrefix
+  readonly queuedParallelTargets?:
+    | ReadonlyArray<{
+        readonly roleId: string
+        readonly roleSlug: string
+        readonly agentId: RuntimeAgentId
+      }>
+    | undefined
+}): SessionRole[] {
+  if (params.isCrossSession || params.hasCollaboration || params.isSideChat) return []
+  if (params.queuedParallelTargets && params.queuedParallelTargets.length >= 2) {
+    const liveActiveRoles = resolveActiveRoles(params.settings.roles)
+    const resolved: SessionRole[] = []
+    for (const frozen of params.queuedParallelTargets) {
+      const liveRole = liveActiveRoles.find((r) => r.id === frozen.roleId)
+      if (!liveRole || liveRole.capability !== 'read_only' || liveRole.agentId !== frozen.agentId) {
+        throw new RunOperationConflictError(
+          `Target role @${frozen.roleSlug} changed or was retired while queued. Resume or edit it to retry.`,
+        )
+      }
+      resolved.push(liveRole)
+    }
+    return resolved
+  }
+  if (params.commandPrefix.roleSlugs && params.commandPrefix.roleSlugs.length >= 2) {
+    return resolveParallelReadOnlyRolesOrThrow(params.settings, params.commandPrefix)
+  }
+  return []
+}
+
+export function validateDirectReadOnlySendContextOrThrow(params: {
+  readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+  readonly resumeFromRunId?: string | undefined
+  readonly isSideChat: boolean
+  readonly isCrossSession?: boolean | undefined
+  readonly hasCollaboration: boolean
+  readonly hasPactCommand: boolean
+  readonly isAskOnly: boolean
+  readonly isReplyToDecision: boolean
+  readonly isParallelFanout: boolean
+  readonly targetRoleId: string
+  readonly targetRoleCapability: RoleCapability
+}): void {
+  const isDirectReadOnlyRole =
+    !params.isSideChat &&
+    !params.isCrossSession &&
+    !params.hasCollaboration &&
+    !params.hasPactCommand &&
+    !params.isAskOnly &&
+    !params.isReplyToDecision &&
+    params.targetRoleId !== LEAD_ROLE_ID &&
+    params.targetRoleCapability === 'read_only'
+  if (params.contextMode === 'clean_brief' && !isDirectReadOnlyRole) {
+    throw new RunOperationConflictError(
+      'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
+    )
+  }
+  if (params.resumeFromRunId) {
+    if (!isDirectReadOnlyRole || params.isParallelFanout) {
+      throw new RunOperationConflictError(
+        'Resuming a read-only review thread is only available for direct single-role follow-ups. Your draft was preserved.',
+      )
+    }
+    const policy = resolveRoleExecutionPolicy({
+      roleId: params.targetRoleId,
+      capability: params.targetRoleCapability,
+      turnWriteAccess: 'read_only',
+      delegated: false,
+      isSideChat: params.isSideChat,
+      requestedContextMode: params.contextMode,
+      resumeFromRunId: params.resumeFromRunId,
+    })
+    if (!policy.ok) {
+      throw new RunOperationConflictError(`${policy.message} Your draft was preserved.`)
+    }
+  }
+}
+
+/**
+ * Resolves a `resendFreshFromRunId` send request against the authoritative persisted message,
+ * skill selections, images, and frozen terminal snapshots of the failed direct resumed run,
+ * preserving exact input fidelity (including >128 KiB bodies and native skills) without
+ * mutating the failed message or active Composer drafts.
+ */
+export function resolveResendFreshDirectInputOrThrow(
+  conversations: ConversationRepository,
+  rawInput: ConversationSendInput,
+): {
+  readonly input: ConversationSendInput
+  readonly resendFreshFromRunId: string
+  readonly resendSourceMessageId: string
+  readonly terminalAttachments: TerminalAttachmentSnapshot[]
+} {
+  if (!rawInput.resendFreshFromRunId) {
+    throw new RunOperationConflictError('Missing failed run to resend.')
+  }
+  const source = conversations.readFailedDirectResumeSource(
+    rawInput.sessionId,
+    rawInput.resendFreshFromRunId,
+  )
+  if (!source) {
+    throw new RunOperationConflictError(
+      'This failed review cannot be resent in a fresh thread because its original input or active read-only role is no longer available.',
+    )
+  }
+  let content = source.content
+  let skills = source.skills.map((entry) => ({ ...entry }))
+  const initialPrefix = parseComposerCommandPrefix(content, skills)
+  const targetSlug = source.role.slug.toLowerCase()
+  const alreadyRoutesToTarget =
+    !initialPrefix.error &&
+    !initialPrefix.pact &&
+    !initialPrefix.btw &&
+    initialPrefix.roleSlug === targetSlug &&
+    (initialPrefix.roleSlugs?.length ?? 1) === 1
+  if (!alreadyRoutesToTarget) {
+    // Locate the first leading @role token span (skipping any leading skill selections) so we
+    // rewrite ONLY the role slug when a role was renamed, preserving skills and whitespace.
+    const atomByStart = new Map(skills.map((entry) => [entry.start, entry]))
+    let offset = 0
+    let roleSpan: { readonly start: number; readonly end: number } | undefined
+    while (offset < content.length) {
+      offset += /^\s*/u.exec(content.slice(offset))![0].length
+      const atom = atomByStart.get(offset)
+      if (atom) {
+        offset = atom.end
+        if (offset < content.length && !/\s/u.test(content[offset]!) && !atomByStart.has(offset))
+          break
+        continue
+      }
+      const token = /^(?:@([a-z0-9][a-z0-9-]{0,31})|\/([\p{L}\p{N}_.:-]+))(?=\s|$)/iu.exec(
+        content.slice(offset),
+      )
+      if (!token) break
+      if (token[1] && ROLE_SLUG_PATTERN.test(token[1].toLowerCase())) {
+        roleSpan = { start: offset, end: offset + token[0].length }
+        break
+      }
+      offset += token[0].length
+    }
+    const replacement = roleSpan ? `@${source.role.slug}` : `@${source.role.slug} `
+    const replaceStart = roleSpan ? roleSpan.start : 0
+    const replaceEnd = roleSpan ? roleSpan.end : 0
+    const delta = replacement.length - (replaceEnd - replaceStart)
+    content = `${content.slice(0, replaceStart)}${replacement}${content.slice(replaceEnd)}`
+    skills = skills.map((entry) =>
+      entry.start >= replaceEnd
+        ? { ...entry, start: entry.start + delta, end: entry.end + delta }
+        : entry,
+    )
+    const verified = parseComposerCommandPrefix(content, skills)
+    if (
+      verified.error ||
+      verified.pact ||
+      verified.btw ||
+      verified.roleSlug !== targetSlug ||
+      (verified.roleSlugs?.length ?? 1) !== 1
+    ) {
+      throw new RunOperationConflictError(
+        'The original review request could not be routed to the active read-only role.',
+      )
+    }
+  }
+  const resolvedInput: ConversationSendInput = {
+    ...rawInput,
+    content,
+    route: { type: 'agent', agentId: source.role.agentId },
+    commentIds: [],
+    freezeDrafts: false,
+    ...(skills.length ? { skills } : {}),
+    ...(source.imageIds.length ? { imageIds: source.imageIds } : {}),
+    ...(source.userInformation ? { userInformation: source.userInformation } : {}),
+    resumeFromRunId: undefined,
+    resendFreshFromRunId: undefined,
+  }
+  return {
+    input: resolvedInput,
+    resendFreshFromRunId: rawInput.resendFreshFromRunId,
+    resendSourceMessageId: source.userMessageId,
+    terminalAttachments: source.terminalAttachments,
+  }
+}
+
+export function preparingSendMatchesRawResend(
+  preparing: PreparingSend,
+  rawInput: ConversationSendInput,
+): boolean {
+  return (
+    preparing.input.sessionId === rawInput.sessionId &&
+    Boolean(rawInput.resendFreshFromRunId) &&
+    preparing.options.resendFreshFromRunId === rawInput.resendFreshFromRunId &&
+    (preparing.input.batchId ?? preparing.input.clientMessageId) ===
+      (rawInput.batchId ?? rawInput.clientMessageId) &&
+    !rawInput.resumeFromRunId &&
+    !rawInput.freezeDrafts
+  )
+}
+
+export function resolvePendingOrCommittedResend(
+  preparingSends: ReadonlyMap<string, PreparingSend>,
+  conversations: ConversationRepository,
+  publish: (patch: ConversationPatch) => void,
+  rawInput: ConversationSendInput,
+): Promise<RpcResult<ConversationPatch>> | RpcResult<ConversationPatch> | undefined {
+  if (!rawInput.resendFreshFromRunId) return undefined
+  const preparing = preparingSends.get(rawInput.clientMessageId)
+  if (preparing) {
+    if (preparingSendMatchesRawResend(preparing, rawInput)) return preparing.task
+    throw new RunOperationConflictError('This message ID already has different content.')
+  }
+  const queued = conversations.receivedCollaborationInput(rawInput.sessionId)
+  if (queued?.id === rawInput.clientMessageId) {
+    throw new RunOperationConflictError(
+      'This message ID is already associated with a queued message.',
+    )
+  }
+  const committed = conversations.submittedRunReceipt(rawInput)
+  if (!committed) return undefined
+  publish(committed.patch)
+  return { ok: true, value: committed.patch }
+}
+
+export function preparingSendMatchesInput(
+  preparing: PreparingSend,
+  input: ConversationSendInput,
+  options: SendOptions,
+): boolean {
+  const prior = preparing.input
+  return (
+    prior.sessionId === input.sessionId &&
+    prior.content === input.content &&
+    JSON.stringify(prior.imageIds ?? []) === JSON.stringify(input.imageIds ?? []) &&
+    JSON.stringify(prior.skills ?? []) === JSON.stringify(input.skills ?? []) &&
+    isDeepStrictEqual(prior.terminalAttachments ?? [], input.terminalAttachments ?? []) &&
+    JSON.stringify(prior.route) === JSON.stringify(input.route) &&
+    prior.inputId === input.inputId &&
+    prior.routeIntent === input.routeIntent &&
+    prior.composerRevision === input.composerRevision &&
+    JSON.stringify(prior.userInformation) === JSON.stringify(input.userInformation) &&
+    JSON.stringify(prior.replyToDecision) === JSON.stringify(input.replyToDecision) &&
+    (prior.batchId ?? prior.clientMessageId) === (input.batchId ?? input.clientMessageId) &&
+    (prior.freezeDrafts ?? !preparing.options.preserveDraftComments) ===
+      (input.freezeDrafts ?? !options.preserveDraftComments) &&
+    prior.returnedInputOperationId === input.returnedInputOperationId &&
+    prior.queueReturnOperationId === input.queueReturnOperationId &&
+    (prior.contextMode ?? null) === (input.contextMode ?? null) &&
+    (prior.resumeFromRunId ?? null) === (input.resumeFromRunId ?? null) &&
+    (preparing.options.resendFreshFromRunId ?? null) === (options.resendFreshFromRunId ?? null) &&
+    isDeepStrictEqual(prior.replaceTask, input.replaceTask) &&
+    prior.commentIds.length === input.commentIds.length &&
+    prior.commentIds.every((id, index) => id === input.commentIds[index])
+  )
+}
+
+export async function resolveDirectSendContextAndResumeOrThrow(params: {
+  readonly conversations: ConversationRepository
+  readonly adapters: ReadonlyMap<string, CachedAdapter>
+  readonly sessionId: string
+  readonly agentId: RuntimeAgentId
+  readonly signal: AbortSignal
+  readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+  readonly resumeFromRunId?: string | undefined
+  readonly receivedInputId?: string | undefined
+  readonly isSideChat: boolean
+  readonly isCrossSession: boolean
+  readonly hasCollaboration: boolean
+  readonly hasPactCommand: boolean
+  readonly isAskOnly: boolean
+  readonly isReplyToDecision: boolean
+  readonly isParallelFanout: boolean
+  readonly roleId: string
+  readonly roleSlug: string
+  readonly roleCapability: RoleCapability
+}): Promise<{
+  readonly requestedContextMode: import('@pact/contracts').ContextMode | undefined
+  readonly handoffContextMode: import('@pact/contracts').ContextMode | undefined
+}> {
+  const requestedContextMode =
+    params.contextMode === 'clean_brief' ? ('clean_brief' as const) : params.contextMode
+  validateDirectReadOnlySendContextOrThrow({
+    contextMode: requestedContextMode,
+    resumeFromRunId: params.resumeFromRunId,
+    isSideChat: params.isSideChat,
+    isCrossSession: params.isCrossSession,
+    hasCollaboration: params.hasCollaboration,
+    hasPactCommand: params.hasPactCommand,
+    isAskOnly: params.isAskOnly,
+    isReplyToDecision: params.isReplyToDecision,
+    isParallelFanout: params.isParallelFanout,
+    targetRoleId: params.roleId,
+    targetRoleCapability: params.roleCapability,
+  })
+  if (!params.resumeFromRunId) {
+    return { requestedContextMode, handoffContextMode: requestedContextMode }
+  }
+  const resolved = params.conversations.resolveReadOnlyResumeTarget({
+    sessionId: params.sessionId,
+    resumeFromRunId: params.resumeFromRunId,
+    targetRole: {
+      id: params.roleId,
+      slug: params.roleSlug,
+      agentId: params.agentId,
+      capability: params.roleCapability,
+    },
+    ...(params.receivedInputId ? { excludeQueuedInputId: params.receivedInputId } : {}),
+    checkActiveCollision: true,
+  })
+  if (!resolved.ok) {
+    throw new RunOperationConflictError(resolved.message)
+  }
+  const deadline = Date.now() + 2_500
+  while (
+    hasPendingIsolatedAdapterForNativeSession(
+      params.adapters,
+      params.sessionId,
+      params.agentId,
+      resolved.nativeSessionId,
+    )
+  ) {
+    if (params.signal.aborted || Date.now() >= deadline) {
+      throw new RunOperationConflictError(
+        'The previous review thread is still finishing cleanup. Try again in a moment.',
+      )
+    }
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded poll while prior isolated adapter flushes rollout.
+    await sleepWithAbortSignal(50, params.signal)
+  }
+  return { requestedContextMode, handoffContextMode: 'clean_brief' }
+}
+
 export async function disposeIsolatedCachedAdapter(input: {
   readonly adapters: Map<string, CachedAdapter>
   readonly run: AdapterSlotRunRef
@@ -422,6 +817,23 @@ export interface PreparingSend {
   task: Promise<RpcResult<ConversationPatch>>
 }
 
+export interface DirectFanoutOwner {
+  readonly sessionId: string
+  readonly batchId: string
+  readonly controller: AbortController
+  completion: Promise<void>
+}
+
+export interface SendSyncOptions {
+  originSideChat?: OriginSideChat | undefined
+  syncMainOperationId?: string | undefined
+  initialWaitContext?: {
+    readonly anchorRunId?: string | undefined
+    readonly stopEpoch: number
+    readonly stopObserved: boolean
+  }
+}
+
 export interface SendOptions {
   collaborationActionReceiptId?: string | undefined
   preparationDeadlineAt?: number | undefined
@@ -453,6 +865,8 @@ export interface SendOptions {
   originCrossSession?: OriginCrossSession | undefined
   syncMainOperationId?: string | undefined
   resolvedTerminalAttachments?: TerminalAttachmentSnapshot[] | undefined
+  resendFreshFromRunId?: string | undefined
+  resendSourceMessageId?: string | undefined
 }
 
 export interface PreparingContinuation {

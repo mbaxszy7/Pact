@@ -939,6 +939,24 @@ export function findLatestForkableMessageId(input: {
   )?.id
 }
 
+export function canAnswerIncompleteDecisionRun(
+  inputGateState: string | undefined,
+  previousDecisionRun: AgentRun | undefined,
+): boolean {
+  return (
+    inputGateState !== 'incomplete' ||
+    Boolean(
+      previousDecisionRun &&
+      ((previousDecisionRun.dispatchPhase === 'ended' &&
+        previousDecisionRun.nativeEffectsState === 'settled') ||
+        (!previousDecisionRun.nativeTurnId &&
+          !previousDecisionRun.nativeOutcome &&
+          ['not_sent', 'rejected'].includes(previousDecisionRun.dispatchPhase ?? '') &&
+          ['not_dispatched', 'settled'].includes(previousDecisionRun.nativeEffectsState ?? ''))),
+    )
+  )
+}
+
 function isDelegatedSpecialistRow(
   row: import('./EditorialMessageItem').ConversationTranscriptRow,
   runsById: ReadonlyMap<string, AgentRun>,
@@ -1160,7 +1178,8 @@ export function buildTurnFooterPlacements(
       const rowRoleId = message?.roleId ?? rowRun?.roleId ?? LEAD_ROLE_ID
       const rowAgentId = message?.agentId ?? rowRun?.agentId
       const isCleanBrief =
-        message?.contextMode === 'clean_brief' || rowRun?.contextMode === 'clean_brief'
+        !rowRun?.resumeFromRunId &&
+        (message?.contextMode === 'clean_brief' || rowRun?.contextMode === 'clean_brief')
       if (rowRoleId === LEAD_ROLE_ID && rowAgentId && !isCleanBrief) {
         if (seenLeadAgentInTurn === rowAgentId) {
           placements[index] = {
