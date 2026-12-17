@@ -60,6 +60,19 @@ interface WorkspaceHostScopeProps {
 }
 
 /**
+ * Provides the active workspace host key (`'local'` or `'remote:<hostId>'`) without remounting
+ * surrounding layout chrome such as navigation sidebars.
+ */
+export function WorkspaceHostKeyProvider({
+  hostKey,
+  children,
+}: WorkspaceHostScopeProps): React.JSX.Element {
+  return (
+    <WorkspaceHostKeyContext.Provider value={hostKey}>{children}</WorkspaceHostKeyContext.Provider>
+  )
+}
+
+/**
  * Keyed React boundary resetting host-scoped workspace component trees when switching
  * between `'local'` and `'remote:<hostId>'`.
  */

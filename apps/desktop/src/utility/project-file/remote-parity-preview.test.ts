@@ -423,9 +423,14 @@ describe('Host-authoritative session-cited external preview & remote parity (Wav
 
   it('enforces exact UTF-8 byte bounds per slice with ASCII, Chinese, and non-BMP emoji without splitting cross-boundary citations', () => {
     const unicodePath = join(externalDir, '图表-🚀-report.png')
-    // Build a multi-byte payload where the cited path straddles a 128-byte slice boundary
-    const chinesePrefix = '中文内容测试'.repeat(20) // 120 chars = 360 UTF-8 bytes
-    const emojiMiddle = '🚀🎉✨'.repeat(10) // 30 codepoints = 120 UTF-8 bytes
+    const unicodePathBytes = Buffer.byteLength(unicodePath, 'utf8')
+    // Size slices relative to the OS temp path length so the citation always crosses slice
+    // boundaries while remaining capturable within the overlap window on both Windows and macOS.
+    const overlapBytes = Math.max(64, unicodePathBytes + 16)
+    const sliceBytes = overlapBytes * 2
+    const maxBytes = sliceBytes * 2
+    const chinesePrefix = '中文内容测试'.repeat(40) // 240 chars = 720 UTF-8 bytes
+    const emojiMiddle = '🚀🎉✨'.repeat(20) // 60 codepoints = 240 UTF-8 bytes
     const payload = `${chinesePrefix}${emojiMiddle}\`${unicodePath}\`${chinesePrefix}`
     insertMessage({
       sessionId,
@@ -444,23 +449,23 @@ describe('Host-authoritative session-cited external preview & remote parity (Wav
         {
           cursor,
           maxMessages: 4,
-          maxBytes: 256,
-          sliceBytes: 128,
-          overlapBytes: 64,
+          maxBytes,
+          sliceBytes,
+          overlapBytes,
         },
-        (slice, sliceBytes) => {
-          observedSliceBytes.push(sliceBytes)
+        (slice, sliceBytesObserved) => {
+          observedSliceBytes.push(sliceBytesObserved)
           slices.push(slice)
           return 'continue'
         },
       )
-      expect(scan.bytesScanned).toBeLessThanOrEqual(256)
+      expect(scan.bytesScanned).toBeLessThanOrEqual(maxBytes)
       if (scan.exhausted || !scan.nextCursor) break
       cursor = scan.nextCursor
     }
 
     expect(observedSliceBytes.length).toBeGreaterThan(2)
-    expect(Math.max(...observedSliceBytes)).toBeLessThanOrEqual(128)
+    expect(Math.max(...observedSliceBytes)).toBeLessThanOrEqual(sliceBytes)
     // Zero U+FFFD replacement characters across all decoded UTF-8 slices
     expect(slices.every((s) => !s.includes('\uFFFD'))).toBe(true)
     // Citation path was captured completely despite crossing slice boundaries
@@ -906,6 +911,118 @@ describe('Wave 4 performance & lifecycle invariants (Shard 1)', () => {
       expect(outcome.ok).toBe(false)
     } finally {
       await cancelReader.dispose()
+    }
+
+    // 4. backgroundCheck returns metadata + contentHash without echoing large file bodies
+    const bgTargetPath = join(workspaceDir, 'large-check.html')
+    const htmlBody = `<html><body>${'A'.repeat(2048)}</body></html>`
+    await fs.writeFile(bgTargetPath, htmlBody)
+    const fgHtml = await fileReader.read({
+      sessionId,
+      path: 'large-check.html',
+      workspaceOnly: true,
+    })
+    const bgHtml = await fileReader.read({
+      sessionId,
+      path: 'large-check.html',
+      workspaceOnly: true,
+      backgroundCheck: true,
+    })
+    expect(fgHtml.ok).toBe(true)
+    expect(bgHtml.ok).toBe(true)
+    if (!fgHtml.ok) throw new Error(fgHtml.error.message)
+    if (!bgHtml.ok) throw new Error(bgHtml.error.message)
+    expect(bgHtml.value.contentHash).toBe(fgHtml.value.contentHash)
+    expect(bgHtml.value.content).toBe('')
+    expect(bgHtml.value.lineCount).toBe(0)
+
+    // 5. Remote images > 256 KiB stream via fallbackToInspect instead of large inline base64 dataUrl
+    const mediumPngPath = join(workspaceDir, 'medium-320kb.png')
+    await fs.writeFile(mediumPngPath, buildLargePng(320 * 1024))
+    const remoteMedium = await imageReader.read(
+      { sessionId, path: 'medium-320kb.png' },
+      { remoteRestricted: true, streamGrant: true },
+    )
+    expect(remoteMedium.ok).toBe(true)
+    if (!remoteMedium.ok) throw new Error(remoteMedium.error.message)
+    expect(remoteMedium.value.streamGrantMeta).toBeDefined()
+    expect(remoteMedium.value.dataUrl).toBeUndefined()
+
+    // 6. Non-file:/// Markdown external links with %20 match decoded citations while %2f stays blocked
+    const spacedPath = join(externalDir, 'my report.html')
+    await fs.writeFile(spacedPath, '<html>ok</html>')
+    const encodedSpaced = spacedPath.replaceAll('\\', '/').replaceAll(' ', '%20')
+    insertMessage({
+      sessionId,
+      role: 'assistant',
+      sequence: 99,
+      content: `[Open report](${encodedSpaced}) and [Bad](${encodedSpaced.replace('my%20report.html', '..%2fsecret.txt')})`,
+    })
+    expect(await citedIndex.isCitedExternalPath(sessionId, spacedPath)).toBe('cited')
+    expect(
+      await citedIndex.isCitedExternalPath(sessionId, join(externalDir, '..', 'secret.txt')),
+    ).toBe('not_cited')
+
+    // 7. Cancelling a foreground read while it is awaiting background drain aborts it before readFile starts
+    await fs.writeFile(join(workspaceDir, 'bg-slow.txt'), 'bg')
+    await fs.writeFile(join(workspaceDir, 'fg-cancel-drain.txt'), 'fg')
+    let releaseBgWorker!: () => void
+    let bgWorkerEntered!: () => void
+    const bgEnteredPromise = new Promise<void>((r) => {
+      bgWorkerEntered = r
+    })
+    const workerPaths: string[] = []
+    const drainCancelReader = new ProjectFileReader(
+      database.sessionRepository,
+      database.projectCatalogRepository,
+      (input) => {
+        workerPaths.push(input.name)
+        if (input.name === 'bg-slow.txt') {
+          bgWorkerEntered()
+          return new Promise((resolveOp) => {
+            releaseBgWorker = () => resolveOp({ ok: false, code: 'CANCELLED', message: 'aborted' })
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          existed: true,
+          hash: 'a'.repeat(64),
+          bytes: 2,
+          mode: 0o644,
+          device: '1',
+          inode: '1',
+          preview: { content: 'fg', updatedAt: new Date().toISOString() },
+        })
+      },
+      () => ({
+        projectId,
+        projectRoot: workspaceDir,
+        effectiveCwd: workspaceDir,
+        worktreeId: null,
+        worktreeBranch: null,
+        isIsolatedWorktree: false,
+      }),
+    )
+    try {
+      const bgPending = drainCancelReader.read({
+        sessionId,
+        path: 'bg-slow.txt',
+        backgroundCheck: true,
+      })
+      await bgEnteredPromise
+      const fgCancelId = randomUUID()
+      const fgPending = drainCancelReader.read({
+        sessionId,
+        path: 'fg-cancel-drain.txt',
+        requestId: fgCancelId,
+      })
+      expect(drainCancelReader.cancel(fgCancelId)).toBe(true)
+      expect(await fgPending).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } })
+      releaseBgWorker()
+      await bgPending
+      expect(workerPaths).toEqual(['bg-slow.txt'])
+    } finally {
+      await drainCancelReader.dispose()
     }
   })
 })

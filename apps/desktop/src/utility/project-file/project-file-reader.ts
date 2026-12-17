@@ -131,6 +131,9 @@ export class ProjectFileReader {
       }
     | undefined
   private pendingForegroundWaiters = 0
+  private pendingForegroundWaiter:
+    | { readonly requestId?: string | undefined; readonly cancel: () => void }
+    | undefined
   private readonly pendingWaiterCancels = new Set<() => void>()
   private disposed = false
   private readonly images: ProjectImageReader
@@ -199,6 +202,10 @@ export class ProjectFileReader {
 
   cancel(requestId: string): boolean {
     let cancelled = false
+    if (this.pendingForegroundWaiter?.requestId === requestId) {
+      this.pendingForegroundWaiter.cancel()
+      cancelled = true
+    }
     if (this.active && this.active.requestId === requestId) {
       this.active.controller.abort()
       cancelled = true
@@ -212,7 +219,8 @@ export class ProjectFileReader {
   private awaitBackgroundDrain(
     activeEntry: { readonly settledWaiters: Set<() => void> },
     deadlineAt: number,
-  ): Promise<'drained' | 'timeout' | 'disposed'> {
+    requestId?: string,
+  ): Promise<'drained' | 'timeout' | 'disposed' | 'cancelled'> {
     if (this.disposed) return Promise.resolve('disposed')
     const remaining = deadlineAt - Date.now()
     if (remaining <= 0) return Promise.resolve('timeout')
@@ -221,6 +229,10 @@ export class ProjectFileReader {
       let timer: ReturnType<typeof setTimeout> | undefined
       const onSettled = (): void => finish('drained')
       const onDispose = (): void => finish('disposed')
+      const waiterEntry = {
+        requestId,
+        cancel: () => finish('cancelled'),
+      }
       const cleanup = (): void => {
         if (timer) {
           clearTimeout(timer)
@@ -228,13 +240,17 @@ export class ProjectFileReader {
         }
         activeEntry.settledWaiters.delete(onSettled)
         this.pendingWaiterCancels.delete(onDispose)
+        if (this.pendingForegroundWaiter === waiterEntry) {
+          this.pendingForegroundWaiter = undefined
+        }
       }
-      const finish = (outcome: 'drained' | 'timeout' | 'disposed'): void => {
+      const finish = (outcome: 'drained' | 'timeout' | 'disposed' | 'cancelled'): void => {
         if (settled) return
         settled = true
         cleanup()
         resolveWait(outcome)
       }
+      this.pendingForegroundWaiter = waiterEntry
       activeEntry.settledWaiters.add(onSettled)
       this.pendingWaiterCancels.add(onDispose)
       timer = setTimeout(() => finish('timeout'), remaining)
@@ -273,11 +289,11 @@ export class ProjectFileReader {
       // foreground request's single overall deadline; concurrent foreground reads fail fast.
       if (!isBackground && this.active.background && this.pendingForegroundWaiters === 0) {
         this.pendingForegroundWaiters += 1
-        let drainOutcome: 'drained' | 'timeout' | 'disposed'
+        let drainOutcome: 'drained' | 'timeout' | 'disposed' | 'cancelled'
         try {
           const prev = this.active
           prev.controller.abort()
-          drainOutcome = await this.awaitBackgroundDrain(prev, deadlineAt)
+          drainOutcome = await this.awaitBackgroundDrain(prev, deadlineAt, input.requestId)
         } finally {
           this.pendingForegroundWaiters = Math.max(0, this.pendingForegroundWaiters - 1)
         }
@@ -287,6 +303,15 @@ export class ProjectFileReader {
             error: {
               code: 'RUNTIME_UNAVAILABLE',
               message: 'File preview is closing.',
+            },
+          }
+        }
+        if (drainOutcome === 'cancelled') {
+          return {
+            ok: false,
+            error: {
+              code: 'TIMEOUT',
+              message: 'File preview was cancelled.',
             },
           }
         }
@@ -776,7 +801,13 @@ export class ProjectFileReader {
         throw new ProjectFileError('This file is too large to preview.')
       }
 
-      const lineCount = content ? content.replace(/\r\n?/gu, '\n').split('\n').length : 0
+      const isBackgroundMetadataOnly = input.backgroundCheck === true
+      const lineCount =
+        isBackgroundMetadataOnly && input.lineStart === undefined
+          ? 0
+          : content
+            ? content.replace(/\r\n?/gu, '\n').split('\n').length
+            : 0
       if (input.lineStart && input.lineStart > lineCount) {
         throw new ProjectFileError('The linked line is outside this file.')
       }
@@ -807,9 +838,9 @@ export class ProjectFileReader {
           sourceKind,
           ...(sourceWorktreeId ? { sourceWorktreeId } : {}),
           ...(sourceRelativePath ? { sourceRelativePath } : {}),
-          content,
+          content: isBackgroundMetadataOnly ? '' : content,
           contentHash: read.hash,
-          lineCount,
+          lineCount: isBackgroundMetadataOnly ? 0 : lineCount,
           updatedAt,
           ...(input.lineStart ? { lineStart: input.lineStart } : {}),
           ...(lineEnd ? { lineEnd } : {}),
@@ -818,7 +849,10 @@ export class ProjectFileReader {
       const maxSerializedBytes = isHtmlDocument
         ? PROJECT_HTML_FILE_PREVIEW_JSON_BYTES
         : PROJECT_FILE_PREVIEW_BYTES
-      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > maxSerializedBytes) {
+      if (
+        !isBackgroundMetadataOnly &&
+        Buffer.byteLength(JSON.stringify(result), 'utf8') > maxSerializedBytes
+      ) {
         throw new ProjectFileError('This file is too large to preview.')
       }
       return result

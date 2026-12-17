@@ -28,8 +28,28 @@ const MAX_CONCURRENT_STREAMS = 8
 const MAX_HOST_SPECULATIVE_PREFETCH_CHUNKS = 4
 const REMOTE_PREFETCH_WINDOW_CHUNKS = 2
 const STREAM_DEADLINE_MS = 10_000
-const REMOTE_STREAM_DEADLINE_MS = 30_000
+const REMOTE_STREAM_IDLE_TIMEOUT_MS = 30_000
+const REMOTE_STREAM_MIN_TOTAL_DEADLINE_MS = 30_000
+const REMOTE_STREAM_MAX_TOTAL_DEADLINE_MS = 180_000
+/**
+ * Double-Base64 chunk/frame wire expansion (~16/9 + framing) against a conservative floor
+ * throughput so legal 22–32 MiB remote images finish under room pacing while remaining bounded
+ * well below `REMOTE_PROJECT_IMAGE_STREAM_TTL_MS` (5 min).
+ */
+const REMOTE_STREAM_WIRE_EXPANSION_FACTOR = 1.85
+const REMOTE_STREAM_FLOOR_BYTES_PER_SEC = 450 * 1024
 const STREAM_CHUNK_BYTES = 64 * 1024
+
+export function computeRemoteStreamTotalDeadlineMs(byteLength: number): number {
+  const estimatedWireBytes = Math.max(0, byteLength) * REMOTE_STREAM_WIRE_EXPANSION_FACTOR
+  const transferBudgetMs = Math.ceil(
+    (estimatedWireBytes / REMOTE_STREAM_FLOOR_BYTES_PER_SEC) * 1000,
+  )
+  return Math.min(
+    REMOTE_STREAM_MAX_TOTAL_DEADLINE_MS,
+    Math.max(REMOTE_STREAM_MIN_TOTAL_DEADLINE_MS, transferBudgetMs + 15_000),
+  )
+}
 const MEDIA_TOKEN_RE = /^\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/u
 
 export interface RemoteMediaStreamGrantMeta {
@@ -96,6 +116,7 @@ interface ActiveMediaRequest {
   readonly controller: AbortController
   readonly deadlineAt: number
   timer: ReturnType<typeof setTimeout> | undefined
+  idleTimer: ReturnType<typeof setTimeout> | undefined
   handle: FileHandle | undefined
   streamController: ReadableStreamDefaultController<Uint8Array> | undefined
   aborted: boolean
@@ -478,7 +499,9 @@ export class MediaPreviewGrantRegistry {
     this.activeStreams += 1
     const opController = new AbortController()
     const streamDeadlineMs =
-      grant.kind === 'remote' ? REMOTE_STREAM_DEADLINE_MS : STREAM_DEADLINE_MS
+      grant.kind === 'remote'
+        ? computeRemoteStreamTotalDeadlineMs(grant.byteLength)
+        : STREAM_DEADLINE_MS
     const op: ActiveMediaRequest = {
       kind: grant.kind,
       senderId: grant.senderId,
@@ -486,6 +509,7 @@ export class MediaPreviewGrantRegistry {
       controller: opController,
       deadlineAt: now + streamDeadlineMs,
       timer: undefined,
+      idleTimer: undefined,
       handle: undefined,
       streamController: undefined,
       aborted: false,
@@ -509,6 +533,10 @@ export class MediaPreviewGrantRegistry {
         clearTimeout(op.timer)
         op.timer = undefined
       }
+      if (op.idleTimer) {
+        clearTimeout(op.idleTimer)
+        op.idleTimer = undefined
+      }
       request.signal.removeEventListener('abort', onRequestAbort)
       this.activeStreams = Math.max(0, this.activeStreams - 1)
       this.cleanupSenderIfIdle(op.senderId)
@@ -518,6 +546,10 @@ export class MediaPreviewGrantRegistry {
       if (op.timer) {
         clearTimeout(op.timer)
         op.timer = undefined
+      }
+      if (op.idleTimer) {
+        clearTimeout(op.idleTimer)
+        op.idleTimer = undefined
       }
       request.signal.removeEventListener('abort', onRequestAbort)
       const handleToClose = op.handle
@@ -571,6 +603,19 @@ export class MediaPreviewGrantRegistry {
         if (method === 'HEAD') {
           return new Response(null, { status: 200, headers })
         }
+
+        const resetRemoteIdleWatchdog = (): void => {
+          if (op.aborted || op.settled || this.disposed) return
+          if (op.idleTimer) {
+            clearTimeout(op.idleTimer)
+          }
+          op.idleTimer = setTimeout(() => {
+            op.idleTimer = undefined
+            op.cancel('Remote media stream stalled without progress.')
+          }, REMOTE_STREAM_IDLE_TIMEOUT_MS)
+          op.idleTimer.unref?.()
+        }
+        resetRemoteIdleWatchdog()
 
         let nextFetchOffset = 0
         let deliveredOffset = 0
@@ -709,6 +754,9 @@ export class MediaPreviewGrantRegistry {
                   'Remote image truncated before expected Content-Length.',
                 )
                 return
+              }
+              if (deliveredOffset < totalBytes) {
+                resetRemoteIdleWatchdog()
               }
               controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length))
               if (deliveredOffset >= totalBytes) {

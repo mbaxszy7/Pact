@@ -11,7 +11,7 @@ import {
   RotateCw,
   X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { formatLocalImageBytes, type ProjectImage } from '@pact/contracts'
 
@@ -22,6 +22,7 @@ import {
   LocalImageLightbox,
   readCachedWorkspaceImage,
   registerDeferredWorkspaceImageWaiter,
+  subscribeRemoteMediaLifecycle,
   subscribeSharedProjectImageRead,
   type WorkspaceImageReadOutcome,
 } from '../conversation/rich-media/WorkspaceImageEmbed'
@@ -612,8 +613,9 @@ export function InlineChangesImagePreview({
 }): React.JSX.Element {
   const { t } = useI18n()
   const [attempt, setAttempt] = useState(0)
+  const [reconnectGen, setReconnectGen] = useState(0)
   const cacheKey = `changes:${sessionId}:current:${path}`
-  const targetKey = `${cacheKey}#${attempt}`
+  const targetKey = `${cacheKey}#${attempt}@${reconnectGen}`
   const cached = readCachedWorkspaceImage(cacheKey)
   const [resultState, setResultState] = useState<
     | {
@@ -621,16 +623,39 @@ export function InlineChangesImagePreview({
         status: 'ready'
         image: Extract<WorkspaceImageReadOutcome, { ok: true }>
       }
+    | { key: string; status: 'reconnecting' }
     | { key: string; status: 'error'; message?: string | undefined }
     | undefined
   >(undefined)
+  const resultStatusRef = useRef<'ready' | 'reconnecting' | 'error' | undefined>(undefined)
+  useLayoutEffect(() => {
+    resultStatusRef.current = resultState?.status
+  }, [resultState?.status])
+
+  useEffect(() => {
+    return subscribeRemoteMediaLifecycle((phase) => {
+      if (phase === 'disconnected') {
+        setResultState((prev) =>
+          prev?.status === 'ready' && prev.image.src.startsWith('pact-media://')
+            ? { key: targetKey, status: 'reconnecting' }
+            : prev,
+        )
+        return
+      }
+      if (readCachedWorkspaceImage(cacheKey)) return
+      if (resultStatusRef.current === 'error') return
+      setResultState((prev) => (prev?.status === 'error' ? prev : undefined))
+      setReconnectGen((n) => n + 1)
+    })
+  }, [cacheKey, targetKey])
 
   const hasCached = Boolean(cached)
+  const isReconnecting = resultState?.key === targetKey && resultState.status === 'reconnecting'
   const canReadBridge =
     typeof window !== 'undefined' && typeof window.pact?.readProjectImage === 'function'
 
   useEffect(() => {
-    if (!canReadBridge || hasCached) return undefined
+    if (!canReadBridge || hasCached || isReconnecting) return undefined
     let active = true
     let releaseSub: (() => void) | undefined
     let unregisterDeferred: (() => void) | undefined
@@ -656,7 +681,11 @@ export function InlineChangesImagePreview({
         (outcome) => {
           if (!active) return undefined
           if (!outcome.ok) {
-            setResultState({ key: targetKey, status: 'error', message: outcome.errorMessage })
+            setResultState(
+              outcome.disconnected
+                ? { key: targetKey, status: 'reconnecting' }
+                : { key: targetKey, status: 'error', message: outcome.errorMessage },
+            )
             return undefined
           }
           setResultState({ key: targetKey, status: 'ready', image: outcome })
@@ -677,7 +706,7 @@ export function InlineChangesImagePreview({
       unregisterDeferred?.()
       releaseSub?.()
     }
-  }, [cacheKey, canReadBridge, hasCached, path, sessionId, targetKey])
+  }, [cacheKey, canReadBridge, hasCached, isReconnecting, path, sessionId, targetKey])
 
   const state = !canReadBridge
     ? ({ status: 'error', message: undefined as string | undefined } as const)
@@ -685,7 +714,7 @@ export function InlineChangesImagePreview({
       ? resultState
       : cached
         ? ({ status: 'ready', image: cached } as const)
-        : resultState && resultState.key === targetKey
+        : resultState && resultState.key === targetKey && resultState.status === 'ready'
           ? resultState
           : ({ status: 'loading' } as const)
 

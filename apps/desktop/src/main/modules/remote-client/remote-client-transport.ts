@@ -90,7 +90,12 @@ const PING_INTERVAL_MS = 30_000
 const HANDSHAKE_TIMEOUT_MS = 10_000
 const MAX_PENDING_RPCS = 64
 const MAX_READY_WAITERS = 64
-const CLIENT_UPLOAD_BUCKET_BURST_BYTES = 10 * 1024 * 1024
+/**
+ * Leaves room for up to `MAX_CLIENTS_PER_ROOM` (4) clients' `1 MiB` bursts alongside Host's
+ * `7 MiB` egress burst (`7 + 4 = 11 MiB < 12 MiB` Relay room burst) while comfortably fitting
+ * every paced upload RPC (`<= 466 KiB` wire) with zero initial delay.
+ */
+const CLIENT_UPLOAD_BUCKET_BURST_BYTES = 1 * 1024 * 1024
 const CLIENT_UPLOAD_BUCKET_RATE_BYTES_PER_SEC = 920 * 1024
 const MAX_UPLOAD_PACING_WAIT_MS = 60_000
 const REMOTE_PACED_UPLOAD_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([

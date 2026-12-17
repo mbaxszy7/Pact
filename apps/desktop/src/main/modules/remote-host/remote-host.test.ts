@@ -46,6 +46,7 @@ import {
   sanitizeRemoteRpcValueForRemoteWire,
 } from './remote-host-service'
 import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
+import { RemoteHostRoomRateLimiter, RemotePeerFrameWriter } from './remote-peer-frame-writer'
 import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
 
 const UUID_SESSION = '11111111-1111-4111-8111-111111111111'
@@ -2239,5 +2240,436 @@ describe('B-P2 RemoteHost regression invariants', () => {
     })
     expect(JSON.stringify(sanitizedPatch)).not.toContain('secret-owner')
     expect(sanitizedPatch.messages[0]?.message.terminalAttachments?.[0]?.cwd).toBe('.')
+  })
+
+  it('paces large multi-frame responses, shared room single-frame chunks, reliable catalog pushes, and cancellable queued responses in RemotePeerFrameWriter', async () => {
+    vi.useFakeTimers()
+    try {
+      const keys = deriveSessionKeys(Buffer.alloc(32, 0x11), Buffer.alloc(32, 0x22))
+      const hostChan = new RemoteAeadChannel('host', keys)
+      const clientChan = new RemoteAeadChannel('client', keys)
+      const reassembler = new RemoteMessageReassembler()
+      const sentFrames: string[] = []
+      const failed = vi.fn<() => void>()
+      const roomRateLimiter = new RemoteHostRoomRateLimiter({
+        rateBytesPerSec: 920 * 1024,
+        burstBytes: 2 * 1024 * 1024,
+        now: () => Date.now(),
+      })
+
+      const writer = new RemotePeerFrameWriter({
+        channel: hostChan,
+        getBufferedBytes: () => 0,
+        isOpen: () => true,
+        sendFrame: (frameBase64) => {
+          sentFrames.push(frameBase64)
+          return true
+        },
+        onProtocolFailure: failed,
+        roomRateLimiter,
+        multiFramePacingMs: 100,
+      })
+
+      try {
+        const bigHtml = 'x'.repeat(2 * 1024 * 1024)
+        const queued = writer.enqueue(
+          {
+            kind: 'rpc.response',
+            requestId: UUID_MSG,
+            ok: true,
+            value: { content: bigHtml },
+          },
+          { cancelKey: 'preview:active-1' },
+        )
+        expect(queued).toBe(true)
+        // First 2 frames burst immediately (< 2 MiB Relay cap), remaining frames pace asynchronously
+        expect(sentFrames).toHaveLength(2)
+        expect(writer.hasPendingWork()).toBe(true)
+
+        // Droppable push messages drop cleanly under active multi-frame pacing
+        expect(
+          writer.enqueue(
+            { kind: 'push.runtime_preparation_invalidated', event: {} },
+            { isDroppablePush: true },
+          ),
+        ).toBe(false)
+
+        // Committed session catalog push MUST NOT be dropped while a large HTML paces
+        const catalogEvent = {
+          kind: 'session-deleted' as const,
+          projectId: UUID_OWNER,
+          sessionId: UUID_SESSION,
+          revision: 1,
+        }
+        expect(writer.enqueue({ kind: 'push.session_catalog', event: catalogEvent })).toBe(true)
+
+        // Repeatedly queueing + cancelling 4 MiB responses replaces each with a tiny terminal
+        // TIMEOUT response so byte budget is reclaimed AND older clients without AbortSignal settle.
+        const hugeHtml = 'y'.repeat(4 * 1024 * 1024)
+        const cancelledRpcIds = [
+          '11111111-1111-4111-8111-111111111101',
+          '11111111-1111-4111-8111-111111111102',
+          '11111111-1111-4111-8111-111111111103',
+          '11111111-1111-4111-8111-111111111104',
+          '11111111-1111-4111-8111-111111111105',
+        ]
+        for (const [i, rpcId] of cancelledRpcIds.entries()) {
+          const cancelKey = `preview:cancelled-${String(i)}`
+          writer.registerCancellable(cancelKey)
+          expect(
+            writer.enqueue(
+              { kind: 'rpc.response', requestId: rpcId, ok: true, value: { content: hugeHtml } },
+              { cancelKey },
+            ),
+          ).toBe(true)
+          expect(writer.cancelQueued(cancelKey)).toBe(true)
+          // Duplicate cancel is a safe idempotent no-op (zero duplicate terminal response).
+          expect(writer.cancelQueued(cancelKey)).toBe(false)
+        }
+
+        // In-flight cancel between Utility execution and enqueue emits one tiny terminal TIMEOUT
+        // and clears its registration so a subsequent request with the same key is never poisoned.
+        const inFlightCancelRpcId = '11111111-1111-4111-8111-111111111106'
+        const reusedKeyRpcId = '11111111-1111-4111-8111-111111111107'
+        writer.registerCancellable('preview:in-flight-cancelled')
+        expect(writer.cancelQueued('preview:in-flight-cancelled')).toBe(true)
+        expect(
+          writer.enqueue(
+            {
+              kind: 'rpc.response',
+              requestId: inFlightCancelRpcId,
+              ok: true,
+              value: { content: hugeHtml },
+            },
+            { cancelKey: 'preview:in-flight-cancelled' },
+          ),
+        ).toBe(true)
+        writer.registerCancellable('preview:in-flight-cancelled')
+        expect(
+          writer.enqueue(
+            {
+              kind: 'rpc.response',
+              requestId: reusedKeyRpcId,
+              ok: true,
+              value: { content: 'fresh-after-cancel' },
+            },
+            { cancelKey: 'preview:in-flight-cancelled' },
+          ),
+        ).toBe(true)
+
+        // Follow-up single-frame image chunks respect the shared room rate limiter without dropping
+        const chunkPayload = 'z'.repeat(300 * 1024)
+        for (let i = 0; i < 6; i += 1) {
+          expect(
+            writer.enqueue({
+              kind: 'rpc.response',
+              requestId: UUID_MSG,
+              ok: true,
+              value: { chunkIndex: i, dataBase64: chunkPayload },
+            }),
+          ).toBe(true)
+        }
+
+        await vi.advanceTimersByTimeAsync(15_000)
+        expect(writer.hasPendingWork()).toBe(false)
+        expect(failed).not.toHaveBeenCalled()
+
+        const decoded: unknown[] = []
+        let totalWireBytes = 0
+        for (const frameB64 of sentFrames) {
+          totalWireBytes += frameB64.length + 128
+          const decrypted = clientChan.decryptFrame(Buffer.from(frameB64, 'base64'))
+          const logical = reassembler.admit(decrypted)
+          if (logical) decoded.push(JSON.parse(logical.toString('utf8')))
+        }
+        // 1 bigHtml + 1 catalogEvent + 6 tiny cancelled TIMEOUT responses + 1 reused-key success + 6 chunks
+        expect(decoded).toHaveLength(15)
+        // Confirm none of the 6 cancelled 4 MiB hugeHtml payloads were sent over the wire
+        expect(totalWireBytes).toBeLessThan(8 * 1024 * 1024)
+        expect(decoded[0]).toMatchObject({
+          kind: 'rpc.response',
+          requestId: UUID_MSG,
+          ok: true,
+          value: { content: bigHtml },
+        })
+        expect(decoded[1]).toEqual({ kind: 'push.session_catalog', event: catalogEvent })
+        expect(decoded[2]).toMatchObject({
+          kind: 'rpc.response',
+          requestId: cancelledRpcIds[0],
+          ok: false,
+          error: { code: 'TIMEOUT' },
+        })
+        expect(decoded[7]).toMatchObject({
+          kind: 'rpc.response',
+          requestId: inFlightCancelRpcId,
+          ok: false,
+          error: { code: 'TIMEOUT' },
+        })
+        expect(decoded[8]).toMatchObject({
+          kind: 'rpc.response',
+          requestId: reusedKeyRpcId,
+          ok: true,
+          value: { content: 'fresh-after-cancel' },
+        })
+        expect(decoded[14]).toMatchObject({
+          kind: 'rpc.response',
+          value: { chunkIndex: 5 },
+        })
+      } finally {
+        writer.dispose()
+      }
+
+      // Two peers sharing one room rate limiter: continuous single-frame image chunks + inbound
+      // client uploads must neither starve an in-progress multi-frame HTML nor breach Relay's
+      // 1 MiB/s + 12 MiB bidirectional room bucket.
+      const keysA = deriveSessionKeys(Buffer.alloc(32, 0x31), Buffer.alloc(32, 0x32))
+      const keysB = deriveSessionKeys(Buffer.alloc(32, 0x41), Buffer.alloc(32, 0x42))
+      const hostChanA = new RemoteAeadChannel('host', keysA)
+      const clientChanA = new RemoteAeadChannel('client', keysA)
+      const reassemblerA = new RemoteMessageReassembler()
+      const hostChanB = new RemoteAeadChannel('host', keysB)
+      const clientChanB = new RemoteAeadChannel('client', keysB)
+      const reassemblerB = new RemoteMessageReassembler()
+      const sharedLimiter = new RemoteHostRoomRateLimiter({
+        getActivePeerCount: () => 2,
+        now: () => Date.now(),
+      })
+      const framesA: string[] = []
+      const framesB: string[] = []
+      const failA = vi.fn<() => void>()
+      const failB = vi.fn<() => void>()
+
+      // Mirror Relay's exact 1 MiB/s steady + 12 MiB burst bidirectional room bucket
+      let relayTokens = 12 * 1024 * 1024
+      let relayLastMs = Date.now()
+      let relayRateLimited = false
+      const chargeRelay = (wireBytes: number): void => {
+        const now = Date.now()
+        relayTokens = Math.min(
+          12 * 1024 * 1024,
+          relayTokens + ((now - relayLastMs) * 1024 * 1024) / 1000,
+        )
+        relayLastMs = now
+        if (relayTokens < wireBytes) {
+          relayRateLimited = true
+          return
+        }
+        relayTokens -= wireBytes
+      }
+
+      const writerA = new RemotePeerFrameWriter({
+        channel: hostChanA,
+        getBufferedBytes: () => 0,
+        isOpen: () => true,
+        sendFrame: (frameBase64) => {
+          chargeRelay(frameBase64.length + 102)
+          framesA.push(frameBase64)
+          return true
+        },
+        onProtocolFailure: failA,
+        roomRateLimiter: sharedLimiter,
+        multiFramePacingMs: 100,
+      })
+      const writerB = new RemotePeerFrameWriter({
+        channel: hostChanB,
+        getBufferedBytes: () => 0,
+        isOpen: () => true,
+        sendFrame: (frameBase64) => {
+          chargeRelay(frameBase64.length + 102)
+          framesB.push(frameBase64)
+          return true
+        },
+        onProtocolFailure: failB,
+        roomRateLimiter: sharedLimiter,
+        multiFramePacingMs: 100,
+      })
+
+      try {
+        // Exhaust initial burst with an in-progress 4 MiB HTML on peer A plus concurrent 4 MiB
+        // upload inbound bytes + 4 MiB image chunks on peer B.
+        const html4m = 'h'.repeat(4 * 1024 * 1024)
+        expect(
+          writerA.enqueue({
+            kind: 'rpc.response',
+            requestId: UUID_MSG,
+            ok: true,
+            value: { content: html4m },
+          }),
+        ).toBe(true)
+
+        const imgChunk = 'c'.repeat(340 * 1024) // ~466 KiB wire per single-frame chunk
+        for (let i = 0; i < 16; i += 1) {
+          // Simulate Client 1 uploading a 4 MiB image (16 x 455 KiB inbound) alongside Peer B's 16 chunks
+          const inboundWire = 455 * 1024
+          chargeRelay(inboundWire)
+          sharedLimiter.recordInbound(inboundWire)
+          expect(
+            writerB.enqueue({
+              kind: 'rpc.response',
+              requestId: UUID_MSG,
+              ok: true,
+              value: { chunkIndex: i, dataBase64: imgChunk },
+            }),
+          ).toBe(true)
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Step virtual time across concurrent upload/download arrivals.
+          await vi.advanceTimersByTimeAsync(600)
+        }
+
+        await vi.advanceTimersByTimeAsync(25_000)
+        expect(relayRateLimited).toBe(false)
+        expect(failA).not.toHaveBeenCalled()
+        expect(failB).not.toHaveBeenCalled()
+        expect(writerA.hasPendingWork()).toBe(false)
+        expect(writerB.hasPendingWork()).toBe(false)
+
+        const decodedA: unknown[] = []
+        for (const frame of framesA) {
+          const logical = reassemblerA.admit(clientChanA.decryptFrame(Buffer.from(frame, 'base64')))
+          if (logical) decodedA.push(JSON.parse(logical.toString('utf8')))
+        }
+        const decodedB: unknown[] = []
+        for (const frame of framesB) {
+          const logical = reassemblerB.admit(clientChanB.decryptFrame(Buffer.from(frame, 'base64')))
+          if (logical) decodedB.push(JSON.parse(logical.toString('utf8')))
+        }
+        expect(decodedA).toHaveLength(1)
+        expect(decodedA[0]).toMatchObject({ value: { content: html4m } })
+        expect(decodedB).toHaveLength(16)
+      } finally {
+        writerA.dispose()
+        writerB.dispose()
+      }
+
+      // Active partially-sent chunked message fails closed before the client's 10s reassembly idle timeout
+      let congested = false
+      const stallFailed = vi.fn<() => void>()
+      const stallWriter = new RemotePeerFrameWriter({
+        channel: new RemoteAeadChannel('host', keys),
+        getBufferedBytes: () => (congested ? 1024 * 1024 : 0),
+        isOpen: () => true,
+        sendFrame: () => true,
+        onProtocolFailure: stallFailed,
+        multiFramePacingMs: 100,
+      })
+      try {
+        stallWriter.enqueue({
+          kind: 'rpc.response',
+          requestId: UUID_MSG,
+          ok: true,
+          value: { content: 's'.repeat(1024 * 1024) },
+        })
+        congested = true
+        await vi.advanceTimersByTimeAsync(9_500)
+        expect(stallFailed).toHaveBeenCalledTimes(1)
+      } finally {
+        stallWriter.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preempts background file checks, cancels queued foreground reads, and frees queue capacity immediately in RemoteRpcExecutor', async () => {
+    let releaseFirst!: () => void
+    const startedPaths: string[] = []
+    const cancelledIds: string[] = []
+    const utility = stubUtilityClient({
+      readProjectFile: (input) => {
+        startedPaths.push(input.path)
+        if (input.backgroundCheck || input.path === 'src/first.html') {
+          return new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve({
+                ok: true,
+                value: {
+                  sessionId: input.sessionId,
+                  relativePath: input.path,
+                  content: input.backgroundCheck ? '' : '<html></html>',
+                  contentHash: 'a'.repeat(64),
+                  lineCount: input.backgroundCheck ? 0 : 1,
+                  updatedAt: new Date().toISOString(),
+                },
+              })
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          value: {
+            sessionId: input.sessionId,
+            relativePath: input.path,
+            content: 'ok',
+            contentHash: 'b'.repeat(64),
+            lineCount: 1,
+            updatedAt: new Date().toISOString(),
+          },
+        })
+      },
+      cancelProjectPreviewRead: async (requestId) => {
+        cancelledIds.push(requestId)
+        return { ok: true, value: { ready: true } }
+      },
+    })
+
+    const executor = new RemoteRpcExecutor(utility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // 1. Foreground read eagerly cancels an in-flight backgroundCheck instead of queueing behind it
+    const bgPromise = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/bg.html', backgroundCheck: true },
+      quota,
+    )
+    const fgPromise = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/fg.html' },
+      quota,
+    )
+    expect(cancelledIds).toHaveLength(1)
+    expect((await fgPromise).ok).toBe(true)
+    releaseFirst()
+    await bgPromise
+
+    // 2. Cancelling queued B & C while A runs immediately frees queue capacity for D
+    startedPaths.length = 0
+    const reqB = '77777777-7777-4777-8777-777777777771'
+    const reqC = '77777777-7777-4777-8777-777777777772'
+    const firstFg = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/first.html' },
+      quota,
+    )
+    const queuedB = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/cancel-b.html', requestId: reqB },
+      quota,
+    )
+    const queuedC = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/cancel-c.html', requestId: reqC },
+      quota,
+    )
+    // Background checks arriving while a foreground read is active fail fast without queueing
+    const skippedBg = await executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/first.html', backgroundCheck: true },
+      quota,
+    )
+    expect(skippedBg).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+
+    await executor.execute('project-preview.cancel.request', { requestId: reqB }, quota)
+    await executor.execute('project-preview.cancel.request', { requestId: reqC }, quota)
+    expect(await queuedB).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+    expect(await queuedC).toMatchObject({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE' } })
+
+    // Queue slots were immediately reclaimed so D is admitted cleanly while A is still running
+    const queuedD = executor.execute(
+      'project-file.read.request',
+      { sessionId: UUID_SESSION, path: 'src/admitted-d.html' },
+      quota,
+    )
+    releaseFirst()
+    expect((await firstFg).ok).toBe(true)
+    expect((await queuedD).ok).toBe(true)
+    expect(startedPaths).toEqual(['src/first.html', 'src/admitted-d.html'])
   })
 })

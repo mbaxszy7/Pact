@@ -3,6 +3,8 @@ import type {
   ConversationPatch,
   ImageWriteInput,
   ImageWriteState,
+  ProjectFileReadInput,
+  ProjectImageReadInput,
   RemoteActiveHostContext,
   RemoteAddedHost,
   RemoteAllowedRpcMethod,
@@ -31,6 +33,7 @@ import {
   isConfirmedHardRuntimeFailure,
   projectCatalogStateSchema,
   projectSessionDefaultsEditorStateSchema,
+  REMOTE_RPC_TIMEOUT_MS,
   remoteProjectImageChunkResultSchema,
   runtimePreparationSchema,
   sessionCatalogPageSchema,
@@ -334,6 +337,7 @@ export class ActiveHostRouter {
   private readonly remoteHostCatalogListeners = new Set<(event: RemoteHostCatalogEvent) => void>()
   private readonly emittedRemoteSessionSignatures = new Map<string, string>()
   private readonly remoteImageSessions = new Map<string, RemoteImageSession>()
+  private readonly activeRemotePreviewAborts = new Map<string, AbortController>()
   private transportConnectionEpoch = 0
   private legacySingleChunkEpoch: number | undefined
   private appendBatchConfirmedEpoch: number | undefined
@@ -1341,6 +1345,14 @@ export class ActiveHostRouter {
           return (input: SessionSettingsInput) => this.readRemoteSessionSettings(input)
         }
 
+        if (key === 'readProjectFile' && this.activeHostId !== null) {
+          return (input: ProjectFileReadInput) => this.callRemoteProjectFile(input)
+        }
+
+        if (key === 'readProjectImage' && this.activeHostId !== null) {
+          return (input: ProjectImageReadInput) => this.callRemoteProjectImage(input)
+        }
+
         // Local sidebar catalog queries ALWAYS run against local Utility unless an explicit
         // `targetHostKey` ('local' | 'remote:<hostId>') directs the call to a specific owning host.
         const localFn: unknown = Reflect.get(target, prop, receiver)
@@ -1530,8 +1542,14 @@ export class ActiveHostRouter {
         }
 
         if (key === 'cancelProjectPreviewRead') {
-          return (requestId: string) =>
-            transport.call('project-preview.cancel.request', { input: { requestId } })
+          return (requestId: string) => {
+            const controller = this.activeRemotePreviewAborts.get(requestId)
+            if (controller) {
+              this.activeRemotePreviewAborts.delete(requestId)
+              controller.abort()
+            }
+            return transport.call('project-preview.cancel.request', { input: { requestId } })
+          }
         }
 
         // Fail closed for any unrecognized non-whitelisted method while remote is active.
@@ -2016,10 +2034,147 @@ export class ActiveHostRouter {
     return flushed
   }
 
+  private trackRemotePreviewAbort(requestId: string | undefined): AbortController | undefined {
+    if (!requestId) return undefined
+    const existing = this.activeRemotePreviewAborts.get(requestId)
+    if (existing) {
+      this.activeRemotePreviewAborts.delete(requestId)
+      existing.abort()
+    }
+    while (this.activeRemotePreviewAborts.size >= 32) {
+      const oldestKey = this.activeRemotePreviewAborts.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.activeRemotePreviewAborts.get(oldestKey)
+      this.activeRemotePreviewAborts.delete(oldestKey)
+      oldest?.abort()
+    }
+    const controller = new AbortController()
+    this.activeRemotePreviewAborts.set(requestId, controller)
+    return controller
+  }
+
+  private async callRemoteProjectFile(input: ProjectFileReadInput): Promise<RpcResult<unknown>> {
+    const transport = this.activeTransport
+    if (!transport) return unavailable('Remote host is not connected.')
+    const controller = this.trackRemotePreviewAbort(input.requestId)
+    const startedAtMs = performance.now()
+    try {
+      let res = await transport.call(
+        'project-file.read.request',
+        { input },
+        REMOTE_RPC_TIMEOUT_MS.media,
+        controller?.signal,
+      )
+      // Backward compatibility ONLY for older strictObject Remote Hosts returning the exact
+      // pre-Wave-4 input-schema rejection (never retry modern business VALIDATION errors).
+      const hasExtendedFields =
+        input.allowBinaryFallback !== undefined ||
+        input.rootScope !== undefined ||
+        input.backgroundCheck !== undefined ||
+        input.requestId !== undefined
+      if (
+        !res.ok &&
+        res.error.code === 'VALIDATION' &&
+        res.error.message === 'Invalid project file read input.' &&
+        hasExtendedFields &&
+        !input.backgroundCheck &&
+        !input.rootScope &&
+        !controller?.signal.aborted
+      ) {
+        const remainingMs = Math.ceil(
+          REMOTE_RPC_TIMEOUT_MS.media - (performance.now() - startedAtMs),
+        )
+        if (remainingMs > 0) {
+          const legacyInput: Record<string, unknown> = {
+            sessionId: input.sessionId,
+            path: input.path,
+            ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
+            ...(input.lineEnd !== undefined ? { lineEnd: input.lineEnd } : {}),
+            ...(input.workspaceOnly !== undefined ? { workspaceOnly: input.workspaceOnly } : {}),
+          }
+          res = await transport.call(
+            'project-file.read.request',
+            { input: legacyInput },
+            remainingMs,
+            controller?.signal,
+          )
+        }
+      }
+      return res
+    } finally {
+      if (
+        input.requestId &&
+        controller &&
+        this.activeRemotePreviewAborts.get(input.requestId) === controller
+      ) {
+        this.activeRemotePreviewAborts.delete(input.requestId)
+      }
+    }
+  }
+
+  private async callRemoteProjectImage(input: ProjectImageReadInput): Promise<RpcResult<unknown>> {
+    const transport = this.activeTransport
+    if (!transport) return unavailable('Remote host is not connected.')
+    const controller = this.trackRemotePreviewAbort(input.requestId)
+    const startedAtMs = performance.now()
+    try {
+      let res = await transport.call(
+        'project-image.read.request',
+        { input },
+        REMOTE_RPC_TIMEOUT_MS.media,
+        controller?.signal,
+      )
+      // Backward compatibility ONLY for older strictObject Remote Hosts returning the exact
+      // pre-Wave-4 input-schema rejection while preserving literalPath semantics.
+      const hasExtendedFields =
+        input.literalPath !== undefined ||
+        input.rootScope !== undefined ||
+        input.metadataOnly !== undefined ||
+        input.requestId !== undefined
+      const literalSemanticsCompatible =
+        input.literalPath !== true || !/^(?:file|sandbox):|[?#%]/iu.test(input.path.trim())
+      if (
+        !res.ok &&
+        res.error.code === 'VALIDATION' &&
+        res.error.message === 'Invalid project image read input.' &&
+        hasExtendedFields &&
+        literalSemanticsCompatible &&
+        !input.metadataOnly &&
+        !input.rootScope &&
+        !controller?.signal.aborted
+      ) {
+        const remainingMs = Math.ceil(
+          REMOTE_RPC_TIMEOUT_MS.media - (performance.now() - startedAtMs),
+        )
+        if (remainingMs > 0) {
+          res = await transport.call(
+            'project-image.read.request',
+            { input: { sessionId: input.sessionId, path: input.path } },
+            remainingMs,
+            controller?.signal,
+          )
+        }
+      }
+      return res
+    } finally {
+      if (
+        input.requestId &&
+        controller &&
+        this.activeRemotePreviewAborts.get(input.requestId) === controller
+      ) {
+        this.activeRemotePreviewAborts.delete(input.requestId)
+      }
+    }
+  }
+
   private disposeTransport(): void {
     this.transportConnectionEpoch += 1
     this.legacySingleChunkEpoch = undefined
     this.appendBatchConfirmedEpoch = undefined
+    for (const controller of this.activeRemotePreviewAborts.values()) {
+      controller.abort()
+    }
+    this.activeRemotePreviewAborts.clear()
     this.clearAllRemoteImageSessions()
     if (this.remoteReadinessInvalidationTimer) {
       clearTimeout(this.remoteReadinessInvalidationTimer)

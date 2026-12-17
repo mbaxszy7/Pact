@@ -26,6 +26,7 @@ import type {
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionCatalogChange,
+  SessionControlActionSummary,
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
@@ -60,6 +61,7 @@ import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWo
 import type { NavigationIntent } from './ProjectNavigation'
 import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
 
+import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CheckpointRestoreModal,
@@ -1766,7 +1768,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   )
 
   return (
-    <>
+    <WorkspaceHostKeyProvider hostKey={props.remoteControl?.activeHostKey ?? 'local'}>
       <WorkspaceShell
         workspaceTitle={null}
         workspaceSubtitle={null}
@@ -2194,7 +2196,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           onClose={() => setManageScriptsProjectId(undefined)}
         />
       ) : null}
-    </>
+    </WorkspaceHostKeyProvider>
   )
 }
 
@@ -2278,9 +2280,7 @@ function WorkspaceContentWithTerminals({
     | ((runId: string, options?: SpecialistSelectionOptions) => void)
     | undefined
   selectedLinkedActionId?: string | undefined
-  onInspectLinkedWorktree?:
-    | ((action: import('@pact/contracts').SessionControlActionSummary) => void)
-    | undefined
+  onInspectLinkedWorktree?: ((action: SessionControlActionSummary) => void) | undefined
   worktreeDelivery?: WorktreeDeliveryController | undefined
   onArchiveAndCleanWorktree: () => void
 }): ReactNode {

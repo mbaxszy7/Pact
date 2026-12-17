@@ -38,6 +38,9 @@ export interface PreviewTab {
   readonly dirtyOnDisk: boolean
   readonly reloadNonce: number
   readonly sideChatBackId?: string | undefined
+  /** Set when a remote streamed image tab was invalidated/failed due to disconnect and awaits reconnect recovery. */
+  readonly pendingRemoteReconnect?: boolean | undefined
+  readonly pendingRemoteHostKey?: string | undefined
 }
 
 export interface PreviewWorkbenchState {
@@ -581,6 +584,8 @@ export function openFilePreviewTab(
       requestId: input.requestId,
       loading: true,
       error: undefined,
+      pendingRemoteReconnect: undefined,
+      pendingRemoteHostKey: undefined,
       pinned: prev.pinned || Boolean(input.pin),
       lastAccessedAt: now,
       dirtyOnDisk: false,
@@ -684,6 +689,31 @@ export function openRichBlockPreviewTab(
   }
 }
 
+export function beginPreviewTabRehydrate(
+  state: PreviewWorkbenchState,
+  sessionId: string,
+  tabId: string,
+  requestId: number,
+): PreviewWorkbenchState {
+  const tabs = state.tabsBySession[sessionId]
+  if (!tabs) return state
+  const idx = tabs.findIndex((tab) => tab.id === tabId)
+  if (idx < 0) return state
+  const current = tabs[idx]!
+  const updated: PreviewTab = {
+    ...current,
+    requestId,
+    loading: true,
+    error: undefined,
+    pendingRemoteReconnect: undefined,
+    pendingRemoteHostKey: undefined,
+  }
+  return {
+    ...state,
+    tabsBySession: { ...state.tabsBySession, [sessionId]: replaceTabAt(tabs, idx, updated) },
+  }
+}
+
 export function resolvePreviewTabRequest(
   state: PreviewWorkbenchState,
   sessionId: string,
@@ -693,6 +723,8 @@ export function resolvePreviewTabRequest(
     readonly file?: ProjectFile | undefined
     readonly image?: ProjectImage | undefined
     readonly error?: string | undefined
+    readonly pendingRemoteReconnect?: boolean | undefined
+    readonly pendingRemoteHostKey?: string | undefined
     readonly viewModeOverride?: PreviewTabViewMode | undefined
     readonly displayedSessionId?: string | undefined
     readonly now?: number | undefined
@@ -718,6 +750,12 @@ export function resolvePreviewTabRequest(
     loading: false,
     dirtyOnDisk: false,
     error: resolution.error,
+    pendingRemoteReconnect:
+      resolution.error && resolution.pendingRemoteReconnect ? true : undefined,
+    pendingRemoteHostKey:
+      resolution.error && resolution.pendingRemoteReconnect
+        ? resolution.pendingRemoteHostKey
+        : undefined,
     file: resolution.error ? undefined : (resolution.file ?? current.file),
     image: resolution.error ? undefined : (resolution.image ?? current.image),
     ...(resolution.viewModeOverride !== undefined ? { viewMode: resolution.viewModeOverride } : {}),
@@ -927,4 +965,49 @@ export function getSessionPreviewTabs(
   const activeId = state.activeTabIdBySession[sessionId]
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? tabs.at(-1)
   return { tabs, activeTab }
+}
+
+/**
+ * Dehydrates connection-bound streamed image tabs (`image.mediaUrl`) across all sessions after a
+ * remote transport disconnect/reconnect while marking them `pendingRemoteReconnect` and preserving
+ * tab order, pin state, text previews, rich blocks, and inline `dataUrl` images.
+ */
+export function dehydrateStreamedImagePreviewPayloads(
+  state: PreviewWorkbenchState,
+  hostKey?: string,
+): PreviewWorkbenchState {
+  let changed = false
+  const nextTabsBySession: Record<string, readonly PreviewTab[]> = {}
+  for (const sid of state.sessionOrder) {
+    const tabs = state.tabsBySession[sid]
+    if (!tabs) continue
+    let sessionChanged = false
+    const nextTabs = tabs.map((tab) => {
+      if (tab.kind !== 'image' || !tab.image?.mediaUrl) return tab
+      sessionChanged = true
+      return {
+        ...dehydrateTabPayload(tab),
+        error: undefined,
+        pendingRemoteReconnect: true,
+        ...(hostKey ? { pendingRemoteHostKey: hostKey } : {}),
+      }
+    })
+    if (sessionChanged) {
+      changed = true
+      nextTabsBySession[sid] = nextTabs
+    } else {
+      nextTabsBySession[sid] = tabs
+    }
+  }
+  return changed ? { ...state, tabsBySession: nextTabsBySession } : state
+}
+
+export function needsRemoteReconnectRehydrate(tab: PreviewTab): boolean {
+  return (
+    tab.kind === 'image' &&
+    Boolean(tab.target) &&
+    !tab.loading &&
+    !tab.image &&
+    (Boolean(tab.pendingRemoteReconnect) || isPreviewTabDehydrated(tab))
+  )
 }

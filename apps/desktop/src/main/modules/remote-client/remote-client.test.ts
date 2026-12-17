@@ -2803,4 +2803,189 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       await relay.close()
     }
   })
+
+  it('aborts in-flight remote preview RPCs on cancelProjectPreviewRead and downgrades extended fields on legacy Host VALIDATION', async () => {
+    const clientDir = await makeTempDir()
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'PreviewClient',
+      hostPlatform: 'darwin',
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService)
+    try {
+      const seenCalls: Array<{
+        method: string
+        payload: Record<string, unknown> | undefined
+        aborted?: boolean
+      }> = []
+      const fakeTransport = {
+        call: (
+          method: string,
+          payload?: Record<string, unknown>,
+          _timeoutMs?: number,
+          signal?: AbortSignal,
+        ): Promise<
+          | { readonly ok: true; readonly value: unknown }
+          | {
+              readonly ok: false
+              readonly error: { readonly code: string; readonly message: string }
+            }
+        > => {
+          const entry: {
+            method: string
+            payload: Record<string, unknown> | undefined
+            aborted?: boolean
+          } = { method, payload }
+          seenCalls.push(entry)
+          if (method === 'project-preview.cancel.request') {
+            return Promise.resolve({ ok: true, value: { ready: true } })
+          }
+          const rawInput: Record<string, unknown> =
+            payload && typeof payload.input === 'object' && payload.input !== null
+              ? Object.fromEntries(Object.entries(payload.input))
+              : {}
+          if (rawInput.path === 'docs/slow.html') {
+            return new Promise((resolve) => {
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  entry.aborted = true
+                  resolve({
+                    ok: false,
+                    error: { code: 'TIMEOUT', message: 'Remote request cancelled.' },
+                  })
+                },
+                { once: true },
+              )
+            })
+          }
+          if (rawInput.path === 'docs/missing.md') {
+            return Promise.resolve({
+              ok: false,
+              error: { code: 'VALIDATION', message: 'The linked line is outside this file.' },
+            })
+          }
+          // Simulate an older strictObject Remote Host rejecting Wave 4 optional fields
+          if (
+            rawInput.requestId !== undefined ||
+            rawInput.allowBinaryFallback !== undefined ||
+            rawInput.literalPath !== undefined ||
+            rawInput.backgroundCheck !== undefined ||
+            rawInput.metadataOnly !== undefined
+          ) {
+            return Promise.resolve({
+              ok: false,
+              error: {
+                code: 'VALIDATION',
+                message:
+                  method === 'project-image.read.request'
+                    ? 'Invalid project image read input.'
+                    : 'Invalid project file read input.',
+              },
+            })
+          }
+          return Promise.resolve({
+            ok: true,
+            value:
+              method === 'project-image.read.request'
+                ? {
+                    sessionId: rawInput.sessionId,
+                    relativePath: rawInput.path,
+                    mimeType: 'image/png',
+                    byteLength: 68,
+                    dataUrl: 'data:image/png;base64,AA==',
+                  }
+                : {
+                    sessionId: rawInput.sessionId,
+                    relativePath: rawInput.path,
+                    content: 'legacy ok',
+                    contentHash: 'a'.repeat(64),
+                    lineCount: 1,
+                    updatedAt: new Date().toISOString(),
+                  },
+          })
+        },
+        dispose: () => undefined,
+      }
+      Reflect.set(router, 'activeHostId', 'a'.repeat(32))
+      Reflect.set(router, 'activeTransport', fakeTransport)
+      const workspace = router.createRoutedWorkspaceClient()
+      const sessionId = randomUUID()
+
+      // 1. cancelProjectPreviewRead immediately aborts the client-side in-flight RPC promise
+      const slowRequestId = randomUUID()
+      const slowPromise = workspace.readProjectFile({
+        sessionId,
+        path: 'docs/slow.html',
+        requestId: slowRequestId,
+        allowBinaryFallback: true,
+      })
+      await workspace.cancelProjectPreviewRead?.(slowRequestId)
+      expect(await slowPromise).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } })
+      expect(seenCalls[0]?.aborted).toBe(true)
+
+      // 2. Modern business VALIDATION errors do NOT trigger legacy downgrade retries
+      const callsBeforeBusinessErr = seenCalls.length
+      const businessErr = await workspace.readProjectFile({
+        sessionId,
+        path: 'docs/missing.md',
+        lineStart: 999,
+        requestId: randomUUID(),
+        allowBinaryFallback: true,
+      })
+      expect(businessErr).toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'The linked line is outside this file.' },
+      })
+      expect(seenCalls.length).toBe(callsBeforeBusinessErr + 1)
+
+      // 3. Foreground file & image reads downgrade gracefully on exact legacy Host schema VALIDATION
+      const legacyFile = await workspace.readProjectFile({
+        sessionId,
+        path: 'docs/readme.md',
+        requestId: randomUUID(),
+        allowBinaryFallback: true,
+      })
+      expect(legacyFile).toMatchObject({ ok: true, value: { content: 'legacy ok' } })
+
+      const legacyImg = await workspace.readProjectImage({
+        sessionId,
+        path: 'docs/shot.png',
+        literalPath: true,
+        requestId: randomUUID(),
+      })
+      expect(legacyImg).toMatchObject({ ok: true, value: { relativePath: 'docs/shot.png' } })
+
+      // 4. literalPath image containing '#' is NOT downgraded (would silently alter path semantics)
+      const callsBeforeLiteralHash = seenCalls.length
+      const hashImg = await workspace.readProjectImage({
+        sessionId,
+        path: 'docs/shot#1.png',
+        literalPath: true,
+        requestId: randomUUID(),
+      })
+      expect(hashImg.ok).toBe(false)
+      expect(seenCalls.length).toBe(callsBeforeLiteralHash + 1)
+
+      // 5. Background freshness checks do NOT downgrade into full downloads on legacy Hosts
+      const callsBeforeBg = seenCalls.length
+      const bgFile = await workspace.readProjectFile({
+        sessionId,
+        path: 'docs/readme.md',
+        backgroundCheck: true,
+        requestId: randomUUID(),
+      })
+      expect(bgFile.ok).toBe(false)
+      expect(seenCalls.length).toBe(callsBeforeBg + 1)
+    } finally {
+      router.dispose()
+      clientService.dispose()
+    }
+  })
 })
