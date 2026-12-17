@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { MediaPreviewGrantRegistry } from './media-preview-grant-registry'
+import {
+  computeRemoteStreamTotalDeadlineMs,
+  MediaPreviewGrantRegistry,
+} from './media-preview-grant-registry'
 
 const ONE_PIXEL_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -442,6 +445,115 @@ describe('MediaPreviewGrantRegistry', () => {
     expect(buffers).toHaveLength(8)
     for (const buf of buffers) {
       expect(Buffer.from(buf).equals(remotePayload)).toBe(true)
+    }
+  })
+
+  it('completes paced 22 MiB and 32 MiB remote streams past 30s while cancelling stalled streams at the 30s idle watchdog', async () => {
+    vi.useFakeTimers()
+    try {
+      const sender = new FakeWebContents(601)
+      expect(computeRemoteStreamTotalDeadlineMs(22 * 1024 * 1024)).toBeGreaterThan(60_000)
+      expect(computeRemoteStreamTotalDeadlineMs(32 * 1024 * 1024)).toBeLessThanOrEqual(180_000)
+
+      // 1. Paced 32 MiB remote stream serialized at shared ~920 KiB/s double-Base64 wire budget
+      // (~510 ms per 256 KiB chunk = >60 s actual virtual elapsed time) completes cleanly without
+      // hitting the old fixed 30 s deadline.
+      const totalBytes32m = 32 * 1024 * 1024
+      const chunk256kB64 = Buffer.alloc(256 * 1024, 0x5a).toString('base64')
+      const stream32mId = '77777777-7777-4777-8777-777777777701'
+      const streamStartMs = Date.now()
+      let nextWireFreeAtMs = streamStartMs
+      const url32m = registry.mintRemoteStreamGrant(asWebContents(sender), {
+        hostId: 'host-large',
+        streamId: stream32mId,
+        byteLength: totalBytes32m,
+        mimeType: 'image/png',
+        fetchChunk: (offset, length, signal) =>
+          new Promise((resolveChunk, rejectChunk) => {
+            const finishAtMs = Math.max(Date.now(), nextWireFreeAtMs) + 510
+            nextWireFreeAtMs = finishAtMs
+            const delayMs = Math.max(0, finishAtMs - Date.now())
+            const delayTimer = setTimeout(() => {
+              resolveChunk({
+                ok: true as const,
+                value: {
+                  streamId: stream32mId,
+                  offset,
+                  totalBytes: totalBytes32m,
+                  dataBase64:
+                    length === 256 * 1024
+                      ? chunk256kB64
+                      : Buffer.alloc(length, 0x5a).toString('base64'),
+                  eof: offset + length >= totalBytes32m,
+                },
+              })
+            }, delayMs)
+            signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(delayTimer)
+                rejectChunk(new Error('aborted'))
+              },
+              { once: true },
+            )
+          }),
+      })!
+
+      const resp32m = await registry.handleProtocolRequest(new Request(url32m, { method: 'GET' }))
+      expect(resp32m.status).toBe(200)
+      let receivedBytes = 0
+      const readAll = (async (): Promise<number> => {
+        const reader = resp32m.body!.getReader()
+        while (true) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Drain ReadableStream chunks sequentially.
+          const part = await reader.read()
+          if (part.done) break
+          receivedBytes += part.value.byteLength
+        }
+        return receivedBytes
+      })()
+
+      // Advance virtual time in steps past 60 s (~65 s serialized total for 128 chunks)
+      for (let step = 0; step < 160; step += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Pump fake timers alongside microtasks.
+        await vi.advanceTimersByTimeAsync(500)
+        if (receivedBytes >= totalBytes32m) break
+      }
+      expect(await readAll).toBe(totalBytes32m)
+      expect(Date.now() - streamStartMs).toBeGreaterThanOrEqual(60_000)
+
+      // 2. A stalled 32 MiB stream that stops making progress aborts promptly at 30 s idle watchdog.
+      let stalledAborted = false
+      const stalledId = '77777777-7777-4777-8777-777777777702'
+      const stalledUrl = registry.mintRemoteStreamGrant(asWebContents(sender), {
+        hostId: 'host-large',
+        streamId: stalledId,
+        byteLength: totalBytes32m,
+        mimeType: 'image/png',
+        fetchChunk: (_offset, _length, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                stalledAborted = true
+                reject(new Error('stalled-abort'))
+              },
+              { once: true },
+            )
+          }),
+      })!
+      const stalledResp = await registry.handleProtocolRequest(
+        new Request(stalledUrl, { method: 'GET' }),
+      )
+      const stalledRead = stalledResp
+        .body!.getReader()
+        .read()
+        .catch(() => 'errored')
+      await vi.advanceTimersByTimeAsync(30_500)
+      expect(await stalledRead).toBe('errored')
+      expect(stalledAborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

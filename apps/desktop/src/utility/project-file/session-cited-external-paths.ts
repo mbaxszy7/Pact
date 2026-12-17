@@ -39,6 +39,7 @@ const PACT_INTERNAL_SQLITE_FILE_RE =
   /^(?:pact\.sqlite(?:-wal|-shm)?|\.pact-writer\.sqlite(?:-wal|-shm)?)$/iu
 
 const TRAILING_LOCATION_RE = /(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?(?:-\d+(?::\d+)?)?)$/iu
+const FORBIDDEN_ENCODED_MD_PATH_RE = /%(?:2f|5c|00|2e)/iu
 const TRAILING_PROSE_PUNCT_CHARS = new Set(['.', ',', ';', ':', "'", '"', ')', ']', '}', '>'])
 const WINDOWS_DRIVE_RE = /^([A-Za-z]:)(?:[\\/]|$)/u
 
@@ -164,6 +165,26 @@ function visitCandidate(
   return false
 }
 
+function visitMarkdownDestination(dest: string, visit: CitationCandidateVisitor): boolean {
+  if (visitCandidate(dest, visit)) return true
+  const trimmed = dest.trim()
+  if (
+    trimmed.includes('%') &&
+    !/^(?:file|sandbox):/iu.test(trimmed) &&
+    !FORBIDDEN_ENCODED_MD_PATH_RE.test(trimmed)
+  ) {
+    try {
+      const decoded = decodeURIComponent(trimmed)
+      if (decoded !== trimmed && !/[\0\r\n]/u.test(decoded)) {
+        return visitCandidate(decoded, visit, true)
+      }
+    } catch {
+      // Ignore malformed percent-encoding in non-URL Markdown destinations.
+    }
+  }
+  return false
+}
+
 /**
  * Strictly linear O(N) Markdown link destination scanner:
  * - Angle-bracket `<...>` search is strictly bounded to 4096 chars and breaks on `<`/`\r`/`\n`.
@@ -203,7 +224,7 @@ function visitMarkdownLinkDestinations(
       }
       if (closeAngle > cursor + 1) {
         const dest = text.slice(cursor + 1, closeAngle)
-        if (visitCandidate(dest, visit)) return 'matched'
+        if (visitMarkdownDestination(dest, visit)) return 'matched'
         index = closeAngle + 1
         continue
       }
@@ -246,7 +267,7 @@ function visitMarkdownLinkDestinations(
     }
     if (destEnd > start) {
       const dest = text.slice(start, destEnd).trim()
-      if (visitCandidate(dest, visit)) return 'matched'
+      if (visitMarkdownDestination(dest, visit)) return 'matched'
     }
     index = Math.max(cursor + 1, marker + 2)
   }

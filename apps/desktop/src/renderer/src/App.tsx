@@ -393,6 +393,10 @@ function App(): React.JSX.Element {
     messageNavigation,
     setMessageNavigation,
     changesTabVisible: conversationVisible && changesTabVisible,
+    fileTabVisible: conversationVisible && fileTabVisible,
+    activeHostKey: remoteControl.activeHostKey,
+    isRemoteDisconnected:
+      remoteControl.isRemoteActive && remoteControl.activeHost?.connectionState !== 'connected',
     waitForInterest,
     utilityRecovery,
     inspectorNavigationEpochRef,
@@ -446,6 +450,12 @@ function App(): React.JSX.Element {
       void remoteControl.refreshRemoteHostCatalog(activeRemoteHostId)
     }
   })
+  const recoverRemoteMediaOnReconnect = useEffectEvent(() => {
+    panels.invalidateRemoteStreamedImages({ phase: 'reconnected', rehydrateActive: true })
+  })
+  const invalidateRemoteMediaOnDisconnect = useEffectEvent(() => {
+    panels.invalidateRemoteStreamedImages({ phase: 'disconnected', rehydrateActive: false })
+  })
   const clearRemoteSelectionOnExit = useEffectEvent((nextHostKey: string) => {
     panels.clearContextPanels({ clearMessageNavigation: true })
     const keepingCreation = Boolean(
@@ -498,12 +508,16 @@ function App(): React.JSX.Element {
       : undefined
     const prevState = prevRemoteConnStateRef.current
     prevRemoteConnStateRef.current = nextState
+    if (remoteControl.isRemoteActive && prevState === 'connected' && nextState !== 'connected') {
+      invalidateRemoteMediaOnDisconnect()
+    }
     if (
       remoteControl.isRemoteActive &&
       nextState === 'connected' &&
       prevState !== undefined &&
       prevState !== 'connected'
     ) {
+      recoverRemoteMediaOnReconnect()
       setRemoteReconnectRecovery((n) => n + 1)
     }
   }, [remoteControl.isRemoteActive, remoteControl.activeHost?.connectionState])

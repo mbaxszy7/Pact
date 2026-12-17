@@ -538,11 +538,22 @@ export class RemoteRpcExecutor {
   private readonly onRemoteInterestsUpdated?:
     | ((connOwnerKey: string, sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
     | undefined
-  private projectFileChain: Promise<void> = Promise.resolve()
-  private readonly queuedProjectFileEntries = new Set<{
+  private activeProjectFileRead:
+    | { readonly connOwnerKey: string; readonly previewKey?: string | undefined }
+    | undefined
+  private readonly pendingProjectFileQueue: Array<{
     readonly connOwnerKey: string
-    cancelled: boolean
-  }>()
+    readonly previewKey?: string | undefined
+    readonly run: () => Promise<RpcResult<unknown>>
+    readonly resolve: (result: RpcResult<unknown>) => void
+  }> = []
+  private activeBackgroundProjectFile:
+    | {
+        readonly connOwnerKey: string
+        readonly hostRequestId: string
+        readonly previewKey?: string | undefined
+      }
+    | undefined
   private readonly activeSkillDocReads = new Map<
     string,
     { readonly connOwnerKey: string; readonly hostRequestId: string }
@@ -662,9 +673,8 @@ export class RemoteRpcExecutor {
 
   dispose(): void {
     this.disposed = true
-    for (const entry of this.queuedProjectFileEntries) {
-      entry.cancelled = true
-    }
+    void this.cancelActiveBackgroundProjectFile()
+    this.cancelQueuedProjectFileReads(() => true, 'Remote host is shutting down.')
     for (const entry of this.inFlightProjectImageReads) {
       entry.cancelled = true
     }
@@ -674,11 +684,10 @@ export class RemoteRpcExecutor {
   async cleanupConnection(connOwnerKey: string): Promise<void> {
     this.activeTerminalReadsByOwner.delete(connOwnerKey)
     this.remoteImageStreams.revokeForConnection(connOwnerKey)
-    for (const entry of this.queuedProjectFileEntries) {
-      if (entry.connOwnerKey === connOwnerKey) {
-        entry.cancelled = true
-      }
-    }
+    this.cancelQueuedProjectFileReads(
+      (entry) => entry.connOwnerKey === connOwnerKey,
+      'Remote connection closed before file preview started.',
+    )
     for (const entry of this.inFlightProjectImageReads) {
       if (entry.connOwnerKey === connOwnerKey) {
         entry.cancelled = true
@@ -692,6 +701,10 @@ export class RemoteRpcExecutor {
       }
     }
     const previewCancels: Promise<unknown>[] = []
+    if (this.activeBackgroundProjectFile?.connOwnerKey === connOwnerKey) {
+      const cancelPromise = this.cancelActiveBackgroundProjectFile()
+      if (cancelPromise) previewCancels.push(cancelPromise)
+    }
     for (const [key, entry] of Array.from(this.activePreviewReads)) {
       if (entry.connOwnerKey === connOwnerKey) {
         this.activePreviewReads.delete(key)
@@ -1516,18 +1529,62 @@ export class RemoteRpcExecutor {
       case 'project-file.read.request': {
         const parsed = projectFileReadInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid project file read input.')
+        const isBackground = parsed.data.backgroundCheck === true
+        if (isBackground) {
+          if (
+            this.activeProjectFileRead ||
+            this.pendingProjectFileQueue.length > 0 ||
+            this.activeBackgroundProjectFile
+          ) {
+            return unavailable('File preview is busy. Try again.')
+          }
+          const bgHostRequestId = randomUUID()
+          const bgPreviewKey = parsed.data.requestId
+            ? `${quota.connOwnerKey}:${parsed.data.requestId}`
+            : undefined
+          const bgEntry = {
+            connOwnerKey: quota.connOwnerKey,
+            hostRequestId: bgHostRequestId,
+            ...(bgPreviewKey ? { previewKey: bgPreviewKey } : {}),
+          }
+          this.activeBackgroundProjectFile = bgEntry
+          if (bgPreviewKey) {
+            this.activePreviewReads.set(bgPreviewKey, bgEntry)
+          }
+          try {
+            const res = await this.utilityClient.readProjectFile({
+              ...parsed.data,
+              requestId: bgHostRequestId,
+              workspaceOnly: true,
+            })
+            if (!res.ok) return res
+            const { absolutePath: _hostAbsolutePath, ...sanitized } = res.value
+            return { ok: true, value: sanitized }
+          } finally {
+            if (this.activeBackgroundProjectFile === bgEntry) {
+              this.activeBackgroundProjectFile = undefined
+            }
+            if (
+              bgPreviewKey &&
+              this.activePreviewReads.get(bgPreviewKey)?.hostRequestId === bgHostRequestId
+            ) {
+              this.activePreviewReads.delete(bgPreviewKey)
+            }
+          }
+        }
+        void this.cancelActiveBackgroundProjectFile()
         const hostRequestId = parsed.data.requestId ? randomUUID() : undefined
         const previewKey = parsed.data.requestId
           ? `${quota.connOwnerKey}:${parsed.data.requestId}`
           : undefined
-        if (previewKey && hostRequestId) {
-          this.activePreviewReads.set(previewKey, {
-            connOwnerKey: quota.connOwnerKey,
-            hostRequestId,
-          })
-        }
-        try {
-          return await this.enqueueProjectFileRead(quota.connOwnerKey, async () => {
+        return await this.enqueueProjectFileRead(quota.connOwnerKey, previewKey, async () => {
+          if (previewKey && hostRequestId) {
+            this.activePreviewReads.set(previewKey, {
+              connOwnerKey: quota.connOwnerKey,
+              hostRequestId,
+            })
+          }
+          try {
             const res = await this.utilityClient.readProjectFile({
               ...parsed.data,
               ...(hostRequestId ? { requestId: hostRequestId } : {}),
@@ -1536,15 +1593,15 @@ export class RemoteRpcExecutor {
             if (!res.ok) return res
             const { absolutePath: _hostAbsolutePath, ...sanitized } = res.value
             return { ok: true, value: sanitized }
-          })
-        } finally {
-          if (
-            previewKey &&
-            this.activePreviewReads.get(previewKey)?.hostRequestId === hostRequestId
-          ) {
-            this.activePreviewReads.delete(previewKey)
+          } finally {
+            if (
+              previewKey &&
+              this.activePreviewReads.get(previewKey)?.hostRequestId === hostRequestId
+            ) {
+              this.activePreviewReads.delete(previewKey)
+            }
           }
-        }
+        })
       }
       case 'project-image.read.request': {
         if (this.disposed) return unavailable('Remote host is shutting down.')
@@ -1615,9 +1672,17 @@ export class RemoteRpcExecutor {
         const requestId = parseUuid(inputObj.requestId)
         if (!requestId) return invalid('Invalid project preview cancel input.')
         const key = `${quota.connOwnerKey}:${requestId}`
+        const cancelledQueued = this.cancelQueuedProjectFileReads(
+          (entry) => entry.previewKey === key,
+          'Remote file preview was cancelled before starting.',
+        )
         const active = this.activePreviewReads.get(key)
         if (!active) return { ok: true, value: { ready: true } }
         this.activePreviewReads.delete(key)
+        if (this.activeBackgroundProjectFile?.hostRequestId === active.hostRequestId) {
+          this.activeBackgroundProjectFile = undefined
+        }
+        if (cancelledQueued) return { ok: true, value: { ready: true } }
         return (
           this.utilityClient.cancelProjectPreviewRead?.(active.hostRequestId) ?? {
             ok: true,
@@ -2054,27 +2119,77 @@ export class RemoteRpcExecutor {
     }
   }
 
-  private enqueueProjectFileRead<T>(
+  private cancelActiveBackgroundProjectFile(): Promise<unknown> | undefined {
+    const bg = this.activeBackgroundProjectFile
+    if (!bg) return undefined
+    this.activeBackgroundProjectFile = undefined
+    if (
+      bg.previewKey &&
+      this.activePreviewReads.get(bg.previewKey)?.hostRequestId === bg.hostRequestId
+    ) {
+      this.activePreviewReads.delete(bg.previewKey)
+    }
+    return this.utilityClient.cancelProjectPreviewRead?.(bg.hostRequestId)
+  }
+
+  private cancelQueuedProjectFileReads(
+    predicate: (entry: {
+      readonly connOwnerKey: string
+      readonly previewKey?: string | undefined
+    }) => boolean,
+    message: string,
+  ): boolean {
+    let removed = false
+    for (let i = this.pendingProjectFileQueue.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingProjectFileQueue[i]!
+      if (predicate(entry)) {
+        this.pendingProjectFileQueue.splice(i, 1)
+        entry.resolve(unavailable(message))
+        removed = true
+      }
+    }
+    return removed
+  }
+
+  private pumpProjectFileQueue(): void {
+    if (this.activeProjectFileRead || this.pendingProjectFileQueue.length === 0) return
+    const next = this.pendingProjectFileQueue.shift()!
+    this.activeProjectFileRead = {
+      connOwnerKey: next.connOwnerKey,
+      ...(next.previewKey ? { previewKey: next.previewKey } : {}),
+    }
+    void next
+      .run()
+      .then(
+        (res) => next.resolve(res),
+        () => next.resolve(unavailable('Remote file preview failed.')),
+      )
+      .finally(() => {
+        this.activeProjectFileRead = undefined
+        this.pumpProjectFileQueue()
+      })
+  }
+
+  private enqueueProjectFileRead(
     connOwnerKey: string,
-    run: () => Promise<RpcResult<T>>,
-  ): Promise<RpcResult<T>> {
-    if (this.queuedProjectFileEntries.size >= MAX_REMOTE_PROJECT_FILE_QUEUE) {
+    previewKey: string | undefined,
+    run: () => Promise<RpcResult<unknown>>,
+  ): Promise<RpcResult<unknown>> {
+    if (this.disposed) {
+      return Promise.resolve(unavailable('Remote host is shutting down.'))
+    }
+    const occupancy = (this.activeProjectFileRead ? 1 : 0) + this.pendingProjectFileQueue.length
+    if (occupancy >= MAX_REMOTE_PROJECT_FILE_QUEUE) {
       return Promise.resolve(unavailable('Too many concurrent remote file previews. Try again.'))
     }
-    const entry = { connOwnerKey, cancelled: false }
-    this.queuedProjectFileEntries.add(entry)
-    const resultPromise = this.projectFileChain.then(() => {
-      if (entry.cancelled) {
-        return unavailable('Remote connection closed before file preview started.')
-      }
-      return run()
-    })
-    this.projectFileChain = resultPromise.then(
-      () => undefined,
-      () => undefined,
-    )
-    return resultPromise.finally(() => {
-      this.queuedProjectFileEntries.delete(entry)
+    return new Promise<RpcResult<unknown>>((resolve) => {
+      this.pendingProjectFileQueue.push({
+        connOwnerKey,
+        ...(previewKey ? { previewKey } : {}),
+        run,
+        resolve,
+      })
+      this.pumpProjectFileQueue()
     })
   }
 }

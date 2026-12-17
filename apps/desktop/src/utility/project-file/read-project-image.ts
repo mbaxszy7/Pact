@@ -39,6 +39,8 @@ import {
 } from './session-cited-external-paths'
 
 const MAX_CONCURRENT_IMAGE_READS = 4
+/** Remote images <= 256 KiB fit cleanly in a single encrypted RPC frame; larger images stream via `pact-media://` chunks. */
+const REMOTE_PROJECT_IMAGE_INLINE_BYTES = 256 * 1024
 
 export function detectRasterImageMime(buffer: Buffer): ProjectImageMimeType | undefined {
   return parseRasterImageHeader(buffer)?.mimeType
@@ -595,8 +597,9 @@ export class ProjectImageReader {
       }
 
       // Remote (with `streamGrant: true`) uses a SINGLE Worker with `fallbackToInspect: true`:
-      // <=4 MiB returns inline `imagePreview`, 4-32 MiB inspects on the SAME open handle,
-      // and >32 MiB / pixel bombs fail immediately with ZERO second Worker spawn!
+      // <=256 KiB returns a single-frame inline `imagePreview`, 256 KiB-32 MiB inspects on the
+      // SAME open handle for paced 256 KiB `pact-media://` chunk streaming, and >32 MiB / pixel
+      // bombs fail immediately with ZERO second Worker spawn!
       const read = await this.directoryOperation(
         {
           operation: 'imagePreview',
@@ -606,7 +609,10 @@ export class ProjectImageReader {
           directories: anchor.directories,
           name: anchor.name,
           deadlineAt,
-          maxBytes: PROJECT_IMAGE_PREVIEW_BYTES,
+          maxBytes:
+            remoteRestricted && streamGrant
+              ? REMOTE_PROJECT_IMAGE_INLINE_BYTES
+              : PROJECT_IMAGE_PREVIEW_BYTES,
           ...(anchor.forbidSymlinks ? { forbidSymlinks: true } : {}),
           ...(remoteRestricted && streamGrant ? { fallbackToInspect: true } : {}),
           ...externalWorkerFields,

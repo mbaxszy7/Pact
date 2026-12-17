@@ -23,9 +23,14 @@ import type { HtmlViewportMode } from '../components/project-file/ProjectHtmlVie
 import type { WorkspaceChangesPanelState } from '../components/project-file/WorkspaceChangesPanel'
 import type { AppToastTone } from '../components/workspace/AppToast'
 
+import {
+  invalidateRemoteWorkspaceMediaCache,
+  type RemoteMediaLifecyclePhase,
+} from '../components/conversation/rich-media/WorkspaceImageEmbed'
 import { isMarkdownPreviewAutoDefault } from '../components/project-file/ProjectMarkdownViewer'
 import {
   activatePreviewTab,
+  beginPreviewTabRehydrate,
   buildFilePreviewTabId,
   cancelLoadingPreviewTab,
   closeAllPreviewTabs,
@@ -33,11 +38,13 @@ import {
   closePreviewTab,
   closePreviewTabsToRight,
   dehydrateBackgroundPreviewPayloads,
+  dehydrateStreamedImagePreviewPayloads,
   EMPTY_PREVIEW_WORKBENCH_STATE,
   getNextPreviewTabIdleExpiryAt,
   getSessionPreviewTabs,
   isPreviewTabDehydrated,
   isPreviewTabIdleExpired,
+  needsRemoteReconnectRehydrate,
   normalizePreviewTargetKey,
   openFilePreviewTab,
   openRichBlockPreviewTab,
@@ -51,7 +58,7 @@ import {
 
 const MAX_CONCURRENT_WORKBENCH_READS = 3
 const MAX_QUEUED_WORKBENCH_READS = 12
-const WORKBENCH_READ_DEADLINE_MS = 20_000
+const WORKBENCH_READ_DEADLINE_MS = 35_000
 
 interface PendingWorkbenchReadEntry {
   readonly readKey: string
@@ -62,6 +69,7 @@ interface PendingWorkbenchReadEntry {
   state: 'queued' | 'dispatched' | 'settled'
   cancelled: boolean
   navEpoch: number
+  readonly reconnectGen: number
   deadlineTimer?: number | undefined
   latestOptions?:
     | {
@@ -69,6 +77,7 @@ interface PendingWorkbenchReadEntry {
         readonly sideChatBackId?: string | undefined
         readonly dismissSideChatOnSuccess?: boolean | undefined
         readonly clearInspectionTargetsOnSuccess?: boolean | undefined
+        readonly silentRehydrate?: boolean | undefined
       }
     | undefined
   cancelQueued?: (() => void) | undefined
@@ -139,6 +148,10 @@ export interface WorkspacePanelsFlow {
   inspectionResetToken: number
   clearInspectionTargets: () => void
   invalidateContextRead: () => number
+  invalidateRemoteStreamedImages: (options: {
+    readonly phase: RemoteMediaLifecyclePhase
+    readonly rehydrateActive?: boolean
+  }) => void
   clearContextPanels: (options?: { clearMessageNavigation?: boolean }) => void
   dismissInspectorForMainFocus: (options?: {
     clearMessageNavigation?: boolean
@@ -226,6 +239,9 @@ export function useWorkspacePanels({
   messageNavigation: controlledMessageNavigation,
   setMessageNavigation: setControlledMessageNavigation,
   changesTabVisible = false,
+  fileTabVisible = false,
+  activeHostKey = 'local',
+  isRemoteDisconnected = false,
   waitForInterest,
   utilityRecovery = 0,
   inspectorNavigationEpochRef,
@@ -256,6 +272,9 @@ export function useWorkspacePanels({
     | React.Dispatch<React.SetStateAction<MessageNavigationState | undefined>>
     | undefined
   changesTabVisible?: boolean | undefined
+  fileTabVisible?: boolean | undefined
+  activeHostKey?: string | undefined
+  isRemoteDisconnected?: boolean | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
   utilityRecovery?: number | undefined
   inspectorNavigationEpochRef?: React.RefObject<number> | undefined
@@ -313,6 +332,7 @@ export function useWorkspacePanels({
         clearInspectionTargetsOnSuccess?: boolean | undefined
         pin?: boolean | undefined
         forceFresh?: boolean | undefined
+        silentRehydrate?: boolean | undefined
       },
     ) => Promise<void>
   >(async () => undefined)
@@ -514,13 +534,27 @@ export function useWorkspacePanels({
   )
   const changesNavigationGuardRef = useRef<WorkspaceChangesNavigationGuard | undefined>(undefined)
   const workspaceChangesPanelRef = useRef(workspaceChangesPanel)
+  const fileTabVisibleRef = useRef(fileTabVisible)
+  const activeHostKeyRef = useRef(activeHostKey)
+  const isRemoteDisconnectedRef = useRef(isRemoteDisconnected)
+  const remoteReconnectGenRef = useRef(0)
   const waitForInterestRef = useRef(waitForInterest)
   const onInspectorNavigateRef = useRef(onInspectorNavigate)
   useLayoutEffect(() => {
     workspaceChangesPanelRef.current = workspaceChangesPanel
+    fileTabVisibleRef.current = fileTabVisible
+    activeHostKeyRef.current = activeHostKey
+    isRemoteDisconnectedRef.current = isRemoteDisconnected
     waitForInterestRef.current = waitForInterest
     onInspectorNavigateRef.current = onInspectorNavigate
-  }, [workspaceChangesPanel, waitForInterest, onInspectorNavigate])
+  }, [
+    workspaceChangesPanel,
+    fileTabVisible,
+    activeHostKey,
+    isRemoteDisconnected,
+    waitForInterest,
+    onInspectorNavigate,
+  ])
 
   const registerChangesNavigationGuard = useCallback(
     (guard: WorkspaceChangesNavigationGuard | undefined): void => {
@@ -547,6 +581,88 @@ export function useWorkspacePanels({
     setWorkbenchState((current) => dehydrateBackgroundPreviewPayloads(current, undefined))
     return ++projectFileRequestRef.current
   }
+
+  const invalidateRemoteStreamedImages = useCallback(
+    (options: {
+      readonly phase: RemoteMediaLifecyclePhase
+      readonly rehydrateActive?: boolean
+    }): void => {
+      const hostKey = activeHostKeyRef.current
+      if (options.phase === 'disconnected') {
+        remoteReconnectGenRef.current += 1
+        isRemoteDisconnectedRef.current = true
+        invalidateRemoteWorkspaceMediaCache('disconnected')
+        cancelWorkbenchReadsWhere((entry) => entry.tabId.startsWith('image:'))
+        setWorkbenchState((current) => dehydrateStreamedImagePreviewPayloads(current, hostKey))
+        return
+      }
+      // Reconnected: invalidate any leftover stale grants/cache without cancelling reads already
+      // launched for the current connection, then perform at most ONE silent rehydrate if visible.
+      const prevGen = remoteReconnectGenRef.current
+      remoteReconnectGenRef.current += 1
+      isRemoteDisconnectedRef.current = false
+      invalidateRemoteWorkspaceMediaCache('reconnected')
+      cancelWorkbenchReadsWhere(
+        (entry) => entry.tabId.startsWith('image:') && entry.reconnectGen <= prevGen,
+      )
+      const activeSessionId = activeWorkbenchSessionIdRef.current
+      const activeTab = activePreviewTabRef.current
+      const hostMatches =
+        !activeTab?.pendingRemoteHostKey || activeTab.pendingRemoteHostKey === hostKey
+      const shouldRehydrateActive = Boolean(
+        options.rehydrateActive &&
+        fileTabVisibleRef.current &&
+        activeSessionId &&
+        activeTab &&
+        hostMatches &&
+        activeTab.kind === 'image' &&
+        activeTab.target &&
+        (Boolean(activeTab.image?.mediaUrl) || needsRemoteReconnectRehydrate(activeTab)),
+      )
+      setWorkbenchState((current) => dehydrateStreamedImagePreviewPayloads(current, hostKey))
+      if (shouldRehydrateActive && activeSessionId && activeTab?.target) {
+        void readProjectFileRef.current(activeSessionId, activeTab.target, {
+          pin: activeTab.pinned,
+          sideChatBackId: activeTab.sideChatBackId,
+          forceFresh: true,
+          silentRehydrate: true,
+        })
+      }
+    },
+    [cancelWorkbenchReadsWhere],
+  )
+
+  // Recover a hidden remote-invalidated or dehydrated image tab quietly ONLY when the File panel
+  // transitions from hidden -> visible on the matching connected host (same-commit reconnect recovery
+  // is owned exclusively by `invalidateRemoteStreamedImages('reconnected')` above, preventing double reads).
+  const prevFileTabVisibleRef = useRef(fileTabVisible)
+  useEffect(() => {
+    const becameVisible = !prevFileTabVisibleRef.current && fileTabVisible
+    prevFileTabVisibleRef.current = fileTabVisible
+    if (!becameVisible || isRemoteDisconnected) return
+    if (!activeWorkbenchSessionId || !activePreviewTab) return
+    if (
+      activePreviewTab.pendingRemoteHostKey &&
+      activePreviewTab.pendingRemoteHostKey !== activeHostKey
+    ) {
+      return
+    }
+    if (!needsRemoteReconnectRehydrate(activePreviewTab) || !activePreviewTab.target) {
+      return
+    }
+    void readProjectFileRef.current(activeWorkbenchSessionId, activePreviewTab.target, {
+      pin: activePreviewTab.pinned,
+      sideChatBackId: activePreviewTab.sideChatBackId,
+      forceFresh: true,
+      silentRehydrate: true,
+    })
+  }, [
+    activeHostKey,
+    activePreviewTab,
+    activeWorkbenchSessionId,
+    fileTabVisible,
+    isRemoteDisconnected,
+  ])
 
   useEffect(() => {
     mountedRef.current = true
@@ -761,14 +877,22 @@ export function useWorkspacePanels({
       clearInspectionTargetsOnSuccess?: boolean | undefined
       pin?: boolean | undefined
       forceFresh?: boolean | undefined
+      silentRehydrate?: boolean | undefined
     },
   ): Promise<void> => {
-    cancelPendingNavigationTimer()
-    cancelSkillDocumentRead()
-    setWorkspaceChangesPanel(undefined)
-    setSessionSettingsEditorState(undefined)
-    setSessionSettingsOpen(false)
-    const navEpoch = ++projectFileRequestRef.current
+    const silentRehydrate = options?.silentRehydrate === true
+    const startHostKey = activeHostKeyRef.current
+    const startReconnectGen = remoteReconnectGenRef.current
+    if (!silentRehydrate) {
+      cancelPendingNavigationTimer()
+      cancelSkillDocumentRead()
+      setWorkspaceChangesPanel(undefined)
+      setSessionSettingsEditorState(undefined)
+      setSessionSettingsOpen(false)
+    }
+    const navEpoch = silentRehydrate
+      ? projectFileRequestRef.current
+      : ++projectFileRequestRef.current
     const commentNavigation = Boolean(target.commentId)
     const isFileUrlTarget = /^file:/iu.test(target.path)
     const isImageTarget =
@@ -778,6 +902,14 @@ export function useWorkspacePanels({
     const tabKind: 'file' | 'image' = isImageTarget ? 'image' : 'file'
 
     const openedTabId = buildFilePreviewTabId(sessionId, tabKind, target.path, target.rootScope)
+    if (
+      silentRehydrate &&
+      !(workbenchStateRef.current.tabsBySession[sessionId] ?? []).some(
+        (tab) => tab.id === openedTabId,
+      )
+    ) {
+      return
+    }
     const rootScopeKey = target.rootScope
       ? target.rootScope.kind === 'main'
         ? 'main'
@@ -846,6 +978,7 @@ export function useWorkspacePanels({
       state: 'queued',
       cancelled: false,
       navEpoch,
+      reconnectGen: startReconnectGen,
       latestOptions: options,
     }
     inFlightWorkbenchReadsRef.current.set(readKey, readEntry)
@@ -854,22 +987,28 @@ export function useWorkspacePanels({
     }
 
     if (!commentNavigation) {
-      setProjectFileSessionId(sessionId)
-      setActiveWorkbenchSessionId(sessionId)
-      setWorkbenchState((current) => {
-        const opened = openFilePreviewTab(current, {
-          sessionId,
-          kind: tabKind,
-          target,
-          requestId: tabRequestId,
-          pin: options?.pin,
-          sideChatBackId: options?.sideChatBackId,
+      if (silentRehydrate) {
+        setWorkbenchState((current) =>
+          beginPreviewTabRehydrate(current, sessionId, openedTabId, tabRequestId),
+        )
+      } else {
+        setProjectFileSessionId(sessionId)
+        setActiveWorkbenchSessionId(sessionId)
+        setWorkbenchState((current) => {
+          const opened = openFilePreviewTab(current, {
+            sessionId,
+            kind: tabKind,
+            target,
+            requestId: tabRequestId,
+            pin: options?.pin,
+            sideChatBackId: options?.sideChatBackId,
+          })
+          cancelReadsEvictedByTransition(current, opened.state, sessionId, readEntry)
+          return opened.state
         })
-        cancelReadsEvictedByTransition(current, opened.state, sessionId, readEntry)
-        return opened.state
-      })
-      onInspectorNavigateRef.current?.()
-      setFileNavigationToken((current) => current + 1)
+        onInspectorNavigateRef.current?.()
+        setFileNavigationToken((current) => current + 1)
+      }
     }
 
     const slotWait = acquireWorkbenchReadSlot(readEntry)
@@ -932,14 +1071,26 @@ export function useWorkspacePanels({
           ...(target.rootScope ? { rootScope: target.rootScope } : {}),
         })
         if (!isActiveEntry()) return
+        if (
+          silentRehydrate &&
+          (activeHostKeyRef.current !== startHostKey ||
+            remoteReconnectGenRef.current !== startReconnectGen)
+        ) {
+          return
+        }
         const latestOpts = effectiveOptions()
         if (latestOpts?.isCurrent && !latestOpts.isCurrent()) {
           return
         }
         if (!imageResult.ok) {
+          const isRemoteDisconnectError =
+            imageResult.error.code === 'RUNTIME_UNAVAILABLE' &&
+            (isRemoteDisconnectedRef.current || remoteReconnectGenRef.current !== startReconnectGen)
           setWorkbenchState((current) =>
             resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
               error: imageResult.error.message,
+              pendingRemoteReconnect: isRemoteDisconnectError,
+              ...(isRemoteDisconnectError ? { pendingRemoteHostKey: startHostKey } : {}),
               displayedSessionId: activeWorkbenchSessionIdRef.current,
             }),
           )
@@ -951,7 +1102,7 @@ export function useWorkspacePanels({
             displayedSessionId: activeWorkbenchSessionIdRef.current,
           }),
         )
-        if (readEntry.navEpoch !== projectFileRequestRef.current) {
+        if (latestOpts?.silentRehydrate || readEntry.navEpoch !== projectFileRequestRef.current) {
           return
         }
         if (latestOpts?.sideChatBackId) {
@@ -1703,6 +1854,7 @@ export function useWorkspacePanels({
     let inFlight = false
     let pendingFollowUp = false
     let throttleTimer: number | undefined
+    let activeCheckRequestId: string | undefined
 
     const runCheck = async (): Promise<void> => {
       if (cancelled) return
@@ -1725,6 +1877,8 @@ export function useWorkspacePanels({
       }
       lastDiskCheckAtRef.current = Date.now()
       inFlight = true
+      const checkRequestId = crypto.randomUUID()
+      activeCheckRequestId = checkRequestId
       try {
         if (
           tab.kind === 'image' &&
@@ -1737,6 +1891,7 @@ export function useWorkspacePanels({
             path: tab.target.path,
             literalPath: !isFileUrl,
             metadataOnly: true,
+            requestId: checkRequestId,
             ...(tab.target.rootScope ? { rootScope: tab.target.rootScope } : {}),
           })
           const latestTab = activePreviewTabRef.current
@@ -1771,6 +1926,7 @@ export function useWorkspacePanels({
             ...(tab.target.rootScope ? { rootScope: tab.target.rootScope } : {}),
             ...(tab.file.binaryFallback ? { allowBinaryFallback: true } : {}),
             backgroundCheck: true,
+            requestId: checkRequestId,
           })
           const latestTab = activePreviewTabRef.current
           if (
@@ -1796,6 +1952,9 @@ export function useWorkspacePanels({
       } catch {
         // Best-effort single-shot freshness check; ignore transient errors.
       } finally {
+        if (activeCheckRequestId === checkRequestId) {
+          activeCheckRequestId = undefined
+        }
         inFlight = false
         if (!cancelled && pendingFollowUp) {
           pendingFollowUp = false
@@ -1832,6 +1991,10 @@ export function useWorkspacePanels({
     return () => {
       cancelled = true
       pendingFollowUp = false
+      if (activeCheckRequestId) {
+        void window.pact?.cancelProjectPreviewRead?.(activeCheckRequestId)?.catch(() => undefined)
+        activeCheckRequestId = undefined
+      }
       if (throttleTimer !== undefined) {
         window.clearTimeout(throttleTimer)
         throttleTimer = undefined
@@ -1889,6 +2052,7 @@ export function useWorkspacePanels({
           targetTab &&
           targetTab.target &&
           (isPreviewTabDehydrated(targetTab) ||
+            needsRemoteReconnectRehydrate(targetTab) ||
             isPreviewTabIdleExpired(
               workbenchStateRef.current,
               sessionId,
@@ -1926,7 +2090,12 @@ export function useWorkspacePanels({
           const closingIdx = activePreviewTabsRef.current.findIndex((tab) => tab.id === tabId)
           const neighbor =
             remainingTabs[Math.min(Math.max(0, closingIdx), remainingTabs.length - 1)]
-          if (neighbor && isPreviewTabDehydrated(neighbor) && neighbor.target) {
+          if (
+            neighbor &&
+            (isPreviewTabDehydrated(neighbor) ||
+              (!isRemoteDisconnectedRef.current && needsRemoteReconnectRehydrate(neighbor))) &&
+            neighbor.target
+          ) {
             void readProjectFileRef.current(sessionId, neighbor.target, {
               pin: neighbor.pinned,
               sideChatBackId: neighbor.sideChatBackId,
@@ -2022,6 +2191,7 @@ export function useWorkspacePanels({
     inspectionResetToken,
     clearInspectionTargets,
     invalidateContextRead,
+    invalidateRemoteStreamedImages,
     clearContextPanels,
     dismissInspectorForMainFocus,
     clearWorkspaceChangesPanel,

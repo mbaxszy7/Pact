@@ -1,5 +1,5 @@
 import { ExternalLink, ImageOff, Maximize2, PanelRight, RotateCcw, X } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import {
   formatLocalImageBytes,
@@ -28,6 +28,8 @@ const MAX_CACHE_ENTRIES = 64
 /** Resident cap billed against stored encoded `src` string bytes (tiny for `pact-media://`). */
 const MAX_CACHE_BYTES = 16 * 1024 * 1024
 const IMAGE_CACHE_TTL_MS = 30_000
+/** Covers active streamed `pact-media://` downloads until `<img>` `onLoad` switches to idle TTL. */
+const REMOTE_MEDIA_LOADING_TTL_MS = 180_000
 const MAX_CLIENT_CONCURRENT_READS = 3
 export const MAX_PENDING_IMAGE_QUEUE = 24
 export const MAX_DEFERRED_IMAGE_WAITERS = 64
@@ -43,6 +45,7 @@ export interface CachedWorkspaceImage {
   encodedBytes: number
   version: number
   expiresAt: number
+  loadingMedia?: boolean | undefined
 }
 
 export type WorkspaceImageReadOutcome =
@@ -56,17 +59,30 @@ export type WorkspaceImageReadOutcome =
       byteLength?: number | undefined
       version: number
     }
-  | { ok: false; errorMessage?: string | undefined }
+  | { ok: false; errorMessage?: string | undefined; disconnected?: boolean | undefined }
 
-type CacheLifecycleEvent = 'evicted' | 'expired'
+type CacheLifecycleEvent = 'evicted' | 'expired' | 'remote-disconnected'
+export type RemoteMediaLifecyclePhase = 'disconnected' | 'reconnected'
 
 const imageCache = new Map<string, CachedWorkspaceImage>()
 const cacheEvictionListeners = new Map<string, Set<(reason: CacheLifecycleEvent) => void>>()
+const remoteMediaLifecycleListeners = new Set<(phase: RemoteMediaLifecyclePhase) => void>()
 let imageCacheBytes = 0
 let activeLightboxBytes = 0
 let cacheGeneration = 0
+let remoteMediaGeneration = 0
+let remoteMediaDisconnected = false
 let schedulerResetEpoch = 0
 let nextReadVersion = 1
+
+export function subscribeRemoteMediaLifecycle(
+  onPhase: (phase: RemoteMediaLifecyclePhase) => void,
+): () => void {
+  remoteMediaLifecycleListeners.add(onPhase)
+  return () => {
+    remoteMediaLifecycleListeners.delete(onPhase)
+  }
+}
 
 function subscribeCacheKeyEviction(
   key: string,
@@ -136,11 +152,14 @@ interface QueuedWaiter {
 }
 
 interface InFlightImageRead {
+  readonly isSvg: boolean
   state: 'queued' | 'dispatched' | 'settled'
   refs: number
   version: number
   invalidated: boolean
+  disconnectedCancel: boolean
   generation: number
+  remoteGeneration: number
   promise: Promise<WorkspaceImageReadOutcome>
   cancelQueued?: (() => void) | undefined
 }
@@ -195,6 +214,8 @@ export function getWorkspaceImageSchedulerStatsForTests(): {
  */
 export function clearWorkspaceImageCache(): void {
   cacheGeneration += 1
+  remoteMediaGeneration += 1
+  remoteMediaDisconnected = false
   // Clear deferred waiters BEFORE cancelling queued items so cancel callbacks cannot wake and
   // re-enqueue stale host waiters during teardown.
   deferredWaiters.clear()
@@ -211,6 +232,38 @@ export function clearWorkspaceImageCache(): void {
   }
 }
 
+/**
+ * Handles same-host remote disconnect/reconnect without evicting inline `dataUrl` or SVG entries
+ * and without putting visible `WorkspaceImageEmbed` consumers into capacity-evicted lock state.
+ */
+export function invalidateRemoteWorkspaceMediaCache(phase: RemoteMediaLifecyclePhase): void {
+  remoteMediaDisconnected = phase === 'disconnected'
+  remoteMediaGeneration += 1
+  const purgedMediaKeys: string[] = []
+  for (const [key, entry] of Array.from(imageCache.entries())) {
+    if (entry.src.startsWith('pact-media://')) {
+      imageCacheBytes -= entry.encodedBytes
+      imageCache.delete(key)
+      purgedMediaKeys.push(key)
+    }
+  }
+  for (const [key, entry] of Array.from(inFlightReads.entries())) {
+    if (entry.isSvg) continue
+    entry.invalidated = true
+    entry.disconnectedCancel = true
+    inFlightReads.delete(key)
+    if (entry.state === 'queued') {
+      entry.cancelQueued?.()
+    }
+  }
+  for (const key of purgedMediaKeys) {
+    notifyCacheKeyLifecycle(key, 'remote-disconnected')
+  }
+  for (const listener of Array.from(remoteMediaLifecycleListeners)) {
+    listener(phase)
+  }
+}
+
 export function resetWorkspaceImageCacheForTests(): void {
   schedulerResetEpoch += 1
   clearWorkspaceImageCache()
@@ -218,6 +271,7 @@ export function resetWorkspaceImageCacheForTests(): void {
   activeClientReads = 0
   deferredWakeCountForTests = 0
   cacheEvictionListeners.clear()
+  remoteMediaLifecycleListeners.clear()
   sharedIntersectionObserver?.disconnect()
   sharedIntersectionObserver = undefined
   sharedObservedElementCount = 0
@@ -290,9 +344,16 @@ function invalidateCachedImageVersion(key: string, expectedVersion: number): voi
   }
 }
 
+function markCachedMediaSettled(key: string, expectedVersion: number): void {
+  const existing = imageCache.get(key)
+  if (!existing || existing.version !== expectedVersion || !existing.loadingMedia) return
+  existing.loadingMedia = false
+  existing.expiresAt = Date.now() + IMAGE_CACHE_TTL_MS
+}
+
 function writeCachedImage(
   key: string,
-  entry: Omit<CachedWorkspaceImage, 'encodedBytes' | 'expiresAt'>,
+  entry: Omit<CachedWorkspaceImage, 'encodedBytes' | 'expiresAt' | 'loadingMedia'>,
 ): boolean {
   const encodedBytes = entry.src.length
   const maxCacheableBytes = Math.max(0, MAX_CACHE_BYTES - activeLightboxBytes)
@@ -308,10 +369,12 @@ function writeCachedImage(
   if (imageCacheBytes + encodedBytes > maxCacheableBytes) {
     return false
   }
+  const isStreamedMedia = entry.src.startsWith('pact-media://')
   imageCache.set(key, {
     ...entry,
     encodedBytes,
-    expiresAt: Date.now() + IMAGE_CACHE_TTL_MS,
+    loadingMedia: isStreamedMedia,
+    expiresAt: Date.now() + (isStreamedMedia ? REMOTE_MEDIA_LOADING_TTL_MS : IMAGE_CACHE_TTL_MS),
   })
   imageCacheBytes += encodedBytes
   return true
@@ -357,6 +420,13 @@ function subscribeWorkspaceImageRead(
   isSvg: boolean,
   rootScope?: ProjectPreviewRootScope,
 ): WorkspaceImageReadSubscription {
+  if (!isSvg && remoteMediaDisconnected) {
+    return {
+      status: 'subscribed',
+      promise: Promise.resolve({ ok: false, disconnected: true }),
+      release: () => undefined,
+    }
+  }
   let entry = inFlightReads.get(cacheKey)
   if (entry && entry.state !== 'settled' && !entry.invalidated) {
     entry.refs += 1
@@ -371,14 +441,18 @@ function subscribeWorkspaceImageRead(
     }
 
     const generation = cacheGeneration
+    const remoteGen = remoteMediaGeneration
     const resetEpoch = schedulerResetEpoch
     const version = nextReadVersion++
     const created: InFlightImageRead = {
+      isSvg,
       state: 'queued',
       refs: 1,
       version,
       invalidated: false,
+      disconnectedCancel: false,
       generation,
+      remoteGeneration: remoteGen,
       promise: Promise.resolve({ ok: false }),
     }
 
@@ -425,11 +499,20 @@ function subscribeWorkspaceImageRead(
     created.promise = (async (): Promise<WorkspaceImageReadOutcome> => {
       if (slotPromise) {
         const acquired = await slotPromise
-        if (!acquired) return { ok: false }
+        if (!acquired) {
+          return created.disconnectedCancel ? { ok: false, disconnected: true } : { ok: false }
+        }
       }
       try {
-        if (created.invalidated || created.generation !== cacheGeneration) {
-          return { ok: false }
+        if (
+          created.invalidated ||
+          created.generation !== cacheGeneration ||
+          (!isSvg &&
+            (created.remoteGeneration !== remoteMediaGeneration || remoteMediaDisconnected))
+        ) {
+          return created.disconnectedCancel || (!isSvg && remoteMediaDisconnected)
+            ? { ok: false, disconnected: true }
+            : { ok: false }
         }
         if (isSvg) {
           const fileResult = await window.pact?.readProjectFile?.({
@@ -477,12 +560,27 @@ function subscribeWorkspaceImageRead(
           literalPath: true,
           ...(rootScope ? { rootScope } : {}),
         })
+        if (
+          created.invalidated ||
+          created.generation !== cacheGeneration ||
+          created.remoteGeneration !== remoteMediaGeneration
+        ) {
+          return created.disconnectedCancel || created.remoteGeneration !== remoteMediaGeneration
+            ? { ok: false, disconnected: true }
+            : { ok: false }
+        }
         if (!result?.ok) {
+          if (remoteMediaDisconnected && result?.error.code === 'RUNTIME_UNAVAILABLE') {
+            return { ok: false, disconnected: true }
+          }
           return { ok: false, errorMessage: result?.error.message }
         }
         const image = result.value
         const src = image.mediaUrl ?? image.dataUrl
         if (!src) return { ok: false }
+        if (remoteMediaDisconnected && src.startsWith('pact-media://')) {
+          return { ok: false, disconnected: true }
+        }
         const resolvedPath = image.absolutePath ?? image.relativePath
         const payload = {
           src,
@@ -496,6 +594,7 @@ function subscribeWorkspaceImageRead(
         if (
           !created.invalidated &&
           created.generation === cacheGeneration &&
+          created.remoteGeneration === remoteMediaGeneration &&
           inFlightReads.get(cacheKey) === created
         ) {
           const admitted = writeCachedImage(cacheKey, payload)
@@ -582,6 +681,7 @@ export function WorkspaceImageEmbed({
   const isSvg = isLocal && isLocalSvgImagePath(rawSrc)
   const cleanPath = isLocal ? (normalizeLocalMediaPath(rawSrc) ?? '') : ''
   const [retryCount, setRetryCount] = useState(0)
+  const [remoteReconnectGen, setRemoteReconnectGen] = useState(0)
   const [visible, setVisible] = useState(() => typeof IntersectionObserver !== 'function')
   const [visibilityCycle, setVisibilityCycle] = useState(0)
   const containerRef = useRef<HTMLSpanElement>(null)
@@ -594,7 +694,7 @@ export function WorkspaceImageEmbed({
     sessionId && isLocal && cleanPath
       ? `${sessionId}:${cacheScope ?? 'root'}:${rootScopeKey}:${cacheVersion ?? 0}:${cleanPath}`
       : undefined
-  const requestKey = cacheKey ? `${cacheKey}#${retryCount}` : undefined
+  const requestKey = cacheKey ? `${cacheKey}#${retryCount}@${remoteReconnectGen}` : undefined
   // Read payload directly from the bounded cache (sole owner of large SVG / dataUrl strings).
   const cached = visible && cacheKey ? readCachedWorkspaceImage(cacheKey) : undefined
   const hasCached = Boolean(cached)
@@ -611,6 +711,12 @@ export function WorkspaceImageEmbed({
         key: string
         status: 'evicted'
         cycle: number
+        width?: number | undefined
+        height?: number | undefined
+      }
+    | {
+        key: string
+        status: 'reconnecting'
         width?: number | undefined
         height?: number | undefined
       }
@@ -644,8 +750,8 @@ export function WorkspaceImageEmbed({
     })
   }, [shouldObserve])
 
-  // Subscribe to capacity eviction & TTL expiry notifications so visible embeds immediately drop
-  // stale `img.src` / closure references on eviction and perform a controlled reload on TTL expiry.
+  // Subscribe to capacity eviction, TTL expiry, and remote disconnect notifications so visible
+  // embeds drop stale `img.src` refs immediately while preserving distinct recovery semantics.
   useEffect(() => {
     if (!cacheKey || !requestKey) return undefined
     return subscribeCacheKeyEviction(cacheKey, (reason) => {
@@ -657,12 +763,37 @@ export function WorkspaceImageEmbed({
         })
         return
       }
+      if (reason === 'remote-disconnected') {
+        setEmbedState((prev) => {
+          if (prev?.key === requestKey && (prev.status === 'error' || prev.status === 'evicted')) {
+            return prev
+          }
+          const width =
+            prev &&
+            (prev.status === 'ready' || prev.status === 'evicted' || prev.status === 'reconnecting')
+              ? prev.width
+              : undefined
+          const height =
+            prev &&
+            (prev.status === 'ready' || prev.status === 'evicted' || prev.status === 'reconnecting')
+              ? prev.height
+              : undefined
+          return { key: requestKey, status: 'reconnecting', width, height }
+        })
+        return
+      }
       setEmbedState((prev) => {
         if (prev?.key === requestKey && prev.status === 'error') return prev
         const width =
-          prev && (prev.status === 'ready' || prev.status === 'evicted') ? prev.width : undefined
+          prev &&
+          (prev.status === 'ready' || prev.status === 'evicted' || prev.status === 'reconnecting')
+            ? prev.width
+            : undefined
         const height =
-          prev && (prev.status === 'ready' || prev.status === 'evicted') ? prev.height : undefined
+          prev &&
+          (prev.status === 'ready' || prev.status === 'evicted' || prev.status === 'reconnecting')
+            ? prev.height
+            : undefined
         return {
           key: requestKey,
           status: 'evicted',
@@ -674,6 +805,29 @@ export function WorkspaceImageEmbed({
     })
   }, [cacheKey, requestKey, visibilityCycle])
 
+  const embedStatusRef = useRef<'error' | 'evicted' | 'reconnecting' | 'ready' | undefined>(
+    undefined,
+  )
+  useLayoutEffect(() => {
+    embedStatusRef.current = embedState?.status
+  }, [embedState?.status])
+
+  // Recover visible or pending remote streamed embeds once the same remote host reconnects,
+  // leaving cached inline dataUrl images, ordinary capacity evictions, and real errors untouched.
+  useEffect(() => {
+    if (!isLocal || isSvg || !cacheKey) return undefined
+    return subscribeRemoteMediaLifecycle((phase) => {
+      if (phase !== 'reconnected') return
+      if (readCachedWorkspaceImage(cacheKey)) return
+      if (embedStatusRef.current === 'error' || embedStatusRef.current === 'evicted') return
+      setEmbedState((prev) => {
+        if (prev?.status === 'error' || prev?.status === 'evicted') return prev
+        return undefined
+      })
+      setRemoteReconnectGen((n) => n + 1)
+    })
+  }, [cacheKey, isLocal, isSvg])
+
   const isErrorForRequest =
     embedState !== undefined && embedState.key === requestKey && embedState.status === 'error'
   const isCapacityEvictedForCycle =
@@ -681,6 +835,10 @@ export function WorkspaceImageEmbed({
     embedState.key === requestKey &&
     embedState.status === 'evicted' &&
     embedState.cycle === visibilityCycle
+  const isReconnectingForRequest =
+    embedState !== undefined &&
+    embedState.key === requestKey &&
+    embedState.status === 'reconnecting'
 
   useEffect(() => {
     if (
@@ -693,7 +851,8 @@ export function WorkspaceImageEmbed({
       !canReadBridge ||
       !visible ||
       isErrorForRequest ||
-      isCapacityEvictedForCycle
+      isCapacityEvictedForCycle ||
+      isReconnectingForRequest
     ) {
       return undefined
     }
@@ -724,6 +883,26 @@ export function WorkspaceImageEmbed({
         const outcome = await sub.promise
         if (!active) return
         if (!outcome.ok) {
+          if (outcome.disconnected) {
+            setEmbedState((prev) => {
+              const width =
+                prev &&
+                (prev.status === 'ready' ||
+                  prev.status === 'evicted' ||
+                  prev.status === 'reconnecting')
+                  ? prev.width
+                  : undefined
+              const height =
+                prev &&
+                (prev.status === 'ready' ||
+                  prev.status === 'evicted' ||
+                  prev.status === 'reconnecting')
+                  ? prev.height
+                  : undefined
+              return { key: requestKey, status: 'reconnecting', width, height }
+            })
+            return
+          }
           setEmbedState({ key: requestKey, status: 'error', errorMessage: outcome.errorMessage })
           return
         }
@@ -755,6 +934,7 @@ export function WorkspaceImageEmbed({
     isCapacityEvictedForCycle,
     isErrorForRequest,
     isLocal,
+    isReconnectingForRequest,
     isSvg,
     requestKey,
     rootScope,
@@ -819,7 +999,9 @@ export function WorkspaceImageEmbed({
   if (!visible || !cached) {
     const knownDims =
       embedState &&
-      (embedState.status === 'ready' || embedState.status === 'evicted') &&
+      (embedState.status === 'ready' ||
+        embedState.status === 'evicted' ||
+        embedState.status === 'reconnecting') &&
       embedState.width &&
       embedState.height
         ? {
@@ -899,6 +1081,9 @@ export function WorkspaceImageEmbed({
           height={cached.height}
           className="block max-h-64 max-w-full object-contain"
           loading="lazy"
+          onLoad={() => {
+            if (cacheKey) markCachedMediaSettled(cacheKey, resolvedVersion)
+          }}
           onError={handleDecodeError}
         />
       </button>

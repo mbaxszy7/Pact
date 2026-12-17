@@ -57,7 +57,6 @@ import {
   derivePairingSlotId,
   deriveSessionKeys,
   deriveSpake2Keys,
-  encodeAndEncryptLogicalMessage,
   generatePairingCode,
   randomNonce32,
   RemoteAeadChannel,
@@ -77,6 +76,12 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
+import {
+  RELAY_WS_MASKED_FRAME_HEADER_BYTES,
+  RemoteHostRoomRateLimiter,
+  RemotePeerFrameWriter,
+  resolvePreviewCancelAction,
+} from './remote-peer-frame-writer'
 import {
   createRemoteConnectionQuotaState,
   omitNeutralDoneFromUnknownArray,
@@ -335,6 +340,7 @@ interface ActivePeerSession {
   readonly clientId: string
   readonly connOwnerKey: string
   readonly channel: RemoteAeadChannel
+  readonly frameWriter: RemotePeerFrameWriter
   readonly reassembler: RemoteMessageReassembler
   readonly quota: RemoteConnectionQuotaState
   readonly coalescer: RemotePatchCoalescer
@@ -347,7 +353,6 @@ interface ActivePeerSession {
   readinessRetryTimer?: ReturnType<typeof setTimeout> | undefined
   readinessRetryAttempts?: number | undefined
   inFlightRpcs: number
-  nextStreamId: number
   latencyMs?: number | undefined
 }
 
@@ -388,6 +393,9 @@ export class RemoteHostService {
 
   private readonly listeners = new Set<(status: RemoteControlStatus) => void>()
   private readonly peers = new Map<string, ActivePeerSession>()
+  private readonly roomRateLimiter = new RemoteHostRoomRateLimiter({
+    getActivePeerCount: () => this.peers.size,
+  })
   private readonly remoteInterestsByOwner = new Map<string, string[]>()
   private readonly seenClientHellos = new Map<string, number>()
 
@@ -1492,6 +1500,7 @@ export class RemoteHostService {
       return
     }
     this.hostWs = ws
+    this.roomRateLimiter.reset()
 
     ws.addEventListener('message', (event) => {
       if (this.hostWs !== ws) return
@@ -1660,6 +1669,9 @@ export class RemoteHostService {
     }
 
     if (msg.type === 'relay.frame') {
+      this.roomRateLimiter.recordInbound(
+        Buffer.byteLength(text, 'utf8') + RELAY_WS_MASKED_FRAME_HEADER_BYTES,
+      )
       this.handleIncomingClientFrame(msg.peerId, msg.payload)
       return
     }
@@ -1987,11 +1999,24 @@ export class RemoteHostService {
 
     const keys = deriveSessionKeys(sharedSecret, transcriptHash)
     const connOwnerKey = randomUUID()
+    const channel = new RemoteAeadChannel('host', keys)
     const peer: ActivePeerSession = {
       peerId,
       clientId,
       connOwnerKey,
-      channel: new RemoteAeadChannel('host', keys),
+      channel,
+      frameWriter: new RemotePeerFrameWriter({
+        channel,
+        getBufferedBytes: () => this.hostWs?.bufferedAmount ?? 0,
+        isOpen: () => this.hostWs?.readyState === WebSocket.OPEN,
+        sendFrame: (payload) => this.sendHostWs({ type: 'relay.frame', peerId, payload }),
+        roomRateLimiter: this.roomRateLimiter,
+        onProtocolFailure: () => {
+          this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
+          this.teardownPeer(peerId)
+          this.emitStatus()
+        },
+      }),
       reassembler: new RemoteMessageReassembler(),
       quota: createRemoteConnectionQuotaState(connOwnerKey),
       coalescer: new RemotePatchCoalescer({
@@ -2003,7 +2028,6 @@ export class RemoteHostService {
       activeImagePrefetches: new Set<string>(),
       confirmed: false,
       inFlightRpcs: 0,
-      nextStreamId: 1,
     }
     // Peer stays pending (no online status, no lastSeenAt write, no powerSaveBlocker) until it proves
     // possession of the fresh session key with a valid encrypted AEAD frame.
@@ -2113,6 +2137,9 @@ export class RemoteHostService {
       })
       return
     }
+    const { cancelKeyToAbort, responseCancelKey } = resolvePreviewCancelAction(method, payload)
+    if (cancelKeyToAbort) peer.frameWriter.cancelQueued(cancelKeyToAbort)
+    if (responseCancelKey) peer.frameWriter.registerCancellable(responseCancelKey)
     peer.inFlightRpcs += 1
     let result: RpcResult<unknown>
     try {
@@ -2154,12 +2181,11 @@ export class RemoteHostService {
       const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value, {
         fanoutWireSync: peer.fanoutWireSync,
       })
-      this.sendEncryptedToPeer(peer.peerId, {
-        kind: 'rpc.response',
-        requestId,
-        ok: true,
-        value: responseValue,
-      })
+      this.sendEncryptedToPeer(
+        peer.peerId,
+        { kind: 'rpc.response', requestId, ok: true, value: responseValue },
+        responseCancelKey,
+      )
       if (method === 'conversation.image.read.request') {
         const rawImageInput =
           payload && payload['input'] !== undefined
@@ -2184,6 +2210,7 @@ export class RemoteHostService {
         }
       }
     } else {
+      if (responseCancelKey) peer.frameWriter.finishCancellable(responseCancelKey)
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',
         requestId,
@@ -2196,40 +2223,20 @@ export class RemoteHostService {
     }
   }
 
-  private sendEncryptedToPeer(peerId: string, msg: RemoteEncryptedAppMessage): boolean {
+  private sendEncryptedToPeer(
+    peerId: string,
+    msg: RemoteEncryptedAppMessage,
+    cancelKey?: string,
+  ): boolean {
     const peer = this.peers.get(peerId)
     if (!peer || !this.hostWs || this.hostWs.readyState !== WebSocket.OPEN) return false
-    const isPush =
+    // Keep committed `push.session_catalog` on the reliable FIFO during multi-frame preview pacing.
+    const isDroppablePush =
       msg.kind === 'push.conversation_patch' ||
       msg.kind === 'push.conversation_patch_batch' ||
-      msg.kind === 'push.session_catalog' ||
       msg.kind === 'push.runtime_preparation_invalidated' ||
       msg.kind === 'push.image_prefetch_chunk'
-    if (isPush && (this.hostWs.bufferedAmount ?? 0) >= REMOTE_OUTBOUND_BUFFER_MAX_BYTES) {
-      return false
-    }
-    let frames: Buffer[]
-    try {
-      const encoded = Buffer.from(JSON.stringify(msg), 'utf8')
-      const streamId = peer.nextStreamId
-      peer.nextStreamId = (peer.nextStreamId + 1) >>> 0 || 1
-      frames = encodeAndEncryptLogicalMessage(peer.channel, encoded, streamId)
-    } catch {
-      this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
-      this.teardownPeer(peerId)
-      this.emitStatus()
-      return false
-    }
-    for (const frame of frames) {
-      if (!this.sendHostWs({ type: 'relay.frame', peerId, payload: frame.toString('base64') })) {
-        // AEAD sequence counter already advanced: tear down this peer cleanly so seq never desyncs.
-        this.sendHostWs({ type: 'relay.disconnect_peer', peerId, reason: 'protocol' })
-        this.teardownPeer(peerId)
-        this.emitStatus()
-        return false
-      }
-    }
-    return true
+    return peer.frameWriter.enqueue(msg, { isDroppablePush, cancelKey })
   }
 
   private broadcastConversationPatch(patch: ConversationPatch, progress: boolean): void {
@@ -2438,6 +2445,7 @@ export class RemoteHostService {
     peer.pendingReadinessInvalidation = undefined
     peer.activeImagePrefetches.clear()
     peer.coalescer.dispose()
+    peer.frameWriter?.dispose()
     peer.reassembler.clear()
     this.remoteInterestsByOwner.delete(peer.connOwnerKey)
     void this.rpcExecutor.cleanupConnection(peer.connOwnerKey)
