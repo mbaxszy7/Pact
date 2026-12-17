@@ -817,24 +817,34 @@ export class RoleDelegationExecution {
             }
           }
           let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
+          const parentAuth = this.host.core.conversations.collaborationTurnAuthorization(
+            delegation.parentRunId,
+          )
+          const isSideChatSession = Boolean(prepared.value.session.parentSessionId)
+          const isStrictFrozen =
+            isSideChatSession ||
+            parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
+            Boolean(
+              parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage),
+            )
           const executionPolicy = resolveRoleExecutionPolicy({
             roleId: delegation.targetRoleId,
             capability: delegation.capability,
             turnWriteAccess: delegation.turnWriteAccess,
             delegated: true,
+            isSideChat: isSideChatSession,
+            strictFrozenReadOnly: isStrictFrozen,
             requestedContextMode: delegation.contextMode,
             resumeDelegationId: delegation.resumeFromDelegationId,
+            resumeFromRunId: delegation.resumeFromRunId,
             inheritWorkflowScope,
             normalizeLegacy: true,
           })
-          const effectiveContextMode = executionPolicy.ok
-            ? executionPolicy.contextMode
-            : inheritWorkflowScope
-              ? 'incremental_handoff'
-              : delegation.contextMode
-          const effectiveRolePersistence = executionPolicy.ok
-            ? executionPolicy.rolePersistence
-            : delegation.rolePersistence
+          if (!executionPolicy.ok) {
+            return { kind: 'prep_error' as const, reason: executionPolicy.message }
+          }
+          const effectiveContextMode = executionPolicy.contextMode
+          const effectiveRolePersistence = executionPolicy.rolePersistence
           const fanoutCutoff = delegation.fanoutBatchId
             ? this.host.getOrFreezeFanoutContextCutoff(
                 delegation.sessionId,
@@ -984,7 +994,9 @@ export class RoleDelegationExecution {
                   writeScope: activeRole?.writeScope,
                   turnWriteAccess: latest.turnWriteAccess,
                   strictFrozenReadOnly: isStrictFrozenDelegation,
-                  ...(latest.resumeFromDelegationId ? { resumedFromDelegation: true } : {}),
+                  ...(latest.resumeFromDelegationId || latest.resumeFromRunId
+                    ? { resumedFromDelegation: true }
+                    : {}),
                   ...(inheritedWorkflowRefs.length > 0 ? { inheritedWorkflowRefs } : {}),
                   ...(latest.clarification?.status === 'answered' &&
                   latest.clarification.answer &&
@@ -1031,12 +1043,15 @@ export class RoleDelegationExecution {
             }
           }
 
-          if (latest.resumeFromDelegationId) {
-            const sourceDel = this.host.core.conversations.getRoleDelegation(
-              latest.resumeFromDelegationId,
-            )
-            const sourceNativeSessionId = sourceDel?.specialistRunId
-              ? this.host.core.conversations.findRun(sourceDel.specialistRunId)?.nativeSessionId
+          if (latest.resumeFromDelegationId || latest.resumeFromRunId) {
+            const sourceRunId =
+              latest.resumeFromRunId ??
+              (latest.resumeFromDelegationId
+                ? this.host.core.conversations.getRoleDelegation(latest.resumeFromDelegationId)
+                    ?.specialistRunId
+                : undefined)
+            const sourceNativeSessionId = sourceRunId
+              ? this.host.core.conversations.findRun(sourceRunId)?.nativeSessionId
               : undefined
             if (
               hasPendingIsolatedAdapterForNativeSession(
@@ -1732,7 +1747,7 @@ export class RoleDelegationExecution {
           })
           const isResumeThreadUnavailable = (item: typeof settledDelegation): boolean =>
             Boolean(
-              item.resumeFromDelegationId &&
+              (item.resumeFromDelegationId || item.resumeFromRunId) &&
               item.status === 'failed' &&
               item.specialistRunId &&
               this.host.core.conversations.findRun(item.specialistRunId)?.failureKind ===

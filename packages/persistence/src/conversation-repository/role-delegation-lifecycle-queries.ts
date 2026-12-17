@@ -996,8 +996,11 @@ export function beginDelegatedSpecialistRun(
     const turnWriteAccess = delegation.turnWriteAccess
     // Clamp permissionMode to 'ask' strictly for frozen workflow stages (e.g. /plan draft)
     // and Side Chats; custom read-only roles outside frozen stages inherit leadPermissionMode.
+    const parentAuth = host.collaborationTurnAuthorization(delegation.parentRunId)
     const isStrictFrozen =
       session.parentSessionId !== null ||
+      parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
+      Boolean(parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage)) ||
       Boolean(parentWfTurn && !['implement', 'repair', 'collaborate'].includes(parentWfTurn.stage))
     const computedPermissionMode: SessionPermissionMode = isStrictFrozen
       ? 'ask'
@@ -1010,8 +1013,11 @@ export function beginDelegatedSpecialistRun(
       capability: activeRole.capability,
       turnWriteAccess,
       delegated: true,
+      isSideChat: session.parentSessionId !== null,
+      strictFrozenReadOnly: isStrictFrozen,
       requestedContextMode: delegation.contextMode,
       resumeDelegationId: delegation.resumeFromDelegationId,
+      resumeFromRunId: delegation.resumeFromRunId,
       inheritWorkflowScope: input.inheritWorkflowScope,
       normalizeLegacy: true,
     })
@@ -1025,10 +1031,12 @@ export function beginDelegatedSpecialistRun(
         ? undefined
         : host.nativeContext(delegation.sessionId, activeRole.agentId, activeRole.id)
     let resumeNativeSessionId: string | undefined
-    if (delegation.resumeFromDelegationId) {
+    let resumeSourceRunId: string | null = null
+    if (delegation.resumeFromDelegationId || delegation.resumeFromRunId) {
       const resolvedResume = resolveDelegationResumeTargetTx(transaction, {
         sessionId: delegation.sessionId,
         resumeFromDelegationId: delegation.resumeFromDelegationId,
+        resumeFromRunId: delegation.resumeFromRunId,
         targetRole: {
           id: activeRole.id,
           slug: activeRole.slug,
@@ -1042,6 +1050,7 @@ export function beginDelegatedSpecialistRun(
         throw new RunOperationConflictError(resolvedResume.message)
       }
       resumeNativeSessionId = resolvedResume.nativeSessionId
+      resumeSourceRunId = resolvedResume.sourceRunId
     }
     let bindingGeneration =
       rolePersistence === 'ephemeral_cold' ? 1 : (existingTargetContext?.bindingGeneration ?? 1)
@@ -1112,6 +1121,8 @@ export function beginDelegatedSpecialistRun(
         turnWriteAccess,
         contextMode: effectiveContextMode,
         delegationId: delegation.id,
+        resumeFromRunId: resumeSourceRunId,
+        nativeThreadPersisted: policy.persistNativeThread,
         fanoutBatchId: isParallelReadOnlyFanout ? delegation.fanoutBatchId : null,
         status: 'starting',
         bindingGeneration,
@@ -1504,6 +1515,7 @@ export function settleDelegatedSpecialistRun(
     delegation: toDelegationRecord(settled.row),
     patch: host.metadataPatch(settled.row.sessionId, {
       fanoutBatchId: settled.row.fanoutBatchId ?? undefined,
+      ...(settled.row.specialistRunId ? { extraRunIds: [settled.row.specialistRunId] } : {}),
     }),
   }
 }

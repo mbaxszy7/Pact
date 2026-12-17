@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, max, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, max, ne, or, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -8,6 +8,7 @@ import {
   canAutoDispatchWhenQueueDisabled,
   collaborationActor,
   collaborationInputGate,
+  collaborationInputProcessing,
   collaborationNextStage,
   collaborationRebindClearsRetiredReviewerDecision,
   collaborationTaskSchema,
@@ -16,12 +17,15 @@ import {
   crossSessionTargetExceedsSourcePrivilege,
   hasValidDispatchAfterStop,
   isCollaborationOpenMode,
+  isPlanReviewReplyTurn,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originCrossSessionSchema,
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
+  resolveRoleExecutionPolicy,
+  storedCommentAnchor,
   terminalAttachmentSnapshotsSchema,
   workspaceChangeSetSchema,
   workspaceRestoreMessageMetaSchema,
@@ -47,6 +51,7 @@ import {
   collaborationTasks,
   conversationBodyInputs,
   conversationImageAssets,
+  conversationInputBatchMembers,
   conversationMessageImages,
   conversationMessages,
   conversationQueueOperations,
@@ -82,8 +87,10 @@ import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import { verifyQueuedStopTargetSettledTx } from './queue-and-steer-queries.js'
+import { resolveDelegationResumeTargetTx } from './role-delegation-queries.js'
 import {
   activeRunStatuses,
+  COLLABORATION_INDEX_ITEMS,
   HANDOFF_SOURCE_IDS_BYTES,
   HandoffTooLargeError,
   RunOperationConflictError,
@@ -131,7 +138,19 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     : receivedMeta?.terminalAttachments?.length
       ? terminalAttachmentSnapshotsSchema.parse(receivedMeta.terminalAttachments)
       : undefined
-  const effectiveContextMode = input.contextMode ?? receivedMeta?.contextMode
+  const requestedContextMode = input.contextMode ?? receivedMeta?.contextMode
+  if (
+    input.receivedInputId &&
+    input.resumeFromRunId !== undefined &&
+    input.resumeFromRunId !== receivedMeta?.resumeFromRunId
+  ) {
+    throw new RunOperationConflictError(
+      'The queued message review-thread target changed before execution started.',
+    )
+  }
+  const effectiveResumeFromRunId = input.receivedInputId
+    ? receivedMeta?.resumeFromRunId
+    : input.resumeFromRunId
   if (effectiveOriginSideChat && effectiveOriginCrossSession) {
     throw new RunOperationConflictError(
       'A message cannot carry both side-chat and cross-session origin metadata.',
@@ -165,7 +184,23 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
   let replacedTaskRunId: string | undefined
   let carryoverDividerId: string | undefined
   let supersededHandoffRunIds: string[] = []
-  const isExternalOrigin = Boolean(input.originSideChat || effectiveOriginCrossSession)
+  const isExternalOrigin = Boolean(effectiveOriginSideChat || effectiveOriginCrossSession)
+  if (
+    effectiveResumeFromRunId &&
+    (input.collaboration ||
+      isExternalOrigin ||
+      input.sourceMessageId ||
+      input.fanoutBatchId ||
+      input.delegationId ||
+      input.route?.type === 'all' ||
+      commandPrefix.pact ||
+      input.replyToDecision ||
+      requestedContextMode !== undefined)
+  ) {
+    throw new RunOperationConflictError(
+      'Resuming a read-only review thread is only supported for direct single-role follow-ups.',
+    )
+  }
   const freezeDrafts = receivedMeta
     ? (receivedMeta.freezeDrafts ?? true)
     : (input.freezeDrafts ?? !input.preserveDraftComments)
@@ -404,7 +439,78 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ? LEAD_ROLE_ID
         : (resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
           `legacy:${input.agentId}`))
-    const runRolePersistence = input.rolePersistence ?? 'persistent'
+    const effectiveLeadCapability =
+      revRowForAgents?.leadCapability === 'read_only' ||
+      liveLeadRevRow?.leadCapability === 'read_only' ||
+      receivedMeta?.targetRoleCapability === 'read_only' ||
+      input.roleCapability === 'read_only'
+        ? 'read_only'
+        : 'write'
+    const runRoleCapability =
+      runRoleId === LEAD_ROLE_ID ? effectiveLeadCapability : (input.roleCapability ?? 'write')
+    const runTurnWriteAccess =
+      input.turnWriteAccess === 'read_only' || runRoleCapability === 'read_only'
+        ? 'read_only'
+        : (input.turnWriteAccess ?? 'write')
+    const isAskOnlyReceived = receivedMeta?.replyIntentBasis?.kind === 'ask_only'
+    const replyDecisionRunId =
+      input.replyToDecision?.runId ??
+      (input.collaboration?.stage === 'reply'
+        ? collaborationInputProcessing(input.collaboration).decision?.runId
+        : undefined)
+    const replyDecisionStage = replyDecisionRunId
+      ? transaction
+          .select({ collaborationStage: agentRuns.collaborationStage })
+          .from(agentRuns)
+          .where(
+            and(eq(agentRuns.id, replyDecisionRunId), eq(agentRuns.sessionId, input.sessionId)),
+          )
+          .get()?.collaborationStage
+      : undefined
+    const planReviewReply = isPlanReviewReplyTurn({
+      targetRoleId: runRoleId,
+      collaboration: input.collaboration,
+      replyDecisionStage,
+    })
+    const isStrictFrozenRun =
+      (session.parentSessionId !== null && runTurnWriteAccess === 'read_only') ||
+      Boolean(
+        input.collaboration &&
+        (isAskOnlyReceived ||
+          !['implement', 'repair', 'collaborate'].includes(input.collaboration.stage)),
+      ) ||
+      Boolean(input.delegationId && runRoleId === LEAD_ROLE_ID)
+    const runExecutionPolicy = resolveRoleExecutionPolicy({
+      roleId: runRoleId,
+      capability: runRoleCapability,
+      turnWriteAccess: runTurnWriteAccess,
+      delegated: Boolean(input.delegationId),
+      isSideChat: session.parentSessionId !== null,
+      strictFrozenReadOnly: isStrictFrozenRun,
+      collaborationStage: input.collaboration?.stage ?? null,
+      planReviewReply,
+      requestedContextMode,
+      resumeFromRunId: effectiveResumeFromRunId,
+      normalizeLegacy: !effectiveResumeFromRunId && requestedContextMode === undefined,
+    })
+    if (!runExecutionPolicy.ok) {
+      throw new RunOperationConflictError(runExecutionPolicy.message)
+    }
+    if (
+      effectiveResumeFromRunId &&
+      input.rolePersistence !== undefined &&
+      input.rolePersistence !== runExecutionPolicy.rolePersistence
+    ) {
+      throw new RunOperationConflictError(
+        'Resuming a read-only review thread requires an ephemeral read-only role.',
+      )
+    }
+    const runRolePersistence =
+      effectiveResumeFromRunId || (runRoleId !== LEAD_ROLE_ID && runRoleCapability === 'read_only')
+        ? runExecutionPolicy.rolePersistence
+        : (input.rolePersistence ?? runExecutionPolicy.rolePersistence)
+    const nativeThreadPersisted =
+      runRolePersistence === 'ephemeral_cold' ? runExecutionPolicy.persistNativeThread : false
     const targetContextRow =
       runRolePersistence === 'persistent'
         ? transaction
@@ -674,7 +780,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         terminalAttachmentsJson: effectiveTerminalAttachments?.length
           ? JSON.stringify(effectiveTerminalAttachments)
           : null,
-        contextMode: effectiveContextMode ?? null,
+        contextMode: requestedContextMode ?? null,
         content: input.content,
         state: 'complete',
         sequence: messageSequence,
@@ -693,19 +799,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .where(eq(conversationImageAssets.id, image.id))
         .run()
     }
-    const effectiveLeadCapability =
-      revRowForAgents?.leadCapability === 'read_only' ||
-      liveLeadRevRow?.leadCapability === 'read_only' ||
-      receivedMeta?.targetRoleCapability === 'read_only' ||
-      input.roleCapability === 'read_only'
-        ? 'read_only'
-        : 'write'
-    const runRoleCapability =
-      runRoleId === LEAD_ROLE_ID ? effectiveLeadCapability : (input.roleCapability ?? 'write')
-    const runTurnWriteAccess =
-      input.turnWriteAccess === 'read_only' || runRoleCapability === 'read_only'
-        ? 'read_only'
-        : (input.turnWriteAccess ?? 'write')
     if (
       runRoleId === LEAD_ROLE_ID &&
       revRowForAgents &&
@@ -790,14 +883,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             return { model: revRow.leadModel, effort: revRow.leadEffort }
           })()
         : undefined
-    const isAskOnlyReceived = receivedMeta?.replyIntentBasis?.kind === 'ask_only'
-    const isStrictFrozenRun =
-      (session.parentSessionId !== null && runTurnWriteAccess === 'read_only') ||
-      Boolean(
-        input.collaboration &&
-        (isAskOnlyReceived ||
-          !['implement', 'repair', 'collaborate'].includes(input.collaboration.stage)),
-      )
     const resolvedRunSettings = legacyPendingOrigRun
       ? {
           permissionMode: isStrictFrozenRun
@@ -856,6 +941,32 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         }
       }
     }
+    let resolvedDirectResumeRunId: string | null = null
+    let effectiveRunContextMode = requestedContextMode ?? null
+    if (effectiveResumeFromRunId) {
+      if (runRoleId === LEAD_ROLE_ID || runRoleId.startsWith('legacy:')) {
+        throw new RunOperationConflictError(
+          'Resuming a read-only review thread requires an active read-only role.',
+        )
+      }
+      const resolvedResume = resolveDelegationResumeTargetTx(transaction, {
+        sessionId: input.sessionId,
+        resumeFromRunId: effectiveResumeFromRunId,
+        targetRole: {
+          id: runRoleId,
+          slug: input.roleSlug ?? runRoleId,
+          agentId: input.agentId,
+          capability: runRoleCapability,
+        },
+        excludeQueuedInputId: input.receivedInputId,
+        checkActiveCollision: true,
+      })
+      if (!resolvedResume.ok) {
+        throw new RunOperationConflictError(resolvedResume.message)
+      }
+      resolvedDirectResumeRunId = resolvedResume.sourceRunId
+      effectiveRunContextMode = runExecutionPolicy.contextMode
+    }
     supersededHandoffRunIds = input.leadHandoffRunId
       ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
       : supersedePendingLeadHandoffProposalsTx(transaction, input.sessionId)
@@ -875,8 +986,10 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         roleCapability: runRoleCapability,
         rolePersistence: runRolePersistence,
         turnWriteAccess: runTurnWriteAccess,
-        contextMode: effectiveContextMode ?? null,
+        contextMode: effectiveRunContextMode,
         delegationId: input.delegationId ?? null,
+        resumeFromRunId: resolvedDirectResumeRunId,
+        nativeThreadPersisted,
         fanoutBatchId: input.fanoutBatchId ?? null,
         status: 'starting',
         bindingGeneration:
@@ -946,6 +1059,84 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       received?.id === input.receivedInputId &&
       received &&
       storedReceivedMetadata(received.metadataJson).replyIntentBasis?.kind === 'ask_only'
+    let clonedResendCommentCount = 0
+    if (input.resendSourceMessageId && !input.receivedInputId) {
+      const origBatch = repo.inputBatchForMessage(input.sessionId, input.resendSourceMessageId)
+      if (!origBatch) {
+        throw new RunOperationConflictError(
+          'The original review input Batch could not be verified for resending.',
+        )
+      }
+      if (origBatch.memberCount > 0) {
+        let nextPosition =
+          (transaction
+            .select({ maxPos: max(anchoredComments.position) })
+            .from(anchoredComments)
+            .where(eq(anchoredComments.sessionId, input.sessionId))
+            .get()?.maxPos ?? -1) + 1
+        let ordinal = -1
+        const deadline = Date.now() + 10_000
+        for (;;) {
+          const page = transaction
+            .select({ member: conversationInputBatchMembers, comment: anchoredComments })
+            .from(conversationInputBatchMembers)
+            .innerJoin(
+              anchoredComments,
+              eq(anchoredComments.id, conversationInputBatchMembers.commentId),
+            )
+            .where(
+              and(
+                eq(conversationInputBatchMembers.batchId, origBatch.id),
+                gt(conversationInputBatchMembers.ordinal, ordinal),
+              ),
+            )
+            .orderBy(asc(conversationInputBatchMembers.ordinal))
+            .limit(COLLABORATION_INDEX_ITEMS)
+            .all()
+          if (!page.length) break
+          if (Date.now() >= deadline) {
+            throw new RunOperationConflictError(
+              'The original review comments could not be copied before the deadline.',
+            )
+          }
+          for (const { member, comment } of page) {
+            if (
+              comment.sessionId !== input.sessionId ||
+              comment.draftRevision !== member.commentRevision ||
+              comment.anchorJson !== member.anchorJson ||
+              createHash('sha256').update(comment.body).digest('hex') !== member.bodySha256
+            ) {
+              throw new RunOperationConflictError(
+                'A frozen review comment changed before resending.',
+              )
+            }
+            storedCommentAnchor(JSON.parse(comment.anchorJson))
+            transaction
+              .insert(anchoredComments)
+              .values({
+                id: randomUUID(),
+                sessionId: input.sessionId,
+                anchorJson: comment.anchorJson,
+                body: comment.body,
+                draftRevision: comment.draftRevision,
+                position: nextPosition++,
+                sentWithMessageId: null,
+                pendingReceiptId: userMessageId,
+                createdAt,
+                updatedAt: createdAt,
+              })
+              .run()
+            clonedResendCommentCount += 1
+          }
+          ordinal = page.at(-1)!.member.ordinal
+        }
+        if (clonedResendCommentCount !== origBatch.memberCount) {
+          throw new RunOperationConflictError(
+            'The original review comment count did not match its frozen Batch.',
+          )
+        }
+      }
+    }
     const batch = repo.freezeInputBatch({
       sessionId: input.sessionId,
       clientMessageId: input.clientMessageId,
@@ -964,12 +1155,24 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       messageId: userMessageId,
       ...(input.receivedInputId
         ? { pendingReceiptId: input.receivedInputId }
-        : isExternalOrigin
-          ? { pendingReceiptId: input.clientMessageId }
+        : clonedResendCommentCount > 0 || isExternalOrigin
+          ? { pendingReceiptId: userMessageId }
           : {}),
-      preserveDraftComments: !freezeDrafts,
+      preserveDraftComments: clonedResendCommentCount > 0 ? false : !freezeDrafts,
       ...(input.userInformation ? { userInformation: input.userInformation } : {}),
     })
+    if (clonedResendCommentCount > 0) {
+      transaction
+        .update(anchoredComments)
+        .set({ sentWithMessageId: userMessageId, pendingReceiptId: null, updatedAt: createdAt })
+        .where(
+          and(
+            eq(anchoredComments.sessionId, input.sessionId),
+            eq(anchoredComments.pendingReceiptId, userMessageId),
+          ),
+        )
+        .run()
+    }
     repo.sealInputBatchSources(batch.id, runId)
     repo.freezeRunSources(runId, input.handoffSourceRefs ?? [], Boolean(input.collaboration))
     if (userAuthority?.purpose === 'write_continuation' && currentTask?.pendingWork) {
@@ -1121,6 +1324,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ...(input.replyToDecision ? { replyToDecision: input.replyToDecision } : {}),
         ...(askOnly ? { askOnly: true } : {}),
         ...(input.replaceTask ? { replaceTask: input.replaceTask } : {}),
+        ...(input.resendFreshFromRunId ? { resendFreshFromRunId: input.resendFreshFromRunId } : {}),
       }),
       createdAt,
     })

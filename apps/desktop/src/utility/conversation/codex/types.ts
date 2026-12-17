@@ -1627,6 +1627,7 @@ export function buildCodexStartupRequest(
       ? { planReviewReply: true }
       : {}),
     isSideChat: input.isSideChat,
+    ...(input.strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
     isClarificationLead,
     normalizeLegacy: true,
   })

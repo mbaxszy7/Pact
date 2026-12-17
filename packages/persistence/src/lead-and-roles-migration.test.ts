@@ -1569,4 +1569,207 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     )
     expect(invalidStates).toHaveLength(0)
   })
+
+  it('0134 backfill stays conservative for unproved pre-0133 Codex delegations while preserving proved 0133 Codex chains and historical Claude delegations', async () => {
+    const filePath = await tempDbPath('pact-upgrade-0132-0134-')
+    const upTo0133 = allMigrations.slice(0, 134)
+    expect(upTo0133.length).toBe(134)
+
+    const raw = new Database(filePath)
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const leadMsgId = randomUUID()
+    const leadRunId = randomUUID()
+    const claudeRoleId = randomUUID()
+    const codexRoleId = BUILTIN_ADVISOR_ROLE_ID
+    const legacyCodexDelId = randomUUID()
+    const legacyCodexRunId = randomUUID()
+    const claudeDelId = randomUUID()
+    const claudeDelRunId = randomUUID()
+    const codexChainRootDelId = randomUUID()
+    const codexChainRootRunId = randomUUID()
+    const codexChainChildDelId = randomUUID()
+    const codexChainChildRunId = randomUUID()
+
+    try {
+      raw.exec(
+        'CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY NOT NULL, hash TEXT NOT NULL, created_at NUMERIC)',
+      )
+      raw.pragma('foreign_keys = ON')
+      raw.transaction(() => {
+        for (const migration of upTo0133) {
+          for (const stmt of migration.sql) raw.exec(stmt)
+          raw
+            .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
+            .run(migration.hash, migration.folderMillis)
+        }
+        raw
+          .prepare(
+            'INSERT INTO projects (id, name, directory_path, kind, created_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(projectId, 'Upgrade 0134 Project', '/upgrade/0134', 'git', now)
+        raw
+          .prepare(
+            `INSERT INTO sessions (id, project_id, title, title_source, status, settings_revision, comments_revision, created_at, updated_at)
+             VALUES (?, ?, 'Upgrade 0134', 'local', 'discussing', 1, 0, ?, ?)`,
+          )
+          .run(sessionId, projectId, now, now)
+        raw
+          .prepare(
+            `INSERT INTO session_settings_revisions (session_id, revision, lead_agent_id, lead_capability, lead_permission_mode, lead_speed, running_message_policy, created_at)
+             VALUES (?, 1, 'claude', 'write', 'ask', 'native', 'immediate_safe_point', ?)`,
+          )
+          .run(sessionId, now)
+        raw
+          .prepare(
+            `INSERT INTO session_roles (id, session_id, slug, is_builtin, display_name, specialty, capability, agent_id, speed, instructions, position, definition_revision, created_at, updated_at)
+             VALUES (?, ?, 'advisor', 1, 'Chief Advisor', 'Reviews', 'read_only', 'codex', 'native', '', 0, 1, ?, ?),
+                    (?, ?, 'auditor', 0, 'Claude Auditor', 'Audits', 'read_only', 'claude', 'native', '', 1, 1, ?, ?)`,
+          )
+          .run(codexRoleId, sessionId, now, now, claudeRoleId, sessionId, now, now)
+        raw
+          .prepare(
+            `INSERT INTO conversation_messages (id, session_id, role, content, content_revision, state, sequence, created_at, updated_at)
+             VALUES (?, ?, 'user', 'Audit auth', 0, 'complete', 1, ?, ?)`,
+          )
+          .run(leadMsgId, sessionId, now, now)
+        raw
+          .prepare(
+            `INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, role_slug, role_capability, role_persistence, turn_write_access, status, attempt_count, settings_revision, native_session_id, native_effects_state, dispatch_phase, native_outcome, created_at, updated_at)
+             VALUES (?, ?, ?, 'claude', 'lead', 'lead', 'write', 'persistent', 'write', 'completed', 1, 1, 'lead-th-1', 'settled', 'ended', 'completed', ?, ?)`,
+          )
+          .run(leadRunId, sessionId, leadMsgId, now, now)
+
+        const insertDelegated = (params: {
+          delId: string
+          runId: string
+          agentId: 'codex' | 'claude'
+          roleId: string
+          roleSlug: string
+          nativeSessionId: string
+          resumeFromDelegationId?: string
+          ordinal: number
+          timestamp?: string
+        }) => {
+          const ts = params.timestamp ?? now
+          raw
+            .prepare(
+              `INSERT INTO role_delegations (
+                 id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal,
+                 target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id,
+                 capability, turn_write_access, role_persistence, context_mode, resume_from_delegation_id,
+                 goal, done_criteria, status, specialist_run_id, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'read_only', 'read_only', 'ephemeral_cold', 'clean_brief', ?, 'Goal', 'Done', 'completed', NULL, ?, ?)`,
+            )
+            .run(
+              params.delId,
+              sessionId,
+              leadRunId,
+              leadMsgId,
+              `call-${params.ordinal}`,
+              params.ordinal,
+              params.roleId,
+              params.roleSlug,
+              params.roleSlug,
+              params.agentId,
+              params.resumeFromDelegationId ?? null,
+              ts,
+              ts,
+            )
+          raw
+            .prepare(
+              `INSERT INTO agent_runs (
+                 id, session_id, user_message_id, agent_id, role_id, role_slug, role_capability, role_persistence,
+                 turn_write_access, delegation_id, status, attempt_count, settings_revision,
+                 native_session_id, native_effects_state, dispatch_phase, native_outcome, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 'read_only', 'ephemeral_cold', 'read_only', ?, 'completed', 1, 1, ?, 'settled', 'ended', 'completed', ?, ?)`,
+            )
+            .run(
+              params.runId,
+              sessionId,
+              leadMsgId,
+              params.agentId,
+              params.roleId,
+              params.roleSlug,
+              params.delId,
+              params.nativeSessionId,
+              ts,
+              ts,
+            )
+          raw
+            .prepare('UPDATE role_delegations SET specialist_run_id = ? WHERE id = ?')
+            .run(params.runId, params.delId)
+        }
+
+        // 1. Unproved historical Codex delegation (indistinguishable from pre-0133 ephemeral:true) -> MUST stay 0!
+        insertDelegated({
+          delId: legacyCodexDelId,
+          runId: legacyCodexRunId,
+          agentId: 'codex',
+          roleId: codexRoleId,
+          roleSlug: 'advisor',
+          nativeSessionId: 'codex-legacy-ephemeral',
+          ordinal: 1,
+          timestamp: '2026-12-04T12:00:01.000Z',
+        })
+        // 2. Historical Claude delegation (always persistSession:true) -> backfilled to 1!
+        insertDelegated({
+          delId: claudeDelId,
+          runId: claudeDelRunId,
+          agentId: 'claude',
+          roleId: claudeRoleId,
+          roleSlug: 'auditor',
+          nativeSessionId: 'claude-hist-1',
+          ordinal: 2,
+          timestamp: '2026-12-04T12:00:02.000Z',
+        })
+        // 3. Provably persisted 0133 Codex chain (root + completed child with resume_from_delegation_id) -> BOTH backfilled to 1!
+        insertDelegated({
+          delId: codexChainRootDelId,
+          runId: codexChainRootRunId,
+          agentId: 'codex',
+          roleId: codexRoleId,
+          roleSlug: 'advisor',
+          nativeSessionId: 'codex-proved-0133',
+          ordinal: 3,
+          timestamp: '2026-12-04T12:00:03.000Z',
+        })
+        insertDelegated({
+          delId: codexChainChildDelId,
+          runId: codexChainChildRunId,
+          agentId: 'codex',
+          roleId: codexRoleId,
+          roleSlug: 'advisor',
+          nativeSessionId: 'codex-proved-0133',
+          resumeFromDelegationId: codexChainRootDelId,
+          ordinal: 4,
+          timestamp: '2026-12-04T12:00:05.000Z',
+        })
+      })()
+    } finally {
+      raw.close()
+    }
+
+    const upgraded = await PactDatabase.open({ filePath, migrationsFolder })
+    databases.push(upgraded)
+    expect(upgraded.drizzle.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+
+    const repo = upgraded.conversationRepository
+    expect(repo.findRun(legacyCodexRunId)?.resumable).toBeUndefined()
+    expect(repo.findRun(legacyCodexRunId)?.nativeSessionId).toBe('codex-legacy-ephemeral')
+    expect(repo.findRun(claudeDelRunId)?.resumable).toBe(true)
+    expect(repo.findRun(codexChainRootRunId)?.resumable).toBe(true)
+    expect(repo.findRun(codexChainChildRunId)?.resumable).toBe(true)
+
+    const codexPage = repo.readPage({
+      scope: 'resumable-readonly-threads',
+      sessionId,
+      roleId: codexRoleId,
+      agentId: 'codex',
+    })
+    if (codexPage.scope !== 'resumable-readonly-threads') {
+      throw new Error(`Expected resumable-readonly-threads page, got ${codexPage.scope}`)
+    }
+    expect(codexPage.threads.map((item) => item.runId)).toEqual([codexChainChildRunId])
+  })
 })

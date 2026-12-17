@@ -30,6 +30,7 @@ import {
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   FROZEN_EXECUTION_INPUT_ITEMS,
   isCollaborationOpenMode,
+  LEAD_ROLE_ID,
   WORKSPACE_STATE_SYNC_MAX_BYTES,
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
 } from '@pact/contracts'
@@ -86,6 +87,7 @@ export function computeDynamicL1BudgetBytes(
 export interface CollectedHandoff {
   targetAgentId: RuntimeAgentId
   contextMode?: ContextMode | undefined
+  includeResumableHints?: boolean | undefined
   l1BudgetBytes?: number | undefined
   initialUserRequest?: InitialUserRequestSummary | undefined
   recentActivitySummary?: RecentActivityPromptEntry[] | undefined
@@ -145,7 +147,7 @@ function summarizeTerminalAttachmentsForSpine(
     .join(' ')
 }
 
-function toSpineEntry(bundle: HandoffBundle): HandoffSpineEntry {
+function toSpineEntry(bundle: HandoffBundle, includeResumableHints = false): HandoffSpineEntry {
   const terminalPrefix = summarizeTerminalAttachmentsForSpine(bundle.terminalAttachments)
   const baseText = [terminalPrefix, bundle.content].filter(Boolean).join(' ')
   const previewSource =
@@ -157,6 +159,12 @@ function toSpineEntry(bundle: HandoffBundle): HandoffSpineEntry {
     sequence: bundle.sequence,
     speaker: bundle.speaker,
     ...(bundle.originCrossSession ? { originCrossSession: bundle.originCrossSession } : {}),
+    ...(includeResumableHints && bundle.resumableRoleSlug && bundle.resumableRunId
+      ? {
+          resumableRoleSlug: bundle.resumableRoleSlug,
+          resumableRunId: bundle.resumableRunId,
+        }
+      : {}),
     chars: bundle.content.length,
     preview: normalizePreview(previewSource, CONTEXT_BROKER_SPINE_PREVIEW_CHARS),
   }
@@ -278,6 +286,7 @@ export class CrossAgentContextBroker {
     const seenMessageIds = new Set<string>()
     let spineBytes = 0
 
+    const includeResumableHints = targetRoleId === LEAD_ROLE_ID
     const pushSpine = (bundle: HandoffBundle, maxSpineBytes: number): void => {
       // Managed images from folded messages are preserved independently of text folding/caps.
       if (bundle.images?.length) {
@@ -287,7 +296,7 @@ export class CrossAgentContextBroker {
           images: bundle.images,
         })
       }
-      const entry = toSpineEntry(bundle)
+      const entry = toSpineEntry(bundle, includeResumableHints)
       const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8')
       const baseOverhead = spine.length === 0 ? 2 : 1
       if (entryBytes + 2 > maxSpineBytes) return
@@ -407,6 +416,7 @@ export class CrossAgentContextBroker {
       ...(recentActivitySummary.length > 0 ? { recentActivitySummary } : {}),
       ...(earlierOmittedCount > 0 ? { earlierOmittedCount } : {}),
       inlineBundles,
+      ...(includeResumableHints ? { includeResumableHints: true } : {}),
       foldedImageGroups,
       spine,
       sourceRefs,
@@ -605,6 +615,8 @@ export class CrossAgentContextBroker {
                 messageId,
                 speaker,
                 originCrossSession,
+                resumableRoleSlug,
+                resumableRunId,
                 content,
                 comments: sent,
                 images,
@@ -616,6 +628,9 @@ export class CrossAgentContextBroker {
                     this.deps.conversations.inputBatchForMessage(sessionId, messageId) ?? undefined,
                   speaker,
                   ...(originCrossSession ? { originCrossSession } : {}),
+                  ...(handoff?.includeResumableHints && resumableRoleSlug && resumableRunId
+                    ? { resumableRoleSlug, resumableRunId }
+                    : {}),
                   content,
                   comments: sent,
                   ...(terminalAttachments?.length ? { terminalAttachments } : {}),
@@ -827,6 +842,12 @@ export class CrossAgentContextBroker {
         sequence: inlineSequences?.get(folded.messageId) ?? 0,
         speaker: folded.speaker,
         ...(folded.originCrossSession ? { originCrossSession: folded.originCrossSession } : {}),
+        ...(folded.resumableRoleSlug && folded.resumableRunId
+          ? {
+              resumableRoleSlug: folded.resumableRoleSlug,
+              resumableRunId: folded.resumableRunId,
+            }
+          : {}),
         chars: folded.content.length,
         preview: normalizePreview(previewSource, CONTEXT_BROKER_SPINE_PREVIEW_CHARS),
       }

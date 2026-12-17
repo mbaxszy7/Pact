@@ -364,7 +364,9 @@ function resolveEntryDetailLine(
   if (settledOutcome === 'declined') return t('conversation.fanout.status.declined')
   if (
     entry.run?.failureKind === 'context_resume_failed' &&
-    (entry.run.resumeFromDelegationId || entry.delegation?.resumeFromDelegationId)
+    (entry.run.resumeFromDelegationId ||
+      entry.delegation?.resumeFromDelegationId ||
+      entry.run.resumeFromRunId)
   ) {
     return t('conversation.delegation.resume_thread_unavailable')
   }

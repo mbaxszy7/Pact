@@ -18,6 +18,7 @@ import {
   type AgentRun,
   type ConversationMessage,
   type RoleDelegationSummary,
+  type RuntimeAgentId,
   type WorkspaceChangeSet,
 } from '@pact/contracts'
 
@@ -46,6 +47,9 @@ export interface SpecialistInteractionHandlers {
   readonly createMessageComment?: ((selection: MessageTextSelection) => void) | undefined
   readonly independentCheckRoleSlug?: string | undefined
   readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
+  readonly activeReadOnlyRoleAgentById?: ReadonlyMap<string, RuntimeAgentId> | undefined
+  readonly selectedResumeRunId?: string | undefined
+  readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }
 
 export interface SpecialistSelectionOptions {
@@ -81,16 +85,26 @@ export function useSpecialistInspectorRegistration({
   independentCheckRoleSlug,
   createMessageComment,
   onIndependentCheck,
+  activeReadOnlyRoleAgentById,
+  selectedResumeRunId,
+  onFollowUpSpecialistRun,
 }: {
   readonly onRegister?: ((handlers: SpecialistInteractionHandlers | undefined) => void) | undefined
   readonly canComment: boolean
   readonly independentCheckRoleSlug?: string | undefined
   readonly createMessageComment: (selection: MessageTextSelection) => void
   readonly onIndependentCheck: (selection: MessageTextSelection) => void
+  readonly activeReadOnlyRoleAgentById?: ReadonlyMap<string, RuntimeAgentId> | undefined
+  readonly selectedResumeRunId?: string | undefined
+  readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }): void {
-  const callbacksRef = useRef({ createMessageComment, onIndependentCheck })
+  const callbacksRef = useRef({
+    createMessageComment,
+    onIndependentCheck,
+    onFollowUpSpecialistRun,
+  })
   useLayoutEffect(() => {
-    callbacksRef.current = { createMessageComment, onIndependentCheck }
+    callbacksRef.current = { createMessageComment, onIndependentCheck, onFollowUpSpecialistRun }
   })
   const stableCreateComment = useCallback(
     (selection: MessageTextSelection) => callbacksRef.current.createMessageComment(selection),
@@ -100,20 +114,32 @@ export function useSpecialistInspectorRegistration({
     (selection: MessageTextSelection) => callbacksRef.current.onIndependentCheck(selection),
     [],
   )
+  const stableFollowUp = useCallback(
+    (run: AgentRun) => callbacksRef.current.onFollowUpSpecialistRun?.(run),
+    [],
+  )
+  const hasFollowUp = Boolean(onFollowUpSpecialistRun && activeReadOnlyRoleAgentById?.size)
   useEffect(() => {
     if (!onRegister) return undefined
     onRegister({
       createMessageComment: canComment ? stableCreateComment : undefined,
       independentCheckRoleSlug,
       onIndependentCheck: independentCheckRoleSlug ? stableIndependentCheck : undefined,
+      activeReadOnlyRoleAgentById: hasFollowUp ? activeReadOnlyRoleAgentById : undefined,
+      selectedResumeRunId,
+      onFollowUpSpecialistRun: hasFollowUp ? stableFollowUp : undefined,
     })
     return () => onRegister(undefined)
   }, [
     onRegister,
     canComment,
     independentCheckRoleSlug,
+    activeReadOnlyRoleAgentById,
+    selectedResumeRunId,
+    hasFollowUp,
     stableCreateComment,
     stableIndependentCheck,
+    stableFollowUp,
   ])
 }
 
@@ -137,6 +163,7 @@ export interface SpecialistDetailPanelProps {
   readonly onLoadMoreActivityBody?: ConversationHistoryControls['loadMoreActivityBody'] | undefined
   readonly onRetryActivities?: (() => void) | undefined
   readonly disabled?: boolean | undefined
+  readonly followUpDisabled?: boolean | undefined
   readonly renderWorkspaceChanges?:
     | ((changeSet: WorkspaceChangeSet) => React.JSX.Element)
     | undefined
@@ -147,6 +174,8 @@ export interface SpecialistDetailPanelProps {
   readonly independentCheckRoleSlug?: string | undefined
   readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
+  readonly selectedResumeRunId?: string | undefined
+  readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }
 
 const ACTIVE_RUN_STATUSES = new Set<AgentRun['status']>(['starting', 'running', 'recovering'])
@@ -162,6 +191,7 @@ export function SpecialistInspectorPane({
   navigation,
   onNavigationApplied,
   disabled,
+  followUpDisabled,
   renderWorkspaceChanges,
   onClose,
   onOpenProjectFile,
@@ -171,6 +201,9 @@ export function SpecialistInspectorPane({
   onIndependentCheck,
   onStopSpecialist,
   onSelectSpecialistRun,
+  activeReadOnlyRoleAgentById,
+  selectedResumeRunId,
+  onFollowUpSpecialistRun,
 }: {
   readonly canLoadActivities: boolean
   readonly run: AgentRun
@@ -182,6 +215,7 @@ export function SpecialistInspectorPane({
   readonly navigation?: ConversationMessageNavigation | undefined
   readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
   readonly disabled?: boolean | undefined
+  readonly followUpDisabled?: boolean | undefined
   readonly renderWorkspaceChanges?:
     | ((changeSet: WorkspaceChangeSet) => React.JSX.Element)
     | undefined
@@ -193,6 +227,9 @@ export function SpecialistInspectorPane({
   readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
   readonly onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  readonly activeReadOnlyRoleAgentById?: ReadonlyMap<string, RuntimeAgentId> | undefined
+  readonly selectedResumeRunId?: string | undefined
+  readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }): React.JSX.Element {
   const acquireActivities = useEffectEvent((targetRunId: string, targetSegment: number) => {
     void conversationHistory.loadActivities(targetRunId, targetSegment, false)
@@ -227,6 +264,18 @@ export function SpecialistInspectorPane({
     )
       ? priorRunId
       : undefined
+  const delegationAllowsResume =
+    !run.delegationId ||
+    !delegation ||
+    (delegation.status === 'completed' && delegation.specialistRunId === run.id)
+  const followUpEligible = Boolean(
+    run.resumable &&
+    delegationAllowsResume &&
+    run.roleId &&
+    run.roleId !== LEAD_ROLE_ID &&
+    activeReadOnlyRoleAgentById?.get(run.roleId) === run.agentId &&
+    onFollowUpSpecialistRun,
+  )
   return (
     <SpecialistDetailPanel
       run={run}
@@ -239,6 +288,8 @@ export function SpecialistInspectorPane({
       delegation={delegation}
       previousReviewRunId={previousReviewRunId}
       onSelectSpecialistRun={onSelectSpecialistRun}
+      selectedResumeRunId={selectedResumeRunId}
+      onFollowUpSpecialistRun={followUpEligible ? onFollowUpSpecialistRun : undefined}
       activities={(conversation?.activities ?? []).filter(
         (activity) =>
           activity.runId === run.id && (activity.segmentOrdinal ?? 0) === segmentOrdinal,
@@ -255,6 +306,7 @@ export function SpecialistInspectorPane({
       onLoadMoreActivityBody={conversationHistory.loadMoreActivityBody}
       onRetryActivities={() => void conversationHistory.loadActivities(run.id, segmentOrdinal)}
       disabled={disabled}
+      followUpDisabled={followUpDisabled}
       renderWorkspaceChanges={renderWorkspaceChanges}
       onClose={onClose}
       onOpenProjectFile={onOpenProjectFile}
@@ -291,6 +343,7 @@ export function SpecialistDetailPanel({
   onLoadMoreActivityBody,
   onRetryActivities,
   disabled = false,
+  followUpDisabled = false,
   renderWorkspaceChanges,
   onClose,
   onOpenProjectFile,
@@ -299,6 +352,8 @@ export function SpecialistDetailPanel({
   independentCheckRoleSlug,
   onIndependentCheck,
   onStopSpecialist,
+  selectedResumeRunId,
+  onFollowUpSpecialistRun,
 }: SpecialistDetailPanelProps): React.JSX.Element {
   const { t } = useI18n()
   const [stopping, setStopping] = useState(false)
@@ -361,9 +416,25 @@ export function SpecialistDetailPanel({
     : delegation?.targetRoleSlug
       ? `@${delegation.targetRoleSlug}`
       : (run.roleDisplayName ?? agentName(run.agentId))
-  const isResumedReview = Boolean(run.resumeFromDelegationId ?? delegation?.resumeFromDelegationId)
+  const isResumedReview = Boolean(
+    run.resumeFromDelegationId ?? delegation?.resumeFromDelegationId ?? run.resumeFromRunId,
+  )
   const isWriteRole = (run.roleCapability ?? delegation?.capability) === 'write'
   const showNoPriorChatBadge = !isResumedReview && !isWriteRole && run.contextMode === 'clean_brief'
+  const delegationAllowsResume =
+    !run.delegationId ||
+    !delegation ||
+    (delegation.status === 'completed' && delegation.specialistRunId === run.id)
+  const showFollowUpAction = Boolean(
+    !active &&
+    !canStopSpecialistIndividually(run) &&
+    run.resumable &&
+    delegationAllowsResume &&
+    !isWriteRole &&
+    run.roleId !== LEAD_ROLE_ID &&
+    onFollowUpSpecialistRun,
+  )
+  const isFollowUpSelected = showFollowUpAction && selectedResumeRunId === run.id
   const rawContent = message?.content?.trim() ?? ''
   const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
 
@@ -660,6 +731,28 @@ export function SpecialistDetailPanel({
           >
             <Square aria-hidden="true" className="size-3 fill-current" />
             <span>{t('conversation.specialist_pane.stop_only', { slug })}</span>
+          </button>
+        </footer>
+      ) : showFollowUpAction && onFollowUpSpecialistRun ? (
+        <footer className="shrink-0 border-t border-border px-4 py-2.5">
+          <button
+            type="button"
+            data-pact-specialist-follow-up={run.id}
+            data-pact-specialist-follow-up-selected={isFollowUpSelected ? 'true' : 'false'}
+            disabled={disabled || followUpDisabled}
+            onClick={() => onFollowUpSpecialistRun(run)}
+            className={`pact-pressable inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-control border px-3 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
+              isFollowUpSelected
+                ? 'border-focus/45 bg-accent-soft text-focus'
+                : 'border-border-strong bg-surface-raised text-primary hover:border-focus/45 hover:bg-accent-soft/70 hover:text-focus'
+            }`}
+          >
+            <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.85} />
+            <span>
+              {isFollowUpSelected
+                ? t('conversation.specialist_pane.follow_up_selected', { slug })
+                : t('conversation.specialist_pane.follow_up', { slug })}
+            </span>
           </button>
         </footer>
       ) : null}

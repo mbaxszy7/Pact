@@ -803,6 +803,8 @@ export interface ConversationFlow {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
       readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+      readonly resumeFromRunId?: string | undefined
+      readonly resendFreshFromRunId?: string | undefined
     },
   ): Promise<boolean>
   saveCommentDraft(input: CommentDraftInputWithoutRevision): Promise<CommentDraftSaveOutcome>
@@ -903,6 +905,9 @@ export interface PendingSubmission {
   standalone?: boolean | undefined
   leadHandoffRunId?: string | undefined
   contextMode?: import('@pact/contracts').ContextMode | undefined
+  resumeFromRunId?: string | undefined
+  resendFreshFromRunId?: string | undefined
+  resendFreshRoleId?: string | undefined
   askOnly?: ConversationSendInput['askOnly']
   replyToDecision?: ConversationSendInput['replyToDecision'] | undefined
   replaceTask?: ConversationSendInput['replaceTask'] | undefined

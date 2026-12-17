@@ -8,6 +8,7 @@ import {
   CornerUpLeft,
   LoaderCircle,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Split,
   Square,
@@ -37,6 +38,8 @@ import {
   isConversationBackgroundReport,
   isLeadProgressEligible,
   LEAD_ROLE_ID,
+  resolveActiveRoles,
+  resolveRoleById,
   stripSpecialistOutcomeTag,
 } from '@pact/contracts'
 
@@ -146,6 +149,8 @@ export interface EditorialMessageItemProps {
   liveStepByRunId?: ReadonlyMap<string, string> | undefined
   onSelectSpecialistRun?: ((runId: string) => void) | undefined
   onStopSpecialistRun?: ((runId: string) => Promise<boolean> | void) | undefined
+  resendFreshDisabled?: boolean | undefined
+  onResendFreshThread?: ((failedRun: AgentRun) => Promise<void> | void) | undefined
   onSkipQueuedDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   onFocusPendingForRun?: ((runId: string) => void) | undefined
   onRetryResumeDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
@@ -211,6 +216,64 @@ function resolveDirectRoleCrestLabel(
   if (localized) return localized
   if (input.roleSlug) return `@${input.roleSlug}`
   return t('conversation.role.specialist')
+}
+
+function resolvePriorDirectResumeAction(params: {
+  readonly run: AgentRun | undefined
+  readonly runsById: ReadonlyMap<string, AgentRun>
+  readonly snapshot: ConversationViewProjection | undefined
+  readonly onSelectSpecialistRun?: ((runId: string) => void) | undefined
+  readonly onViewSavedResponse: (messageId: string) => void
+}): (() => void) | undefined {
+  const { run, runsById, snapshot, onSelectSpecialistRun, onViewSavedResponse } = params
+  if (!run?.resumeFromRunId || run.delegationId) return undefined
+  const priorRun = runsById.get(run.resumeFromRunId)
+  if (!priorRun) return undefined
+  if (priorRun.delegationId || priorRun.fanoutBatchId) {
+    return onSelectSpecialistRun ? () => onSelectSpecialistRun(priorRun.id) : undefined
+  }
+  const priorMessage =
+    snapshot?.messages.find(
+      (candidate) => candidate.role === 'assistant' && candidate.runId === priorRun.id,
+    ) ??
+    snapshot?.messages.find(
+      (candidate) => candidate.role === 'user' && candidate.runId === priorRun.id,
+    )
+  return priorMessage ? () => onViewSavedResponse(priorMessage.id) : undefined
+}
+
+function ResumedReviewBadge({
+  onNavigate,
+  t,
+}: {
+  readonly onNavigate?: (() => void) | undefined
+  readonly t: I18nRuntime['t']
+}): React.JSX.Element {
+  if (onNavigate) {
+    return (
+      <button
+        type="button"
+        data-pact-resumed-review-badge="interactive"
+        title={t('conversation.context_mode.view_previous_review')}
+        aria-label={`${t('conversation.context_mode.resumed_review')} — ${t('conversation.context_mode.view_previous_review')}`}
+        onClick={onNavigate}
+        className="pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-pill border border-focus/35 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus transition-colors hover:border-focus/55 focus-visible:outline-2 focus-visible:outline-focus"
+      >
+        <RotateCcw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+        <span>{t('conversation.context_mode.resumed_review')}</span>
+        <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+      </button>
+    )
+  }
+  return (
+    <span
+      data-pact-resumed-review-badge="static"
+      className="inline-flex items-center gap-1 rounded-pill border border-focus/35 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+    >
+      <RotateCcw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+      <span>{t('conversation.context_mode.resumed_review')}</span>
+    </span>
+  )
 }
 
 function formatDelegatedRoleCrestLabel(
@@ -346,6 +409,8 @@ export function EditorialMessageItem({
   liveStepByRunId,
   onSelectSpecialistRun,
   onStopSpecialistRun: enabledOnStopSpecialistRun,
+  resendFreshDisabled,
+  onResendFreshThread: enabledOnResendFreshThread,
   onSkipQueuedDelegation: enabledOnSkipQueuedDelegation,
   onFocusPendingForRun,
   onRetryResumeDelegation: enabledOnRetryResumeDelegation,
@@ -372,6 +437,7 @@ export function EditorialMessageItem({
   const independentCheckRoleSlug = archived ? undefined : enabledIndependentCheckRoleSlug
   const onIndependentCheck = archived ? undefined : enabledOnIndependentCheck
   const onStopSpecialistRun = archived ? undefined : enabledOnStopSpecialistRun
+  const onResendFreshThread = archived ? undefined : enabledOnResendFreshThread
   const onSkipQueuedDelegation = archived ? undefined : enabledOnSkipQueuedDelegation
   const onRetryResumeDelegation = archived ? undefined : enabledOnRetryResumeDelegation
   const onInspectLinkedWorktree = archived ? undefined : enabledOnInspectLinkedWorktree
@@ -653,7 +719,9 @@ export function EditorialMessageItem({
           capability: placeholderRun.roleCapability ?? matchingDelegation?.capability,
           active: runActive,
           resumed: Boolean(
-            placeholderRun.resumeFromDelegationId ?? matchingDelegation?.resumeFromDelegationId,
+            placeholderRun.resumeFromDelegationId ??
+            matchingDelegation?.resumeFromDelegationId ??
+            placeholderRun.resumeFromRunId,
           ),
         },
         t,
@@ -713,7 +781,18 @@ export function EditorialMessageItem({
               <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
                 <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
                 <RunConfiguration run={placeholderRun} />
-                {placeholderRun.contextMode === 'clean_brief' ? (
+                {placeholderRun.resumeFromRunId && !placeholderRun.delegationId ? (
+                  <ResumedReviewBadge
+                    onNavigate={resolvePriorDirectResumeAction({
+                      run: placeholderRun,
+                      runsById,
+                      snapshot,
+                      onSelectSpecialistRun,
+                      onViewSavedResponse,
+                    })}
+                    t={t}
+                  />
+                ) : placeholderRun.contextMode === 'clean_brief' ? (
                   <span
                     data-pact-clean-brief-badge="assistant"
                     className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
@@ -988,9 +1067,36 @@ export function EditorialMessageItem({
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
+  const isDirectResumedRun = Boolean(messageRun?.resumeFromRunId && !messageRun.delegationId)
   const isCleanBriefMessage =
-    message.contextMode === 'clean_brief' || messageRun?.contextMode === 'clean_brief'
+    !isDirectResumedRun &&
+    (message.contextMode === 'clean_brief' || messageRun?.contextMode === 'clean_brief')
   const showUserCleanBriefBadge = !isSideChat && isUser && isCleanBriefMessage
+  const showUserResumedReviewBadge = !isSideChat && isUser && isDirectResumedRun
+  const priorDirectResumeTarget = resolvePriorDirectResumeAction({
+    run: messageRun,
+    runsById,
+    snapshot,
+    onSelectSpecialistRun,
+    onViewSavedResponse,
+  })
+  const hasUnfinishedTask = Boolean(
+    snapshot?.collaborationTask && snapshot.collaborationTask.status !== 'complete',
+  )
+  const canResendFreshTargetRole = Boolean(
+    !hasUnfinishedTask &&
+    messageRun?.roleId &&
+    resolveRoleById(resolveActiveRoles(session.settings.roles), messageRun.roleId)?.capability ===
+      'read_only',
+  )
+  const showDirectResumeFailedBar = Boolean(
+    !isSideChat &&
+    isUser &&
+    isDirectResumedRun &&
+    messageRun &&
+    messageRun.status === 'failed' &&
+    messageRun.failureKind === 'context_resume_failed',
+  )
   const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
   const runSessionControlActions =
     !isUser && ownsRunActivity && activityRunId
@@ -1066,7 +1172,9 @@ export function EditorialMessageItem({
           message.roleCapability ?? messageRun?.roleCapability ?? matchingDelegation?.capability,
         active: runActive,
         resumed: Boolean(
-          messageRun?.resumeFromDelegationId ?? matchingDelegation?.resumeFromDelegationId,
+          messageRun?.resumeFromDelegationId ??
+          matchingDelegation?.resumeFromDelegationId ??
+          messageRun?.resumeFromRunId,
         ),
       },
       t,
@@ -1173,7 +1281,8 @@ export function EditorialMessageItem({
                 {crossSessionOrigin ||
                 replyRecipientBadge ||
                 showUserSideChatBadge ||
-                showUserCleanBriefBadge ? (
+                showUserCleanBriefBadge ||
+                showUserResumedReviewBadge ? (
                   <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
                     {crossSessionOrigin
                       ? (() => {
@@ -1229,6 +1338,9 @@ export function EditorialMessageItem({
                         {replyRecipientBadge.label}
                       </span>
                     ) : null}
+                    {showUserResumedReviewBadge ? (
+                      <ResumedReviewBadge onNavigate={priorDirectResumeTarget} t={t} />
+                    ) : null}
                     {showUserCleanBriefBadge ? (
                       <span
                         data-pact-clean-brief-badge="user"
@@ -1279,7 +1391,9 @@ export function EditorialMessageItem({
                 ) : messageRun ? (
                   <RunConfiguration run={messageRun} />
                 ) : null}
-                {!backgroundReport && isCleanBriefMessage ? (
+                {!backgroundReport && isDirectResumedRun ? (
+                  <ResumedReviewBadge onNavigate={priorDirectResumeTarget} t={t} />
+                ) : !backgroundReport && isCleanBriefMessage ? (
                   <span
                     data-pact-clean-brief-badge="assistant"
                     className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
@@ -1416,6 +1530,44 @@ export function EditorialMessageItem({
             />
           ) : pendingPeerAgentId ? (
             <MessageResponseIndicator agentId={pendingPeerAgentId} />
+          ) : null}
+
+          {showDirectResumeFailedBar && messageRun ? (
+            <div
+              role="alert"
+              data-pact-direct-resume-failed={messageRun.id}
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warning-foreground/25 bg-status-warning-muted/55 px-3 py-2 text-caption text-status-warning-foreground"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <TriangleAlert
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0"
+                  strokeWidth={1.85}
+                />
+                <span>{t('conversation.context_mode.resume_failed_title')}</span>
+              </span>
+              {onResendFreshThread ? (
+                <button
+                  type="button"
+                  data-pact-resend-fresh-thread={messageRun.id}
+                  disabled={
+                    (resendFreshDisabled ?? disabled) ||
+                    sending ||
+                    stopping ||
+                    recoveryLocked ||
+                    inputTakeover ||
+                    responseInProgress ||
+                    Boolean(activeRun) ||
+                    !canResendFreshTargetRole
+                  }
+                  onClick={() => void onResendFreshThread(messageRun)}
+                  className="pact-pressable inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-pill border border-border-strong bg-surface-raised px-2.5 text-[11.5px] font-medium text-primary transition-colors hover:border-focus/45 hover:text-focus focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                >
+                  <RefreshCw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                  <span>{t('conversation.context_mode.resend_fresh_thread')}</span>
+                </button>
+              ) : null}
+            </div>
           ) : null}
 
           {!suppressInlineActions ? (

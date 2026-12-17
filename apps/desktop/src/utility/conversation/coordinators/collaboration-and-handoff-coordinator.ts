@@ -1147,6 +1147,9 @@ export class CollaborationAndHandoffCoordinator {
             ? { type: 'all' }
             : { type: 'agent', agentId: targetActor },
         ...(input.metadata.contextMode ? { contextMode: input.metadata.contextMode } : {}),
+        ...(input.metadata.resumeFromRunId
+          ? { resumeFromRunId: input.metadata.resumeFromRunId }
+          : {}),
         ...(input.metadata.skills.length ? { skills: input.metadata.skills } : {}),
         expectedCommentsRevision: currentDrafts.commentsRevision,
         commentIds: [],

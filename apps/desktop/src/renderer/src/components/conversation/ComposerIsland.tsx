@@ -66,6 +66,7 @@ import {
   ComposerCleanBriefStrip,
   ComposerQuoteChipBar,
   type ComposerQuoteChip,
+  type ComposerReadOnlyThreadControl,
 } from './ComposerCleanBriefStrip'
 import { ComposerEditor } from './ComposerEditor'
 import { ComposerRoleStrip } from './ComposerRoleStrip'
@@ -505,6 +506,7 @@ export interface ComposerIslandProps {
   onForkFromUsage?: (() => void) | undefined
   loopBreaker?: LoopBreakerState | undefined
   onRespondLoopBreaker?: ((input: LoopBreakerActionInput) => Promise<boolean>) | undefined
+  readOnlyThreadControl?: ComposerReadOnlyThreadControl | undefined
   cleanBriefTargetRoleSlug?: string | undefined
   parallelReadOnlyRoleSlugs?: readonly string[] | undefined
   cleanBriefEnabled?: boolean | undefined
@@ -709,14 +711,30 @@ function InteractiveComposerIsland({
   onForkFromUsage,
   loopBreaker,
   onRespondLoopBreaker,
-  cleanBriefTargetRoleSlug,
-  parallelReadOnlyRoleSlugs,
-  cleanBriefEnabled = false,
-  onToggleCleanBrief,
-  quoteChip,
-  onRemoveQuoteChip,
+  readOnlyThreadControl,
+  cleanBriefTargetRoleSlug: propCleanBriefTargetRoleSlug,
+  parallelReadOnlyRoleSlugs: propParallelReadOnlyRoleSlugs,
+  cleanBriefEnabled: propCleanBriefEnabled = false,
+  onToggleCleanBrief: propOnToggleCleanBrief,
+  quoteChip: propQuoteChip,
+  onRemoveQuoteChip: propOnRemoveQuoteChip,
   remoteConnectionNotice,
 }: ComposerIslandProps): React.JSX.Element {
+  const cleanBriefTargetRoleSlug =
+    readOnlyThreadControl?.targetRoleSlug ?? propCleanBriefTargetRoleSlug
+  const parallelReadOnlyRoleSlugs =
+    readOnlyThreadControl?.parallelRoleSlugs ?? propParallelReadOnlyRoleSlugs
+  const showCleanBriefToggle = readOnlyThreadControl
+    ? readOnlyThreadControl.showCleanBriefToggle
+    : Boolean(propCleanBriefTargetRoleSlug && propOnToggleCleanBrief)
+  const cleanBriefEnabled = readOnlyThreadControl?.cleanBriefEnabled ?? propCleanBriefEnabled
+  const onToggleCleanBrief = readOnlyThreadControl?.onToggleCleanBrief ?? propOnToggleCleanBrief
+  const quoteChip = readOnlyThreadControl?.quoteChip ?? propQuoteChip
+  const onRemoveQuoteChip = readOnlyThreadControl?.onRemoveQuoteChip ?? propOnRemoveQuoteChip
+  const resumableThreads = readOnlyThreadControl?.resumableThreads
+  const selectedResumeRunId = readOnlyThreadControl?.selectedResumeRunId
+  const selectedResumeThread = readOnlyThreadControl?.selectedResumeThread
+  const onSelectResumeRunId = readOnlyThreadControl?.onSelectResumeRunId
   const { t } = useI18n()
   const [imageDropActive, setImageDropActive] = useState(false)
   const [switchingWorkspace, setSwitchingWorkspace] = useState(false)
@@ -1264,15 +1282,22 @@ function InteractiveComposerIsland({
               ) : null}
 
               {!planPanelExpanded &&
-              ((cleanBriefTargetRoleSlug && onToggleCleanBrief) ||
-                (parallelReadOnlyRoleSlugs && parallelReadOnlyRoleSlugs.length >= 2)) ? (
+              (showCleanBriefToggle ||
+                (parallelReadOnlyRoleSlugs && parallelReadOnlyRoleSlugs.length >= 2) ||
+                (cleanBriefTargetRoleSlug &&
+                  ((resumableThreads && resumableThreads.length > 0) || selectedResumeThread) &&
+                  onSelectResumeRunId)) ? (
                 <ComposerCleanBriefStrip
                   roleSlug={cleanBriefTargetRoleSlug}
                   parallelRoleSlugs={parallelReadOnlyRoleSlugs}
-                  showCleanBriefToggle={Boolean(cleanBriefTargetRoleSlug && onToggleCleanBrief)}
+                  showCleanBriefToggle={showCleanBriefToggle}
                   enabled={cleanBriefEnabled}
                   disabled={composerDisabled || sending || inputTakeover}
                   onToggle={onToggleCleanBrief ?? (() => undefined)}
+                  resumableThreads={resumableThreads}
+                  selectedResumeRunId={selectedResumeRunId}
+                  selectedResumeThread={selectedResumeThread}
+                  onSelectResumeRunId={onSelectResumeRunId}
                 />
               ) : null}
 

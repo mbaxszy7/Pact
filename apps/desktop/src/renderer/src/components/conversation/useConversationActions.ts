@@ -15,13 +15,19 @@ import type {
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
-import { parseComposerCommandPrefix, userInformationDeclarationSchema } from '@pact/contracts'
+import {
+  parseComposerCommandPrefix,
+  resolveActiveRoles,
+  resolveRoleById,
+  userInformationDeclarationSchema,
+} from '@pact/contracts'
 
+import type { SessionCatalogCache } from '../workspace/session-catalog-cache'
 import type { ComposerResidencyStore } from './composer-residency-store'
 import type { ConversationProjectionController } from './conversation-projection-controller'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { RpcError, unwrapRpcResult } from '../../query-client'
+import { RpcError, sessionWorkspaceQueryKeys, unwrapRpcResult } from '../../query-client'
 import { assertComposerEditLengths, composerEncodedTextBytes } from './composer-capacity'
 import { composerRouteIntent } from './composer-document'
 import {
@@ -161,11 +167,16 @@ export function useConversationActions(host: ConversationActionsHost) {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
       readonly contextMode?: ConversationSendInput['contextMode']
+      readonly resumeFromRunId?: string | undefined
+      readonly resendFreshFromRunId?: string | undefined
     },
   ): Promise<boolean> => {
     const standalone = Boolean(options?.standalone)
     const leadHandoffRunId = options?.leadHandoffRunId
     const requestedContextMode = decision || standalone ? undefined : options?.contextMode
+    const requestedResumeFromRunId = decision || standalone ? undefined : options?.resumeFromRunId
+    const requestedResendFreshFromRunId =
+      !decision && standalone ? options?.resendFreshFromRunId : undefined
     if (!sessionId || sending || composerStore.getReturnOperation()?.sessionId === sessionId)
       return false
     const original = composerSnapshot.trim()
@@ -224,7 +235,8 @@ export function useConversationActions(host: ConversationActionsHost) {
         : (composerStore.getDraftsBySession()[sessionId]?.terminalAttachments ?? []).map(
             toWireTerminalAttachmentDraft,
           )
-    const currentRevision = projection.getWindow()?.view.commentsRevision
+    const view = projection.getWindow()?.view
+    const currentRevision = view?.commentsRevision
     if (currentRevision === undefined) return false
     if (!decision && !standalone && draftsReadyRevision !== currentRevision) {
       composerStore.updateSessionOperations(sessionId, (current) => ({
@@ -233,7 +245,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       }))
       return false
     }
-    const pending = composerStore.getPendingSubmission(sessionId)
+    let pending = composerStore.getPendingSubmission(sessionId)
     const samePendingTerminalAttachments = (() => {
       if (!pending) return true
       const pendingDrafts = pending.sourceDocument.terminalAttachments ?? []
@@ -257,8 +269,14 @@ export function useConversationActions(host: ConversationActionsHost) {
         JSON.stringify(pending.terminalAttachments ?? []) === JSON.stringify(terminalAttachments)
       )
     })()
+    const samePendingResend = Boolean(
+      pending?.standalone &&
+      pending.resendFreshFromRunId &&
+      pending.resendFreshFromRunId === requestedResendFreshFromRunId,
+    )
     if (
       pending &&
+      !samePendingResend &&
       (JSON.stringify(pending.imageIds) !== JSON.stringify(imageIds) ||
         !samePendingTerminalAttachments ||
         pending.content !== content ||
@@ -270,16 +288,87 @@ export function useConversationActions(host: ConversationActionsHost) {
         Boolean(pending.standalone) !== standalone ||
         pending.leadHandoffRunId !== leadHandoffRunId ||
         pending.contextMode !== requestedContextMode ||
+        pending.resumeFromRunId !== requestedResumeFromRunId ||
+        pending.resendFreshFromRunId !== requestedResendFreshFromRunId ||
         JSON.stringify(pending.replaceTask) !== JSON.stringify(replaceTask))
     ) {
-      pending.acknowledgementError = t('conversation.actions.confirm_previous')
-      composerStore.updateSessionOperations(sessionId, (current) => ({
-        ...current,
-        error: t('conversation.actions.confirm_previous'),
-      }))
-      return false
+      // If a pending standalone resend targets a read-only role that has since been retired or
+      // changed out of read_only, authoritatively reconcile its receipt before blocking new sends:
+      // Utility returns the committed Run if it succeeded before ACK loss, or deterministic CONFLICT
+      // without creating a new Run if it never committed.
+      const pendingResendRoleId =
+        pending.standalone && pending.resendFreshFromRunId
+          ? (pending.resendFreshRoleId ??
+            view?.runs.find((candidate) => candidate.id === pending!.resendFreshFromRunId)?.roleId)
+          : undefined
+      const catalogSession = host.queryClient
+        .getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+        ?.sessions.find((candidate) => candidate.id === sessionId)
+      const rolesConfig = catalogSession?.settings.roles
+      const pendingResendRoleActive = Boolean(
+        pendingResendRoleId &&
+        rolesConfig &&
+        resolveRoleById(resolveActiveRoles(rolesConfig), pendingResendRoleId)?.capability ===
+          'read_only',
+      )
+      if (
+        pending.standalone &&
+        pending.resendFreshFromRunId &&
+        pendingResendRoleId &&
+        rolesConfig &&
+        !pendingResendRoleActive
+      ) {
+        const reconciled = await window.pact
+          .sendConversationMessage({
+            sessionId,
+            clientMessageId: pending.clientMessageId,
+            content: '',
+            expectedCommentsRevision: pending.expectedCommentsRevision,
+            routeIntent: pending.routeIntent,
+            composerRevision: pending.composerRevision,
+            commentIds: [],
+            freezeDrafts: false,
+            batchId: pending.clientMessageId,
+            ...(pending.route ? { route: pending.route } : {}),
+            resendFreshFromRunId: pending.resendFreshFromRunId,
+          })
+          .catch(() => undefined)
+        const latestPending = composerStore.getPendingSubmission(sessionId)
+        if (latestPending?.clientMessageId === pending.clientMessageId) {
+          if (reconciled?.ok) {
+            if (reconciled.value.sessionId === sessionId) {
+              composerStore.settleSubmission(sessionId, pending.clientMessageId)
+            }
+            projection.cachePatch(reconciled.value)
+            return false
+          }
+          if (
+            reconciled &&
+            !reconciled.ok &&
+            reconciled.error.code !== 'TIMEOUT' &&
+            reconciled.error.code !== 'UNCERTAIN'
+          ) {
+            composerStore.deletePendingSubmission(sessionId)
+            pending = undefined
+          }
+        } else {
+          pending = latestPending
+        }
+      }
+      if (pending) {
+        pending.acknowledgementError = t('conversation.actions.confirm_previous')
+        composerStore.updateSessionOperations(sessionId, (current) => ({
+          ...current,
+          error: t('conversation.actions.confirm_previous'),
+        }))
+        return false
+      }
     }
     const preserved = pending
+    const resendFreshRoleId = requestedResendFreshFromRunId
+      ? (preserved?.resendFreshRoleId ??
+        view?.runs.find((candidate) => candidate.id === requestedResendFreshFromRunId)?.roleId)
+      : undefined
     const expectedCommentsRevision = preserved?.expectedCommentsRevision ?? currentRevision
     const submissionCommentIds = preserved?.commentIds ?? (decision ? [] : commentIds)
     const submissionRoute = preserved ? preserved.route : selectedRoute
@@ -317,6 +406,11 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(standalone ? { standalone: true } : {}),
       ...(leadHandoffRunId ? { leadHandoffRunId } : {}),
       ...(requestedContextMode ? { contextMode: requestedContextMode } : {}),
+      ...(requestedResumeFromRunId ? { resumeFromRunId: requestedResumeFromRunId } : {}),
+      ...(requestedResendFreshFromRunId
+        ? { resendFreshFromRunId: requestedResendFreshFromRunId }
+        : {}),
+      ...(resendFreshRoleId ? { resendFreshRoleId } : {}),
       userInformation: decision
         ? undefined
         : (preserved?.userInformation ?? sourceDocument.userInformation),
@@ -381,6 +475,8 @@ export function useConversationActions(host: ConversationActionsHost) {
       batchId: clientMessageId,
       ...(submissionRoute ? { route: submissionRoute } : {}),
       ...(frozen.contextMode ? { contextMode: frozen.contextMode } : {}),
+      ...(frozen.resumeFromRunId ? { resumeFromRunId: frozen.resumeFromRunId } : {}),
+      ...(frozen.resendFreshFromRunId ? { resendFreshFromRunId: frozen.resendFreshFromRunId } : {}),
       ...(frozen.skills?.length ? { skills: frozen.skills } : {}),
       ...(frozen.imageIds.length ? { imageIds: frozen.imageIds } : {}),
       ...(frozen.terminalAttachments?.length
@@ -469,11 +565,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       )
         onInfoNotice(t('conversation.actions.message_queued'))
       if (result.value.sessionId === sessionId) {
-        if (standalone) {
-          composerStore.deletePendingSubmission(sessionId)
-        } else {
-          composerStore.settleSubmission(sessionId, clientMessageId)
-        }
+        composerStore.settleSubmission(sessionId, clientMessageId)
       }
       projection.cachePatch(result.value)
       return true

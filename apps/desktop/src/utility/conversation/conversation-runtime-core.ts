@@ -155,6 +155,7 @@ import { CodexAgentAdapter } from './codex-agent-adapter'
 import { boundConversationPatchToBudget } from './conversation-patch-budget'
 import {
   AGY_PREPARATION_TIMEOUT_MS,
+  canRebindIsolatedAdapterSlot,
   CAPACITY_NOTICE,
   computeAdapterEvictionPriority,
   countOtherAdapterReservations,
@@ -1064,10 +1065,11 @@ export class ConversationRuntimeCore {
       const liveReservationEntry = reservation
         ? this.adapterSlotReservations.get(reservation.token)
         : undefined
-      const canRebindFanout = Boolean(
-        liveReservationEntry?.allowFanoutRebind &&
-        liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:fanout-`) &&
-        key.startsWith(`${sessionId}:${agentId}:fanout:`),
+      const canRebindFanout = canRebindIsolatedAdapterSlot(
+        liveReservationEntry,
+        sessionId,
+        agentId,
+        key,
       )
       const reservationMatchesKey = Boolean(
         liveReservationEntry && (liveReservationEntry.key === key || canRebindFanout),

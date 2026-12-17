@@ -1525,6 +1525,11 @@ export function commitFork(
             row.reexecutedFromRunId && runSet.has(row.reexecutedFromRunId)
               ? forkId(sessionId, 'run', row.reexecutedFromRunId)
               : null,
+          resumeFromRunId:
+            row.resumeFromRunId && runSet.has(row.resumeFromRunId)
+              ? forkId(sessionId, 'run', row.resumeFromRunId)
+              : null,
+          nativeThreadPersisted: false,
           handoffSourceIds: remapHandoffRefs(row.handoffSourceIds, remapMetadata, (id) =>
             identity('message', id),
           ),

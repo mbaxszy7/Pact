@@ -65,6 +65,7 @@ import type {
   InputBatchReference,
   PatchInput,
   SealedBodyFact,
+  SubmittedRunReceiptInput,
 } from './types.js'
 
 export interface ConversationRepositoryHost {
@@ -120,6 +121,7 @@ export interface ConversationRepositoryHost {
       draftsChanged?: boolean
       fanoutBatchId?: string | undefined
       resyncMessages?: boolean
+      extraRunIds?: readonly string[] | undefined
     },
   ): ConversationPatch
   sessionHasNativeWork(sessionId: string): boolean
@@ -385,29 +387,7 @@ export interface ConversationRepositoryHost {
     previousRevision?: number,
   ): ConversationActivityChange
   createPatch(sessionId: string, input?: PatchInput): ConversationPatch
-  submittedRunReceipt(
-    input: Pick<
-      BeginRunInput,
-      | 'sessionId'
-      | 'clientMessageId'
-      | 'content'
-      | 'commentIds'
-      | 'expectedCommentsRevision'
-      | 'skills'
-      | 'route'
-      | 'imageIds'
-      | 'batchId'
-      | 'freezeDrafts'
-      | 'preserveDraftComments'
-      | 'receivedInputId'
-      | 'replyToDecision'
-      | 'replaceTask'
-      | 'userInformation'
-    > & {
-      terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-      terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-    },
-  ): BeginRunResult | undefined
+  submittedRunReceipt(input: SubmittedRunReceiptInput): BeginRunResult | undefined
   actionReceiptBasis(
     task: CollaborationTask,
     next: CollaborationTask,
@@ -565,6 +545,7 @@ export interface ConversationRepositoryHost {
       typeof agentRuns.$inferSelect,
       | 'handoffSourceIds'
       | 'nativeInputIdsJson'
+      | 'nativeThreadPersisted'
       | 'answerFormat'
       | 'automaticRecoveryRevoked'
       | 'peerProposalId'
@@ -580,6 +561,7 @@ export interface ConversationRepositoryHost {
       steerSummaryJson?: string | null
       resumeFromDelegationId?: string | null
       resumeFromRunId?: string | null
+      resumable?: number | boolean | null
     },
   ): AgentRun
   rebuildOperations(sessionId: string): PendingNativeRebuild[]

@@ -19,6 +19,7 @@ import {
   originSideChatSchema,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
+  resolveRoleExecutionPolicy,
   stripRetiredCollaborationFields,
   terminalAttachmentSnapshotsSchema,
   type AnchoredComment,
@@ -76,7 +77,10 @@ import {
   finishCollaboration,
 } from './collaboration-stage-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
-import { recoverInterruptedReadOnlyGitAudits } from './role-delegation-queries.js'
+import {
+  recoverInterruptedReadOnlyGitAudits,
+  resolveDelegationResumeTargetTx,
+} from './role-delegation-queries.js'
 import { recoverUnstartedDelegationResumeLeadRuns } from './role-delegation-resume-queries.js'
 import { activeRunStatuses, BODY_INTERNAL_READ_BYTES, RunOperationConflictError } from './types.js'
 
@@ -736,6 +740,53 @@ export function receiveCollaborationInput(
               : undefined
           })()
         : undefined
+    if (input.resumeFromRunId) {
+      if (
+        workflowCommand ||
+        inTaskReview ||
+        originSideChat ||
+        originCrossSession ||
+        input.replyToDecision ||
+        input.replaceTask ||
+        input.askOnly ||
+        frozenParallelTargets ||
+        frozenQueueRoute?.type === 'all' ||
+        session.parentSessionId !== null ||
+        !frozenTargetRoleId ||
+        frozenTargetRoleId === LEAD_ROLE_ID ||
+        frozenTargetRoleCapability !== 'read_only'
+      ) {
+        throw new RunOperationConflictError(
+          'Resuming a read-only review thread is only supported for direct single-role follow-ups.',
+        )
+      }
+      const resumePolicy = resolveRoleExecutionPolicy({
+        roleId: frozenTargetRoleId,
+        capability: frozenTargetRoleCapability,
+        turnWriteAccess: 'read_only',
+        delegated: false,
+        isSideChat: session.parentSessionId !== null,
+        requestedContextMode: input.contextMode,
+        resumeFromRunId: input.resumeFromRunId,
+      })
+      if (!resumePolicy.ok) {
+        throw new RunOperationConflictError(resumePolicy.message)
+      }
+      const resolvedResume = resolveDelegationResumeTargetTx(repo.database, {
+        sessionId: input.sessionId,
+        resumeFromRunId: input.resumeFromRunId,
+        targetRole: {
+          id: frozenTargetRoleId,
+          slug: frozenTargetRoleSlug ?? frozenTargetRoleId,
+          agentId: actor,
+          capability: frozenTargetRoleCapability,
+        },
+        checkActiveCollision: true,
+      })
+      if (!resolvedResume.ok) {
+        throw new RunOperationConflictError(resolvedResume.message)
+      }
+    }
     const metadata = JSON.stringify(
       collaborationReceivedMetadataSchema.parse({
         workflowCommand,
@@ -754,6 +805,7 @@ export function receiveCollaborationInput(
         ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
         ...(frozenParallelTargets ? { parallelTargets: frozenParallelTargets } : {}),
         ...(input.contextMode ? { contextMode: input.contextMode } : {}),
+        ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
         ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
         replyToDecision: input.replyToDecision,
         replaceTask: input.replaceTask,

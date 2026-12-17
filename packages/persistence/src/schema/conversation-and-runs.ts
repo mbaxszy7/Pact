@@ -127,6 +127,10 @@ export const agentRuns = sqliteTable(
       .default('write'),
     contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     delegationId: text('delegation_id'),
+    resumeFromRunId: text('resume_from_run_id'),
+    nativeThreadPersisted: integer('native_thread_persisted', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     fanoutBatchId: text('fanout_batch_id'),
     status: text('status', {
       enum: ['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted'],
@@ -248,6 +252,9 @@ export const agentRuns = sqliteTable(
       table.agentId,
       table.bindingGeneration,
     ),
+    index('agent_runs_session_agent_native_session_idx')
+      .on(table.sessionId, table.agentId, table.nativeSessionId)
+      .where(sql`${table.nativeSessionId} IS NOT NULL`),
     index('agent_runs_native_latest_idx').on(table.sessionId, table.agentId, table.createdAt),
     index('agent_runs_native_generation_latest_idx').on(
       table.sessionId,
@@ -739,6 +746,7 @@ export const roleDelegations = sqliteTable(
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }).notNull(),
     contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
     resumeFromDelegationId: text('resume_from_delegation_id'),
+    resumeFromRunId: text('resume_from_run_id'),
     goal: text('goal').notNull(),
     doneCriteria: text('done_criteria').notNull(),
     brief: text('brief'),

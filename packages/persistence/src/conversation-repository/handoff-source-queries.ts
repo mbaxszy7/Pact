@@ -66,6 +66,7 @@ import {
 import { handoffRange, readEphemeralColdTailSources } from './context-engine-queries.js'
 import {
   excludeDeliveredReports,
+  findResumableDirectReadOnlyRunsForMessages,
   readSourceRows,
   canReadPreviousReport,
 } from './delegation-report-queries.js'
@@ -408,11 +409,19 @@ export async function* readHandoffSources(
       resumeParentRunId,
     )
     if (!rows.length) return
-    for (const row of rows.slice(0, HANDOFF_PAGE_ITEMS)) {
+    const pageRows = rows.slice(0, HANDOFF_PAGE_ITEMS)
+    const resumableHints =
+      targetRoleId === LEAD_ROLE_ID
+        ? findResumableDirectReadOnlyRunsForMessages(
+            repo.database,
+            pageRows.filter((r) => r.role === 'assistant').map((r) => r.id),
+          )
+        : undefined
+    for (const row of pageRows) {
       if (!workflowSourceHandoff(repo, row))
         admitHandoffRows(repo, [row], HANDOFF_SAFETY_BYTES - totalBytes)
       // oxlint-disable-next-line no-await-in-loop -- Each complete source is assembled from bounded SQLite byte parts.
-      const message = await readHandoffSource(repo, row, signal, deadline)
+      const message = await readHandoffSource(repo, row, signal, deadline, true, resumableHints)
       totalBytes += Buffer.byteLength(JSON.stringify(message), 'utf8')
       if (totalBytes > HANDOFF_SAFETY_BYTES)
         throw new HandoffTooLargeError('The Agent context exceeds its working budget.')
@@ -431,6 +440,7 @@ async function readHandoffSource(
   signal: AbortSignal,
   deadline: number,
   withReports: boolean | 'native_workflow_v1' = true,
+  resumableHints?: ReadonlyMap<string, { readonly roleSlug: string; readonly runId: string }>,
 ): Promise<HandoffBundle> {
   const quoted = withReports !== false ? workflowSourceHandoff(repo, row) : undefined
   if (quoted) return quoted
@@ -439,7 +449,7 @@ async function readHandoffSource(
   if (row.contentBytes <= 128 * 1024) {
     if (signal.aborted || Date.now() >= deadline)
       throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
-    return hydrateHandoffRows(repo, [row], undefined, Boolean(withReports))[0]!
+    return hydrateHandoffRows(repo, [row], undefined, Boolean(withReports), resumableHints)[0]!
   }
   const parts: string[] = []
   const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -482,7 +492,13 @@ async function readHandoffSource(
     Date.now() >= deadline
   )
     throw new HandoffSourceUnavailableError('A required Message could not be read completely.')
-  return hydrateHandoffRows(repo, [row], new Map([[row.id, body]]), Boolean(withReports))[0]!
+  return hydrateHandoffRows(
+    repo,
+    [row],
+    new Map([[row.id, body]]),
+    Boolean(withReports),
+    resumableHints,
+  )[0]!
 }
 
 export async function readCollaborationSource(
@@ -2077,6 +2093,7 @@ function hydrateHandoffRows(
   rows: HandoffRow[],
   completeBodies?: ReadonlyMap<string, string>,
   withReports = true,
+  resumableHints?: ReadonlyMap<string, { readonly roleSlug: string; readonly runId: string }>,
 ): HandoffBundle[] {
   if (rows.length === 0) return []
   const bodies = repo.database
@@ -2088,6 +2105,7 @@ function hydrateHandoffRows(
             string | null
           >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${HANDOFF_PAGE_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
       contentRevision: conversationMessages.contentRevision,
+      runId: conversationMessages.runId,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
     })
@@ -2191,8 +2209,15 @@ function hydrateHandoffRows(
       ...(imagesByMessage.get(row.id)?.length ? { images: imagesByMessage.get(row.id)! } : {}),
       ...(terminalAttachments?.length ? { terminalAttachments } : {}),
     }
+    const resumableDirect = row.role === 'assistant' ? resumableHints?.get(row.id) : undefined
     return {
       ...source,
+      ...(resumableDirect
+        ? {
+            resumableRoleSlug: resumableDirect.roleSlug,
+            resumableRunId: resumableDirect.runId,
+          }
+        : {}),
       digest: createHash('sha256').update(JSON.stringify(source)).digest('hex'),
     }
   })

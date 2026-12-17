@@ -72,6 +72,7 @@ import type {
   HandoffBundle,
   ImageAssetRecord,
   StreamDeltaEvent,
+  SubmittedRunReceiptInput,
   WorkflowInputsPage,
 } from './conversation-repository/types.js'
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -91,6 +92,7 @@ import * as collaborationQueries from './conversation-repository/collaboration-q
 import * as contextEngineQueries from './conversation-repository/context-engine-queries.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
 import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
+import * as delegationReportQueries from './conversation-repository/delegation-report-queries.js'
 import * as eventStreamQueries from './conversation-repository/event-stream-queries.js'
 import * as fanoutDelegationQueries from './conversation-repository/fanout-delegation-queries.js'
 import * as handoffSourceQueries from './conversation-repository/handoff-source-queries.js'
@@ -1357,29 +1359,7 @@ export class ConversationRepository {
     return messageWindowQueries.skillInvocation(this.host, messageId)
   }
 
-  submittedRunReceipt(
-    input: Pick<
-      BeginRunInput,
-      | 'sessionId'
-      | 'clientMessageId'
-      | 'content'
-      | 'commentIds'
-      | 'expectedCommentsRevision'
-      | 'skills'
-      | 'route'
-      | 'imageIds'
-      | 'batchId'
-      | 'freezeDrafts'
-      | 'preserveDraftComments'
-      | 'receivedInputId'
-      | 'replyToDecision'
-      | 'replaceTask'
-      | 'userInformation'
-    > & {
-      terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-      terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-    },
-  ): BeginRunResult | undefined {
+  submittedRunReceipt(input: SubmittedRunReceiptInput): BeginRunResult | undefined {
     return messageWindowQueries.submittedRunReceipt(this.host, input)
   }
 
@@ -2086,6 +2066,15 @@ export class ConversationRepository {
     run: Parameters<typeof roleDelegationQueries.resolveDelegationResumeForRun>[1],
   ) {
     return roleDelegationQueries.resolveDelegationResumeForRun(this.host, run)
+  }
+
+  resolveReadOnlyResumeTarget(
+    params: Parameters<typeof roleDelegationQueries.resolveDelegationResumeTargetTx>[1],
+  ) {
+    return roleDelegationQueries.resolveDelegationResumeTargetTx(this.host.database, params)
+  }
+  readFailedDirectResumeSource(sessionId: string, failedRunId: string) {
+    return delegationReportQueries.readFailedDirectResumeSource(this.host, sessionId, failedRunId)
   }
   enqueueRoleDelegation(input: EnqueueRoleDelegationInput): DelegateRoleResult {
     return roleDelegationQueries.enqueueRoleDelegation(this.host, input)

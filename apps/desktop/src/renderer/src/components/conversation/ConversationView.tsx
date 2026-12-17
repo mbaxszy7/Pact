@@ -64,6 +64,7 @@ import {
   buildLastAssistantMessageIdByRun,
   buildMentionOptions,
   buildTurnFooterPlacements,
+  canAnswerIncompleteDecisionRun,
   CONVERSATION_WIDTH,
   EMPTY_COMMENTS,
   EMPTY_IMAGES,
@@ -789,22 +790,18 @@ export function ConversationView({
     history.draftsLoading
   const mainSyncComposerBlocked = !effectiveMainSyncEnabled || sharedComposerBlocked
   const commonComposerBlocked = !agentActionsEnabled || sharedComposerBlocked
-  const disabled =
-    commonComposerBlocked ||
+  const sendGateBlocked =
+    inputGate === 'send_blocked' && (!activeRun?.collaboration || backgroundCheckNeeded)
+  const disabled = commonComposerBlocked || stopping || sendGateBlocked
+  const resendFreshBlocked =
+    !agentActionsEnabled ||
+    recoveryLocked ||
     stopping ||
-    (inputGate === 'send_blocked' && (!activeRun?.collaboration || backgroundCheckNeeded))
+    Boolean(activeRun) ||
+    Boolean(history.restoringInput) ||
+    sendGateBlocked
   const previousDecisionRun = unfinishedTask ? runsById.get(unfinishedTask.runId) : undefined
-  const incompleteCanAnswer =
-    inputGateState !== 'incomplete' ||
-    Boolean(
-      previousDecisionRun &&
-      ((previousDecisionRun.dispatchPhase === 'ended' &&
-        previousDecisionRun.nativeEffectsState === 'settled') ||
-        (!previousDecisionRun.nativeTurnId &&
-          !previousDecisionRun.nativeOutcome &&
-          ['not_sent', 'rejected'].includes(previousDecisionRun.dispatchPhase ?? '') &&
-          ['not_dispatched', 'settled'].includes(previousDecisionRun.nativeEffectsState ?? ''))),
-    )
+  const incompleteCanAnswer = canAnswerIncompleteDecisionRun(inputGateState, previousDecisionRun)
   const questionDisabled =
     !agentActionsEnabled ||
     composerDisabled ||
@@ -1208,12 +1205,12 @@ export function ConversationView({
     replacementFailed,
     editorValue,
     pactCommandHint,
-    cleanBriefTargetRoleSlug,
-    parallelReadOnlyRoleSlugs,
-    cleanBriefEnabled,
-    toggleCleanBrief,
-    quoteChip,
-    clearQuoteChip,
+    readOnlyThreadControl,
+    activeReadOnlyRoleAgentById,
+    selectedResumeRunId,
+    startFollowUpOnRun,
+    resendFreshDisabled,
+    resendInFreshThread,
     startIndependentCheck,
     dismissMentionMenu,
     acceptComposerDocument,
@@ -1251,6 +1248,7 @@ export function ConversationView({
     draftComments,
     composerDisabled,
     disabled,
+    resendFreshBlocked,
     commonComposerBlocked,
     mainSyncComposerBlocked,
     sending,
@@ -1550,6 +1548,10 @@ export function ConversationView({
       !isSideChat && canSpecialistComment ? independentCheckRoleSlug : undefined,
     createMessageComment: handleCreateMessageComment,
     onIndependentCheck: handleIndependentCheck,
+    activeReadOnlyRoleAgentById:
+      !isSideChat && canSpecialistComment ? activeReadOnlyRoleAgentById : undefined,
+    selectedResumeRunId,
+    onFollowUpSpecialistRun: !isSideChat && canSpecialistComment ? startFollowUpOnRun : undefined,
   })
 
   const lastAutoOpenedSpecialistNavRef = useRef<ConversationMessageNavigation | undefined>(
@@ -1892,6 +1894,8 @@ export function ConversationView({
                           liveStepByRunId={liveStepByRunId}
                           onSelectSpecialistRun={onSelectSpecialistRun}
                           onStopSpecialistRun={onStopSpecialistRun}
+                          resendFreshDisabled={resendFreshDisabled}
+                          onResendFreshThread={resendInFreshThread}
                           onSkipQueuedDelegation={
                             onRespondRoleDelegation ? handleSkipQueuedDelegation : undefined
                           }
@@ -2104,7 +2108,7 @@ export function ConversationView({
           showStop={showStop}
           stopLabel={stopLabel}
           showSend={showSend}
-          hasDraft={hasDraft || Boolean(quoteChip)}
+          hasDraft={hasDraft || Boolean(readOnlyThreadControl.quoteChip)}
           isBtwReady={isBtwReady}
           btwSubmitting={btwSubmitting}
           isMainRoute={isMainRoute}
@@ -2136,12 +2140,7 @@ export function ConversationView({
           composerReturnedInputOperationId={composerReturnedInputOperationId}
           editorValue={editorValue}
           pactCommandHint={pactCommandHint}
-          cleanBriefTargetRoleSlug={cleanBriefTargetRoleSlug}
-          parallelReadOnlyRoleSlugs={parallelReadOnlyRoleSlugs}
-          cleanBriefEnabled={cleanBriefEnabled}
-          onToggleCleanBrief={toggleCleanBrief}
-          quoteChip={quoteChip}
-          onRemoveQuoteChip={clearQuoteChip}
+          readOnlyThreadControl={readOnlyThreadControl}
           handoffArriveKey={handoffArriveKey}
           lastMainSync={lastMainSync}
           draftComments={draftComments}

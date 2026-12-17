@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 
 import type { AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
@@ -15,7 +14,6 @@ import type {
   ConversationSendInput,
   ConversationSnapshot,
   FrozenSkillInvocation,
-  OriginSideChat,
   RpcResult,
   RuntimeAgentId,
   SessionRole,
@@ -36,6 +34,7 @@ import {
   deriveRolePersistence,
   isActiveRunEffectivelyReadOnly,
   isCollaborationOpenMode,
+  isPlanReviewReplyTurn,
   LEAD_ROLE_ID,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
@@ -53,9 +52,11 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type {
   ActiveExecution,
   AdapterSlotReservation,
+  DirectFanoutOwner,
   PreparedSession,
   PreparingSend,
   SendOptions,
+  SendSyncOptions,
 } from '../conversation-types'
 import type { CollectedHandoff } from '../cross-agent-context-broker'
 
@@ -65,14 +66,21 @@ import {
   BACKGROUND_INPUT_REASON,
   classifyWaitAnchorRun,
   failUnstartedRunBestEffort,
+  preparingSendMatchesInput,
+  resolvePendingOrCommittedResend,
   retryFailedFinalizationsBeforeSend,
   sleepWithAbortSignal,
   MAX_ADAPTER_SLOTS,
   MAX_AGENT_OPERATIONS,
   resolveComposerRoleOrThrow,
+  resolveDirectFanoutRolesOrThrow,
+  resolveDirectSendContextAndResumeOrThrow,
+  resolveIsolatedPreSendSlotPrefix,
   resolveParallelReadOnlyRolesOrThrow,
+  resolveResendFreshDirectInputOrThrow,
   resolveSessionLeadAndAdvisor,
   resolveSessionRoleConfig,
+  validateDirectReadOnlySendContextOrThrow,
   writeChunkedConversationInput,
 } from '../conversation-types'
 import {
@@ -81,13 +89,6 @@ import {
 } from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import { resolveTerminalAttachments } from './terminal-attachment-resolver'
-
-type DirectFanoutOwner = {
-  readonly sessionId: string
-  readonly batchId: string
-  readonly controller: AbortController
-  completion: Promise<void>
-}
 
 export class SendAndSteerCoordinator {
   private readonly activeDirectFanouts = new Map<string, Set<DirectFanoutOwner>>()
@@ -135,25 +136,28 @@ export class SendAndSteerCoordinator {
   }
 
   async sendWithOptions(
-    input: ConversationSendInput,
+    rawInput: ConversationSendInput,
     ownerKey?: string,
-    syncOptions?: {
-      originSideChat?: OriginSideChat | undefined
-      syncMainOperationId?: string | undefined
-      initialWaitContext?: {
-        readonly anchorRunId?: string | undefined
-        readonly stopEpoch: number
-        readonly stopObserved: boolean
-      }
-    },
+    syncOptions?: SendSyncOptions,
   ): Promise<RpcResult<ConversationPatch>> {
     let releaseImages: (() => void) | undefined
     const stopWatch = syncOptions?.initialWaitContext
       ? undefined
-      : this.core.beginStopEpochWatch(input.sessionId)
+      : this.core.beginStopEpochWatch(rawInput.sessionId)
     const baselineStopEpoch = syncOptions?.initialWaitContext?.stopEpoch ?? stopWatch!.epoch
     try {
-      this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.sessionId)
+      this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(rawInput.sessionId)
+      const replayedResend = resolvePendingOrCommittedResend(
+        this.core.preparingSends,
+        this.core.conversations,
+        (patch) => this.core.publish(patch),
+        rawInput,
+      )
+      if (replayedResend) return await replayedResend
+      const resolvedResend = rawInput.resendFreshFromRunId
+        ? resolveResendFreshDirectInputOrThrow(this.core.conversations, rawInput)
+        : undefined
+      const input = resolvedResend?.input ?? rawInput
       const savedTask = this.core.conversations.collaboration(input.sessionId)
       const task = savedTask?.status === 'complete' ? undefined : savedTask
       const preparing = this.core.preparingSends.has(input.clientMessageId)
@@ -179,12 +183,14 @@ export class SendAndSteerCoordinator {
         this.core.gate.hasSessionOperation(input.sessionId) ||
         Boolean(initialBackgroundOwner) ||
         Boolean(initialFinalizingWorkspaceRun)
-      const received = this.core.conversations.receivedInputReceipt(
-        input.sessionId,
-        input.clientMessageId,
-        input,
-        waitingForWork,
-      )
+      const received = resolvedResend
+        ? undefined
+        : this.core.conversations.receivedInputReceipt(
+            input.sessionId,
+            input.clientMessageId,
+            input,
+            waitingForWork,
+          )
       if (received) {
         if (input.userInformation)
           throw new RunOperationConflictError(
@@ -202,10 +208,24 @@ export class SendAndSteerCoordinator {
             )
             .trim()
         : input.content
-      const submitted = this.core.conversations.submittedRunReceipt({ ...input, content })
+      const submitted = this.core.conversations.submittedRunReceipt({
+        ...input,
+        content,
+        ...(resolvedResend
+          ? {
+              terminalAttachmentSnapshots: resolvedResend.terminalAttachments,
+              resendFreshFromRunId: resolvedResend.resendFreshFromRunId,
+            }
+          : {}),
+      })
       if (submitted) {
         this.core.publish(submitted.patch)
         return { ok: true, value: submitted.patch }
+      }
+      if (resolvedResend && (task || waitingForWork || preparing)) {
+        throw new RunOperationConflictError(
+          'Wait for the active turn to finish before resending in a fresh thread.',
+        )
       }
       this.core.conversations.assertDecisionInput({ ...input, content })
       if (this.core.conversations.receivedCollaborationInput(input.sessionId))
@@ -326,31 +346,36 @@ export class SendAndSteerCoordinator {
         }
       }
       this.core.conversations.assertTaskReplacement(input, Boolean(prefix.pact) && !inTaskReview)
-      if (input.contextMode === 'clean_brief') {
-        const cleanBriefAllowed =
-          !targetSession?.parentSessionId &&
-          !task &&
-          !prefix.pact &&
-          !input.askOnly &&
-          !input.replyToDecision &&
-          Boolean(explicitRole && explicitRole.capability === 'read_only')
-        if (!cleanBriefAllowed) {
-          throw new RunOperationConflictError(
-            'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
-          )
-        }
-      }
+      validateDirectReadOnlySendContextOrThrow({
+        contextMode: input.contextMode,
+        resumeFromRunId: input.resumeFromRunId,
+        isSideChat: Boolean(targetSession?.parentSessionId),
+        hasCollaboration: Boolean(task),
+        hasPactCommand: Boolean(prefix.pact),
+        isAskOnly: Boolean(input.askOnly),
+        isReplyToDecision: Boolean(input.replyToDecision),
+        isParallelFanout: parallelReadOnlyRoles.length >= 2,
+        targetRoleId: explicitRole?.id ?? LEAD_ROLE_ID,
+        targetRoleCapability: explicitRole?.capability ?? 'write',
+      })
       if (!prefix.pact && task?.kind === 'build') {
         throw new RunOperationConflictError(
           '/build has been retired; historical /build tasks are read-only. Start a new /plan or /review to replace it.',
         )
       }
-      const resolvedTerminalAttachments = input.terminalAttachments?.length
-        ? await resolveTerminalAttachments(this.core, input.sessionId, input.terminalAttachments, {
-            returnedInputOperationId: input.returnedInputOperationId,
-            queueReturnOperationId: input.queueReturnOperationId,
-          })
-        : undefined
+      const resolvedTerminalAttachments = resolvedResend?.terminalAttachments.length
+        ? resolvedResend.terminalAttachments
+        : input.terminalAttachments?.length
+          ? await resolveTerminalAttachments(
+              this.core,
+              input.sessionId,
+              input.terminalAttachments,
+              {
+                returnedInputOperationId: input.returnedInputOperationId,
+                queueReturnOperationId: input.queueReturnOperationId,
+              },
+            )
+          : undefined
       // Re-evaluate live ownership after async attachment prep while preserving causal
       // dependency on the original active/background run and any concurrent normal Stop.
       const currentBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
@@ -383,7 +408,7 @@ export class SendAndSteerCoordinator {
           hasWorkflowTask: Boolean(task),
           hasPactCommand: Boolean(prefix.pact),
           isParallelFanout: parallelReadOnlyRoles.length >= 2,
-          isCleanBrief: input.contextMode === 'clean_brief',
+          isCleanBrief: input.contextMode === 'clean_brief' || Boolean(input.resumeFromRunId),
           isAskOnly: Boolean(input.askOnly),
           isReplyToDecision: Boolean(input.replyToDecision),
           observedStop: observedNormalStopAfterAttach,
@@ -665,6 +690,12 @@ export class SendAndSteerCoordinator {
             ? { syncMainOperationId: syncOptions.syncMainOperationId }
             : {}),
           ...(resolvedTerminalAttachments?.length ? { resolvedTerminalAttachments } : {}),
+          ...(resolvedResend
+            ? {
+                resendFreshFromRunId: resolvedResend.resendFreshFromRunId,
+                resendSourceMessageId: resolvedResend.resendSourceMessageId,
+              }
+            : {}),
           ...(canSendImmediatelyWithLiveBackground ? { allowLiveBackgroundHandoff: true } : {}),
         },
       ).then((result) => {
@@ -1164,29 +1195,7 @@ export class SendAndSteerCoordinator {
       return Promise.resolve(this.core.capacityFailure())
     const preparing = this.core.preparingSends.get(input.clientMessageId)
     if (preparing) {
-      const prior = preparing.input
-      const identical =
-        prior.sessionId === input.sessionId &&
-        prior.content === input.content &&
-        JSON.stringify(prior.imageIds ?? []) === JSON.stringify(input.imageIds ?? []) &&
-        JSON.stringify(prior.skills ?? []) === JSON.stringify(input.skills ?? []) &&
-        isDeepStrictEqual(prior.terminalAttachments ?? [], input.terminalAttachments ?? []) &&
-        JSON.stringify(prior.route) === JSON.stringify(input.route) &&
-        prior.inputId === input.inputId &&
-        prior.routeIntent === input.routeIntent &&
-        prior.composerRevision === input.composerRevision &&
-        JSON.stringify(prior.userInformation) === JSON.stringify(input.userInformation) &&
-        JSON.stringify(prior.replyToDecision) === JSON.stringify(input.replyToDecision) &&
-        (prior.batchId ?? prior.clientMessageId) === (input.batchId ?? input.clientMessageId) &&
-        (prior.freezeDrafts ?? !preparing.options.preserveDraftComments) ===
-          (input.freezeDrafts ?? !options.preserveDraftComments) &&
-        prior.returnedInputOperationId === input.returnedInputOperationId &&
-        prior.queueReturnOperationId === input.queueReturnOperationId &&
-        (prior.contextMode ?? null) === (input.contextMode ?? null) &&
-        isDeepStrictEqual(prior.replaceTask, input.replaceTask) &&
-        prior.commentIds.length === input.commentIds.length &&
-        prior.commentIds.every((id, index) => id === input.commentIds[index])
-      return identical
+      return preparingSendMatchesInput(preparing, input, options)
         ? preparing.task
         : Promise.resolve({
             ok: false,
@@ -1194,7 +1203,15 @@ export class SendAndSteerCoordinator {
           })
     }
     try {
-      const existing = this.core.conversations.submittedRunReceipt(input)
+      const existing = this.core.conversations.submittedRunReceipt({
+        ...input,
+        ...(options.resolvedTerminalAttachments?.length
+          ? { terminalAttachmentSnapshots: options.resolvedTerminalAttachments }
+          : {}),
+        ...(options.resendFreshFromRunId
+          ? { resendFreshFromRunId: options.resendFreshFromRunId }
+          : {}),
+      })
       if (existing) {
         this.core.publish(existing.patch)
         return Promise.resolve({ ok: true, value: existing.patch })
@@ -1634,16 +1651,11 @@ export class SendAndSteerCoordinator {
         ? { ...baseRoleConfig, roleCapability: 'write' as const }
         : baseRoleConfig
       const isPlanReviewReply = (targetRoleId: string): boolean =>
-        Boolean(
-          options.collaboration &&
-          options.collaboration.kind === 'plan' &&
-          options.collaboration.stage === 'reply' &&
-          targetRoleId === (options.collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID) &&
-          replyDecisionRun?.collaboration?.stage !== 'code_review' &&
-          (replyDecisionRun?.collaboration?.stage === 'plan_review' ||
-            options.collaboration.review?.stage === 'plan_review' ||
-            !options.collaboration.codeRunId),
-        )
+        isPlanReviewReplyTurn({
+          targetRoleId,
+          collaboration: options.collaboration,
+          replyDecisionStage: replyDecisionRun?.collaboration?.stage,
+        })
       // /review @<writable_role>, code_review, and delegated read-only consultations stay
       // ephemeral_cold; plan_review (and plan-phase replies to the reviewer) resume persistently
       // while remaining strictly turnWriteAccess='read_only'.
@@ -1686,20 +1698,24 @@ export class SendAndSteerCoordinator {
         ((options.queuedParallelTargets && options.queuedParallelTargets.length >= 2) ||
           (commandPrefix.roleSlugs && commandPrefix.roleSlugs.length >= 2)),
       )
+      const isolatedPreSendSlotPrefix = resolveIsolatedPreSendSlotPrefix({
+        isPreDirectFanout,
+        agentId,
+        roleId: roleConfig.roleId,
+        roleCapability: roleConfig.roleCapability,
+        turnWriteAccess,
+        rolePersistence,
+      })
       const preparing = this.core.preparingSends.get(input.clientMessageId)
-      if (isPreDirectFanout) {
+      if (isolatedPreSendSlotPrefix) {
         this.core.recovery.preemptSilentNativeChecksForCapacity()
         firstFanoutSlot = this.core.tryReserveAdapterSlot(
-          `${input.sessionId}:${agentId}:fanout-init:${input.clientMessageId}`,
-          {
-            maxSlots: MAX_ADAPTER_SLOTS,
-            admissionClass: 'foreground',
-            allowFanoutRebind: true,
-          },
+          `${input.sessionId}:${agentId}:${isolatedPreSendSlotPrefix}:${input.clientMessageId}`,
+          { maxSlots: MAX_ADAPTER_SLOTS, admissionClass: 'foreground', allowFanoutRebind: true },
         )
         if (!firstFanoutSlot) return this.core.capacityFailure()
       }
-      const adapter = isPreDirectFanout
+      const adapter = isolatedPreSendSlotPrefix
         ? undefined
         : await this.core.adapterFor(
             input.sessionId,
@@ -1718,24 +1734,27 @@ export class SendAndSteerCoordinator {
         rolePersistence === 'persistent'
           ? this.core.conversations.nativeContext(input.sessionId, agentId, roleConfig.roleId)
           : undefined
-      const effectiveContextMode =
-        input.contextMode === 'clean_brief' ? ('clean_brief' as const) : input.contextMode
-      if (effectiveContextMode === 'clean_brief') {
-        const cleanBriefEligible =
-          !context.value.session.parentSessionId &&
-          !isCrossSession &&
-          !options.collaboration &&
-          !commandPrefix.pact &&
-          !input.askOnly &&
-          !input.replyToDecision &&
-          roleConfig.roleId !== LEAD_ROLE_ID &&
-          roleConfig.roleCapability === 'read_only'
-        if (!cleanBriefEligible) {
-          throw new RunOperationConflictError(
-            'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
-          )
-        }
-      }
+      const { requestedContextMode: effectiveContextMode, handoffContextMode } =
+        await resolveDirectSendContextAndResumeOrThrow({
+          conversations: this.core.conversations,
+          adapters: this.core.adapters,
+          sessionId: input.sessionId,
+          agentId,
+          signal: controller.signal,
+          contextMode: input.contextMode,
+          resumeFromRunId: input.resumeFromRunId,
+          ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
+          isSideChat: Boolean(context.value.session.parentSessionId),
+          isCrossSession,
+          hasCollaboration: Boolean(options.collaboration),
+          hasPactCommand: Boolean(commandPrefix.pact),
+          isAskOnly: Boolean(input.askOnly),
+          isReplyToDecision: Boolean(input.replyToDecision),
+          isParallelFanout: isPreDirectFanout,
+          roleId: roleConfig.roleId,
+          roleSlug: roleConfig.roleSlug,
+          roleCapability: roleConfig.roleCapability,
+        })
       const preSendFanoutThroughSequence = isPreDirectFanout
         ? this.core.conversations.handoffRange(
             input.sessionId,
@@ -1756,7 +1775,7 @@ export class SendAndSteerCoordinator {
         Boolean(options.collaboration || commandPrefix.pact),
         roleConfig.roleId,
         rolePersistence,
-        effectiveContextMode,
+        handoffContextMode,
         preSendActivityThroughSequence,
       )
       if (this.core.disposed) return this.core.shuttingDown()
@@ -2084,37 +2103,14 @@ export class SendAndSteerCoordinator {
           )
         }
       }
-      const directFanoutRoles =
-        !isCrossSession &&
-        !collaboration &&
-        !context.value.session.parentSessionId &&
-        options.queuedParallelTargets &&
-        options.queuedParallelTargets.length >= 2
-          ? (() => {
-              const liveActiveRoles = resolveActiveRoles(effectiveSessionSettings.roles)
-              const resolved: SessionRole[] = []
-              for (const frozen of options.queuedParallelTargets) {
-                const liveRole = liveActiveRoles.find((r) => r.id === frozen.roleId)
-                if (
-                  !liveRole ||
-                  liveRole.capability !== 'read_only' ||
-                  liveRole.agentId !== frozen.agentId
-                ) {
-                  throw new RunOperationConflictError(
-                    `Target role @${frozen.roleSlug} changed or was retired while queued. Resume or edit it to retry.`,
-                  )
-                }
-                resolved.push(liveRole)
-              }
-              return resolved
-            })()
-          : !isCrossSession &&
-              !collaboration &&
-              !context.value.session.parentSessionId &&
-              commandPrefix.roleSlugs &&
-              commandPrefix.roleSlugs.length >= 2
-            ? resolveParallelReadOnlyRolesOrThrow(effectiveSessionSettings, commandPrefix)
-            : []
+      const directFanoutRoles = resolveDirectFanoutRolesOrThrow({
+        isCrossSession,
+        hasCollaboration: Boolean(collaboration),
+        isSideChat: Boolean(context.value.session.parentSessionId),
+        settings: effectiveSessionSettings,
+        commandPrefix,
+        queuedParallelTargets: options.queuedParallelTargets,
+      })
       const directFanoutBatchId = directFanoutRoles.length >= 2 ? randomUUID() : undefined
       const started = this.core.conversations.beginRun({
         ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
@@ -2147,6 +2143,12 @@ export class SendAndSteerCoordinator {
           ? { queueReturnOperationId: input.queueReturnOperationId }
           : {}),
         ...(input.leadHandoffRunId ? { leadHandoffRunId: input.leadHandoffRunId } : {}),
+        ...(options.resendFreshFromRunId
+          ? { resendFreshFromRunId: options.resendFreshFromRunId }
+          : {}),
+        ...(options.resendSourceMessageId
+          ? { resendSourceMessageId: options.resendSourceMessageId }
+          : {}),
         expectedCommentsRevision: input.expectedCommentsRevision,
         commentIds: input.commentIds,
         freezeDrafts: input.freezeDrafts ?? !options.preserveDraftComments,
@@ -2159,6 +2161,7 @@ export class SendAndSteerCoordinator {
         rolePersistence,
         turnWriteAccess,
         ...(effectiveContextMode ? { contextMode: effectiveContextMode } : {}),
+        ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
         ...(directFanoutBatchId ? { fanoutBatchId: directFanoutBatchId } : {}),
         settingsRevision: effectiveSettingsRevision,
         model: effectiveRoleConfig.model,

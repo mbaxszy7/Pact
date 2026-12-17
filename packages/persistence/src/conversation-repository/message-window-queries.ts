@@ -98,6 +98,7 @@ import {
   projectSessionTitle,
   type ProjectedSessionTitle,
 } from '../session-projection.js'
+import { readResumableReadOnlyThreadsPage } from './delegation-report-queries.js'
 import { latestActiveOrEligibleRun, readPendingQuestion } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
@@ -133,9 +134,9 @@ import {
   RunOperationConflictError,
   StaleConversationCursorError,
   visibleWorkspaceArtifact,
-  type BeginRunInput,
   type BeginRunResult,
   type PatchInput,
+  type SubmittedRunReceiptInput,
 } from './types.js'
 import {
   activeDelegationSummaries,
@@ -211,9 +212,13 @@ export function metadataPatch(
     .from(collaborationTasks)
     .where(and(eq(collaborationTasks.sessionId, sessionId), eq(collaborationTasks.active, true)))
     .get()
-  const run = current && repo.findRun(current.runId)
+  const runIds = new Set<string>(options.extraRunIds ?? [])
+  if (current) runIds.add(current.runId)
+  const runs = [...runIds]
+    .map((id) => repo.findRun(id))
+    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
   return createPatch(repo, sessionId, {
-    runs: run ? [run] : [],
+    runs,
     ...(options.fanoutBatchId ? { fanoutBatchId: options.fanoutBatchId } : {}),
     ...(options.resyncMessages
       ? { resync: { messages: true, drafts: false, activityRunIds: [] } }
@@ -724,6 +729,8 @@ export function readPage(
   if (!session) throw new Error('Session does not exist.')
   const observation = currentObservation(repo, input.sessionId)
   if (input.scope === 'timeline') return readConversationTimelinePage(repo, input, observation)
+  if (input.scope === 'resumable-readonly-threads')
+    return readResumableReadOnlyThreadsPage(repo, input, observation)
 
   if (input.scope === 'run-artifacts') {
     requireIncarnation(repo, input.sessionId, input.incarnation)
@@ -2272,28 +2279,7 @@ export function skillInvocation(
 
 export function submittedRunReceipt(
   repo: ConversationRepositoryHost,
-  input: Pick<
-    BeginRunInput,
-    | 'sessionId'
-    | 'clientMessageId'
-    | 'content'
-    | 'commentIds'
-    | 'expectedCommentsRevision'
-    | 'skills'
-    | 'route'
-    | 'imageIds'
-    | 'batchId'
-    | 'freezeDrafts'
-    | 'preserveDraftComments'
-    | 'receivedInputId'
-    | 'contextMode'
-    | 'replyToDecision'
-    | 'replaceTask'
-    | 'userInformation'
-  > & {
-    terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-    terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
-  },
+  input: SubmittedRunReceiptInput,
 ): BeginRunResult | undefined {
   const existingMessage = repo.database
     .select()
@@ -2304,58 +2290,21 @@ export function submittedRunReceipt(
   if (
     existingMessage.sessionId !== input.sessionId ||
     existingMessage.role !== 'user' ||
-    existingMessage.content !== input.content ||
-    (existingMessage.contextMode ?? undefined) !== (input.contextMode ?? undefined) ||
-    JSON.stringify(repo.imagesForMessage(existingMessage.id).map((image) => image.id)) !==
-      JSON.stringify(input.imageIds ?? []) ||
-    JSON.stringify(
-      (toTerminalAttachments(existingMessage).terminalAttachments ?? []).map(
-        (attachment) => attachment.terminalId,
-      ),
-    ) !==
-      JSON.stringify(
-        (input.terminalAttachmentSnapshots ?? input.terminalAttachments ?? []).map(
-          (attachment) => attachment.terminalId,
-        ),
-      ) ||
-    JSON.stringify(
-      existingMessage.skillInvocationJson
-        ? frozenSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
-            .selections
-        : [],
-    ) !== JSON.stringify(input.skills ?? []) ||
     !existingMessage.runId
-  ) {
+  )
     throw new RunOperationConflictError(
       'This message ID is already associated with different content.',
     )
-  }
-  const savedRoute = toMessageRoute(existingMessage)?.route
-  if (
-    input.route?.type === 'agent' &&
-    (savedRoute?.type !== 'agent' || savedRoute.agentId !== input.route.agentId)
-  )
-    throw new RunOperationConflictError('This message ID has a different Agent target.')
-  if (input.route?.type === 'primary' && savedRoute?.type !== 'primary')
-    throw new RunOperationConflictError('This message ID has a different Agent target.')
-  if (input.route?.type === 'all' && savedRoute?.type !== 'all')
-    throw new RunOperationConflictError('This message ID has a different Agent target.')
   const existingRun = repo.findRun(existingMessage.runId)
   if (!existingRun) throw new Error('The existing message has no Agent Run.')
-  const batch = repo.inputBatchForMessage(input.sessionId, existingMessage.id)
-  if (!batch) throw new RunOperationConflictError('The original input Batch is unavailable.')
-  const batchRow = repo.database
-    .select()
-    .from(conversationInputBatches)
-    .where(eq(conversationInputBatches.id, batch.id))
-    .get()!
-  if (!isDeepStrictEqual(repo.userInformation(batchRow)?.declaration, input.userInformation))
-    throw new RunOperationConflictError('This message ID has a different user declaration.')
   const receipt = repo.database
     .select({
       freeze: sql<number | null>`json_extract(${agentEventJournal.payload},'$.freezeDrafts')`,
       decision: sql<string | null>`json_extract(${agentEventJournal.payload},'$.replyToDecision')`,
       replacement: sql<string | null>`json_extract(${agentEventJournal.payload},'$.replaceTask')`,
+      resendFreshFromRunId: sql<
+        string | null
+      >`json_extract(${agentEventJournal.payload},'$.resendFreshFromRunId')`,
     })
     .from(agentEventJournal)
     .where(
@@ -2366,6 +2315,57 @@ export function submittedRunReceipt(
     )
     .limit(1)
     .get()
+  const savedResendFreshFromRunId = receipt?.resendFreshFromRunId ?? undefined
+  if (savedResendFreshFromRunId !== (input.resendFreshFromRunId ?? undefined))
+    throw new RunOperationConflictError('This message ID has a different resend source.')
+  const rawResendReplay = Boolean(savedResendFreshFromRunId && input.content === '')
+  if (!rawResendReplay) {
+    const savedTermIds = (toTerminalAttachments(existingMessage).terminalAttachments ?? []).map(
+      (a) => a.terminalId,
+    )
+    const inputTermIds = (input.terminalAttachmentSnapshots ?? input.terminalAttachments ?? []).map(
+      (a) => a.terminalId,
+    )
+    const savedSkills = existingMessage.skillInvocationJson
+      ? frozenSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
+          .selections
+      : []
+    if (
+      existingMessage.content !== input.content ||
+      (existingMessage.contextMode ?? undefined) !== (input.contextMode ?? undefined) ||
+      !isDeepStrictEqual(
+        repo.imagesForMessage(existingMessage.id).map((img) => img.id),
+        input.imageIds ?? [],
+      ) ||
+      !isDeepStrictEqual(savedTermIds, inputTermIds) ||
+      !isDeepStrictEqual(savedSkills, input.skills ?? [])
+    )
+      throw new RunOperationConflictError(
+        'This message ID is already associated with different content.',
+      )
+    const savedRoute = toMessageRoute(existingMessage)?.route
+    if (
+      (input.route?.type === 'agent' &&
+        (savedRoute?.type !== 'agent' || savedRoute.agentId !== input.route.agentId)) ||
+      (input.route?.type === 'primary' && savedRoute?.type !== 'primary') ||
+      (input.route?.type === 'all' && savedRoute?.type !== 'all')
+    )
+      throw new RunOperationConflictError('This message ID has a different Agent target.')
+  }
+  if ((existingRun.resumeFromRunId ?? undefined) !== (input.resumeFromRunId ?? undefined))
+    throw new RunOperationConflictError('This message ID has a different review thread target.')
+  const batch = repo.inputBatchForMessage(input.sessionId, existingMessage.id)
+  if (!batch) throw new RunOperationConflictError('The original input Batch is unavailable.')
+  const batchRow = repo.database
+    .select()
+    .from(conversationInputBatches)
+    .where(eq(conversationInputBatches.id, batch.id))
+    .get()!
+  if (
+    !rawResendReplay &&
+    !isDeepStrictEqual(repo.userInformation(batchRow)?.declaration, input.userInformation)
+  )
+    throw new RunOperationConflictError('This message ID has a different user declaration.')
   const requestedFreeze = input.receivedInputId
     ? (storedReceivedMetadata(
         repo.database

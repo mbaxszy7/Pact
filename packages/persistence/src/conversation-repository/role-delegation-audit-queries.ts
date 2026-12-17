@@ -2,9 +2,13 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 
 import {
+  delegationClarificationSchema,
   LEAD_ROLE_ID,
   MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS,
+  writeApprovalGrantSchema,
   type ConversationPatch,
+  type DelegationClarification,
+  type WriteApprovalGrant,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -28,6 +32,45 @@ export interface StoredRepoModifiedEvidence {
 
 function hashPathIdentity(rawPath: string): string {
   return createHash('sha256').update(Buffer.from(rawPath, 'utf8')).digest('hex').slice(0, 16)
+}
+
+export function parseJsonStringArray(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+export function parseWriteApprovalGrants(raw: string): WriteApprovalGrant[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const grants: WriteApprovalGrant[] = []
+    for (const item of parsed) {
+      const checked = writeApprovalGrantSchema.safeParse(item)
+      if (checked.success) grants.push(checked.data)
+    }
+    return grants
+  } catch {
+    return []
+  }
+}
+
+export function parseStoredClarification(
+  raw: string | null | undefined,
+): DelegationClarification | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const checked = delegationClarificationSchema.safeParse(parsed)
+    return checked.success ? checked.data : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export function parseStoredRepoModifiedEvidence(

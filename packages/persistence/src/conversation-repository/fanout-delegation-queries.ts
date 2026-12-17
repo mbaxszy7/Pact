@@ -416,7 +416,7 @@ export function resolveDelegationClarification(
       )
     if (existing.status === 'answered') {
       if (existing.answer === normalizedAnswer && existing.resolvedBy === input.resolvedBy) {
-        return { row, alreadyResolved: true }
+        return { row, alreadyResolved: true, previousSpecialistRunId: null }
       }
       throw new RunOperationConflictError(
         'This delegation clarification has already been answered differently.',
@@ -441,7 +441,11 @@ export function resolveDelegationClarification(
         .from(roleDelegations)
         .where(eq(roleDelegations.id, row.id))
         .get()!
-      return { row: cancelled, alreadyResolved: false }
+      return {
+        row: cancelled,
+        alreadyResolved: false,
+        previousSpecialistRunId: row.specialistRunId,
+      }
     }
     const nextClarification: DelegationClarification = delegationClarificationSchema.parse({
       status: 'answered',
@@ -453,6 +457,7 @@ export function resolveDelegationClarification(
     const now = new Date().toISOString()
     const restartPausedTask = findRestartPausedWorkflowTaskForDelegation(host, transaction, row)
     const holdForRestartApproval = input.resolvedBy === 'lead' && Boolean(restartPausedTask)
+    const previousSpecialistRunId = row.specialistRunId
     const updated = transaction
       .update(roleDelegations)
       .set({
@@ -499,11 +504,14 @@ export function resolveDelegationClarification(
       }),
       createdAt: now,
     })
-    return { row: updated, alreadyResolved: false }
+    return { row: updated, alreadyResolved: false, previousSpecialistRunId }
   })
   return {
     delegation: toDelegationRecord(result.row),
-    patch: host.metadataPatch(input.sessionId),
+    patch: host.metadataPatch(
+      input.sessionId,
+      result.previousSpecialistRunId ? { extraRunIds: [result.previousSpecialistRunId] } : {},
+    ),
     alreadyResolved: result.alreadyResolved,
   }
 }
@@ -813,6 +821,7 @@ export function beginDirectFanoutSiblingRun(
         turnWriteAccess: 'read_only',
         contextMode: input.contextMode ?? null,
         delegationId: null,
+        nativeThreadPersisted: sessionRow?.parentSessionId === null,
         fanoutBatchId: input.fanoutBatchId,
         status: 'starting',
         bindingGeneration: 1,
