@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -27,6 +27,35 @@ const mockShellShowItemInFolder = vi.hoisted(() => vi.fn<(path: string) => void>
 const mockIpcHandlers = vi.hoisted(
   () => new Map<string, (event: unknown, arg?: unknown) => unknown>(),
 )
+const simulatedPosixExecutables = vi.hoisted(() => new Set<string>())
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  if (process.platform !== 'win32') return actual
+  return {
+    ...actual,
+    lstat: (async (
+      targetPath: Parameters<typeof actual.lstat>[0],
+      options?: Parameters<typeof actual.lstat>[1],
+    ) => {
+      const info =
+        options === undefined
+          ? await actual.lstat(targetPath)
+          : await actual.lstat(targetPath, options)
+      if (
+        typeof targetPath === 'string' &&
+        info.isFile() &&
+        !info.isSymbolicLink() &&
+        simulatedPosixExecutables.has(targetPath.toLowerCase())
+      ) {
+        return Object.assign(Object.create(Object.getPrototypeOf(info)), info, {
+          mode: typeof info.mode === 'bigint' ? info.mode | 0o111n : info.mode | 0o111,
+        })
+      }
+      return info
+    }) as typeof actual.lstat,
+  }
+})
 
 vi.mock('electron', () => ({
   app: { getPath: () => tmpdir() },
@@ -79,6 +108,7 @@ afterEach(async () => {
   mockShellOpenPath.mockReset()
   mockShellShowItemInFolder.mockReset()
   mockIpcHandlers.clear()
+  simulatedPosixExecutables.clear()
   while (cleanups.length > 0) {
     const fn = cleanups.pop()!
     // oxlint-disable-next-line no-await-in-loop -- Sequentially remove temp fixtures.
@@ -96,6 +126,9 @@ async function createExecutable(filePath: string): Promise<void> {
   await mkdir(join(filePath, '..'), { recursive: true })
   await writeFile(filePath, '#!/bin/sh\nexit 0\n', 'utf8')
   await chmod(filePath, 0o755)
+  if (process.platform === 'win32') {
+    simulatedPosixExecutables.add((await realpath(filePath)).toLowerCase())
+  }
 }
 
 async function createMacAppBundle(options: {
@@ -421,7 +454,7 @@ describe('detectEditorSpec trusted product identity & platform layouts', () => {
     const controller = new AbortController()
     const vscodeHit = await detectEditorSpec(getSpec('vscode'), {
       platform: 'darwin',
-      env: { PATH: `${projectBin}:${trustedBin}` },
+      env: { PATH: [projectBin, trustedBin].join(delimiter) },
       homeDirectory: base,
       macAppRoots: [appsDir],
       trustedInstallRoots: [trustedBin, appsDir],
@@ -458,6 +491,20 @@ describe('detectEditorSpec trusted product identity & platform layouts', () => {
       signal: controller.signal,
     })
     expect(agyMissing).toBeNull()
+
+    // A non-executable file in the same trusted directory MUST be rejected by POSIX 0o111 checks.
+    const nonExecutableZed = join(trustedBin, 'zed')
+    await writeFile(nonExecutableZed, '#!/bin/sh\nexit 0\n', 'utf8')
+    await chmod(nonExecutableZed, 0o644)
+    const nonExecHit = await detectEditorSpec(getSpec('zed'), {
+      platform: 'darwin',
+      env: { PATH: trustedBin },
+      homeDirectory: base,
+      macAppRoots: [appsDir],
+      trustedInstallRoots: [trustedBin, appsDir],
+      signal: controller.signal,
+    })
+    expect(nonExecHit).toBeNull()
   })
 
   it('finds Windows user & system VS Code layouts, JetBrains installs, and rejects .cmd/.bat shims', async () => {
@@ -1398,7 +1445,13 @@ describe('MainExternalEditorLauncher TOCTOU, concurrency, clocks, and preference
         platform: 'darwin',
         homeDirectory: homeDir,
         env: {
-          PATH: `${join(projectRoot, 'bin')}:${join(worktreeRoot, 'bin')}:.:/usr/local/bin:/usr/bin`,
+          PATH: [
+            join(projectRoot, 'bin'),
+            join(worktreeRoot, 'bin'),
+            '.',
+            '/usr/local/bin',
+            '/usr/bin',
+          ].join(delimiter),
         },
         detectSpec: async (spec) =>
           spec.id === 'vscode'
@@ -1444,7 +1497,9 @@ describe('MainExternalEditorLauncher TOCTOU, concurrency, clocks, and preference
       () => undefined,
     )
     expect(opened.ok).toBe(true)
-    expect(capturedOpts).toEqual([{ cwd: homeDir, path: '/usr/local/bin:/usr/bin' }])
+    expect(capturedOpts).toEqual([
+      { cwd: homeDir, path: ['/usr/local/bin', '/usr/bin'].join(delimiter) },
+    ])
 
     // 3. Worktree rebind detected during verification aborts with 0 extra launches.
     resolveCount = 0
@@ -1465,5 +1520,61 @@ describe('MainExternalEditorLauncher TOCTOU, concurrency, clocks, and preference
     })
     expect(capturedOpts).toHaveLength(1)
     launcher.dispose()
+
+    // 4. Windows Path key strips case-varied project/worktree roots and `.` while retaining trusted dirs.
+    const winCaptured: Array<string | undefined> = []
+    const winLauncher = createExternalEditorLauncher(
+      {
+        resolveExternalEditorRoot: async () => ({
+          ok: true,
+          value: {
+            projectId,
+            projectDirectoryPath: projectRoot,
+            directoryPath: worktreeRoot,
+            worktreeId: wtId,
+          },
+        }),
+        getPreferredEditor: async () => ({ ok: true, value: null }),
+        setPreferredEditor: async (input) => ({ ok: true, value: input.editorId }),
+      },
+      {
+        platform: 'win32',
+        homeDirectory: homeDir,
+        env: {
+          Path: [
+            join(projectRoot, 'bin').toUpperCase(),
+            join(worktreeRoot, 'bin').toLowerCase(),
+            '.',
+            'C:\\Program Files\\Microsoft VS Code\\bin',
+          ].join(';'),
+        },
+        detectSpec: async (spec) =>
+          spec.id === 'vscode'
+            ? {
+                kind: 'cli',
+                executablePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+                canonicalTarget: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+                identityProof: 'win32-trusted-exe:C:\\Program Files\\Microsoft VS Code\\Code.exe',
+                spec,
+              }
+            : null,
+        spawnDetached: async (_exe, _args, _mode, spawnOptions) => {
+          winCaptured.push(spawnOptions?.env.Path)
+        },
+      },
+    )
+    const winOpened = await winLauncher.open(
+      {
+        editorId: 'vscode',
+        projectId,
+        worktreeId: wtId,
+        targetKind: 'file',
+        relativePath: 'app.ts',
+      },
+      () => undefined,
+    )
+    expect(winOpened.ok).toBe(true)
+    expect(winCaptured).toEqual(['C:\\Program Files\\Microsoft VS Code\\bin'])
+    winLauncher.dispose()
   })
 })

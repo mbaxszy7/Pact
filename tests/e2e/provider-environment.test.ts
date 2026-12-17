@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseToml } from 'smol-toml'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import {
   buildWindowsAgyApiKeyLauncherSource,
@@ -24,6 +24,7 @@ import {
   providerExecutableCandidates,
   runIsolatedKeylessProjectNode,
 } from './provider-environment.js'
+import { disposeWindowsLauncherImage, writeWindowsNodeLauncher } from './windows-cli-launcher.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -55,9 +56,31 @@ originator = "codex"
 `
 
 describe('E2E provider configuration boundary', () => {
+  let launcherWarmupDir: string | undefined
   let root: string
   let configRoot: string
   let environment: NodeJS.ProcessEnv
+
+  beforeAll(async () => {
+    if (process.platform !== 'win32') return
+    // Compilation is setup work; never launch the fixture executable before the test runs.
+    launcherWarmupDir = await mkdtemp(join(tmpdir(), 'pact-provider-env-compile-'))
+    const script = join(launcherWarmupDir, 'seed.mjs')
+    await writeFile(script, 'process.exit(0)\n', { mode: 0o600 })
+    await writeWindowsNodeLauncher(launcherWarmupDir, 'seed-agy', [script])
+    await rm(launcherWarmupDir, { recursive: true, force: true })
+    launcherWarmupDir = undefined
+  }, 30_000)
+
+  afterAll(async () => {
+    if (launcherWarmupDir) {
+      await rm(launcherWarmupDir, { recursive: true, force: true })
+      launcherWarmupDir = undefined
+    }
+    if (process.platform === 'win32') {
+      disposeWindowsLauncherImage()
+    }
+  })
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'pact-provider-environment-test-'))

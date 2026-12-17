@@ -20,7 +20,7 @@ import {
 import { createRequire } from 'node:module'
 import { endianness, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 const fsTestControl = vi.hoisted(() => ({
   trackFds: false,
@@ -599,9 +599,11 @@ function encodeFreshTrajectorySummary(
 
 const tempDirs: string[] = []
 
-function makeStorageRoot(): string {
+function makeStorageRoot(trackTempDir = true): string {
   const root = mkdtempSync(join(tmpdir(), 'pact-agy-storage-test-'))
-  tempDirs.push(root)
+  if (trackTempDir) {
+    tempDirs.push(root)
+  }
   mkdirSync(join(root, 'conversations'), { recursive: true, mode: 0o700 })
   mkdirSync(join(root, 'brain'), { recursive: true, mode: 0o700 })
   const summariesDb = new Database(join(root, 'conversation_summaries.db'))
@@ -1000,6 +1002,54 @@ function makeWitness(
     permissionMode: 'auto',
   }
 }
+
+let settledStepMediaFixture:
+  | {
+      readonly storageRoot: string
+      readonly sourceSid: string
+      readonly mediaPath: string
+      readonly mismatchSid: string
+      readonly mismatchMediaPath: string
+    }
+  | undefined
+
+beforeAll(() => {
+  const storageRoot = makeStorageRoot(false)
+  const sourceSid = randomUUID()
+  const uploadedDir = join(storageRoot, 'brain', sourceSid, '.user_uploaded')
+  mkdirSync(uploadedDir, { recursive: true, mode: 0o700 })
+  const mediaPath = join(uploadedDir, 'shot.png')
+  writeFileSync(
+    mediaPath,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 1, 1, 1]),
+    { mode: 0o600 },
+  )
+
+  const mismatchSid = randomUUID()
+  const mismatchDir = join(storageRoot, 'brain', mismatchSid, '.user_uploaded')
+  mkdirSync(mismatchDir, { recursive: true, mode: 0o700 })
+  const mismatchMediaPath = join(mismatchDir, 'shot.png')
+  writeFileSync(
+    mismatchMediaPath,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9]),
+    { mode: 0o600 },
+  )
+
+  settledStepMediaFixture = {
+    storageRoot,
+    sourceSid,
+    mediaPath,
+    mismatchSid,
+    mismatchMediaPath,
+  }
+})
+
+afterAll(() => {
+  if (settledStepMediaFixture) {
+    rmSync(settledStepMediaFixture.storageRoot, { recursive: true, force: true })
+    settledStepMediaFixture = undefined
+  }
+})
 
 afterEach(() => {
   setAgySqliteFileTestHooksForTesting(undefined)
@@ -2247,14 +2297,16 @@ describe('agy-native-storage crash & retry idempotence', () => {
 describe('agy-native-storage Shard-1 security, CAS, WAL, and completeness invariants', () => {
   it('resolves primary Antigravity appDataDir from absolute ANTIGRAVITY_GEMINI_DIR or HOME fallback', () => {
     const absGeminiDir = join(tmpdir(), 'custom-gemini-root')
+    const aliceHome = join(tmpdir(), 'alice')
+    const bobHome = join(tmpdir(), 'bob')
+    expect(resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: absGeminiDir, HOME: aliceHome })).toBe(
+      join(absGeminiDir, 'antigravity-cli'),
+    )
     expect(
-      resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: absGeminiDir, HOME: '/Users/ignored' }),
-    ).toBe(join(absGeminiDir, 'antigravity-cli'))
-    expect(
-      resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: 'relative/gemini', HOME: '/Users/alice' }),
-    ).toBe(join('/Users/alice', '.gemini', 'antigravity-cli'))
-    expect(resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: '', HOME: '/Users/bob' })).toBe(
-      join('/Users/bob', '.gemini', 'antigravity-cli'),
+      resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: 'relative/gemini', HOME: aliceHome }),
+    ).toBe(join(aliceHome, '.gemini', 'antigravity-cli'))
+    expect(resolveAgyAppDataDir({ ANTIGRAVITY_GEMINI_DIR: '', HOME: bobHome })).toBe(
+      join(bobHome, '.gemini', 'antigravity-cli'),
     )
   })
 
@@ -2446,15 +2498,10 @@ describe('agy-native-storage Shard-1 security, CAS, WAL, and completeness invari
   })
 
   it('includes all copied step columns and external media SHA-256 in prefixHash and rejects inline/external media byte mismatches', () => {
-    const storageRoot = makeStorageRoot()
-    const sourceSid = randomUUID()
+    const fixture = settledStepMediaFixture!
+    const { storageRoot, sourceSid, mediaPath, mismatchSid, mismatchMediaPath } = fixture
     const { dbPath, trajectoryId } = createZeroTurnShell(storageRoot, sourceSid)
-
-    const uploadedDir = join(storageRoot, 'brain', sourceSid, '.user_uploaded')
-    mkdirSync(uploadedDir, { recursive: true, mode: 0o700 })
     const mediaBytes1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 1, 1, 1])
-    const mediaPath = join(uploadedDir, 'shot.png')
-    writeFileSync(mediaPath, mediaBytes1, { mode: 0o600 })
 
     const turn = appendCompletedTurn(storageRoot, sourceSid, trajectoryId, {
       executionId: 'exec-hash-cols',
@@ -2491,17 +2538,30 @@ describe('agy-native-storage Shard-1 security, CAS, WAL, and completeness invari
     }
 
     // 2. External `.user_uploaded` file diverging from inline media bytes MUST fail closed!
-    const mismatchedExternal = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9, 9, 9,
-    ])
-    writeFileSync(mediaPath, mismatchedExternal, { mode: 0o600 })
+    const { trajectoryId: mismatchTrajectoryId } = createZeroTurnShell(storageRoot, mismatchSid)
+    const mismatchTurn = appendCompletedTurn(storageRoot, mismatchSid, mismatchTrajectoryId, {
+      executionId: 'exec-hash-mismatch',
+      inputs: [
+        {
+          text: 'Check mismatched external media',
+          media: [
+            {
+              mimeType: 'image/png',
+              inlineData: mediaBytes1,
+              uri: `file://${mismatchMediaPath}`,
+            },
+          ],
+        },
+      ],
+      responses: [{ text: 'Mismatch baseline.' }],
+    })
     expect(() =>
       prepareAgyFork({
         storageRoot,
         cwd: storageRoot,
-        nativeSessionId: sourceSid,
-        nativeTurnId: 'exec-hash-cols',
-        responseHash: turn.responseHash,
+        nativeSessionId: mismatchSid,
+        nativeTurnId: 'exec-hash-mismatch',
+        responseHash: mismatchTurn.responseHash,
       }),
     ).toThrow(/inline media and external \.user_uploaded media bytes disagree/iu)
   })
@@ -3947,23 +4007,37 @@ describe('agy-native-storage Shard-1 security, CAS, WAL, and completeness invari
     // 3. WAL replaced (new inode/content) mid-read -> transient_churn!
     {
       const fx = createFallbackWalFixture()
+      const displacedWals: string[] = []
+      let replacements = 0
       setAgySqliteFileTestHooksForTesting({
         onBeforeVerifyUnchanged: ({ leafName }) => {
           if (leafName === `${fx.sid}.db`) {
             const replacement = Buffer.from(fx.walBytes)
-            replacement[replacement.length - 1] =
-              (replacement[replacement.length - 1]! ^ 0xff) & 0xff
+            if (process.platform !== 'win32') {
+              replacement[replacement.length - 1] =
+                (replacement[replacement.length - 1]! ^ 0xff) & 0xff
+            }
             const tmpWal = `${fx.walPath}.rep`
             writeFileSync(tmpWal, replacement)
+            // Windows permits moving a delete-shared WAL aside while a read view holds it.
+            // Replacing the open destination directly can fail before its identity changes.
+            if (process.platform === 'win32') {
+              const displacedWal = `${fx.walPath}.displaced-${replacements}`
+              renameSync(fx.walPath, displacedWal)
+              displacedWals.push(displacedWal)
+            }
             renameSync(tmpWal, fx.walPath)
+            replacements += 1
           }
         },
       })
       expect(
         readAgyTrajectoryIdentityDetailed({ appDataDir: fx.root, nativeSessionId: fx.sid }),
       ).toEqual({ status: 'transient_churn' })
+      expect(replacements).toBeGreaterThan(0)
       expect(getOpenAgySqliteViewCountForTesting()).toBe(0)
       setAgySqliteFileTestHooksForTesting(undefined)
+      for (const displacedWal of displacedWals) rmSync(displacedWal)
       expect(readdirSync(join(fx.root, 'conversations')).toSorted()).toEqual(fx.beforeFiles)
     }
 
@@ -4505,30 +4579,55 @@ describe('agy-native-storage Shard-1 security, CAS, WAL, and completeness invari
       setAgySqliteFileTestHooksForTesting(undefined)
     }
 
-    // 2. DB exists on open, then `conversations/` is replaced during read -> invalid!
+    // 2. Parent identity must stay fixed. Windows prevents the swap with the held directory handle.
     {
       const root = makeStorageRoot()
       const sid = randomUUID()
-      createZeroTurnShell(root, sid, undefined, { useWal: false })
+      const shell = createZeroTurnShell(root, sid, undefined, { useWal: false })
       const convDir = join(root, 'conversations')
       const movedConv = join(root, 'conversations-moved')
       const replacementConv = join(root, 'conversations-new')
       mkdirSync(replacementConv, { recursive: true })
       let swapped = false
+      let renameError: unknown
       setAgySqliteFileTestHooksForTesting({
         onAfterOpen: ({ leafName }) => {
           if (!swapped && leafName === `${sid}.db`) {
             swapped = true
+            if (process.platform === 'win32') {
+              try {
+                renameSync(convDir, movedConv)
+              } catch (error) {
+                renameError = error
+              }
+              return
+            }
             renameSync(convDir, movedConv)
             renameSync(replacementConv, convDir)
           }
         },
       })
       expect(readAgyTrajectoryIdentityDetailed({ appDataDir: root, nativeSessionId: sid })).toEqual(
-        { status: 'invalid' },
+        process.platform === 'win32'
+          ? { status: 'ok', trajectoryId: shell.trajectoryId, stepCount: 0 }
+          : { status: 'invalid' },
+      )
+      expect(swapped).toBe(true)
+      const renameCode = renameError instanceof Error ? Reflect.get(renameError, 'code') : ''
+      expect(String(renameCode)).toMatch(
+        process.platform === 'win32' ? /^(EPERM|EACCES|EBUSY)$/u : /^$/u,
       )
       expect(getOpenAgySqliteViewCountForTesting()).toBe(0)
       setAgySqliteFileTestHooksForTesting(undefined)
+      if (process.platform === 'win32') {
+        renameSync(convDir, movedConv)
+      } else {
+        rmSync(convDir, { recursive: true })
+      }
+      symlinkSync(movedConv, convDir)
+      expect(readAgyTrajectoryIdentityDetailed({ appDataDir: root, nativeSessionId: sid })).toEqual(
+        { status: 'invalid' },
+      )
     }
 
     // 3. Attempt 0 hits transient churn (EBUSY), then Attempt 1 encounters a permanent symlink violation:
@@ -5990,8 +6089,8 @@ describe('agy-native-storage Wave-1 native handle, schema pre-scan, WAL, plan co
         onBeforeVerifyUnchanged: ({ leafName }) => {
           if (leafName === `${sid}.db`) {
             bump += 1
-            const mutated = Buffer.from(wal)
-            mutated[mutated.length - 1] = bump & 0xff
+            // Grow the WAL tail on each check so Windows NTFS size/stat identity changes even within one clock tick.
+            const mutated = Buffer.concat([wal, Buffer.alloc(bump)])
             writeFileSync(`${shell.dbPath}-wal`, mutated)
           }
         },

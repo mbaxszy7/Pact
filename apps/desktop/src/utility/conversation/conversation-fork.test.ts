@@ -1,9 +1,9 @@
 import { eq } from 'drizzle-orm'
 import { randomUUID, createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 
 import type { AgentNativeForkInput, AgentNativeForkSourceInput } from '@pact/agent-runtime'
 import type {
@@ -132,6 +132,27 @@ vi.mock('./codex-agent-adapter.js', () => ({
   },
 }))
 const owned: Array<{ db: PactDatabase; flow: Conversation }> = []
+let templateDir: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateDir = await mkdtemp(join(tmpdir(), 'pact-fork-template-'))
+  templateDbPath = join(templateDir, 'template.sqlite')
+  const db = await PactDatabase.open({
+    filePath: templateDbPath,
+    migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
+  })
+  db.close()
+})
+
+afterAll(async () => {
+  if (templateDir) {
+    await rm(templateDir, { recursive: true, force: true })
+    templateDir = undefined
+    templateDbPath = undefined
+  }
+})
+
 afterEach(async () => {
   await Promise.all(
     owned.splice(0).map(async (item) => {
@@ -355,8 +376,9 @@ it('releases Fork owners and preserves one committed child through 100 success/f
     for (let cycle = 0; cycle < 100; cycle++) {
       native.hold = cycle % 3 === 2
       native.failCodex = cycle % 3 === 1
-      const filePath = join(directory, `cycle-${cycle}.sqlite`),
-        f = await fixture(filePath)
+      const filePath = join(directory, `cycle-${cycle}.sqlite`)
+      if (templateDbPath) await copyFile(templateDbPath, filePath)
+      const f = await fixture(filePath)
       const { operation } = await f.create()
       await vi.waitFor(
         () =>

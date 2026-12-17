@@ -183,23 +183,25 @@ it('refuses Undo while native work continues without a recording reservation', a
   }
 }, 30_000)
 
-async function fixture(agentId: RuntimeAgentId) {
+async function fixture(agentId: RuntimeAgentId, kind: 'git' | 'directory' = 'git') {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-native-recording-')))
   const projectDirectory = join(directory, 'project')
   await mkdir(projectDirectory)
   await writeFile(join(projectDirectory, 'file-1.ts'), 'export const value = 0\n')
   await writeFile(join(projectDirectory, 'file-2.ts'), 'export const value = 0\n')
   await writeFile(join(projectDirectory, 'late.ts'), 'export const late = false\n')
-  const gitEnv = {
-    ...process.env,
-    GIT_AUTHOR_NAME: 'Fixture',
-    GIT_AUTHOR_EMAIL: 'fixture@example.com',
-    GIT_COMMITTER_NAME: 'Fixture',
-    GIT_COMMITTER_EMAIL: 'fixture@example.com',
+  if (kind === 'git') {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.com',
+      GIT_COMMITTER_NAME: 'Fixture',
+      GIT_COMMITTER_EMAIL: 'fixture@example.com',
+    }
+    execFileSync('git', ['init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
+    execFileSync('git', ['add', '-A'], { cwd: projectDirectory, env: gitEnv })
+    execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
   }
-  execFileSync('git', ['init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
-  execFileSync('git', ['add', '-A'], { cwd: projectDirectory, env: gitEnv })
-  execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
   const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
   const projectId = randomUUID(),
     sessionId = randomUUID(),
@@ -208,7 +210,7 @@ async function fixture(agentId: RuntimeAgentId) {
     id: projectId,
     name: 'Native recording',
     directoryPath: projectDirectory,
-    kind: 'git',
+    kind,
     createdAt: timestamp,
   })
   db.sessionRepository.create(
@@ -424,7 +426,7 @@ it.each(['codex', 'claude'] as const)(
 )
 
 it('persists an attributed unavailable report without changing the completed root or work outcome', async () => {
-  const f = await fixture('claude')
+  const f = await fixture('claude', 'directory')
   native.unavailableReport = true
   try {
     const id = await f.send()
@@ -455,7 +457,7 @@ it('persists an attributed unavailable report without changing the completed roo
 })
 
 it('pauses the original foreground queue when its retained observer later loses work evidence', async () => {
-  const f = await fixture('codex')
+  const f = await fixture('codex', 'directory')
   const terminal = Promise.withResolvers<void>()
   native.terminalGate = terminal.promise
   try {
@@ -557,7 +559,7 @@ it('never auto-dispatches a peer-anchored queue while another current background
 }, 30_000)
 
 it('preserves honest unknown background state without locking explicit Send after dead owner exits', async () => {
-  const f = await fixture('codex')
+  const f = await fixture('codex', 'directory')
   try {
     const original = await f.send()
     const input = native.inputs.get(original)!
@@ -595,7 +597,7 @@ it.each([
 ] as const)(
   'keeps %s roots with %s output honestly unknown after restart while keeping Composer open for explicit Send',
   async (status, bodyState, failureKind) => {
-    const f = await fixture('codex')
+    const f = await fixture('codex', 'directory')
     try {
       const original = await f.send()
       const repo = f.db.conversationRepository
@@ -639,7 +641,7 @@ it.each([
 it.each(['missing', 'changed'] as const)(
   'omits backgroundStop and queues Send serially when live background executor authority is %s',
   async (authority) => {
-    const f = await fixture('codex')
+    const f = await fixture('codex', 'directory')
     try {
       const original = await f.send()
       // A pre-executor stored cursor has native identity but no process-control receipt.
@@ -764,7 +766,7 @@ it.each(['codex', 'claude'] as const)(
 
 it('S1-F2 & S1-F3: retains observer until foreground exits after Stop+settled and delivers independent background reports after root body failure', async () => {
   // 1. S1-F2: Stop after verified ended evidence, adapter synchronously reports settled BEFORE yielding final text.completed & turn.completed.
-  const f1 = await fixture('codex')
+  const f1 = await fixture('codex', 'directory')
   try {
     const pauseBeforeSettled = Promise.withResolvers<void>()
     const reachedPause = Promise.withResolvers<void>()
@@ -853,7 +855,7 @@ it('S1-F2 & S1-F3: retains observer until foreground exits after Stop+settled an
   }
 
   // 2. S1-F3: Root body output failure aborts archiveController, yet independent background report still persists.
-  const f2 = await fixture('claude')
+  const f2 = await fixture('claude', 'directory')
   try {
     const releaseBg = Promise.withResolvers<void>()
     let savedInput: AgentRunInput | undefined
@@ -948,9 +950,9 @@ it('S1-F2 & S1-F3: retains observer until foreground exits after Stop+settled an
   }
 })
 
-it('A-F6 & A-Advisory2: preserves pending/complete background report on shutdown behind archiveTail, surfaces post-foreground failureRecordingError on close, and keeps cross-Run session sequence strictly ascending', async () => {
+it('drains a pending background report during shutdown behind the root archive', async () => {
   // 1. A-F6a: Background report queued while archiveTail is busy still persists (complete or incomplete) across shutdown.
-  const f1 = await fixture('claude')
+  const f1 = await fixture('claude', 'directory')
   try {
     const holdRootBody = Promise.withResolvers<void>()
     let savedInput: AgentRunInput | undefined
@@ -1047,9 +1049,11 @@ it('A-F6 & A-Advisory2: preserves pending/complete background report on shutdown
   } finally {
     await f1.dispose()
   }
+})
 
-  // 2. A-F6b: Post-foreground archive failure whose failure-receipt write also fails still surfaces on close().
-  const f2 = await fixture('codex')
+it('surfaces a post-foreground archive failure when its failure receipt also fails', async () => {
+  // A-F6b: Post-foreground archive failure whose failure-receipt write also fails still surfaces on close().
+  const f2 = await fixture('codex', 'directory')
   try {
     let savedInput2: AgentRunInput | undefined
     native.customRun = async function* (agentId, executorId, input) {
@@ -1127,9 +1131,11 @@ it('A-F6 & A-Advisory2: preserves pending/complete background report on shutdown
   } finally {
     await f2.dispose().catch(() => undefined)
   }
+})
 
-  // 3. A-Advisory2: Real ConversationRuntimeCore.subscribe sees strictly ascending sequence across old-Run archive & new-Run foreground.
-  const f3 = await fixture('codex')
+it('publishes ascending sequences across background archive and foreground Runs', async () => {
+  // A-Advisory2: Real ConversationRuntimeCore.subscribe sees strictly ascending sequence across old-Run archive & new-Run foreground.
+  const f3 = await fixture('codex', 'directory')
   try {
     const observedSequences: number[] = []
     const unsubscribe = f3.flow.subscribe((patch) => {
@@ -1158,11 +1164,13 @@ it('A-F6 & A-Advisory2: preserves pending/complete background report on shutdown
   } finally {
     await f3.dispose()
   }
+})
 
-  // 4. Carbon A-2 / B-1: Through real RunExecutor + settleKnownNativeEnding, a truncated visible prefix
+it('preserves completed native outcome and background reporting after a failed visible response', async () => {
+  // Carbon A-2 / B-1: Through real RunExecutor + settleKnownNativeEnding, a truncated visible prefix
   // with verified `ended(completed)` + `turn.completed(failed)` keeps `status='failed'` and
   // `nativeOutcome='completed'` while still allowing valid background reports.
-  const f4 = await fixture('claude')
+  const f4 = await fixture('claude', 'directory')
   try {
     let savedInput4: AgentRunInput | undefined
     let savedExecutor4 = ''
@@ -1252,9 +1260,9 @@ it('A-F6 & A-Advisory2: preserves pending/complete background report on shutdown
   }
 })
 
-it('Carbon R2-A1 & R2-A3: lone-surrogate background report degrades with patch, unrecorded background error blocks settled/archive/quit/dispose, and >64 KiB archived answer drains before settleKnownNativeEnding', async () => {
+it('publishes unavailable evidence for a lone surrogate in a background report', async () => {
   // 1. R2-A1 Branch A: Lone UTF-16 surrogate in background report publishes unavailable patch + contentRevision=1
-  const f1 = await fixture('claude')
+  const f1 = await fixture('claude', 'directory')
   try {
     let savedInput1: AgentRunInput | undefined
     let savedExec1 = ''
@@ -1345,9 +1353,11 @@ it('Carbon R2-A1 & R2-A3: lone-surrogate background report degrades with patch, 
   } finally {
     await f1.dispose()
   }
+})
 
-  // 2. R2-A1 Branch B: Unrecorded background report failure propagates, blocks settled/archive/quit/dispose
-  const f2 = await fixture('claude')
+it('blocks settlement, archive, quit and disposal on an unrecorded background error', async () => {
+  // R2-A1 Branch B: Unrecorded background report failure propagates, blocks settled/archive/quit/dispose
+  const f2 = await fixture('claude', 'directory')
   try {
     let savedInput2: AgentRunInput | undefined
     let savedExec2 = ''
@@ -1433,10 +1443,12 @@ it('Carbon R2-A1 & R2-A3: lone-surrogate background report degrades with patch, 
   } finally {
     await f2.dispose().catch(() => undefined)
   }
+})
 
-  // 3. R2-A3: >64 KiB archived answer + foreground interrupt after ended(completed) drains before settleKnownNativeEnding
+it('drains large archived output before settling a known native ending after interrupt', async () => {
+  // R2-A3: >64 KiB archived answer + foreground interrupt after ended(completed) drains before settleKnownNativeEnding
   // with zero pact.output_unavailable and no premature finishCollaboration(runId, false).
-  const f3 = await fixture('codex')
+  const f3 = await fixture('codex', 'directory')
   try {
     const largeAnswer = 'Archived authoritative answer body. '.repeat(2100) // > 70 KiB
     const finishSpy = vi.spyOn(f3.db.conversationRepository, 'finishCollaboration')
@@ -1531,7 +1543,7 @@ it('Carbon R2-A1 & R2-A3: lone-surrogate background report degrades with patch, 
 
 it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI prefix and Work Log, and never masks real pre-dispatch failures', async () => {
   // 1. Stop BEFORE racing ended/completed: freezes visible text & Work Log, archives full body hidden, zero warning card.
-  const f1 = await fixture('codex')
+  const f1 = await fixture('codex', 'directory')
   try {
     const started = Promise.withResolvers<void>()
     const allowFinish = Promise.withResolvers<void>()
@@ -1675,7 +1687,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   }
 
   // 2. Verified ended/completed ALREADY committed BEFORE stop() -> preserves completed and full body.
-  const f2 = await fixture('codex')
+  const f2 = await fixture('codex', 'directory')
   try {
     const evidenceCommitted = Promise.withResolvers<void>()
     const releaseTail = Promise.withResolvers<void>()
@@ -1757,7 +1769,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   }
 
   // 3. Real pre-dispatch PermissionModeRejectedError racing with stop() -> stays failed (never masked as user_stopped).
-  const f3 = await fixture('claude')
+  const f3 = await fixture('claude', 'directory')
   try {
     const insideBootstrap = Promise.withResolvers<void>()
     native.customRun = (_agentId, _executorId, _input, signal) => ({
@@ -1799,7 +1811,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   }
 
   // 4. R2-F1: Pre-dispatch Stop sentinel ('Claude Code was interrupted.') settles cleanly without red Failed or warning card.
-  const f4 = await fixture('claude')
+  const f4 = await fixture('claude', 'directory')
   try {
     const insideBootstrap4 = Promise.withResolvers<void>()
     native.customRun = (_agentId, _executorId, _input, signal) => ({
@@ -1850,7 +1862,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
 
   // 5. Carbon F1 + Astra #6: Pre-dispatch Stop after `session.started` discards fresh 0-turn binding
   // so Run 2 starts fresh without `context_resume_failed`, and concurrent `send()` during Stop drain is rejected.
-  const f5 = await fixture('claude')
+  const f5 = await fixture('claude', 'directory')
   try {
     const started5 = Promise.withResolvers<void>()
     const releaseDrain5 = Promise.withResolvers<void>()
@@ -1961,7 +1973,7 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   }
 
   // 6. Retired @all route is rejected cleanly before creating any Run or ActiveExecution.
-  const f6 = await fixture('claude')
+  const f6 = await fixture('claude', 'directory')
   try {
     const drafts6 = f6.db.conversationRepository.readPage({
       scope: 'drafts',
@@ -1986,12 +1998,12 @@ it('Clean User Stop Option 1: enforces stop-vs-completed ordering, freezes UI pr
   }
 }, 20_000)
 
-it('Carbon Final Finding 2: restores 0-turn and ready bindings across sync and async NativeInputWithheldError settlement', async () => {
+it('discards a fresh binding after input is withheld and native close settles asynchronously', async () => {
   // 1. Fresh 0-turn session (schedulingSettings.enabled = false):
   //    generator throws NativeInputWithheldError BEFORE delayed reportNativeEffects('settled', 'workflow_input_withheld')
   //    arrives (simulating Claude child close after throw). The 0-turn binding MUST be discarded cleanly,
   //    sessionIssues must stay empty, and the next send() must start fresh.
-  const f1 = await fixture('claude')
+  const f1 = await fixture('claude', 'directory')
   try {
     let run1Input: AgentRunInput | undefined
     let run2NativeSessionId: string | undefined = 'sentinel'
@@ -2097,12 +2109,14 @@ it('Carbon Final Finding 2: restores 0-turn and ready bindings across sync and a
   } finally {
     await f1.dispose()
   }
+})
 
-  // 2. Established 'ready' binding (Turn 1 completed; schedulingSettings.enabled = false):
+it('keeps a ready binding after synchronous settlement of withheld input', async () => {
+  // Established 'ready' binding (Turn 1 completed; schedulingSettings.enabled = false):
   //    Turn 2 yields session.started, synchronously reports settled('workflow_input_withheld') BEFORE
   //    throwing NativeInputWithheldError. Binding MUST remain { state: 'active', continuationState: 'ready' },
   //    inputGate MUST remain 'open' with zero SessionWarningCard, and Turn 3 reuses the binding.
-  const f2 = await fixture('codex')
+  const f2 = await fixture('codex', 'directory')
   try {
     let callNum = 0
     let turn3NativeSessionId: string | undefined

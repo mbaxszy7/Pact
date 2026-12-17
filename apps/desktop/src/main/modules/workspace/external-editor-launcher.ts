@@ -591,7 +591,8 @@ export async function resolveSafeTargetPath(input: {
 }
 
 function normalizePathForCompare(value: string, caseInsensitive: boolean): string {
-  const slashes = caseInsensitive ? value.replaceAll('\\', '/') : value
+  const slashes =
+    caseInsensitive || process.platform === 'win32' ? value.replaceAll('\\', '/') : value
   const trimmed = slashes.replace(/\/+$/u, '')
   const normalized = trimmed === '' && slashes.startsWith('/') ? '/' : trimmed
   return caseInsensitive ? normalized.toLowerCase() : normalized

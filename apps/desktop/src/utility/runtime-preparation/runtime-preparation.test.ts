@@ -13,7 +13,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -143,6 +143,9 @@ async function executable(
   authExit: number,
   version = agentId === 'claude' ? '2.1.272 (Claude Code)' : 'codex-cli 0.159.2',
 ): Promise<string> {
+  if (process.platform === 'win32') {
+    return windowsExecutable(agentId, versionExit, authExit, 'cmd', version)
+  }
   const directory = await mkdtemp(join(tmpdir(), 'pact-runtime-handler-'))
   temporaryDirectories.push(directory)
   const path = join(directory, agentId)
@@ -339,6 +342,34 @@ if (args[0] === 'acp') {
   const cmdPath = join(directory, 'agy.cmd')
   await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`)
   return { path: cmdPath, directory, factsPath }
+}
+
+async function writeNodeCliFixture(
+  dir: string,
+  baseName: string,
+  bodyWithoutShebang: string,
+): Promise<string> {
+  if (process.platform === 'win32') {
+    const scriptPath = join(dir, `${baseName}.script.mjs`)
+    const cmdPath = join(dir, `${baseName}.cmd`)
+    await writeFile(scriptPath, bodyWithoutShebang, 'utf8')
+    await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8')
+    return cmdPath
+  }
+  const execPath = join(dir, baseName)
+  await writeFile(execPath, `#!${process.execPath}\n${bodyWithoutShebang}`, { mode: 0o755 })
+  await chmod(execPath, 0o755)
+  return execPath
+}
+
+async function bumpExecutableFingerprint(executablePath: string): Promise<void> {
+  const oldText = await readFile(executablePath, 'utf8')
+  const suffix =
+    process.platform === 'win32' && /\.cmd$/iu.test(executablePath)
+      ? '\r\nrem bump file size for fingerprint change\r\n'
+      : '\n// bump file size for fingerprint change\n'
+  await writeFile(executablePath, `${oldText}${suffix}`, { mode: 0o755 })
+  if (process.platform !== 'win32') await chmod(executablePath, 0o755)
 }
 
 async function windowsExecutable(
@@ -1250,11 +1281,10 @@ describe('Runtime version compatibility through real CLI probes', () => {
       temporaryDirectories.push(hookDir)
       const factsPath = join(hookDir, 'agy-hook-facts.jsonl')
       const gateFile = join(hookDir, 'gate')
-      const agyHookScript = join(hookDir, 'agy-hook-bin.mjs')
-      await writeFile(
-        agyHookScript,
-        `#!${process.execPath}
-import { appendFileSync, existsSync } from 'node:fs'
+      const agyHookScript = await writeNodeCliFixture(
+        hookDir,
+        'agy-hook-bin.mjs',
+        `import { appendFileSync, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const factsPath = ${JSON.stringify(factsPath)}
 const gateFile = ${JSON.stringify(gateFile)}
@@ -1294,9 +1324,7 @@ if (args[0] === 'acp') {
   rl.on('close', () => process.exit(0))
 }
 `,
-        { mode: 0o755 },
       )
-      await chmod(agyHookScript, 0o755)
       const [claude, codex] = await Promise.all([
         versionExecutable('claude', '2.1.272 (Claude Code)'),
         versionExecutable('codex', 'codex-cli 0.159.2'),
@@ -1410,12 +1438,11 @@ if (args[0] === 'acp') {
       temporaryDirectories.push(dir)
       const modeFile = join(dir, 'agy-mode.txt')
       const factsPath = join(dir, 'agy-cache-facts.jsonl')
-      const agyBin = join(dir, 'agy-dynamic.mjs')
       await writeFile(modeFile, 'ready', 'utf8')
-      await writeFile(
-        agyBin,
-        `#!${process.execPath}
-import { appendFileSync, readFileSync } from 'node:fs'
+      const agyBin = await writeNodeCliFixture(
+        dir,
+        'agy-dynamic.mjs',
+        `import { appendFileSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const modeFile = ${JSON.stringify(modeFile)}
 const factsPath = ${JSON.stringify(factsPath)}
@@ -1455,9 +1482,7 @@ if (args[0] === 'acp') {
   }
 }
 `,
-        { mode: 0o755 },
       )
-      await chmod(agyBin, 0o755)
       const [claude, codex] = await Promise.all([
         versionExecutable('claude', '2.1.272 (Claude Code)'),
         versionExecutable('codex', 'codex-cli 0.159.2'),
@@ -1467,9 +1492,6 @@ if (args[0] === 'acp') {
         hasCompletedFirstUseSetup: () => true,
       }
       const prep = trackPreparation(new RuntimePreparation(returningRepo, { env }))
-
-      let virtualNow = 1_700_000_000_000
-      vi.spyOn(Date, 'now').mockImplementation(() => virtualNow)
 
       // 1. Initial probe spawns once; subsequent reads within TTL hit positive cache with zero extra spawns.
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
@@ -1503,12 +1525,18 @@ if (args[0] === 'acp') {
       expect(await readSpawnCount()).toBe(3)
 
       // 3. Process-lifetime readyCache survives past 180s with ZERO extra spawns while binary stat matches.
-      virtualNow += 181_000
       await writeFile(modeFile, 'timeout', 'utf8')
-      expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
-        ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
-      })
+      // The native Windows helper validates absolute deadlines against the OS clock.
+      // Advance the clock only for the read that must be served without spawning.
+      const cacheClock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 181_000)
+      try {
+        expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
+          ok: true,
+          value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        })
+      } finally {
+        cacheClock.mockRestore()
+      }
       expect(await readSpawnCount()).toBe(3)
 
       // 4. Manual forceRefresh returns honest `cannot_verify` on timeout (never `startup_failed`),
@@ -1584,8 +1612,7 @@ if (args[0] === 'acp') {
       })
       expect(await readSpawnCount()).toBe(8)
 
-      const oldText = await readFile(agyBin, 'utf8')
-      await writeFile(agyBin, `${oldText}\n// bumped binary\n`, { mode: 0o755 })
+      await bumpExecutableFingerprint(agyBin)
       await writeFile(modeFile, 'outdated', 'utf8')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
@@ -1797,11 +1824,10 @@ if (args[0] === 'acp') {
       //    and fingerprint-change downgrade (`ready -> unsupported_version`) emits invalidation!
       const claudeModeFile = join(dir, 'claude-mode.txt')
       await writeFile(claudeModeFile, 'slow_ready', 'utf8')
-      const claudeBin = join(dir, 'claude-dynamic.mjs')
-      await writeFile(
-        claudeBin,
-        `#!${process.execPath}
-import { readFileSync } from 'node:fs'
+      const claudeBin = await writeNodeCliFixture(
+        dir,
+        'claude-dynamic.mjs',
+        `import { readFileSync } from 'node:fs'
 const mode = readFileSync(${JSON.stringify(claudeModeFile)}, 'utf8').trim()
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
@@ -1823,9 +1849,7 @@ if (args[0] === '--version') {
   process.exit(0)
 }
 `,
-        { mode: 0o755 },
       )
-      await chmod(claudeBin, 0o755)
       const [codex, agy] = await Promise.all([
         versionExecutable('codex', 'codex-cli 0.159.2'),
         agyExecutable({ cliVersion: '1.5.15', behavior: 'ready' }),
@@ -1859,11 +1883,7 @@ if (args[0] === '--version') {
       await new Promise((r) => setTimeout(r, 300))
       const beforeDowngradeInvalidations = invalidations.length
       await writeFile(claudeModeFile, 'outdated', 'utf8')
-      await writeFile(
-        claudeBin,
-        (await readFile(claudeBin, 'utf8')) + '\n// bump file size for fingerprint change\n',
-        { mode: 0o755 },
-      )
+      await bumpExecutableFingerprint(claudeBin)
       expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
         ok: true,
         value: { agentId: 'claude', state: 'unsupported_version' },
@@ -1884,24 +1904,24 @@ if (args[0] === '--version') {
       //    once selectedPath reappears on disk, lookupReadyCache invalidates fallback so selectedPath wins!
       const pathDir = join(dir, 'path-bin')
       await mkdir(pathDir, { recursive: true })
-      const fallbackCodex = join(pathDir, 'codex')
-      await writeFile(
-        fallbackCodex,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.2\\n')
+      const fallbackCodex = await writeNodeCliFixture(
+        pathDir,
+        'codex',
+        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.2\\n')
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(fallbackCodex, 0o755)
-      const missingSelectedCodex = join(dir, 'selected-codex')
+      const missingSelectedCodex = join(
+        dir,
+        process.platform === 'win32' ? 'selected-codex.cmd' : 'selected-codex',
+      )
       const fallbackPrep = trackPreparation(
         new RuntimePreparation(
           {
             ...repository({ claude: claudeBin, codex: missingSelectedCodex, agy: agy.path }),
             hasCompletedFirstUseSetup: () => true,
           },
-          { env: { ...env, PATH: `${pathDir}:${env.PATH ?? ''}` } },
+          { env: { ...env, PATH: `${pathDir}${delimiter}${env.PATH ?? ''}` } },
         ),
       )
       expect(await fallbackPrep.inspectProviderReadiness('codex')).toMatchObject({
@@ -1909,15 +1929,13 @@ process.exit(0)
         value: { agentId: 'codex', state: 'ready', executablePath: fallbackCodex },
       })
       // Restore explicit selectedPath on disk: next read MUST switch to selectedPath!
-      await writeFile(
-        missingSelectedCodex,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.9\\n')
+      await writeNodeCliFixture(
+        dir,
+        'selected-codex',
+        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.9\\n')
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(missingSelectedCodex, 0o755)
       expect(await fallbackPrep.inspectProviderReadiness('codex')).toMatchObject({
         ok: true,
         value: {
@@ -1931,11 +1949,10 @@ process.exit(0)
       // 3. S2-7: First-use setup NEVER absorbs timeout, even if readyCache was previously warm.
       const agyModeFile = join(dir, 'agy-firstuse-mode.txt')
       await writeFile(agyModeFile, 'ready', 'utf8')
-      const agyToggle = join(dir, 'agy-toggle.mjs')
-      await writeFile(
-        agyToggle,
-        `#!${process.execPath}
-import { readFileSync } from 'node:fs'
+      const agyToggle = await writeNodeCliFixture(
+        dir,
+        'agy-toggle.mjs',
+        `import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const mode = readFileSync(${JSON.stringify(agyModeFile)}, 'utf8').trim()
 if (process.argv[2] === '--version') { process.stdout.write('1.5.15\\n'); process.exit(0) }
@@ -1950,9 +1967,7 @@ if (mode === 'timeout') { setInterval(() => {}, 1000) } else {
   rl.on('close', () => process.exit(0))
 }
 `,
-        { mode: 0o755 },
       )
-      await chmod(agyToggle, 0o755)
       const firstUsePrep = trackPreparation(
         new RuntimePreparation(
           {
@@ -1984,12 +1999,11 @@ if (mode === 'timeout') { setInterval(() => {}, 1000) } else {
       //    `unsupported_version` survives a subsequent transient `cannot_verify` for Usage;
       //    and `cannot_verify <-> authentication_required` emits invalidation.
       const swapModeFile = join(dir, 'claude-r2-mode.txt')
-      const swapBin = join(dir, 'claude-r2-bin')
       await writeFile(swapModeFile, 'old_version', 'utf8')
-      await writeFile(
-        swapBin,
-        `#!${process.execPath}
-import { readFileSync } from 'node:fs'
+      const swapBin = await writeNodeCliFixture(
+        dir,
+        'claude-r2-bin',
+        `import { readFileSync } from 'node:fs'
 const mode = readFileSync(${JSON.stringify(swapModeFile)}, 'utf8').trim()
 if (process.argv[2] === '--version') {
   if (mode === 'old_version') { process.stdout.write('2.0.0 (Claude Code)\\n'); process.exit(0) }
@@ -2003,9 +2017,7 @@ if (process.argv[2] === '--version') {
   process.exit(0)
 }
 `,
-        { mode: 0o755 },
       )
-      await chmod(swapBin, 0o755)
       const r2Prep = trackPreparation(
         new RuntimePreparation(
           {
@@ -2055,20 +2067,16 @@ if (process.argv[2] === '--version') {
       const loBinDir = join(dir, 'lo-bin')
       await mkdir(hiBinDir, { recursive: true })
       await mkdir(loBinDir, { recursive: true })
-      const loCodex = join(loBinDir, 'codex')
-      const hiCodex = join(hiBinDir, 'codex')
-      await writeFile(
-        loCodex,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.159.2\\n'); process.exit(0) }
+      const loCodex = await writeNodeCliFixture(
+        loBinDir,
+        'codex',
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.159.2\\n'); process.exit(0) }
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(loCodex, 0o755)
       const pathPrecEnv: NodeJS.ProcessEnv = {
         ...env,
-        PATH: `${hiBinDir}:${loBinDir}:${env.PATH ?? ''}`,
+        PATH: [hiBinDir, loBinDir, env.PATH ?? ''].filter(Boolean).join(delimiter),
       }
       const pathPrecPrep = trackPreparation(
         new RuntimePreparation(
@@ -2085,15 +2093,13 @@ process.exit(0)
         value: { agentId: 'codex', state: 'ready', executablePath: loCodex },
       })
       // Drop a higher-priority codex into hiBinDir (earlier on PATH) -> readyCache MUST bust!
-      await writeFile(
-        hiCodex,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.165.0\\n'); process.exit(0) }
+      const hiCodex = await writeNodeCliFixture(
+        hiBinDir,
+        'codex',
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.165.0\\n'); process.exit(0) }
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(hiCodex, 0o755)
       expect(await pathPrecPrep.inspectProviderReadiness('codex')).toMatchObject({
         ok: true,
         value: {
@@ -2127,16 +2133,13 @@ process.exit(0)
       const dir130 = join(dir, 'path-130')
       await mkdir(dir129, { recursive: true })
       await mkdir(dir130, { recursive: true })
-      const codex130 = join(dir130, 'codex')
-      await writeFile(
-        codex130,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+      const codex130 = await writeNodeCliFixture(
+        dir130,
+        'codex',
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(codex130, 0o755)
       const longPathPrep = trackPreparation(
         new RuntimePreparation(
           {
@@ -2144,23 +2147,25 @@ process.exit(0)
             readSelectedExecutablePath: () => undefined,
             saveSelectedExecutablePath: vi.fn<() => void>(),
           },
-          { env: { ...env, PATH: [...dummyDirs, dir129, dir130, env.PATH ?? ''].join(':') } },
+          {
+            env: {
+              ...env,
+              PATH: [...dummyDirs, dir129, dir130, env.PATH ?? ''].filter(Boolean).join(delimiter),
+            },
+          },
         ),
       )
       expect(await longPathPrep.inspectProviderReadiness('codex')).toMatchObject({
         ok: true,
         value: { agentId: 'codex', state: 'ready', executablePath: codex130 },
       })
-      const codex129 = join(dir129, 'codex')
-      await writeFile(
-        codex129,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.170.0\\n'); process.exit(0) }
+      const codex129 = await writeNodeCliFixture(
+        dir129,
+        'codex',
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.170.0\\n'); process.exit(0) }
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await chmod(codex129, 0o755)
       expect(await longPathPrep.inspectProviderReadiness('codex')).toMatchObject({
         ok: true,
         value: {
@@ -2188,26 +2193,20 @@ process.exit(0)
       const slowClaudeGate = new Promise<void>((resolve) => {
         releaseSlowClaude = resolve
       })
-      const codexV1 = join(dir, 'r5-codex')
-      const claudeSlow = join(dir, 'r5-claude')
-      await writeFile(
-        codexV1,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+      const codexV1 = await writeNodeCliFixture(
+        dir,
+        'r5-codex',
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
 process.exit(0)
 `,
-        { mode: 0o755 },
       )
-      await writeFile(
-        claudeSlow,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
+      const claudeSlow = await writeNodeCliFixture(
+        dir,
+        'r5-claude',
+        `if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
 setTimeout(() => { process.stdout.write('{"loggedIn":true}\\n'); process.exit(0) }, 600)
 `,
-        { mode: 0o755 },
       )
-      await chmod(codexV1, 0o755)
-      await chmod(claudeSlow, 0o755)
       const r5Prep = trackPreparation(
         new RuntimePreparation(
           {
@@ -2252,26 +2251,23 @@ setTimeout(() => { process.stdout.write('{"loggedIn":true}\\n'); process.exit(0)
       // R7-2B-2: Superseded `selectExecutable` cannot overwrite a newer selection in SQLite!
       let persistedPath: string | undefined = codexV1
       const savedPaths: string[] = []
-      const slowPath = join(dir, 'r7-slow-claude')
-      const fastPath = join(dir, 'r7-fast-claude')
-      await writeFile(
-        slowPath,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { setTimeout(() => { process.stdout.write('9.9.9\\n'); process.exit(0) }, 350); return }
+      const slowPath = await writeNodeCliFixture(
+        dir,
+        'r7-slow-claude',
+        `if (process.argv[2] === '--version') {
+  setTimeout(() => { process.stdout.write('9.9.9\\n'); process.exit(0) }, 350)
+} else {
+  process.stdout.write('{"loggedIn":true}\\n')
+}
+`,
+      )
+      const fastPath = await writeNodeCliFixture(
+        dir,
+        'r7-fast-claude',
+        `if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
 process.stdout.write('{"loggedIn":true}\\n')
 `,
-        { mode: 0o755 },
       )
-      await writeFile(
-        fastPath,
-        `#!${process.execPath}
-if (process.argv[2] === '--version') { process.stdout.write('9.9.9\\n'); process.exit(0) }
-process.stdout.write('{"loggedIn":true}\\n')
-`,
-        { mode: 0o755 },
-      )
-      await chmod(slowPath, 0o755)
-      await chmod(fastPath, 0o755)
       const r7Prep = trackPreparation(
         new RuntimePreparation(
           {

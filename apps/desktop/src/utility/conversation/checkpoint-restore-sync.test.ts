@@ -1,9 +1,18 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  copyFile,
+  cp as copyDirectory,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentNativeForkInput,
@@ -173,18 +182,40 @@ const defaultSettings: DefaultSessionSettings = {
   roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
+let templateRoot: string | undefined
+let templateRepo: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-restore-fork-tpl-')))
+  templateRepo = join(templateRoot, 'repo')
+  templateDbPath = join(templateRoot, 'pact.sqlite')
+  await mkdir(join(templateRepo, 'src'), { recursive: true })
+  git(templateRepo, ['init', '--quiet'])
+  await writeFile(join(templateRepo, 'src', 'app.ts'), 'export const version = 0\n')
+  git(templateRepo, ['add', '-A'])
+  git(templateRepo, ['commit', '-m', 'initial', '--quiet'])
+  const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  templateDb.close()
+})
+
+afterAll(async () => {
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true })
+    templateRoot = undefined
+    templateRepo = undefined
+    templateDbPath = undefined
+  }
+})
+
 async function createEndToEndFixture(options: { claudeFullAccess?: boolean } = {}) {
   const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-restore-fork-')))
   const projectRoot = join(base, 'repo')
   const storageRoot = join(base, 'storage')
   const dbPath = join(base, 'pact.sqlite')
-  await mkdir(join(projectRoot, 'src'), { recursive: true })
   await mkdir(storageRoot, { recursive: true })
-
-  git(projectRoot, ['init', '--quiet'])
-  await writeFile(join(projectRoot, 'src', 'app.ts'), 'export const version = 0\n')
-  git(projectRoot, ['add', '-A'])
-  git(projectRoot, ['commit', '-m', 'initial', '--quiet'])
+  await copyDirectory(templateRepo!, projectRoot, { recursive: true })
+  await copyFile(templateDbPath!, dbPath)
 
   const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
   const now = new Date().toISOString()
@@ -452,482 +483,575 @@ describe('CrossAgentContextBroker workspaceStateEvents bounds', () => {
 })
 
 describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end', () => {
-  it('previews targetAnchor + forkEligibility and restores files with neutral system divider and Layer 1 sync', async () => {
-    const f = await createEndToEndFixture()
-    const turn2CheckpointId = f.postCheckpointIds[1]!
-    const turn2MessageId = f.turns[1]!.assistantMsgId
+  describe('default 3-turn session fixture', () => {
+    let f: Awaited<ReturnType<typeof createEndToEndFixture>>
 
-    const turn2Preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-    })
-    expect(turn2Preview.ok).toBe(true)
-    if (!turn2Preview.ok) return
-    expect(turn2Preview.value.targetAnchor).toMatchObject({
-      agentId: 'codex',
-      messageId: turn2MessageId,
-      preview: 'Refined retry policy in src/app.ts.',
-    })
-    expect(turn2Preview.value.forkEligibility).toMatchObject({
-      eligible: true,
-      reason: null,
-      targetMessageId: turn2MessageId,
-      messageRevision: 0,
-      settingsRevision: 1,
-      fullAccessAgents: [],
-    })
-    expect(turn2Preview.value.forkEligibility?.sourceRevision).toBeTruthy()
-
-    const baselinePreview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: f.baselineCheckpoint.id,
-    })
-    expect(baselinePreview.ok).toBe(true)
-    if (!baselinePreview.ok) return
-    expect(baselinePreview.value.forkEligibility?.eligible).toBe(false)
-    expect(baselinePreview.value.targetAnchor).toBeNull()
-
-    // Execute Restore only (no fork).
-    const restored = await f.flow.restoreSessionCheckpoint({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      expectedLiveTreeOid: turn2Preview.value.liveTreeOid,
-    })
-    expect(restored.ok).toBe(true)
-    if (!restored.ok) return
-    expect(restored.value.appliedFileCount).toBe(1)
-    expect(restored.value.protectiveCheckpoint).not.toBeNull()
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 2\n',
-    )
-
-    // Live patch emitted neutral system divider with protectiveCheckpointAvailable = true.
-    const dividerPatch = f.patches.find((patch) =>
-      patch.messages.some((change) => change.message?.workspaceRestore !== undefined),
-    )
-    expect(dividerPatch).toBeDefined()
-    const dividerChange = dividerPatch!.messages[0]!
-    const dividerMessage = dividerChange.message
-    expect(dividerMessage.role).toBe('system')
-    expect(dividerChange.mode).toBe('replace')
-    expect(dividerChange.text).toBe('Restored 1 file')
-    expect(dividerMessage.workspaceRestore).toMatchObject({
-      targetCheckpointId: turn2CheckpointId,
-      protectiveCheckpointId: restored.value.protectiveCheckpoint!.id,
-      protectiveCheckpointAvailable: true,
-      appliedFileCount: 1,
+    beforeEach(async () => {
+      f = await createEndToEndFixture()
     })
 
-    // Both Agents now have the Layer 1 workspace.checkpoint_restored sync event unseen.
-    for (const agentId of ['claude', 'codex'] as const) {
-      const unseen = f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, agentId, 1)
-      expect(unseen).toHaveLength(1)
-      expect(unseen[0]).toMatchObject({
-        kind: 'checkpoint_restored',
+    it('previews targetAnchor + forkEligibility and restores files with neutral system divider and Layer 1 sync', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+
+      const turn2Preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
         checkpointId: turn2CheckpointId,
-        appliedFileCount: 1,
-        files: [{ path: 'src/app.ts', action: 'modify' }],
       })
-    }
-  })
+      expect(turn2Preview.ok).toBe(true)
+      if (!turn2Preview.ok) return
+      expect(turn2Preview.value.targetAnchor).toMatchObject({
+        agentId: 'codex',
+        messageId: turn2MessageId,
+        preview: 'Refined retry policy in src/app.ts.',
+      })
+      expect(turn2Preview.value.forkEligibility).toMatchObject({
+        eligible: true,
+        reason: null,
+        targetMessageId: turn2MessageId,
+        messageRevision: 0,
+        settingsRevision: 1,
+        fullAccessAgents: [],
+      })
+      expect(turn2Preview.value.forkEligibility?.sourceRevision).toBeTruthy()
 
-  it('restores disk and forks cleanly without sourceRevision self-collision, keeping child clean and supporting idempotent replay', async () => {
-    const f = await createEndToEndFixture()
-    const turn2CheckpointId = f.postCheckpointIds[1]!
-    const turn2MessageId = f.turns[1]!.assistantMsgId
-    const preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-    })
-    expect(preview.ok).toBe(true)
-    if (!preview.ok) return
-    const eligibility = preview.value.forkEligibility!
-    const operationId = randomUUID()
+      const baselinePreview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: f.baselineCheckpoint.id,
+      })
+      expect(baselinePreview.ok).toBe(true)
+      if (!baselinePreview.ok) return
+      expect(baselinePreview.value.forkEligibility?.eligible).toBe(false)
+      expect(baselinePreview.value.targetAnchor).toBeNull()
 
-    const result = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId,
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      expectedLiveTreeOid: preview.value.liveTreeOid,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(result.value.restoreResult.appliedFileCount).toBe(1)
-    expect(result.value.restoreResult.protectiveCheckpoint).not.toBeNull()
-    expect(result.value.fork.status).toBe('created')
-    if (result.value.fork.status !== 'created') return
+      // Execute Restore only (no fork).
+      const restored = await f.flow.restoreSessionCheckpoint({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: turn2Preview.value.liveTreeOid,
+      })
+      expect(restored.ok).toBe(true)
+      if (!restored.ok) return
+      expect(restored.value.appliedFileCount).toBe(1)
+      expect(restored.value.protectiveCheckpoint).not.toBeNull()
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 2\n',
+      )
 
-    const childSessionId = result.value.fork.operation.sessionId
-    await vi.waitFor(() =>
-      expect(f.db.conversationRepository.forkOperation(childSessionId)?.ready).toBe(true),
-    )
-
-    // Disk matches Turn 2.
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 2\n',
-    )
-
-    // Parent gets the "Restored 1 file & forked" divider + Layer 1 sync event.
-    const parentMessages = f.db.conversationRepository.read(f.sessionId).messages
-    const parentDivider = parentMessages.find((message) => message.workspaceRestore !== undefined)
-    expect(parentDivider).toMatchObject({
-      role: 'system',
-      content: 'Restored 1 file & forked',
-      workspaceRestore: {
+      // Live patch emitted neutral system divider with protectiveCheckpointAvailable = true.
+      const dividerPatch = f.patches.find((patch) =>
+        patch.messages.some((change) => change.message?.workspaceRestore !== undefined),
+      )
+      expect(dividerPatch).toBeDefined()
+      const dividerChange = dividerPatch!.messages[0]!
+      const dividerMessage = dividerChange.message
+      expect(dividerMessage.role).toBe('system')
+      expect(dividerChange.mode).toBe('replace')
+      expect(dividerChange.text).toBe('Restored 1 file')
+      expect(dividerMessage.workspaceRestore).toMatchObject({
         targetCheckpointId: turn2CheckpointId,
-        protectiveCheckpointId: result.value.restoreResult.protectiveCheckpoint!.id,
+        protectiveCheckpointId: restored.value.protectiveCheckpoint!.id,
         protectiveCheckpointAvailable: true,
         appliedFileCount: 1,
-        forkedSessionId: childSessionId,
-      },
-    })
-    expect(
-      f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
-    ).toHaveLength(1)
+      })
 
-    // Child session contains ONLY Turn 1 & Turn 2 messages (4 total), NO restore divider, and ZERO unseen sync events.
-    const childMessages = f.db.conversationRepository.read(childSessionId).messages
-    expect(childMessages).toHaveLength(4)
-    expect(childMessages.some((message) => message.workspaceRestore !== undefined)).toBe(false)
-    expect(
-      f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'claude'),
-    ).toEqual([])
-    expect(f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'codex')).toEqual(
-      [],
-    )
-
-    // [MED-4]: Idempotent replay with the same operationId returns the truthful persisted receipt
-    // without re-mutating disk, and rejects mismatched checkpointId or ordinary forkSession operationIds.
-    await writeFile(join(f.projectRoot, 'src', 'app.ts'), 'export const version = 99\n')
-    const replay = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId,
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    expect(replay).toMatchObject({
-      ok: true,
-      value: {
-        restoreResult: {
+      // Both Agents now have the Layer 1 workspace.checkpoint_restored sync event unseen.
+      for (const agentId of ['claude', 'codex'] as const) {
+        const unseen = f.db.conversationRepository.unseenWorkspaceStateEvents(
+          f.sessionId,
+          agentId,
+          1,
+        )
+        expect(unseen).toHaveLength(1)
+        expect(unseen[0]).toMatchObject({
+          kind: 'checkpoint_restored',
+          checkpointId: turn2CheckpointId,
           appliedFileCount: 1,
-          protectiveCheckpoint: { id: result.value.restoreResult.protectiveCheckpoint!.id },
+          files: [{ path: 'src/app.ts', action: 'modify' }],
+        })
+      }
+    })
+
+    it('restores disk and forks cleanly without sourceRevision self-collision, keeping child clean and supporting idempotent replay', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      const eligibility = preview.value.forkEligibility!
+      const operationId = randomUUID()
+
+      const result = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId,
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: preview.value.liveTreeOid,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.value.restoreResult.appliedFileCount).toBe(1)
+      expect(result.value.restoreResult.protectiveCheckpoint).not.toBeNull()
+      expect(result.value.fork.status).toBe('created')
+      if (result.value.fork.status !== 'created') return
+
+      const childSessionId = result.value.fork.operation.sessionId
+      await vi.waitFor(
+        () => expect(f.db.conversationRepository.forkOperation(childSessionId)?.ready).toBe(true),
+        { interval: 10 },
+      )
+
+      // Disk matches Turn 2.
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 2\n',
+      )
+
+      // Parent gets the "Restored 1 file & forked" divider + Layer 1 sync event.
+      const parentMessages = f.db.conversationRepository.read(f.sessionId).messages
+      const parentDivider = parentMessages.find((message) => message.workspaceRestore !== undefined)
+      expect(parentDivider).toMatchObject({
+        role: 'system',
+        content: 'Restored 1 file & forked',
+        workspaceRestore: {
+          targetCheckpointId: turn2CheckpointId,
+          protectiveCheckpointId: result.value.restoreResult.protectiveCheckpoint!.id,
+          protectiveCheckpointAvailable: true,
+          appliedFileCount: 1,
+          forkedSessionId: childSessionId,
         },
-        fork: {
-          status: 'created',
-          operation: { sessionId: childSessionId },
+      })
+      expect(
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
+      ).toHaveLength(1)
+
+      // Child session contains ONLY Turn 1 & Turn 2 messages (4 total), NO restore divider, and ZERO unseen sync events.
+      const childMessages = f.db.conversationRepository.read(childSessionId).messages
+      expect(childMessages).toHaveLength(4)
+      expect(childMessages.some((message) => message.workspaceRestore !== undefined)).toBe(false)
+      expect(
+        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'claude'),
+      ).toEqual([])
+      expect(
+        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'codex'),
+      ).toEqual([])
+
+      // [MED-4]: Idempotent replay with the same operationId returns the truthful persisted receipt
+      // without re-mutating disk, and rejects mismatched checkpointId or ordinary forkSession operationIds.
+      await writeFile(join(f.projectRoot, 'src', 'app.ts'), 'export const version = 99\n')
+      const replay = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId,
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(replay).toMatchObject({
+        ok: true,
+        value: {
+          restoreResult: {
+            appliedFileCount: 1,
+            protectiveCheckpoint: { id: result.value.restoreResult.protectiveCheckpoint!.id },
+          },
+          fork: {
+            status: 'created',
+            operation: { sessionId: childSessionId },
+          },
         },
-      },
-    })
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 99\n',
-    )
+      })
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 99\n',
+      )
 
-    const swappedCheckpointReplay = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId,
-      sessionId: f.sessionId,
-      checkpointId: f.postCheckpointIds[0]!,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    expect(swappedCheckpointReplay).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT', message: expect.stringMatching(/another checkpoint/i) },
+      const swappedCheckpointReplay = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId,
+        sessionId: f.sessionId,
+        checkpointId: f.postCheckpointIds[0]!,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(swappedCheckpointReplay).toMatchObject({
+        ok: false,
+        error: { code: 'CONFLICT', message: expect.stringMatching(/another checkpoint/i) },
+      })
+
+      // [MED-2]: Forking the parent AFTER a restore divider was written strips workspaceRestoreJson in the new child.
+      const ordinaryForkPrep = await f.flow.forkSession({
+        action: 'prepare',
+        sourceSessionId: f.sessionId,
+        messageId: f.turns[2]!.assistantMsgId,
+      })
+      expect(ordinaryForkPrep.ok).toBe(true)
+      if (!ordinaryForkPrep.ok || ordinaryForkPrep.value.kind !== 'prepared') return
+      const ordinaryForkOpId = randomUUID()
+      const ordinaryForkRes = await f.flow.forkSession({
+        action: 'create',
+        operationId: ordinaryForkOpId,
+        sourceSessionId: f.sessionId,
+        messageId: f.turns[2]!.assistantMsgId,
+        sourceRevision: ordinaryForkPrep.value.prepared.sourceRevision,
+        messageRevision: ordinaryForkPrep.value.prepared.messageRevision,
+        settingsRevision: ordinaryForkPrep.value.prepared.settingsRevision,
+        confirmedFullAccessAgents: [],
+      })
+      expect(ordinaryForkRes.ok).toBe(true)
+      if (!ordinaryForkRes.ok || ordinaryForkRes.value.kind !== 'created') return
+      const ordinaryChildId = ordinaryForkRes.value.operation.sessionId
+      await vi.waitFor(
+        () => expect(f.db.conversationRepository.forkOperation(ordinaryChildId)?.ready).toBe(true),
+        { interval: 10 },
+      )
+
+      // Replaying ordinary forkSession's operationId via restoreAndForkSessionCheckpoint must return CONFLICT.
+      const crossOpReplay = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: ordinaryForkOpId,
+        sessionId: f.sessionId,
+        checkpointId: f.postCheckpointIds[2]!,
+        messageId: f.turns[2]!.assistantMsgId,
+        messageRevision: ordinaryForkPrep.value.prepared.messageRevision,
+        settingsRevision: ordinaryForkPrep.value.prepared.settingsRevision,
+        sourceRevision: ordinaryForkPrep.value.prepared.sourceRevision,
+        confirmedFullAccessAgents: [],
+      })
+      expect(crossOpReplay).toMatchObject({
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: expect.stringMatching(/without a checkpoint restore/i),
+        },
+      })
+
+      // Child created after a parent restore divider must NOT inherit parent workspaceRestoreJson metadata.
+      const child2Page = f.db.conversationRepository.readPage({
+        scope: 'messages',
+        sessionId: ordinaryChildId,
+      })
+      expect(child2Page.scope).toBe('messages')
+      const child2Messages = child2Page.scope === 'messages' ? child2Page.messages : []
+      expect(child2Messages.length).toBeGreaterThan(0)
+      expect(child2Messages.every((entry) => entry.message.workspaceRestore === undefined)).toBe(
+        true,
+      )
     })
 
-    // [MED-2]: Forking the parent AFTER a restore divider was written strips workspaceRestoreJson in the new child.
-    const ordinaryForkPrep = await f.flow.forkSession({
-      action: 'prepare',
-      sourceSessionId: f.sessionId,
-      messageId: f.turns[2]!.assistantMsgId,
-    })
-    expect(ordinaryForkPrep.ok).toBe(true)
-    if (!ordinaryForkPrep.ok || ordinaryForkPrep.value.kind !== 'prepared') return
-    const ordinaryForkOpId = randomUUID()
-    const ordinaryForkRes = await f.flow.forkSession({
-      action: 'create',
-      operationId: ordinaryForkOpId,
-      sourceSessionId: f.sessionId,
-      messageId: f.turns[2]!.assistantMsgId,
-      sourceRevision: ordinaryForkPrep.value.prepared.sourceRevision,
-      messageRevision: ordinaryForkPrep.value.prepared.messageRevision,
-      settingsRevision: ordinaryForkPrep.value.prepared.settingsRevision,
-      confirmedFullAccessAgents: [],
-    })
-    expect(ordinaryForkRes.ok).toBe(true)
-    if (!ordinaryForkRes.ok || ordinaryForkRes.value.kind !== 'created') return
-    const ordinaryChildId = ordinaryForkRes.value.operation.sessionId
-    await vi.waitFor(() =>
-      expect(f.db.conversationRepository.forkOperation(ordinaryChildId)?.ready).toBe(true),
-    )
+    it('aborts restoreAndForkSessionCheckpoint on Phase 1 preflight failures with ZERO disk writes', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      const eligibility = preview.value.forkEligibility!
 
-    // Replaying ordinary forkSession's operationId via restoreAndForkSessionCheckpoint must return CONFLICT.
-    const crossOpReplay = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: ordinaryForkOpId,
-      sessionId: f.sessionId,
-      checkpointId: f.postCheckpointIds[2]!,
-      messageId: f.turns[2]!.assistantMsgId,
-      messageRevision: ordinaryForkPrep.value.prepared.messageRevision,
-      settingsRevision: ordinaryForkPrep.value.prepared.settingsRevision,
-      sourceRevision: ordinaryForkPrep.value.prepared.sourceRevision,
-      confirmedFullAccessAgents: [],
-    })
-    expect(crossOpReplay).toMatchObject({
-      ok: false,
-      error: { code: 'CONFLICT', message: expect.stringMatching(/without a checkpoint restore/i) },
-    })
+      // 1. Stale sourceRevision fails before touching disk.
+      const staleRes = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: 'stale-revision',
+        confirmedFullAccessAgents: [],
+      })
+      expect(staleRes.ok).toBe(false)
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 3\n',
+      )
 
-    // Child created after a parent restore divider must NOT inherit parent workspaceRestoreJson metadata.
-    const child2Page = f.db.conversationRepository.readPage({
-      scope: 'messages',
-      sessionId: ordinaryChildId,
+      // 2. Mismatched messageId fails before touching disk.
+      const mismatchRes = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        messageId: f.turns[0]!.assistantMsgId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(mismatchRes.ok).toBe(false)
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 3\n',
+      )
+
+      // 3. prepareNativeFork failure aborts before touching disk.
+      native.failPrepare = true
+      const prepFailRes = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(prepFailRes.ok).toBe(false)
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 3\n',
+      )
+
+      // Confirm zero protective snapshots, zero dividers, zero sync events.
+      const checkpoints = f.db.workspaceChangesRepository.listCheckpointsPage(
+        f.sessionId,
+      ).checkpoints
+      expect(checkpoints.some((cp) => cp.kind === 'protective_restore')).toBe(false)
+      expect(
+        f.db.conversationRepository
+          .read(f.sessionId)
+          .messages.some((message) => message.workspaceRestore !== undefined),
+      ).toBe(false)
+      expect(
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
+      ).toEqual([])
     })
-    expect(child2Page.scope).toBe('messages')
-    const child2Messages = child2Page.scope === 'messages' ? child2Page.messages : []
-    expect(child2Messages.length).toBeGreaterThan(0)
-    expect(child2Messages.every((entry) => entry.message.workspaceRestore === undefined)).toBe(true)
   })
 
-  it('aborts restoreAndForkSessionCheckpoint on Phase 1 preflight failures with ZERO disk writes', async () => {
-    const f = await createEndToEndFixture()
-    const turn2CheckpointId = f.postCheckpointIds[1]!
-    const turn2MessageId = f.turns[1]!.assistantMsgId
-    const preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-    })
-    expect(preview.ok).toBe(true)
-    if (!preview.ok) return
-    const eligibility = preview.value.forkEligibility!
+  describe('claude Full Access session fixture', () => {
+    let f: Awaited<ReturnType<typeof createEndToEndFixture>>
 
-    // 1. Stale sourceRevision fails before touching disk.
-    const staleRes = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: 'stale-revision',
-      confirmedFullAccessAgents: [],
+    beforeEach(async () => {
+      f = await createEndToEndFixture({ claudeFullAccess: true })
     })
-    expect(staleRes.ok).toBe(false)
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 3\n',
-    )
 
-    // 2. Mismatched messageId fails before touching disk.
-    const mismatchRes = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      messageId: f.turns[0]!.assistantMsgId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    expect(mismatchRes.ok).toBe(false)
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 3\n',
-    )
+    it('enforces Full Access consent in Phase 1 before touching disk, and returns structured partial-failure result when Phase 3 commitFork fails', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      const eligibility = preview.value.forkEligibility!
+      expect(eligibility.fullAccessAgents).toEqual(['claude'])
 
-    // 3. prepareNativeFork failure aborts before touching disk.
-    native.failPrepare = true
-    const prepFailRes = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    expect(prepFailRes.ok).toBe(false)
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 3\n',
-    )
+      // 1. Missing Full Access consent fails in Phase 1 with ZERO disk writes.
+      const unconsented = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: preview.value.liveTreeOid,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      expect(unconsented).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/Full access/i) },
+      })
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 3\n',
+      )
 
-    // Confirm zero protective snapshots, zero dividers, zero sync events.
-    const checkpoints = f.db.workspaceChangesRepository.listCheckpointsPage(f.sessionId).checkpoints
-    expect(checkpoints.some((cp) => cp.kind === 'protective_restore')).toBe(false)
-    expect(
-      f.db.conversationRepository
+      // 2. With Full Access confirmed, simulate a genuine Phase 3 commitFork failure after Phase 2 disk restore succeeds.
+      vi.spyOn(f.db.conversationRepository, 'commitFork').mockImplementationOnce(() => {
+        throw new Error('Simulated Phase 3 fork commit failure.')
+      })
+      const result = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: preview.value.liveTreeOid,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: ['claude'],
+      })
+      expect(result).toMatchObject({
+        ok: true,
+        value: {
+          restoreResult: { appliedFileCount: 1 },
+          fork: {
+            status: 'failed',
+            error: { message: expect.stringMatching(/Simulated Phase 3 fork commit failure/i) },
+          },
+        },
+      })
+      if (!result.ok) return
+      expect(result.value.restoreResult.protectiveCheckpoint).not.toBeNull()
+
+      // Restored disk and protective checkpoint remain intact.
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 2\n',
+      )
+      // Parent gets "Restored 1 file" divider (without forkedSessionId) + Layer 1 sync event.
+      const parentDivider = f.db.conversationRepository
         .read(f.sessionId)
-        .messages.some((message) => message.workspaceRestore !== undefined),
-    ).toBe(false)
-    expect(
-      f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
-    ).toEqual([])
+        .messages.find((message) => message.workspaceRestore !== undefined)
+      expect(parentDivider).toMatchObject({
+        role: 'system',
+        content: 'Restored 1 file',
+        workspaceRestore: {
+          targetCheckpointId: turn2CheckpointId,
+          protectiveCheckpointId: result.value.restoreResult.protectiveCheckpoint!.id,
+          protectiveCheckpointAvailable: true,
+          appliedFileCount: 1,
+        },
+      })
+      expect(parentDivider?.workspaceRestore?.forkedSessionId).toBeUndefined()
+      expect(
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1),
+      ).toHaveLength(1)
+    })
   })
 
-  it('enforces Full Access consent in Phase 1 before touching disk, and returns structured partial-failure result when Phase 3 commitFork fails', async () => {
-    const f = await createEndToEndFixture({ claudeFullAccess: true })
-    const turn2CheckpointId = f.postCheckpointIds[1]!
-    const turn2MessageId = f.turns[1]!.assistantMsgId
-    const preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-    })
-    expect(preview.ok).toBe(true)
-    if (!preview.ok) return
-    const eligibility = preview.value.forkEligibility!
-    expect(eligibility.fullAccessAgents).toEqual(['claude'])
+  describe('post-restore lock and worktree preview tests', () => {
+    let f: Awaited<ReturnType<typeof createEndToEndFixture>>
 
-    // 1. Missing Full Access consent fails in Phase 1 with ZERO disk writes.
-    const unconsented = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      expectedLiveTreeOid: preview.value.liveTreeOid,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
+    beforeEach(async () => {
+      f = await createEndToEndFixture()
     })
-    expect(unconsented).toMatchObject({
-      ok: false,
-      error: { message: expect.stringMatching(/Full access/i) },
-    })
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 3\n',
-    )
 
-    // 2. With Full Access confirmed, simulate a genuine Phase 3 commitFork failure after Phase 2 disk restore succeeds.
-    vi.spyOn(f.db.conversationRepository, 'commitFork').mockImplementationOnce(() => {
-      throw new Error('Simulated Phase 3 fork commit failure.')
+    it('blocks concurrent Restore and Undo during native Fork preparation', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      const eligibility = preview.value.forkEligibility!
+
+      // 1. Pause Phase 1 inside prepareNativeFork -> concurrent restoreSessionCheckpoint & undoWorkspaceChanges are immediately blocked!
+      native.holdPrepare = true
+      const inFlight = f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: preview.value.liveTreeOid,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      await vi.waitFor(() => expect(native.preparing.length).toBeGreaterThanOrEqual(1))
+
+      const concurrentRestore = await f.flow.restoreSessionCheckpoint({
+        sessionId: f.sessionId,
+        checkpointId: f.baselineCheckpoint.id,
+      })
+      expect(concurrentRestore.ok).toBe(false)
+
+      const concurrentUndo = await f.flow.undoWorkspaceChanges({
+        changeSetId: f.turns[2]!.runId,
+      })
+      expect(concurrentUndo.ok).toBe(false)
+
+      // Disk was not touched by either blocked concurrent call.
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 3\n',
+      )
+      native.failPrepare = true
+      native.holdPrepare = false
+      native.releasePrepare?.()
+      expect((await inFlight).ok).toBe(false)
     })
-    const result = await f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      expectedLiveTreeOid: preview.value.liveTreeOid,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: ['claude'],
-    })
-    expect(result).toMatchObject({
-      ok: true,
-      value: {
-        restoreResult: { appliedFileCount: 1 },
-        fork: {
-          status: 'failed',
-          error: { message: expect.stringMatching(/Simulated Phase 3 fork commit failure/i) },
+
+    it('returns the applied restore result when both Fork commit and divider persistence fail', async () => {
+      const turn2CheckpointId = f.postCheckpointIds[1]!
+      const turn2MessageId = f.turns[1]!.assistantMsgId
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      const eligibility = preview.value.forkEligibility!
+
+      // Fail both post-restore persistence operations.
+      vi.spyOn(f.db.conversationRepository, 'commitFork').mockImplementationOnce(() => {
+        throw new Error('Simulated commitFork failure')
+      })
+      vi.spyOn(f.db.conversationRepository, 'recordWorkspaceRestoreOutcome').mockImplementationOnce(
+        () => {
+          throw new Error('Simulated divider write failure')
         },
-      },
-    })
-    if (!result.ok) return
-    expect(result.value.restoreResult.protectiveCheckpoint).not.toBeNull()
+      )
 
-    // Restored disk and protective checkpoint remain intact.
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 2\n',
-    )
-    // Parent gets "Restored 1 file" divider (without forkedSessionId) + Layer 1 sync event.
-    const parentDivider = f.db.conversationRepository
-      .read(f.sessionId)
-      .messages.find((message) => message.workspaceRestore !== undefined)
-    expect(parentDivider).toMatchObject({
-      role: 'system',
-      content: 'Restored 1 file',
-      workspaceRestore: {
-        targetCheckpointId: turn2CheckpointId,
-        protectiveCheckpointId: result.value.restoreResult.protectiveCheckpoint!.id,
-        protectiveCheckpointAvailable: true,
-        appliedFileCount: 1,
-      },
-    })
-    expect(parentDivider?.workspaceRestore?.forkedSessionId).toBeUndefined()
-    expect(
-      f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1),
-    ).toHaveLength(1)
-  })
-
-  it('[HIGH-2 & MED-5] blocks concurrent Restore/Undo while restoreAndFork is preparing, and never swallows restoreResult if both commitFork and divider write throw', async () => {
-    const f = await createEndToEndFixture()
-    const turn2CheckpointId = f.postCheckpointIds[1]!
-    const turn2MessageId = f.turns[1]!.assistantMsgId
-    const preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-    })
-    expect(preview.ok).toBe(true)
-    if (!preview.ok) return
-    const eligibility = preview.value.forkEligibility!
-
-    // 1. Pause Phase 1 inside prepareNativeFork -> concurrent restoreSessionCheckpoint & undoWorkspaceChanges are immediately blocked!
-    native.holdPrepare = true
-    const inFlight = f.flow.restoreAndForkSessionCheckpoint({
-      operationId: randomUUID(),
-      sessionId: f.sessionId,
-      checkpointId: turn2CheckpointId,
-      expectedLiveTreeOid: preview.value.liveTreeOid,
-      messageId: turn2MessageId,
-      messageRevision: eligibility.messageRevision!,
-      settingsRevision: eligibility.settingsRevision!,
-      sourceRevision: eligibility.sourceRevision!,
-      confirmedFullAccessAgents: [],
-    })
-    await vi.waitFor(() => expect(native.preparing.length).toBeGreaterThanOrEqual(1))
-
-    const concurrentRestore = await f.flow.restoreSessionCheckpoint({
-      sessionId: f.sessionId,
-      checkpointId: f.baselineCheckpoint.id,
-    })
-    expect(concurrentRestore.ok).toBe(false)
-
-    const concurrentUndo = await f.flow.undoWorkspaceChanges({
-      changeSetId: f.turns[2]!.runId,
-    })
-    expect(concurrentUndo.ok).toBe(false)
-
-    // Disk was not touched by either blocked concurrent call.
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 3\n',
-    )
-
-    // 2. Now inject BOTH a Phase 3 commitFork error AND a divider write error; release Phase 1.
-    vi.spyOn(f.db.conversationRepository, 'commitFork').mockImplementationOnce(() => {
-      throw new Error('Simulated commitFork failure')
-    })
-    vi.spyOn(f.db.conversationRepository, 'recordWorkspaceRestoreOutcome').mockImplementationOnce(
-      () => {
-        throw new Error('Simulated divider write failure')
-      },
-    )
-    native.holdPrepare = false
-    native.releasePrepare?.()
-
-    const outcome = await inFlight
-    // [MED-5]: Even when both commitFork and recordWorkspaceRestoreOutcome fail, restoreResult is NEVER swallowed!
-    expect(outcome).toMatchObject({
-      ok: true,
-      value: {
-        restoreResult: { appliedFileCount: 1 },
-        fork: {
-          status: 'failed',
-          error: { message: expect.stringMatching(/Simulated commitFork failure/i) },
+      const outcome = await f.flow.restoreAndForkSessionCheckpoint({
+        operationId: randomUUID(),
+        sessionId: f.sessionId,
+        checkpointId: turn2CheckpointId,
+        expectedLiveTreeOid: preview.value.liveTreeOid,
+        messageId: turn2MessageId,
+        messageRevision: eligibility.messageRevision!,
+        settingsRevision: eligibility.settingsRevision!,
+        sourceRevision: eligibility.sourceRevision!,
+        confirmedFullAccessAgents: [],
+      })
+      // [MED-5]: Even when both commitFork and recordWorkspaceRestoreOutcome fail, restoreResult is NEVER swallowed!
+      expect(outcome).toMatchObject({
+        ok: true,
+        value: {
+          restoreResult: { appliedFileCount: 1 },
+          fork: {
+            status: 'failed',
+            error: { message: expect.stringMatching(/Simulated commitFork failure/i) },
+          },
         },
-      },
+      })
+      expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
+        'export const version = 2\n',
+      )
     })
-    expect(await readFile(join(f.projectRoot, 'src', 'app.ts'), 'utf8')).toBe(
-      'export const version = 2\n',
-    )
+
+    it('returns schema-valid forkEligibility with targetMessageId: null when previewing checkpoint restore on an isolated worktree session', async () => {
+      const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
+      const wtId = randomUUID()
+      const now = '2026-11-29T00:00:00.000Z'
+      f.db.sessionWorktreeRepository.beginCreate({
+        id: wtId,
+        projectId,
+        branchName: 'feat/isolated-preview',
+        baseRef: 'main',
+        baseCommitOid: 'a'.repeat(40),
+        canonicalPath: f.projectRoot,
+        createdAt: now,
+      })
+      f.db.sessionWorktreeRepository.activateAndBindToSession({
+        worktreeId: wtId,
+        sessionId: f.sessionId,
+        canonicalPath: f.projectRoot,
+        branchName: 'feat/isolated-preview',
+        baseCommitOid: 'a'.repeat(40),
+        requireEmptySession: false,
+      })
+
+      const preview = await f.flow.previewSessionCheckpointRestore({
+        sessionId: f.sessionId,
+        checkpointId: f.postCheckpointIds[1]!,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) return
+      expect(preview.value.forkEligibility).toEqual({
+        eligible: false,
+        targetMessageId: null,
+        reason:
+          'Restore and fork is not supported for isolated worktree Sessions yet. Use Restore without forking instead.',
+      })
+      expect(preview.value.targetAnchor?.messageId).toBe(f.turns[1]!.assistantMsgId)
+    })
   })
 
   it('[MED-3] returns -1 sentinel when attachWorkspaceStateEvents has no unseen events', async () => {
@@ -957,43 +1081,5 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
     }
     expect(broker.attachWorkspaceStateEvents(envelope, sessionId, 'claude', 1)).toBe(-1)
     expect(envelope.workspaceStateEvents).toBeUndefined()
-  })
-
-  it('returns schema-valid forkEligibility with targetMessageId: null when previewing checkpoint restore on an isolated worktree session', async () => {
-    const f = await createEndToEndFixture()
-    const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
-    const wtId = randomUUID()
-    const now = '2026-11-29T00:00:00.000Z'
-    f.db.sessionWorktreeRepository.beginCreate({
-      id: wtId,
-      projectId,
-      branchName: 'feat/isolated-preview',
-      baseRef: 'main',
-      baseCommitOid: 'a'.repeat(40),
-      canonicalPath: f.projectRoot,
-      createdAt: now,
-    })
-    f.db.sessionWorktreeRepository.activateAndBindToSession({
-      worktreeId: wtId,
-      sessionId: f.sessionId,
-      canonicalPath: f.projectRoot,
-      branchName: 'feat/isolated-preview',
-      baseCommitOid: 'a'.repeat(40),
-      requireEmptySession: false,
-    })
-
-    const preview = await f.flow.previewSessionCheckpointRestore({
-      sessionId: f.sessionId,
-      checkpointId: f.postCheckpointIds[1]!,
-    })
-    expect(preview.ok).toBe(true)
-    if (!preview.ok) return
-    expect(preview.value.forkEligibility).toEqual({
-      eligible: false,
-      targetMessageId: null,
-      reason:
-        'Restore and fork is not supported for isolated worktree Sessions yet. Use Restore without forking instead.',
-    })
-    expect(preview.value.targetAnchor?.messageId).toBe(f.turns[1]!.assistantMsgId)
   })
 })

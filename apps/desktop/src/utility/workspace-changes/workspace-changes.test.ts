@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   chmod,
+  copyFile,
+  cp as copyDirectory,
   link,
   mkdir,
   mkdtemp,
@@ -18,20 +20,21 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import type { DefaultSessionSettings } from '@pact/contracts'
 
-import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+import { WORKSPACE_OPERATION_TIMEOUT_MS, defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import { agentEventJournal, sessions } from '@pact/persistence/schema'
 
-import { captureTreeSnapshot } from './git-checkpoint-store'
+import { captureTreeSnapshot, diffTrees, resolveProtectedLiveDbPaths } from './git-checkpoint-store'
 import {
   NON_GIT_UNAVAILABLE_REASON,
   WorkspaceChangeError,
   WorkspaceChanges,
 } from './workspace-changes'
+import { executeRoundUndo } from './workspace-restore-engine'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
@@ -40,6 +43,36 @@ const settings: DefaultSessionSettings = {
 }
 
 const cleanups: Array<() => Promise<void>> = []
+
+let templateRoot: string | undefined
+let templateGitRepo: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-git-checkpoints-tpl-')))
+  templateGitRepo = join(templateRoot, 'repo')
+  templateDbPath = join(templateRoot, 'pact.sqlite')
+  await mkdir(join(templateGitRepo, 'src'), { recursive: true })
+  git(templateGitRepo, ['init', '--quiet'])
+  await writeFile(join(templateGitRepo, 'README.md'), '# Initial\n')
+  await writeFile(
+    join(templateGitRepo, 'src', 'app.ts'),
+    ['line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
+  )
+  git(templateGitRepo, ['add', '-A'])
+  git(templateGitRepo, ['commit', '-m', 'initial commit', '--quiet'])
+  const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  templateDb.close()
+})
+
+afterAll(async () => {
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true })
+    templateRoot = undefined
+    templateGitRepo = undefined
+    templateDbPath = undefined
+  }
+})
 
 afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((fn) => fn()))
@@ -59,6 +92,15 @@ function git(cwd: string, args: string[]): string {
   }).trim()
 }
 
+async function diffStagedGitModes(projectRoot: string) {
+  return diffTrees(
+    projectRoot,
+    git(projectRoot, ['rev-parse', 'HEAD^{tree}']),
+    git(projectRoot, ['write-tree']),
+    new AbortController().signal,
+  )
+}
+
 async function createFixture(options: { gitInit?: boolean; initialCommit?: boolean } = {}) {
   const gitInit = options.gitInit ?? true
   const initialCommit = options.initialCommit ?? true
@@ -66,25 +108,20 @@ async function createFixture(options: { gitInit?: boolean; initialCommit?: boole
   const projectRoot = join(base, 'repo')
   const storageRoot = join(base, 'storage')
   const dbPath = join(base, 'pact.sqlite')
-  await mkdir(projectRoot, { recursive: true })
   await mkdir(storageRoot, { recursive: true })
 
-  if (gitInit) {
-    git(projectRoot, ['init', '--quiet'])
-    if (initialCommit) {
-      await writeFile(join(projectRoot, 'README.md'), '# Initial\n')
-      await mkdir(join(projectRoot, 'src'), { recursive: true })
-      await writeFile(
-        join(projectRoot, 'src', 'app.ts'),
-        ['line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
-      )
-      git(projectRoot, ['add', '-A'])
-      git(projectRoot, ['commit', '-m', 'initial commit', '--quiet'])
-    }
+  if (gitInit && initialCommit) {
+    await copyDirectory(templateGitRepo!, projectRoot, { recursive: true })
   } else {
-    await writeFile(join(projectRoot, 'note.txt'), 'plain directory\n')
+    await mkdir(projectRoot, { recursive: true })
+    if (gitInit) {
+      git(projectRoot, ['init', '--quiet'])
+    } else {
+      await writeFile(join(projectRoot, 'note.txt'), 'plain directory\n')
+    }
   }
 
+  await copyFile(templateDbPath!, dbPath)
   const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
   const projectId = randomUUID()
   const sessionId = randomUUID()
@@ -258,7 +295,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(patchPreview).toMatchObject({ status: 'unavailable', reason: 'not_recorded' })
   })
 
-  it('supports single-file Undo, clean 3-way merge Undo, conflict abort with zero disk writes, and protective checkpoints', async () => {
+  it('supports single-file three-way merge Undo while keeping protective checkpoints', async () => {
     const f = await createFixture()
     const { run } = await f.startRun('claude')
     await writeFile(
@@ -294,6 +331,18 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       'export const added = 1\n',
     )
 
+    // Protective checkpoint was automatically created before Undo
+    const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+    expect(checkpoints.some((c) => c.kind === 'protective_restore')).toBe(true)
+  })
+
+  it('aborts whole-round Undo on conflict without touching disk and completes Undo once resolved', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('claude')
+    await writeFile(join(f.projectRoot, 'src', 'added.ts'), 'export const added = 1\n')
+    const settled = await f.module.finish(run.id)
+    expect(settled).toMatchObject({ state: 'ready', fileCount: 1, undoableFileCount: 1 })
+
     // User modifies added.ts -> Undo must refuse with CONFLICT and leave disk untouched
     await writeFile(join(f.projectRoot, 'src', 'added.ts'), 'export const added = 2 // user\n')
     await expect(f.module.undo(run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
@@ -309,12 +358,29 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       /ENOENT/i,
     )
 
-    // Protective checkpoint was automatically created before Undo
     const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
     expect(checkpoints.some((c) => c.kind === 'protective_restore')).toBe(true)
   })
 
-  it('supports multi-round cumulative Session Diff (with -w whitespace toggle), checkpoint restore preview, conflict guard, and restore rollback', async () => {
+  it('honors ignoreWhitespace on round diff while keeping full round fileCount', async () => {
+    const f = await createFixture()
+    const r = await f.startRun('codex', 'Whitespace and real change')
+    await writeFile(
+      join(f.projectRoot, 'src', 'app.ts'),
+      ['  line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
+    )
+    await writeFile(join(f.projectRoot, 'b.ts'), 'export const b = 2\n')
+    const summary = await f.module.finish(r.run.id)
+
+    const ignoreWs = await f.module.readPageAsync({
+      changeSetId: r.run.id,
+      ignoreWhitespace: true,
+    })
+    expect(ignoreWs.files.map((file) => file.path)).toEqual(['b.ts'])
+    expect(summary?.fileCount).toBe(2)
+  })
+
+  it('projects multi-round cumulative Session Diff and before-file preview', async () => {
     const f = await createFixture()
 
     // Round 1: edit README.md + create a.ts
@@ -330,15 +396,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       ['  line 1', 'line 2', 'line 3', 'line 4', 'line 5', 'line 6', 'line 7', ''].join('\n'),
     )
     await writeFile(join(f.projectRoot, 'b.ts'), 'export const b = 2\n')
-    const r2Summary = await f.module.finish(r2.run.id)
-
-    // Per-round -w whitespace toggle hides whitespace-only src/app.ts while keeping b.ts
-    const r2IgnoreWs = await f.module.readPageAsync({
-      changeSetId: r2.run.id,
-      ignoreWhitespace: true,
-    })
-    expect(r2IgnoreWs.files.map((file) => file.path)).toEqual(['b.ts'])
-    expect(r2Summary?.fileCount).toBe(2)
+    await f.module.finish(r2.run.id)
 
     // Cumulative Session Diff shows all 4 changes from task_baseline -> latest_checkpoint
     const cumDiff = await f.module.readSessionDiff({ sessionId: f.sessionId })
@@ -354,6 +412,18 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       side: 'before',
     })
     expect(cumDiffFile).toMatchObject({ status: 'available', file: { content: '# Initial\n' } })
+  })
+
+  it('rejects a stale checkpoint preview when disk changes after preview', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('codex')
+    await Promise.all([
+      writeFile(join(f.projectRoot, 'README.md'), '# Updated\n'),
+      writeFile(join(f.projectRoot, 'src/app.ts'), 'updated\n'),
+      writeFile(join(f.projectRoot, 'a.ts'), 'export const a = 1\n'),
+      writeFile(join(f.projectRoot, 'b.ts'), 'export const b = 2\n'),
+    ])
+    await f.module.finish(run.id)
 
     // Preview restoring to task_baseline (#1)
     const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
@@ -382,8 +452,17 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
         expectedLiveTreeOid: preview.liveTreeOid,
       }),
     ).rejects.toMatchObject({ code: 'CONFLICT' })
+  })
 
-    // Fresh preview + restore rolls back ALL files (including c.ts!) and creates a protective checkpoint + audit fact
+  it('restores through a protective checkpoint and records the restore audit fact', async () => {
+    const f = await createFixture()
+    const { run } = await f.startRun('codex')
+    await writeFile(join(f.projectRoot, 'README.md'), '# Updated\n')
+    await writeFile(join(f.projectRoot, 'a.ts'), 'export const a = 1\n')
+    await f.module.finish(run.id)
+    await writeFile(join(f.projectRoot, 'c.ts'), 'external edit\n')
+
+    const baseline = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
     const freshPreview = await f.module.previewCheckpointRestore({
       sessionId: f.sessionId,
       checkpointId: baseline.id,
@@ -415,32 +494,39 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(await readFile(join(f.projectRoot, 'c.ts'), 'utf8')).toBe('external edit\n')
   })
 
-  it('enforces FIFO retention pruning in Git & SQLite while always protecting task_baseline and latest protective_restore', async () => {
-    const f = await createFixture()
-    for (let index = 1; index <= 14; index += 1) {
-      // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise FIFO checkpoint retention.
-      const { run } = await f.startRun('codex', `Turn ${index}`)
-      // oxlint-disable-next-line no-await-in-loop -- Sequential file writes per turn.
-      await writeFile(join(f.projectRoot, 'README.md'), `# Revision ${index}\n`)
-      // oxlint-disable-next-line no-await-in-loop -- Finish turn sequentially to generate ordered checkpoints.
-      await f.module.finish(run.id)
-    }
-    const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
-    // 1 task_baseline + 1 latest non-protective head + 10 ordinary retained turn_settled = 12 total
-    expect(checkpoints).toHaveLength(12)
-    expect(checkpoints[0]?.kind).toBe('task_baseline')
-    expect(checkpoints[0]?.sequence).toBe(1)
+  describe('FIFO checkpoint retention pruning', () => {
+    let f: Awaited<ReturnType<typeof createFixture>>
 
-    const gitRefs = git(f.projectRoot, [
-      'for-each-ref',
-      '--format=%(refname)',
-      'refs/pact/checkpoints',
-    ])
-      .split('\n')
-      .filter(Boolean)
-    expect(gitRefs).toHaveLength(12)
-    expect(gitRefs).toContain(`refs/pact/checkpoints/${f.sessionId}/1`)
-  }, 15_000)
+    beforeEach(async () => {
+      f = await createFixture()
+    })
+
+    it('enforces FIFO retention pruning in Git & SQLite while always protecting task_baseline and latest protective_restore', async () => {
+      for (let index = 1; index <= 14; index += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise FIFO checkpoint retention.
+        const { run } = await f.startRun('codex', `Turn ${index}`)
+        // oxlint-disable-next-line no-await-in-loop -- Sequential file writes per turn.
+        await writeFile(join(f.projectRoot, 'README.md'), `# Revision ${index}\n`)
+        // oxlint-disable-next-line no-await-in-loop -- Finish turn sequentially to generate ordered checkpoints.
+        await f.module.finish(run.id)
+      }
+      const checkpoints = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints
+      // 1 task_baseline + 1 latest non-protective head + 10 ordinary retained turn_settled = 12 total
+      expect(checkpoints).toHaveLength(12)
+      expect(checkpoints[0]?.kind).toBe('task_baseline')
+      expect(checkpoints[0]?.sequence).toBe(1)
+
+      const gitRefs = git(f.projectRoot, [
+        'for-each-ref',
+        '--format=%(refname)',
+        'refs/pact/checkpoints',
+      ])
+        .split('\n')
+        .filter(Boolean)
+      expect(gitRefs).toHaveLength(12)
+      expect(gitRefs).toContain(`refs/pact/checkpoints/${f.sessionId}/1`)
+    }, 15_000)
+  })
 
   it('blocks symlink-parent escape on restore and ignores malicious repo core.hooksPath', async () => {
     const f = await createFixture()
@@ -532,13 +618,25 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
 
   it('aligns 64-char SHA-256 hashes with preview contentHash, rejects repeated Undo, and preserves 0600 mode & chmod-only Undo', async () => {
     const f = await createFixture()
+    const appPath = 'src/app.ts'
+    const appBefore = await readFile(join(f.projectRoot, appPath))
     const { run } = await f.startRun('claude')
     await writeFile(join(f.projectRoot, 'README.md'), '# Edited by agent\n')
-    await chmod(join(f.projectRoot, 'src', 'app.ts'), 0o755)
+    if (process.platform === 'win32') {
+      git(f.projectRoot, ['update-index', '--chmod=+x', appPath])
+    } else {
+      await chmod(join(f.projectRoot, appPath), 0o755)
+    }
     await f.module.finish(run.id)
 
     // Verify 64-char SHA-256 file.before.hash / file.after.hash matches readFile().file.contentHash (Panel single-file Undo & Comment gate!)
     const page = f.module.readPage({ changeSetId: run.id })
+    const modeDiff = process.platform === 'win32' ? await diffStagedGitModes(f.projectRoot) : page
+    const appEntry = modeDiff.files.find((file) => file.path === appPath)!
+    expect(appEntry.before.hash).toMatch(/^[a-f0-9]{64}$/u)
+    expect(appEntry.after.hash).toBe(appEntry.before.hash)
+    const appModes = [appEntry.before.mode, appEntry.after.mode].map((mode) => (mode ?? 0) & 0o111)
+    expect(appModes).toEqual([0, 0o111])
     const readmeEntry = page.files.find((file) => file.path === 'README.md')!
     expect(readmeEntry.before.hash).toMatch(/^[a-f0-9]{64}$/u)
     expect(readmeEntry.after.hash).toMatch(/^[a-f0-9]{64}$/u)
@@ -564,16 +662,15 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await chmod(join(f.projectRoot, 'README.md'), 0o600)
     await f.module.undo(run.id)
     expect(await readFile(join(f.projectRoot, 'README.md'), 'utf8')).toBe('# Initial\n')
-    const readmeMode =
+    expect(await readFile(join(f.projectRoot, appPath))).toEqual(appBefore)
+    const undoModeEvidence =
       process.platform === 'win32'
-        ? 0o600
-        : (await stat(join(f.projectRoot, 'README.md'))).mode & 0o777
-    const appExecBits =
-      process.platform === 'win32'
-        ? 0
-        : (await stat(join(f.projectRoot, 'src', 'app.ts'))).mode & 0o111
-    expect(readmeMode).toBe(0o600)
-    expect(appExecBits).toBe(0)
+        ? git(f.projectRoot, ['ls-files', '--stage', appPath]).split(' ')[0]
+        : [
+            (await stat(join(f.projectRoot, 'README.md'))).mode & 0o777,
+            (await stat(join(f.projectRoot, appPath))).mode & 0o111,
+          ]
+    expect(undoModeEvidence).toEqual(process.platform === 'win32' ? '100755' : [0o600, 0])
 
     // Repeated Undo MUST reject cleanly with WORKSPACE_UNDO_UNAVAILABLE (E2E contract)
     await expect(f.module.undo(run.id)).rejects.toMatchObject({
@@ -581,7 +678,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     })
   })
 
-  it('neutralizes repo-local filter.clean RCE, preserves CRLF raw bytes under .gitattributes, guards ignored files on restore, handles file<->dir swaps, and keeps preview zero-pollution', async () => {
+  it('preserves raw CRLF bytes and does not invoke the repo-local clean filter', async () => {
     const f = await createFixture()
     const filterPwn = join(f.base, 'filter-pwned')
     git(f.projectRoot, ['config', 'filter.evil.clean', `sh -c 'echo pwn > "${filterPwn}"; cat'`])
@@ -592,11 +689,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     git(f.projectRoot, ['add', '.gitattributes'])
     git(f.projectRoot, ['commit', '-m', 'attrs', '--quiet'])
 
-    // Turn 1: create CRLF file, filter-matched file, and regular file `swap`
+    // Create a CRLF file and a filter-matched file during recording.
     const r1 = await f.startRun('codex', 'Round 1')
     await writeFile(join(f.projectRoot, 'win.crlf'), 'line1\r\nline2\r\n')
     await writeFile(join(f.projectRoot, 'doc.secret'), 'top-secret\n')
-    await writeFile(join(f.projectRoot, 'swap'), 'i am a file\n')
     await f.module.finish(r1.run.id)
     // Repo-local filter.evil.clean MUST NEVER execute!
     await expect(readFile(filterPwn, 'utf8')).rejects.toThrow(/ENOENT/i)
@@ -610,16 +706,21 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       status: 'available',
       file: { content: 'line1\r\nline2\r\n' },
     })
+  })
 
-    // Turn 2: replace regular file `swap` with directory `swap/child.ts`
-    const cpAfterR1 = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints.at(-1)!
-    const r2 = await f.startRun('claude', 'Round 2')
+  it('previews a directory-to-file restore without writing to the Git object store', async () => {
+    const f = await createFixture()
+    await writeFile(join(f.projectRoot, 'swap'), 'i am a file\n')
+    git(f.projectRoot, ['add', 'swap'])
+    git(f.projectRoot, ['commit', '-qm', 'Seed file before directory swap'])
+    const r2 = await f.startRun('claude', 'Replace file with directory')
+    const checkpoint = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
     await rm(join(f.projectRoot, 'swap'))
     await mkdir(join(f.projectRoot, 'swap'), { recursive: true })
     await writeFile(join(f.projectRoot, 'swap', 'child.ts'), 'export const x = 1\n')
     await f.module.finish(r2.run.id)
 
-    // Preview restoring cpAfterR1 (dir -> file swap) must have zero blockers AND zero new objects in .git/objects!
+    // Preview restoring checkpoint (dir -> file swap) must have zero blockers AND zero new objects in .git/objects!
     const objectsDir = join(f.projectRoot, '.git', 'objects')
     const countLooseObjects = async (): Promise<number> => {
       let count = 0
@@ -635,29 +736,33 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     const beforePreviewObjects = await countLooseObjects()
     const preview = await f.module.previewCheckpointRestore({
       sessionId: f.sessionId,
-      checkpointId: cpAfterR1.id,
+      checkpointId: checkpoint.id,
     })
     expect(preview.blockers).toEqual([])
     expect(await countLooseObjects()).toBe(beforePreviewObjects)
     await rm(join(f.projectRoot, 'uncommitted-preview.txt'))
 
-    // Restoring cpAfterR1 replaces directory `swap/child.ts` cleanly back with regular file `swap`!
-    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpAfterR1.id })
+    // Restoring checkpoint replaces directory `swap/child.ts` cleanly back with regular file `swap`!
+    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: checkpoint.id })
     expect(await readFile(join(f.projectRoot, 'swap'), 'utf8')).toBe('i am a file\n')
+  })
 
-    // Ignored-file overwrite guard: restore to baseline, then add `doc.secret` to `.gitignore` and write a local ignored file;
-    // restoring cpAfterR1 (which tracked `doc.secret`) MUST refuse with CONFLICT instead of clobbering it!
-    const baseline = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
-    await f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: baseline.id })
+  it('blocks checkpoint restore from overwriting an ignored local file', async () => {
+    const f = await createFixture()
+    await writeFile(join(f.projectRoot, 'doc.secret'), 'recorded secret\n')
+    const { run } = await f.startRun('codex', 'Delete file captured by Pact')
+    const checkpoint = f.module.listCheckpoints({ sessionId: f.sessionId }).checkpoints[0]!
+    await rm(join(f.projectRoot, 'doc.secret'))
+    await f.module.finish(run.id)
     await writeFile(join(f.projectRoot, '.gitignore'), 'doc.secret\n')
     await writeFile(join(f.projectRoot, 'doc.secret'), 'user-ignored-secret\n')
     await expect(
-      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: cpAfterR1.id }),
+      f.module.restoreCheckpoint({ sessionId: f.sessionId, checkpointId: checkpoint.id }),
     ).rejects.toMatchObject({ code: 'CONFLICT' })
     expect(await readFile(join(f.projectRoot, 'doc.secret'), 'utf8')).toBe('user-ignored-secret\n')
   })
 
-  it('guards concurrent same-project runs and degrades gracefully after git gc on aged-out checkpoints', async () => {
+  it('guards concurrent same-project runs against blind per-round Undo', async () => {
     const f = await createFixture()
     // Create a second Session in the SAME Git project and overlap two active Runs
     const secondSessionId = randomUUID()
@@ -690,27 +795,37 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(s1Summary?.undoableFileCount).toBe(0)
     expect(s1Summary?.undoUnavailableReason).toContain('Another Session')
     await expect(f.module.undo(r1.run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
+  })
 
-    // Run 12 sequential turns in Session 1, then run real `git gc --prune=now` -> aged-out round degrades cleanly (zero INTERNAL errors)
-    let agedRunId = ''
-    for (let i = 1; i <= 12; i += 1) {
-      // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise real GC degradation.
-      const { run } = await f.startRun('codex', `GC turn ${i}`)
-      if (i === 2) agedRunId = run.id
-      // oxlint-disable-next-line no-await-in-loop
-      await writeFile(join(f.projectRoot, 'README.md'), `# GC Revision ${i}\n`)
-      // oxlint-disable-next-line no-await-in-loop
-      await f.module.finish(run.id)
-    }
-    git(f.projectRoot, ['gc', '--prune=now', '--quiet'])
-    const degradedPage = await f.module.readPageAsync({
-      changeSetId: agedRunId,
-      ignoreWhitespace: true,
+  describe('git gc checkpoint degradation', () => {
+    let f: Awaited<ReturnType<typeof createFixture>>
+
+    beforeEach(async () => {
+      f = await createFixture()
     })
-    expect(degradedPage.changeSet.undoableFileCount).toBe(0)
-    expect(degradedPage.changeSet.undoUnavailableReason).toContain('aged out')
-    await expect(f.module.undo(agedRunId)).rejects.toMatchObject({ code: 'CONFLICT' })
-  }, 15_000)
+
+    it('degrades gracefully after git gc on aged-out checkpoints', async () => {
+      // Run 12 sequential turns in Session 1, then run real `git gc --prune=now` -> aged-out round degrades cleanly (zero INTERNAL errors)
+      let agedRunId = ''
+      for (let i = 1; i <= 12; i += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential turns exercise real GC degradation.
+        const { run } = await f.startRun('codex', `GC turn ${i}`)
+        if (i === 2) agedRunId = run.id
+        // oxlint-disable-next-line no-await-in-loop
+        await writeFile(join(f.projectRoot, 'README.md'), `# GC Revision ${i}\n`)
+        // oxlint-disable-next-line no-await-in-loop
+        await f.module.finish(run.id)
+      }
+      git(f.projectRoot, ['gc', '--prune=now', '--quiet'])
+      const degradedPage = await f.module.readPageAsync({
+        changeSetId: agedRunId,
+        ignoreWhitespace: true,
+      })
+      expect(degradedPage.changeSet.undoableFileCount).toBe(0)
+      expect(degradedPage.changeSet.undoUnavailableReason).toContain('aged out')
+      await expect(f.module.undo(agedRunId)).rejects.toMatchObject({ code: 'CONFLICT' })
+    }, 15_000)
+  })
 
   it('covers Round-2 regressions: rename diff preview, ignored rename guard, empty-subdir & HEAD D/F swaps, pure-chmod binary Undo, UTF-8 pagination, archive guard, hardlinked DB exclusion, and orphan ref self-heal', async () => {
     const f = await createFixture()
@@ -738,13 +853,56 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     git(f.projectRoot, ['add', 'blob.bin'])
     git(f.projectRoot, ['commit', '-m', 'add bin', '--quiet'])
     const rChmod = await f.startRun('claude', 'Chmod only')
-    await chmod(binFile, 0o755)
+    if (process.platform === 'win32') {
+      git(f.projectRoot, ['update-index', '--chmod=+x', 'blob.bin'])
+    } else {
+      await chmod(binFile, 0o755)
+    }
     await f.module.finish(rChmod.run.id)
+    const stagedModeDiff =
+      process.platform === 'win32' ? await diffStagedGitModes(f.projectRoot) : undefined
+    const { files: chmodChanges } =
+      stagedModeDiff ?? f.module.readPage({ changeSetId: rChmod.run.id })
+    expect(chmodChanges).toHaveLength(1)
+    const [blobChange] = chmodChanges
+    expect(blobChange).toMatchObject({ path: 'blob.bin', kind: 'modified' })
+    expect(blobChange!.before.hash).toMatch(/^[a-f0-9]{64}$/u)
+    expect(blobChange!.after.hash).toBe(blobChange!.before.hash)
+    const blobModes = [blobChange!.before.mode, blobChange!.after.mode].map(
+      (mode) => (mode ?? 0) & 0o111,
+    )
+    expect(blobModes).toEqual([0, 0o111])
     const laterBin = Buffer.from([0x00, 0x99, 0x88, 0x77])
     await writeFile(binFile, laterBin)
-    await f.module.undo(rChmod.run.id)
+    if (stagedModeDiff) {
+      // Windows snapshots normalize regular files to 100644. Exercise Undo of a
+      // mode-only entry from real Git trees against the live binary on disk.
+      const root = await stat(f.projectRoot, { bigint: true })
+      const unexpectedWrite = async (): Promise<never> => {
+        throw new Error(`Mode-only Undo on Windows attempted a disk write in ${f.projectRoot}`)
+      }
+      await executeRoundUndo({
+        canonicalRoot: f.projectRoot,
+        rootDevice: root.dev.toString(),
+        rootInode: root.ino.toString(),
+        storageRoot: f.storageRoot,
+        protectedLiveDbScope: await resolveProtectedLiveDbPaths(f.dbPath),
+        targets: stagedModeDiff.files,
+        signal: new AbortController().signal,
+        deadlineAt: performance.now() + WORKSPACE_OPERATION_TIMEOUT_MS,
+        captureProtectiveCheckpoint: unexpectedWrite,
+        onBeforeFirstWrite: unexpectedWrite,
+      })
+    } else {
+      await f.module.undo(rChmod.run.id)
+    }
     expect(await readFile(binFile)).toEqual(laterBin)
-    expect(process.platform === 'win32' ? 0 : (await stat(binFile)).mode & 0o111).toBe(0)
+    const undoModeEvidence =
+      process.platform === 'win32'
+        ? git(f.projectRoot, ['ls-files', '--stage', 'blob.bin']).split(' ')[0]
+        : (await stat(binFile)).mode & 0o111
+    expect(undoModeEvidence).toBe(process.platform === 'win32' ? '100755' : 0)
+    if (process.platform === 'win32') git(f.projectRoot, ['update-index', '--chmod=-x', 'blob.bin'])
 
     // 3. Rename `readSessionDiffFile` returns real `before` content (A14) + ignored-file guard on rename restore (A12)
     const rRename = await f.startRun('codex', 'Rename orig -> moved')
@@ -856,7 +1014,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(allRefsAfterHeal).not.toContain(orphanRef)
   }, 20_000)
 
-  it('isolates reflogs under core.logAllRefUpdates=always, preserves legacy objects/, retains 0600 on restore rename, ignores unchanged >64 MiB files on read-only turns, heals missing latest ref, records submodule 160000 gitlink commits, and refreshes summary after prune', async () => {
+  it('isolates checkpoint reflogs, preserves legacy objects and restores a private file after rename', async () => {
     const f = await createFixture()
 
     // 1. Legacy 0107 objects/ root survives initialize() untouched for migration-backup recovery.
@@ -886,7 +1044,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
         ? 0o600
         : (await stat(join(f.projectRoot, 'secret-0600.txt'))).mode & 0o777
     expect(restoredMode).toBe(0o600)
+  })
 
+  it('ignores unchanged oversized files and refreshes a baseline after its latest ref disappears', async () => {
+    const f = await createFixture()
     // 4. Pre-existing unchanged >64 MiB untracked file MUST NOT produce ghost changes on read-only turns.
     const bigPath = join(f.projectRoot, 'preexisting-huge.bin')
     await writeFile(bigPath, '')
@@ -905,7 +1066,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await writeFile(join(f.projectRoot, 'README.md'), '# After missing ref\n')
     const settledFresh = await f.module.finish(rFresh.run.id)
     expect(settledFresh?.preCheckpointId).not.toBe(latestBeforeDelete.id)
+  })
 
+  it('returns the stored Undo summary after filling the checkpoint retention window', async () => {
+    const f = await createFixture()
     // 6. Undo after retention window fills returns authoritative post-prune summary revision.
     const roundIds: string[] = []
     for (let i = 0; i < 11; i += 1) {
@@ -920,7 +1084,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     const targetRoundId = roundIds.at(-2)!
     const undoneSummary = await f.module.undo(targetRoundId)
     expect(undoneSummary).toEqual(f.db.workspaceChangesRepository.summary(targetRoundId))
+  }, 20_000)
 
+  it('keeps an equal-length external edit made after recording a Run', async () => {
+    const f = await createFixture()
     // 7. Equal-length external edit between turn end and Undo is detected via Git blob OID (never silently overwritten).
     const rEq = await f.startRun('codex', 'Equal-length edit turn')
     await writeFile(join(f.projectRoot, 'equal.txt'), 'aaaa\n')
@@ -928,7 +1095,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await writeFile(join(f.projectRoot, 'equal.txt'), 'bbbb\n')
     await expect(f.module.undo(rEq.run.id)).rejects.toMatchObject({ code: 'CONFLICT' })
     expect(await readFile(join(f.projectRoot, 'equal.txt'), 'utf8')).toBe('bbbb\n')
+  })
 
+  it('records a changed submodule Git link as non-undoable', async () => {
+    const f = await createFixture()
     // 8. Submodule 160000 gitlink commit pointer advance is captured as a non-undoable change (not dropped as empty).
     const subRepo = join(f.base, 'sub-origin')
     await mkdir(subRepo, { recursive: true })
@@ -1097,82 +1267,88 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await rm(hugeFile)
   }, 20_000)
 
-  it('fixes Carbon C1/C2/C4: does not count full tracked repo into 1 GiB round budget under .gitattributes, preserves CRLF under core.autocrlf=true, and protects active card during sequential single-file Undo near retention edge', async () => {
-    const f = await createFixture()
+  describe('Carbon C1/C2/C4 checkpoint budget and CRLF invariants', () => {
+    let f: Awaited<ReturnType<typeof createFixture>>
 
-    // C1: Under `.gitattributes`, full raw scan MUST NOT fail when total tracked repo size exceeds maxRoundBytes,
-    // and repeated captures reuse verified stat->rawBlobOid cache cleanly even after `git gc`.
-    await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto\n')
-    await writeFile(join(f.projectRoot, 'asset-a.txt'), 'a'.repeat(120 * 1024))
-    await writeFile(join(f.projectRoot, 'asset-b.txt'), 'b'.repeat(120 * 1024))
-    git(f.projectRoot, ['add', '.'])
-    git(f.projectRoot, ['commit', '-m', 'add gitattributes and assets', '--quiet'])
-    const snap1 = await captureTreeSnapshot(
-      f.projectRoot,
-      f.storageRoot,
-      new AbortController().signal,
-      {
-        maxRoundBytes: 100 * 1024,
-      },
-    )
-    const snap2 = await captureTreeSnapshot(
-      f.projectRoot,
-      f.storageRoot,
-      new AbortController().signal,
-      {
-        maxRoundBytes: 100 * 1024,
-      },
-    )
-    expect(snap2.treeOid).toBe(snap1.treeOid)
+    beforeEach(async () => {
+      f = await createFixture()
+    })
 
-    // C2: Under `core.autocrlf=true` (without `.gitattributes`), editing 1 line of a CRLF file produces
-    // a 1-line diff (not whole-file rewrite) and Undo restores exact CRLF bytes.
-    await rm(join(f.projectRoot, '.gitattributes'))
-    git(f.projectRoot, ['rm', '--quiet', '.gitattributes'])
-    git(f.projectRoot, ['config', '--local', 'core.autocrlf', 'true'])
-    const crlfOriginal = 'line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n'
-    await writeFile(join(f.projectRoot, 'crlf.txt'), crlfOriginal)
-    git(f.projectRoot, ['add', 'crlf.txt'])
-    git(f.projectRoot, ['commit', '-m', 'commit crlf under autocrlf', '--quiet'])
-    // Re-checkout so HEAD has LF blob while disk has CRLF with clean index stat cache.
-    await rm(join(f.projectRoot, 'crlf.txt'))
-    git(f.projectRoot, ['checkout', '--', 'crlf.txt'])
-    expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
+    it('fixes Carbon C1/C2/C4: does not count full tracked repo into 1 GiB round budget under .gitattributes, preserves CRLF under core.autocrlf=true, and protects active card during sequential single-file Undo near retention edge', async () => {
+      // C1: Under `.gitattributes`, full raw scan MUST NOT fail when total tracked repo size exceeds maxRoundBytes,
+      // and repeated captures reuse verified stat->rawBlobOid cache cleanly even after `git gc`.
+      await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto\n')
+      await writeFile(join(f.projectRoot, 'asset-a.txt'), 'a'.repeat(120 * 1024))
+      await writeFile(join(f.projectRoot, 'asset-b.txt'), 'b'.repeat(120 * 1024))
+      git(f.projectRoot, ['add', '.'])
+      git(f.projectRoot, ['commit', '-m', 'add gitattributes and assets', '--quiet'])
+      const snap1 = await captureTreeSnapshot(
+        f.projectRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        {
+          maxRoundBytes: 100 * 1024,
+        },
+      )
+      const snap2 = await captureTreeSnapshot(
+        f.projectRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        {
+          maxRoundBytes: 100 * 1024,
+        },
+      )
+      expect(snap2.treeOid).toBe(snap1.treeOid)
 
-    const rCrlf = await f.startRun('codex', 'Edit 1 line in CRLF file')
-    await writeFile(
-      join(f.projectRoot, 'crlf.txt'),
-      'line1\r\nline2\r\nline3-edited\r\nline4\r\nline5\r\n',
-    )
-    const crlfSummary = await f.module.finish(rCrlf.run.id)
-    expect(crlfSummary?.additions).toBe(1)
-    expect(crlfSummary?.deletions).toBe(1)
-    await f.module.undo(rCrlf.run.id)
-    expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
-    git(f.projectRoot, ['config', '--local', '--unset', 'core.autocrlf'])
+      // C2: Under `core.autocrlf=true` (without `.gitattributes`), editing 1 line of a CRLF file produces
+      // a 1-line diff (not whole-file rewrite) and Undo restores exact CRLF bytes.
+      await rm(join(f.projectRoot, '.gitattributes'))
+      git(f.projectRoot, ['rm', '--quiet', '.gitattributes'])
+      git(f.projectRoot, ['config', '--local', 'core.autocrlf', 'true'])
+      const crlfOriginal = 'line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n'
+      await writeFile(join(f.projectRoot, 'crlf.txt'), crlfOriginal)
+      git(f.projectRoot, ['add', 'crlf.txt'])
+      git(f.projectRoot, ['commit', '-m', 'commit crlf under autocrlf', '--quiet'])
+      // Re-checkout so HEAD has LF blob while disk has CRLF with clean index stat cache.
+      await rm(join(f.projectRoot, 'crlf.txt'))
+      git(f.projectRoot, ['checkout', '--', 'crlf.txt'])
+      expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
 
-    // C4: Sequential single-file Undo on a 3-file card near the 10-slot retention edge MUST NOT prune its own checkpoints.
-    const rMulti = await f.startRun('claude', 'Create 3 files')
-    await writeFile(join(f.projectRoot, 'm1.txt'), 'one\n')
-    await writeFile(join(f.projectRoot, 'm2.txt'), 'two\n')
-    await writeFile(join(f.projectRoot, 'm3.txt'), 'three\n')
-    await f.module.finish(rMulti.run.id)
-    for (let i = 0; i < 9; i += 1) {
-      // oxlint-disable-next-line no-await-in-loop -- Fill session retention to the edge of rMulti.
-      const rPad = await f.startRun('codex', `Pad turn ${i}`)
-      // oxlint-disable-next-line no-await-in-loop
-      await writeFile(join(f.projectRoot, `pad-${i}.txt`), `pad ${i}\n`)
-      // oxlint-disable-next-line no-await-in-loop
-      await f.module.finish(rPad.run.id)
-    }
-    const afterM1 = await f.module.undo(rMulti.run.id, undefined, 'm1.txt')
-    expect(afterM1.undoableFileCount).toBe(2)
-    const afterM2 = await f.module.undo(rMulti.run.id, undefined, 'm2.txt')
-    expect(afterM2.undoableFileCount).toBe(1)
-    const afterM3 = await f.module.undo(rMulti.run.id, undefined, 'm3.txt')
-    expect(afterM3.state).toBe('undone')
-    expect(afterM3.undoableFileCount).toBe(0)
-  }, 20_000)
+      const rCrlf = await f.startRun('codex', 'Edit 1 line in CRLF file')
+      await writeFile(
+        join(f.projectRoot, 'crlf.txt'),
+        'line1\r\nline2\r\nline3-edited\r\nline4\r\nline5\r\n',
+      )
+      const crlfSummary = await f.module.finish(rCrlf.run.id)
+      expect(crlfSummary?.additions).toBe(1)
+      expect(crlfSummary?.deletions).toBe(1)
+      await f.module.undo(rCrlf.run.id)
+      expect(await readFile(join(f.projectRoot, 'crlf.txt'), 'utf8')).toBe(crlfOriginal)
+      git(f.projectRoot, ['config', '--local', '--unset', 'core.autocrlf'])
+
+      // C4: Sequential single-file Undo on a 3-file card near the 10-slot retention edge MUST NOT prune its own checkpoints.
+      const rMulti = await f.startRun('claude', 'Create 3 files')
+      await writeFile(join(f.projectRoot, 'm1.txt'), 'one\n')
+      await writeFile(join(f.projectRoot, 'm2.txt'), 'two\n')
+      await writeFile(join(f.projectRoot, 'm3.txt'), 'three\n')
+      await f.module.finish(rMulti.run.id)
+      for (let i = 0; i < 9; i += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- Fill session retention to the edge of rMulti.
+        const rPad = await f.startRun('codex', `Pad turn ${i}`)
+        // oxlint-disable-next-line no-await-in-loop
+        await writeFile(join(f.projectRoot, `pad-${i}.txt`), `pad ${i}\n`)
+        // oxlint-disable-next-line no-await-in-loop
+        await f.module.finish(rPad.run.id)
+      }
+      const afterM1 = await f.module.undo(rMulti.run.id, undefined, 'm1.txt')
+      expect(afterM1.undoableFileCount).toBe(2)
+      const afterM2 = await f.module.undo(rMulti.run.id, undefined, 'm2.txt')
+      expect(afterM2.undoableFileCount).toBe(1)
+      const afterM3 = await f.module.undo(rMulti.run.id, undefined, 'm3.txt')
+      expect(afterM3.state).toBe('undone')
+      expect(afterM3.undoableFileCount).toBe(0)
+    }, 20_000)
+  })
 
   it('skips Git snapshots, file-change recording, and concurrent overlap marking for read-only turns', async () => {
     const f = await createFixture()

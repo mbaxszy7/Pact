@@ -394,23 +394,35 @@ describe('App archive flow through DesktopBridge', () => {
     expect(context.bridge.archiveSession).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps both Undo entries when one restore fails', async () => {
-    const { bridge } = fixture()
-    await archiveSession('A')
-    await archiveSession('B')
-    bridge.restoreSession.mockResolvedValueOnce({
-      ok: false,
-      error: { code: 'INTERNAL', message: 'Restore unavailable.' },
-    })
-    expandResults()
-    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
-    await screen.findByText(
-      'Could not confirm the restore. Try Undo again to check its saved state.',
-    )
-    expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
-    expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
-    expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe('none')
-  })
+  it.each([
+    {
+      name: 'internal failure',
+      error: { code: 'INTERNAL' as const, message: 'Restore unavailable.' },
+      expectedMessage: 'Couldn’t restore the session.',
+    },
+    {
+      name: 'uncertain receipt',
+      error: { code: 'UNCERTAIN' as const, message: 'Restore result unconfirmed.' },
+      expectedMessage: 'The result is unconfirmed. Check the saved session state before retrying.',
+    },
+  ])(
+    'keeps both Undo entries when one restore fails ($name)',
+    async ({ error, expectedMessage }) => {
+      const { bridge } = fixture()
+      await archiveSession('A')
+      await archiveSession('B')
+      bridge.restoreSession.mockResolvedValueOnce({
+        ok: false,
+        error,
+      })
+      expandResults()
+      fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
+      await screen.findByText(expectedMessage)
+      expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
+      expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
+      expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe('none')
+    },
+  )
 
   it('cancels active-task preflight without sending Stop or changing catalog and selection', async () => {
     const { bridge, active, sessions } = fixture()

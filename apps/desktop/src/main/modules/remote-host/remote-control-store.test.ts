@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -430,10 +430,17 @@ describe('RemoteControlStore secret storage', () => {
     const reloaded = new RemoteControlStore({ userDataDir: dir, secretStorage: storage })
     expect(reloaded.getSnapshot().terminalAccess).toBe('interactive')
 
-    // Make config directory read-only so atomic write fails:
+    // Force atomic config write failure across platforms:
+    // - POSIX: read-only config directory (chmod 0o500)
+    // - Windows: directory blocking the atomic temp file path (EISDIR)
     // - tightening interactive -> readonly and readonly -> off STILL take effect in memory (fail-closed)
     // - widening back to 'readonly' / 'interactive' rolls back to 'off'
-    await chmod(dir, 0o500)
+    const winTempBlocker = join(dir, `remote-control.json.${String(process.pid)}.tmp`)
+    if (process.platform === 'win32') {
+      await mkdir(winTempBlocker)
+    } else {
+      await chmod(dir, 0o500)
+    }
     try {
       expect(reloaded.setTerminalAccess('readonly')).toBe(false)
       expect(reloaded.getSnapshot().terminalAccess).toBe('readonly')
@@ -450,7 +457,11 @@ describe('RemoteControlStore secret storage', () => {
       expect(reloaded.setTerminalAccess('interactive')).toBe(false)
       expect(reloaded.getSnapshot().terminalAccess).toBe('off')
     } finally {
-      await chmod(dir, 0o700)
+      if (process.platform === 'win32') {
+        await rm(winTempBlocker, { recursive: true, force: true })
+      } else {
+        await chmod(dir, 0o700)
+      }
     }
   })
 })

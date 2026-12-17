@@ -294,6 +294,16 @@ describe('Codex snapshot analysis', () => {
     }
     const result = resolveAnalysisSpawnSpec('C:/Tools/codex.cmd', input, options)
     expect(result.ok && result.spec.args[3]).toContain('--image "C:\\My Data\\snap\\01-window.png"')
+    const darwinResult = resolveAnalysisSpawnSpec(
+      '/usr/local/bin/codex',
+      { ...input, snapshotDir: '/tmp/My Data/snap', logsDir: '/tmp/logs' },
+      { platform: 'darwin' },
+    )
+    expect(darwinResult.ok).toBe(true)
+    if (!darwinResult.ok) throw new Error('Expected darwin Codex spawn spec to succeed')
+    expect(darwinResult.spec.command).toBe('/usr/local/bin/codex')
+    expect(darwinResult.spec.windowsVerbatimArguments).toBe(false)
+    expect(darwinResult.spec.args).toContain('/tmp/My Data/snap/01-window.png')
     expect(
       resolveAnalysisSpawnSpec(
         'C:/Tools/codex.cmd',
@@ -524,6 +534,20 @@ describe('LocalTelemetryAnalyzer', () => {
     ])
     expect(args).not.toContain('--mode')
     expect(args).not.toContain('--print-timeout')
+
+    const winArgs = buildAgyAnalysisArgs(
+      {
+        model: LOCAL_TELEMETRY_DEFAULT_MODEL,
+        effort: null,
+        timeoutSec: 600,
+        snapshotDir: 'C:/Users/frank/snap',
+        logsDir: 'C:/Users/frank/logs',
+      },
+      'win32',
+    )
+    const winSettingsIdx = winArgs.indexOf('--settings')
+    expect(winSettingsIdx).toBeGreaterThan(-1)
+    expect(winArgs[winSettingsIdx + 1]).toBe('C:\\Users\\frank\\snap\\analysis-settings.json')
 
     // Verify locked settings JSON enforces default non-turbo mode + pure built-in read-only deny rules (zero command allowlist).
     const parsedSettings: unknown = JSON.parse(READ_ONLY_AGY_SETTINGS_JSON)
@@ -823,7 +847,11 @@ describe('LocalTelemetryAnalyzer', () => {
     expect(markdown).toContain(`cd "${canonicalRepoDir}" && agy -r conv-abc-999`)
     expect(markdown).toContain('中文多字节根因已确认')
     expect(markdown).not.toContain('\uFFFD')
-    expect(fakeProc.stdinText()).toContain(logsDir)
+    const stdinEnvelope: unknown = JSON.parse(fakeProc.stdinText().trim())
+    expect(stdinEnvelope).toMatchObject({
+      event: 'user',
+      message: { content: expect.stringContaining(logsDir) },
+    })
     expect(existsSync(join(snapshotDir, 'analysis-prompt.md'))).toBe(false)
 
     // Queued second task launches automatically after first completes; drain it cleanly.

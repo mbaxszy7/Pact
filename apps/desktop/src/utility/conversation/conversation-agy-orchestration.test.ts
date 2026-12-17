@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentNativeForkWitness, AgentRunInput } from '@pact/agent-runtime'
 
@@ -68,16 +68,28 @@ vi.mock('node:worker_threads', async (original) => {
   }
 })
 
+const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 let workerFixture: Awaited<ReturnType<typeof nativeWorkerFixture>> | undefined
+let templateRoot: string | undefined
+let templateDbPath: string | undefined
 beforeAll(async () => {
   workerFixture = await nativeWorkerFixture(['native-fork-worker', 'agy-storage-child'])
   forkWorkerBundle.path = workerFixture.paths['native-fork-worker']!
   configureAgyStorageChildScriptForTesting(workerFixture.paths['agy-storage-child'])
+  templateRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-agy-orch-tpl-')))
+  templateDbPath = join(templateRoot, 'template.sqlite')
+  const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  templateDb.close()
 }, 30_000)
 
 afterAll(async () => {
   configureAgyStorageChildScriptForTesting(undefined)
   await workerFixture?.dispose()
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true })
+    templateRoot = undefined
+    templateDbPath = undefined
+  }
 })
 
 const harness = vi.hoisted(() => ({
@@ -90,6 +102,7 @@ const harness = vi.hoisted(() => ({
   retiredFullAccess: [] as Array<{ cwd?: string | undefined; sessionId?: string | undefined }>,
   emitTitleByAgent: new Map<RuntimeAgentId, string>(),
   waitOnAgent: undefined as RuntimeAgentId | undefined,
+  waitEntered: undefined as (() => void) | undefined,
   releaseWait: undefined as (() => void) | undefined,
   nextRunBehavior: undefined as
     | ((agentId: RuntimeAgentId, input: AgentRunInput) => Promise<void> | void)
@@ -185,6 +198,8 @@ function createMockAdapter(agentId: RuntimeAgentId) {
       if (harness.waitOnAgent === agentId) {
         await new Promise<void>((done) => {
           harness.releaseWait = done
+          harness.waitEntered?.()
+          harness.waitEntered = undefined
           signal.addEventListener('abort', () => done(), { once: true })
           if (signal.aborted) done()
         })
@@ -248,6 +263,7 @@ afterEach(async () => {
   harness.retiredFullAccess = []
   harness.emitTitleByAgent.clear()
   harness.waitOnAgent = undefined
+  harness.waitEntered = undefined
   harness.releaseWait = undefined
   harness.nextRunBehavior = undefined
   harness.nextRunGenerator = undefined
@@ -263,10 +279,7 @@ async function createOrchestrationFixture(options: {
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'pact-agy-orch-'))
   const filePath = join(directory, 'fixture.sqlite')
-  const migrationsFolder = resolve(
-    import.meta.dirname,
-    '../../../../../packages/persistence/drizzle',
-  )
+  await copyFile(templateDbPath!, filePath)
   const db = await PactDatabase.open({ filePath, migrationsFolder })
   const owner: (typeof owners)[number] = { db, directory }
   owners.push(owner)
@@ -360,7 +373,7 @@ async function createOrchestrationFixture(options: {
   }
 
   const waitForIdle = async () => {
-    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0), { interval: 10 })
   }
 
   return { db, flow, sessionId, projectId, readyMap, sendMessage, waitForIdle }
@@ -473,88 +486,97 @@ describe('Module 5 Conversation 3-Agent & Antigravity Orchestration', () => {
     )
   })
 
-  it('publishes Antigravity titles on Main & Side Chats, resolves @Main queue anchor when parent only ran agy, and routes cross-pair @Main', async () => {
-    const f = await createOrchestrationFixture({
-      primaryAgentId: 'agy',
-      secondaryAgentId: 'codex',
+  describe('Antigravity Main & Side Chat title and @Main routing', () => {
+    let f: Awaited<ReturnType<typeof createOrchestrationFixture>>
+
+    beforeEach(async () => {
+      f = await createOrchestrationFixture({
+        primaryAgentId: 'agy',
+        secondaryAgentId: 'codex',
+      })
     })
 
-    // 1. Main session title adopted from agy's session.title.updated!
-    harness.emitTitleByAgent.set('agy', 'Antigravity Main Investigation')
-    expect((await f.sendMessage(f.sessionId, 'Investigate ACP framing')).ok).toBe(true)
-    await f.waitForIdle()
-    expect(f.db.sessionRepository.find(f.sessionId)?.title).toBe('Antigravity Main Investigation')
-    expect(f.db.sessionRepository.find(f.sessionId)?.titleSource).toBe('agent')
+    it('publishes Antigravity titles on Main & Side Chats, resolves @Main queue anchor when parent only ran agy, and routes cross-pair @Main', async () => {
+      // 1. Main session title adopted from agy's session.title.updated!
+      harness.emitTitleByAgent.set('agy', 'Antigravity Main Investigation')
+      expect((await f.sendMessage(f.sessionId, 'Investigate ACP framing')).ok).toBe(true)
+      await f.waitForIdle()
+      expect(f.db.sessionRepository.find(f.sessionId)?.title).toBe('Antigravity Main Investigation')
+      expect(f.db.sessionRepository.find(f.sessionId)?.titleSource).toBe('agent')
 
-    // 2. Create Side Chat, emit Side Chat title via agy's publish_session_title!
-    const createdSide = await f.flow.createSideChat({
-      parentSessionId: f.sessionId,
-      operationId: randomUUID(),
-      origin: 'btw',
-    })
-    expect(createdSide.ok).toBe(true)
-    if (!createdSide.ok) return
-    const sideChatId = createdSide.value.sideChat.id
-    expect(f.db.sessionRepository.find(sideChatId)?.title).toBe('New side chat')
+      // 2. Create Side Chat, emit Side Chat title via agy's publish_session_title!
+      const createdSide = await f.flow.createSideChat({
+        parentSessionId: f.sessionId,
+        operationId: randomUUID(),
+        origin: 'btw',
+      })
+      expect(createdSide.ok).toBe(true)
+      if (!createdSide.ok) return
+      const sideChatId = createdSide.value.sideChat.id
+      expect(f.db.sessionRepository.find(sideChatId)?.title).toBe('New side chat')
 
-    harness.emitTitleByAgent.set('agy', 'Focused ACP Side Branch')
-    expect((await f.sendMessage(sideChatId, 'Check framing edge case')).ok).toBe(true)
-    await f.waitForIdle()
-    expect(f.db.sessionRepository.find(sideChatId)?.title).toBe('Focused ACP Side Branch')
-    expect(f.db.sessionRepository.find(sideChatId)?.titleSource).toBe('agent')
+      harness.emitTitleByAgent.set('agy', 'Focused ACP Side Branch')
+      expect((await f.sendMessage(sideChatId, 'Check framing edge case')).ok).toBe(true)
+      await f.waitForIdle()
+      expect(f.db.sessionRepository.find(sideChatId)?.title).toBe('Focused ACP Side Branch')
+      expect(f.db.sessionRepository.find(sideChatId)?.titleSource).toBe('agent')
 
-    // 3. Start a slow agy run on Parent (where parent's ONLY runs are 'agy'), enable queue, and sync @Main from Side Chat!
-    f.flow.setConversationQueueEnabled({
-      sessionId: f.sessionId,
-      enabled: true,
-      expectedRevision: 0,
-      operationId: randomUUID(),
-    })
-    harness.waitOnAgent = 'agy'
-    expect((await f.sendMessage(f.sessionId, 'Long running parent agy turn')).ok).toBe(true)
-    await vi.waitFor(() => expect(harness.releaseWait).toBeTypeOf('function'))
+      // 3. Start a slow agy run on Parent (where parent's ONLY runs are 'agy'), enable queue, and sync @Main from Side Chat!
+      f.flow.setConversationQueueEnabled({
+        sessionId: f.sessionId,
+        enabled: true,
+        expectedRevision: 0,
+        operationId: randomUUID(),
+      })
+      const waitEntered = Promise.withResolvers<void>()
+      harness.waitEntered = () => waitEntered.resolve()
+      harness.waitOnAgent = 'agy'
+      expect((await f.sendMessage(f.sessionId, 'Long running parent agy turn')).ok).toBe(true)
+      await waitEntered.promise
+      expect(harness.releaseWait).toBeTypeOf('function')
 
-    const sideDrafts = f.db.conversationRepository.readPage({
-      scope: 'drafts',
-      sessionId: sideChatId,
-    })
-    if (sideDrafts.scope !== 'drafts') throw new Error('Expected side drafts')
-    const syncedWhileBusy = await f.flow.syncSideChatToMain({
-      sideChatId,
-      operationId: randomUUID(),
-      content: '@Main Bring back side-chat finding while agy runs',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: sideDrafts.commentsRevision,
-    })
-    expect(syncedWhileBusy.ok).toBe(true)
-    harness.releaseWait?.()
-    await f.waitForIdle()
+      const sideDrafts = f.db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: sideChatId,
+      })
+      if (sideDrafts.scope !== 'drafts') throw new Error('Expected side drafts')
+      const syncedWhileBusy = await f.flow.syncSideChatToMain({
+        sideChatId,
+        operationId: randomUUID(),
+        content: '@Main Bring back side-chat finding while agy runs',
+        imageIds: [],
+        commentIds: [],
+        skills: [],
+        expectedCommentsRevision: sideDrafts.commentsRevision,
+      })
+      expect(syncedWhileBusy.ok).toBe(true)
+      harness.releaseWait?.()
+      await f.waitForIdle()
 
-    // 4. Swap Parent Lead to claude while Side Chat stays locked to agy, and verify cross-pair @Main routes to Parent's Lead ('claude')!
-    const latestParent = f.db.sessionRepository.find(f.sessionId)!
-    f.db.sessionRepository.saveSettings(f.sessionId, {
-      lead: { agentId: 'claude', model: null, effort: null },
-      roles: latestParent.settings.roles,
+      // 4. Swap Parent Lead to claude while Side Chat stays locked to agy, and verify cross-pair @Main routes to Parent's Lead ('claude')!
+      const latestParent = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.saveSettings(f.sessionId, {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: latestParent.settings.roles,
+      })
+      const sideDrafts2 = f.db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: sideChatId,
+      })
+      if (sideDrafts2.scope !== 'drafts') throw new Error('Expected side drafts')
+      const crossPairSync = await f.flow.syncSideChatToMain({
+        sideChatId,
+        operationId: randomUUID(),
+        content: '@Main Apply side-chat conclusion to Claude main pair',
+        imageIds: [],
+        commentIds: [],
+        skills: [],
+        expectedCommentsRevision: sideDrafts2.commentsRevision,
+      })
+      expect(crossPairSync.ok).toBe(true)
+      await f.waitForIdle()
+      expect(harness.runs.at(-1)?.agentId).toBe('claude')
     })
-    const sideDrafts2 = f.db.conversationRepository.readPage({
-      scope: 'drafts',
-      sessionId: sideChatId,
-    })
-    if (sideDrafts2.scope !== 'drafts') throw new Error('Expected side drafts')
-    const crossPairSync = await f.flow.syncSideChatToMain({
-      sideChatId,
-      operationId: randomUUID(),
-      content: '@Main Apply side-chat conclusion to Claude main pair',
-      imageIds: [],
-      commentIds: [],
-      skills: [],
-      expectedCommentsRevision: sideDrafts2.commentsRevision,
-    })
-    expect(crossPairSync.ok).toBe(true)
-    await f.waitForIdle()
-    expect(harness.runs.at(-1)?.agentId).toBe('claude')
   })
 
   it('retires agy Full access on settings change when Lead switches away from agy', async () => {

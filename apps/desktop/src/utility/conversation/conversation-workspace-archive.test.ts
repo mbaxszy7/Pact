@@ -382,16 +382,6 @@ function recordingRun(f: Awaited<ReturnType<typeof fixture>>, index: number) {
   }).run
 }
 
-async function startRecordedRun(f: Awaited<ReturnType<typeof fixture>>, index: number) {
-  const run = recordingRun(f, index)
-  const signal = new AbortController().signal
-  const path = `recording-${index}.txt`
-  await writeFile(join(f.projectDirectory, path), 'Before\n')
-  expect(await f.owner.workspace!.start(run, signal)).toBeUndefined()
-  await writeFile(join(f.projectDirectory, path), 'After\n')
-  return run
-}
-
 describe('Conversation workspace archive', () => {
   it('archives an idle Session directly and Undo restores visibility without starting a Run', async () => {
     const f = await fixture()
@@ -989,25 +979,24 @@ describe('Conversation workspace archive', () => {
     },
   )
 
-  it('shares in-flight finish promises, enforces the 5-slot recording cap, and waits for finalization on dispose', async () => {
+  it('shares in-flight finish promises and waits for finalization on dispose', async () => {
     const f = await fixture(true)
     const workspace = f.owner.workspace!
-    const runs = []
-    for (let index = 0; index < 5; index += 1) {
-      // oxlint-disable-next-line no-await-in-loop -- Sequentially establish 5 active recording runs.
-      runs.push(await startRecordedRun(f, index))
-    }
-    const sixth = recordingRun(f, 6)
-    const sixthStart = await workspace.start(sixth, new AbortController().signal)
-    expect(sixthStart).toContain('recording slots')
+    const path = join(f.projectDirectory, 'recording.txt')
+    await writeFile(path, 'Before\n')
+    const runs = [recordingRun(f, 0), recordingRun(f, 1)]
+    const started = await Promise.all(
+      runs.map((run) => workspace.start(run, new AbortController().signal)),
+    )
+    expect(started).toEqual([undefined, undefined])
 
+    await writeFile(path, 'After\n')
     const first = workspace.finish(runs[0]!.id)
     const repeated = workspace.finish(runs[0]!.id)
     expect(first).toBe(repeated)
-    const settled = await Promise.all([
-      first,
-      ...runs.slice(1).map((run) => workspace.finish(run.id)),
-    ])
+    const finalizations = Promise.all([first, workspace.finish(runs[1]!.id)])
+    await workspace.dispose()
+    const settled = await finalizations
     expect(
       settled.every(
         (result) =>
@@ -1019,6 +1008,20 @@ describe('Conversation workspace archive', () => {
     expect(workspace.hasPendingFinalization({ kind: 'project', projectId: f.projectId })).toBe(
       false,
     )
-    await workspace.dispose()
+  })
+
+  it('enforces the 5-slot recording cap', async () => {
+    const f = await fixture(true)
+    const workspace = f.owner.workspace!
+    const path = join(f.projectDirectory, 'recording.txt')
+    await writeFile(path, 'Before\n')
+    const runs = Array.from({ length: 5 }, (_, index) => recordingRun(f, index))
+    const started = await Promise.all(
+      runs.map((run) => workspace.start(run, new AbortController().signal)),
+    )
+    expect(started).toEqual([undefined, undefined, undefined, undefined, undefined])
+    const sixth = recordingRun(f, 6)
+    const sixthStart = await workspace.start(sixth, new AbortController().signal)
+    expect(sixthStart).toContain('recording slots')
   })
 })

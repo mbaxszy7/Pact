@@ -86,7 +86,7 @@ export function categorizeSuggestedPaths(
       if (!rel || /^\.\.(?:[/\\]|$)/u.test(rel) || isAbsolute(rel)) {
         droppedPaths.push(trimmed)
       } else {
-        workspacePaths.push(rel)
+        workspacePaths.push(process.platform === 'win32' ? rel.replaceAll('\\', '/') : rel)
       }
       continue
     }

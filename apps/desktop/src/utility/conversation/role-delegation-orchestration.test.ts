@@ -885,8 +885,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     })
   }, 20_000)
 
-  it('enforces write Git/non-Git honesty, definitionRevision grant invalidation, cross-CLI full->ask cap, double-click idempotency, and 6-edit limit', async () => {
-    const frontendRole = makeCustomRole({
+  const makeWriteFrontendRole = () =>
+    makeCustomRole({
       slug: 'frontend',
       displayName: 'Frontend Engineer',
       capability: 'write',
@@ -895,7 +895,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       position: 1,
     })
 
-    // Part A: Non-Git repo -> write_non_git ONLY allows allow_once & decline (rejects allow_session & disable_limit_and_allow)
+  it('enforces write_non_git approval honesty (allows allow_once and rejects allow_session and disable_limit_and_allow)', async () => {
+    const frontendRole = makeWriteFrontendRole()
     const nonGit = await createDelegationFixture({
       leadAgent: 'codex',
       advisorAgent: 'claude',
@@ -947,10 +948,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       ).ok,
     ).toBe(true)
     await nonGit.waitForIdle()
+  })
 
-    // Part B: Git repo under 'ask' -> write_git prompt, double-click idempotency, allow_session 6-edit limit,
-    // role-edit grant invalidation, plus 'full' auto-approval inheriting 'full' across CLIs up to the 6-edit limit.
-    harness.runs.length = 0
+  it('enforces write Git double-click idempotency, 6-edit limit, and definitionRevision grant invalidation', async () => {
+    const frontendRole = makeWriteFrontendRole()
     const gitFix = await createDelegationFixture({
       leadAgent: 'codex',
       advisorAgent: 'claude',
@@ -1068,9 +1069,20 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(staleRes).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     await gitFix.waitForIdle()
     expect(harness.runs).toHaveLength(countBeforeStale)
+  }, 20_000)
 
-    // Part B2: Under 'full' session permission mode on Lead (codex), writable @frontend (cross-CLI on 'claude')
-    // auto-approves edits 1..7+ without any allow_session grant or 'limit_write' interruption and inherits 'full'.
+  it('inherits full permissionMode across CLIs past the 6-edit limit without prompts', async () => {
+    const frontendRole = makeWriteFrontendRole()
+    const gitFix = await createDelegationFixture({
+      leadAgent: 'codex',
+      advisorAgent: 'claude',
+      extraRoles: [frontendRole],
+      gitRepo: true,
+    })
+    const persistedGitFrontendId = gitFix.db.sessionRepository
+      .find(gitFix.sessionId)!
+      .settings.roles.find((r) => r.slug === 'frontend')!.id
+
     const latestSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
     gitFix.db.sessionRepository.savePermission({
       sessionId: gitFix.sessionId,
@@ -1079,8 +1091,23 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expectedRevision: latestSession.settingsRevision,
       confirmedFullAccess: true,
     })
-    harness.runs.length = 0
-    writeCalls = 0
+    let writeCalls = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        writeCalls += 1
+        if (writeCalls <= DELEGATION_WRITE_MAX_LIMIT + 1) {
+          return {
+            delegate: {
+              roleSlug: 'frontend',
+              goal: `Edit step #${writeCalls}`,
+              doneCriteria: `Step #${writeCalls} applied`,
+            },
+          }
+        }
+        return { answer: 'All edits done.' }
+      }
+      return { answer: `Edited #${writeCalls}` }
+    }
     expect((await gitFix.flow.send(gitFix.makeSendInput('Refactor UI under full'))).ok).toBe(true)
     await vi.waitFor(
       () => {
@@ -1099,10 +1126,22 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     for (const run of fullFrontendRuns) {
       expect(run.permissionMode).toBe('full')
     }
+  }, 15_000)
 
-    // Part B3: Under 'full', launching > the former read-only threshold (21) read-only delegations across one root
-    // user message never pauses on a read-only quota.
-    harness.runs.length = 0
+  it('runs 21 sequential read-only delegations under full permissionMode without pausing on read-only quota', async () => {
+    const gitFix = await createDelegationFixture({
+      leadAgent: 'codex',
+      advisorAgent: 'claude',
+      gitRepo: true,
+    })
+    const latestSession = gitFix.db.sessionRepository.find(gitFix.sessionId)!
+    gitFix.db.sessionRepository.savePermission({
+      sessionId: gitFix.sessionId,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: latestSession.settingsRevision,
+      confirmedFullAccess: true,
+    })
     let roTurns = 0
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
@@ -1503,7 +1542,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(mcpP95).toBeLessThan(250)
   }, 20_000)
 
-  it('[B1] aborts suspended specialist prep on Stop with zero orphan runs, pauses /plan on Lead resume prepareSession failure, and recovers from collectHandoff throw', async () => {
+  it('cancels suspended specialist preparation without orphan Runs on Stop', async () => {
     // (a) Stop during suspended collectHandoff before specialist launch -> zero specialist adapter runs, zero orphan starting runs, Lead not resumed
     const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
     let releaseHandoff!: () => void
@@ -1528,31 +1567,37 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         return await originalCollectHandoff.call(this, req)
       })
 
-    harness.queue.push({
-      delegate: {
-        roleSlug: 'advisor',
-        goal: 'Check before stop',
-        doneCriteria: 'Return summary',
-      },
-    })
-    expect((await f.flow.send(f.makeSendInput('Start and stop during prep'))).ok).toBe(true)
-    await handoffStartedPromise
-    const stopRes = f.flow.stop({ sessionId: f.sessionId })
-    expect(stopRes.ok).toBe(true)
-    releaseHandoff()
-    await f.waitForIdle()
-    // Only the initial Lead run executed; neither specialist nor resumed Lead started
-    expect(harness.runs).toHaveLength(1)
-    const d1 = f.db.conversationRepository.listDelegationsForSession(f.sessionId)[0]!
-    expect(d1.status).toBe('cancelled')
-    expect(
-      f.db.conversationRepository
-        .read(f.sessionId)
-        .runs.some((r) => ['starting', 'running', 'recovering'].includes(r.status)),
-    ).toBe(false)
-    collectSpy.mockRestore()
+    try {
+      harness.queue.push({
+        delegate: {
+          roleSlug: 'advisor',
+          goal: 'Check before stop',
+          doneCriteria: 'Return summary',
+        },
+      })
+      expect((await f.flow.send(f.makeSendInput('Start and stop during prep'))).ok).toBe(true)
+      await handoffStartedPromise
+      const stopRes = f.flow.stop({ sessionId: f.sessionId })
+      expect(stopRes.ok).toBe(true)
+      releaseHandoff()
+      await f.waitForIdle()
+      // Only the initial Lead run executed; neither specialist nor resumed Lead started
+      expect(harness.runs).toHaveLength(1)
+      const d1 = f.db.conversationRepository.listDelegationsForSession(f.sessionId)[0]!
+      expect(d1.status).toBe('cancelled')
+      expect(
+        f.db.conversationRepository
+          .read(f.sessionId)
+          .runs.some((r) => ['starting', 'running', 'recovering'].includes(r.status)),
+      ).toBe(false)
+    } finally {
+      releaseHandoff?.()
+      collectSpy.mockRestore()
+    }
+  })
 
-    // (b) During /plan Lead resume, Lead CLI becomes unavailable (!prepared.ok) -> /plan transitions to failed/paused with zero orphan starting runs
+  it('pauses Plan when the Lead CLI becomes unavailable during resume', async () => {
+    // During /plan Lead resume, Lead CLI becomes unavailable (!prepared.ok) -> /plan transitions to failed/paused with zero orphan starting runs
     const f2 = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
     harness.queue.push(
       {
@@ -1587,8 +1632,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         .read(f2.sessionId)
         .runs.some((r) => ['starting', 'running', 'recovering'].includes(r.status)),
     ).toBe(false)
+  })
 
-    // (c) Specialist collectHandoff throws HandoffTooLargeError -> delegation fails cleanly, Lead resumes, session stays usable
+  it('settles a specialist handoff overflow and accepts follow-up input', async () => {
+    // oxlint-disable-next-line typescript/unbound-method -- Bound via .call inside the prototype spy.
+    const originalCollectHandoff = CrossAgentContextBroker.prototype.collectHandoff
     const f3 = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
     const throwSpy = vi
       .spyOn(CrossAgentContextBroker.prototype, 'collectHandoff')
@@ -1627,7 +1675,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     }
   })
 
-  it('[B2] clears /plan awaitingDelegationId on role edit/retire & restart recovery, and publishes ConversationPatch on reconcileSessionSettingsChanged', async () => {
+  it('clears pending Plan delegation and publishes updated state after role edit and retirement', async () => {
     const securityRole = makeCustomRole({
       slug: 'security',
       displayName: 'Security Auditor',
@@ -1645,26 +1693,19 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       if (patch.sessionId === f.sessionId) patches.push(patch)
     })
 
-    let leadCount = 0
-    harness.handler = (input) => {
-      if (input.roleId === LEAD_ROLE_ID) {
-        leadCount += 1
-        if (leadCount <= 21) {
-          return {
-            delegate: {
-              roleSlug: 'security',
-              goal: `Audit check #${leadCount}`,
-              doneCriteria: `Done #${leadCount}`,
-            },
-          }
-        }
-        return { submitPlan: '# Final Plan' }
-      }
-      return {
+    harness.queue.push(
+      {
+        delegate: {
+          roleSlug: 'security',
+          goal: 'Audit boundaries',
+          doneCriteria: 'Return findings',
+        },
+      },
+      {
         answer:
           '<pact_needs_lead>{"question":"Choose scope","needsUserDecision":true}</pact_needs_lead>',
-      }
-    }
+      },
+    )
     expect((await f.flow.send(f.makeSendInput('/plan @security Harden boundaries'))).ok).toBe(true)
     await vi.waitFor(
       () => {
@@ -1745,8 +1786,9 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(rebindTask.reviewerRoleId).toBe(BUILTIN_ADVISOR_ROLE_ID)
     expect(rebindTask.reviewerRebindRequired).toBeUndefined()
     unsub()
+  }, 30_000)
 
-    // Restart recovery clears orphan awaiting_approval delegations AND awaitingDelegationId so task is resumable
+  it('clears orphan approval and makes Plan resumable after restart', async () => {
     const f3 = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
     let turn3 = 0
     harness.handler = (input) => {

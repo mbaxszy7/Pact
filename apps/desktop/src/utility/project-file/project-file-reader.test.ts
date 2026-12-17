@@ -648,7 +648,9 @@ describe('Session-bound local file preview', () => {
   )
 
   it('enforces workspaceOnly by blocking external paths, intra-workspace symlinks to sensitive files, and symlinked project roots', async () => {
-    const canonicalProjectDir = await fs.realpath(project)
+    const canonicalProjectDir = await fs.realpath(
+      await fs.mkdtemp(join(directory, 'canonical-project-')),
+    )
     const canonicalProjectId = randomUUID()
     const canonicalSessionId = randomUUID()
     const createdAt = new Date().toISOString()

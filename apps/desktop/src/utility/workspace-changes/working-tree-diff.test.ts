@@ -151,7 +151,7 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
     })
   })
 
-  it('returns clean empty diff on clean repo, mixed staged/unstaged/untracked/deleted/renamed changes with zero checkpoints, and honors ignoreWhitespace', async () => {
+  it('returns a clean diff and preserves HEAD identity on detached checkout', async () => {
     const f = await createFixture({ kind: 'git', initialCommit: true })
 
     const clean = await f.workspace.readWorkingTreeDiff({ sessionId: f.sessionId })
@@ -161,6 +161,14 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
     expect(clean.fileCount).toBe(0)
     expect(clean.files).toEqual([])
 
+    git(f.canonicalRoot, ['checkout', '--quiet', '--detach', 'HEAD'])
+    const detached = await f.workspace.readWorkingTreeDiff({ sessionId: f.sessionId })
+    expect(detached.branchName).toBeNull()
+    expect(detached.headCommitOid).toBe(clean.headCommitOid)
+  })
+
+  it('classifies mixed working-tree changes and honors ignoreWhitespace', async () => {
+    const f = await createFixture({ kind: 'git', initialCommit: true })
     // Mix staged modification, unstaged modification, untracked file, deletion, and rename.
     await writeFile(join(f.canonicalRoot, 'modify.ts'), 'export const value = 2\n', 'utf8')
     git(f.canonicalRoot, ['add', 'modify.ts'])
@@ -192,8 +200,15 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
     })
     expect(ignoreWs.files.map((item) => item.path)).not.toContain('keep.ts')
     expect(ignoreWs.fileCount).toBe(4)
+  })
 
-    // Previews for modified, deleted, and renamed entries.
+  it('previews working-tree bytes after staged edits and deleted files', async () => {
+    const f = await createFixture({ kind: 'git', initialCommit: true })
+    await writeFile(join(f.canonicalRoot, 'modify.ts'), 'export const value = 2\n', 'utf8')
+    git(f.canonicalRoot, ['add', 'modify.ts'])
+    await writeFile(join(f.canonicalRoot, 'modify.ts'), 'export const value = 3\n', 'utf8')
+    await unlink(join(f.canonicalRoot, 'remove.ts'))
+
     const modBefore = await f.workspace.readWorkingTreeDiffFile({
       sessionId: f.sessionId,
       path: 'modify.ts',
@@ -219,12 +234,6 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
       side: 'after',
     })
     expect(delAfter).toMatchObject({ status: 'available', file: { content: '' } })
-
-    // Detached HEAD sets branchName to null while preserving headCommitOid.
-    git(f.canonicalRoot, ['checkout', '--quiet', '--detach', 'HEAD'])
-    const detached = await f.workspace.readWorkingTreeDiff({ sessionId: f.sessionId })
-    expect(detached.branchName).toBeNull()
-    expect(detached.headCommitOid).toMatch(/^[a-f\d]{40}$/u)
   })
 
   it('isolates linked Git worktree changes from main repository directory', async () => {
@@ -331,7 +340,7 @@ describe('WorkspaceChanges.readWorkingTreeDiff (HEAD -> Working tree)', () => {
       Array.from({ length: 270 }, (_, idx) =>
         writeFile(
           join(f.canonicalRoot, 'many', `file-${String(idx).padStart(3, '0')}.ts`),
-          `export const n = ${idx}\n`,
+          'export const n = 1\n',
           'utf8',
         ),
       ),

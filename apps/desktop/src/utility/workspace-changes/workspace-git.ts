@@ -45,6 +45,8 @@ const MAX_GIT_CHILDREN = 5
 const MAX_GIT_WAITERS = 32
 const GIT_NULL_PATH_POSIX = '/dev/null'
 const WINDOWS_ABSOLUTE_NULL_FILE_PATTERN = /^(?:[A-Za-z]:\/|\\\\[^\\/]+\\[^\\/]+)/u
+const REPO_MERGE_DRIVER_POSIX = 'git-merge-file --marker-size=%L %A %O %B'
+const REPO_MERGE_DRIVER_WIN32 = 'git merge-file --marker-size=%L %A %O %B'
 
 interface VerifiedGitNullFile {
   dir: string
@@ -400,6 +402,7 @@ export interface WorkspaceGitBufferResult {
 export async function readRepoDriverDisableArgs(
   cwd: string,
   signal: AbortSignal,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string[]> {
   const result = await workspaceGitBuffer(
     ['config', '--includes', '--name-only', '-z', '--get-regexp', '^(filter|diff|merge)\\.'],
@@ -443,12 +446,16 @@ export async function readRepoDriverDisableArgs(
   for (const name of diffDrivers) {
     overrides.push('-c', `diff.${name}.textconv=`, '-c', `diff.${name}.command=`)
   }
+  const neutralizedMergeDriver =
+    platform === 'win32' ? REPO_MERGE_DRIVER_WIN32 : REPO_MERGE_DRIVER_POSIX
   for (const name of mergeDrivers) {
-    // Empty merge.*.driver crashes or fails Git's run_command(""); rebind to built-in
-    // git-merge-file without repo-controlled %P/%S/%X/%Y placeholders and reset recursive.
+    // Empty merge.*.driver crashes or fails Git's run_command(""); rebind to Git's built-in
+    // merge-file without repo-controlled %P/%S/%X/%Y placeholders and reset recursive.
+    // Non-Windows keeps `git-merge-file`; Windows uses `git merge-file` because Git for Windows
+    // ships `git.exe` (not a standalone `git-merge-file` binary) in its prepended `GIT_EXEC_PATH`.
     overrides.push(
       '-c',
-      `merge.${name}.driver=git-merge-file --marker-size=%L %A %O %B`,
+      `merge.${name}.driver=${neutralizedMergeDriver}`,
       '-c',
       `merge.${name}.recursive=text`,
     )

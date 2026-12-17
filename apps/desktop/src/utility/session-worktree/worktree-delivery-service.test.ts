@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
+  cpSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -15,7 +17,7 @@ import {
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT,
@@ -54,7 +56,7 @@ function unwrapErr<T>(result: RpcResult<T>): AppError {
 }
 
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.longpaths=true', ...args], {
     cwd,
     encoding: 'utf8',
     env: {
@@ -84,6 +86,34 @@ const openFixtures: Array<{
   db: PactDatabase
 }> = []
 
+let templateRoot: string | undefined
+let templateRepo: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-wt-delivery-tpl-')))
+  templateRepo = join(templateRoot, 'repo')
+  templateDbPath = join(templateRoot, 'pact.sqlite')
+  mkdirSync(join(templateRepo, 'src'), { recursive: true })
+  git(templateRepo, ['init', '-b', 'dev'])
+  git(templateRepo, ['config', 'user.name', 'Pact Delivery Test'])
+  git(templateRepo, ['config', 'user.email', 'delivery@pact.local'])
+  writeFileSync(join(templateRepo, '.gitignore'), '.env.local\nsecret.ign\n', 'utf8')
+  writeFileSync(join(templateRepo, 'src/app.ts'), 'export const version = 1\n', 'utf8')
+  writeFileSync(join(templateRepo, 'src/shared.ts'), 'line1\nline2\nline3\n', 'utf8')
+  git(templateRepo, ['add', '-A'])
+  git(templateRepo, ['commit', '-m', 'Initial commit'])
+  const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  templateDb.close()
+})
+
+afterAll(async () => {
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true })
+    templateRoot = undefined
+  }
+})
+
 afterEach(async () => {
   while (openFixtures.length > 0) {
     const item = openFixtures.pop()!
@@ -111,19 +141,15 @@ async function createDeliveryFixture(options?: {
   cleanupDirs.push(root)
   const storageRoot = join(root, 'storage')
   const gitRepo = join(root, 'repo')
-  mkdirSync(join(gitRepo, 'src'), { recursive: true })
-
-  git(gitRepo, ['init', '-b', baseBranch])
-  git(gitRepo, ['config', 'user.name', 'Pact Delivery Test'])
-  git(gitRepo, ['config', 'user.email', 'delivery@pact.local'])
-  writeFileSync(join(gitRepo, '.gitignore'), '.env.local\nsecret.ign\n', 'utf8')
-  writeFileSync(join(gitRepo, 'src/app.ts'), 'export const version = 1\n', 'utf8')
-  writeFileSync(join(gitRepo, 'src/shared.ts'), 'line1\nline2\nline3\n', 'utf8')
-  git(gitRepo, ['add', '-A'])
-  git(gitRepo, ['commit', '-m', 'Initial commit'])
+  cpSync(templateRepo!, gitRepo, { recursive: true })
+  if (baseBranch !== 'dev') {
+    git(gitRepo, ['branch', '-M', 'dev', baseBranch])
+  }
+  const dbPath = join(root, 'pact.sqlite')
+  copyFileSync(templateDbPath!, dbPath)
 
   const db = await PactDatabase.open({
-    filePath: join(root, 'pact.sqlite'),
+    filePath: dbPath,
     migrationsFolder,
   })
   const projectId = randomUUID()
@@ -188,7 +214,7 @@ async function createDeliveryFixture(options?: {
     root,
     storageRoot,
     gitRepo,
-    gitDir: join(gitRepo, '.git'),
+    gitDir: git(gitRepo, ['rev-parse', '--absolute-git-dir']),
     db,
     projectId,
     sessionId,
@@ -349,23 +375,21 @@ describe('WorktreeDeliveryService — commit, filters, and identity guards', () 
 })
 
 describe('WorktreeDeliveryService — zero-write squash merge, safety guards, and Undo', () => {
-  it('blocks Main dirty/wrong branch, detects conflicts with zero writes to Main or .git/objects, and handles behind > 0 clean 3-way squash merge', async () => {
+  async function createMergeFixture() {
     const f = await createDeliveryFixture({
       baseBranch: 'release/v2',
       branchName: 'feat/merge-loop',
     })
     const wtPath = f.worktree.canonicalPath
-
     writeFileSync(join(wtPath, 'src/shared.ts'), 'line1\nline2\nline3-from-wt\n', 'utf8')
     writeFileSync(join(wtPath, 'src/wt-only.ts'), 'export const wt = true\n', 'utf8')
-    unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Worktree feature',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
+    git(wtPath, ['add', '-A'])
+    git(wtPath, ['commit', '-m', 'Worktree feature'])
+    return f
+  }
 
+  it('blocks squash merge while Main is dirty or on the wrong branch', async () => {
+    const f = await createMergeFixture()
     // 1. Main dirty blocks squash merge
     writeFileSync(join(f.gitRepo, 'src/untracked.tmp'), 'dirty\n', 'utf8')
     const dirtyInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
@@ -380,9 +404,11 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(wrongBranchInspect.canSquashMerge).toBe(false)
     expect(wrongBranchInspect.mergeBlockCode).toBe('main_wrong_branch')
     git(f.gitRepo, ['checkout', 'release/v2'])
+  })
 
+  it('reports conflicts without changing Main or writing Git objects', async () => {
+    const f = await createMergeFixture()
     // 3. Conflicting edit on Main: preview writes ZERO objects into .git/objects and leaves Main untouched
-    const baseBeforeConflict = git(f.gitRepo, ['rev-parse', 'HEAD'])
     writeFileSync(join(f.gitRepo, 'src/shared.ts'), 'line1\nline2\nline3-from-main\n', 'utf8')
     git(f.gitRepo, ['add', 'src/shared.ts'])
     git(f.gitRepo, ['commit', '-m', 'Conflicting change on release/v2'])
@@ -395,9 +421,10 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(conflictInspect.canSquashMerge).toBe(false)
     expect(conflictInspect.mergeBlockCode).toBe('conflicts')
     expect(conflictInspect.conflictPaths).toContain('src/shared.ts')
+  })
 
-    // 4. Replace Main conflict with non-conflicting commit (behindCommitCount === 1) -> clean 3-way squash merge
-    git(f.gitRepo, ['reset', '--hard', baseBeforeConflict])
+  it('squashes a clean three-way merge behind Main and blocks Undo while Main is dirty', async () => {
+    const f = await createMergeFixture()
     writeFileSync(join(f.gitRepo, 'src/main-only.ts'), 'export const mainSide = 1\n', 'utf8')
     git(f.gitRepo, ['add', 'src/main-only.ts'])
     git(f.gitRepo, ['commit', '-m', 'Non-conflicting commit on release/v2'])
@@ -439,7 +466,7 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     rmSync(join(f.gitRepo, 'src/local-edit.tmp'))
   })
 
-  it('never overwrites gitignored files (direct collision or hardlink bypass) and blocks working-tree-encoding files (B-2)', async () => {
+  it('blocks squash merge from overwriting an ignored file', async () => {
     const f = await createDeliveryFixture({ branchName: 'feat/ignored-guard' })
     const wtPath = f.worktree.canonicalPath
 
@@ -459,10 +486,11 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(collidedErr.code).toBe('CONFLICT')
     expect(readFileSync(join(f.gitRepo, '.env.local'), 'utf8')).toBe('KEEP_MY_SECRET=true\n')
     expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+  })
 
-    // Hardlink bypass attempt
-    git(wtPath, ['reset', '--hard', 'HEAD~1'])
-    rmSync(join(f.gitRepo, '.env.local'))
+  it('blocks an ignored-file collision through a hardlink', async () => {
+    const f = await createDeliveryFixture({ branchName: 'feat/ignored-hardlink' })
+    const wtPath = f.worktree.canonicalPath
     linkSync(join(f.gitRepo, 'src/app.ts'), join(f.gitRepo, 'secret.ign'))
     rmSync(join(wtPath, 'src/app.ts'))
     writeFileSync(join(wtPath, 'secret.ign'), 'REPLACED_HARDLINK=bad\n', 'utf8')
@@ -479,10 +507,11 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(hardlinkErr.code).toBe('CONFLICT')
     expect(readFileSync(join(f.gitRepo, 'secret.ign'), 'utf8')).toBe('export const version = 1\n')
     expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+  })
 
-    // Custom working-tree-encoding guard (B-2)
-    git(wtPath, ['reset', '--hard', 'HEAD~1'])
-    rmSync(join(f.gitRepo, 'secret.ign'))
+  it('blocks squash merge when Main configures a custom working-tree encoding', async () => {
+    const f = await createDeliveryFixture({ branchName: 'feat/working-tree-encoding' })
+    const wtPath = f.worktree.canonicalPath
     writeFileSync(
       join(f.gitRepo, '.gitattributes'),
       'encoded.txt working-tree-encoding=UTF-16\n',
@@ -507,118 +536,138 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
   })
 
-  it('preserves 0600 file permissions (A-4), handles file<->directory transitions, consecutive squashes, Undo previousMerge restoration, and naturalAlreadyHasMerged (A-3)', async () => {
-    const f = await createDeliveryFixture({ branchName: 'feat/edge-transitions' })
-    const wtPath = f.worktree.canonicalPath
+  describe('0600 permissions, transitions, and consecutive squashes', () => {
+    let f: Awaited<ReturnType<typeof createDeliveryFixture>>
 
-    chmodSync(join(f.gitRepo, 'src/app.ts'), 0o600)
-    writeFileSync(join(f.gitRepo, 'entry'), 'file-form\n', 'utf8')
-    git(f.gitRepo, ['add', 'entry'])
-    git(f.gitRepo, ['commit', '-m', 'Add entry file'])
-    git(wtPath, ['merge', '--ff-only', 'dev'])
+    beforeEach(async () => {
+      f = await createDeliveryFixture({ branchName: 'feat/edge-transitions' })
+    })
 
-    // Squash #1: modify 0600 file + replace file `entry` with dir `entry/index.ts` + add doc.txt
-    writeFileSync(join(wtPath, 'src/app.ts'), 'export const version = 2\n', 'utf8')
-    rmSync(join(wtPath, 'entry'))
-    mkdirSync(join(wtPath, 'entry'), { recursive: true })
-    writeFileSync(join(wtPath, 'entry/index.ts'), 'export const dirForm = true\n', 'utf8')
-    writeFileSync(join(wtPath, 'doc.txt'), 'v1\n', 'utf8')
-    unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Commit 1',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
+    it('preserves 0600 file permissions (A-4), handles file<->directory transitions, consecutive squashes, Undo previousMerge restoration, and naturalAlreadyHasMerged (A-3)', async () => {
+      const wtPath = f.worktree.canonicalPath
 
-    const squash1 = unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash 1',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(
-      process.platform === 'win32' ||
-        (statSync(join(f.gitRepo, 'src/app.ts')).mode & 0o777) === 0o600,
-    ).toBe(true)
-    expect(readFileSync(join(f.gitRepo, 'entry/index.ts'), 'utf8')).toBe(
-      'export const dirForm = true\n',
-    )
+      chmodSync(join(f.gitRepo, 'src/app.ts'), 0o600)
+      writeFileSync(join(f.gitRepo, 'entry'), 'file-form\n', 'utf8')
+      git(f.gitRepo, ['add', 'entry'])
+      git(f.gitRepo, ['commit', '-m', 'Add entry file'])
+      git(wtPath, ['merge', '--ff-only', 'dev'])
 
-    // Squash #2: follow-up same-line edit on doc.txt AND delete entry/index.ts
-    writeFileSync(join(wtPath, 'doc.txt'), 'v2\n', 'utf8')
-    rmSync(join(wtPath, 'entry/index.ts'))
-    unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Commit 2',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
+      // Squash #1: modify 0600 file + replace file `entry` with dir `entry/index.ts` + add doc.txt
+      writeFileSync(join(wtPath, 'src/app.ts'), 'export const version = 2\n', 'utf8')
+      rmSync(join(wtPath, 'entry'))
+      mkdirSync(join(wtPath, 'entry'), { recursive: true })
+      writeFileSync(join(wtPath, 'entry/index.ts'), 'export const dirForm = true\n', 'utf8')
+      writeFileSync(join(wtPath, 'doc.txt'), 'v1\n', 'utf8')
+      unwrapOk(
+        await f.service.commitWorktree({
+          sessionId: f.sessionId,
+          message: 'Commit 1',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
 
-    const archiveAfterNewCommit = await f.manager.inspectWorktreeForArchive(f.sessionId)
-    expect(archiveAfterNewCommit?.mergedCommitOid).toBeUndefined()
+      const squash1 = unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash 1',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      const afterFirstMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+      expect(afterFirstMerge.mergedAt).toBeTruthy()
+      expect(afterFirstMerge.lastMainDeliveryAt).toBe(afterFirstMerge.mergedAt)
+      expect(
+        process.platform === 'win32' ||
+          (statSync(join(f.gitRepo, 'src/app.ts')).mode & 0o777) === 0o600,
+      ).toBe(true)
+      expect(readFileSync(join(f.gitRepo, 'entry/index.ts'), 'utf8')).toBe(
+        'export const dirForm = true\n',
+      )
 
-    const squash2 = unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash 2',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v2\n')
-    expect(existsSync(join(f.gitRepo, 'entry'))).toBe(false)
+      // Squash #2: follow-up same-line edit on doc.txt AND delete entry/index.ts
+      writeFileSync(join(wtPath, 'doc.txt'), 'v2\n', 'utf8')
+      rmSync(join(wtPath, 'entry/index.ts'))
+      unwrapOk(
+        await f.service.commitWorktree({
+          sessionId: f.sessionId,
+          message: 'Commit 2',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
 
-    // Undo Squash #2 restores dev to Squash #1 AND restores previousMerge receipt
-    const undo2 = unwrapOk(
-      await f.service.undoWorktreeMerge({
-        sessionId: f.sessionId,
-        expectedWorktreeId: f.worktree.id,
-        expectedMergedCommitOid: squash2.mergedCommitOid,
-      }),
-    )
-    expect(undo2.restoredBaseOid).toBe(squash1.mergedCommitOid)
-    expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v1\n')
-    expect(readFileSync(join(f.gitRepo, 'entry/index.ts'), 'utf8')).toBe(
-      'export const dirForm = true\n',
-    )
-    expect(undo2.status.mergeState).toBe('none')
-    expect(undo2.status.canSquashMerge).toBe(true)
+      const archiveAfterNewCommit = await f.manager.inspectWorktreeForArchive(f.sessionId)
+      expect(archiveAfterNewCommit?.mergedCommitOid).toBeUndefined()
 
-    // Re-apply Squash #2 cleanly -> must NOT conflict or resurrect entry/index.ts
-    unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash 2 reapplied',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v2\n')
-    expect(existsSync(join(f.gitRepo, 'entry'))).toBe(false)
+      const squash2 = unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash 2',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v2\n')
+      expect(existsSync(join(f.gitRepo, 'entry'))).toBe(false)
 
-    // A-3: Normal `git merge <wt-branch>` into dev after a squash must keep Git's newer natural merge-base
-    writeFileSync(join(wtPath, 'doc.txt'), 'v3-regular-merged\n', 'utf8')
-    git(wtPath, ['add', 'doc.txt'])
-    git(wtPath, ['commit', '-m', 'W3'])
-    git(f.gitRepo, ['merge', '--no-edit', '-X', 'theirs', f.worktree.branchName])
-    writeFileSync(join(f.gitRepo, 'src/app.ts'), 'export const version = 99\n', 'utf8')
-    git(f.gitRepo, ['add', 'src/app.ts'])
-    git(f.gitRepo, ['commit', '-m', 'Main edits src/app.ts after regular merge'])
-    writeFileSync(join(wtPath, 'doc.txt'), 'v4-after-regular-merge\n', 'utf8')
-    git(wtPath, ['add', 'doc.txt'])
-    git(wtPath, ['commit', '-m', 'W4'])
+      const afterSecondMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+      expect(afterSecondMerge.lastMainDeliveryAt).toBe(afterSecondMerge.mergedAt)
+      expect(afterSecondMerge.lastMainDeliveryAt! > afterFirstMerge.lastMainDeliveryAt!).toBe(true)
 
-    unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash W4 cleanly',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v4-after-regular-merge\n')
-    expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 99\n')
-  }, 15_000)
+      // Undo Squash #2 restores dev to Squash #1 AND restores previousMerge receipt
+      const undo2 = unwrapOk(
+        await f.service.undoWorktreeMerge({
+          sessionId: f.sessionId,
+          expectedWorktreeId: f.worktree.id,
+          expectedMergedCommitOid: squash2.mergedCommitOid,
+        }),
+      )
+      const afterUndo = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
+      expect(afterUndo.mergedAt).toBe(afterFirstMerge.mergedAt)
+      expect(afterUndo.lastMainDeliveryAt).toBeTruthy()
+      expect(afterUndo.lastMainDeliveryAt! > afterSecondMerge.lastMainDeliveryAt!).toBe(true)
+      expect(undo2.restoredBaseOid).toBe(squash1.mergedCommitOid)
+      expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v1\n')
+      expect(readFileSync(join(f.gitRepo, 'entry/index.ts'), 'utf8')).toBe(
+        'export const dirForm = true\n',
+      )
+      expect(undo2.status.mergeState).toBe('none')
+      expect(undo2.status.canSquashMerge).toBe(true)
+
+      // Re-apply Squash #2 cleanly -> must NOT conflict or resurrect entry/index.ts
+      unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash 2 reapplied',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v2\n')
+      expect(existsSync(join(f.gitRepo, 'entry'))).toBe(false)
+
+      // A-3: Normal `git merge <wt-branch>` into dev after a squash must keep Git's newer natural merge-base
+      writeFileSync(join(wtPath, 'doc.txt'), 'v3-regular-merged\n', 'utf8')
+      git(wtPath, ['add', 'doc.txt'])
+      git(wtPath, ['commit', '-m', 'W3'])
+      git(f.gitRepo, ['merge', '--no-edit', '-X', 'theirs', f.worktree.branchName])
+      writeFileSync(join(f.gitRepo, 'src/app.ts'), 'export const version = 99\n', 'utf8')
+      git(f.gitRepo, ['add', 'src/app.ts'])
+      git(f.gitRepo, ['commit', '-m', 'Main edits src/app.ts after regular merge'])
+      writeFileSync(join(wtPath, 'doc.txt'), 'v4-after-regular-merge\n', 'utf8')
+      git(wtPath, ['add', 'doc.txt'])
+      git(wtPath, ['commit', '-m', 'W4'])
+
+      unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash W4 cleanly',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readFileSync(join(f.gitRepo, 'doc.txt'), 'utf8')).toBe('v4-after-regular-merge\n')
+      expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe(
+        'export const version = 99\n',
+      )
+    }, 15_000)
+  })
 })
 
 describe('WorktreeDeliveryService — admission guards, crash reconciliation, and case-only renames', () => {
@@ -667,213 +716,243 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     expect(quitErr.code).toBe('RUNTIME_UNAVAILABLE')
   })
 
-  it('reconciles persisted pendingDelivery on inspect (landed, clean-old, diverged, mismatched mainRoot, and operationId isolation)', async () => {
-    const f = await createDeliveryFixture({ branchName: 'feat/reconcile' })
-    const wtPath = f.worktree.canonicalPath
-    const oldOid = git(f.gitRepo, ['rev-parse', 'HEAD'])
+  describe('persisted pendingDelivery crash reconciliation', () => {
+    let f: Awaited<ReturnType<typeof createDeliveryFixture>>
 
-    writeFileSync(join(wtPath, 'src/app.ts'), 'export const version = 10\n', 'utf8')
-    const commitRes = unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Commit for reconcile',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    const wtHeadOid = commitRes.commitOid
-
-    // Case 1: mismatched mainRoot -> fails closed with recovery_required
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
-      operationId: randomUUID(),
-      kind: 'squash',
-      targetRef: 'refs/heads/dev',
-      baseRef: 'dev',
-      oldOid,
-      newOid: 'c'.repeat(40),
-      mainRoot: '/some/other/checkout',
-      mainGitDir: f.gitDir,
-      worktreeHeadOid: wtHeadOid,
-      previousMerge: null,
-      startedAt: createdAt,
+    beforeEach(async () => {
+      f = await createDeliveryFixture({ branchName: 'feat/reconcile' })
     })
-    const mismatchInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
-    expect(mismatchInspect.mergeBlockCode).toBe('recovery_required')
 
-    // Case 2: Main cleanly stayed at oldOid -> cleared automatically
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
-      operationId: randomUUID(),
-      kind: 'squash',
-      targetRef: 'refs/heads/dev',
-      baseRef: 'dev',
-      oldOid,
-      newOid: 'c'.repeat(40),
-      mainRoot: f.gitRepo,
-      mainGitDir: f.gitDir,
-      worktreeHeadOid: wtHeadOid,
-      previousMerge: null,
-      startedAt: createdAt,
+    it('reconciles persisted pendingDelivery on inspect (landed, clean-old, diverged, mismatched mainRoot, and operationId isolation)', async () => {
+      const wtPath = f.worktree.canonicalPath
+      const oldOid = git(f.gitRepo, ['rev-parse', 'HEAD'])
+
+      writeFileSync(join(wtPath, 'src/app.ts'), 'export const version = 10\n', 'utf8')
+      const commitRes = unwrapOk(
+        await f.service.commitWorktree({
+          sessionId: f.sessionId,
+          message: 'Commit for reconcile',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      const wtHeadOid = commitRes.commitOid
+
+      // Case 1: mismatched mainRoot -> fails closed with recovery_required
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+        operationId: randomUUID(),
+        kind: 'squash',
+        targetRef: 'refs/heads/dev',
+        baseRef: 'dev',
+        oldOid,
+        newOid: 'c'.repeat(40),
+        mainRoot: '/some/other/checkout',
+        mainGitDir: f.gitDir,
+        worktreeHeadOid: wtHeadOid,
+        previousMerge: null,
+        startedAt: createdAt,
+      })
+      const mismatchInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+      expect(mismatchInspect.mergeBlockCode).toBe('recovery_required')
+
+      // Case 2: Main cleanly stayed at oldOid -> cleared automatically
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+        operationId: randomUUID(),
+        kind: 'squash',
+        targetRef: 'refs/heads/dev',
+        baseRef: 'dev',
+        oldOid,
+        newOid: 'c'.repeat(40),
+        mainRoot: f.gitRepo,
+        mainGitDir: f.gitDir,
+        worktreeHeadOid: wtHeadOid,
+        previousMerge: null,
+        startedAt: createdAt,
+      })
+      const revertedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+      expect(revertedInspect.canSquashMerge).toBe(true)
+      expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).toBeNull()
+
+      // Case 3: Main dirty/diverged -> blocks with recovery_required
+      writeFileSync(join(f.gitRepo, 'src/half-written.tmp'), 'partial\n', 'utf8')
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+        operationId: randomUUID(),
+        kind: 'squash',
+        targetRef: 'refs/heads/dev',
+        baseRef: 'dev',
+        oldOid,
+        newOid: 'c'.repeat(40),
+        mainRoot: f.gitRepo,
+        mainGitDir: f.gitDir,
+        worktreeHeadOid: wtHeadOid,
+        previousMerge: null,
+        startedAt: createdAt,
+      })
+      const divergedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+      expect(divergedInspect.mergeBlockCode).toBe('recovery_required')
+      expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).not.toBeNull()
+      rmSync(join(f.gitRepo, 'src/half-written.tmp'))
+
+      // Case 4: Main already cleanly landed on newOid -> finalizes SQLite merge receipt
+      writeFileSync(join(f.gitRepo, 'src/app.ts'), 'export const version = 10\n', 'utf8')
+      git(f.gitRepo, ['add', 'src/app.ts'])
+      git(f.gitRepo, ['commit', '-m', 'Simulated landed squash'])
+      const landedOid = git(f.gitRepo, ['rev-parse', 'HEAD'])
+
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+        operationId: randomUUID(),
+        kind: 'squash',
+        targetRef: 'refs/heads/dev',
+        baseRef: 'dev',
+        oldOid,
+        newOid: landedOid,
+        mainRoot: f.gitRepo,
+        mainGitDir: f.gitDir,
+        worktreeHeadOid: wtHeadOid,
+        previousMerge: null,
+        startedAt: createdAt,
+      })
+      const landedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+      expect(landedInspect.mergeState).toBe('merged_undoable')
+      expect(landedInspect.mergedCommitOid).toBe(landedOid)
+      expect(landedInspect.canUndoMerge).toBe(true)
+
+      const persisted = f.db.sessionWorktreeRepository.findById(f.worktree.id)
+      expect(persisted?.pendingDelivery).toBeNull()
+      expect(persisted?.mergedCommitOid).toBe(landedOid)
+
+      // A-1: operationId-scoped setPendingDelivery prevents stale operationId from clearing a newer pending intent
+      const opA = randomUUID()
+      const opB = randomUUID()
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
+        operationId: opB,
+        kind: 'undo',
+        targetRef: 'refs/heads/dev',
+        baseRef: 'dev',
+        oldOid: landedOid,
+        newOid: oldOid,
+        mainRoot: f.gitRepo,
+        mainGitDir: f.gitDir,
+        worktreeHeadOid: wtHeadOid,
+        previousMerge: null,
+        startedAt: createdAt,
+      })
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, null, opA)
+      expect(
+        f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery?.operationId,
+      ).toBe(opB)
+      f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, null, opB)
+      expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).toBeNull()
     })
-    const revertedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
-    expect(revertedInspect.canSquashMerge).toBe(true)
-    expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).toBeNull()
-
-    // Case 3: Main dirty/diverged -> blocks with recovery_required
-    writeFileSync(join(f.gitRepo, 'src/half-written.tmp'), 'partial\n', 'utf8')
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
-      operationId: randomUUID(),
-      kind: 'squash',
-      targetRef: 'refs/heads/dev',
-      baseRef: 'dev',
-      oldOid,
-      newOid: 'c'.repeat(40),
-      mainRoot: f.gitRepo,
-      mainGitDir: f.gitDir,
-      worktreeHeadOid: wtHeadOid,
-      previousMerge: null,
-      startedAt: createdAt,
-    })
-    const divergedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
-    expect(divergedInspect.mergeBlockCode).toBe('recovery_required')
-    expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).not.toBeNull()
-    rmSync(join(f.gitRepo, 'src/half-written.tmp'))
-
-    // Case 4: Main already cleanly landed on newOid -> finalizes SQLite merge receipt
-    writeFileSync(join(f.gitRepo, 'src/app.ts'), 'export const version = 10\n', 'utf8')
-    git(f.gitRepo, ['add', 'src/app.ts'])
-    git(f.gitRepo, ['commit', '-m', 'Simulated landed squash'])
-    const landedOid = git(f.gitRepo, ['rev-parse', 'HEAD'])
-
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
-      operationId: randomUUID(),
-      kind: 'squash',
-      targetRef: 'refs/heads/dev',
-      baseRef: 'dev',
-      oldOid,
-      newOid: landedOid,
-      mainRoot: f.gitRepo,
-      mainGitDir: f.gitDir,
-      worktreeHeadOid: wtHeadOid,
-      previousMerge: null,
-      startedAt: createdAt,
-    })
-    const landedInspect = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
-    expect(landedInspect.mergeState).toBe('merged_undoable')
-    expect(landedInspect.mergedCommitOid).toBe(landedOid)
-    expect(landedInspect.canUndoMerge).toBe(true)
-
-    const persisted = f.db.sessionWorktreeRepository.findById(f.worktree.id)
-    expect(persisted?.pendingDelivery).toBeNull()
-    expect(persisted?.mergedCommitOid).toBe(landedOid)
-
-    // A-1: operationId-scoped setPendingDelivery prevents stale operationId from clearing a newer pending intent
-    const opA = randomUUID()
-    const opB = randomUUID()
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, {
-      operationId: opB,
-      kind: 'undo',
-      targetRef: 'refs/heads/dev',
-      baseRef: 'dev',
-      oldOid: landedOid,
-      newOid: oldOid,
-      mainRoot: f.gitRepo,
-      mainGitDir: f.gitDir,
-      worktreeHeadOid: wtHeadOid,
-      previousMerge: null,
-      startedAt: createdAt,
-    })
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, null, opA)
-    expect(
-      f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery?.operationId,
-    ).toBe(opB)
-    f.db.sessionWorktreeRepository.setPendingDelivery(f.worktree.id, null, opB)
-    expect(f.db.sessionWorktreeRepository.findById(f.worktree.id)?.pendingDelivery).toBeNull()
   })
 
-  it('handles case-only renames safely during squash merge and Undo on case-insensitive filesystems', async () => {
-    const f = await createDeliveryFixture({ branchName: 'feat/case-rename' })
-    const wtPath = f.worktree.canonicalPath
+  describe('case-only renames across squash and Undo', () => {
+    let f: Awaited<ReturnType<typeof createDeliveryFixture>>
 
-    writeFileSync(join(f.gitRepo, 'src/CamelCase.ts'), 'export const c = 1\n', 'utf8')
-    git(f.gitRepo, ['add', 'src/CamelCase.ts'])
-    git(f.gitRepo, ['commit', '-m', 'Add CamelCase.ts'])
-    git(wtPath, ['merge', '--ff-only', 'dev'])
+    beforeEach(async () => {
+      f = await createDeliveryFixture({ branchName: 'feat/case-rename' })
+    })
 
-    git(wtPath, ['mv', 'src/CamelCase.ts', 'src/camelcase.ts'])
-    git(wtPath, ['commit', '-m', 'Lowercase filename'])
+    it('handles case-only renames safely during squash merge and Undo on case-insensitive filesystems', async () => {
+      const wtPath = f.worktree.canonicalPath
 
-    unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash case-only rename',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readdirSync(join(f.gitRepo, 'src'))).toContain('camelcase.ts')
-    expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('CamelCase.ts')
-    expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+      writeFileSync(join(f.gitRepo, 'src/CamelCase.ts'), 'export const c = 1\n', 'utf8')
+      git(f.gitRepo, ['add', 'src/CamelCase.ts'])
+      git(f.gitRepo, ['commit', '-m', 'Add CamelCase.ts'])
+      git(wtPath, ['merge', '--ff-only', 'dev'])
 
-    unwrapOk(
-      await f.service.undoWorktreeMerge({
-        sessionId: f.sessionId,
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readdirSync(join(f.gitRepo, 'src'))).toContain('CamelCase.ts')
-    expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('camelcase.ts')
-    expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+      git(wtPath, ['mv', 'src/CamelCase.ts', 'src/camelcase.ts'])
+      git(wtPath, ['commit', '-m', 'Lowercase filename'])
+
+      unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash case-only rename',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readdirSync(join(f.gitRepo, 'src'))).toContain('camelcase.ts')
+      expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('CamelCase.ts')
+      expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+
+      unwrapOk(
+        await f.service.undoWorktreeMerge({
+          sessionId: f.sessionId,
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readdirSync(join(f.gitRepo, 'src'))).toContain('CamelCase.ts')
+      expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('camelcase.ts')
+      expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
+    })
   })
 
-  it('uses unclamped raw branch refs for Git CAS writes while clamping DTO fields <= 255 chars and filtering oversized branches', async () => {
-    const f = await createDeliveryFixture({ branchName: 'feat/short-initial' })
-    const wtPath = f.worktree.canonicalPath
-    const longBranch = `feat/${'a'.repeat(120)}/${'b'.repeat(140)}`
-    expect(longBranch.length).toBeGreaterThan(255)
+  describe('long >255-char worktree branches', () => {
+    let f: Awaited<ReturnType<typeof createDeliveryFixture>>
+    let wtPath: string
+    let longBranch: string
 
-    // Switch the isolated worktree to a >255-char multi-segment branch directly in Git.
-    git(wtPath, ['checkout', '-b', longBranch])
-    writeFileSync(join(wtPath, 'src/long-branch.ts'), 'export const longBranch = true\n', 'utf8')
+    beforeEach(async () => {
+      f = await createDeliveryFixture({ branchName: 'feat/short-initial' })
+      wtPath = f.worktree.canonicalPath
+      longBranch = `feat/${'a'.repeat(120)}/${'b'.repeat(140)}`
+      if (longBranch.length <= 255) {
+        throw new Error(`Expected >255-char branch name, got ${longBranch.length}`)
+      }
+      // Switch the isolated worktree to a >255-char multi-segment branch directly in Git.
+      git(wtPath, ['checkout', '-b', longBranch])
+      writeFileSync(join(wtPath, 'src/long-branch.ts'), 'export const longBranch = true\n', 'utf8')
+    })
 
-    // 1. listProjectWorktrees must filter >255-char branches so overview schema stays valid.
-    const overview = unwrapOk(await f.manager.listProjectWorktrees(f.projectId))
-    expect(overview.branches).not.toContain(longBranch)
+    it('uses full long Git refs for Commit CAS and caps branch DTOs', async () => {
+      expect(longBranch.length).toBeGreaterThan(255)
 
-    // 2. inspectDelivery clamps DTO branchName <= 255 chars cleanly.
-    const inspected = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
-    expect(inspected.branchName.length).toBeLessThanOrEqual(255)
-    expect(inspected.canCommit).toBe(true)
+      // 1. listProjectWorktrees must filter >255-char branches so overview schema stays valid.
+      const overview = unwrapOk(await f.manager.listProjectWorktrees(f.projectId))
+      expect(overview.branches).not.toContain(longBranch)
 
-    // 3. commitWorktree must update the real full >255-char branch via CAS (no false CONFLICT!).
-    const committed = unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Commit on >255-char branch',
-        expectedWorktreeId: f.worktree.id,
-        expectedWorktreeHeadOid: inspected.worktreeHeadOid ?? undefined,
-      }),
-    )
-    expect(git(wtPath, ['rev-parse', `refs/heads/${longBranch}`])).toBe(committed.commitOid)
-    expect(committed.branchName.length).toBeLessThanOrEqual(255)
+      // 2. inspectDelivery clamps DTO branchName <= 255 chars cleanly.
+      const inspected = unwrapOk(await f.service.inspectDelivery({ sessionId: f.sessionId }))
+      expect(inspected.branchName.length).toBeLessThanOrEqual(255)
+      expect(inspected.canCommit).toBe(true)
 
-    // 4. squashMergeWorktree and undoWorktreeMerge also succeed cleanly against baseRef.
-    const merged = unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Squash >255-char branch',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(readFileSync(join(f.gitRepo, 'src/long-branch.ts'), 'utf8')).toContain(
-      'longBranch = true',
-    )
-    expect(merged.branchName.length).toBeLessThanOrEqual(255)
+      // 3. commitWorktree must update the real full >255-char branch via CAS (no false CONFLICT!).
+      const committed = unwrapOk(
+        await f.service.commitWorktree({
+          sessionId: f.sessionId,
+          message: 'Commit on >255-char branch',
+          expectedWorktreeId: f.worktree.id,
+          expectedWorktreeHeadOid: inspected.worktreeHeadOid ?? undefined,
+        }),
+      )
+      expect(git(wtPath, ['rev-parse', `refs/heads/${longBranch}`])).toBe(committed.commitOid)
+      expect(committed.branchName.length).toBeLessThanOrEqual(255)
+    })
 
-    unwrapOk(
-      await f.service.undoWorktreeMerge({
-        sessionId: f.sessionId,
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    expect(existsSync(join(f.gitRepo, 'src/long-branch.ts'))).toBe(false)
+    it('merges and undoes a worktree branch longer than 255 characters', async () => {
+      git(wtPath, ['add', 'src/long-branch.ts'])
+      git(wtPath, ['commit', '-m', 'Commit on long branch'])
+
+      // 4. squashMergeWorktree and undoWorktreeMerge also succeed cleanly against baseRef.
+      const merged = unwrapOk(
+        await f.service.squashMergeWorktree({
+          sessionId: f.sessionId,
+          message: 'Squash >255-char branch',
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(readFileSync(join(f.gitRepo, 'src/long-branch.ts'), 'utf8')).toContain(
+        'longBranch = true',
+      )
+      expect(merged.branchName.length).toBeLessThanOrEqual(255)
+
+      unwrapOk(
+        await f.service.undoWorktreeMerge({
+          sessionId: f.sessionId,
+          expectedWorktreeId: f.worktree.id,
+        }),
+      )
+      expect(existsSync(join(f.gitRepo, 'src/long-branch.ts'))).toBe(false)
+    })
   })
 
   it('commits same-second same-byte-length edits reliably across second boundaries (racy-git protection)', async () => {
@@ -911,64 +990,9 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
     expect(readFileSync(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 2\n')
   }, 15_000)
 
-  it('advances session_worktrees.lastMainDeliveryAt monotonically across squash merge, undo merge, and crash recovery', async () => {
-    const f = await createDeliveryFixture({ branchName: 'feat/monotonic-delivery-watermark' })
+  it('advances lastMainDeliveryAt when recovering a completed pending Undo', async () => {
+    const f = await createDeliveryFixture()
     const wtPath = f.worktree.canonicalPath
-
-    // 1. First merge sets mergedAt and lastMainDeliveryAt equally.
-    writeFileSync(join(wtPath, 'src/first.ts'), 'export const first = 1\n', 'utf8')
-    unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'First commit',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'First squash',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    const afterFirstMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
-    expect(afterFirstMerge.mergedAt).toBeTruthy()
-    expect(afterFirstMerge.lastMainDeliveryAt).toBe(afterFirstMerge.mergedAt)
-
-    // 2. Second merge advances both mergedAt and lastMainDeliveryAt.
-    await new Promise<void>((r) => setTimeout(r, 15))
-    writeFileSync(join(wtPath, 'src/second.ts'), 'export const second = 2\n', 'utf8')
-    unwrapOk(
-      await f.service.commitWorktree({
-        sessionId: f.sessionId,
-        message: 'Second commit',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    unwrapOk(
-      await f.service.squashMergeWorktree({
-        sessionId: f.sessionId,
-        message: 'Second squash',
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    const afterSecondMerge = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
-    expect(afterSecondMerge.lastMainDeliveryAt).toBe(afterSecondMerge.mergedAt)
-    expect(afterSecondMerge.lastMainDeliveryAt! > afterFirstMerge.lastMainDeliveryAt!).toBe(true)
-
-    // 3. Undo Merge rewinds mergedAt back to first merge, while lastMainDeliveryAt advances monotonically.
-    await new Promise<void>((r) => setTimeout(r, 15))
-    unwrapOk(
-      await f.service.undoWorktreeMerge({
-        sessionId: f.sessionId,
-        expectedWorktreeId: f.worktree.id,
-      }),
-    )
-    const afterUndo = f.db.sessionWorktreeRepository.findById(f.worktree.id)!
-    expect(afterUndo.mergedAt).toBe(afterFirstMerge.mergedAt)
-    expect(afterUndo.lastMainDeliveryAt).toBeTruthy()
-    expect(afterUndo.lastMainDeliveryAt! > afterSecondMerge.lastMainDeliveryAt!).toBe(true)
-
     // 4. Crash-recovery reconciliation of a completed pending undo preserves pending.startedAt monotonically.
     const crashUndoAt = new Date(Date.now() + 60_000).toISOString()
     const currentMainHead = git(f.gitRepo, ['rev-parse', 'HEAD'])

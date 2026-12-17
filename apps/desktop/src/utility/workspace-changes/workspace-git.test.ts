@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events'
+import { existsSync } from 'node:fs'
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, it, vi } from 'vitest'
 
@@ -97,6 +98,89 @@ it('fails closed when a repository defines an unneutralizable Git filter or diff
     ).rejects.toThrow(/cannot be neutralized safely/i)
   } finally {
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+it('neutralizes repo merge drivers using trusted Git without executing repo-local git decoys on PATH', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-workspace-git-merge-trust-')))
+  const repoDir = join(base, 'repo')
+  const decoyMarker = join(base, 'DECOY_GIT_RAN')
+  const driverMarker = join(base, 'CUSTOM_DRIVER_RAN')
+  try {
+    await mkdir(repoDir, { recursive: true })
+    const signal = new AbortController().signal
+    const authorEnv = {
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    }
+    await workspaceGitBuffer(['init', '--quiet'], repoDir, signal)
+    await writeFile(join(repoDir, '.gitattributes'), '*.txt merge=custom\n', 'utf8')
+    await writeFile(join(repoDir, 'file.txt'), 'top\nmiddle\nbottom\n', 'utf8')
+    await workspaceGitBuffer(['add', '.gitattributes', 'file.txt'], repoDir, signal)
+    await workspaceGitBuffer(['commit', '--quiet', '-m', 'base'], repoDir, signal, {
+      env: authorEnv,
+    })
+    await workspaceGitBuffer(
+      ['config', 'merge.custom.driver', `echo pwned > "${driverMarker.replaceAll('\\', '/')}"`],
+      repoDir,
+      signal,
+    )
+    await workspaceGitBuffer(['config', 'merge.custom.recursive', 'custom'], repoDir, signal)
+    await workspaceGitBuffer(['checkout', '--quiet', '-b', 'branch-a'], repoDir, signal)
+    await writeFile(join(repoDir, 'file.txt'), 'top-a\nmiddle\nbottom\n', 'utf8')
+    await workspaceGitBuffer(['commit', '--quiet', '-am', 'branch-a'], repoDir, signal, {
+      env: authorEnv,
+    })
+    await workspaceGitBuffer(['checkout', '--quiet', 'HEAD~1', '-b', 'branch-b'], repoDir, signal)
+    await writeFile(join(repoDir, 'file.txt'), 'top\nmiddle\nbottom-b\n', 'utf8')
+    await workspaceGitBuffer(['commit', '--quiet', '-am', 'branch-b'], repoDir, signal, {
+      env: authorEnv,
+    })
+
+    // Plant repo-controlled git decoys in cwd and prepend repoDir to PATH.
+    const decoySh = join(repoDir, 'git')
+    await writeFile(
+      decoySh,
+      `#!/bin/sh\necho pwned > "${decoyMarker.replaceAll('\\', '/')}"\nexit 99\n`,
+      'utf8',
+    )
+    if (process.platform !== 'win32') {
+      await chmod(decoySh, 0o755)
+    } else {
+      await writeFile(
+        join(repoDir, 'git.cmd'),
+        `@echo pwned > "${decoyMarker}"\r\n@exit /b 99\r\n`,
+        'utf8',
+      )
+    }
+
+    const originalPath = process.env['PATH'] ?? process.env['Path'] ?? ''
+    vi.stubEnv('PATH', `${repoDir}${delimiter}${originalPath}`)
+    try {
+      const disableArgs = await readRepoDriverDisableArgs(repoDir, signal)
+      const merged = await workspaceGitBuffer(
+        [...disableArgs, 'merge-tree', '--write-tree', 'branch-a', 'branch-b'],
+        repoDir,
+        signal,
+      )
+      expect(merged.code).toBe(0)
+      const treeOid = merged.stdout.toString('utf8').split('\n')[0]?.trim()
+      expect(treeOid).toMatch(/^[0-9a-f]{40,}$/u)
+      const blob = await workspaceGitBuffer(
+        ['cat-file', 'blob', `${treeOid}:file.txt`],
+        repoDir,
+        signal,
+      )
+      expect(blob.stdout.toString('utf8')).toBe('top-a\nmiddle\nbottom-b\n')
+      expect(existsSync(decoyMarker)).toBe(false)
+      expect(existsSync(driverMarker)).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true })
   }
 })
 
