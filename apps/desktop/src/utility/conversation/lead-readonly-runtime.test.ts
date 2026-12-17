@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { linkSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, cp as copyDirectory, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentNativeForkInput,
@@ -235,7 +235,35 @@ async function* runMockAgent(
   })
 }
 
+const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const cleanups: Array<() => Promise<void>> = []
+let templateRoot: string | undefined
+let templateGitRepo: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateRoot = realpathSync(await mkdtemp(join(tmpdir(), 'pact-lead-ro-tpl-')))
+  templateGitRepo = join(templateRoot, 'repo')
+  templateDbPath = join(templateRoot, 'pact.sqlite')
+  await mkdir(templateGitRepo, { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: templateGitRepo })
+  execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: templateGitRepo })
+  execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: templateGitRepo })
+  await writeFile(join(templateGitRepo, 'README.md'), '# Lead Read-Only Runtime Test\n', 'utf8')
+  execFileSync('git', ['add', 'README.md'], { cwd: templateGitRepo })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: templateGitRepo })
+  const tplDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  tplDb.close()
+})
+
+afterAll(async () => {
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true })
+    templateRoot = undefined
+    templateGitRepo = undefined
+    templateDbPath = undefined
+  }
+})
 
 afterEach(async () => {
   harness.runs.length = 0
@@ -279,19 +307,14 @@ async function createFixture(
   const advisorAgent = options.advisorAgent ?? 'claude'
   const directory = realpathSync(await mkdtemp(join(tmpdir(), 'pact-lead-ro-rt-')))
   const storageDir = realpathSync(await mkdtemp(join(tmpdir(), 'pact-lead-ro-storage-')))
+  const dbDir = realpathSync(await mkdtemp(join(tmpdir(), 'pact-lead-ro-db-')))
   if (options.initGitOnDisk !== false) {
-    execFileSync('git', ['init', '-q'], { cwd: directory })
-    execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: directory })
-    execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: directory })
-    await writeFile(join(directory, 'README.md'), '# Lead Read-Only Runtime Test\n', 'utf8')
-    execFileSync('git', ['add', 'README.md'], { cwd: directory })
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: directory })
+    await copyDirectory(templateGitRepo!, directory, { recursive: true })
   }
 
-  const db = await PactDatabase.open({
-    filePath: ':memory:',
-    migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
-  })
+  const dbPath = join(dbDir, 'pact.sqlite')
+  await copyFile(templateDbPath!, dbPath)
+  const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
   const projectId = randomUUID()
   const sessionId = randomUUID()
   const createdAt = new Date().toISOString()
@@ -360,6 +383,7 @@ async function createFixture(
     db.close()
     await rm(directory, { recursive: true, force: true })
     await rm(storageDir, { recursive: true, force: true })
+    await rm(dbDir, { recursive: true, force: true })
   })
 
   const makeSendInput = (
@@ -375,6 +399,58 @@ async function createFixture(
       commentIds: [],
       expectedCommentsRevision: page.commentsRevision,
     }
+  }
+
+  const waitUntilEvent = <T>(
+    label: string,
+    read: () => T | undefined,
+    timeoutMs = 8_000,
+  ): Promise<T> => {
+    const initial = read()
+    if (initial !== undefined) return Promise.resolve(initial)
+    return new Promise<T>((resolveWait, rejectWait) => {
+      let settled = false
+      let unsubscribe: (() => void) | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer)
+        unsubscribe?.()
+      }
+      const check = () => {
+        if (settled) return
+        try {
+          const value = read()
+          if (value !== undefined) {
+            settled = true
+            cleanup()
+            resolveWait(value)
+          }
+        } catch (error) {
+          settled = true
+          cleanup()
+          rejectWait(error)
+        }
+      }
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        rejectWait(new Error(`Timed out waiting for event signal: ${label}`))
+      }, timeoutMs)
+      unsubscribe = flow.subscribe(() => {
+        check()
+      })
+      check()
+    })
+  }
+
+  const waitForAwaitingApproval = async (label: string, targetSessionId: string = sessionId) => {
+    const pending = await waitUntilEvent(label, () => {
+      const candidate = db.conversationRepository.findPendingDelegationForSession(targetSessionId)
+      return candidate?.status === 'awaiting_approval' ? candidate : undefined
+    })
+    expect(pending.status).toBe('awaiting_approval')
+    return pending
   }
 
   const waitForIdle = async (
@@ -407,7 +483,17 @@ async function createFixture(
     )
   }
 
-  return { db, flow, sessionId, projectId, directory, makeSendInput, waitForIdle }
+  return {
+    db,
+    flow,
+    sessionId,
+    projectId,
+    directory,
+    makeSendInput,
+    waitUntilEvent,
+    waitForAwaitingApproval,
+    waitForIdle,
+  }
 }
 
 describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #1-#5)', () => {
@@ -646,7 +732,9 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     harness.runs.length = 0
     harness.queue.push({ hold: leadHold, answer: 'First read-only turn done.' })
     expect((await f.flow.send(f.makeSendInput('First turn while read-only'))).ok).toBe(true)
-    await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+    await f.waitUntilEvent('check2-lead-running', () =>
+      harness.runs.length === 1 ? harness.runs[0] : undefined,
+    )
 
     // Queue a second Lead message while Lead is read_only
     expect((await f.flow.send(f.makeSendInput('Queued read-only message'))).ok).toBe(true)
@@ -855,11 +943,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       clientMessageId: randomUUID(),
       action: 'execute',
     })
-    const initDel = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
-    })
+    const initDel = await f.waitForAwaitingApproval('init')
     await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: initDel.id,
@@ -897,11 +981,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       clientMessageId: randomUUID(),
       action: 'fix',
     })
-    const skipDel = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
-    })
+    const skipDel = await f.waitForAwaitingApproval('outcomeA-skip')
     await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: skipDel.id,
@@ -928,11 +1008,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       clientMessageId: randomUUID(),
       action: 'fix',
     })
-    const failDel = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
-    })
+    const failDel = await f.waitForAwaitingApproval('outcomeB-fail')
     await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: failDel.id,
@@ -962,30 +1038,32 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       clientMessageId: randomUUID(),
       action: 'fix',
     })
-    const stopDel = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
-    })
+    const stopDel = await f.waitForAwaitingApproval('outcomeC-stop')
     await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: stopDel.id,
       decision: 'allow_once',
       expectedApprovalKind: 'write_git',
     })
-    await vi.waitFor(() => {
+    const stoppedCoderRun = await f.waitUntilEvent('outcomeC-coder-running', () => {
       const latest = harness.runs.at(-1)
-      expect(latest?.roleSlug).toBe('coder')
-      expect(f.db.conversationRepository.findRun(latest!.runId)?.status).toBe('running')
+      if (latest?.roleSlug !== 'coder') return undefined
+      return f.db.conversationRepository.findRun(latest.runId)?.status === 'running'
+        ? latest
+        : undefined
     })
-    const stoppedCoderRunId = harness.runs.at(-1)!.runId
+    expect(stoppedCoderRun.roleSlug).toBe('coder')
+    const stoppedCoderRunId = stoppedCoderRun.runId
     expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
     releaseStopped()
     await f.waitForIdle(f.sessionId, 'outcomeC-stop', ['idle', 'paused'])
-    await vi.waitFor(() => {
+    await f.waitUntilEvent('outcomeC-settled', () => {
       const stoppedRun = f.db.conversationRepository.findRun(stoppedCoderRunId)
-      expect(stoppedRun?.nativeEffectsState).toBe('settled')
+      return stoppedRun?.nativeEffectsState === 'settled' ? stoppedRun : undefined
     })
+    expect(f.db.conversationRepository.findRun(stoppedCoderRunId)?.nativeEffectsState).toBe(
+      'settled',
+    )
     task = f.db.conversationRepository.collaboration(f.sessionId)!
     expect(task.review?.resolvedByRunId).toBeUndefined()
 
@@ -1018,11 +1096,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       },
       { timeout: 5_000 },
     )
-    const okDel = await vi.waitFor(() => {
-      const p = f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
-      expect(p?.status).toBe('awaiting_approval')
-      return p!
-    })
+    const okDel = await f.waitForAwaitingApproval('outcomeD-ok')
     await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: okDel.id,

@@ -571,12 +571,18 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
 
     // Race cancellation: pending resolveNativeSession for H1 must be discarded after same-session file hit H2
     let resolvePending!: (value: RpcResult<SessionCatalogChange>) => void
+    let markResolveCalled!: () => void
+    const resolveCalled = new Promise<void>((resolve) => {
+      markResolveCalled = resolve
+    })
     const raceCtx = setupNavigation({
       selectedSessionId: ROOT_A,
-      resolveNativeSession: () =>
-        new Promise((resolve) => {
+      resolveNativeSession: () => {
+        markResolveCalled()
+        return new Promise((resolve) => {
           resolvePending = resolve
-        }),
+        })
+      },
     })
     raceCtx.handleSelect({
       id: `session:${ROOT_B}`,
@@ -586,6 +592,11 @@ describe('useWorkspaceSearchNavigation & useWorkspacePanels search seams', () =>
       title: 'Uncached Session',
       snippet: '',
     })
+    await act(async () => {
+      await resolveCalled
+    })
+    expect(raceCtx.resolveNativeSessionMock).toHaveBeenCalledTimes(1)
+    expect(raceCtx.resolveNativeSessionMock).toHaveBeenCalledWith({ sessionId: ROOT_B })
     raceCtx.handleSelect({
       id: 'file:src/app.ts',
       kind: 'file',

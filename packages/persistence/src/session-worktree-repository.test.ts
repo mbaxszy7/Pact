@@ -279,7 +279,33 @@ describe('SessionWorktreeRepository & SessionRepository worktree persistence', (
       expect(change.worktreeRemoved).toBe(true)
       expect(db.sessionRepository.change(sArchived).worktreeRemoved).toBe(true)
       expect(db.conversationRepository.archives.read(opId)?.worktreeRemoved).toBe(true)
-      expect(() => db.sessionRepository.restore(sArchived)).toThrow(/removed/i)
+      let restoreError: unknown
+      try {
+        db.sessionRepository.restore(sArchived)
+      } catch (error) {
+        restoreError = error
+      }
+      expect(restoreError).toBeInstanceOf(SessionWorktreeConflictError)
+      if (!(restoreError instanceof SessionWorktreeConflictError)) {
+        throw new Error('Expected SessionWorktreeConflictError')
+      }
+      expect(restoreError.message).toBe(
+        'This Session’s worktree needs verification before it can be restored.',
+      )
+      expect(restoreError.presentation).toEqual({
+        messageKey: 'conversation.archive.worktree_unavailable',
+      })
+      const stillArchived = db.drizzle
+        .select({ status: sessions.status, archivedAt: sessions.archivedAt })
+        .from(sessions)
+        .where(eq(sessions.id, sArchived))
+        .get()
+      expect(stillArchived?.status).toBe('archived')
+      expect(stillArchived?.archivedAt).toEqual(expect.any(String))
+      expect(db.sessionRepository.change(sArchived).worktreeRemoved).toBe(true)
+      expect(
+        db.sessionWorktreeRepository.findForSession(sArchived, { includeRemoved: true })?.status,
+      ).toBe('removed')
 
       // Even if a broken/removed state ever hits an unarchived session, projection fails closed as 'missing' (Carbon High F1)
       db.drizzle

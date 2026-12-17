@@ -396,6 +396,14 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
         migrationsFolder,
         '0',
         exactDir,
+        '',
+        process.platform === 'win32'
+          ? resolve(
+              import.meta.dirname,
+              '../../../out/native',
+              `owned-process-group-win32-${process.arch}.exe`,
+            )
+          : '',
       ]
       Reflect.set(process, 'parentPort', fakePort)
 

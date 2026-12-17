@@ -1,3 +1,4 @@
+import * as fsPromises from 'node:fs/promises'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -5,8 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { RuntimePreparation } from './runtime-preparation'
 
+vi.mock('node:fs/promises', { spy: true })
+
 const roots: string[] = []
 afterEach(async () => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
   vi.unstubAllEnvs()
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
@@ -97,9 +101,12 @@ describe.runIf(process.platform === 'win32')('Claude Desktop native executable d
     const f = await fixture()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(0)
-    const finding = f.find()
-    vi.setSystemTime(1001)
-    await expect(finding).rejects.toThrow(/timed out/u)
+    const realOpendir = fsPromises.opendir
+    vi.spyOn(fsPromises, 'opendir').mockImplementationOnce((path, options) => {
+      vi.setSystemTime(1001)
+      return realOpendir(path, options)
+    })
+    await expect(f.find()).rejects.toThrow(/timed out/u)
     expect(f.save).not.toHaveBeenCalled()
   })
 })

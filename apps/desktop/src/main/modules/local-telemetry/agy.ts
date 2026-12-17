@@ -1,4 +1,4 @@
-import { join, win32 as win32Path } from 'node:path'
+import { posix as posixPath, win32 as win32Path } from 'node:path'
 
 import { LOCAL_TELEMETRY_MAX_REPORT_BYTES as MAX_REPORT_BYTES } from '@pact/contracts'
 
@@ -42,7 +42,9 @@ function resolveSnapshotFilePath(
   filename: string,
   platform: NodeJS.Platform,
 ): string {
-  return platform === 'win32' ? win32Path.join(snapshotDir, filename) : join(snapshotDir, filename)
+  return platform === 'win32'
+    ? win32Path.join(snapshotDir, filename)
+    : posixPath.join(snapshotDir, filename)
 }
 
 export type ParsedAgyAnalysisResult =

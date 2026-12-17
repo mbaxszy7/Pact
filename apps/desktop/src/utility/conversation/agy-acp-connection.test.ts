@@ -4858,10 +4858,11 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
     }
 
     // 6. Cross-platform spawn validation: POSIX & Windows .cmd quoting + cmd.exe SystemRoot enforcement.
+    const posixGeminiDir = '/tmp/agy-test-gemini'
     expect(
       formatAndValidateAgyOwnedSpawnArgs(
         '/usr/local/bin/agy',
-        ['acp', '--process-per-session', '--disable-telemetry', '--gemini-dir', envGeminiDir],
+        ['acp', '--process-per-session', '--disable-telemetry', '--gemini-dir', posixGeminiDir],
         'darwin',
         {},
       ),
@@ -4872,7 +4873,7 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
         '--process-per-session',
         '--disable-telemetry',
         '--gemini-dir',
-        envGeminiDir,
+        posixGeminiDir,
       ],
       isWindowsCommand: false,
     })
@@ -4988,7 +4989,8 @@ describe('AgyIngress ordered stream, exit-drain separation, invalid_reply tainti
 
     const crossPlatformPool = new AgyAcpConnectionPool({
       executablePath: '/usr/local/bin/agy',
-      geminiDir: 'C:\\windows-style-on-posix',
+      geminiDir:
+        process.platform === 'win32' ? '/posix-style-on-windows' : 'C:\\windows-style-on-posix',
       processFactory: () => {
         throw new Error('should not spawn on invalid platform geminiDir')
       },

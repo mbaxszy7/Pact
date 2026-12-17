@@ -1030,7 +1030,16 @@ it('preserves the visible row when an asynchronous offscreen card changes height
     scrollHeight: { configurable: true, value: 4000 },
     clientHeight: { configurable: true, value: 600 },
   })
-  await waitFor(() => expect(virtualState.instance?.itemSizeCache.size).toBeGreaterThan(0))
+  // Give the specific offscreen card a measured baseline before scrolling away.
+  // Measuring another mounted row leaves this card at the 180px estimate.
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: -100 })
+    transcript.scrollTop = 0
+    fireEvent.scroll(transcript)
+  })
+  const virtualizer = virtualState.instance!
+  await act(async () => virtualizer.resizeItem(0, 100))
+  expect(virtualizer.getVirtualItems().find((row) => row.index === 0)?.size).toBe(100)
   await act(async () => {
     transcript.scrollTop = 1100
     fireEvent.scroll(transcript)
@@ -1038,7 +1047,6 @@ it('preserves the visible row when an asynchronous offscreen card changes height
     transcript.scrollTop = 900
     fireEvent.scroll(transcript)
   })
-  const virtualizer = virtualState.instance!
   const before = virtualizer.getVirtualItems().find((row) => row.index === 12)!
   expect(before).toBeDefined()
   const anchoredPixel = before.start - transcript.scrollTop

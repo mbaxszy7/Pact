@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -678,7 +679,9 @@ describe('AgyStorageOperations', () => {
 
       const env = harness.forkCalls[0]!.options.env!
       expect(env['PACT_AGY_NATIVE_MODE']).toBe('packaged')
-      expect(env['PACT_AGY_NATIVE_DIR']).toBe('/Applications/Pact.app/Contents/Resources/native')
+      expect(env['PACT_AGY_NATIVE_DIR']).toBe(
+        resolve('/Applications/Pact.app/Contents/Resources', 'native'),
+      )
       expect(env['PACT_AGY_PRIVATE_TEMP_DIR']).toBeUndefined()
 
       // Verify init message carries clamped deadline (3s for identity, not 60s) and exact action.

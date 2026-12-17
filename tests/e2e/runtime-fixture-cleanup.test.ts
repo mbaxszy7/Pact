@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ProviderConfiguration } from './provider-environment.js'
 
@@ -268,65 +268,78 @@ it('does not turn a forced exit during quit confirmation into successful cleanup
   expect(await result).toBe(true)
 })
 
-it.each([true, false])(
-  'keeps wrapper exit 1 fatal and records both observation phases; already closed=%s',
-  async (alreadyClosed) => {
-    const { createRuntimeFixture } = await import('./runtime-fixture.js')
-    const { closeRealWorkspace } = await import('./real-harness.js')
-    const fixture = await createRuntimeFixture({ mode: 'ui' })
-    const app = controlledQuitApp(1, alreadyClosed)
-    let disposed = false
-    const dispose = fixture.dispose.bind(fixture)
-    vi.spyOn(fixture, 'dispose').mockImplementation(async () => {
-      await dispose()
-      disposed = true
-    })
-    vi.spyOn(fixture, 'appJobDiagnostic').mockImplementation(() => ({
-      generation: 'same-generation',
-      stages: disposed ? { started: 1, empty: 2 } : { started: 1 },
-      firstFailure: 'controlled-secret',
-      ...(disposed
-        ? {
-            lastActive: 0,
-            exitCode: 0,
-            rootExit: {
-              pid: 1338,
+describe('Real Workspace quit observations', () => {
+  let runtime: typeof import('./runtime-fixture.js')
+  let harness: typeof import('./real-harness.js')
+
+  beforeEach(async () => {
+    // Load the isolated modules after the suite reset, before exercising quit and disposal.
+    const [loadedRuntime, loadedHarness] = await Promise.all([
+      import('./runtime-fixture.js'),
+      import('./real-harness.js'),
+    ])
+    runtime = loadedRuntime
+    harness = loadedHarness
+  })
+
+  it.each([true, false])(
+    'keeps wrapper exit 1 fatal and records both observation phases; already closed=%s',
+    async (alreadyClosed) => {
+      const fixture = await runtime.createRuntimeFixture({ mode: 'ui' })
+      const app = controlledQuitApp(1, alreadyClosed)
+      let disposed = false
+      const dispose = fixture.dispose.bind(fixture)
+      vi.spyOn(fixture, 'dispose').mockImplementation(async () => {
+        await dispose()
+        disposed = true
+      })
+      vi.spyOn(fixture, 'appJobDiagnostic').mockImplementation(() => ({
+        generation: 'same-generation',
+        stages: disposed ? { started: 1, empty: 2 } : { started: 1 },
+        firstFailure: 'controlled-secret',
+        ...(disposed
+          ? {
+              lastActive: 0,
               exitCode: 0,
-              natural: true,
-              elapsedMs: 20,
-              active: 0,
-              members: [],
-              membersIncomplete: false,
-            },
-          }
-        : {}),
-    }))
-    const output = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    try {
-      await expect(closeRealWorkspace({ app, fixture })).rejects.toThrow('toBe')
-      expect(disposed).toBe(true)
-      await expect(stat(fixture.directory)).rejects.toMatchObject({ code: 'ENOENT' })
-      expect(output).toHaveBeenCalledTimes(2)
-      const text = JSON.stringify(output.mock.calls)
-      expect(text).toContain('before-dispose')
-      expect(text).toContain('after-dispose')
-      expect(text).toContain('rootExit')
-      expect(text).not.toContain('controlled-secret')
-      expect(text).not.toContain(fixture.directory)
-      const records = output.mock.calls.map(([, bytes]) => JSON.parse(String(bytes)))
-      expect(records.map((record) => record.wrapper.exitCode)).toEqual([1, 1])
-      expect(records.map((record) => record.job.generation)).toEqual([
-        'same-generation',
-        'same-generation',
-      ])
-      expect(records[0].job.rootExit).toBeUndefined()
-      expect(records[1].job.rootExit.exitCode).toBe(0)
-    } finally {
-      output.mockRestore()
-      await dispose()
-    }
-  },
-)
+              rootExit: {
+                pid: 1338,
+                exitCode: 0,
+                natural: true,
+                elapsedMs: 20,
+                active: 0,
+                members: [],
+                membersIncomplete: false,
+              },
+            }
+          : {}),
+      }))
+      const output = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      try {
+        await expect(harness.closeRealWorkspace({ app, fixture })).rejects.toThrow('toBe')
+        expect(disposed).toBe(true)
+        await expect(stat(fixture.directory)).rejects.toMatchObject({ code: 'ENOENT' })
+        expect(output).toHaveBeenCalledTimes(2)
+        const text = JSON.stringify(output.mock.calls)
+        expect(text).toContain('before-dispose')
+        expect(text).toContain('after-dispose')
+        expect(text).toContain('rootExit')
+        expect(text).not.toContain('controlled-secret')
+        expect(text).not.toContain(fixture.directory)
+        const records = output.mock.calls.map(([, bytes]) => JSON.parse(String(bytes)))
+        expect(records.map((record) => record.wrapper.exitCode)).toEqual([1, 1])
+        expect(records.map((record) => record.job.generation)).toEqual([
+          'same-generation',
+          'same-generation',
+        ])
+        expect(records[0].job.rootExit).toBeUndefined()
+        expect(records[1].job.rootExit.exitCode).toBe(0)
+      } finally {
+        output.mockRestore()
+        await dispose()
+      }
+    },
+  )
+})
 
 it.each(['unavailable', 'overflow'] as const)(
   'a diagnostic %s cannot mask the original exit assertion or prevent cleanup',

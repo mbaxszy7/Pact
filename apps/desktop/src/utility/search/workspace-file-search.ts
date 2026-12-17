@@ -206,7 +206,9 @@ async function defaultEnumerateWorkspaceRoot(
   signal: AbortSignal,
 ): Promise<WorkspaceFileListingResult> {
   try {
-    const [filesResult, statusResult, prefixResult] = await Promise.all([
+    // A failed ls-files must not start the filesystem fallback while the other Git
+    // commands still own this directory as their cwd (notably on Windows).
+    const [files, statusResult, prefixResult] = await Promise.allSettled([
       workspaceGitBuffer(
         ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
         root,
@@ -228,20 +230,26 @@ async function defaultEnumerateWorkspaceRoot(
           allowNonZero: true,
           priority: 'interactive',
         },
-      ).catch(() => undefined),
+      ),
       workspaceGitBuffer(['rev-parse', '--show-prefix'], root, signal, {
         maxOutputBytes: 4 * 1024,
         timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
         allowNonZero: true,
         priority: 'interactive',
-      }).catch(() => undefined),
+      }),
     ])
-    if (filesResult.code === 0) {
-      const listing = parseNullDelimitedGitPaths(filesResult.stdout)
-      if (statusResult && statusResult.code === 0 && prefixResult && prefixResult.code === 0) {
-        const rawPrefix = prefixResult.stdout.toString('utf8').replace(/\r?\n$/u, '')
+    signal.throwIfAborted()
+    if (files.status === 'fulfilled' && files.value.code === 0) {
+      const listing = parseNullDelimitedGitPaths(files.value.stdout)
+      if (
+        statusResult.status === 'fulfilled' &&
+        statusResult.value.code === 0 &&
+        prefixResult.status === 'fulfilled' &&
+        prefixResult.value.code === 0
+      ) {
+        const rawPrefix = prefixResult.value.stdout.toString('utf8').replace(/\r?\n$/u, '')
         const repoPrefix = rawPrefix === '' || rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`
-        const parsedStatus = parseGitPorcelainStatusZ(statusResult.stdout, repoPrefix)
+        const parsedStatus = parseGitPorcelainStatusZ(statusResult.value.stdout, repoPrefix)
         return {
           ...listing,
           changedStatus: parsedStatus.statusByPath,

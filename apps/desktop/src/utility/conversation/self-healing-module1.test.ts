@@ -1,10 +1,19 @@
 import { and, eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { writeFileSync } from 'node:fs'
+import {
+  copyFile,
+  cp as copyDirectory,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentNativeProbeInput, AgentRunInput } from '@pact/agent-runtime'
 import type { NativeProbeResult, NormalizedAgentEvent, RuntimeAgentId } from '@pact/contracts'
@@ -200,12 +209,16 @@ afterEach(async () => {
   }
 })
 
-async function createFixture(agentId: RuntimeAgentId = 'claude', extraRoles = false) {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-m1-self-heal-')))
-  cleanupDirs.push(directory)
-  const projectDirectory = join(directory, 'project')
-  await mkdir(projectDirectory)
-  await writeFile(join(projectDirectory, 'index.ts'), 'export const ok = true\n')
+let templateRoot: string | undefined
+let templateGitRepo: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-m1-git-tpl-')))
+  templateGitRepo = join(templateRoot, 'repo')
+  templateDbPath = join(templateRoot, 'pact.sqlite')
+  await mkdir(templateGitRepo, { recursive: true })
+  await writeFile(join(templateGitRepo, 'index.ts'), 'export const ok = true\n')
   const gitEnv = {
     ...process.env,
     GIT_AUTHOR_NAME: 'Test',
@@ -213,11 +226,41 @@ async function createFixture(agentId: RuntimeAgentId = 'claude', extraRoles = fa
     GIT_COMMITTER_NAME: 'Test',
     GIT_COMMITTER_EMAIL: 'test@example.com',
   }
-  execFileSync('git', ['init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
-  execFileSync('git', ['add', '-A'], { cwd: projectDirectory, env: gitEnv })
-  execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: projectDirectory, env: gitEnv })
+  execFileSync('git', ['init', '--quiet'], { cwd: templateGitRepo, env: gitEnv })
+  execFileSync('git', ['add', '-A'], { cwd: templateGitRepo, env: gitEnv })
+  execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: templateGitRepo, env: gitEnv })
+  const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
+  templateDb.close()
+  await import('../../shared/message-anchor-text.js')
+})
 
-  const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+afterAll(async () => {
+  if (templateRoot) {
+    await rm(templateRoot, { recursive: true, force: true }).catch(() => undefined)
+    templateRoot = undefined
+    templateGitRepo = undefined
+    templateDbPath = undefined
+  }
+})
+
+async function createFixture(
+  agentId: RuntimeAgentId = 'claude',
+  extraRoles = false,
+  kind: 'git' | 'directory' = 'git',
+) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-m1-self-heal-')))
+  cleanupDirs.push(directory)
+  const projectDirectory = join(directory, 'project')
+  if (kind === 'git') {
+    await copyDirectory(templateGitRepo!, projectDirectory, { recursive: true })
+  } else {
+    await mkdir(projectDirectory)
+    await writeFile(join(projectDirectory, 'index.ts'), 'export const ok = true\n')
+  }
+
+  const dbPath = join(directory, 'pact.sqlite')
+  await copyFile(templateDbPath!, dbPath)
+  const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
   const projectId = randomUUID()
   const sessionId = randomUUID()
   const now = new Date().toISOString()
@@ -225,7 +268,7 @@ async function createFixture(agentId: RuntimeAgentId = 'claude', extraRoles = fa
     id: projectId,
     name: 'M1 Self-Heal Project',
     directoryPath: projectDirectory,
-    kind: 'git',
+    kind,
     createdAt: now,
   })
   const triageRoles = extraRoles
@@ -367,9 +410,42 @@ async function createFixture(agentId: RuntimeAgentId = 'claude', extraRoles = fa
   }
 }
 
+function seedUnknownAdvisorRun(f: Awaited<ReturnType<typeof createFixture>>) {
+  // Seed historical post-restart unknown on @advisor (unrelated role).
+  const advisorOld = f.db.conversationRepository.beginRun({
+    sessionId: f.sessionId,
+    clientMessageId: randomUUID(),
+    content: '@advisor old analysis',
+    expectedCommentsRevision: 0,
+    commentIds: [],
+    agentId: 'codex',
+    roleId: BUILTIN_ADVISOR_ROLE_ID,
+    roleCapability: 'read_only',
+    rolePersistence: 'persistent',
+    turnWriteAccess: 'read_only',
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+  })
+  f.db.conversationRepository.applyEvent(f.sessionId, advisorOld.run.id, {
+    type: 'session.started',
+    agentId: 'codex',
+    nativeSessionId: 'advisor-old-sid',
+  })
+  f.db.conversationRepository.recordDispatch(
+    advisorOld.run.id,
+    'accepted',
+    'advisor-old-sid',
+    randomUUID(),
+  )
+  f.db.conversationRepository.recordNativeEffects(advisorOld.run.id, 'pending')
+  f.db.conversationRepository.recoverInterruptedRuns()
+  expect(f.db.conversationRepository.findRun(advisorOld.run.id)?.nativeEffectsState).toBe('unknown')
+}
+
 describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and decoupling', () => {
   it('routes background Send into single-slot queue even with queueEnabled=false and executes composite Stop-and-Send serially', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       // Disable global queue setting to prove single-shot allowBackgroundWait does NOT flip it.
       const toggle = f.flow.setConversationQueueEnabled({
@@ -433,7 +509,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('revokes dispatchAfterStop and pauses queue when composite Stop fails or cannot confirm settlement', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       fakeNative.retainNext = true
       expect((await f.send('Start unconfirmed background')).ok).toBe(true)
@@ -477,7 +553,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('handles composite Stop when target background already ended naturally without stopping any successor Run', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       fakeNative.retainNext = true
       expect((await f.send('Natural finish run')).ok).toBe(true)
@@ -596,7 +672,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('prevents >5 blocked queued sessions from starving a 6th ready queued session', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       const now = new Date().toISOString()
       // Create 5 sessions whose queued inputs are blocked behind historical unknown effects (0 adapter slots held).
@@ -743,9 +819,14 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
     }
   })
 
-  it('decouples post-restart unknown from Send, Lead permissions, Quit, and non-destructive Archive while keeping Delete/removeWorktree/releaseResolved strict and protecting newer handoff proposals', async () => {
-    const f = await createFixture('claude')
-    try {
+  describe('decouples post-restart unknown from non-destructive session operations', () => {
+    let f!: Awaited<ReturnType<typeof createFixture>>
+    let startedRunId!: string
+
+    beforeEach(async () => {
+      f = await createFixture('claude', false, 'directory')
+      const idx = cleanupDirs.indexOf(f.directory)
+      if (idx >= 0) cleanupDirs.splice(idx, 1)
       const started = f.db.conversationRepository.beginRun({
         sessionId: f.sessionId,
         clientMessageId: randomUUID(),
@@ -757,6 +838,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         model: null,
         effort: null,
       })
+      startedRunId = started.run.id
       f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
         type: 'session.started',
         agentId: 'claude',
@@ -770,8 +852,19 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       )
       f.db.conversationRepository.recordNativeEffects(started.run.id, 'pending')
       f.db.conversationRepository.recoverInterruptedRuns()
+    })
 
-      const afterRestart = f.db.conversationRepository.findRun(started.run.id)!
+    afterEach(async () => {
+      const dir = f.directory
+      try {
+        await f.dispose()
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    })
+
+    it('decouples post-restart unknown from Lead permissions, Quit, and non-destructive Archive while keeping Delete strict and protecting newer handoff proposals', async () => {
+      const afterRestart = f.db.conversationRepository.findRun(startedRunId)!
       expect(afterRestart.nativeEffectsState).toBe('unknown')
       expect(afterRestart.nativeOutcome).toBeUndefined()
 
@@ -849,16 +942,18 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       f.db.drizzle
         .update(agentRuns)
         .set({ dispatchPhase: 'ended', nativeOutcome: 'interrupted' })
-        .where(eq(agentRuns.id, started.run.id))
+        .where(eq(agentRuns.id, startedRunId))
         .run()
-      f.db.conversationRepository.settleKnownNativeEnding(started.run.id)
+      f.db.conversationRepository.settleKnownNativeEnding(startedRunId)
       const advisorRow = f.db.drizzle
         .select({ leadHandoffState: agentRuns.leadHandoffState })
         .from(agentRuns)
         .where(eq(agentRuns.id, advisorRun.run.id))
         .get()
       expect(advisorRow?.leadHandoffState).toBe('pending')
+    })
 
+    it('allows /btw side chat and explicit new Send after post-restart unknown without Rebuild', async () => {
       // 4b. /btw side chat succeeds on post-restart accepted + unknown session (decoupled from dead history).
       const btw = await f.flow.createSideChat({
         operationId: randomUUID(),
@@ -872,9 +967,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       expect(nextSend.ok).toBe(true)
       await vi.waitFor(() => expect(fakeNative.actors).toBe(1))
       await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
-    } finally {
-      await f.dispose()
-    }
+    })
   })
 
   it('prevents silent check timeout from escalating to Rebuild and drops late check results by CAS after new Send', async () => {
@@ -1045,7 +1138,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('allows interactive Send right after silent 2s timeout to preempt cleanup_unconfirmed and succeed cleanly', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     let callCount = 0
     const firstProbeGate = Promise.withResolvers<void>()
     fakeNative.statusCheck = async (input) => {
@@ -1137,42 +1230,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
     }
   })
 
-  it('dispatches Lead background queue, composite Stop-and-Send, manual Resume, and wake-only background report cleanly even when @advisor has historical unknown', async () => {
-    const f = await createFixture('claude')
+  it('dispatches Lead queue after a wake-only background report with historical Advisor unknown', async () => {
+    const f = await createFixture('claude', false, 'directory')
     try {
-      // Seed historical post-restart unknown on @advisor (unrelated role).
-      const advisorOld = f.db.conversationRepository.beginRun({
-        sessionId: f.sessionId,
-        clientMessageId: randomUUID(),
-        content: '@advisor old analysis',
-        expectedCommentsRevision: 0,
-        commentIds: [],
-        agentId: 'codex',
-        roleId: BUILTIN_ADVISOR_ROLE_ID,
-        roleCapability: 'read_only',
-        rolePersistence: 'persistent',
-        turnWriteAccess: 'read_only',
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-      })
-      f.db.conversationRepository.applyEvent(f.sessionId, advisorOld.run.id, {
-        type: 'session.started',
-        agentId: 'codex',
-        nativeSessionId: 'advisor-old-sid',
-      })
-      f.db.conversationRepository.recordDispatch(
-        advisorOld.run.id,
-        'accepted',
-        'advisor-old-sid',
-        randomUUID(),
-      )
-      f.db.conversationRepository.recordNativeEffects(advisorOld.run.id, 'pending')
-      f.db.conversationRepository.recoverInterruptedRuns()
-      expect(f.db.conversationRepository.findRun(advisorOld.run.id)?.nativeEffectsState).toBe(
-        'unknown',
-      )
-
+      seedUnknownAdvisorRun(f)
       // (a) Lead foreground zero-text + background work + wake recordBackgroundReport -> auto-dispatches queued message!
       fakeNative.retainNext = true
       fakeNative.suppressTextNext = true
@@ -1210,7 +1271,15 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         expect(f.db.conversationRepository.receivedCollaborationInput(f.sessionId)).toBeUndefined(),
       )
       await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      await f.dispose()
+    }
+  })
 
+  it('stops Lead background and sends queued input with historical Advisor unknown', async () => {
+    const f = await createFixture('claude', false, 'directory')
+    try {
+      seedUnknownAdvisorRun(f)
       // (b) Composite Stop-and-Send on Lead works cleanly despite @advisor historical unknown.
       fakeNative.retainNext = true
       expect((await f.send('Lead background for Stop-and-Send')).ok).toBe(true)
@@ -1238,12 +1307,20 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         },
       })
       expect(stopSend.ok ? 'ok' : stopSend.error).toBe('ok')
-      await vi.waitFor(() => expect(fakeNative.actors).toBe(4), { timeout: 5_000 })
+      await vi.waitFor(() => expect(fakeNative.actors).toBe(2), { timeout: 5_000 })
       await vi.waitFor(() =>
         expect(f.db.conversationRepository.receivedCollaborationInput(f.sessionId)).toBeUndefined(),
       )
       await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      await f.dispose()
+    }
+  })
 
+  it('manually resumes the Lead queue with historical Advisor unknown', async () => {
+    const f = await createFixture('claude', false, 'directory')
+    try {
+      seedUnknownAdvisorRun(f)
       // (c) Manual resumeConversationQueue dispatches cleanly despite @advisor historical unknown.
       fakeNative.retainNext = true
       expect((await f.send('Lead background for manual pause & resume')).ok).toBe(true)
@@ -1266,7 +1343,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         operationId: randomUUID(),
       })
       expect(resumed.ok ? 'ok' : resumed.error).toBe('ok')
-      await vi.waitFor(() => expect(fakeNative.actors).toBe(6), { timeout: 5_000 })
+      await vi.waitFor(() => expect(fakeNative.actors).toBe(2), { timeout: 5_000 })
       await vi.waitFor(() =>
         expect(f.db.conversationRepository.receivedCollaborationInput(f.sessionId)).toBeUndefined(),
       )
@@ -1276,7 +1353,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('revokes background-wait auto-dispatch when user explicitly disables the queue after enqueueing', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       fakeNative.retainNext = true
       expect((await f.send('Start background task before disabling queue')).ok).toBe(true)
@@ -1313,7 +1390,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('rejects output_unavailable background reports from hasCompleteBackgroundReport and excludes replyToDecision drafts from returned input', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       fakeNative.retainNext = true
       fakeNative.suppressTextNext = true
@@ -1421,7 +1498,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
   })
 
   it('R4-A1/A2/A6: unsettled persistent binding blocks auto-write, disabling queue pauses compound Stop, and submittedRunReceipt hides returned message', async () => {
-    const f = await createFixture('claude')
+    const f = await createFixture('claude', false, 'directory')
     try {
       // 1. R4-A1: accepted + unknown + nativeSessionId (no nativeOutcome) is detected by hasUnsettledPersistentBindingWork.
       const drafts1 = f.db.conversationRepository.readPage({
@@ -1737,7 +1814,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
     }
   })
 
-  it('Astra R6-B1-1, R6-B1-2, R6-B1-5 & R6-B2-2: recovers aborted >16KiB output seal on reload, advances sibling role after 2s silent check timeout, isolates compound-stop revocation failures, and completes release() despite throwing subscriber', async () => {
+  it('resumes sealing large output when the session regains interest', async () => {
     // 1. R6-B1-1: >16 KiB output sealing aborted mid-flight by setInterests recovers cleanly on reload with 0 native executions.
     {
       const f = await createFixture('codex')
@@ -1826,10 +1903,12 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 2. R6-B1-2: 2 restarted roles on same Adapter — Lead times out logically (>2s) then physically releases -> sibling role is checked automatically!
+  it('checks the sibling role after a timed-out silent check physically releases', async () => {
+    // R6-B1-2: 2 restarted roles on same Adapter — Lead times out logically (>2s) then physically releases -> sibling role is checked automatically!
     {
-      const f = await createFixture('claude', true)
+      const f = await createFixture('claude', true, 'directory')
       const leadGate = Promise.withResolvers<void>()
       const checkedSessionIds: string[] = []
       fakeNative.statusCheck = async (input) => {
@@ -1915,8 +1994,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 3. R6-B1-5 & R6-B2-2: Compound Stop revocation SQLite failure emits zero unhandledRejection & blocks auto-dispatch; throwing subscriber on settled patch still releases runtime ownership.
+  it('contains compound Stop revocation and settled subscriber failures', async () => {
+    // R6-B1-5 & R6-B2-2: Compound Stop revocation SQLite failure emits zero unhandledRejection & blocks auto-dispatch; throwing subscriber on settled patch still releases runtime ownership.
     {
       const f = await createFixture('codex')
       const unhandled: unknown[] = []
@@ -2065,7 +2146,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
     }
   })
 
-  it('Astra R7-B1-2/3/4/5/6 & R7-B2-2/3/4/5: verifies composite Stop target settlement on revocation failure, atomic newlyArmedRevision, pending silent check replay across aborted cleanup, subscriber throw isolation for checking/output/finalization, adapter slot cleanup on sync throw, and post-beginRun / child-run retry recovery', async () => {
+  it('arms compound Stop atomically and omits a new revision on replay', async () => {
     // 1. R7-B1-3: armQueuedDispatchAfterStop returns atomic newlyArmedRevision without post-commit read,
     //    and idempotent replay returns newlyArmedRevision=undefined.
     {
@@ -2131,8 +2212,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 2. R7-B1-4: cancelled silent check whose physical cleanup is still in flight replays automatically
+  it('replays the cancelled silent check after physical cleanup when interest returns', async () => {
+    // R7-B1-4: cancelled silent check whose physical cleanup is still in flight replays automatically
     //    when the session regains interest before physicalCompletion resolves (no 3rd load needed).
     {
       const f = await createFixture('codex')
@@ -2213,8 +2296,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 3. R7-B1-5 & R7-B1-6: throwing subscriber on checking/output projection leaves zero orphaned
+  it('settles a check and releases the adapter slot after subscriber or synchronous Fork failure', async () => {
+    // R7-B1-5 & R7-B1-6: throwing subscriber on checking/output projection leaves zero orphaned
     //    `checking` and still settles the run; sync throw in forkOperation releases adapter slot reservation.
     {
       const f = await createFixture('codex')
@@ -2300,87 +2385,109 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 4. R7-B2-3 & Shard B2 Adv #1: throwing subscriber on workspace summary does not fabricate
-    //    failedWorkspaceFinalizations; and ordinary Send carrying userInformation recovers a real failed finalization.
-    {
-      const f = await createFixture('codex')
-      try {
-        let throwOnceOnPublish = true
-        const unsub = f.flow.subscribe((patch) => {
-          if (throwOnceOnPublish && patch.runs?.some((r) => r.workspaceChanges)) {
-            throwOnceOnPublish = false
-            throw new Error('Subscriber throw on workspace summary')
-          }
-        })
-        expect((await f.send('Normal run with workspace summary subscriber throw')).ok).toBe(true)
-        await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
-        unsub()
-        // Wait for workspace finalization to settle; must NOT be marked failed!
-        await new Promise((r) => setTimeout(r, 60))
-        expect(f.flow.diagnostics().activeExecutions).toBe(0)
-
-        // Shard B2 Adv #1: inject one real workspace.finish failure, then recover via Send carrying userInformation!
-        let failOnce = true
-        const origFinish = f.workspace.finish.bind(f.workspace)
-        vi.spyOn(f.workspace, 'finish').mockImplementation(async (runId) => {
-          if (failOnce) {
-            failOnce = false
-            throw new Error('Transient disk error')
-          }
-          return await origFinish(runId)
-        })
-        fakeNative.retainNext = true
-        expect((await f.send('Background run with real finish failure')).ok).toBe(true)
-        await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
-        const failedRun = f.db.conversationRepository.latestAgentRun(
-          f.sessionId,
-          'codex',
-          undefined,
-          LEAD_ROLE_ID,
-        )!
-        f.settleBackground(failedRun.id)
-        await vi.waitFor(() =>
-          expect(f.db.conversationRepository.findRun(failedRun.id)?.nativeEffectsState).toBe(
-            'settled',
-          ),
-        )
-        await new Promise((r) => setTimeout(r, 60))
-
-        const drafts1 = f.db.conversationRepository.readPage({
-          scope: 'drafts',
-          sessionId: f.sessionId,
-        })
-        if (drafts1.scope !== 'drafts') throw new Error('Expected drafts page')
-        const infoSend = await f.flow.send({
-          sessionId: f.sessionId,
-          clientMessageId: randomUUID(),
-          content: 'Recover with userInformation',
-          expectedCommentsRevision: drafts1.commentsRevision,
-          commentIds: [],
-          userInformation: {
-            version: 'user-information-v1',
-            id: randomUUID(),
-            kind: 'user_supplied_value',
-            question: 'Which release channel?',
-            input: 'text',
-            options: [],
-            state: { status: 'unanswered' },
-          },
-        })
-        expect(infoSend.ok ? 'ok' : infoSend.error).toBe('ok')
-        await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
-      } finally {
-        vi.restoreAllMocks()
-        await f.dispose()
+  it('isolates a subscriber that throws when a real workspace summary is published', async () => {
+    const f = await createFixture('codex')
+    const summaryPublished = Promise.withResolvers<void>()
+    let threw = false
+    const unsub = f.flow.subscribe((patch) => {
+      if (threw || !patch.runs?.some((run) => run.workspaceChanges?.fileCount === 1)) return
+      threw = true
+      summaryPublished.resolve()
+      throw new Error('Subscriber throw on workspace summary')
+    })
+    try {
+      fakeNative.onRunStarted = () => {
+        writeFileSync(join(f.projectDirectory, 'index.ts'), 'export const ok = false\n')
       }
+      expect((await f.send('Normal run with workspace summary subscriber throw')).ok).toBe(true)
+      await summaryPublished.promise
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick))
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+      const quit = f.flow.prepareNativeQuit({ operationId: randomUUID() })
+      expect(quit).toMatchObject({ ok: true, value: { state: 'idle_prepared' } })
+      if (quit.ok) f.flow.cancelNativeQuit({ operationId: quit.value.operationId })
+    } finally {
+      unsub()
+      await f.dispose()
     }
+  })
 
-    // 5. R7-B1-2 & R7-B2-2: Stop-and-Send targeting background run whose Stop ends `unknown` while
+  it('recovers a failed workspace finalization on Send carrying user information', async () => {
+    const f = await createFixture('codex')
+    try {
+      const failureReached = Promise.withResolvers<void>()
+      const nextRunFinalized = Promise.withResolvers<void>()
+      let failedRunId: string | undefined
+      const origFinish = f.workspace.finish.bind(f.workspace)
+      vi.spyOn(f.workspace, 'finish').mockImplementation(async (runId) => {
+        if (!failedRunId) {
+          failedRunId = runId
+          failureReached.resolve()
+          throw new Error('Transient disk error')
+        }
+        const result = await origFinish(runId)
+        if (runId !== failedRunId) nextRunFinalized.resolve()
+        return result
+      })
+      fakeNative.retainNext = true
+      expect((await f.send('Background run with real finish failure')).ok).toBe(true)
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+      const failedRun = f.db.conversationRepository.latestAgentRun(
+        f.sessionId,
+        'codex',
+        undefined,
+        LEAD_ROLE_ID,
+      )!
+      f.settleBackground(failedRun.id)
+      await vi.waitFor(() =>
+        expect(f.db.conversationRepository.findRun(failedRun.id)?.nativeEffectsState).toBe(
+          'settled',
+        ),
+      )
+      await failureReached.promise
+      // The rejection handler records the failure and releases the finalization
+      // reservation in microtasks before the next Send can recover it.
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick))
+      expect(failedRunId).toBe(failedRun.id)
+
+      const drafts1 = f.db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: f.sessionId,
+      })
+      if (drafts1.scope !== 'drafts') throw new Error('Expected drafts page')
+      const infoSend = await f.flow.send({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Recover with userInformation',
+        expectedCommentsRevision: drafts1.commentsRevision,
+        commentIds: [],
+        userInformation: {
+          version: 'user-information-v1',
+          id: randomUUID(),
+          kind: 'user_supplied_value',
+          question: 'Which release channel?',
+          input: 'text',
+          options: [],
+          state: { status: 'unanswered' },
+        },
+      })
+      expect(infoSend.ok ? 'ok' : infoSend.error).toBe('ok')
+      await nextRunFinalized.promise
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      vi.restoreAllMocks()
+      await f.dispose()
+    }
+  })
+
+  it('pauses compound Stop after an unknown target ending and failed permit revocation', async () => {
+    // R7-B1-2 & R7-B2-2: Stop-and-Send targeting background run whose Stop ends `unknown` while
     //    `revokeQueuedDispatchAfterStop` throws once MUST NOT auto-dispatch the queued input on a
     //    subsequent reconcile — it verifies actual Stop target settlement and pauses cleanly.
     {
-      const f = await createFixture('codex')
+      const f = await createFixture('codex', false, 'directory')
       try {
         fakeNative.retainNext = true
         expect((await f.send('Background run for revocation-failure check')).ok).toBe(true)
@@ -2456,11 +2563,11 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
     }
   })
 
-  it('Astra R8-B1-2, R8-B1-4 & R8-B2-1: 3-adapter no_evidence silent check runs once per adapter without looping, throwing presence subscriber leaves zero unhandled rejections, and manualResumePermit with queueEnabled=false pauses cleanly on RUNTIME_UNAVAILABLE', async () => {
+  it('checks three adapters once each and contains presence subscriber failure', async () => {
     // 1. R8-B1-2 & R8-B1-4: 3 adapters (codex, claude, agy) returning no_evidence run once each
     //    without chaining an infinite loop, and throwing subscribeNativePresence causes 0 unhandled rejections.
     {
-      const f = await createFixture('codex', true)
+      const f = await createFixture('codex', true, 'directory')
       const unhandled: unknown[] = []
       const onUnhandled = (reason: unknown) => unhandled.push(reason)
       process.on('unhandledRejection', onUnhandled)
@@ -2562,8 +2669,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         await f.dispose()
       }
     }
+  })
 
-    // 2. R8-B2-1: manualResumePermit with queueEnabled=false and RUNTIME_UNAVAILABLE pauses cleanly
+  it('pauses a manually resumed queue after one unavailable dispatch while the queue stays disabled', async () => {
+    // R8-B2-1: manualResumePermit with queueEnabled=false and RUNTIME_UNAVAILABLE pauses cleanly
     //    after one attempt without leaving the item queued or re-enabling the queue.
     {
       const f = await createFixture('codex')

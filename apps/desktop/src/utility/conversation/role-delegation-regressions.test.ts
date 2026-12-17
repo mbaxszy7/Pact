@@ -1964,7 +1964,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     }
   })
 
-  it('R5-1A2 & R5-1A1: catches equal-length/same-mtime/chmod/staged/deleted-dir/..cache edits with zero git-filter execution, isolates sibling commits from subtree commits, and unblocks pending_lead unknown recovery', async () => {
+  it('audits equal-length same-mtime edits and deleted paths without running filters', async () => {
     const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-r5-dirty-')))
     const markerFile = join(repo, 'filter-ran.marker')
     try {
@@ -1989,13 +1989,19 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       await mkdir(join(repo, '.git/info'), { recursive: true })
       await writeFile(join(repo, '.git/info/attributes'), '*.txt filter=evil\n', 'utf8')
 
+      const aPath = join(repo, 'a.txt')
+      const { stat: fsStat, utimes: fsUtimes } = await import('node:fs/promises')
+      if (process.platform === 'win32') {
+        // Git may reuse an exact index stat match on NTFS. Keep a stale index stat
+        // so both snapshots inspect working-tree bytes even when the edit restores mtime.
+        const indexed = await fsStat(aPath)
+        await fsUtimes(aPath, indexed.atime, new Date(indexed.mtimeMs - 10_000))
+      }
       const base = await captureReadOnlyGitSnapshot(repo)
       expect(base.status).toBe('captured')
       if (base.status !== 'captured') throw new Error('expected base captured')
 
       // Equal-length same-mtime rewrite + chmod + ..cache + whole deleted dir + staged rewrite
-      const aPath = join(repo, 'a.txt')
-      const { stat: fsStat, utimes: fsUtimes, chmod: fsChmod } = await import('node:fs/promises')
       const aBefore = await fsStat(aPath)
       await writeFile(aPath, 'bbbb\n', 'utf8')
       await fsUtimes(aPath, aBefore.atime, aBefore.mtime)
@@ -2013,17 +2019,47 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       // Malicious Git filter MUST NOT have executed!
       const { existsSync } = await import('node:fs')
       expect(existsSync(markerFile)).toBe(false)
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
 
-      // chmod +x only (content unchanged) MUST be caught!
+  it('audits a mode-only change with unchanged working-tree bytes', async () => {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-mode-audit-')))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+      const aPath = join(repo, 'a.txt')
       await writeFile(aPath, 'aaaa\n', 'utf8')
+      execFileSync('git', ['add', '.'], { cwd: repo })
+      execFileSync('git', ['commit', '-qm', 'initial'], { cwd: repo })
+      // A mode-only edit must be caught, whether Git observes chmod on disk or in the index.
       const baseChmod = await captureReadOnlyGitSnapshot(repo)
       if (baseChmod.status !== 'captured') throw new Error('expected baseChmod captured')
-      await fsChmod(aPath, 0o755)
+      if (process.platform === 'win32') {
+        execFileSync('git', ['update-index', '--chmod=+x', 'a.txt'], { cwd: repo })
+      } else {
+        await (await import('node:fs/promises')).chmod(aPath, 0o755)
+      }
       const afterChmod = await captureReadOnlyGitSnapshot(repo)
       if (afterChmod.status !== 'captured') throw new Error('expected afterChmod captured')
       const diffChmod = diffReadOnlyGitSnapshots(baseChmod.snapshot, afterChmod.snapshot)
       expect(diffChmod.status === 'modified' && diffChmod.diff.paths.includes('a.txt')).toBe(true)
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
 
+  it('keeps a scoped Git audit clean for sibling commits and rejects changed subtree HEAD', async () => {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-subtree-audit-')))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+      await mkdir(join(repo, 'sub'))
+      await mkdir(join(repo, 'sib'))
+      await writeFile(join(repo, 'sib/other.txt'), 'sib1\n', 'utf8')
       // Subdirectory scope: sibling commit stays clean, subtree commit fails closed `head_subtree_changed`!
       const subDir = join(repo, 'sub')
       await writeFile(join(subDir, 'keep.txt'), 'k\n', 'utf8')
@@ -2052,7 +2088,9 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     } finally {
       await rm(repo, { recursive: true, force: true })
     }
+  })
 
+  it('recovers pending Lead input whose specialist finished with unknown native effects', async () => {
     // R5-1A1-2: pending_lead delegation whose specialist run is terminal with `unknown` native
     // effects MUST NOT keep `hasPendingDelegationForSession` true and deadlock native recovery.
     const fUnk = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
@@ -2118,8 +2156,10 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     expect(fUnk.db.conversationRepository.hasPendingDelegationForSession(fUnk.sessionId)).toBe(
       false,
     )
+  })
 
-    // 4. R6-1A1/1A2: Public `findRun` projection (omitting undefined nativeTurnId/nativeOutcome)
+  it('reverts the unstarted Lead resume from its public Run projection', async () => {
+    // R6-1A1: Public `findRun` projection (omitting undefined nativeTurnId/nativeOutcome)
     //    reverts unstarted resumeLeadRunId via `onRunSettled`, hidden index flags (`assume-unchanged`)
     //    are detected by Layer-3 dirty check, and `..cache/report.txt` is NOT dropped.
     const fProj = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
@@ -2208,7 +2248,9 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       expect(del.resumeLeadRunId).toBeNull()
       expect(del.resumeFailedAt).toBeTruthy()
     })
+  })
 
+  it('audits hidden index flags at repo root and in a scoped subdirectory', async () => {
     // Hidden index flag (`assume-unchanged`) mutation MUST be caught as `modified` (not `clean`),
     // and `..cache/report.txt` must stay in `workspacePaths`.
     const r6Repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-r6-dirty-')))
@@ -2254,7 +2296,18 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       }
       const subDiff = diffReadOnlyGitSnapshots(subBefore.snapshot, subAfter.snapshot)
       expect(subDiff.status === 'modified' && subDiff.diff.paths.includes('nested.txt')).toBe(true)
+    } finally {
+      await rm(r6Repo, { recursive: true, force: true })
+    }
+  })
 
+  it('detects a submodule HEAD move between commits with identical trees', async () => {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), 'pact-submodule-audit-')))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+      execFileSync('git', ['commit', '--allow-empty', '-qm', 'initial'], { cwd: repo })
       // R7-1A2-3: Submodule switching between two commits with identical tree OIDs (`--allow-empty`)
       // MUST be caught via `headCommitOid`!
       const subOrigin = await realpath(await mkdtemp(join(tmpdir(), 'pact-r7-suborigin-')))
@@ -2269,21 +2322,21 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
           'git',
           ['-c', 'protocol.file.allow=always', 'submodule', 'add', subOrigin, 'deps/submod'],
           {
-            cwd: r6Repo,
+            cwd: repo,
             stdio: 'ignore',
           },
         )
-        execFileSync('git', ['commit', '-m', 'add submodule'], { cwd: r6Repo, stdio: 'ignore' })
-        const smBase = await captureReadOnlyGitSnapshot(r6Repo)
+        execFileSync('git', ['commit', '-m', 'add submodule'], { cwd: repo, stdio: 'ignore' })
+        const smBase = await captureReadOnlyGitSnapshot(repo)
         if (smBase.status !== 'captured') throw new Error('expected smBase captured')
-        const smDir = join(r6Repo, 'deps/submod')
+        const smDir = join(repo, 'deps/submod')
         execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: smDir })
         execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: smDir })
         execFileSync('git', ['commit', '--allow-empty', '-m', 'empty head move'], {
           cwd: smDir,
           stdio: 'ignore',
         })
-        const smAfter = await captureReadOnlyGitSnapshot(r6Repo)
+        const smAfter = await captureReadOnlyGitSnapshot(repo)
         if (smAfter.status !== 'captured') throw new Error('expected smAfter captured')
         const smDiff = diffReadOnlyGitSnapshots(smBase.snapshot, smAfter.snapshot)
         if (smDiff.status !== 'modified') {
@@ -2294,7 +2347,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
         await rm(subOrigin, { recursive: true, force: true })
       }
     } finally {
-      await rm(r6Repo, { recursive: true, force: true })
+      await rm(repo, { recursive: true, force: true })
     }
   })
 

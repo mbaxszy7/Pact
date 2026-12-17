@@ -1,4 +1,4 @@
-import { join, win32 } from 'node:path'
+import { posix, win32 } from 'node:path'
 
 import { LOCAL_TELEMETRY_MAX_REPORT_BYTES } from '@pact/contracts'
 
@@ -14,7 +14,7 @@ export function buildCodexAnalysisArgs(
   platform: NodeJS.Platform,
 ): string[] {
   const screenshotPath = (file: string) =>
-    platform === 'win32' ? win32.join(input.snapshotDir, file) : join(input.snapshotDir, file)
+    platform === 'win32' ? win32.join(input.snapshotDir, file) : posix.join(input.snapshotDir, file)
   // The child cwd is the verified repo. Codex --add-dir would grant write access.
   return [
     'exec',

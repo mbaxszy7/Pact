@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ConversationSendInput,
@@ -362,7 +362,7 @@ async function createFanoutFixture(options?: {
           true,
         )
       },
-      { timeout: 10_000, interval: 25 },
+      { timeout: 10_000, interval: 10 },
     )
   }
 
@@ -686,13 +686,23 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(leadTurns2).toBe(1)
   })
 
-  it.each([false, true])(
-    'edits a read-only role at six running and ten queued (stop %s)',
-    async (stop) => {
-      const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
-      const hold = Promise.withResolvers<void>()
-      const seen: string[] = []
-      let leads = 0
+  describe('role edit barrier with six running and ten queued', () => {
+    let f: Awaited<ReturnType<typeof createFanoutFixture>>
+    let hold: ReturnType<typeof Promise.withResolvers<void>>
+    let seen: string[]
+    let leads: number
+    let sixStarted: ReturnType<typeof Promise.withResolvers<void>>
+
+    beforeEach(async () => {
+      hold = Promise.withResolvers<void>()
+      cleanups.push(() => {
+        hold.resolve()
+        return Promise.resolve()
+      })
+      f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+      seen = []
+      leads = 0
+      sixStarted = Promise.withResolvers<void>()
       harness.handler = (input) => {
         if (input.roleId === LEAD_ROLE_ID) {
           leads++
@@ -707,44 +717,63 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
             : { answer: 'Merged' }
         }
         seen.push(input.roleInstructions ?? '')
+        if (seen.length === 6) sixStarted.resolve()
         return { hold: hold.promise, answer: 'Reviewed' }
       }
-      try {
-        await f.flow.send(f.makeSendInput('Compare the sources'))
-        await vi.waitFor(() => expect(seen).toHaveLength(6), { timeout: 6000 })
-        const session = f.db.sessionRepository.find(f.sessionId)!
-        f.db.sessionRepository.saveSettings(
-          f.sessionId,
-          {
-            lead: session.settings.lead,
-            roles: session.settings.roles.map((r) => ({
-              ...r,
-              instructions: 'Only new tasks see this instruction.',
-            })),
-          },
-          session.settingsRevision,
-          stop ? session.settings.roles.map((r) => r.id) : [],
-        )
-        await f.flow.reconcileSessionSettingsChanged(f.sessionId)
-        const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
-        expect(rows.filter((row) => row.status === 'queued_on_turn')).toHaveLength(stop ? 0 : 10)
-        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(stop ? 0 : 6), {
+      await f.flow.send(f.makeSendInput('Compare the sources'))
+      await sixStarted.promise
+      await vi.waitFor(
+        () => {
+          if (harness.activeRunIds.size !== 6) {
+            throw new Error(`Expected 6 active runs, saw ${harness.activeRunIds.size}`)
+          }
+        },
+        {
           timeout: 6000,
-        })
-      } finally {
-        hold.resolve()
-      }
-      await f.waitForIdle()
-      expect(seen).toHaveLength(stop ? 6 : 16)
-      expect(new Set(seen).size).toBe(1)
-      expect(seen[0]).not.toContain('Only new tasks')
-      expect(leads).toBe(stop ? 1 : 2)
-      const final = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
-      expect(final.filter((row) => row.status === (stop ? 'cancelled' : 'completed'))).toHaveLength(
-        16,
+          interval: 10,
+        },
       )
-    },
-  )
+    })
+
+    it.each([false, true])(
+      'edits a read-only role at six running and ten queued (stop %s)',
+      async (stop) => {
+        try {
+          const session = f.db.sessionRepository.find(f.sessionId)!
+          f.db.sessionRepository.saveSettings(
+            f.sessionId,
+            {
+              lead: session.settings.lead,
+              roles: session.settings.roles.map((r) => ({
+                ...r,
+                instructions: 'Only new tasks see this instruction.',
+              })),
+            },
+            session.settingsRevision,
+            stop ? session.settings.roles.map((r) => r.id) : [],
+          )
+          await f.flow.reconcileSessionSettingsChanged(f.sessionId)
+          const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+          expect(rows.filter((row) => row.status === 'queued_on_turn')).toHaveLength(stop ? 0 : 10)
+          await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(stop ? 0 : 6), {
+            timeout: 6000,
+            interval: 10,
+          })
+        } finally {
+          hold.resolve()
+        }
+        await f.waitForIdle()
+        expect(seen).toHaveLength(stop ? 6 : 16)
+        expect(new Set(seen).size).toBe(1)
+        expect(seen[0]).not.toContain('Only new tasks')
+        expect(leads).toBe(stop ? 1 : 2)
+        const final = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+        expect(
+          final.filter((row) => row.status === (stop ? 'cancelled' : 'completed')),
+        ).toHaveLength(16)
+      },
+    )
+  })
 
   it('settles the pre-dispatch Run without releasing its execution while a Git baseline is pending', async () => {
     const f = await createFanoutFixture({ gitRepo: true })

@@ -145,36 +145,44 @@ async function createWorktreeFixture() {
   }
 }
 
-describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
-  it('isolates concurrent runs, diffs, undo, and checkpoint restores across a real linked worktree under the same projectId', async () => {
-    const f = await createWorktreeFixture()
-    const createRun = (sessionId: string, content: string) => {
-      const row = f.db.drizzle
-        .select({
-          commentsRevision: sessions.commentsRevision,
-          settingsRevision: sessions.settingsRevision,
-        })
-        .from(sessions)
-        .where(eq(sessions.id, sessionId))
-        .get()
-      return f.db.conversationRepository.beginRun({
-        sessionId,
-        clientMessageId: randomUUID(),
-        content,
-        expectedCommentsRevision: row?.commentsRevision ?? 0,
-        commentIds: [],
-        agentId: 'codex',
-        settingsRevision: row?.settingsRevision ?? 1,
-        model: null,
-        effort: null,
-      }).run
-    }
+function createRun(
+  f: Awaited<ReturnType<typeof createWorktreeFixture>>,
+  sessionId: string,
+  content: string,
+) {
+  const row = f.db.drizzle
+    .select({
+      commentsRevision: sessions.commentsRevision,
+      settingsRevision: sessions.settingsRevision,
+    })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .get()
+  return f.db.conversationRepository.beginRun({
+    sessionId,
+    clientMessageId: randomUUID(),
+    content,
+    expectedCommentsRevision: row?.commentsRevision ?? 0,
+    commentIds: [],
+    agentId: 'codex',
+    settingsRevision: row?.settingsRevision ?? 1,
+    model: null,
+    effort: null,
+  }).run
+}
 
+describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
+  it('isolates concurrent recording and diffs in Main and its linked worktree', async () => {
+    const f = await createWorktreeFixture()
     // 1. Start two concurrent Runs under the SAME projectId (main dir vs linked worktree).
-    const mainRun1 = createRun(f.mainSessionId, 'edit main')
-    const wtRun1 = createRun(f.wtSessionId, 'edit worktree')
-    expect(await f.workspace.start(mainRun1, new AbortController().signal)).toBeUndefined()
-    expect(await f.workspace.start(wtRun1, new AbortController().signal)).toBeUndefined()
+    const mainRun1 = createRun(f, f.mainSessionId, 'edit main')
+    const wtRun1 = createRun(f, f.wtSessionId, 'edit worktree')
+    expect(
+      await Promise.all([
+        f.workspace.start(mainRun1, new AbortController().signal),
+        f.workspace.start(wtRun1, new AbortController().signal),
+      ]),
+    ).toEqual([undefined, undefined])
 
     await writeFile(join(f.mainRoot, 'shared.txt'), 'line 1\nMAIN EDIT\nline 3\n')
     await writeFile(join(f.worktreeRoot, 'shared.txt'), 'line 1\n  line 2  \nWT EDIT\n')
@@ -225,12 +233,17 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
       file: { content: 'worktree live edit\n' },
     })
     expect(await readFile(join(f.mainRoot, 'notes.txt'), 'utf8')).toBe('main initial\n')
+  })
 
-    // 4. While a NEW Run is actively executing in mainRoot, Undo & Checkpoint Restore on worktreeRoot succeed without WORKSPACE_BUSY.
-    f.db.conversationRepository.failRun(mainRun1.id, 'user_stopped', 'done', false)
-    f.db.conversationRepository.recordNativeEffects(mainRun1.id, 'settled')
-    const mainRun2 = createRun(f.mainSessionId, 'long main run')
+  it('allows worktree Undo while Main is recording', async () => {
+    const f = await createWorktreeFixture()
+    const wtRun1 = createRun(f, f.wtSessionId, 'edit worktree')
+    expect(await f.workspace.start(wtRun1, new AbortController().signal)).toBeUndefined()
+    await writeFile(join(f.worktreeRoot, 'shared.txt'), 'line 1\n  line 2  \nWT EDIT\n')
+    await f.workspace.finish(wtRun1.id)
+    const mainRun2 = createRun(f, f.mainSessionId, 'long main run')
     expect(await f.workspace.start(mainRun2, new AbortController().signal)).toBeUndefined()
+    await writeFile(join(f.mainRoot, 'shared.txt'), 'line 1\nMAIN EDIT\nline 3\n')
 
     const undoneWt = await f.workspace.undo(wtRun1.id)
     expect(undoneWt.state).toBe('undone')
@@ -241,6 +254,21 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
     expect(await readFile(join(f.mainRoot, 'shared.txt'), 'utf8')).toBe(
       'line 1\nMAIN EDIT\nline 3\n',
     )
+    await f.workspace.finish(mainRun2.id)
+  })
+
+  it('allows worktree checkpoint restore while Main is recording', async () => {
+    const f = await createWorktreeFixture()
+    const wtRun = createRun(f, f.wtSessionId, 'edit worktree notes')
+    const mainRun = createRun(f, f.mainSessionId, 'long main run')
+    expect(
+      await Promise.all([
+        f.workspace.start(wtRun, new AbortController().signal),
+        f.workspace.start(mainRun, new AbortController().signal),
+      ]),
+    ).toEqual([undefined, undefined])
+    await writeFile(join(f.worktreeRoot, 'notes.txt'), 'worktree live edit\n')
+    await f.workspace.finish(wtRun.id)
 
     const wtCheckpoints = f.workspace.listCheckpoints({ sessionId: f.wtSessionId }).checkpoints
     const wtBaseline = wtCheckpoints.find((cp) => cp.kind === 'task_baseline')!
@@ -255,7 +283,11 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
     })
     expect(restoredWt.appliedFileCount).toBe(1)
     expect(await readFile(join(f.worktreeRoot, 'notes.txt'), 'utf8')).toBe('main initial\n')
+    await f.workspace.finish(mainRun.id)
+  })
 
+  it('acquires the linked worktree lock while the Main lock is held', async () => {
+    const f = await createWorktreeFixture()
     // 5. Checkout locks for mainRoot and worktreeRoot do NOT serialize against each other.
     const releaseMainLock = Promise.withResolvers<void>()
     const mainLockEntered = Promise.withResolvers<void>()
@@ -277,8 +309,6 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
     expect(wtLockResult).toBe('wt-done')
     releaseMainLock.resolve()
     expect(await mainLockPromise).toBe('main-done')
-
-    await f.workspace.finish(mainRun2.id)
   })
 
   it('batches checkpoint ref deletions atomically (including packed-refs and partial CAS fallback) and detects shared gitCommonDir/info/attributes', async () => {
@@ -439,13 +469,26 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
     git(base, ['commit', '--quiet', '-am', 'side-b'])
 
     const signal = new AbortController().signal
-    const disableArgs = await readRepoDriverDisableArgs(base, signal)
-    expect(disableArgs).toEqual([
+    const expectedPosixDisableArgs = [
       '-c',
       'merge.evil.driver=git-merge-file --marker-size=%L %A %O %B',
       '-c',
       'merge.evil.recursive=text',
-    ])
+    ]
+    const expectedWin32DisableArgs = [
+      '-c',
+      'merge.evil.driver=git merge-file --marker-size=%L %A %O %B',
+      '-c',
+      'merge.evil.recursive=text',
+    ]
+    const disableArgs = await readRepoDriverDisableArgs(base, signal)
+    expect(disableArgs).toEqual(
+      process.platform === 'win32' ? expectedWin32DisableArgs : expectedPosixDisableArgs,
+    )
+    expect(await readRepoDriverDisableArgs(base, signal, 'darwin')).toEqual(
+      expectedPosixDisableArgs,
+    )
+    expect(await readRepoDriverDisableArgs(base, signal, 'win32')).toEqual(expectedWin32DisableArgs)
 
     const cleanResult = await workspaceGitBuffer(
       [...disableArgs, 'merge-tree', '--write-tree', 'clean-a', 'clean-b'],
@@ -470,6 +513,19 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
       { allowedExitCodes: [0, 1] },
     )
     expect(mergeResult.code).toBe(1)
+    const conflictTree = mergeResult.stdout.toString('utf8').split('\n')[0]?.trim()
+    expect(conflictTree).toMatch(/^[0-9a-f]{40,}$/u)
+    const conflictedBlob = await workspaceGitBuffer(
+      ['cat-file', 'blob', `${conflictTree}:conflict.txt`],
+      base,
+      signal,
+    )
+    const conflictedText = conflictedBlob.stdout.toString('utf8')
+    expect(conflictedText).toContain('<<<<<<<')
+    expect(conflictedText).toContain('=======')
+    expect(conflictedText).toContain('>>>>>>>')
+    expect(conflictedText).toContain('side-a')
+    expect(conflictedText).toContain('side-b')
     expect(existsSync(markerPath)).toBe(false)
 
     // Verify CancellableSemaphore grants interactive waiters before background waiters within capacity=1.
