@@ -10,6 +10,7 @@ import {
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
+  resolveRoleExecutionPolicy,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -17,6 +18,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
 import { WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE } from '../codex/types'
 import {
+  hasPendingIsolatedAdapterForNativeSession,
   MAX_AGENT_OPERATIONS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   runAdapterKey,
@@ -815,11 +817,24 @@ export class RoleDelegationExecution {
             }
           }
           let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
-          const effectiveContextMode = inheritWorkflowScope
-            ? 'incremental_handoff'
-            : delegation.contextMode
-          const effectiveRolePersistence =
-            effectiveContextMode === 'clean_brief' ? 'ephemeral_cold' : delegation.rolePersistence
+          const executionPolicy = resolveRoleExecutionPolicy({
+            roleId: delegation.targetRoleId,
+            capability: delegation.capability,
+            turnWriteAccess: delegation.turnWriteAccess,
+            delegated: true,
+            requestedContextMode: delegation.contextMode,
+            resumeDelegationId: delegation.resumeFromDelegationId,
+            inheritWorkflowScope,
+            normalizeLegacy: true,
+          })
+          const effectiveContextMode = executionPolicy.ok
+            ? executionPolicy.contextMode
+            : inheritWorkflowScope
+              ? 'incremental_handoff'
+              : delegation.contextMode
+          const effectiveRolePersistence = executionPolicy.ok
+            ? executionPolicy.rolePersistence
+            : delegation.rolePersistence
           const fanoutCutoff = delegation.fanoutBatchId
             ? this.host.getOrFreezeFanoutContextCutoff(
                 delegation.sessionId,
@@ -952,7 +967,7 @@ export class RoleDelegationExecution {
               { allowTmpdir: !isStrictFrozenDelegation },
             )
             const suppressRootUserInput =
-              !inheritWorkflowScope && latest.contextMode === 'clean_brief'
+              !inheritWorkflowScope && effectiveContextMode === 'clean_brief'
             specialistPrompt = this.host.core.contextBroker.buildPromptEnvelope({
               sessionId: latest.sessionId,
               message: {
@@ -969,6 +984,7 @@ export class RoleDelegationExecution {
                   writeScope: activeRole?.writeScope,
                   turnWriteAccess: latest.turnWriteAccess,
                   strictFrozenReadOnly: isStrictFrozenDelegation,
+                  ...(latest.resumeFromDelegationId ? { resumedFromDelegation: true } : {}),
                   ...(inheritedWorkflowRefs.length > 0 ? { inheritedWorkflowRefs } : {}),
                   ...(latest.clarification?.status === 'answered' &&
                   latest.clarification.answer &&
@@ -1015,12 +1031,38 @@ export class RoleDelegationExecution {
             }
           }
 
+          if (latest.resumeFromDelegationId) {
+            const sourceDel = this.host.core.conversations.getRoleDelegation(
+              latest.resumeFromDelegationId,
+            )
+            const sourceNativeSessionId = sourceDel?.specialistRunId
+              ? this.host.core.conversations.findRun(sourceDel.specialistRunId)?.nativeSessionId
+              : undefined
+            if (
+              hasPendingIsolatedAdapterForNativeSession(
+                this.host.core.adapters,
+                latest.sessionId,
+                latest.targetAgentId,
+                sourceNativeSessionId,
+              )
+            ) {
+              return { kind: 'deferred' as const }
+            }
+          }
+
           const preallocatedRunId = randomUUID()
           const adapterKey = runAdapterKey(
             latest.sessionId,
             latest.targetAgentId,
             latest.fanoutBatchId,
             preallocatedRunId,
+            {
+              delegationId: latest.id,
+              roleId: latest.targetRoleId,
+              roleCapability: latest.capability,
+              turnWriteAccess: latest.turnWriteAccess,
+              rolePersistence: effectiveRolePersistence,
+            },
           )
           const adapterReservation = this.host.core.tryReserveAdapterSlot(adapterKey, {
             admissionClass: specialistAdmissionClass,
@@ -1688,10 +1730,23 @@ export class RoleDelegationExecution {
             leadReadOnly: leadIsReadOnly,
             readOnlyOnly: isPlanningStage,
           })
+          const isResumeThreadUnavailable = (item: typeof settledDelegation): boolean =>
+            Boolean(
+              item.resumeFromDelegationId &&
+              item.status === 'failed' &&
+              item.specialistRunId &&
+              this.host.core.conversations.findRun(item.specialistRunId)?.failureKind ===
+                'context_resume_failed',
+            )
+          const withResumeStatus = (item: typeof settledDelegation) =>
+            isResumeThreadUnavailable(item) ? { ...item, resumeThreadUnavailable: true } : item
           const { resolutions, resolution, resumeInstruction } = buildLeadResumePromptPayload({
-            settledDelegation,
+            settledDelegation: withResumeStatus(settledDelegation),
             reportRef,
-            batchDelegations,
+            batchDelegations: batchDelegations?.map((entry) => ({
+              delegation: withResumeStatus(entry.delegation),
+              reportRef: entry.reportRef,
+            })),
             workspaceChanges,
             microLedger,
             leadIsReadOnly,

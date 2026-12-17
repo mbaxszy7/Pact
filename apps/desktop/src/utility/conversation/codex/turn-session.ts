@@ -43,6 +43,7 @@ import {
   NativeThreadOccupiedError,
 } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
+import { enqueueDelegationAndSettle } from '../conversation-types'
 import { canDelegateOnCodexTurn } from './connection-capabilities'
 
 function extractCodexToolInvocationArgs(item: object): unknown {
@@ -501,50 +502,22 @@ export class CodexTurnSession {
     ): void => {
       const enqueue = input.host?.workflow?.enqueueDelegation
       if (!isLeadRoot || isSideChat || typeof enqueue !== 'function') return
+      const receipt = peerReceipt
       pendingDelegationCommits.push(
-        Promise.resolve()
-          .then(() =>
-            enqueue({
-              nativeCallId,
-              roleSlug: args.roleSlug,
-              goal: args.goal,
-              doneCriteria: args.doneCriteria,
-              ...(args.brief !== undefined ? { brief: args.brief } : {}),
-              ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
-              ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
-              ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
-            }),
-          )
-          .then((result) => {
-            if (!result.ok) {
-              recordDiagnostic({
-                operation: 'native_check',
-                phase: 'blocked',
-                level: 'warn',
-                scope: 'run',
-                sessionId: input.sessionId,
-                runId: input.runId,
-                agentId: 'codex',
-                runtimeBoundary: 'workflow_reconcile',
-                code: 'CONFLICT',
-              })
+        enqueueDelegationAndSettle({
+          agentId: 'codex',
+          sessionId: input.sessionId,
+          runId: input.runId,
+          nativeCallId,
+          args,
+          enqueue,
+          hasEnqueued: input.host?.workflow?.hasEnqueuedDelegation,
+          settle: (outcome) => {
+            if (receipt) {
+              this.runtime.peerToolServer.settleDelegationCommit(receipt, nativeCallId, outcome)
             }
-            return undefined
-          })
-          .catch((error: unknown) => {
-            const classified = classifyAgentError(error)
-            recordDiagnostic({
-              operation: 'native_check',
-              phase: 'failed',
-              level: 'error',
-              scope: 'run',
-              sessionId: input.sessionId,
-              runId: input.runId,
-              agentId: 'codex',
-              runtimeBoundary: 'workflow_reconcile',
-              code: classified.kind,
-            })
-          }),
+          },
+        }),
       )
     }
     const reasoningSummaries = new CodexReasoningSummaryTracker()

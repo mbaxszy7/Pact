@@ -28,6 +28,7 @@ import {
   createSessionToolInputShape,
   delegateRoleInputSchema,
   delegateRoleInputShape,
+  formatStagedDelegationRejection,
   listSessionsToolInputShape,
   listTerminalsToolInputShape,
   organizeSessionToolInputShape,
@@ -98,11 +99,12 @@ export interface ClaudeTurnMcpServerParams {
     | undefined
   readonly canRetainPlan: () => boolean
   readonly isDelegationSlotTaken?: (capability?: 'read_only' | 'write') => boolean
-  readonly recordValidatedDelegation?: (
+  readonly stageValidatedDelegation?: (
     args: DelegateRoleInput,
     toolUseId?: string,
     capability?: 'read_only' | 'write',
-  ) => string | boolean
+    resumeNativeSessionId?: string,
+  ) => import('./plan-capture-coordinator').StageDelegationResult
   readonly recordRejectedDelegationCall?: (toolUseId?: string, args?: DelegateRoleInput) => void
   readonly recordValidatedInputResult?: (
     outcome: CollaborationInputObservation,
@@ -191,8 +193,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     isPostTerminalWakeDelegationAllowed,
     consumeAdmittedWakeDelegationCall,
     canRetainPlan,
-    isDelegationSlotTaken,
-    recordValidatedDelegation,
+    stageValidatedDelegation,
     recordRejectedDelegationCall,
     recordValidatedInputResult,
     stageOpenPlanChunk,
@@ -225,7 +226,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     delegateRoleAllowed &&
     typeof input.host?.workflow?.validateDelegation === 'function' &&
     typeof input.host?.workflow?.enqueueDelegation === 'function' &&
-    typeof recordValidatedDelegation === 'function'
+    typeof stageValidatedDelegation === 'function'
   const allowSessionControlRead = Boolean(
     sessionControlReadAllowed &&
     (isMainLeadRoot || isDirectSpecialist) &&
@@ -553,6 +554,9 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                       ...(parsedWake.data.contextMode !== undefined
                         ? { contextMode: parsedWake.data.contextMode }
                         : {}),
+                      ...(parsedWake.data.resumeDelegationId !== undefined
+                        ? { resumeDelegationId: parsedWake.data.resumeDelegationId }
+                        : {}),
                     })
                     if (!enqueued.ok) {
                       return delegationToolResult({ ...enqueued }, true)
@@ -587,7 +591,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   isWaitingPermission() ||
                   typeof activeWorkflow?.validateDelegation !== 'function' ||
                   typeof activeWorkflow?.enqueueDelegation !== 'function' ||
-                  typeof recordValidatedDelegation !== 'function'
+                  typeof stageValidatedDelegation !== 'function'
                 ) {
                   return delegationToolResult(
                     {
@@ -595,22 +599,6 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                       code: 'unauthorized_caller',
                       message: 'delegate_role is unavailable for this turn.',
                       nextStep: 'Finish this turn directly without delegating.',
-                    },
-                    true,
-                  )
-                }
-                if (isDelegationSlotTaken?.('read_only')) {
-                  const parsedForReject = delegateRoleInputSchema.safeParse(raw)
-                  recordRejectedDelegationCall?.(
-                    extractClaudeToolUseId(extra),
-                    parsedForReject.success ? parsedForReject.data : undefined,
-                  )
-                  return delegationToolResult(
-                    {
-                      ok: false,
-                      code: 'delegation_already_queued',
-                      message: 'Delegation slot capacity for this Lead turn is full.',
-                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
                     },
                     true,
                   )
@@ -646,6 +634,9 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   ...(parsed.data.contextMode !== undefined
                     ? { contextMode: parsed.data.contextMode }
                     : {}),
+                  ...(parsed.data.resumeDelegationId !== undefined
+                    ? { resumeDelegationId: parsed.data.resumeDelegationId }
+                    : {}),
                 })
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (!precheck.ok) {
@@ -653,25 +644,15 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   return delegationToolResult({ ...precheck }, true)
                 }
                 const roleCapability = precheck.capability ?? 'read_only'
-                const stagedReceipt = recordValidatedDelegation(
+                const staged = stageValidatedDelegation(
                   parsed.data,
                   toolUseId,
                   roleCapability,
+                  precheck.resumeNativeSessionId,
                 )
-                if (!stagedReceipt) {
+                if (!staged.ok) {
                   recordRejectedDelegationCall?.(toolUseId, parsed.data)
-                  return delegationToolResult(
-                    {
-                      ok: false,
-                      code: 'delegation_already_queued',
-                      message:
-                        roleCapability === 'write'
-                          ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
-                          : 'Delegation slot capacity for this Lead turn is full.',
-                      nextStep: 'Finish this Lead turn so Pact can run the queued delegations.',
-                    },
-                    true,
-                  )
+                  return delegationToolResult(formatStagedDelegationRejection(staged.reason), true)
                 }
                 return delegationToolResult(
                   {
@@ -679,7 +660,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     status: 'staged_pending_completion',
                     targetRoleSlug: parsed.data.roleSlug,
                     staged: true,
-                    ...(typeof stagedReceipt === 'string' ? { stagingToken: stagedReceipt } : {}),
+                    stagingToken: staged.stageToken,
                     ...(precheck.droppedPaths?.length
                       ? { droppedPaths: precheck.droppedPaths }
                       : {}),

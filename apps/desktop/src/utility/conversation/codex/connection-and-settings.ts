@@ -520,6 +520,117 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
     symbol,
     { readonly error: Error; readonly isReleased?: (() => boolean) | undefined }
   >()
+  private readonly physicalReleaseWaiters = new Set<() => void>()
+  private boundedUnconfirmedProbeTimer?: ReturnType<typeof setInterval> | undefined
+  private unconfirmedProbeInFlight = false
+
+  hasPendingPhysicalClosings(): boolean {
+    return (
+      this.closingConnections.size > 0 ||
+      this.unconfirmedClosingConnections.size > 0 ||
+      this.closingOrphanedClosings.size > 0 ||
+      this.unconfirmedOrphanedClosings.size > 0 ||
+      this.runtime.featureProbe !== undefined
+    )
+  }
+
+  private hasProbeableUnconfirmedClosings(): boolean {
+    for (const connection of this.unconfirmedClosingConnections.keys()) {
+      if (
+        typeof connection.supportsReleaseProbe === 'function'
+          ? connection.supportsReleaseProbe()
+          : typeof connection.recheckPhysicalRelease === 'function'
+      ) {
+        return true
+      }
+    }
+    for (const orphan of this.unconfirmedOrphanedClosings.values()) {
+      if (typeof orphan.isReleased === 'function') return true
+    }
+    return false
+  }
+
+  private stopBoundedUnconfirmedProbe(): void {
+    if (this.boundedUnconfirmedProbeTimer) {
+      clearInterval(this.boundedUnconfirmedProbeTimer)
+      this.boundedUnconfirmedProbeTimer = undefined
+    }
+  }
+
+  private updateBoundedUnconfirmedProbe(): void {
+    const shouldProbe =
+      this.physicalReleaseWaiters.size > 0 && this.hasProbeableUnconfirmedClosings()
+    if (!shouldProbe) {
+      this.stopBoundedUnconfirmedProbe()
+      return
+    }
+    if (this.boundedUnconfirmedProbeTimer) return
+    this.boundedUnconfirmedProbeTimer = setInterval(() => {
+      if (this.unconfirmedProbeInFlight) return
+      this.unconfirmedProbeInFlight = true
+      void this.reconcileUnconfirmedClosingConnections().finally(() => {
+        this.unconfirmedProbeInFlight = false
+        this.updateBoundedUnconfirmedProbe()
+      })
+    }, 50)
+    this.boundedUnconfirmedProbeTimer.unref?.()
+  }
+
+  private notifyPhysicalReleaseWaiters(): void {
+    if (this.hasPendingPhysicalClosings()) {
+      this.updateBoundedUnconfirmedProbe()
+      return
+    }
+    this.stopBoundedUnconfirmedProbe()
+    for (const wake of this.physicalReleaseWaiters) {
+      this.physicalReleaseWaiters.delete(wake)
+      wake()
+    }
+  }
+
+  private sweepUnconfirmedClosings(settling?: Promise<void>[]): void {
+    for (const connection of this.unconfirmedClosingConnections.keys()) {
+      if (connection.isPhysicallyReleased) {
+        this.unconfirmedClosingConnections.delete(connection)
+      } else if (
+        typeof connection.recheckPhysicalRelease === 'function' &&
+        connection.recheckPhysicalRelease()
+      ) {
+        if (settling && typeof connection.whenPhysicallyReleased === 'function') {
+          settling.push(
+            connection.whenPhysicallyReleased().then(() => {
+              this.unconfirmedClosingConnections.delete(connection)
+              return undefined
+            }),
+          )
+        } else if (
+          connection.isPhysicallyReleased ||
+          typeof connection.whenPhysicallyReleased !== 'function'
+        ) {
+          this.unconfirmedClosingConnections.delete(connection)
+        }
+      }
+    }
+    for (const [key, orphan] of this.unconfirmedOrphanedClosings.entries()) {
+      try {
+        if (orphan.isReleased?.()) this.unconfirmedOrphanedClosings.delete(key)
+      } catch {
+        // Keep unconfirmed until release can be positively observed.
+      }
+    }
+  }
+
+  whenUnconfirmedClosingsReleased(): Promise<void> | undefined {
+    this.sweepUnconfirmedClosings()
+    if (!this.hasPendingPhysicalClosings()) {
+      this.stopBoundedUnconfirmedProbe()
+      return undefined
+    }
+    return new Promise<void>((resolve) => {
+      this.physicalReleaseWaiters.add(resolve)
+      this.updateBoundedUnconfirmedProbe()
+    })
+  }
   private handshake?:
     | {
         connection: CodexAppServerConnection
@@ -1222,16 +1333,19 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
               void Promise.resolve(owned.whenReleased()).then(
                 () => {
                   this.unconfirmedOrphanedClosings.delete(orphanKey)
+                  this.notifyPhysicalReleaseWaiters()
                   return undefined
                 },
                 () => undefined,
               )
             }
+            this.updateBoundedUnconfirmedProbe()
           }
           throw err
         })
         .finally(() => {
           this.closingOrphanedClosings.delete(closing)
+          this.notifyPhysicalReleaseWaiters()
         })
       this.closingOrphanedClosings.add(closing)
       void closing.catch(() => undefined)
@@ -1551,35 +1665,9 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
 
   private async reconcileUnconfirmedClosingConnections(): Promise<void> {
     const settling: Promise<void>[] = []
-    for (const connection of this.unconfirmedClosingConnections.keys()) {
-      if (connection.isPhysicallyReleased) {
-        this.unconfirmedClosingConnections.delete(connection)
-        continue
-      }
-      if (
-        typeof connection.recheckPhysicalRelease === 'function' &&
-        connection.recheckPhysicalRelease()
-      ) {
-        if (typeof connection.whenPhysicallyReleased === 'function') {
-          settling.push(
-            connection.whenPhysicallyReleased().then(() => {
-              this.unconfirmedClosingConnections.delete(connection)
-              return undefined
-            }),
-          )
-        } else {
-          this.unconfirmedClosingConnections.delete(connection)
-        }
-      }
-    }
-    for (const [key, orphan] of this.unconfirmedOrphanedClosings.entries()) {
-      try {
-        if (orphan.isReleased?.()) this.unconfirmedOrphanedClosings.delete(key)
-      } catch {
-        // Keep unconfirmed until release can be positively observed.
-      }
-    }
+    this.sweepUnconfirmedClosings(settling)
     if (settling.length > 0) await Promise.allSettled(settling)
+    this.notifyPhysicalReleaseWaiters()
   }
 
   closeConnection(connection: CodexAppServerConnection, error: Error): Promise<void> {
@@ -1605,12 +1693,14 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
             if (typeof connection.whenPhysicallyReleased === 'function') {
               void connection.whenPhysicallyReleased().then(() => {
                 this.unconfirmedClosingConnections.delete(connection)
+                this.notifyPhysicalReleaseWaiters()
                 return undefined
               })
             }
             if (typeof connection.recheckPhysicalRelease === 'function') {
               connection.recheckPhysicalRelease()
             }
+            this.updateBoundedUnconfirmedProbe()
           }
           throw err
         },
@@ -1619,6 +1709,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
         if (this.closingConnections.get(connection) === closing) {
           this.closingConnections.delete(connection)
         }
+        this.notifyPhysicalReleaseWaiters()
       })
     this.closingConnections.set(connection, closing)
     void closing.catch(() => undefined)
@@ -2002,7 +2093,10 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
 
     let sub: ReturnType<CodexFeatureProbeOwner['subscribe']> | undefined
     const releaseOwnership = (): void => {
-      if (sub && this.runtime.featureProbe?.task === sub.task) this.runtime.featureProbe = undefined
+      if (sub && this.runtime.featureProbe?.task === sub.task) {
+        this.runtime.featureProbe = undefined
+        this.notifyPhysicalReleaseWaiters()
+      }
     }
     sub = owner.subscribe(signal, (detachedEarly) => {
       if (!detachedEarly && owner.unconfirmedExit && owner.state !== 'settled') {

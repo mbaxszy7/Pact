@@ -126,7 +126,7 @@ export function buildDelegateRoleToolDescription(compactRoster?: string): string
       ? 'with file-editing roles disabled during planning.'
       : 'or 1 exclusive write role per turn.',
     'Give each call one narrow, self-contained scope, goal and done criteria. Keep brief concise (16 KiB max). Reference evidence via suggestedPaths.',
-    'Ordinary read-only calls default to clean_brief (no parent chat history) for independent review. Reuse context only for follow-ups. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
+    'Writable roles automatically continue their persistent session thread with incremental handoff (omit contextMode and resumeDelegationId). Ordinary read-only calls default to clean_brief on a fresh independent thread (supports parallel scopes); pass resumeDelegationId (without contextMode) to natively resume a completed read-only delegation for targeted follow-up re-reviews or questions, or omit it for a fresh independent review. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
   ].join(' ')
   if (!compactRoster) return base
   const roleBadges: string[] = []
@@ -264,11 +264,198 @@ export type RoleCapability = z.infer<typeof roleCapabilitySchema>
 export const rolePersistenceSchema = z.enum(['persistent', 'ephemeral_cold'])
 export type RolePersistence = z.infer<typeof rolePersistenceSchema>
 
+export const roleThreadModeSchema = z.enum(['role_session', 'fresh_thread', 'resume_delegation'])
+export type RoleThreadMode = z.infer<typeof roleThreadModeSchema>
+
 export const contextModeSchema = z.enum(['clean_brief', 'incremental_handoff'])
 export type ContextMode = z.infer<typeof contextModeSchema>
 
 export function defaultDelegationContextMode(capability: RoleCapability): ContextMode {
   return capability === 'read_only' ? 'clean_brief' : 'incremental_handoff'
+}
+
+export interface RoleExecutionPolicyInput {
+  readonly roleId: string
+  readonly capability: RoleCapability
+  readonly turnWriteAccess: TurnWriteAccess
+  readonly delegated: boolean
+  readonly requestedContextMode?: ContextMode | null | undefined
+  readonly resumeDelegationId?: string | null | undefined
+  readonly inheritWorkflowScope?: boolean | undefined
+  readonly collaborationStage?: RolePersistenceContext['collaborationStage'] | null | undefined
+  readonly planReviewReply?: boolean | undefined
+  readonly isSideChat?: boolean | undefined
+  readonly isClarificationLead?: boolean | undefined
+  /** Normalize legacy pre-upgrade queued rows instead of rejecting them at launch. */
+  readonly normalizeLegacy?: boolean | undefined
+}
+
+export type RoleExecutionPolicyResult =
+  | {
+      readonly ok: true
+      readonly threadMode: RoleThreadMode
+      readonly rolePersistence: RolePersistence
+      readonly contextMode: ContextMode
+      /** Whether the native CLI thread should persist on disk (non-ephemeral) for follow-up resume. */
+      readonly persistNativeThread: boolean
+    }
+  | {
+      readonly ok: false
+      readonly code: 'invalid_arguments'
+      readonly message: string
+      readonly nextStep: string
+    }
+
+/**
+ * Single authoritative policy separating native thread continuity (`role_session` vs `fresh_thread`
+ * vs `resume_delegation`) from parent-chat handoff (`clean_brief` vs `incremental_handoff`).
+ * Enforces one uniform contract across direct `@role` messages, Lead `delegate_role`, RunExecutor,
+ * and native CLI adapters so `contextMode` can never downgrade a persistent writable role to cold start.
+ */
+export function resolveRoleExecutionPolicy(
+  input: RoleExecutionPolicyInput,
+): RoleExecutionPolicyResult {
+  const isClarificationLead =
+    input.isClarificationLead === true || (input.delegated && input.roleId === LEAD_ROLE_ID)
+  if (isClarificationLead) {
+    return {
+      ok: true,
+      threadMode: 'fresh_thread',
+      rolePersistence: 'ephemeral_cold',
+      contextMode: 'incremental_handoff',
+      persistNativeThread: false,
+    }
+  }
+
+  const basePersistence = deriveRolePersistence(
+    input.roleId,
+    input.capability,
+    input.turnWriteAccess,
+    {
+      delegated: input.delegated,
+      ...(input.collaborationStage ? { collaborationStage: input.collaborationStage } : {}),
+      ...(input.planReviewReply ? { planReviewReply: true } : {}),
+    },
+  )
+
+  if (basePersistence === 'persistent') {
+    if (input.resumeDelegationId && !input.normalizeLegacy) {
+      return {
+        ok: false,
+        code: 'invalid_arguments',
+        message:
+          'resumeDelegationId is only supported for read-only delegations; writable roles continue their persistent session thread automatically.',
+        nextStep: 'Omit resumeDelegationId to continue this role’s persistent session context.',
+      }
+    }
+    if (input.requestedContextMode === 'clean_brief' && !input.normalizeLegacy) {
+      return {
+        ok: false,
+        code: 'invalid_arguments',
+        message:
+          'clean_brief is only available for read-only roles; writable roles always continue their persistent session thread with incremental handoff.',
+        nextStep: 'Omit contextMode so this role continues its persistent session context.',
+      }
+    }
+    return {
+      ok: true,
+      threadMode: 'role_session',
+      rolePersistence: 'persistent',
+      contextMode: 'incremental_handoff',
+      persistNativeThread: true,
+    }
+  }
+
+  // Read-only ephemeral non-Lead role (direct @role or delegated read-only specialist).
+  if (input.resumeDelegationId) {
+    if (!input.delegated && !input.normalizeLegacy) {
+      return {
+        ok: false,
+        code: 'invalid_arguments',
+        message: 'resumeDelegationId is only supported for delegated read-only roles.',
+        nextStep: 'Omit resumeDelegationId.',
+      }
+    }
+    if (
+      !input.inheritWorkflowScope &&
+      input.requestedContextMode === 'incremental_handoff' &&
+      !input.normalizeLegacy
+    ) {
+      return {
+        ok: false,
+        code: 'invalid_arguments',
+        message:
+          'Cannot combine resumeDelegationId with incremental_handoff; a resumed read-only review already retains its prior review thread.',
+        nextStep: 'Omit contextMode when resuming a prior read-only review delegation.',
+      }
+    }
+    return {
+      ok: true,
+      threadMode: 'resume_delegation',
+      rolePersistence: 'ephemeral_cold',
+      contextMode: input.inheritWorkflowScope ? 'incremental_handoff' : 'clean_brief',
+      persistNativeThread: true,
+    }
+  }
+
+  const contextMode: ContextMode = input.inheritWorkflowScope
+    ? 'incremental_handoff'
+    : (input.requestedContextMode ?? (input.delegated ? 'clean_brief' : 'incremental_handoff'))
+  return {
+    ok: true,
+    threadMode: 'fresh_thread',
+    rolePersistence: 'ephemeral_cold',
+    contextMode,
+    persistNativeThread: input.delegated && !input.isSideChat,
+  }
+}
+
+export type DelegationStageRejectionReason =
+  | 'write_conflict'
+  | 'duplicate_resume'
+  | 'capacity'
+  | 'metadata_budget'
+
+/**
+ * Unified structured rejection payload shared by Claude, Codex, and Antigravity MCP staging
+ * so all three CLIs emit identical codes and actionable guidance for local staging conflicts.
+ */
+export function formatStagedDelegationRejection(
+  reason: DelegationStageRejectionReason,
+): Extract<DelegateRoleResult, { ok: false }> {
+  if (reason === 'duplicate_resume') {
+    return {
+      ok: false,
+      code: 'delegation_resume_busy',
+      message: 'Another active or queued delegation is already resuming this review thread.',
+      nextStep:
+        'Wait for that resumed delegation to finish, or omit resumeDelegationId to start a separate fresh review in parallel.',
+    }
+  }
+  if (reason === 'metadata_budget') {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'Staged delegate_role metadata budget exceeded for this Lead turn.',
+      nextStep: 'Shorten delegation briefs or split delegations across Lead turns.',
+    }
+  }
+  if (reason === 'write_conflict') {
+    return {
+      ok: false,
+      code: 'delegation_already_queued',
+      message:
+        'Cannot mix write and read-only delegations or queue more than one write delegation in the same Lead turn.',
+      nextStep: 'End this Lead turn so Pact can execute the already-requested delegation.',
+    }
+  }
+  return {
+    ok: false,
+    code: 'delegation_already_queued',
+    message: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} parallel read-only delegations may be queued per Lead turn.`,
+    nextStep:
+      'End this Lead turn so Pact can execute the queued read-only specialists in parallel.',
+  }
 }
 
 export const turnWriteAccessSchema = z.enum(['read_only', 'write'])
@@ -970,6 +1157,7 @@ export const roleDelegationSummarySchema = z
     capability: roleCapabilitySchema,
     turnWriteAccess: turnWriteAccessSchema,
     contextMode: contextModeSchema.optional(),
+    resumeFromDelegationId: z.string().uuid().nullable().optional(),
     status: roleDelegationStatusSchema,
     outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
     approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
@@ -1360,6 +1548,7 @@ export function buildBoundedDelegationSummary(
     | 'repoModifiedPaths'
     | 'repoModifiedCount'
     | 'contextMode'
+    | 'resumeFromDelegationId'
     | 'fanoutBatchId'
     | 'clarification'
     | 'hasBrief'
@@ -1367,6 +1556,7 @@ export function buildBoundedDelegationSummary(
     readonly fanoutBatchId?: string | null | undefined
     readonly hasBrief?: boolean | null | undefined
     readonly contextMode?: ContextMode | null | undefined
+    readonly resumeFromDelegationId?: string | null | undefined
     readonly outcomeKind?: DelegationOutcomeKind | 'verified' | null | undefined
     readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
     readonly specialistRunId?: string | null | undefined
@@ -1457,6 +1647,9 @@ export function buildBoundedDelegationSummary(
     capability: input.capability,
     turnWriteAccess: input.turnWriteAccess,
     ...(input.contextMode ? { contextMode: input.contextMode } : {}),
+    ...(input.resumeFromDelegationId
+      ? { resumeFromDelegationId: input.resumeFromDelegationId }
+      : {}),
     status: input.status,
     ...(normalizedOutcomeKind ? { outcomeKind: normalizedOutcomeKind } : {}),
     ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
@@ -1667,6 +1860,7 @@ export const delegateRoleInputShape = {
     .max(MAX_DELEGATION_SUGGESTED_PATHS)
     .optional(),
   contextMode: contextModeSchema.optional(),
+  resumeDelegationId: z.string().uuid().optional(),
 } as const
 
 export const delegateRoleInputSchema = z.strictObject(delegateRoleInputShape)
@@ -1679,6 +1873,7 @@ export const delegateRoleErrorCodeSchema = z.enum([
   'role_retired',
   'write_role_forbidden_in_plan',
   'delegation_already_queued',
+  'delegation_resume_busy',
   'turn_already_settled',
   'turn_superseded',
   'role_cli_unavailable',

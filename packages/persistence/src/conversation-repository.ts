@@ -2072,33 +2072,30 @@ export class ConversationRepository {
     return nativeControlQueries.confirmedNativeInitialization(this.host, sessionId, agentId, roleId)
   }
 
-  validateRoleDelegation(
-    input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>,
-  ): roleDelegationQueries.ValidateRoleDelegationResult {
+  validateRoleDelegation(input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>) {
     return roleDelegationQueries.validateRoleDelegation(this.host, input)
   }
-
+  resolveDelegationResumeForRun(
+    run: Parameters<typeof roleDelegationQueries.resolveDelegationResumeForRun>[1],
+  ) {
+    return roleDelegationQueries.resolveDelegationResumeForRun(this.host, run)
+  }
   enqueueRoleDelegation(input: EnqueueRoleDelegationInput): DelegateRoleResult {
     return roleDelegationQueries.enqueueRoleDelegation(this.host, input)
   }
-
-  enqueueWakeRoleDelegation(
-    input: Omit<EnqueueRoleDelegationInput, 'allowCompletedWake'>,
-  ): DelegateRoleResult {
+  hasEnqueuedRoleDelegation(parentRunId: string, nativeCallId: string): boolean {
+    return roleDelegationQueries.hasEnqueuedRoleDelegation(this.host, parentRunId, nativeCallId)
+  }
+  enqueueWakeRoleDelegation(input: Omit<EnqueueRoleDelegationInput, 'allowCompletedWake'>) {
     return roleDelegationQueries.enqueueWakeRoleDelegation(this.host, input)
   }
-
-  cancelUnstartedDelegationsForParentRun(
-    parentRunId: string,
-    declineReason: string,
-  ): ConversationPatch | undefined {
+  cancelUnstartedDelegationsForParentRun(parentRunId: string, declineReason: string) {
     return roleDelegationQueries.cancelUnstartedDelegationsForParentRun(
       this.host,
       parentRunId,
       declineReason,
     )
   }
-
   listDelegationsForParentRun(parentRunId: string): RoleDelegationSummary[] {
     return roleDelegationResumeQueries.listDelegationsForParentRun(this.host, parentRunId)
   }

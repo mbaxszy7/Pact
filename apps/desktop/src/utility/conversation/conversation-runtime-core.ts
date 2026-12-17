@@ -157,11 +157,15 @@ import {
   CAPACITY_NOTICE,
   computeAdapterEvictionPriority,
   countOtherAdapterReservations,
+  disposeIsolatedCachedAdapter,
   evictSubtreeIdleAdapters,
+  markIsolatedAdapterPendingEviction,
   MAX_ADAPTER_SLOTS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   PREPARATION_TIMEOUT_MS,
+  runAdapterSlotSuffix,
   selectIdleAdapterForEviction,
+  type AdapterSlotRunRef,
   type AdmissionClass,
 } from './conversation-types'
 import { CrossAgentContextBroker, type CollectedHandoff } from './cross-agent-context-broker'
@@ -388,12 +392,9 @@ export class ConversationRuntimeCore {
       this.notifyListeners(this.sessionCatalogPushListeners, this.gate.decorateCatalogPush(event))
   }
 
-  adapterSlotKeyForRun(
-    run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'fanoutBatchId'>,
-  ): string {
-    return run.fanoutBatchId
-      ? `${run.sessionId}:${run.agentId}:fanout:${run.id}`
-      : `${run.sessionId}:${run.agentId}`
+  adapterSlotKeyForRun(run: AdapterSlotRunRef): string {
+    const suffix = runAdapterSlotSuffix(run)
+    return suffix ? `${run.sessionId}:${run.agentId}:${suffix}` : `${run.sessionId}:${run.agentId}`
   }
 
   adapterOwnsExecutor(adapter: AgentAdapter, expectedExecutorId: string): boolean {
@@ -760,6 +761,10 @@ export class ConversationRuntimeCore {
       if (token !== ignoreToken) mark(reserved.key, reserved.admissionClass)
     }
     for (const [key, candidate] of this.adapters.entries()) {
+      if (candidate.disposalState) {
+        mark(key, candidate.disposalState.admissionClass)
+        continue
+      }
       if (
         this.isCachedAdapterIdleEligible(candidate, key, ignoreToken ? [ignoreToken] : undefined)
       ) {
@@ -770,11 +775,12 @@ export class ConversationRuntimeCore {
       const hasForegroundOwner =
         [...this.skillDiscoveries.values()].some((owner) => owner.adapter === a) ||
         [...this.preparingSends.values()].some((preparing) => preparing.adapter === a) ||
-        [...this.preparingContinuations.values()].some(
-          (preparing) =>
-            preparing.sessionId === candidate.sessionId &&
-            preparing.protectedAgentId === candidate.agentId,
-        ) ||
+        (key === `${candidate.sessionId}:${candidate.agentId}` &&
+          [...this.preparingContinuations.values()].some(
+            (preparing) =>
+              preparing.sessionId === candidate.sessionId &&
+              preparing.protectedAgentId === candidate.agentId,
+          )) ||
         [...this.nativeForks.values()].some((owner) => Boolean(owner.activeAdapters?.has(a))) ||
         [...this.nativeChecks.values()].some((owner) => owner.adapter === a && !owner.silent) ||
         [...this.activeExecutions.values()].some(
@@ -866,6 +872,7 @@ export class ConversationRuntimeCore {
     adapterKey?: string,
     ignoreTokens?: readonly (symbol | undefined)[],
   ): boolean {
+    if (candidate.disposalState) return false
     if (
       adapterKey &&
       [...this.adapterSlotReservations.entries()].some(
@@ -880,11 +887,12 @@ export class ConversationRuntimeCore {
       [...this.skillDiscoveries.values()].every((owner) => owner.adapter !== a) &&
       [...this.activeExecutions.values()].every((execution) => execution.adapter !== a) &&
       [...this.preparingSends.values()].every((preparing) => preparing.adapter !== a) &&
-      [...this.preparingContinuations.values()].every(
-        (preparing) =>
-          preparing.sessionId !== candidate.sessionId ||
-          preparing.protectedAgentId !== candidate.agentId,
-      ) &&
+      ((adapterKey !== undefined && adapterKey !== `${candidate.sessionId}:${candidate.agentId}`) ||
+        [...this.preparingContinuations.values()].every(
+          (preparing) =>
+            preparing.sessionId !== candidate.sessionId ||
+            preparing.protectedAgentId !== candidate.agentId,
+        )) &&
       [...this.nativeForks.values()].every((owner) => !owner.activeAdapters?.has(a))
     )
   }
@@ -943,35 +951,43 @@ export class ConversationRuntimeCore {
     )
   }
 
-  /**
-   * Disposes strictly the exact idle ephemeral fan-out adapter for `run` without evicting
-   * Lead's warm session adapter, cancelling session title syncs, or retiring session-scoped
-   * AGY Full Access leases.
-   */
-  async evictIdleFanoutAdapterForRun(
-    run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'fanoutBatchId'>,
-  ): Promise<void> {
-    if (!run.fanoutBatchId) return
-    const targetKey = `${run.sessionId}:${run.agentId}:fanout:${run.id}`
+  private async withAdapterSlotGate<T>(work: () => Promise<T>): Promise<T> {
     const previous = this.adapterSlotTail
     const gate = Promise.withResolvers<void>()
     this.adapterSlotTail = gate.promise
     await previous
-    let evicted = false
     try {
-      const candidate = this.adapters.get(targetKey)
-      if (!candidate || !this.isCachedAdapterIdleEligible(candidate, targetKey)) return
-      await Promise.all([
-        candidate.adapter.dispose(),
-        candidate.disposeExtra ? candidate.disposeExtra() : Promise.resolve(),
-      ])
-      if (this.adapters.get(targetKey) === candidate) {
-        this.adapters.delete(targetKey)
-        evicted = true
-      }
+      return await work()
     } finally {
       gate.resolve()
     }
+  }
+
+  /** Disposes strictly the exact idle ephemeral fan-out/delegation adapter for `run`. */
+  async evictIdleFanoutAdapterForRun(run: AdapterSlotRunRef, allowRetry = false): Promise<void> {
+    if (!runAdapterSlotSuffix(run)) return
+    const nativeSessionId = this.conversations.findRun(run.id)?.nativeSessionId
+    const isIdleEligible = (c: CachedAdapter, k: string) => this.isCachedAdapterIdleEligible(c, k)
+    if (
+      !allowRetry &&
+      !markIsolatedAdapterPendingEviction({
+        adapters: this.adapters,
+        run,
+        nativeSessionId,
+        isIdleEligible,
+      })
+    )
+      return
+    const evicted = await this.withAdapterSlotGate(() =>
+      disposeIsolatedCachedAdapter({
+        adapters: this.adapters,
+        run,
+        allowRetry,
+        nativeSessionId,
+        onLateReleaseReady: () =>
+          !this.disposed && void this.evictIdleFanoutAdapterForRun(run, true),
+      }),
+    )
     if (evicted && !this.disposed) {
       this.recovery.scheduleDrainPendingSilentChecks()
       this.collaboration.schedulePendingRoutedContinuations()
@@ -980,11 +996,7 @@ export class ConversationRuntimeCore {
 
   async evictIdleAdaptersForSessions(sessionIds: ReadonlySet<string>): Promise<void> {
     if (sessionIds.size === 0) return
-    const previous = this.adapterSlotTail
-    const gate = Promise.withResolvers<void>()
-    this.adapterSlotTail = gate.promise
-    await previous
-    try {
+    await this.withAdapterSlotGate(async () => {
       const entries = [...this.adapters.entries()].filter(
         ([key, candidate]) =>
           sessionIds.has(candidate.sessionId) && this.isCachedAdapterIdleEligible(candidate, key),
@@ -993,25 +1005,14 @@ export class ConversationRuntimeCore {
         // oxlint-disable-next-line eslint/no-await-in-loop -- Dispose each idle adapter cleanly under the adapter slot gate.
         await this.disposeIdleCachedAdapter(key, candidate, true).catch(() => undefined)
       }
-    } finally {
-      gate.resolve()
-    }
+    })
   }
 
-  /**
-   * Evicts and disposes idle cached adapters (Claude, Codex, Agy) rooted at or inside `cwd`.
-   * Only retires pooled Agy ACP connections (`'standard'` and `'full'`) when the target subtree
-   * has zero non-idle adapters and zero active/preparing/checking runtime work; reports explicit
-   * `{ evictedAdapters, drained }` so callers never remove a directory while handles remain open.
-   */
+  /** Evicts idle cached adapters rooted at or inside `cwd`; retires pooled AGY connections only when drained. */
   async evictIdleAdaptersForCwd(
     cwd: string,
   ): Promise<{ readonly evictedAdapters: number; readonly drained: boolean }> {
-    const previous = this.adapterSlotTail
-    const gate = Promise.withResolvers<void>()
-    this.adapterSlotTail = gate.promise
-    await previous
-    try {
+    return this.withAdapterSlotGate(async () => {
       const targetCanonical = await realpath(cwd).catch(() => resolvePath(cwd))
       const { evictedAdapters, hasBusyOrFailed } = await evictSubtreeIdleAdapters({
         adapters: this.adapters,
@@ -1026,9 +1027,7 @@ export class ConversationRuntimeCore {
       if (pools.size === 0) return { evictedAdapters, drained: true }
       const results = await Promise.all([...pools].map((pool) => pool.retireCwd(targetCanonical)))
       return { evictedAdapters, drained: results.every((result) => result.drained) }
-    } finally {
-      gate.resolve()
-    }
+    })
   }
 
   async adapterFor(

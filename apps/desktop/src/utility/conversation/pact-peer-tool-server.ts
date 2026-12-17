@@ -43,6 +43,8 @@ import {
   collaborationPlanRetentionAllowed,
   buildDelegateRoleToolDescription,
   delegateRoleInputSchema,
+  formatStagedDelegationRejection,
+  type DelegationStageRejectionReason,
   type CollaborationInputObservation,
   type CollaborationSourceReadResult,
   type CollaborationReviewObservation,
@@ -123,14 +125,21 @@ interface PactTurnState {
   readonly compactRoster?: string | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot: boolean
-  committedDelegationCount: number
-  hasWriteDelegation: boolean
   stagedDelegationBytes: number
+  delegationCommits: Map<
+    string,
+    {
+      readonly capability: RoleCapability
+      readonly resumeNativeSessionId?: string | undefined
+      state: 'committing' | 'committed'
+    }
+  >
   stagedDelegations: Array<{
     readonly token: string
     readonly args: DelegateRoleInput
     readonly capability: RoleCapability
     readonly bytes: number
+    readonly resumeNativeSessionId?: string | undefined
   }>
   nativeRoot?:
     | {
@@ -235,7 +244,11 @@ export class PactPeerToolServer {
    * Consumes a previously HTTP-validated `delegate_role` reservation ONLY when its native root
    * `mcpToolCall` reaches `item/completed` without error (V5-F6).
    */
-  commitStagedDelegation(turnReceipt: string, stageToken?: string): DelegateRoleInput | undefined {
+  commitStagedDelegation(
+    turnReceipt: string,
+    stageToken?: string,
+    commitKey?: string,
+  ): DelegateRoleInput | undefined {
     const turn = this.turn
     if (!turn || turn.receipt !== turnReceipt) return undefined
     const index =
@@ -248,11 +261,32 @@ export class PactPeerToolServer {
     const [staged] = turn.stagedDelegations.splice(index, 1)
     if (!staged) return undefined
     turn.stagedDelegationBytes = Math.max(0, turn.stagedDelegationBytes - staged.bytes)
-    turn.committedDelegationCount += 1
-    if (staged.capability === 'write') {
-      turn.hasWriteDelegation = true
-    }
+    turn.delegationCommits.set(commitKey ?? staged.token, {
+      capability: staged.capability,
+      ...(staged.resumeNativeSessionId
+        ? { resumeNativeSessionId: staged.resumeNativeSessionId }
+        : {}),
+      state: 'committing',
+    })
     return staged.args
+  }
+
+  settleDelegationCommit(
+    turnReceipt: string,
+    commitKey: string,
+    outcome: 'committed' | 'rollback',
+  ): void {
+    const turn = this.turn
+    if (!turn || turn.receipt !== turnReceipt) return
+    const entry = turn.delegationCommits.get(commitKey)
+    if (!entry) return
+    if (outcome === 'committed') {
+      entry.state = 'committed'
+      return
+    }
+    if (entry.state === 'committing') {
+      turn.delegationCommits.delete(commitKey)
+    }
   }
 
   /**
@@ -478,9 +512,8 @@ export class PactPeerToolServer {
       compactRoster: isMainLeadRoot ? turnOptions?.compactRoster : undefined,
       sessionControl: scopedSessionControl,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
-      committedDelegationCount: 0,
-      hasWriteDelegation: false,
       stagedDelegationBytes: 0,
+      delegationCommits: new Map(),
       stagedDelegations: [],
     }
     return this.turn.receipt
@@ -1977,24 +2010,22 @@ export class PactPeerToolServer {
           }
         }
         if (name === 'delegate_role') {
+          const delegationRpcResult = (payload: Record<string, unknown>, isError: boolean) => ({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(payload) }],
+              isError,
+              structuredContent: {
+                pactDelegation: { ...payload, receipt: this.capabilityReceipt },
+              },
+            },
+          })
           const makeDelegationError = (
-            code: 'unauthorized_caller' | 'invalid_arguments',
+            code: 'unauthorized_caller' | 'invalid_arguments' | 'delegation_resume_busy',
             message: string,
             nextStep: string,
-          ) => {
-            const payload = { ok: false as const, code, message, nextStep }
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-                structuredContent: {
-                  pactDelegation: { ...payload, receipt: this.capabilityReceipt },
-                },
-              },
-            }
-          }
+          ) => delegationRpcResult({ ok: false as const, code, message, nextStep }, true)
           if (
             !isMainLeadEndpoint ||
             !turn ||
@@ -2034,62 +2065,45 @@ export class PactPeerToolServer {
               'Provide a valid active roleSlug, concise goal, and verifiable doneCriteria.',
             )
           }
-          const precheck = turn.validateDelegation({
-            roleSlug: parsed.data.roleSlug,
-            goal: parsed.data.goal,
-            doneCriteria: parsed.data.doneCriteria,
-            ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
-            ...(parsed.data.contextRefs !== undefined
-              ? { contextRefs: parsed.data.contextRefs }
-              : {}),
-            ...(parsed.data.suggestedPaths !== undefined
-              ? { suggestedPaths: parsed.data.suggestedPaths }
-              : {}),
-            ...(parsed.data.contextMode !== undefined
-              ? { contextMode: parsed.data.contextMode }
-              : {}),
-          })
-          if (!precheck.ok) {
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(precheck) }],
-                isError: true,
-                structuredContent: {
-                  pactDelegation: { ...precheck, receipt: this.capabilityReceipt },
-                },
-              },
-            }
-          }
+          const precheck = turn.validateDelegation(parsed.data)
+          if (!precheck.ok) return delegationRpcResult(precheck, true)
+          const rejectStage = (reason: DelegationStageRejectionReason) =>
+            delegationRpcResult(formatStagedDelegationRejection(reason), true)
           const requestedCapability: RoleCapability = precheck.capability ?? 'read_only'
-          const totalPlanned = turn.committedDelegationCount + turn.stagedDelegations.length
+          const totalPlanned = turn.delegationCommits.size + turn.stagedDelegations.length
           const anyWritePlanned =
-            turn.hasWriteDelegation ||
-            turn.stagedDelegations.some((entry) => entry.capability === 'write')
+            turn.stagedDelegations.some((entry) => entry.capability === 'write') ||
+            [...turn.delegationCommits.values()].some((entry) => entry.capability === 'write')
           if (totalPlanned > 0 && (anyWritePlanned || requestedCapability === 'write')) {
-            return makeDelegationError(
-              'invalid_arguments',
-              'Cannot mix write and read-only delegations or queue more than one write delegation in the same Lead turn.',
-              'End this Lead turn so Pact can execute the already-requested delegation.',
-            )
+            return rejectStage('write_conflict')
+          }
+          if (
+            precheck.resumeNativeSessionId &&
+            (turn.stagedDelegations.some(
+              (entry) => entry.resumeNativeSessionId === precheck.resumeNativeSessionId,
+            ) ||
+              [...turn.delegationCommits.values()].some(
+                (entry) => entry.resumeNativeSessionId === precheck.resumeNativeSessionId,
+              ))
+          ) {
+            return rejectStage('duplicate_resume')
           }
           if (totalPlanned >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
-            return makeDelegationError(
-              'invalid_arguments',
-              `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} parallel read-only delegations may be queued per Lead turn.`,
-              'End this Lead turn so Pact can execute the queued read-only specialists in parallel.',
-            )
+            return rejectStage('capacity')
           }
           const serialized = JSON.stringify(parsed.data)
+          const resumeBytes = precheck.resumeNativeSessionId
+            ? Math.max(
+                Buffer.byteLength(precheck.resumeNativeSessionId, 'utf8'),
+                precheck.resumeNativeSessionId.length * 2,
+              )
+            : 0
           const stagedBytes =
-            Math.max(Buffer.byteLength(serialized, 'utf8'), serialized.length * 2) + 128
+            Math.max(Buffer.byteLength(serialized, 'utf8'), serialized.length * 2) +
+            resumeBytes +
+            128
           if (turn.stagedDelegationBytes + stagedBytes > 256 * 1024) {
-            return makeDelegationError(
-              'invalid_arguments',
-              'Staged delegate_role metadata budget exceeded for this Lead turn.',
-              'Shorten delegation briefs or split delegations across Lead turns.',
-            )
+            return rejectStage('metadata_budget')
           }
           // R6-F2 / V5-F6: Reserve with a unique per-call stageToken and commit ONLY when Codex
           // confirms item/completed (non-error) for this root mcpToolCall; explicit failure frees it.
@@ -2099,27 +2113,22 @@ export class PactPeerToolServer {
             args: parsed.data,
             capability: requestedCapability,
             bytes: stagedBytes,
+            ...(precheck.resumeNativeSessionId
+              ? { resumeNativeSessionId: precheck.resumeNativeSessionId }
+              : {}),
           })
           turn.stagedDelegationBytes += stagedBytes
-          const stagedReceipt = {
-            ok: true as const,
-            status: 'staged_pending_completion' as const,
-            targetRoleSlug: parsed.data.roleSlug,
-            staged: true,
-            stageToken,
-            ...(precheck.droppedPaths?.length ? { droppedPaths: precheck.droppedPaths } : {}),
-          }
-          return {
-            jsonrpc: '2.0',
-            id: request.id,
-            result: {
-              content: [{ type: 'text', text: JSON.stringify(stagedReceipt) }],
-              isError: false,
-              structuredContent: {
-                pactDelegation: { ...stagedReceipt, receipt: this.capabilityReceipt },
-              },
+          return delegationRpcResult(
+            {
+              ok: true as const,
+              status: 'staged_pending_completion' as const,
+              targetRoleSlug: parsed.data.roleSlug,
+              staged: true,
+              stageToken,
+              ...(precheck.droppedPaths?.length ? { droppedPaths: precheck.droppedPaths } : {}),
             },
-          }
+            false,
+          )
         }
         if (
           name === 'list_sessions' ||

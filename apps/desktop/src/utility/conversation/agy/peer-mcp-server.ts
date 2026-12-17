@@ -30,6 +30,7 @@ import {
   sendSessionMessageToolInputSchema,
   buildBoundedNativePlanId,
   buildDelegateRoleToolDescription,
+  formatStagedDelegationRejection,
   codexCollaborationSourceWireReadSchema,
   collaborationInputOutcomeAllowed,
   collaborationInputResultSchema,
@@ -343,6 +344,10 @@ export class AgyRunMcpServer {
     this.correlator.revokeIfKnownMcpCall(toolCallId, rawProgressToken)
   }
 
+  settleDelegationCommit(nativeCallId: string, outcome: 'committed' | 'rollback'): void {
+    this.correlator.settleDelegationCommit(nativeCallId, outcome)
+  }
+
   observeAcpToolCall(entry: {
     toolCallId: string
     rawToolName: string
@@ -477,7 +482,7 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('delegate_role')) {
       contracts.push(
-        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, contextMode?: "clean_brief"|"incremental_handoff", contextRefs?: string[], suggestedPaths?: string[] })`,
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, contextMode?: "clean_brief"|"incremental_handoff", resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
     if (this.allowedToolNames.has('list_sessions')) {
@@ -1460,9 +1465,6 @@ export class AgyRunMcpServer {
       ) {
         return rejectClaimedTool('delegate_role is restricted to the active Lead root turn.')
       }
-      if (this.correlator.isDelegationSlotTaken) {
-        return rejectClaimedTool('Delegation slot capacity for this Lead turn is full.')
-      }
       const parsed = delegateRoleInputSchema.safeParse(rawArgs)
       if (!parsed.success) {
         return rejectClaimedTool(
@@ -1479,6 +1481,9 @@ export class AgyRunMcpServer {
           ? { suggestedPaths: parsed.data.suggestedPaths }
           : {}),
         ...(parsed.data.contextMode !== undefined ? { contextMode: parsed.data.contextMode } : {}),
+        ...(parsed.data.resumeDelegationId !== undefined
+          ? { resumeDelegationId: parsed.data.resumeDelegationId }
+          : {}),
       })
       if (!precheck.ok) {
         this.correlator.consumeRejectedClaim(auth.progressToken)
@@ -1498,10 +1503,22 @@ export class AgyRunMcpServer {
           type: 'delegate_role',
           args: parsed.data,
           ...(precheck.capability ? { capability: precheck.capability } : {}),
+          ...(precheck.resumeNativeSessionId
+            ? { resumeNativeSessionId: precheck.resumeNativeSessionId }
+            : {}),
         },
         isCurrent,
       )
       if (!staged.ok) {
+        if (staged.delegationStageReason) {
+          this.correlator.consumeRejectedClaim(auth.progressToken)
+          const payload = formatStagedDelegationRejection(staged.delegationStageReason)
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            isError: true,
+            structuredContent: { pactDelegation: payload },
+          }
+        }
         return rejectClaimedTool(staged.error)
       }
       const receipt = {

@@ -183,6 +183,8 @@ export function toRun(
     workflowTaskId?: string | null
     collaborationPlanVersion?: number | null
     steerSummaryJson?: string | null
+    resumeFromDelegationId?: string | null
+    resumeFromRunId?: string | null
   },
   preloadedWorkLogSummaries?: ReadonlyMap<string, WorkLogSegmentSummary>,
 ): AgentRun {
@@ -236,6 +238,8 @@ export function toRun(
     ...(row.turnWriteAccess ? { turnWriteAccess: row.turnWriteAccess } : {}),
     ...(row.contextMode ? { contextMode: row.contextMode } : {}),
     ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+    ...(row.resumeFromDelegationId ? { resumeFromDelegationId: row.resumeFromDelegationId } : {}),
+    ...(row.resumeFromRunId ? { resumeFromRunId: row.resumeFromRunId } : {}),
     ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
     status: row.status,
     attemptCount: row.attemptCount,

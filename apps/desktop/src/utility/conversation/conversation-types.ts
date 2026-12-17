@@ -52,6 +52,9 @@ import type { FrozenSourceReader } from './frozen-source-reader'
 import type { NativeMemoryReservation } from './native-working-memory'
 import type { RunOutputArchiver } from './run-output-archiver'
 
+import { recordDiagnostic } from '../../diagnostics/utility-log'
+import { classifyAgentError } from './agent-execution-error'
+
 export const DELIVERY_RECONCILIATION_TIMEOUT_MS = 10_000
 export { MAX_AGENT_OPERATIONS, MAX_BACKGROUND_READ_ONLY_OPERATIONS }
 export const BACKGROUND_INPUT_REASON = 'Check the background work before sending another message.'
@@ -66,13 +69,65 @@ export interface AdapterSlotReservation {
   readonly release: () => void
 }
 
+export function isDelegatedReadOnlySpecialistRun(
+  run: Pick<
+    AgentRun,
+    'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
+  >,
+): boolean {
+  return (
+    Boolean(run.delegationId) &&
+    (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+    run.roleCapability === 'read_only' &&
+    run.turnWriteAccess === 'read_only' &&
+    run.rolePersistence === 'ephemeral_cold'
+  )
+}
+
+export type AdapterSlotRunRef = Pick<
+  AgentRun,
+  | 'id'
+  | 'sessionId'
+  | 'agentId'
+  | 'fanoutBatchId'
+  | 'delegationId'
+  | 'roleId'
+  | 'roleCapability'
+  | 'turnWriteAccess'
+  | 'rolePersistence'
+>
+
+export function runAdapterSlotSuffix(
+  run: Omit<AdapterSlotRunRef, 'sessionId'>,
+): string | undefined {
+  if (run.fanoutBatchId) return `fanout:${run.id}`
+  if (run.agentId === 'codex' && isDelegatedReadOnlySpecialistRun(run)) {
+    return `delegation:${run.id}`
+  }
+  return undefined
+}
+
 export function runAdapterKey(
   sessionId: string,
   agentId: RuntimeAgentId,
   fanoutBatchId: string | null | undefined,
   runId: string,
+  delegationScope?: Pick<
+    AgentRun,
+    'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
+  >,
 ): string {
-  return fanoutBatchId ? `${sessionId}:${agentId}:fanout:${runId}` : `${sessionId}:${agentId}`
+  const suffix = runAdapterSlotSuffix({
+    id: runId,
+    agentId,
+    ...(fanoutBatchId ? { fanoutBatchId } : {}),
+    delegationId: delegationScope?.delegationId,
+    roleId: delegationScope?.roleId ?? LEAD_ROLE_ID,
+    roleCapability: delegationScope?.roleCapability,
+    turnWriteAccess: delegationScope?.turnWriteAccess ?? 'write',
+    rolePersistence: delegationScope?.rolePersistence ?? 'persistent',
+  })
+  return suffix ? `${sessionId}:${agentId}:${suffix}` : `${sessionId}:${agentId}`
 }
 
 export function countOtherAdapterReservations(
@@ -213,6 +268,115 @@ export interface ActiveTitleEnrichment {
   promise: Promise<void>
 }
 
+export function markIsolatedAdapterPendingEviction(input: {
+  readonly adapters: Map<string, CachedAdapter>
+  readonly run: AdapterSlotRunRef
+  readonly nativeSessionId?: string | undefined
+  readonly isIdleEligible: (candidate: CachedAdapter, key: string) => boolean
+}): boolean {
+  const { adapters, run, nativeSessionId, isIdleEligible } = input
+  const suffix = runAdapterSlotSuffix(run)
+  if (!suffix) return false
+  const targetKey = `${run.sessionId}:${run.agentId}:${suffix}`
+  const candidate = adapters.get(targetKey)
+  if (!candidate || candidate.disposalState || !isIdleEligible(candidate, targetKey)) return false
+  const admissionClass: AdmissionClass =
+    run.delegationId && run.turnWriteAccess === 'read_only' ? 'background_read_only' : 'foreground'
+  candidate.disposalState = {
+    status: 'evicting',
+    admissionClass,
+    ...(nativeSessionId ? { nativeSessionId } : {}),
+  }
+  return true
+}
+
+export function hasPendingIsolatedAdapterForNativeSession(
+  adapters: ReadonlyMap<string, CachedAdapter>,
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  nativeSessionId: string | undefined,
+): boolean {
+  if (!nativeSessionId) return false
+  for (const candidate of adapters.values()) {
+    if (
+      candidate.sessionId === sessionId &&
+      candidate.agentId === agentId &&
+      candidate.disposalState?.nativeSessionId === nativeSessionId
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export async function disposeIsolatedCachedAdapter(input: {
+  readonly adapters: Map<string, CachedAdapter>
+  readonly run: AdapterSlotRunRef
+  readonly allowRetry: boolean
+  readonly nativeSessionId?: string | undefined
+  readonly onLateReleaseReady: () => void
+}): Promise<boolean> {
+  const { adapters, run, allowRetry, nativeSessionId, onLateReleaseReady } = input
+  const suffix = runAdapterSlotSuffix(run)
+  if (!suffix) return false
+  const targetKey = `${run.sessionId}:${run.agentId}:${suffix}`
+  const candidate = adapters.get(targetKey)
+  if (!candidate) return false
+  const expectedStatus = allowRetry ? 'unconfirmed' : 'evicting'
+  if (candidate.disposalState?.status !== expectedStatus) return false
+  const admissionClass = candidate.disposalState.admissionClass
+  const trackedNativeSessionId = candidate.disposalState.nativeSessionId ?? nativeSessionId
+  candidate.disposalState = {
+    status: 'evicting',
+    admissionClass,
+    ...(trackedNativeSessionId ? { nativeSessionId: trackedNativeSessionId } : {}),
+    releaseHookAttached: candidate.disposalState.releaseHookAttached,
+  }
+  try {
+    await Promise.all([
+      candidate.adapter.dispose(),
+      candidate.disposeExtra ? candidate.disposeExtra() : Promise.resolve(),
+    ])
+    if (adapters.get(targetKey) === candidate) {
+      adapters.delete(targetKey)
+      candidate.disposalState = undefined
+      return true
+    }
+    return false
+  } catch {
+    const alreadyHooked = Boolean(candidate.disposalState?.releaseHookAttached)
+    const releasePromise = !alreadyHooked ? candidate.adapter.whenPhysicallyReleased?.() : undefined
+    if (releasePromise === undefined && !alreadyHooked) {
+      // No physical process release is pending; remove dead cache entry without spinning.
+      if (adapters.get(targetKey) === candidate) {
+        adapters.delete(targetKey)
+        candidate.disposalState = undefined
+        return true
+      }
+      return false
+    }
+    candidate.disposalState = {
+      status: 'unconfirmed',
+      admissionClass,
+      ...(trackedNativeSessionId ? { nativeSessionId: trackedNativeSessionId } : {}),
+      releaseHookAttached: true,
+    }
+    if (releasePromise) {
+      void releasePromise.then(() => {
+        if (adapters.get(targetKey) === candidate && candidate.disposalState) {
+          candidate.disposalState = {
+            ...candidate.disposalState,
+            releaseHookAttached: false,
+          }
+          onLateReleaseReady()
+        }
+        return undefined
+      })
+    }
+    return false
+  }
+}
+
 export interface CachedAdapter {
   sessionId: string
   agentId: RuntimeAgentId
@@ -224,6 +388,14 @@ export interface CachedAdapter {
   connectionPool?: AgyAcpConnectionPool | undefined
   disposeExtra?: (() => Promise<void>) | undefined
   retireFullAccess?: ((options?: { cwd?: string; sessionId?: string }) => Promise<void>) | undefined
+  disposalState?:
+    | {
+        readonly status: 'evicting' | 'unconfirmed'
+        readonly admissionClass: AdmissionClass
+        readonly nativeSessionId?: string | undefined
+        readonly releaseHookAttached?: boolean | undefined
+      }
+    | undefined
   nativeTitleObserved?: {
     nativeSessionId: string
     bindingGeneration: number
@@ -941,6 +1113,80 @@ export function settleRunPreDispatchFailure(input: {
       maybeReturnInput()
     }
   }
+}
+
+export function enqueueDelegationAndSettle(params: {
+  readonly agentId: RuntimeAgentId
+  readonly sessionId: string
+  readonly runId: string
+  readonly nativeCallId: string
+  readonly args: import('@pact/contracts').DelegateRoleInput
+  readonly enqueue: NonNullable<import('@pact/agent-runtime').RunWorkflowSink['enqueueDelegation']>
+  readonly hasEnqueued?:
+    | import('@pact/agent-runtime').RunWorkflowSink['hasEnqueuedDelegation']
+    | undefined
+  readonly settle: (outcome: 'committed' | 'rollback') => void
+}): Promise<void> {
+  const { agentId, sessionId, runId, nativeCallId, args, enqueue, hasEnqueued, settle } = params
+  return Promise.resolve()
+    .then(() =>
+      enqueue({
+        nativeCallId,
+        roleSlug: args.roleSlug,
+        goal: args.goal,
+        doneCriteria: args.doneCriteria,
+        ...(args.brief !== undefined ? { brief: args.brief } : {}),
+        ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
+        ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
+        ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
+        ...(args.resumeDelegationId !== undefined
+          ? { resumeDelegationId: args.resumeDelegationId }
+          : {}),
+      }),
+    )
+    .then((result) => {
+      if (result.ok) {
+        settle('committed')
+        return undefined
+      }
+      settle('rollback')
+      recordDiagnostic({
+        operation: 'native_check',
+        phase: 'blocked',
+        level: 'warn',
+        scope: 'run',
+        sessionId,
+        runId,
+        agentId,
+        runtimeBoundary: 'workflow_reconcile',
+        code: 'CONFLICT',
+      })
+      return undefined
+    })
+    .catch((error: unknown) => {
+      let persisted: boolean | undefined
+      if (typeof hasEnqueued === 'function') {
+        try {
+          persisted = hasEnqueued(nativeCallId)
+        } catch {
+          persisted = undefined
+        }
+      }
+      if (persisted === true) settle('committed')
+      else if (persisted === false) settle('rollback')
+      const classified = classifyAgentError(error)
+      recordDiagnostic({
+        operation: 'native_check',
+        phase: 'failed',
+        level: 'error',
+        scope: 'run',
+        sessionId,
+        runId,
+        agentId,
+        runtimeBoundary: 'workflow_reconcile',
+        code: classified.kind,
+      })
+    })
 }
 
 export async function retryFailedFinalizationsBeforeSend(

@@ -3,15 +3,14 @@ import { randomUUID } from 'node:crypto'
 
 import {
   delegationPermissionMode,
-  defaultDelegationContextMode,
   type SessionRole,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
   MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
+  resolveRoleExecutionPolicy,
   USER_SKIPPED_QUEUED_REASON,
   delegationClarificationSchema,
-  deriveRolePersistence,
   type AgentRun,
   type ContextMode,
   type ConversationPatch,
@@ -53,6 +52,7 @@ import {
 } from './role-delegation-audit-queries.js'
 import {
   cancelStaleRoleDelegationTx,
+  resolveDelegationResumeTargetTx,
   clearAwaitingDelegationOnPlanTx,
   ensureRootUserBatchGrantTx,
   evaluateRequiredApprovalKindTx,
@@ -688,6 +688,7 @@ export type BeginDelegatedSpecialistRunResult =
       readonly run: AgentRun
       readonly executionRole: SessionRole
       readonly delegation: StoredRoleDelegationRecord
+      readonly resumeNativeSessionId?: string | undefined
       readonly patch?: ConversationPatch | undefined
     }
   | {
@@ -1004,19 +1005,44 @@ export function beginDelegatedSpecialistRun(
           revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId),
           parentRun.permissionMode,
         )
-    const effectiveContextMode: ContextMode = input.inheritWorkflowScope
-      ? 'incremental_handoff'
-      : (delegation.contextMode ?? defaultDelegationContextMode(activeRole.capability))
-    const rolePersistence =
-      effectiveContextMode === 'clean_brief'
-        ? 'ephemeral_cold'
-        : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
-            delegated: true,
-          })
+    const policy = resolveRoleExecutionPolicy({
+      roleId: activeRole.id,
+      capability: activeRole.capability,
+      turnWriteAccess,
+      delegated: true,
+      requestedContextMode: delegation.contextMode,
+      resumeDelegationId: delegation.resumeFromDelegationId,
+      inheritWorkflowScope: input.inheritWorkflowScope,
+      normalizeLegacy: true,
+    })
+    if (!policy.ok) {
+      throw new RunOperationConflictError(policy.message)
+    }
+    const effectiveContextMode: ContextMode = policy.contextMode
+    const rolePersistence = policy.rolePersistence
     const existingTargetContext =
       rolePersistence === 'ephemeral_cold'
         ? undefined
         : host.nativeContext(delegation.sessionId, activeRole.agentId, activeRole.id)
+    let resumeNativeSessionId: string | undefined
+    if (delegation.resumeFromDelegationId) {
+      const resolvedResume = resolveDelegationResumeTargetTx(transaction, {
+        sessionId: delegation.sessionId,
+        resumeFromDelegationId: delegation.resumeFromDelegationId,
+        targetRole: {
+          id: activeRole.id,
+          slug: activeRole.slug,
+          agentId: activeRole.agentId,
+          capability: activeRole.capability,
+        },
+        excludeDelegationId: delegation.id,
+        excludeRunId: runId,
+      })
+      if (!resolvedResume.ok) {
+        throw new RunOperationConflictError(resolvedResume.message)
+      }
+      resumeNativeSessionId = resolvedResume.nativeSessionId
+    }
     let bindingGeneration =
       rolePersistence === 'ephemeral_cold' ? 1 : (existingTargetContext?.bindingGeneration ?? 1)
     if (rolePersistence === 'persistent') {
@@ -1164,6 +1190,7 @@ export function beginDelegatedSpecialistRun(
       run: startedRun,
       executionRole: activeRole,
       delegation: updatedDelegation,
+      ...(resumeNativeSessionId !== undefined ? { resumeNativeSessionId } : {}),
     }
   })
 
@@ -1193,6 +1220,9 @@ export function beginDelegatedSpecialistRun(
     run: created.run,
     executionRole: created.executionRole,
     delegation: toDelegationRecord(created.delegation),
+    ...(created.resumeNativeSessionId !== undefined
+      ? { resumeNativeSessionId: created.resumeNativeSessionId }
+      : {}),
     patch,
   }
 }

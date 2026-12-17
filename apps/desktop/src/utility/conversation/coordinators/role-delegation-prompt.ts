@@ -128,6 +128,7 @@ export function buildSpecialistTaskPrompt(input: {
   readonly writeScope?: readonly string[] | null | undefined
   readonly turnWriteAccess: 'read_only' | 'write'
   readonly strictFrozenReadOnly?: boolean | undefined
+  readonly resumedFromDelegation?: boolean | undefined
   readonly inheritedWorkflowRefs?: readonly string[] | undefined
   readonly clarification?:
     | {
@@ -139,6 +140,11 @@ export function buildSpecialistTaskPrompt(input: {
 }): string {
   const lines: string[] = [
     `Delegated task for @${input.targetRoleSlug} (${input.targetRoleDisplayName}):`,
+    ...(input.resumedFromDelegation
+      ? [
+          'Resuming your previous delegated review thread; verify the follow-up below against your prior findings and the current files.',
+        ]
+      : []),
     `Goal: ${input.goal}`,
     `Done criteria: ${input.doneCriteria}`,
   ]
@@ -249,6 +255,7 @@ export interface LeadResumeDelegationItem {
   readonly repoModifiedPaths: readonly string[]
   readonly repoModifiedCount: number
   readonly specialistRunId?: string | null | undefined
+  readonly resumeThreadUnavailable?: boolean | undefined
   readonly clarification?:
     | {
         readonly question: string
@@ -337,6 +344,13 @@ export function buildLeadResumePromptPayload(input: {
           : input.leadIsReadOnly
             ? `Your delegated @${input.settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role. Because Lead is in Read-only mode, do not attempt direct file edits—summarize the current state or guide the user to update roles or Lead access in Session settings.`
             : `Your delegated @${input.settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role, and complete the work directly or ask the user.`
+  const allItems =
+    input.batchDelegations && input.batchDelegations.length > 1
+      ? input.batchDelegations.map((entry) => entry.delegation)
+      : [input.settledDelegation]
+  const resumeUnavailableNotice = allItems.some((item) => item.resumeThreadUnavailable)
+    ? ' A resumed read-only delegation could not reopen its prior native thread; if you still need that review, retry without resumeDelegationId on a fresh thread.'
+    : ''
   const changeNotice = resolutions.some(
     (item) =>
       item.status === 'cancelled' &&
@@ -350,7 +364,7 @@ export function buildLeadResumePromptPayload(input: {
     resolution,
     resumeInstruction:
       resolutions.length > 1 || resolution.status === 'completed'
-        ? resumeInstruction + changeNotice + ' ' + next
-        : resumeInstruction + changeNotice,
+        ? resumeInstruction + resumeUnavailableNotice + changeNotice + ' ' + next
+        : resumeInstruction + resumeUnavailableNotice + changeNotice,
   }
 }

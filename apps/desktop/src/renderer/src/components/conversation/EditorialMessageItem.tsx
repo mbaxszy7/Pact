@@ -267,14 +267,23 @@ function formatExpertRowMeta(
     run?: AgentRun | undefined
     capability?: 'read_only' | 'write' | undefined
     active: boolean
+    resumed?: boolean | undefined
   },
   t: I18nRuntime['t'],
-): string {
-  if (input.active) return t('conversation.expert.working')
+): { readonly accent?: string | undefined; readonly text: string } {
+  if (input.active) {
+    return {
+      ...(input.resumed ? { accent: t('conversation.expert.continued') } : {}),
+      text: t('conversation.expert.working'),
+    }
+  }
   const parts: string[] = []
+  let accent: string | undefined
   if (hasVisibleChanges(input.run) && input.run?.workspaceChanges) {
     const count = input.run.workspaceChanges.fileCount
     parts.push(t('conversation.expert.files_edited', { count }))
+  } else if (input.resumed) {
+    accent = t('conversation.expert.continued')
   } else if (input.capability === 'read_only' || input.run?.turnWriteAccess === 'read_only') {
     parts.push(t('conversation.expert.read_only'))
   }
@@ -286,7 +295,7 @@ function formatExpertRowMeta(
         : formatElapsedDuration(input.run.createdAt, input.run.updatedAt, t)
     if (elapsed) parts.push(elapsed)
   }
-  return parts.join(' · ')
+  return { ...(accent ? { accent } : {}), text: parts.join(' · ') }
 }
 
 export function EditorialMessageItem({
@@ -643,6 +652,9 @@ export function EditorialMessageItem({
           run: placeholderRun,
           capability: placeholderRun.roleCapability ?? matchingDelegation?.capability,
           active: runActive,
+          resumed: Boolean(
+            placeholderRun.resumeFromDelegationId ?? matchingDelegation?.resumeFromDelegationId,
+          ),
         },
         t,
       )
@@ -662,7 +674,8 @@ export function EditorialMessageItem({
             }
             agentId={placeholderRun.agentId}
             summary={summary}
-            meta={meta}
+            meta={meta.text}
+            metaAccent={meta.accent}
             active={runActive}
             selected={selectedSpecialistRunId === placeholderRun.id}
             onSelect={onSelectSpecialistRun}
@@ -1052,10 +1065,15 @@ export function EditorialMessageItem({
         capability:
           message.roleCapability ?? messageRun?.roleCapability ?? matchingDelegation?.capability,
         active: runActive,
+        resumed: Boolean(
+          messageRun?.resumeFromDelegationId ?? matchingDelegation?.resumeFromDelegationId,
+        ),
       },
       t,
     )
-    const meta = outcomeLabel ? [outcomeLabel, baseMeta].filter(Boolean).join(' · ') : baseMeta
+    const meta = outcomeLabel
+      ? [outcomeLabel, baseMeta.text].filter(Boolean).join(' · ')
+      : baseMeta.text
     const targetRunId = messageRun?.id ?? message.runId
     const stopSlug =
       message.roleSlug ??
@@ -1079,6 +1097,7 @@ export function EditorialMessageItem({
           agentId={resolvedAgentId}
           summary={summary}
           meta={meta}
+          metaAccent={baseMeta.accent}
           active={runActive}
           selected={Boolean(targetRunId && selectedSpecialistRunId === targetRunId)}
           onSelect={targetRunId ? onSelectSpecialistRun : undefined}
@@ -2064,6 +2083,7 @@ function DelegatedExpertRow({
   agentId,
   summary,
   meta,
+  metaAccent,
   active,
   selected,
   onSelect,
@@ -2076,6 +2096,7 @@ function DelegatedExpertRow({
   agentId: RuntimeAgentId | undefined
   summary: string
   meta: string
+  metaAccent?: string | undefined
   active: boolean
   selected: boolean
   onSelect?: ((runId: string) => void) | undefined
@@ -2114,7 +2135,13 @@ function DelegatedExpertRow({
               strokeWidth={2}
             />
           ) : null}
-          {meta ? <span>{meta}</span> : null}
+          {metaAccent || meta ? (
+            <span>
+              {metaAccent ? <span className="font-medium text-focus">{metaAccent}</span> : null}
+              {metaAccent && meta ? ' · ' : null}
+              {meta}
+            </span>
+          ) : null}
           {selectable ? (
             <ChevronRight
               aria-hidden="true"

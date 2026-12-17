@@ -65,6 +65,7 @@ import {
   isClaudeRoleReadOnlyDisallowedTool,
   validateReadOnlyClaudeAgentInput,
 } from '../collaboration-prompt'
+import { enqueueDelegationAndSettle } from '../conversation-types'
 import { workspaceRelativePath } from '../native-file-changes'
 import { isRequestUuid } from './permissions-and-settings'
 
@@ -132,6 +133,7 @@ export function digestDelegateRoleInput(args: DelegateRoleInput): string {
         contextRefs: args.contextRefs ?? [],
         suggestedPaths: args.suggestedPaths ?? [],
         contextMode: args.contextMode ?? null,
+        resumeDelegationId: args.resumeDelegationId ?? null,
       }),
     )
     .digest('hex')
@@ -203,6 +205,13 @@ function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   return candidate
 }
 
+export type StageDelegationResult =
+  | { readonly ok: true; readonly stageToken: string }
+  | {
+      readonly ok: false
+      readonly reason: 'duplicate_resume' | 'write_conflict' | 'capacity' | 'metadata_budget'
+    }
+
 /**
  * Deep module owning Claude native plan capture, plan retention authentication,
  * workflow review/input-result correlation, SDK PreToolUse/PostToolUse/PostToolUseFailure hooks,
@@ -251,11 +260,48 @@ export class ClaudePlanCaptureCoordinator {
     stagingToken: string
     bytes: number
     toolUseId?: string | undefined
+    resumeNativeSessionId?: string | undefined
   }> = []
+  private readonly delegationCommits = new Map<
+    string,
+    {
+      readonly capability: 'read_only' | 'write'
+      readonly resumeNativeSessionId?: string | undefined
+      state: 'committing' | 'committed'
+    }
+  >()
   private stagedDelegationBytes = 0
-  private committedDelegationCount = 0
-  private hasWriteDelegation = false
   private readonly pendingDelegationCommits: Promise<void>[] = []
+
+  private hasActiveWriteDelegation(): boolean {
+    if (this.validatedDelegations.some((entry) => entry.capability === 'write')) return true
+    for (const commit of this.delegationCommits.values()) {
+      if (commit.capability === 'write') return true
+    }
+    return false
+  }
+
+  private hasActiveResumeThread(nativeSessionId: string): boolean {
+    if (
+      this.validatedDelegations.some((entry) => entry.resumeNativeSessionId === nativeSessionId)
+    ) {
+      return true
+    }
+    for (const commit of this.delegationCommits.values()) {
+      if (commit.resumeNativeSessionId === nativeSessionId) return true
+    }
+    return false
+  }
+
+  private settleDelegationCommit(commitKey: string, outcome: 'committed' | 'rollback'): void {
+    const entry = this.delegationCommits.get(commitKey)
+    if (!entry) return
+    if (outcome === 'committed') {
+      entry.state = 'committed'
+      return
+    }
+    if (entry.state === 'committing') this.delegationCommits.delete(commitKey)
+  }
   private readonly validatedInputResults = new Map<string, CollaborationInputObservation>()
   private readonly admittedSessionControlCalls = new Map<
     string,
@@ -300,8 +346,8 @@ export class ClaudePlanCaptureCoordinator {
   }
 
   isDelegationSlotTaken(capability: 'read_only' | 'write' = 'read_only'): boolean {
-    const total = this.committedDelegationCount + this.validatedDelegations.length
-    if (this.hasWriteDelegation) return true
+    const total = this.delegationCommits.size + this.validatedDelegations.length
+    if (this.hasActiveWriteDelegation()) return true
     if (capability === 'write') return total > 0
     return total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN
   }
@@ -340,21 +386,33 @@ export class ClaudePlanCaptureCoordinator {
   }
 
   hasPendingOrCommittedForegroundDelegations(): boolean {
-    return this.validatedDelegations.length > 0 || this.committedDelegationCount > 0
+    return this.validatedDelegations.length > 0 || this.delegationCommits.size > 0
   }
 
-  recordValidatedDelegation(
+  stageValidatedDelegation(
     args: DelegateRoleInput,
     toolUseId?: string,
     capability: 'read_only' | 'write' = 'read_only',
-  ): string | false {
-    if (this.isDelegationSlotTaken(capability)) {
-      return false
+    resumeNativeSessionId?: string,
+  ): StageDelegationResult {
+    const total = this.delegationCommits.size + this.validatedDelegations.length
+    if (this.hasActiveWriteDelegation() || (capability === 'write' && total > 0)) {
+      return { ok: false, reason: 'write_conflict' }
+    }
+    if (resumeNativeSessionId && this.hasActiveResumeThread(resumeNativeSessionId)) {
+      return { ok: false, reason: 'duplicate_resume' }
+    }
+    if (capability === 'read_only' && total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
+      return { ok: false, reason: 'capacity' }
     }
     const serialized = JSON.stringify(args)
-    const entryBytes = Math.max(Buffer.byteLength(serialized, 'utf8'), serialized.length * 2) + 128
+    const resumeBytes = resumeNativeSessionId
+      ? Math.max(Buffer.byteLength(resumeNativeSessionId, 'utf8'), resumeNativeSessionId.length * 2)
+      : 0
+    const entryBytes =
+      Math.max(Buffer.byteLength(serialized, 'utf8'), serialized.length * 2) + resumeBytes + 128
     if (this.stagedDelegationBytes + entryBytes > 256 * 1024) {
-      return false
+      return { ok: false, reason: 'metadata_budget' }
     }
     const inputDigest = digestDelegateRoleInput(args)
     let resolvedToolUseId = toolUseId
@@ -387,10 +445,20 @@ export class ClaudePlanCaptureCoordinator {
       stagingToken,
       bytes: entryBytes,
       ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+      ...(resumeNativeSessionId ? { resumeNativeSessionId } : {}),
     })
     this.stagedDelegationBytes += entryBytes
-    if (capability === 'write') this.hasWriteDelegation = true
-    return stagingToken
+    return { ok: true, stageToken: stagingToken }
+  }
+
+  recordValidatedDelegation(
+    args: DelegateRoleInput,
+    toolUseId?: string,
+    capability: 'read_only' | 'write' = 'read_only',
+    resumeNativeSessionId?: string,
+  ): string | false {
+    const result = this.stageValidatedDelegation(args, toolUseId, capability, resumeNativeSessionId)
+    return result.ok ? result.stageToken : false
   }
 
   recordRejectedDelegationCall(toolUseId?: string, args?: DelegateRoleInput): void {
@@ -590,9 +658,6 @@ export class ClaudePlanCaptureCoordinator {
     const [removed] = this.validatedDelegations.splice(index, 1)
     if (removed) {
       this.stagedDelegationBytes = Math.max(0, this.stagedDelegationBytes - removed.bytes)
-    }
-    if (removed?.capability === 'write' && this.committedDelegationCount === 0) {
-      this.hasWriteDelegation = this.validatedDelegations.some((e) => e.capability === 'write')
     }
   }
 
@@ -1005,56 +1070,24 @@ export class ClaudePlanCaptureCoordinator {
     if (typeof enqueue !== 'function') return
     this.validatedDelegations.splice(index, 1)
     this.stagedDelegationBytes = Math.max(0, this.stagedDelegationBytes - staged.bytes)
-    this.committedDelegationCount += 1
-    if (staged.capability === 'write') this.hasWriteDelegation = true
-    const commitArgs = staged.args
-    const pending = Promise.resolve()
-      .then(() =>
-        enqueue({
-          nativeCallId: `claude:${toolUseId.slice(0, 200)}`,
-          roleSlug: commitArgs.roleSlug,
-          goal: commitArgs.goal,
-          doneCriteria: commitArgs.doneCriteria,
-          ...(commitArgs.brief !== undefined ? { brief: commitArgs.brief } : {}),
-          ...(commitArgs.contextRefs !== undefined ? { contextRefs: commitArgs.contextRefs } : {}),
-          ...(commitArgs.suggestedPaths !== undefined
-            ? { suggestedPaths: commitArgs.suggestedPaths }
-            : {}),
-          ...(commitArgs.contextMode !== undefined ? { contextMode: commitArgs.contextMode } : {}),
-        }),
-      )
-      .then((result) => {
-        if (!result.ok) {
-          this.committedDelegationCount = Math.max(0, this.committedDelegationCount - 1)
-          recordDiagnostic({
-            operation: 'native_check',
-            phase: 'blocked',
-            level: 'warn',
-            scope: 'run',
-            sessionId: this.host.input.sessionId,
-            runId: this.host.input.runId,
-            agentId: 'claude',
-            runtimeBoundary: 'workflow_reconcile',
-            code: 'CONFLICT',
-          })
-        }
-        return undefined
-      })
-      .catch((error: unknown) => {
-        this.committedDelegationCount = Math.max(0, this.committedDelegationCount - 1)
-        const classified = classifyAgentError(error)
-        recordDiagnostic({
-          operation: 'native_check',
-          phase: 'failed',
-          level: 'error',
-          scope: 'run',
-          sessionId: this.host.input.sessionId,
-          runId: this.host.input.runId,
-          agentId: 'claude',
-          runtimeBoundary: 'workflow_reconcile',
-          code: classified.kind,
-        })
-      })
+    const commitKey = staged.stagingToken
+    this.delegationCommits.set(commitKey, {
+      capability: staged.capability,
+      ...(staged.resumeNativeSessionId
+        ? { resumeNativeSessionId: staged.resumeNativeSessionId }
+        : {}),
+      state: 'committing',
+    })
+    const pending = enqueueDelegationAndSettle({
+      agentId: 'claude',
+      sessionId: this.host.input.sessionId,
+      runId: this.host.input.runId,
+      nativeCallId: `claude:${toolUseId.slice(0, 200)}`,
+      args: staged.args,
+      enqueue,
+      hasEnqueued: this.host.input.host?.workflow?.hasEnqueuedDelegation,
+      settle: (outcome) => this.settleDelegationCommit(commitKey, outcome),
+    })
     this.pendingDelegationCommits.push(pending)
   }
 
@@ -2407,8 +2440,7 @@ export class ClaudePlanCaptureCoordinator {
     this.planCalls.clear()
     this.validatedDelegations.length = 0
     this.stagedDelegationBytes = 0
-    this.committedDelegationCount = 0
-    this.hasWriteDelegation = false
+    this.delegationCommits.clear()
     this.pendingDelegationCommits.length = 0
     this.validatedInputResults.clear()
     this.admittedSessionControlCalls.clear()

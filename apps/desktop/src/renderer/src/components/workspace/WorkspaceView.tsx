@@ -1678,6 +1678,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           setSpecialistSelectionEpoch((n) => n + 1)
           setInspectedSpecialist(undefined)
         }}
+        onSelectSpecialistRun={handleSelectSpecialistRun}
         onOpenProjectFile={(target) => {
           rememberSpecialistFileOrigin(specialistRun, target.path)
           onOpenProjectFile(target)

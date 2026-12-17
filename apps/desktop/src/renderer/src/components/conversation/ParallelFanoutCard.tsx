@@ -362,6 +362,12 @@ function resolveEntryDetailLine(
   if (settledOutcome === 'stopped') return t('conversation.fanout.status.stopped')
   if (settledOutcome === 'cancelled') return t('conversation.fanout.cancelled')
   if (settledOutcome === 'declined') return t('conversation.fanout.status.declined')
+  if (
+    entry.run?.failureKind === 'context_resume_failed' &&
+    (entry.run.resumeFromDelegationId || entry.delegation?.resumeFromDelegationId)
+  ) {
+    return t('conversation.delegation.resume_thread_unavailable')
+  }
   const rawDeclineReason = entry.delegation?.declineReason?.trim()
   const displayDeclineReason =
     rawDeclineReason && !/^[a-z0-9_:-]+$/u.test(rawDeclineReason) ? rawDeclineReason : undefined
