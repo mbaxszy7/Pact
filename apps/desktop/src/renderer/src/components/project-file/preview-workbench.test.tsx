@@ -436,6 +436,19 @@ describe('Wave 4 renderer performance & lifecycle invariants (Shards 3 & 4)', ()
       />,
     )
     expect(container.querySelector('iframe')).toBe(initialIframe)
+
+    // Dedicated 4 MiB HTML file preview ceiling admits 2 MiB standalone bundles and degrades >4 MiB
+    const twoMbHtml = `<!doctype html><html><body>${'x'.repeat(2 * 1024 * 1024)}</body></html>`
+    rerender(
+      <ProjectHtmlViewer html={twoMbHtml} title="big.html" viewport="desktop" reloadKey={1} />,
+    )
+    expect(container.querySelector('iframe')).not.toBeNull()
+
+    const fiveMbHtml = `<!doctype html><html><body>${'x'.repeat(4 * 1024 * 1024 + 64)}</body></html>`
+    rerender(
+      <ProjectHtmlViewer html={fiveMbHtml} title="huge.html" viewport="desktop" reloadKey={2} />,
+    )
+    expect(container.querySelector('iframe')).toBeNull()
   })
 
   it('ProjectFilePanel omits hidden FileContent DOM when rendering Markdown Preview mode', () => {

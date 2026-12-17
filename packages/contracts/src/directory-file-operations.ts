@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { projectImageMimeTypeSchema } from './local-image-path.js'
 
 export const PROJECT_FILE_PREVIEW_BYTES = 1024 * 1024
+export const PROJECT_HTML_FILE_PREVIEW_BYTES = 4 * 1024 * 1024
+export const PROJECT_HTML_FILE_PREVIEW_JSON_BYTES = 5 * 1024 * 1024
 export const PROJECT_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024
 export const PROJECT_IMAGE_STREAM_BYTES = 32 * 1024 * 1024
 export const PROJECT_IMAGE_INSPECT_HEADER_BYTES = 256 * 1024
@@ -58,9 +60,16 @@ export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
     resolvedPath: z.string().min(1).max(4096).optional(),
     preview: z
       .strictObject({
-        content: z.string().max(PROJECT_FILE_PREVIEW_BYTES),
+        content: z.string().max(PROJECT_HTML_FILE_PREVIEW_BYTES),
         updatedAt: z.string().datetime(),
+        htmlDocument: z.boolean().optional(),
       })
+      .refine(
+        (value) =>
+          value.content.length <=
+          (value.htmlDocument ? PROJECT_HTML_FILE_PREVIEW_BYTES : PROJECT_FILE_PREVIEW_BYTES),
+        { message: 'Preview content exceeds the allowed size limit.', path: ['content'] },
+      )
       .optional(),
     binary: z
       .strictObject({

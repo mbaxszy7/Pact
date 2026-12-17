@@ -215,6 +215,21 @@ describe('Session-bound local file preview', () => {
         error: { message: 'This file is too large to preview.' },
       })
     }
+
+    // Standalone HTML files have a dedicated 4 MiB preview ceiling while non-HTML remains capped at 1 MiB.
+    const bigHtmlPath = join(directory, 'standalone-mockup.html')
+    const twoMbHtml = `<!doctype html><html><body>${'a'.repeat(2 * 1024 * 1024)}</body></html>`
+    await fs.writeFile(bigHtmlPath, twoMbHtml)
+    const htmlOk = await reader.read({ sessionId, path: bigHtmlPath })
+    expect(htmlOk).toMatchObject({
+      ok: true,
+      value: { content: twoMbHtml },
+    })
+    await fs.writeFile(bigHtmlPath, `<!doctype html>${'a'.repeat(4 * 1024 * 1024 + 1)}`)
+    expect(await reader.read({ sessionId, path: bigHtmlPath })).toMatchObject({
+      ok: false,
+      error: { message: 'This file is too large to preview.' },
+    })
   })
 
   it('settles a growing file with a visible error and closes its descriptor inside the real worker', async () => {

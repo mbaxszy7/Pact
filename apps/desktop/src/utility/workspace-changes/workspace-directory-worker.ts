@@ -13,6 +13,8 @@ import {
   directoryFileOperationResultSchema,
   MAX_DIRECTORY_DEPTH,
   PROJECT_FILE_PREVIEW_BYTES,
+  PROJECT_HTML_FILE_PREVIEW_BYTES,
+  PROJECT_HTML_FILE_PREVIEW_JSON_BYTES,
   PROJECT_IMAGE_INSPECT_HEADER_BYTES,
   PROJECT_IMAGE_PREVIEW_BYTES,
   PROJECT_IMAGE_STREAM_BYTES,
@@ -212,7 +214,14 @@ async function readPreview(
         },
       }
     }
-    if (before.size > BigInt(PROJECT_FILE_PREVIEW_BYTES))
+    const isHtmlDocument = ext === '.html' || ext === '.htm'
+    const maxRawBytes = isHtmlDocument
+      ? PROJECT_HTML_FILE_PREVIEW_BYTES
+      : PROJECT_FILE_PREVIEW_BYTES
+    const maxSerializedBytes = isHtmlDocument
+      ? PROJECT_HTML_FILE_PREVIEW_JSON_BYTES
+      : PROJECT_FILE_PREVIEW_BYTES
+    if (before.size > BigInt(maxRawBytes))
       throw new DirectoryFileError('TOO_LARGE', 'This file is too large to preview.')
     const buffer = Buffer.alloc(Number(before.size) + 1)
     let length = 0
@@ -283,9 +292,13 @@ async function readPreview(
       mode: Number(after.mode & 0o7777n),
       device: after.dev.toString(),
       inode: after.ino.toString(),
-      preview: { content, updatedAt: new Date(Number(after.mtimeMs)).toISOString() },
+      preview: {
+        content,
+        updatedAt: new Date(Number(after.mtimeMs)).toISOString(),
+        ...(isHtmlDocument ? { htmlDocument: true } : {}),
+      },
     }
-    if (Buffer.byteLength(JSON.stringify(preview), 'utf8') > PROJECT_FILE_PREVIEW_BYTES)
+    if (Buffer.byteLength(JSON.stringify(preview), 'utf8') > maxSerializedBytes)
       throw new DirectoryFileError('TOO_LARGE', 'This file is too large to preview.')
     if (Date.now() >= deadlineAt)
       throw new DirectoryFileError('CANCELLED', 'File preview timed out.')

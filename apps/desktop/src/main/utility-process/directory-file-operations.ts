@@ -169,7 +169,19 @@ export class DirectoryFileOperations {
       traffic?.record('directory-main.reply', 'business', message)
       if (worker.stopping) return
       const response = directoryFileOperationResultSchema.safeParse(message)
-      if (!response.success || worker.result) {
+      const effectiveHtmlCheckPath =
+        response.success && response.data.ok
+          ? parsed.data.externalTargetPath
+            ? (response.data.resolvedPath ?? '')
+            : parsed.data.name
+          : ''
+      const invalidHtmlFlag = Boolean(
+        response.success &&
+        response.data.ok &&
+        response.data.preview?.htmlDocument &&
+        !/\.html?$/iu.test(effectiveHtmlCheckPath),
+      )
+      if (!response.success || invalidHtmlFlag || worker.result) {
         this.stop(worker, {
           ok: false,
           code: 'IO',

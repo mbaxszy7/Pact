@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   directoryFileOperationResultSchema,
   PROJECT_FILE_PREVIEW_BYTES,
+  PROJECT_HTML_FILE_PREVIEW_JSON_BYTES,
   PROJECT_IMAGE_PREVIEW_BASE64_BYTES,
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
@@ -119,11 +120,12 @@ export async function runDirectoryWorker(
       env.PACT_TEST_FAULT_LEAF = input.name
       if (fault.target) env.PACT_TEST_FAULT_TARGET = fault.target
     }
+    const isHtmlPreview = input.operation === 'preview' && /\.html?$/iu.test(input.name)
     const budget =
       input.operation === 'imagePreview'
         ? PROJECT_IMAGE_PREVIEW_BASE64_BYTES + 8192
         : input.operation === 'preview'
-          ? PROJECT_FILE_PREVIEW_BYTES + 1
+          ? (isHtmlPreview ? PROJECT_HTML_FILE_PREVIEW_JSON_BYTES : PROJECT_FILE_PREVIEW_BYTES) + 1
           : 64 * 1024
     const child = spawn(
       process.execPath,

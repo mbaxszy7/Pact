@@ -8,7 +8,7 @@ import {
   type HtmlSandboxShortcutAction,
 } from '../conversation/rich-media/html-sandbox'
 import { HtmlSandboxEmbed } from '../conversation/rich-media/HtmlSandboxEmbed'
-import { isRichPayloadWithinBudget } from '../conversation/rich-media/rich-media-types'
+import { isHtmlFilePayloadWithinBudget } from '../conversation/rich-media/rich-media-types'
 
 export type HtmlViewportMode = 'desktop' | 'mobile'
 
@@ -33,7 +33,7 @@ export function ProjectHtmlViewer({
 }: ProjectHtmlViewerProps): React.JSX.Element {
   const { t } = useI18n()
   const isRemoteHost = useIsRemoteHost()
-  const withinBudget = useMemo(() => isRichPayloadWithinBudget(html), [html])
+  const withinBudget = useMemo(() => isHtmlFilePayloadWithinBudget(html), [html])
   const externalResourceCount = useMemo(
     () => (withinBudget ? countExternalHtmlResources(html) : 0),
     [html, withinBudget],
