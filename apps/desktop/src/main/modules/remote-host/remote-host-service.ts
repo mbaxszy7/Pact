@@ -1361,6 +1361,7 @@ export class RemoteHostService {
     this.cancelPairingInternal(false)
     this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
+    this.rpcExecutor.dispose()
     this.releasePowerSave()
     this.listeners.clear()
   }

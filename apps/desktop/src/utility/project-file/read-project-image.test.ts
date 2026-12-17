@@ -140,18 +140,13 @@ describe('ProjectImageReader containment, decode budget, and worker isolation', 
     })
   })
 
-  it('rejects traversal, escaping symlinks, UNC symlink targets, and external absolute paths', async () => {
+  it('rejects traversal, escaping symlinks, and UNC symlink targets, while gating external absolute images to local-only reads', async () => {
     const outsidePng = join(externalDir, 'secret.png')
     await fs.writeFile(outsidePng, TINY_PNG)
     await fs.symlink(outsidePng, join(project, 'assets', 'escape.png'), 'file')
     await fs.symlink('//evil.example/share/a.png', join(project, 'assets', 'unc-link.png'), 'file')
 
-    for (const badPath of [
-      '../outside/secret.png',
-      'assets/escape.png',
-      'assets/unc-link.png',
-      outsidePng,
-    ]) {
+    for (const badPath of ['../outside/secret.png', 'assets/escape.png', 'assets/unc-link.png']) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Check each containment attack sequentially.
       const res = await reader.read({ sessionId, path: badPath })
       expect(res).toMatchObject({
@@ -159,6 +154,27 @@ describe('ProjectImageReader containment, decode budget, and worker isolation', 
         error: { code: 'VALIDATION' },
       })
     }
+
+    // Local read-only preview permits verified external raster images with explicit external metadata
+    const localExternal = await reader.read({ sessionId, path: outsidePng })
+    expect(localExternal).toMatchObject({
+      ok: true,
+      value: {
+        mimeType: 'image/png',
+        isExternal: true,
+        sourceKind: 'external',
+      },
+    })
+
+    // Remote reads MUST reject unmatched external absolute images fail-closed
+    const remoteExternal = await reader.read(
+      { sessionId, path: outsidePng },
+      { remoteRestricted: true },
+    )
+    expect(remoteExternal).toMatchObject({
+      ok: false,
+      error: { code: 'PERMISSION_DENIED' },
+    })
   })
 
   it('rejects non-raster formats, fake magic bytes, truncated headers, extension mismatches, and pixel bombs', async () => {

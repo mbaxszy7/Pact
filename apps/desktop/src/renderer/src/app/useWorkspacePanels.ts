@@ -9,7 +9,7 @@ import type {
   SkillSelection,
 } from '@pact/contracts'
 
-import { MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
+import { isLocalRasterImagePath, MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
 import type { RichPreviewPayload } from '../components/conversation/rich-media/rich-media-types'
@@ -19,8 +19,74 @@ import type {
   ConversationFlow,
 } from '../components/conversation/useConversation'
 import type { ProjectFilePanelState } from '../components/project-file/ProjectFilePanel'
+import type { HtmlViewportMode } from '../components/project-file/ProjectHtmlViewer'
 import type { WorkspaceChangesPanelState } from '../components/project-file/WorkspaceChangesPanel'
 import type { AppToastTone } from '../components/workspace/AppToast'
+
+import { isMarkdownPreviewAutoDefault } from '../components/project-file/ProjectMarkdownViewer'
+import {
+  activatePreviewTab,
+  buildFilePreviewTabId,
+  cancelLoadingPreviewTab,
+  closeAllPreviewTabs,
+  closeOtherPreviewTabs,
+  closePreviewTab,
+  closePreviewTabsToRight,
+  dehydrateBackgroundPreviewPayloads,
+  EMPTY_PREVIEW_WORKBENCH_STATE,
+  getNextPreviewTabIdleExpiryAt,
+  getSessionPreviewTabs,
+  isPreviewTabDehydrated,
+  isPreviewTabIdleExpired,
+  normalizePreviewTargetKey,
+  openFilePreviewTab,
+  openRichBlockPreviewTab,
+  pinPreviewTab,
+  resolvePreviewTabRequest,
+  updatePreviewTabUi,
+  type PreviewTab,
+  type PreviewTabViewMode,
+  type PreviewWorkbenchState,
+} from './preview-tabs'
+
+const MAX_CONCURRENT_WORKBENCH_READS = 3
+const MAX_QUEUED_WORKBENCH_READS = 12
+const WORKBENCH_READ_DEADLINE_MS = 20_000
+
+interface PendingWorkbenchReadEntry {
+  readonly readKey: string
+  readonly ipcRequestId: string
+  readonly sessionId: string
+  readonly tabId: string
+  readonly tabRequestId: number
+  state: 'queued' | 'dispatched' | 'settled'
+  cancelled: boolean
+  navEpoch: number
+  deadlineTimer?: number | undefined
+  latestOptions?:
+    | {
+        readonly isCurrent?: (() => boolean) | undefined
+        readonly sideChatBackId?: string | undefined
+        readonly dismissSideChatOnSuccess?: boolean | undefined
+        readonly clearInspectionTargetsOnSuccess?: boolean | undefined
+      }
+    | undefined
+  cancelQueued?: (() => void) | undefined
+}
+
+export interface PreviewWorkbenchFlow {
+  readonly tabs: readonly PreviewTab[]
+  readonly activeTabId: string | undefined
+  readonly activeTab: PreviewTab | undefined
+  readonly onSelectTab: (tabId: string) => void
+  readonly onPinTab: (tabId: string, pinned?: boolean) => void
+  readonly onCloseTab: (tabId: string) => void
+  readonly onCloseOtherTabs: (tabId: string) => void
+  readonly onCloseTabsToRight: (tabId: string) => void
+  readonly onViewModeChange: (mode: PreviewTabViewMode) => void
+  readonly onHtmlViewportChange: (viewport: HtmlViewportMode) => void
+  readonly onStartComment: () => void
+}
 
 export interface WorkspaceProjectFilePanelState extends ProjectFilePanelState {
   requestId?: number | undefined
@@ -66,6 +132,7 @@ export interface WorkspacePanelsFlow {
   setProjectFilePanelExpanded: React.Dispatch<React.SetStateAction<boolean>>
   skillDocumentPanel: SkillDocumentPanelState | undefined
   richPreviewPanel: RichPreviewPayload | undefined
+  previewWorkbench: PreviewWorkbenchFlow
   messageNavigation: MessageNavigationState | undefined
   setMessageNavigation: React.Dispatch<React.SetStateAction<MessageNavigationState | undefined>>
   overlayCloseToken: number
@@ -206,12 +273,55 @@ export function useWorkspacePanels({
   openSideChatDetail: (sideChatId: string) => void
   showToast: (message: string, tone?: AppToastTone) => void
 }): WorkspacePanelsFlow {
-  const [projectFilePanel, setProjectFilePanel] = useState<
-    WorkspaceProjectFilePanelState | undefined
-  >()
+  const [workbenchState, setWorkbenchState] = useState<PreviewWorkbenchState>(
+    EMPTY_PREVIEW_WORKBENCH_STATE,
+  )
+  const [activeWorkbenchSessionId, setActiveWorkbenchSessionId] = useState<string | undefined>()
   const [projectFilePanelExpanded, setProjectFilePanelExpanded] = useState(false)
   const [skillDocumentPanel, setSkillDocumentPanel] = useState<SkillDocumentPanelState>()
-  const [richPreviewPanel, setRichPreviewPanel] = useState<RichPreviewPayload | undefined>()
+  const { tabs: activePreviewTabs, activeTab: activePreviewTab } = useMemo(
+    () => getSessionPreviewTabs(workbenchState, activeWorkbenchSessionId),
+    [workbenchState, activeWorkbenchSessionId],
+  )
+  const projectFilePanel = useMemo<WorkspaceProjectFilePanelState | undefined>(() => {
+    if (!activePreviewTab || activePreviewTab.kind === 'rich-block' || !activePreviewTab.target) {
+      return undefined
+    }
+    return {
+      target: activePreviewTab.target,
+      file: activePreviewTab.file,
+      image: activePreviewTab.image,
+      loading: activePreviewTab.loading,
+      error: activePreviewTab.error,
+      requestId: activePreviewTab.requestId,
+    }
+  }, [activePreviewTab])
+  const richPreviewPanel =
+    activePreviewTab?.kind === 'rich-block' ? activePreviewTab.richPayload : undefined
+  const workbenchStateRef = useRef(workbenchState)
+  const activeWorkbenchSessionIdRef = useRef(activeWorkbenchSessionId)
+  const activePreviewTabsRef = useRef(activePreviewTabs)
+  const activePreviewTabRef = useRef(activePreviewTab)
+  const readProjectFileRef = useRef<
+    (
+      sessionId: string,
+      target: ProjectFileTarget,
+      options?: {
+        isCurrent?: (() => boolean) | undefined
+        sideChatBackId?: string | undefined
+        dismissSideChatOnSuccess?: boolean | undefined
+        clearInspectionTargetsOnSuccess?: boolean | undefined
+        pin?: boolean | undefined
+        forceFresh?: boolean | undefined
+      },
+    ) => Promise<void>
+  >(async () => undefined)
+  useLayoutEffect(() => {
+    workbenchStateRef.current = workbenchState
+    activeWorkbenchSessionIdRef.current = activeWorkbenchSessionId
+    activePreviewTabsRef.current = activePreviewTabs
+    activePreviewTabRef.current = activePreviewTab
+  }, [workbenchState, activeWorkbenchSessionId, activePreviewTabs, activePreviewTab])
   const [uncontrolledMessageNavigation, setUncontrolledMessageNavigation] = useState<
     MessageNavigationState | undefined
   >()
@@ -230,8 +340,165 @@ export function useWorkspacePanels({
   }, [])
 
   const projectFileRequestRef = useRef(0)
+  const previewTabRequestRef = useRef(0)
+  const activeWorkbenchReadsRef = useRef(0)
+  const queuedWorkbenchReadsRef = useRef<Array<{ wake: () => void; cancel: () => void }>>([])
+  const inFlightWorkbenchReadsRef = useRef(new Map<string, PendingWorkbenchReadEntry>())
+  /** Synchronous tab-request ownership table so queued wakes in the same React batch never mistake an uncommitted tab for an evicted one. */
+  const liveTabRequestIdsRef = useRef(new Map<string, number>())
+  const mountedRef = useRef(true)
   const skillDocumentRequestRef = useRef<string | undefined>(undefined)
   const viewSourceTimerRef = useRef<number | undefined>(undefined)
+
+  const releaseWorkbenchReadSlot = useCallback((): void => {
+    const next = queuedWorkbenchReadsRef.current.shift()
+    if (next) {
+      next.wake()
+      return
+    }
+    activeWorkbenchReadsRef.current = Math.max(0, activeWorkbenchReadsRef.current - 1)
+  }, [])
+
+  const cancelWorkbenchReadEntry = useCallback(
+    (
+      entry: PendingWorkbenchReadEntry,
+      options?: { readonly clearLoadingState?: boolean },
+    ): void => {
+      const wasDispatched = entry.state === 'dispatched'
+      const alreadyCancelled = entry.cancelled
+      entry.cancelled = true
+      if (entry.deadlineTimer !== undefined) {
+        window.clearTimeout(entry.deadlineTimer)
+        entry.deadlineTimer = undefined
+      }
+      if (entry.state === 'queued') {
+        entry.cancelQueued?.()
+      } else if (wasDispatched && !alreadyCancelled) {
+        void window.pact?.cancelProjectPreviewRead?.(entry.ipcRequestId)?.catch(() => undefined)
+      }
+      if (inFlightWorkbenchReadsRef.current.get(entry.readKey) === entry) {
+        inFlightWorkbenchReadsRef.current.delete(entry.readKey)
+      }
+      const tabOwnerKey = `${entry.sessionId}\0${entry.tabId}`
+      if (liveTabRequestIdsRef.current.get(tabOwnerKey) === entry.tabRequestId) {
+        liveTabRequestIdsRef.current.delete(tabOwnerKey)
+      }
+      if (options?.clearLoadingState !== false && mountedRef.current) {
+        setWorkbenchState((current) =>
+          cancelLoadingPreviewTab(current, entry.sessionId, entry.tabId, entry.tabRequestId),
+        )
+      }
+    },
+    [],
+  )
+
+  const cancelWorkbenchReadsWhere = useCallback(
+    (
+      predicate: (entry: PendingWorkbenchReadEntry) => boolean,
+      options?: { readonly clearLoadingState?: boolean },
+    ): void => {
+      for (const entry of inFlightWorkbenchReadsRef.current.values()) {
+        if (predicate(entry)) {
+          cancelWorkbenchReadEntry(entry, options)
+        }
+      }
+    },
+    [cancelWorkbenchReadEntry],
+  )
+
+  const cancelReadsEvictedByTransition = useCallback(
+    (
+      prevState: PreviewWorkbenchState,
+      nextState: PreviewWorkbenchState,
+      targetSessionId: string,
+      skipEntry?: PendingWorkbenchReadEntry,
+    ): void => {
+      const survivingSessions = new Set(nextState.sessionOrder)
+      const prunedSessions = new Set(
+        prevState.sessionOrder.filter((sid) => !survivingSessions.has(sid)),
+      )
+      const prevTabs = prevState.tabsBySession[targetSessionId] ?? []
+      const survivingIds = new Set(
+        (nextState.tabsBySession[targetSessionId] ?? []).map((tab) => tab.id),
+      )
+      const evictedIds = new Set(
+        prevTabs.map((tab) => tab.id).filter((id) => !survivingIds.has(id)),
+      )
+      if (prunedSessions.size === 0 && evictedIds.size === 0) return
+      for (const ownerKey of liveTabRequestIdsRef.current.keys()) {
+        const sep = ownerKey.indexOf('\0')
+        const sid = sep >= 0 ? ownerKey.slice(0, sep) : ''
+        const tid = sep >= 0 ? ownerKey.slice(sep + 1) : ''
+        if (prunedSessions.has(sid) || (sid === targetSessionId && evictedIds.has(tid))) {
+          if (!(skipEntry && skipEntry.sessionId === sid && skipEntry.tabId === tid)) {
+            liveTabRequestIdsRef.current.delete(ownerKey)
+          }
+        }
+      }
+      cancelWorkbenchReadsWhere(
+        (entry) =>
+          entry !== skipEntry &&
+          (prunedSessions.has(entry.sessionId) ||
+            (entry.sessionId === targetSessionId && evictedIds.has(entry.tabId))),
+        { clearLoadingState: false },
+      )
+    },
+    [cancelWorkbenchReadsWhere],
+  )
+
+  const acquireWorkbenchReadSlot = useCallback(
+    (entry: PendingWorkbenchReadEntry): Promise<boolean> | undefined => {
+      if (activeWorkbenchReadsRef.current < MAX_CONCURRENT_WORKBENCH_READS) {
+        activeWorkbenchReadsRef.current += 1
+        entry.state = 'dispatched'
+        return undefined
+      }
+      if (queuedWorkbenchReadsRef.current.length >= MAX_QUEUED_WORKBENCH_READS) {
+        // Evict the oldest queued entry and transition its tab back to a recoverable non-loading state.
+        const oldest = queuedWorkbenchReadsRef.current.shift()
+        oldest?.cancel()
+      }
+      return new Promise<boolean>((resolve) => {
+        let settled = false
+        const removeFromQueue = (): void => {
+          const idx = queuedWorkbenchReadsRef.current.indexOf(waiter)
+          if (idx >= 0) queuedWorkbenchReadsRef.current.splice(idx, 1)
+        }
+        const cancel = (): void => {
+          if (settled) return
+          settled = true
+          removeFromQueue()
+          entry.state = 'settled'
+          entry.cancelled = true
+          entry.cancelQueued = undefined
+          if (inFlightWorkbenchReadsRef.current.get(entry.readKey) === entry) {
+            inFlightWorkbenchReadsRef.current.delete(entry.readKey)
+          }
+          const tabOwnerKey = `${entry.sessionId}\0${entry.tabId}`
+          if (liveTabRequestIdsRef.current.get(tabOwnerKey) === entry.tabRequestId) {
+            liveTabRequestIdsRef.current.delete(tabOwnerKey)
+          }
+          if (mountedRef.current) {
+            setWorkbenchState((current) =>
+              cancelLoadingPreviewTab(current, entry.sessionId, entry.tabId, entry.tabRequestId),
+            )
+          }
+          resolve(false)
+        }
+        const wake = (): void => {
+          if (settled) return
+          settled = true
+          entry.state = 'dispatched'
+          entry.cancelQueued = undefined
+          resolve(true)
+        }
+        const waiter = { wake, cancel }
+        entry.cancelQueued = cancel
+        queuedWorkbenchReadsRef.current.push(waiter)
+      })
+    },
+    [],
+  )
   const cancelPendingNavigationTimer = useCallback((): void => {
     window.clearTimeout(viewSourceTimerRef.current)
     viewSourceTimerRef.current = undefined
@@ -266,23 +533,50 @@ export function useWorkspacePanels({
     setChangesNavigationToken((current) => current + 1)
   }, [])
 
-  const invalidateContextRead = (): number => {
+  const cancelSkillDocumentRead = (): void => {
     const request = skillDocumentRequestRef.current
     skillDocumentRequestRef.current = undefined
     if (request) void window.pact.cancelSkillDocument(request).catch(() => undefined)
     setSkillDocumentPanel(undefined)
-    setRichPreviewPanel(undefined)
+  }
+
+  const invalidateContextRead = (): number => {
+    cancelSkillDocumentRead()
+    cancelWorkbenchReadsWhere(() => true)
+    setActiveWorkbenchSessionId(undefined)
+    setWorkbenchState((current) => dehydrateBackgroundPreviewPayloads(current, undefined))
     return ++projectFileRequestRef.current
   }
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true
+    const queuedReads = queuedWorkbenchReadsRef.current
+    const inFlightReads = inFlightWorkbenchReadsRef.current
+    const liveTabRequestIds = liveTabRequestIdsRef.current
+    return () => {
+      mountedRef.current = false
       if (skillDocumentRequestRef.current)
         void window.pact.cancelSkillDocument(skillDocumentRequestRef.current).catch(() => undefined)
       window.clearTimeout(viewSourceTimerRef.current)
-    },
-    [],
-  )
+      for (const entry of inFlightReads.values()) {
+        const wasDispatched = entry.state === 'dispatched'
+        entry.cancelled = true
+        if (entry.deadlineTimer !== undefined) {
+          window.clearTimeout(entry.deadlineTimer)
+          entry.deadlineTimer = undefined
+        }
+        entry.cancelQueued?.()
+        if (wasDispatched) {
+          void window.pact?.cancelProjectPreviewRead?.(entry.ipcRequestId)?.catch(() => undefined)
+        }
+      }
+      for (const waiter of queuedReads.splice(0)) {
+        waiter.cancel()
+      }
+      inFlightReads.clear()
+      liveTabRequestIds.clear()
+    }
+  }, [])
 
   const selectedChangesSnapshot =
     workspaceChangesPanel &&
@@ -424,9 +718,12 @@ export function useWorkspacePanels({
 
   const clearContextPanels = (options?: { clearMessageNavigation?: boolean }): void => {
     cancelPendingNavigationTimer()
+    const closingSessionId = activeWorkbenchSessionIdRef.current
     invalidateContextRead()
+    if (closingSessionId) {
+      setWorkbenchState((current) => closeAllPreviewTabs(current, closingSessionId))
+    }
     setWorkspaceChangesPanel(undefined)
-    setProjectFilePanel(undefined)
     setProjectFileSessionId(undefined)
     setProjectFilePanelExpanded(false)
     if (options?.clearMessageNavigation) setMessageNavigation(undefined)
@@ -462,27 +759,221 @@ export function useWorkspacePanels({
       sideChatBackId?: string | undefined
       dismissSideChatOnSuccess?: boolean | undefined
       clearInspectionTargetsOnSuccess?: boolean | undefined
+      pin?: boolean | undefined
+      forceFresh?: boolean | undefined
     },
   ): Promise<void> => {
     cancelPendingNavigationTimer()
+    cancelSkillDocumentRead()
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
-    const requestId = invalidateContextRead()
+    const navEpoch = ++projectFileRequestRef.current
     const commentNavigation = Boolean(target.commentId)
-    if (commentNavigation) {
-      setProjectFilePanel(undefined)
-      setProjectFileSessionId(undefined)
-    } else {
+    const isFileUrlTarget = /^file:/iu.test(target.path)
+    const isImageTarget =
+      !commentNavigation &&
+      isLocalRasterImagePath(target.path, { literalPath: !isFileUrlTarget }) &&
+      typeof window.pact.readProjectImage === 'function'
+    const tabKind: 'file' | 'image' = isImageTarget ? 'image' : 'file'
+
+    const openedTabId = buildFilePreviewTabId(sessionId, tabKind, target.path, target.rootScope)
+    const rootScopeKey = target.rootScope
+      ? target.rootScope.kind === 'main'
+        ? 'main'
+        : `wt:${target.rootScope.worktreeId}`
+      : 'current'
+    const omitRangeForClamp = Boolean(target.autoComment || target.clampLineRange)
+    const allowBinaryFallback =
+      !commentNavigation && target.lineStart === undefined && !target.autoComment
+    const readKey = isImageTarget
+      ? `image\0${sessionId}\0${rootScopeKey}\0${isFileUrlTarget ? 'url' : 'lit'}\0${normalizePreviewTargetKey(target.path)}`
+      : `file\0${sessionId}\0${rootScopeKey}\0${commentNavigation ? 'c' : 'f'}\0${omitRangeForClamp ? '' : (target.lineStart ?? '')}:${omitRangeForClamp ? '' : (target.lineEnd ?? '')}\0${allowBinaryFallback ? 'b' : 't'}\0${target.expectedContentHash ?? ''}\0${normalizePreviewTargetKey(target.path)}`
+
+    // Single-flight: coalesce rapid duplicate clicks for the same in-flight target into ONE bridge call.
+    const existingInFlight = inFlightWorkbenchReadsRef.current.get(readKey)
+    if (
+      !options?.forceFresh &&
+      existingInFlight &&
+      !existingInFlight.cancelled &&
+      existingInFlight.state !== 'settled'
+    ) {
+      existingInFlight.navEpoch = navEpoch
+      existingInFlight.latestOptions = options
+      if (!commentNavigation) {
+        setProjectFileSessionId(sessionId)
+        setActiveWorkbenchSessionId(sessionId)
+        setWorkbenchState((current) => {
+          const tabs = current.tabsBySession[sessionId] ?? []
+          const match = tabs.find((tab) => tab.id === openedTabId)
+          if (match) {
+            let next = activatePreviewTab(current, sessionId, openedTabId)
+            if (options?.pin && !match.pinned) {
+              next = pinPreviewTab(next, sessionId, openedTabId, true)
+            }
+            return next
+          }
+          return openFilePreviewTab(current, {
+            sessionId,
+            kind: tabKind,
+            target,
+            requestId: existingInFlight.tabRequestId,
+            pin: options?.pin,
+            sideChatBackId: options?.sideChatBackId,
+          }).state
+        })
+        onInspectorNavigateRef.current?.()
+        setFileNavigationToken((current) => current + 1)
+      }
+      return
+    }
+
+    // Supersede any previous in-flight read targeting the same tab (e.g., explicit reload or line-range jump).
+    cancelWorkbenchReadsWhere(
+      (entry) => entry.sessionId === sessionId && entry.tabId === openedTabId,
+      { clearLoadingState: false },
+    )
+
+    const tabRequestId = ++previewTabRequestRef.current
+    const ipcRequestId = crypto.randomUUID()
+    const tabOwnerKey = `${sessionId}\0${openedTabId}`
+    const readEntry: PendingWorkbenchReadEntry = {
+      readKey,
+      ipcRequestId,
+      sessionId,
+      tabId: openedTabId,
+      tabRequestId,
+      state: 'queued',
+      cancelled: false,
+      navEpoch,
+      latestOptions: options,
+    }
+    inFlightWorkbenchReadsRef.current.set(readKey, readEntry)
+    if (!commentNavigation) {
+      liveTabRequestIdsRef.current.set(tabOwnerKey, tabRequestId)
+    }
+
+    if (!commentNavigation) {
       setProjectFileSessionId(sessionId)
-      setProjectFilePanel({ target, requestId, loading: true })
+      setActiveWorkbenchSessionId(sessionId)
+      setWorkbenchState((current) => {
+        const opened = openFilePreviewTab(current, {
+          sessionId,
+          kind: tabKind,
+          target,
+          requestId: tabRequestId,
+          pin: options?.pin,
+          sideChatBackId: options?.sideChatBackId,
+        })
+        cancelReadsEvictedByTransition(current, opened.state, sessionId, readEntry)
+        return opened.state
+      })
       onInspectorNavigateRef.current?.()
       setFileNavigationToken((current) => current + 1)
     }
+
+    const slotWait = acquireWorkbenchReadSlot(readEntry)
+    let acquiredSlot = slotWait === undefined
+    if (slotWait) {
+      acquiredSlot = await slotWait
+      if (!acquiredSlot) {
+        return
+      }
+      // Re-verify synchronous tab-request ownership after queue wait so evicted/replaced tabs never
+      // dispatch to Bridge while uncommitted tabs from the same React batch proceed cleanly.
+      if (
+        readEntry.cancelled ||
+        (!commentNavigation && liveTabRequestIdsRef.current.get(tabOwnerKey) !== tabRequestId)
+      ) {
+        readEntry.state = 'settled'
+        if (inFlightWorkbenchReadsRef.current.get(readKey) === readEntry) {
+          inFlightWorkbenchReadsRef.current.delete(readKey)
+        }
+        if (mountedRef.current && !commentNavigation) {
+          setWorkbenchState((current) =>
+            cancelLoadingPreviewTab(current, sessionId, openedTabId, tabRequestId),
+          )
+        }
+        releaseWorkbenchReadSlot()
+        return
+      }
+    }
+
     try {
+      if (readEntry.cancelled || !mountedRef.current) {
+        return
+      }
+      readEntry.deadlineTimer = window.setTimeout(() => {
+        if (readEntry.state !== 'dispatched' || readEntry.cancelled) return
+        readEntry.cancelled = true
+        void window.pact?.cancelProjectPreviewRead?.(readEntry.ipcRequestId)?.catch(() => undefined)
+        if (inFlightWorkbenchReadsRef.current.get(readKey) === readEntry) {
+          inFlightWorkbenchReadsRef.current.delete(readKey)
+        }
+        if (mountedRef.current && !commentNavigation) {
+          setWorkbenchState((current) =>
+            resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+              error: 'Reading this file timed out. Try again.',
+              displayedSessionId: activeWorkbenchSessionIdRef.current,
+            }),
+          )
+        }
+      }, WORKBENCH_READ_DEADLINE_MS)
+
+      const effectiveOptions = () => readEntry.latestOptions
+      const isActiveEntry = (): boolean => !readEntry.cancelled && mountedRef.current
+
+      if (isImageTarget && typeof window.pact.readProjectImage === 'function') {
+        const imageResult = await window.pact.readProjectImage({
+          sessionId,
+          path: target.path,
+          literalPath: !isFileUrlTarget,
+          requestId: ipcRequestId,
+          ...(target.rootScope ? { rootScope: target.rootScope } : {}),
+        })
+        if (!isActiveEntry()) return
+        const latestOpts = effectiveOptions()
+        if (latestOpts?.isCurrent && !latestOpts.isCurrent()) {
+          return
+        }
+        if (!imageResult.ok) {
+          setWorkbenchState((current) =>
+            resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+              error: imageResult.error.message,
+              displayedSessionId: activeWorkbenchSessionIdRef.current,
+            }),
+          )
+          return
+        }
+        setWorkbenchState((current) =>
+          resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+            image: imageResult.value,
+            displayedSessionId: activeWorkbenchSessionIdRef.current,
+          }),
+        )
+        if (readEntry.navEpoch !== projectFileRequestRef.current) {
+          return
+        }
+        if (latestOpts?.sideChatBackId) {
+          setSideChatsOpen(true)
+          setPreviewBackToSideChatId(latestOpts.sideChatBackId)
+        } else if (latestOpts?.dismissSideChatOnSuccess) {
+          if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+          setSideChatsOpen(false)
+          setActiveSideChatId(undefined)
+          setPreviewBackToSideChatId(undefined)
+        }
+        setProjectFileSessionId(sessionId)
+        setActiveWorkbenchSessionId(sessionId)
+        if (latestOpts?.clearInspectionTargetsOnSuccess) {
+          clearInspectionTargets()
+        }
+        return
+      }
+
       const {
-        autoComment,
-        clampLineRange,
+        autoComment: _autoComment,
+        clampLineRange: _clampLineRange,
         commentId: _commentId,
         endColumn: _endColumn,
         expectedContentHash,
@@ -493,17 +984,20 @@ export function useWorkspacePanels({
         startColumn: _startColumn,
         ...input
       } = target
-      const omitRangeForClamp = Boolean(autoComment || clampLineRange)
       const result = await window.pact.readProjectFile({
         sessionId,
         ...input,
+        requestId: ipcRequestId,
         ...(!omitRangeForClamp && lineStart !== undefined ? { lineStart } : {}),
         ...(!omitRangeForClamp && lineEnd !== undefined ? { lineEnd } : {}),
+        ...(allowBinaryFallback ? { allowBinaryFallback: true } : {}),
       })
-      if (
-        requestId !== projectFileRequestRef.current ||
-        (options?.isCurrent && !options.isCurrent())
-      ) {
+      if (!isActiveEntry()) return
+      const latestOpts = effectiveOptions()
+      if (latestOpts?.isCurrent && !latestOpts.isCurrent()) {
+        return
+      }
+      if (commentNavigation && readEntry.navEpoch !== projectFileRequestRef.current) {
         return
       }
       if (!result.ok) {
@@ -511,8 +1005,12 @@ export function useWorkspacePanels({
           showToast('Comment source is unavailable.', 'error')
           return
         }
-        setProjectFileSessionId(sessionId)
-        setProjectFilePanel({ target, requestId, loading: false, error: result.error.message })
+        setWorkbenchState((current) =>
+          resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+            error: result.error.message,
+            displayedSessionId: activeWorkbenchSessionIdRef.current,
+          }),
+        )
         return
       }
       if (expectedContentHash && result.value.contentHash !== expectedContentHash) {
@@ -520,53 +1018,118 @@ export function useWorkspacePanels({
           showToast('Comment source has changed.', 'warning')
           return
         }
-        setProjectFileSessionId(sessionId)
-        setProjectFilePanel({
-          target,
-          requestId,
-          loading: false,
-          error: 'This file no longer matches the requested version.',
-        })
+        setWorkbenchState((current) =>
+          resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+            error: 'This file no longer matches the requested version.',
+            displayedSessionId: activeWorkbenchSessionIdRef.current,
+          }),
+        )
         return
       }
-      if (options?.sideChatBackId) {
+      const viewModeOverride: PreviewTabViewMode | undefined =
+        !result.value.binaryFallback &&
+        /\.mdx?$/iu.test(result.value.relativePath) &&
+        !isMarkdownPreviewAutoDefault(result.value.content) &&
+        target.initialView !== 'preview'
+          ? 'code'
+          : undefined
+      if (commentNavigation) {
+        if (latestOpts?.sideChatBackId) {
+          setSideChatsOpen(true)
+          setPreviewBackToSideChatId(latestOpts.sideChatBackId)
+        } else if (latestOpts?.dismissSideChatOnSuccess) {
+          if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+          setSideChatsOpen(false)
+          setActiveSideChatId(undefined)
+          setPreviewBackToSideChatId(undefined)
+        }
+        setProjectFileSessionId(sessionId)
+        setActiveWorkbenchSessionId(sessionId)
+        setWorkbenchState((current) => {
+          const opened = openFilePreviewTab(current, {
+            sessionId,
+            kind: 'file',
+            target,
+            requestId: tabRequestId,
+            pin: true,
+            sideChatBackId: latestOpts?.sideChatBackId,
+          })
+          cancelReadsEvictedByTransition(current, opened.state, sessionId, readEntry)
+          return resolvePreviewTabRequest(opened.state, sessionId, opened.tabId, tabRequestId, {
+            file: result.value,
+            viewModeOverride: 'code',
+            displayedSessionId: sessionId,
+          })
+        })
+        if (latestOpts?.clearInspectionTargetsOnSuccess) {
+          clearInspectionTargets()
+        }
+        onInspectorNavigateRef.current?.()
+        setFileNavigationToken((current) => current + 1)
+        return
+      }
+
+      setWorkbenchState((current) =>
+        resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+          file: result.value,
+          ...(viewModeOverride ? { viewModeOverride } : {}),
+          displayedSessionId: activeWorkbenchSessionIdRef.current,
+        }),
+      )
+      if (readEntry.navEpoch !== projectFileRequestRef.current) {
+        return
+      }
+      if (latestOpts?.sideChatBackId) {
         setSideChatsOpen(true)
-        setPreviewBackToSideChatId(options.sideChatBackId)
-      } else if (options?.dismissSideChatOnSuccess) {
+        setPreviewBackToSideChatId(latestOpts.sideChatBackId)
+      } else if (latestOpts?.dismissSideChatOnSuccess) {
         if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
         setSideChatsOpen(false)
         setActiveSideChatId(undefined)
         setPreviewBackToSideChatId(undefined)
       }
       setProjectFileSessionId(sessionId)
-      setProjectFilePanel({ target, requestId, file: result.value, loading: false })
-      if (options?.clearInspectionTargetsOnSuccess) {
+      setActiveWorkbenchSessionId(sessionId)
+      if (latestOpts?.clearInspectionTargetsOnSuccess) {
         clearInspectionTargets()
       }
-      if (commentNavigation) {
-        onInspectorNavigateRef.current?.()
-        setFileNavigationToken((current) => current + 1)
-      }
     } catch {
-      if (
-        requestId !== projectFileRequestRef.current ||
-        (options?.isCurrent && !options.isCurrent())
-      ) {
+      if (readEntry.cancelled || !mountedRef.current) return
+      const latestOpts = readEntry.latestOptions
+      if (latestOpts?.isCurrent && !latestOpts.isCurrent()) {
         return
       }
       if (commentNavigation) {
+        if (readEntry.navEpoch !== projectFileRequestRef.current) return
         showToast('Comment source is unavailable.', 'error')
         return
       }
-      setProjectFileSessionId(sessionId)
-      setProjectFilePanel({
-        target,
-        requestId,
-        loading: false,
-        error: 'Pact could not connect to the file reader.',
-      })
+      setWorkbenchState((current) =>
+        resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
+          error: 'Pact could not connect to the file reader.',
+          displayedSessionId: activeWorkbenchSessionIdRef.current,
+        }),
+      )
+    } finally {
+      if (readEntry.deadlineTimer !== undefined) {
+        window.clearTimeout(readEntry.deadlineTimer)
+        readEntry.deadlineTimer = undefined
+      }
+      readEntry.state = 'settled'
+      if (inFlightWorkbenchReadsRef.current.get(readKey) === readEntry) {
+        inFlightWorkbenchReadsRef.current.delete(readKey)
+      }
+      if (!commentNavigation && liveTabRequestIdsRef.current.get(tabOwnerKey) === tabRequestId) {
+        liveTabRequestIdsRef.current.delete(tabOwnerKey)
+      }
+      if (acquiredSlot) {
+        releaseWorkbenchReadSlot()
+      }
     }
   }
+  useLayoutEffect(() => {
+    readProjectFileRef.current = readProjectFile
+  })
 
   const readSkillDocument = async (
     sessionId: string,
@@ -576,7 +1139,6 @@ export function useWorkspacePanels({
     const epoch = invalidateContextRead()
     const requestId = crypto.randomUUID()
     skillDocumentRequestRef.current = requestId
-    setProjectFilePanel(undefined)
     setProjectFileSessionId(undefined)
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
@@ -624,7 +1186,7 @@ export function useWorkspacePanels({
     setSessionSettingsOpen(false)
     setSideChatsOpen(true)
     setPreviewBackToSideChatId(sideChatId)
-    void readProjectFile(sideChatId, target)
+    void readProjectFile(sideChatId, target, { sideChatBackId: sideChatId })
   }
 
   const openSideChatSkillDocument = (
@@ -638,33 +1200,51 @@ export function useWorkspacePanels({
   }
 
   const openRichPreview = (payload: RichPreviewPayload): void => {
+    const targetSessionId = selectedSessionId
+    if (!targetSessionId) return
     cancelPendingNavigationTimer()
+    cancelSkillDocumentRead()
+    // Advance global navigation epoch so in-flight Skill Document or Comment Source lookups
+    // cannot resurrect stale panels after Rich Preview takes focus, while preserving open tabs.
+    projectFileRequestRef.current += 1
     if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
     setActiveSideChatId(undefined)
     setSideChatsOpen(false)
     setPreviewBackToSideChatId(undefined)
-    invalidateContextRead()
-    setProjectFilePanel(undefined)
-    setProjectFileSessionId(undefined)
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
-    setRichPreviewPanel(payload)
+    setProjectFileSessionId(targetSessionId)
+    setActiveWorkbenchSessionId(targetSessionId)
+    setWorkbenchState((current) => {
+      const opened = openRichBlockPreviewTab(current, { sessionId: targetSessionId, payload })
+      cancelReadsEvictedByTransition(current, opened.state, targetSessionId)
+      return opened.state
+    })
     onInspectorNavigateRef.current?.()
     setFileNavigationToken((current) => current + 1)
   }
 
   const openSideChatRichPreview = (payload: RichPreviewPayload, sideChatId: string): void => {
     cancelPendingNavigationTimer()
-    invalidateContextRead()
-    setProjectFilePanel(undefined)
-    setProjectFileSessionId(sideChatId)
+    cancelSkillDocumentRead()
+    projectFileRequestRef.current += 1
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
     setSideChatsOpen(true)
     setPreviewBackToSideChatId(sideChatId)
-    setRichPreviewPanel(payload)
+    setProjectFileSessionId(sideChatId)
+    setActiveWorkbenchSessionId(sideChatId)
+    setWorkbenchState((current) => {
+      const opened = openRichBlockPreviewTab(current, {
+        sessionId: sideChatId,
+        payload,
+        sideChatBackId: sideChatId,
+      })
+      cancelReadsEvictedByTransition(current, opened.state, sideChatId)
+      return opened.state
+    })
     onInspectorNavigateRef.current?.()
     setFileNavigationToken((current) => current + 1)
   }
@@ -676,7 +1256,6 @@ export function useWorkspacePanels({
     cancelPendingNavigationTimer()
     if (isSideChatTarget) {
       invalidateContextRead()
-      setProjectFilePanel(undefined)
       setProjectFileSessionId(undefined)
       setSessionSettingsEditorState(undefined)
       setSessionSettingsOpen(false)
@@ -707,7 +1286,6 @@ export function useWorkspacePanels({
       setSideChatsOpen(false)
       setPreviewBackToSideChatId(undefined)
       invalidateContextRead()
-      setProjectFilePanel(undefined)
       setProjectFileSessionId(undefined)
       setSessionSettingsEditorState(undefined)
       setSessionSettingsOpen(false)
@@ -890,7 +1468,6 @@ export function useWorkspacePanels({
     if (!parentSessionId) return
     cancelPendingNavigationTimer()
     setWorkspaceChangesPanel(undefined)
-    setProjectFilePanel(undefined)
     setProjectFileSessionId(undefined)
     setProjectFilePanelExpanded(false)
     setPreviewBackToSideChatId(undefined)
@@ -1068,10 +1645,364 @@ export function useWorkspacePanels({
   }
 
   const retryProjectFile = (): void => {
-    const targetSessionId = projectFileSessionId ?? previewBackToSideChatId ?? selectedSessionId
-    if (!targetSessionId || !projectFilePanel) return
-    void readProjectFile(targetSessionId, projectFilePanel.target)
+    const activeTab = activePreviewTabRef.current
+    const targetSessionId =
+      activeWorkbenchSessionIdRef.current ??
+      projectFileSessionId ??
+      previewBackToSideChatId ??
+      selectedSessionId
+    if (!targetSessionId || !activeTab || !activeTab.target || activeTab.kind === 'rich-block') {
+      return
+    }
+    setWorkbenchState((current) =>
+      updatePreviewTabUi(current, targetSessionId, activeTab.id, {
+        dirtyOnDisk: false,
+        bumpReloadNonce: true,
+      }),
+    )
+    void readProjectFile(targetSessionId, activeTab.target, {
+      pin: activeTab.pinned,
+      sideChatBackId: activeTab.sideChatBackId,
+      forceFresh: true,
+    })
   }
+
+  // Lightweight disk-freshness check (ZERO persistent fs.watch): runs at most once per 1.5s
+  // on window focus or when the active session updates, coalescing bursts into one trailing
+  // check and inspecting ONLY the currently active tab.
+  const activeTabIdForWatch = activePreviewTab?.id
+  const activeTabKindForWatch = activePreviewTab?.kind
+  const activeTabRequestIdForWatch = activePreviewTab?.requestId
+  const activeTabLoadingForWatch = activePreviewTab?.loading ?? false
+  const activeTabDirtyForWatch = activePreviewTab?.dirtyOnDisk ?? false
+  const activeSessionUpdatedAt =
+    activeWorkbenchSessionId &&
+    sideChatConversation.snapshot?.sessionId === activeWorkbenchSessionId
+      ? sideChatConversation.snapshot.session.updatedAt
+      : activeWorkbenchSessionId && conversation.snapshot?.sessionId === activeWorkbenchSessionId
+        ? conversation.snapshot.session.updatedAt
+        : undefined
+  const lastDiskCheckAtRef = useRef(0)
+  const scheduleFreshnessCheckRef = useRef<(() => void) | undefined>(undefined)
+  const prevUpdatedAtRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    const sessionId = activeWorkbenchSessionId
+    if (
+      !sessionId ||
+      !activeTabIdForWatch ||
+      activeTabKindForWatch === 'rich-block' ||
+      activeTabLoadingForWatch ||
+      activeTabDirtyForWatch
+    ) {
+      scheduleFreshnessCheckRef.current = undefined
+      return undefined
+    }
+    const DISK_CHECK_THROTTLE_MS = 1_500
+    let cancelled = false
+    let inFlight = false
+    let pendingFollowUp = false
+    let throttleTimer: number | undefined
+
+    const runCheck = async (): Promise<void> => {
+      if (cancelled) return
+      if (inFlight) {
+        pendingFollowUp = true
+        return
+      }
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      const tab = activePreviewTabRef.current
+      if (
+        !tab ||
+        tab.id !== activeTabIdForWatch ||
+        tab.requestId !== activeTabRequestIdForWatch ||
+        tab.kind === 'rich-block' ||
+        tab.loading ||
+        tab.dirtyOnDisk ||
+        !tab.target
+      ) {
+        return
+      }
+      lastDiskCheckAtRef.current = Date.now()
+      inFlight = true
+      try {
+        if (
+          tab.kind === 'image' &&
+          tab.image &&
+          typeof window.pact?.readProjectImage === 'function'
+        ) {
+          const isFileUrl = /^file:/iu.test(tab.target.path)
+          const res = await window.pact.readProjectImage({
+            sessionId,
+            path: tab.target.path,
+            literalPath: !isFileUrl,
+            metadataOnly: true,
+            ...(tab.target.rootScope ? { rootScope: tab.target.rootScope } : {}),
+          })
+          const latestTab = activePreviewTabRef.current
+          if (
+            cancelled ||
+            !res.ok ||
+            !latestTab ||
+            latestTab.id !== tab.id ||
+            latestTab.requestId !== tab.requestId ||
+            !latestTab.image
+          ) {
+            return
+          }
+          const latestImage = latestTab.image
+          const changed =
+            res.value.byteLength !== latestImage.byteLength ||
+            (res.value.statVersion && latestImage.statVersion
+              ? res.value.statVersion !== latestImage.statVersion
+              : Boolean(res.value.revision && latestImage.revision) &&
+                res.value.revision !== latestImage.revision)
+          if (changed) {
+            setWorkbenchState((current) =>
+              updatePreviewTabUi(current, sessionId, tab.id, { dirtyOnDisk: true }),
+            )
+          }
+          return
+        }
+        if (tab.kind === 'file' && tab.file && typeof window.pact?.readProjectFile === 'function') {
+          const res = await window.pact.readProjectFile({
+            sessionId,
+            path: tab.target.path,
+            ...(tab.target.rootScope ? { rootScope: tab.target.rootScope } : {}),
+            ...(tab.file.binaryFallback ? { allowBinaryFallback: true } : {}),
+            backgroundCheck: true,
+          })
+          const latestTab = activePreviewTabRef.current
+          if (
+            cancelled ||
+            !res.ok ||
+            !latestTab ||
+            latestTab.id !== tab.id ||
+            latestTab.requestId !== tab.requestId ||
+            !latestTab.file
+          ) {
+            return
+          }
+          const changed = latestTab.file.binaryFallback
+            ? res.value.binaryFallback?.byteLength !== latestTab.file.binaryFallback.byteLength ||
+              res.value.updatedAt !== latestTab.file.updatedAt
+            : res.value.contentHash !== latestTab.file.contentHash
+          if (changed) {
+            setWorkbenchState((current) =>
+              updatePreviewTabUi(current, sessionId, tab.id, { dirtyOnDisk: true }),
+            )
+          }
+        }
+      } catch {
+        // Best-effort single-shot freshness check; ignore transient errors.
+      } finally {
+        inFlight = false
+        if (!cancelled && pendingFollowUp) {
+          pendingFollowUp = false
+          scheduleCheck()
+        }
+      }
+    }
+
+    const scheduleCheck = (): void => {
+      if (cancelled) return
+      if (inFlight) {
+        pendingFollowUp = true
+        return
+      }
+      const elapsed = Date.now() - lastDiskCheckAtRef.current
+      if (elapsed < DISK_CHECK_THROTTLE_MS) {
+        if (throttleTimer === undefined) {
+          throttleTimer = window.setTimeout(() => {
+            throttleTimer = undefined
+            void runCheck()
+          }, DISK_CHECK_THROTTLE_MS - elapsed)
+        }
+        return
+      }
+      void runCheck()
+    }
+
+    scheduleFreshnessCheckRef.current = scheduleCheck
+    const onWindowFocus = (): void => {
+      scheduleCheck()
+    }
+    window.addEventListener('focus', onWindowFocus)
+
+    return () => {
+      cancelled = true
+      pendingFollowUp = false
+      if (throttleTimer !== undefined) {
+        window.clearTimeout(throttleTimer)
+        throttleTimer = undefined
+      }
+      if (scheduleFreshnessCheckRef.current === scheduleCheck) {
+        scheduleFreshnessCheckRef.current = undefined
+      }
+      window.removeEventListener('focus', onWindowFocus)
+    }
+  }, [
+    activeWorkbenchSessionId,
+    activeTabIdForWatch,
+    activeTabKindForWatch,
+    activeTabRequestIdForWatch,
+    activeTabLoadingForWatch,
+    activeTabDirtyForWatch,
+  ])
+
+  useEffect(() => {
+    const prev = prevUpdatedAtRef.current
+    prevUpdatedAtRef.current = activeSessionUpdatedAt
+    if (prev && activeSessionUpdatedAt && prev !== activeSessionUpdatedAt) {
+      scheduleFreshnessCheckRef.current?.()
+    }
+  }, [activeSessionUpdatedAt])
+
+  // Schedule ONE timer for the earliest non-displayed tab reaching `PREVIEW_TAB_IDLE_TTL_MS`
+  // so background payloads are proactively released without waiting for a future user click.
+  const nextIdleExpiryAt = useMemo(
+    () => getNextPreviewTabIdleExpiryAt(workbenchState, activeWorkbenchSessionId),
+    [workbenchState, activeWorkbenchSessionId],
+  )
+  useEffect(() => {
+    if (nextIdleExpiryAt === undefined) return undefined
+    const delayMs = Math.max(0, nextIdleExpiryAt - Date.now())
+    const timer = window.setTimeout(() => {
+      setWorkbenchState((current) =>
+        dehydrateBackgroundPreviewPayloads(current, activeWorkbenchSessionIdRef.current),
+      )
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [nextIdleExpiryAt])
+
+  const previewWorkbench = useMemo<PreviewWorkbenchFlow>(
+    () => ({
+      tabs: activePreviewTabs,
+      activeTabId: activePreviewTab?.id,
+      activeTab: activePreviewTab,
+      onSelectTab: (tabId: string) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        if (!sessionId) return
+        const now = Date.now()
+        const targetTab = activePreviewTabsRef.current.find((tab) => tab.id === tabId)
+        const needsRehydrate = Boolean(
+          targetTab &&
+          targetTab.target &&
+          (isPreviewTabDehydrated(targetTab) ||
+            isPreviewTabIdleExpired(
+              workbenchStateRef.current,
+              sessionId,
+              sessionId,
+              targetTab,
+              now,
+            )),
+        )
+        setWorkbenchState((current) =>
+          activatePreviewTab(current, sessionId, tabId, now, sessionId),
+        )
+        if (needsRehydrate && targetTab?.target) {
+          void readProjectFileRef.current(sessionId, targetTab.target, {
+            pin: targetTab.pinned,
+            sideChatBackId: targetTab.sideChatBackId,
+          })
+        }
+      },
+      onPinTab: (tabId: string, pinned?: boolean) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        if (!sessionId) return
+        setWorkbenchState((current) => pinPreviewTab(current, sessionId, tabId, pinned))
+      },
+      onCloseTab: (tabId: string) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        if (!sessionId) return
+        cancelWorkbenchReadsWhere((entry) => entry.sessionId === sessionId && entry.tabId === tabId)
+        const remainingTabs = activePreviewTabsRef.current.filter((tab) => tab.id !== tabId)
+        setWorkbenchState((current) => closePreviewTab(current, sessionId, tabId))
+        if (remainingTabs.length === 0) {
+          setActiveWorkbenchSessionId(undefined)
+          setProjectFileSessionId(undefined)
+          setProjectFilePanelExpanded(false)
+        } else if (activePreviewTabRef.current?.id === tabId) {
+          const closingIdx = activePreviewTabsRef.current.findIndex((tab) => tab.id === tabId)
+          const neighbor =
+            remainingTabs[Math.min(Math.max(0, closingIdx), remainingTabs.length - 1)]
+          if (neighbor && isPreviewTabDehydrated(neighbor) && neighbor.target) {
+            void readProjectFileRef.current(sessionId, neighbor.target, {
+              pin: neighbor.pinned,
+              sideChatBackId: neighbor.sideChatBackId,
+            })
+          }
+        }
+      },
+      onCloseOtherTabs: (tabId: string) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        if (!sessionId) return
+        cancelWorkbenchReadsWhere((entry) => entry.sessionId === sessionId && entry.tabId !== tabId)
+        const kept = activePreviewTabsRef.current.find((tab) => tab.id === tabId)
+        setWorkbenchState((current) => closeOtherPreviewTabs(current, sessionId, tabId))
+        if (kept && isPreviewTabDehydrated(kept) && kept.target) {
+          void readProjectFileRef.current(sessionId, kept.target, {
+            pin: kept.pinned,
+            sideChatBackId: kept.sideChatBackId,
+          })
+        }
+      },
+      onCloseTabsToRight: (tabId: string) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        if (!sessionId) return
+        const anchorIdx = activePreviewTabsRef.current.findIndex((tab) => tab.id === tabId)
+        if (anchorIdx >= 0) {
+          const removedIds = new Set(
+            activePreviewTabsRef.current.slice(anchorIdx + 1).map((tab) => tab.id),
+          )
+          cancelWorkbenchReadsWhere(
+            (entry) => entry.sessionId === sessionId && removedIds.has(entry.tabId),
+          )
+        }
+        const anchorTab = anchorIdx >= 0 ? activePreviewTabsRef.current[anchorIdx] : undefined
+        const activeWasRemoved =
+          anchorIdx >= 0 &&
+          activePreviewTabsRef.current
+            .slice(anchorIdx + 1)
+            .some((tab) => tab.id === activePreviewTabRef.current?.id)
+        setWorkbenchState((current) => closePreviewTabsToRight(current, sessionId, tabId))
+        if (
+          activeWasRemoved &&
+          anchorTab &&
+          isPreviewTabDehydrated(anchorTab) &&
+          anchorTab.target
+        ) {
+          void readProjectFileRef.current(sessionId, anchorTab.target, {
+            pin: anchorTab.pinned,
+            sideChatBackId: anchorTab.sideChatBackId,
+          })
+        }
+      },
+      onViewModeChange: (mode: PreviewTabViewMode) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        const activeTab = activePreviewTabRef.current
+        if (!sessionId || !activeTab) return
+        setWorkbenchState((current) =>
+          updatePreviewTabUi(current, sessionId, activeTab.id, { viewMode: mode }),
+        )
+      },
+      onHtmlViewportChange: (viewport: HtmlViewportMode) => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        const activeTab = activePreviewTabRef.current
+        if (!sessionId || !activeTab) return
+        setWorkbenchState((current) =>
+          updatePreviewTabUi(current, sessionId, activeTab.id, { htmlViewport: viewport }),
+        )
+      },
+      onStartComment: () => {
+        const sessionId = activeWorkbenchSessionIdRef.current
+        const activeTab = activePreviewTabRef.current
+        if (!sessionId || !activeTab || activeTab.pinned) return
+        setWorkbenchState((current) => pinPreviewTab(current, sessionId, activeTab.id, true))
+      },
+    }),
+    [activePreviewTabs, activePreviewTab, cancelWorkbenchReadsWhere, setProjectFileSessionId],
+  )
 
   return {
     projectFilePanel,
@@ -1084,6 +2015,7 @@ export function useWorkspacePanels({
     setProjectFilePanelExpanded,
     skillDocumentPanel,
     richPreviewPanel,
+    previewWorkbench,
     messageNavigation,
     setMessageNavigation,
     overlayCloseToken,

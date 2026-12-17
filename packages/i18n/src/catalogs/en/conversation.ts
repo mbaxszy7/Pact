@@ -1364,7 +1364,7 @@ export const enConversationCatalog = {
   'message.preview.expand_title': 'Expand in side pane',
   'message.preview.copy_code': 'Copy',
   'message.preview.copied_code': 'Copied',
-  'message.preview.too_large': 'Preview unavailable (payload exceeds 256 KiB)',
+  'message.preview.too_large': 'Preview unavailable (payload exceeds 1 MiB)',
   'message.preview.render_error': 'Unable to render preview',
   'message.preview.streaming': 'Preview available when message finishes',
   'message.preview.paused_offscreen': 'Preview paused offscreen',
@@ -1382,6 +1382,9 @@ export const enConversationCatalog = {
   'message.preview.image_loading': 'Loading image…',
   'message.preview.image_unavailable': 'Image preview unavailable',
   'message.preview.image_open_aria': 'Inspect image {name}',
+  'message.preview.image_open_panel_aria': 'Open {name} in side panel',
+  'message.preview.image_open_panel_title': 'Open in panel',
+  'message.preview.image_fullscreen_title': 'Full screen',
 
   // Cross-session provenance & Lead session control receipts
   'conversation.cross_session.from': 'From {source}',
@@ -1497,10 +1500,14 @@ export const enConversationCatalog = {
     'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.',
   'conversation.notice.interrupted_unconfirmed':
     'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.',
-  'conversation.notice.session_occupied':
-    'This {agent} session is open in another window or terminal. Close it there, then send again.',
-  'conversation.notice.session_archived':
-    'This {agent} session is archived. Unarchive it in {agent} or update {agent}, then send again.',
+  'conversation.notice.session_occupied': '{agent} is busy in another window.',
+  'conversation.notice.session_archived': 'This {agent} thread is archived.',
+  'conversation.notice.fork_continue_button': 'Fork & continue',
+  'conversation.notice.fork_continue_pending': 'Forking…',
+  'conversation.notice.fork_continue_done': 'Forked to a new thread. Ready to send.',
+  'conversation.notice.continue_fresh_button': 'Continue in new thread',
+  'conversation.notice.continue_fresh_pending': 'Switching…',
+  'conversation.notice.continue_fresh_done': 'Switched to a new thread with prior context.',
   'conversation.notice.auth_expired':
     '{agent} sign-in expired. Sign in again to continue this session.',
   'conversation.notice.quota_limit':

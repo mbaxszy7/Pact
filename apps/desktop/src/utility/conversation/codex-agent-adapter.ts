@@ -42,14 +42,16 @@ import type {
   CodexAppServerConnection,
   CodexConnectionDiagnostics,
 } from './codex-app-server-connection'
+import type { CodexWriterReleaseTracker } from './codex/writer-release-tracker'
 
-import { AgentExecutionError } from './agent-execution-error'
+import { AgentExecutionError, classifyAgentError } from './agent-execution-error'
 import { CodexConnectionManager } from './codex/connection-and-settings'
 import {
   canDelegateOnCodexTurn,
   type CodexConnectionCapabilities,
 } from './codex/connection-capabilities'
 import { CodexLifecycleCoordinator } from './codex/fork-and-rebuild'
+import { unsubscribeAndConfirmCodexThreadUnload } from './codex/thread-open'
 import { CodexTurnSession } from './codex/turn-session'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
@@ -107,6 +109,7 @@ export class CodexAgentAdapter implements AgentAdapter {
     nativeReadOptions: { storageRoot?: string } = {},
     ipcTraffic?: LogicalIpcWorkerTraffic,
     shouldDeferIdleDisconnect?: () => boolean,
+    writerReleaseTracker?: CodexWriterReleaseTracker,
   ) {
     const evidenceCacheWork = new NativeWorkingMemory().reserve(0)
     const terminalEvidence = new Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>()
@@ -134,6 +137,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       nativeReadOptions,
       ipcTraffic,
       shouldDeferIdleDisconnect,
+      writerReleaseTracker,
       latestExecutorId: randomUUID(),
       evidenceCacheWork,
       terminalEvidence,
@@ -214,6 +218,168 @@ export class CodexAgentAdapter implements AgentAdapter {
 
   setSkillCatalogListener(listener: (() => void) | undefined): void {
     this.runtime.skillCatalogChanged = listener
+  }
+
+  releaseIdleLoadedThread(threadId: string, signal: AbortSignal): Promise<boolean> {
+    return this.connections.releaseIdleLoadedThread(threadId, signal)
+  }
+
+  /**
+   * Losslessly forks an occupied Codex thread into a fresh Pact-owned thread without touching the
+   * source thread's cross-process OS writer lock. Returns the new `forkedThreadId` and `executorId`.
+   */
+  async forkOccupiedThread(
+    input: {
+      readonly nativeSessionId: string
+      readonly cwd: string
+      readonly roleId?: string | undefined
+      readonly sideChat?: boolean | undefined
+      readonly model?: string | null | undefined
+      readonly effort?: string | null | undefined
+      readonly permissionMode?: import('@pact/contracts').SessionPermissionMode | undefined
+      readonly readOnly?: boolean | undefined
+      readonly canDispatch?: (() => boolean) | undefined
+    },
+    signal: AbortSignal,
+  ): Promise<{ readonly forkedThreadId: string; readonly executorId: string }> {
+    if (this.runtime.disposed || this.runtime.disposal) {
+      throw new AgentExecutionError('agent_process_crash', 'Codex is shutting down.', false)
+    }
+    if (this.runtime.running) {
+      throw new AgentExecutionError(
+        'protocol_error',
+        'This Codex connection already has an active Run.',
+        false,
+      )
+    }
+    const connection = await this.connections.ensureConnection(input.cwd, signal)
+    await this.connections.initializeConnection(connection, signal)
+    const isSideChat = input.sideChat === true
+    const mcpServerName = resolvePactMcpServerName({
+      roleId: input.roleId ?? LEAD_ROLE_ID,
+      subagentDepth: 0,
+      hasReviewTool: false,
+      isSideChat,
+    })
+    const peerUrl = await this.runtime.peerToolServer.start(mcpServerName, { sideChat: isSideChat })
+    const toolConfig = await this.connections.pactToolConfig(
+      connection,
+      peerUrl,
+      input.cwd,
+      signal,
+      input.permissionMode,
+      {
+        serverName: mcpServerName,
+        readOnly: input.readOnly,
+      },
+    )
+    const forkConfig = Object.fromEntries(
+      Object.entries(toolConfig.config).filter(
+        ([key, value]) =>
+          key !== 'sandbox_workspace_write' ||
+          (value !== null && typeof value === 'object' && !Array.isArray(value)),
+      ),
+    )
+    const forkParams: Record<string, unknown> = {
+      threadId: input.nativeSessionId,
+      cwd: input.cwd,
+      excludeTurns: true,
+      deferGoalContinuation: true,
+      config: {
+        ...forkConfig,
+        ...(input.effort ? { model_reasoning_effort: input.effort } : {}),
+      },
+      ...toolConfig.nativePolicy,
+      ...(input.model ? { model: input.model } : {}),
+    }
+    if (input.canDispatch && !input.canDispatch()) {
+      throw new AgentExecutionError(
+        'protocol_error',
+        'Occupied Codex recovery eligibility changed before fork dispatch.',
+        false,
+      )
+    }
+    const forkOp = connection.requestOwned('thread/fork', forkParams, {
+      timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
+      signal,
+      ...(input.canDispatch ? { canDispatch: input.canDispatch } : {}),
+      onLateReply: (lateMsg) => {
+        if (Reflect.get(lateMsg, 'error')) return
+        const lateResult = Reflect.get(lateMsg, 'result')
+        const lateThread =
+          lateResult && typeof lateResult === 'object'
+            ? Reflect.get(lateResult, 'thread')
+            : undefined
+        const lateThreadId =
+          lateThread && typeof lateThread === 'object' ? Reflect.get(lateThread, 'id') : undefined
+        if (
+          typeof lateThreadId === 'string' &&
+          lateThreadId &&
+          lateThreadId !== input.nativeSessionId
+        ) {
+          void unsubscribeAndConfirmCodexThreadUnload(connection, lateThreadId, 1_000).then(
+            (unloaded) => {
+              if (!unloaded) {
+                this.connections.rememberThread(lateThreadId)
+                this.runtime.loadedThreadOwnersEvicted = true
+              }
+              return undefined
+            },
+          )
+        }
+      },
+    })
+    const response = await forkOp.result
+    if (Reflect.get(response, 'error')) {
+      throw classifyAgentError(new Error(JSON.stringify(Reflect.get(response, 'error'))))
+    }
+    const result = Reflect.get(response, 'result')
+    const thread = result && typeof result === 'object' ? Reflect.get(result, 'thread') : undefined
+    const forkedThreadId =
+      thread && typeof thread === 'object' ? Reflect.get(thread, 'id') : undefined
+    if (
+      typeof forkedThreadId !== 'string' ||
+      !forkedThreadId ||
+      forkedThreadId === input.nativeSessionId
+    ) {
+      throw new AgentExecutionError(
+        'runtime_incompatible',
+        'Codex did not return a valid forked thread identity.',
+        false,
+      )
+    }
+    // Always attempt confirmed unload so the next turn resumes with fresh per-turn MCP config
+    // and Pact does not hold an idle writer lock while the user edits their draft.
+    const unloaded = await unsubscribeAndConfirmCodexThreadUnload(connection, forkedThreadId, 1_000)
+    if (!unloaded) {
+      // Force cold reconnect on the next turn so turn-session never reuses stale fork MCP config.
+      this.connections.rememberThread(forkedThreadId)
+      this.runtime.loadedThreadOwnersEvicted = true
+    }
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Codex occupied thread fork cancelled.')
+    }
+    this.connections.scheduleIdleDisconnect()
+    return { forkedThreadId, executorId: connection.executorId }
+  }
+
+  async unsubscribeThreadBestEffort(threadId: string): Promise<void> {
+    if (!this.runtime.connection?.isOpen) return
+    const unloaded = await unsubscribeAndConfirmCodexThreadUnload(
+      this.runtime.connection,
+      threadId,
+      1_000,
+    )
+    if (unloaded) {
+      this.runtime.loadedThreadIds.delete(threadId)
+      this.runtime.loadedThreadConfigurations.delete(threadId)
+      this.runtime.loadedThreadOwners.delete(threadId)
+    } else {
+      this.connections.rememberThread(threadId)
+      this.runtime.loadedThreadOwnersEvicted = true
+    }
   }
 
   retireSourceGrant(owner: { runId: string; grant: string }): void {

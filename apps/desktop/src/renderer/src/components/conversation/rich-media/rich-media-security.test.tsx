@@ -11,11 +11,14 @@ import { MessageMarkdown, type ProjectFileTarget } from '../MessageMarkdown'
 import { parseDeclarativeChart } from './ChartEmbed'
 import {
   buildSandboxedHtmlSrcdoc,
+  countExternalHtmlResources,
   HTML_SANDBOX_CSP,
   HTML_SANDBOX_MAX_HEIGHT,
   HTML_SANDBOX_MIN_HEIGHT,
   isFullHtmlDocument,
   parseEmbedHeightMessage,
+  parseSandboxExternalLinkMessage,
+  parseSandboxShortcutMessage,
 } from './html-sandbox'
 import { HtmlSandboxEmbed } from './HtmlSandboxEmbed'
 import {
@@ -31,6 +34,7 @@ import { MAX_RICH_PAYLOAD_BYTES, RichPreviewContext } from './rich-media-types'
 import { RichPreviewInspectorPanel } from './RichPreviewInspectorPanel'
 import { sanitizeSvgDocument, sanitizeSvgMarkup } from './svg-sanitizer'
 import {
+  clearWorkspaceImageCache,
   getWorkspaceImageSchedulerStatsForTests,
   MAX_DEFERRED_IMAGE_WAITERS,
   MAX_PENDING_IMAGE_QUEUE,
@@ -153,7 +157,7 @@ describe('HTML sandbox isolation & CSP hardening', () => {
     ).toBeUndefined()
   })
 
-  it('never mounts iframe while streaming, mounts strict allow-scripts sandbox once complete, and degrades >256 KiB', async () => {
+  it('never mounts iframe while streaming, mounts strict allow-scripts sandbox once complete, and degrades >1 MiB', async () => {
     const htmlFence = '```html preview\n<div>Hello card</div>\n```'
     const { container, rerender } = render(
       <MessageMarkdown content={htmlFence} streaming onOpenProjectFile={() => undefined} />,
@@ -248,6 +252,87 @@ describe('HTML sandbox isolation & CSP hardening', () => {
     releaseHtmlIframeSlot('vis-2')
     expect(granted).toEqual(['vis-1'])
     expect(activeHtmlIframeCount()).toBe(MAX_ACTIVE_HTML_IFRAMES)
+  })
+
+  it('omits body padding in fullHeight mode, validates shortcut/external-link bridge messages, and counts external CDN resources', () => {
+    const inlineSrcdoc = buildSandboxedHtmlSrcdoc('<p>Inline</p>', {
+      theme: 'light',
+      token: TEST_NONCE,
+      fullHeight: false,
+    })
+    const fullHeightSrcdoc = buildSandboxedHtmlSrcdoc('<p>Full</p>', {
+      theme: 'light',
+      token: TEST_NONCE,
+      fullHeight: true,
+    })
+    expect(inlineSrcdoc).toContain('body { padding: 12px;')
+    expect(fullHeightSrcdoc).not.toContain('body { padding: 12px;')
+    expect(MAX_RICH_PAYLOAD_BYTES).toBe(1024 * 1024)
+
+    const iframe = document.createElement('iframe')
+    document.body.append(iframe)
+    const fakeWin = iframe.contentWindow!
+
+    expect(
+      parseSandboxShortcutMessage(
+        {
+          source: fakeWin,
+          data: { type: 'pact-sandbox-shortcut', token: TEST_NONCE, action: 'escape' },
+        },
+        fakeWin,
+        TEST_NONCE,
+      ),
+    ).toBe('escape')
+    expect(
+      parseSandboxShortcutMessage(
+        {
+          source: fakeWin,
+          data: { type: 'pact-sandbox-shortcut', token: OTHER_NONCE, action: 'toggle-expand' },
+        },
+        fakeWin,
+        TEST_NONCE,
+      ),
+    ).toBeUndefined()
+    expect(
+      parseSandboxExternalLinkMessage(
+        {
+          source: fakeWin,
+          data: {
+            type: 'pact-sandbox-external-link',
+            token: TEST_NONCE,
+            href: 'https://example.com/docs',
+          },
+        },
+        fakeWin,
+        TEST_NONCE,
+      ),
+    ).toBe('https://example.com/docs')
+    expect(
+      parseSandboxExternalLinkMessage(
+        {
+          source: window,
+          data: {
+            type: 'pact-sandbox-external-link',
+            token: TEST_NONCE,
+            href: 'https://evil.example',
+          },
+        },
+        fakeWin,
+        TEST_NONCE,
+      ),
+    ).toBeUndefined()
+
+    expect(
+      countExternalHtmlResources(
+        [
+          '<link rel="stylesheet" href="https://cdn.example/app.css">',
+          '<script src="https://cdn.example/app.js"></script>',
+          '<img src="//cdn.example/logo.png">',
+          '<style>@import url("https://fonts.example/inter.css");</style>',
+          '<img src="data:image/png;base64,AA==">',
+        ].join('\n'),
+      ),
+    ).toBe(4)
   })
 
   it('delivers pact-render at most once per iframe instance across duplicate ready signals and theme changes', async () => {
@@ -558,10 +643,10 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     expect(projection).toBe(markdownVisibleProjection(md))
   })
 
-  it('adds one-click Preview button next to workspace .html links and blocks external image fetches', async () => {
+  it('opens workspace .html links directly without a redundant Preview button and blocks external image fetches', async () => {
     const onOpenProjectFile = vi.fn<(target: ProjectFileTarget) => void>()
     const readProjectImage = vi.fn<
-      (input: { sessionId: string; path: string }) => Promise<{
+      (input: { sessionId: string; path: string; literalPath?: boolean }) => Promise<{
         ok: true
         value: {
           sessionId: string
@@ -601,10 +686,11 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
       </RichPreviewContext.Provider>,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    // No redundant sibling Preview button; clicking the link directly opens the HTML file in preview
+    expect(screen.queryByRole('button', { name: 'Preview' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'mockup.html' }))
     expect(onOpenProjectFile).toHaveBeenCalledExactlyOnceWith({
       path: 'docs/mockup.html',
-      initialView: 'preview',
     })
 
     // External image URL NEVER mounts an <img>; renders external <a> instead
@@ -618,6 +704,7 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     expect(readProjectImage).toHaveBeenCalledExactlyOnceWith({
       sessionId: 'sess-1',
       path: 'docs/ui.png',
+      literalPath: true,
     })
   })
 
@@ -994,5 +1081,189 @@ describe('Declarative chart, KaTeX, Diff, GitHub Alerts, HTML links, and local i
     )
     expect(container.querySelector('[data-pact-svg-embed]')).not.toBeNull()
     expect(container.querySelector('pre')).toBeNull()
+  })
+
+  it('WorkspaceImageEmbed shares ONE IntersectionObserver across embeds, unmounts off-screen img, reloads on TTL expiry, and preserves active slots across clearWorkspaceImageCache', async () => {
+    const tinyDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+    // 1. Single shared IntersectionObserver across 6 embeds + off-screen unmounts <img>
+    let observerInstances = 0
+    let observerCallback!: (entries: IntersectionObserverEntry[]) => void
+    const observed = new Set<Element>()
+    const originalIO = globalThis.IntersectionObserver
+    class FakeIntersectionObserver {
+      constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
+        observerInstances += 1
+        observerCallback = cb
+      }
+      observe(el: Element): void {
+        observed.add(el)
+      }
+      unobserve(el: Element): void {
+        observed.delete(el)
+      }
+      disconnect(): void {
+        observed.clear()
+      }
+    }
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      configurable: true,
+      writable: true,
+      value: FakeIntersectionObserver,
+    })
+
+    const readProjectImage = vi.fn<
+      (input: { sessionId: string; path: string }) => Promise<{
+        ok: true
+        value: {
+          sessionId: string
+          relativePath: string
+          mimeType: 'image/png'
+          byteLength: number
+          dataUrl: string
+        }
+      }>
+    >(async ({ sessionId, path }) => ({
+      ok: true as const,
+      value: {
+        sessionId,
+        relativePath: path,
+        mimeType: 'image/png' as const,
+        byteLength: 68,
+        dataUrl: tinyDataUrl,
+      },
+    }))
+    Object.defineProperty(window, 'pact', {
+      configurable: true,
+      value: { readProjectImage },
+    })
+
+    try {
+      let now = Date.now()
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const view = render(
+        <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+          {Array.from({ length: 6 }, (_, i) => (
+            <WorkspaceImageEmbed key={i} src={`docs/io-${i}.png`} alt={`IO ${i}`} />
+          ))}
+        </RichPreviewContext.Provider>,
+      )
+      expect(observerInstances).toBe(1)
+      expect(getWorkspaceImageSchedulerStatsForTests().observedElements).toBe(6)
+      // Initially off-screen -> 0 bridge reads
+      expect(readProjectImage).toHaveBeenCalledTimes(0)
+
+      // Bring first embed into viewport -> loads 1 image
+      const firstEl = [...observed][0]!
+      observerCallback([
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal IntersectionObserverEntry test double.
+        { target: firstEl, isIntersecting: true } as IntersectionObserverEntry,
+      ])
+      await waitFor(() => {
+        expect(view.container.querySelectorAll('img')).toHaveLength(1)
+      })
+      expect(readProjectImage).toHaveBeenCalledTimes(1)
+
+      // Scroll first embed back off-screen -> unmounts <img> to release decoded bitmap
+      observerCallback([
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal IntersectionObserverEntry test double.
+        { target: firstEl, isIntersecting: false } as IntersectionObserverEntry,
+      ])
+      await waitFor(() => {
+        expect(view.container.querySelectorAll('img')).toHaveLength(0)
+      })
+
+      // Bring back on-screen, then advance clock past 30s TTL -> clicking expired embed reloads cleanly
+      observerCallback([
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal IntersectionObserverEntry test double.
+        { target: firstEl, isIntersecting: true } as IntersectionObserverEntry,
+      ])
+      await waitFor(() => {
+        expect(view.container.querySelectorAll('img')).toHaveLength(1)
+      })
+      now += 60_000
+      fireEvent.click(view.container.querySelector('button')!)
+      await waitFor(() => {
+        expect(readProjectImage.mock.calls.length).toBeGreaterThanOrEqual(2)
+      })
+      view.unmount()
+    } finally {
+      Object.defineProperty(globalThis, 'IntersectionObserver', {
+        configurable: true,
+        writable: true,
+        value: originalIO,
+      })
+    }
+
+    // 2. clearWorkspaceImageCache clears deferredWaiters BEFORE pendingQueue and retains physical activeClientReads
+    resetWorkspaceImageCacheForTests()
+    const pendingResolvers: Array<() => void> = []
+    const slowRead = vi.fn<
+      (input: { sessionId: string; path: string }) => Promise<{
+        ok: true
+        value: {
+          sessionId: string
+          relativePath: string
+          mimeType: 'image/png'
+          byteLength: number
+          dataUrl: string
+        }
+      }>
+    >(
+      ({ sessionId, path }) =>
+        new Promise<{
+          ok: true
+          value: {
+            sessionId: string
+            relativePath: string
+            mimeType: 'image/png'
+            byteLength: number
+            dataUrl: string
+          }
+        }>((resolve) => {
+          pendingResolvers.push(() =>
+            resolve({
+              ok: true,
+              value: {
+                sessionId,
+                relativePath: path,
+                mimeType: 'image/png',
+                byteLength: 68,
+                dataUrl: tinyDataUrl,
+              },
+            }),
+          )
+        }),
+    )
+    Object.defineProperty(window, 'pact', {
+      configurable: true,
+      value: { readProjectImage: slowRead },
+    })
+    const total = MAX_PENDING_IMAGE_QUEUE + 5
+    const hostView = render(
+      <RichPreviewContext.Provider value={TEST_PREVIEW_CTX}>
+        {Array.from({ length: total }, (_, i) => (
+          <WorkspaceImageEmbed key={i} src={`docs/host-a-${i}.png`} alt={`HostA ${i}`} />
+        ))}
+      </RichPreviewContext.Provider>,
+    )
+    expect(getWorkspaceImageSchedulerStatsForTests().active).toBe(3)
+    expect(getWorkspaceImageSchedulerStatsForTests().deferred).toBe(2)
+
+    // Host switch calls clearWorkspaceImageCache: deferred & queued drop to 0, zero new IPCs dispatched,
+    // and physical activeClientReads stays at 3 until the old host's in-flight calls settle!
+    const callsBeforeClear = slowRead.mock.calls.length
+    clearWorkspaceImageCache()
+    expect(getWorkspaceImageSchedulerStatsForTests().deferred).toBe(0)
+    expect(getWorkspaceImageSchedulerStatsForTests().queued).toBe(0)
+    expect(getWorkspaceImageSchedulerStatsForTests().active).toBe(3)
+    expect(slowRead).toHaveBeenCalledTimes(callsBeforeClear)
+
+    for (const finish of pendingResolvers.splice(0)) finish()
+    await waitFor(() => {
+      expect(getWorkspaceImageSchedulerStatsForTests().active).toBe(0)
+    })
+    hostView.unmount()
   })
 })

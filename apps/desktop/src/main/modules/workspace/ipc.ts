@@ -14,6 +14,12 @@ import {
   projectNameChangeSchema,
   projectFileReadInputSchema,
   projectImageReadInputSchema,
+  localFileRevealInputSchema,
+  localHtmlBrowserOpenInputSchema,
+  type ProjectImage,
+  type RemoteProjectImageChunkInput,
+  type RemoteProjectImageChunkResult,
+  type RpcResult,
   projectSessionDefaultsGetInputSchema,
   projectSessionDefaultsResetInputSchema,
   projectSessionDefaultsSaveInputSchema,
@@ -63,9 +69,12 @@ import {
   workspaceChangesUndoInputSchema,
 } from '@pact/contracts'
 
+import type { MediaPreviewGrantRegistry } from '../../media-preview-grant-registry'
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
 import type { ExternalEditorLauncher } from './external-editor-launcher'
+import type { LocalFileRevealer } from './local-file-reveal'
+import type { LocalHtmlBrowserOpener } from './local-html-browser'
 import type { ProjectCatalogController } from './project-catalog-controller'
 
 const REMOTE_TARGET_HOST_KEY_RE = /^remote:[a-f0-9]{32}$/u
@@ -159,7 +168,23 @@ export function registerWorkspaceIpcHandlers(
   rawUtilityClient: UtilityProcessClient,
   projectCatalog: ProjectCatalogController,
   externalEditors?: ExternalEditorLauncher,
-  options?: { readonly remoteRoutingEnabled?: boolean },
+  options?: {
+    readonly remoteRoutingEnabled?: boolean
+    readonly isRemoteActive?: (() => boolean) | undefined
+    readonly getActiveRemoteHostId?: (() => string | null) | undefined
+    readonly getRemoteSyncEpoch?: (() => string | undefined) | undefined
+    readonly readRemoteProjectImageChunk?:
+      | ((
+          expectedHostId: string,
+          expectedSyncEpoch: string,
+          input: RemoteProjectImageChunkInput,
+          signal?: AbortSignal,
+        ) => Promise<RpcResult<RemoteProjectImageChunkResult>>)
+      | undefined
+    readonly mediaPreviewGrants?: MediaPreviewGrantRegistry | undefined
+    readonly localFileRevealer?: LocalFileRevealer | undefined
+    readonly localHtmlBrowserOpener?: LocalHtmlBrowserOpener | undefined
+  },
 ): () => void {
   const remoteRoutingEnabled = Boolean(options?.remoteRoutingEnabled)
   const utilityClient: UtilityProcessClient = remoteRoutingEnabled
@@ -712,6 +737,23 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.projectPreviewCancel, (event, rawRequestId: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (
+      typeof rawRequestId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(rawRequestId)
+    ) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid preview cancel request.' },
+      })
+    }
+    return (
+      utilityClient.cancelProjectPreviewRead?.(rawRequestId) ??
+      Promise.resolve({ ok: true as const, value: { ready: true as const } })
+    )
+  })
+
   ipcMain.handle(IPC_CHANNELS.projectFileRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = projectFileReadInputSchema.safeParse(rawInput)
@@ -723,15 +765,241 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
-  ipcMain.handle(IPC_CHANNELS.projectImageRead, (event, rawInput: unknown) => {
+  ipcMain.handle(
+    IPC_CHANNELS.projectImageRead,
+    async (event, rawInput: unknown): Promise<RpcResult<ProjectImage>> => {
+      trust.assertTrustedMainFrame(event)
+      const input = projectImageReadInputSchema.safeParse(rawInput)
+      if (!input.success) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'This image link is invalid.' },
+        }
+      }
+      const hostIdBefore = options?.getActiveRemoteHostId?.() ?? null
+      const syncEpochBefore = hostIdBefore ? options?.getRemoteSyncEpoch?.() : undefined
+      const remoteActive = hostIdBefore !== null || (options?.isRemoteActive?.() ?? false)
+      // Fail fast while the remote transport is reconnecting instead of waiting up to 8s and
+      // minting a host stream grant that would be rejected on missing initial sync epoch.
+      if (
+        remoteActive &&
+        hostIdBefore !== null &&
+        options?.getRemoteSyncEpoch &&
+        !syncEpochBefore
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'RUNTIME_UNAVAILABLE',
+            message: 'Remote host is reconnecting. Try again shortly.',
+          },
+        }
+      }
+      const mediaGrants = options?.mediaPreviewGrants
+      const mintGuard = mediaGrants?.beginSenderMint(event.sender)
+      try {
+        const result = await utilityClient.readProjectImage(
+          input.data,
+          false,
+          !remoteActive && mediaGrants && !input.data.metadataOnly
+            ? { streamGrant: true }
+            : undefined,
+        )
+        if (!result.ok) return result
+        const { streamGrantMeta, remoteStreamId, ...publicFields } = result.value
+
+        if (publicFields.metadataOnly) {
+          return { ok: true, value: publicFields }
+        }
+
+        const verifySenderStillTrusted = (): boolean => {
+          if (event.sender.isDestroyed()) return false
+          try {
+            trust.assertTrustedMainFrame(event)
+            return true
+          } catch {
+            return false
+          }
+        }
+
+        // Strict trust boundary separation:
+        // - Remote calls MUST NEVER accept local `streamGrantMeta` from a Remote Host.
+        // - Local calls MUST NEVER accept `remoteStreamId`.
+        if (remoteActive) {
+          if (remoteStreamId) {
+            if (
+              !mediaGrants ||
+              !mintGuard ||
+              !mintGuard.isValid() ||
+              !verifySenderStillTrusted() ||
+              !hostIdBefore ||
+              !syncEpochBefore ||
+              !options?.readRemoteProjectImageChunk ||
+              options.getActiveRemoteHostId?.() !== hostIdBefore ||
+              options.getRemoteSyncEpoch?.() !== syncEpochBefore
+            ) {
+              return {
+                ok: false,
+                error: {
+                  code: 'RUNTIME_UNAVAILABLE',
+                  message: 'Remote image streaming is unavailable or host connection changed.',
+                },
+              }
+            }
+            const readChunk = options.readRemoteProjectImageChunk
+            const mediaUrl = mediaGrants.mintRemoteStreamGrant(
+              event.sender,
+              {
+                hostId: hostIdBefore,
+                streamId: remoteStreamId,
+                byteLength: publicFields.byteLength,
+                mimeType: publicFields.mimeType,
+                // ActiveHostRouter validates every chunk response once at the transport boundary.
+                fetchChunk: async (offset, length, signal) => {
+                  if (signal.aborted) {
+                    return {
+                      ok: false,
+                      error: { code: 'TIMEOUT', message: 'Remote image stream cancelled.' },
+                    }
+                  }
+                  return readChunk(
+                    hostIdBefore,
+                    syncEpochBefore,
+                    {
+                      streamId: remoteStreamId,
+                      offset,
+                      length,
+                    },
+                    signal,
+                  )
+                },
+              },
+              publicFields.revision,
+              mintGuard,
+            )
+            if (!mediaUrl) {
+              return {
+                ok: false,
+                error: {
+                  code: 'RUNTIME_UNAVAILABLE',
+                  message: 'Image preview window is closing.',
+                },
+              }
+            }
+            return {
+              ok: true,
+              value: {
+                ...publicFields,
+                mediaUrl,
+              },
+            }
+          }
+          if (!publicFields.dataUrl) {
+            return {
+              ok: false,
+              error: { code: 'INTERNAL', message: 'Remote image preview payload was empty.' },
+            }
+          }
+          return { ok: true, value: publicFields }
+        }
+
+        if (streamGrantMeta) {
+          if (!mediaGrants) {
+            return {
+              ok: false,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE',
+                message: 'Local media streaming is unavailable.',
+              },
+            }
+          }
+          if (!mintGuard || !mintGuard.isValid() || !verifySenderStillTrusted()) {
+            return {
+              ok: false,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE',
+                message: 'Image preview window navigated or closed.',
+              },
+            }
+          }
+          const mediaUrl = mediaGrants.mintGrant(
+            event.sender,
+            streamGrantMeta,
+            publicFields.revision,
+            mintGuard,
+          )
+          if (!mediaUrl) {
+            return {
+              ok: false,
+              error: {
+                code: 'RUNTIME_UNAVAILABLE',
+                message: 'Image preview window is closing.',
+              },
+            }
+          }
+          return {
+            ok: true,
+            value: {
+              ...publicFields,
+              mediaUrl,
+            },
+          }
+        }
+        if (!publicFields.mediaUrl && !publicFields.dataUrl) {
+          return {
+            ok: false,
+            error: { code: 'INTERNAL', message: 'Image preview payload was empty.' },
+          }
+        }
+        return { ok: true, value: publicFields }
+      } finally {
+        mintGuard?.release()
+      }
+    },
+  )
+
+  ipcMain.handle(IPC_CHANNELS.localFileReveal, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
-    const input = projectImageReadInputSchema.safeParse(rawInput)
-    return input.success
-      ? utilityClient.readProjectImage(input.data)
-      : Promise.resolve({
-          ok: false as const,
-          error: { code: 'VALIDATION' as const, message: 'This image link is invalid.' },
-        })
+    const input = localFileRevealInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'This file path is invalid.' },
+      })
+    }
+    if (!options?.localFileRevealer) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Local file manager integration is unavailable.',
+        },
+      })
+    }
+    return options.localFileRevealer.reveal(input.data, () => trust.assertTrustedMainFrame(event))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.localHtmlBrowserOpen, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = localHtmlBrowserOpenInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'This HTML file path is invalid.' },
+      })
+    }
+    if (!options?.localHtmlBrowserOpener) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Local browser integration is unavailable.',
+        },
+      })
+    }
+    return options.localHtmlBrowserOpener.open(input.data, () =>
+      trust.assertTrustedMainFrame(event),
+    )
   })
 
   ipcMain.handle(IPC_CHANNELS.workspaceChangesRead, (event, rawInput: unknown) => {
@@ -1059,6 +1327,11 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionSpeedSave)
     ipcMain.removeHandler(IPC_CHANNELS.projectFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.projectImageRead)
+    ipcMain.removeHandler(IPC_CHANNELS.projectPreviewCancel)
+    ipcMain.removeHandler(IPC_CHANNELS.localFileReveal)
+    options?.localFileRevealer?.dispose()
+    ipcMain.removeHandler(IPC_CHANNELS.localHtmlBrowserOpen)
+    options?.localHtmlBrowserOpener?.dispose()
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangeFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceChangesUndo)

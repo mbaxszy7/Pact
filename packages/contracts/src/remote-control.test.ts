@@ -4,9 +4,14 @@ import {
   auditRemoteRpcRequest,
   formatPairingCode,
   formatSasDisplay,
+  isRemoteSensitivePath,
   parsePairingCode,
   REMOTE_ALLOWED_RPC_METHODS,
+  REMOTE_PROJECT_IMAGE_CHUNK_BYTES,
   remoteControlStatusSchema,
+  remoteProjectImageChunkInputSchema,
+  remoteProjectImageChunkResultSchema,
+  validateRemoteProjectPreviewPath,
   validateRemoteRelayUrl,
   validateRemoteWorkspaceRelativePath,
 } from './remote-control.js'
@@ -142,7 +147,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     expect(targetHostKeySchema.safeParse('other').success).toBe(false)
   })
 
-  it('blocks absolute, traversal, URL-encoded, query, and sensitive paths across all file/diff/comment RPCs', () => {
+  it('blocks absolute, traversal, URL-encoded, query, and sensitive paths across diff/undo/comment RPCs and validates same-Project preview paths safely', () => {
     const forbiddenPaths = [
       '/etc/passwd',
       'file:///etc/passwd',
@@ -167,8 +172,6 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     for (const badPath of forbiddenPaths) {
       expect(validateRemoteWorkspaceRelativePath(badPath).ok).toBe(false)
       for (const method of [
-        'project-file.read.request',
-        'project-image.read.request',
         'working-tree-diff.file-read.request',
         'session-diff.file-read.request',
         'workspace-changes.file-read.request',
@@ -194,6 +197,91 @@ describe('auditRemoteRpcRequest & path security guards', () => {
           connOwnerKey,
         ).ok,
       ).toBe(false)
+    }
+
+    // Remote read-only preview paths STILL reject UNC, home, traversal, encoded separators/dots,
+    // non-local file://, query/fragment, Windows device names, and sensitive files in BOTH relative and absolute forms.
+    const forbiddenPreviewPaths = [
+      '\\\\server\\share\\secret.txt',
+      'file://server/share/secret.txt',
+      '~/.ssh/id_ed25519',
+      '../outside.txt',
+      'src/../../outside.txt',
+      '/repo/../etc/passwd',
+      'file:///repo/%2e%2e/etc/passwd',
+      'file:///repo/sub%2fsecret.txt',
+      'file:///repo/sub%5csecret.txt',
+      'file:///repo/a%00.png',
+      'C:\\repo\\CON.txt',
+      'C:\\repo\\NUL',
+      '/repo/.env',
+      '/repo/.env.local',
+      'file:///C:/repo/apps/desktop/.env.production',
+      '/repo/.git/config',
+      'file:///repo/.git/hooks/pre-commit',
+      'C:\\repo\\certs\\server.pem',
+      '/repo/keys/id_ed25519',
+      '/repo/config/auth.json',
+      'C:\\repo\\.npmrc',
+      '.ssh%2fdiagram.png',
+      'keys%2fid_ed25519?.png',
+      'docs/a.png#frag',
+      'sandbox:/tmp/a.png',
+      'https://example.com/a.png',
+    ]
+    for (const badPreviewPath of forbiddenPreviewPaths) {
+      expect(validateRemoteProjectPreviewPath(badPreviewPath).ok).toBe(false)
+      for (const method of ['project-file.read.request', 'project-image.read.request']) {
+        expect(
+          auditRemoteRpcRequest(
+            method,
+            { input: { sessionId, path: badPreviewPath } },
+            connOwnerKey,
+          ).ok,
+        ).toBe(false)
+      }
+    }
+
+    // Structurally safe local absolute & file:/// paths pass contract audit so Host Utility
+    // matches them lexically against same-Project allowlisted roots (never probing external disk paths).
+    for (const candidate of [
+      '/Users/dev/project/docs/mockup.html',
+      'C:\\git-repos\\Pact-public\\docs\\shot.png',
+      'file:///C:/git-repos/Pact-public/docs/shot.png',
+    ]) {
+      expect(validateRemoteProjectPreviewPath(candidate)).toEqual({
+        ok: true,
+        normalized: candidate,
+      })
+      const auditedFile = auditRemoteRpcRequest(
+        'project-file.read.request',
+        { input: { sessionId, path: candidate, workspaceOnly: false } },
+        connOwnerKey,
+      )
+      expect(auditedFile).toEqual({
+        ok: true,
+        payload: {
+          input: {
+            sessionId,
+            path: candidate,
+            workspaceOnly: true,
+          },
+        },
+      })
+      const auditedImage = auditRemoteRpcRequest(
+        'project-image.read.request',
+        { input: { sessionId, path: candidate } },
+        connOwnerKey,
+      )
+      expect(auditedImage).toEqual({
+        ok: true,
+        payload: {
+          input: {
+            sessionId,
+            path: candidate,
+          },
+        },
+      })
     }
 
     const okFile = auditRemoteRpcRequest(
@@ -480,6 +568,59 @@ describe('auditRemoteRpcRequest & path security guards', () => {
           hostPlatform: 'darwin',
           connectionState: 'connected',
         },
+      }).success,
+    ).toBe(true)
+  })
+
+  it('hard-blocks sensitive paths via isRemoteSensitivePath and validates project-image.chunk.request contracts', () => {
+    for (const sensitive of [
+      '.env',
+      '/repo/.env.production',
+      'C:\\Users\\dev\\.ssh\\id_ed25519',
+      '/Users/dev/.gnupg/private-keys-v1.d/key',
+      '/Users/dev/.kube/config',
+      '/Users/dev/.docker/config.json',
+      '/etc/shadow',
+      '/etc/sudoers',
+      '/tmp/server.pem',
+      'C:\\certs\\private.key',
+      '/repo/.git/config',
+      '/repo/.npmrc',
+      '/repo/auth.json',
+    ]) {
+      expect(isRemoteSensitivePath(sensitive)).toBe(true)
+    }
+    for (const safe of [
+      '/tmp/report-chart.png',
+      'C:\\Users\\dev\\Desktop\\screenshot.png',
+      'docs/architecture.md',
+    ]) {
+      expect(isRemoteSensitivePath(safe)).toBe(false)
+    }
+
+    expect(REMOTE_ALLOWED_RPC_METHODS.has('project-image.chunk.request')).toBe(true)
+    const streamId = '44444444-4444-4444-8444-444444444444'
+    expect(
+      auditRemoteRpcRequest(
+        'project-image.chunk.request',
+        { input: { streamId, offset: 0, length: REMOTE_PROJECT_IMAGE_CHUNK_BYTES } },
+        connOwnerKey,
+      ).ok,
+    ).toBe(true)
+    expect(
+      remoteProjectImageChunkInputSchema.safeParse({
+        streamId,
+        offset: 0,
+        length: REMOTE_PROJECT_IMAGE_CHUNK_BYTES + 1,
+      }).success,
+    ).toBe(false)
+    expect(
+      remoteProjectImageChunkResultSchema.safeParse({
+        streamId,
+        offset: 0,
+        totalBytes: 1024,
+        dataBase64: 'AAAA',
+        eof: true,
       }).success,
     ).toBe(true)
   })

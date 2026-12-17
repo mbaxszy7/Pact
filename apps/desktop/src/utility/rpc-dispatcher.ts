@@ -432,11 +432,17 @@ export function dispatchUtilityRpcRequest(
       return
     case 'project-image.read.request':
       replyAsync('project-image.response', request.requestId, () =>
-        projectFileReader.readImage(
-          request.input,
-          request.remoteRestricted ? { remoteRestricted: true } : undefined,
-        ),
+        projectFileReader.readImage(request.input, {
+          ...(request.remoteRestricted ? { remoteRestricted: true } : {}),
+          ...(request.streamGrant ? { streamGrant: true } : {}),
+        }),
       )
+      return
+    case 'project-preview.cancel.request':
+      replySync('project-preview.cancel.response', request.requestId, () => {
+        projectFileReader.cancel(request.input.requestId)
+        return { ok: true, value: { ready: true as const } }
+      })
       return
 
     // ── Session Catalog, Groups & Settings ────────────────────────────────
@@ -714,6 +720,11 @@ export function dispatchUtilityRpcRequest(
     case 'conversation.stop.request':
       replyTrackedSync('conversation.patch.response', request.requestId, () =>
         conversation.stop(request.input),
+      )
+      return
+    case 'conversation.recover-occupied-context.request':
+      replyAsync('conversation.patch.response', request.requestId, () =>
+        conversation.recoverOccupiedNativeContext(request.input),
       )
       return
     case 'collaboration.action.request':

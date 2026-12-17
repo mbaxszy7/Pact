@@ -612,49 +612,40 @@ export function recordNativeEvidence(
         evidence.output.inputResult ?? { outcome: evidence.output.inputOutcome! },
       )
     if (!controls) return
-    const state: NativeContinuationState =
+    const occupiedPreserved =
       evidence.kind === 'ended' &&
       currentContext?.recoveryFailureKind === 'native_session_occupied' &&
       evidence.source !== 'live_terminal'
-        ? 'recovery_required'
-        : evidence.kind === 'ended'
-          ? 'ready'
-          : evidence.kind === 'running'
-            ? 'responding'
-            : evidence.kind === 'waiting_user'
-              ? 'waiting_user'
-              : 'recovery_required'
+    const state: NativeContinuationState =
+      evidence.kind === 'ended' || evidence.kind === 'missing'
+        ? 'ready'
+        : evidence.kind === 'running'
+          ? 'responding'
+          : evidence.kind === 'waiting_user'
+            ? 'waiting_user'
+            : 'recovery_required'
     if (state === 'recovery_required')
       retired = repo.retirePendingRoute(id.sessionId, 'native_evidence_unavailable')
     repo.database
       .update(nativeAgentContexts)
       .set({
         continuationState: state,
-        recoveryAction:
-          state === 'recovery_required'
-            ? evidence.kind === 'missing' ||
-              currentContext?.recoveryFailureKind === 'native_session_occupied' ||
-              currentContext?.recoveryAction === 'rebuild'
-              ? 'rebuild'
-              : unavailableAction
-            : null,
+        recoveryAction: state === 'recovery_required' ? unavailableAction : null,
         recoveryFailureKind:
           evidence.kind === 'missing'
             ? 'context_resume_failed'
-            : state === 'recovery_required' &&
-                currentContext?.recoveryFailureKind === 'native_session_occupied'
+            : occupiedPreserved
               ? 'native_session_occupied'
               : null,
         recoveryFailureMessage: null,
         executorId: id.executorId ?? context?.executorId ?? null,
-        recoveryReason:
-          state === 'recovery_required' && evidence.kind === 'ended'
-            ? 'Saved history is readable, but it does not confirm that another client released the native writer.'
-            : evidence.kind === 'missing'
-              ? 'The native session could not be found.'
-              : evidence.kind === 'no_evidence'
-                ? evidence.reason
-                : null,
+        recoveryReason: occupiedPreserved
+          ? 'Another Codex client holds the native writer lock.'
+          : evidence.kind === 'missing'
+            ? 'context_carryover_pending'
+            : evidence.kind === 'no_evidence'
+              ? evidence.reason
+              : null,
         ...(evidence.kind === 'missing'
           ? { state: 'missing' as const }
           : state !== 'recovery_required'

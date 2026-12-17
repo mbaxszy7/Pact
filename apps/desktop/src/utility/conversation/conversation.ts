@@ -538,6 +538,12 @@ export class Conversation {
     return this.recovery.stop(input)
   }
 
+  recoverOccupiedNativeContext(
+    input: import('@pact/contracts').RecoverOccupiedContextInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.recovery.recoverOccupiedNativeContext(input)
+  }
+
   resolveReturnedInput(input: ConversationReturnedInputActionInput): RpcResult<ConversationPatch> {
     return this.recovery.resolveReturnedInput(input)
   }

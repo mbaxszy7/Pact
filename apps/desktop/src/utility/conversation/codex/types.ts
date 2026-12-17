@@ -50,6 +50,7 @@ import type { NativeForkFiles } from '../native-fork-files'
 import type { NativeMemoryReservation } from '../native-working-memory'
 import type { PactPeerToolServer } from '../pact-peer-tool-server'
 import type { CodexConnectionCapabilities } from './connection-capabilities'
+import type { CodexWriterReleaseTracker } from './writer-release-tracker'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentAnswerAssembler } from '../agent-answer-assembler'
@@ -107,6 +108,7 @@ export interface CodexAdapterRuntime {
   readonly nativeReadOptions: { storageRoot?: string }
   readonly ipcTraffic?: LogicalIpcWorkerTraffic | undefined
   readonly shouldDeferIdleDisconnect?: (() => boolean) | undefined
+  readonly writerReleaseTracker?: CodexWriterReleaseTracker | undefined
   latestExecutorId: string
   readonly evidenceCacheWork: NativeMemoryReservation
   readonly terminalEvidence: Map<string, Extract<NativeProbeResult, { kind: 'ended' }>>
@@ -224,6 +226,7 @@ export interface CodexConnectionManagerPort {
   initializeConnection(connection: CodexAppServerConnection, signal: AbortSignal): Promise<void>
   detachConnection(connection: CodexAppServerConnection): void
   closeConnection(connection: CodexAppServerConnection, error: Error): Promise<void>
+  releaseIdleLoadedThread(threadId: string, signal: AbortSignal): Promise<boolean>
   scheduleIdleDisconnect(): void
   interruptForegroundCommands(
     background: NativeBackground,
@@ -1652,6 +1655,22 @@ export function buildCodexStartupRequest(
  * thread/rollout rejections to `context_resume_failed`; JSON-RPC `Method not found`
  * (-32601) and other RPC errors preserve the original binding.
  */
+export function isCodexOccupiedThreadError(
+  rpcError: unknown,
+  nativeSessionId: string | undefined,
+): boolean {
+  if (!nativeSessionId || !rpcError || typeof rpcError !== 'object' || Array.isArray(rpcError)) {
+    return false
+  }
+  const rpcCode = Reflect.get(rpcError, 'code')
+  const message = Reflect.get(rpcError, 'message')
+  return (
+    rpcCode === -32_600 &&
+    typeof message === 'string' &&
+    message === `thread ${nativeSessionId} already has an active writer`
+  )
+}
+
 export function classifyCodexStartupRejection(
   rpcError: unknown,
   nativeSessionId: string | undefined,
@@ -1661,14 +1680,7 @@ export function classifyCodexStartupRejection(
     rpcError && typeof rpcError === 'object' && !Array.isArray(rpcError)
       ? Reflect.get(rpcError, 'code')
       : undefined
-  if (
-    rpcCode === -32_600 &&
-    rpcError &&
-    typeof rpcError === 'object' &&
-    !Array.isArray(rpcError) &&
-    Reflect.get(rpcError, 'message') === `thread ${nativeSessionId} already has an active writer`
-  )
-    return new NativeThreadOccupiedError()
+  if (isCodexOccupiedThreadError(rpcError, nativeSessionId)) return new NativeThreadOccupiedError()
   if (isCodexArchivedSessionRejection(rpcError, nativeSessionId))
     return new NativeThreadArchivedError(
       formatCodexRpcErrorMessage(

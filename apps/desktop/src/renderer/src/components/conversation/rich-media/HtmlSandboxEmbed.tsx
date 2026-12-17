@@ -6,6 +6,9 @@ import {
   HTML_SANDBOX_DEFAULT_HEIGHT,
   HTML_SANDBOX_FRAME_URL,
   parseEmbedHeightMessage,
+  parseSandboxExternalLinkMessage,
+  parseSandboxShortcutMessage,
+  type HtmlSandboxShortcutAction,
 } from './html-sandbox'
 import {
   acquireHtmlIframeSlot,
@@ -18,12 +21,18 @@ interface HtmlSandboxEmbedProps {
   html: string
   title?: string | undefined
   fullHeight?: boolean | undefined
+  reloadKey?: number | undefined
+  onShortcut?: ((action: HtmlSandboxShortcutAction) => void) | undefined
+  onExternalLinkBlocked?: ((href: string) => void) | undefined
 }
 
 export function HtmlSandboxEmbed({
   html,
   title,
   fullHeight = false,
+  reloadKey = 0,
+  onShortcut,
+  onExternalLinkBlocked,
 }: HtmlSandboxEmbedProps): React.JSX.Element {
   const { t } = useI18n()
   const slotId = useId()
@@ -122,7 +131,14 @@ export function HtmlSandboxEmbed({
     frame.contentWindow?.postMessage({ type: 'pact-sandbox-ping' }, '*')
   }, [])
 
-  // Deliver payload on sandbox-ready handshake and validate height updates strictly by source + nonce.
+  const onShortcutRef = useRef(onShortcut)
+  const onExternalLinkBlockedRef = useRef(onExternalLinkBlocked)
+  useEffect(() => {
+    onShortcutRef.current = onShortcut
+    onExternalLinkBlockedRef.current = onExternalLinkBlocked
+  }, [onShortcut, onExternalLinkBlocked])
+
+  // Deliver payload on sandbox-ready handshake and validate bridge messages strictly by source + nonce.
   useEffect(() => {
     if (!mounted) {
       deliveredIframeRef.current = null
@@ -134,6 +150,16 @@ export function HtmlSandboxEmbed({
       const data: unknown = event.data
       if (data && typeof data === 'object' && Reflect.get(data, 'type') === 'pact-sandbox-ready') {
         deliverHtmlOnce()
+        return
+      }
+      const shortcutAction = parseSandboxShortcutMessage(event, expectedWindow, nonceToken)
+      if (shortcutAction) {
+        onShortcutRef.current?.(shortcutAction)
+        return
+      }
+      const blockedHref = parseSandboxExternalLinkMessage(event, expectedWindow, nonceToken)
+      if (blockedHref) {
+        onExternalLinkBlockedRef.current?.(blockedHref)
         return
       }
       if (fullHeight) return
@@ -156,7 +182,7 @@ export function HtmlSandboxEmbed({
     >
       {mounted ? (
         <iframe
-          key={srcdoc}
+          key={`${reloadKey}:${srcdoc}`}
           ref={iframeRef}
           title={title ?? t('message.preview.kind_html')}
           sandbox="allow-scripts"

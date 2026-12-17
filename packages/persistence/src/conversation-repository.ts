@@ -98,6 +98,7 @@ import * as handoffWorkflowQueries from './conversation-repository/handoff-workf
 import * as mediaAndBodyQueries from './conversation-repository/media-and-body-queries.js'
 import * as messageWindowQueries from './conversation-repository/message-window-queries.js'
 import * as nativeControlQueries from './conversation-repository/native-control-queries.js'
+import * as nativeOccupiedRecoveryQueries from './conversation-repository/native-occupied-recovery-queries.js'
 import * as nativeRebuildQueries from './conversation-repository/native-rebuild-queries.js'
 import * as queueAndSteerQueries from './conversation-repository/queue-and-steer-queries.js'
 import * as roleDelegationLifecycleQueries from './conversation-repository/role-delegation-lifecycle-queries.js'
@@ -2025,16 +2026,22 @@ export class ConversationRepository {
     )
   }
 
-  invalidateMissingNativeContext(input: {
-    readonly sessionId: string
-    readonly agentId: RuntimeAgentId
-    readonly roleId?: string | undefined
-    readonly expectedGeneration: number
-    readonly expectedNativeSessionId: string
-    readonly failedRunId?: string | undefined
-    readonly reason?: string | undefined
-  }): ConversationPatch {
+  invalidateMissingNativeContext(
+    input: Parameters<typeof nativeRebuildQueries.invalidateMissingNativeContext>[1],
+  ): ConversationPatch {
     return nativeRebuildQueries.invalidateMissingNativeContext(this.host, input)
+  }
+
+  rebindOccupiedThreadToFork(
+    input: nativeOccupiedRecoveryQueries.RebindOccupiedThreadToForkInput,
+  ): nativeOccupiedRecoveryQueries.RebindOccupiedThreadToForkResult {
+    return nativeOccupiedRecoveryQueries.rebindOccupiedThreadToFork(this.host, input)
+  }
+
+  detachNativeContextForCarryover(
+    input: nativeOccupiedRecoveryQueries.DetachNativeContextForCarryoverInput,
+  ): nativeOccupiedRecoveryQueries.DetachNativeContextForCarryoverResult {
+    return nativeOccupiedRecoveryQueries.detachNativeContextForCarryover(this.host, input)
   }
 
   returnUnsentRunInput(sessionId: string, runId: string): ConversationPatch | undefined {
@@ -2434,11 +2441,9 @@ export class ConversationRepository {
   ): SessionControlActionSummary | undefined {
     return updateSessionControlActionDeliveryStatus(this.host.database, actionId, deliveryStatus)
   }
-
   deleteSessionControlAction(actionId: string): void {
     deleteSessionControlAction(this.host.database, actionId)
   }
-
   listParentSessionsTargetingChild(childSessionId: string, limit = 64): string[] {
     return crossSessionInboxQueries.listParentSessionsTargetingChild(
       this.host.database,
@@ -2446,14 +2451,12 @@ export class ConversationRepository {
       limit,
     )
   }
-
   createSessionControlPatch(
     sessionId: string,
     actions: SessionControlActionSummary[],
   ): ConversationPatch {
     return this.host.createPatch(sessionId, { sessionControlActions: actions })
   }
-
   saveLeadHandoffProposal(input: {
     readonly sessionId: string
     readonly runId: string
@@ -2479,7 +2482,6 @@ export class ConversationRepository {
       patch: this.host.createPatch(input.sessionId, { runs }),
     }
   }
-
   resolveLeadHandoffProposal(
     input: import('@pact/contracts').ResolveLeadHandoffProposalInput,
   ): ConversationPatch {
@@ -2487,7 +2489,6 @@ export class ConversationRepository {
     const run = this.findRun(input.runId)
     return this.host.createPatch(input.sessionId, run ? { runs: [run] } : {})
   }
-
   /** Runs a synchronous SQLite transaction across repositories sharing this database connection. */
   runAtomic<T>(fn: () => T): T {
     return this.host.database.transaction(() => fn())

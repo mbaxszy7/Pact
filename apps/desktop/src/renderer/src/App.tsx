@@ -1832,6 +1832,7 @@ function App(): React.JSX.Element {
           projectFilePanel={panels.projectFilePanel}
           projectFileSessionId={panels.projectFileSessionId}
           richPreviewPanel={panels.richPreviewPanel}
+          previewWorkbench={panels.previewWorkbench}
           workspaceChangesPanel={panels.visibleWorkspaceChangesPanel}
           activeWorkspaceDiff={activeWorkspaceDiff}
           activeWorkspaceFilePath={

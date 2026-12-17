@@ -2,8 +2,8 @@ import {
   AlertCircle,
   BookOpen,
   ExternalLink,
-  Eye,
   FileText,
+  Image as ImageIcon,
   Info,
   Lightbulb,
   OctagonAlert,
@@ -14,12 +14,16 @@ import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import {
+  isLocalImagePath,
+  normalizeLocalMediaPath,
   parseComposerCommandPrefix,
+  type ProjectPreviewRootScope,
   type SkillSelection,
   type CollaborationMarkdownNode,
 } from '@pact/contracts'
 
 import { markdownProjectionRehypePlugin } from '../../../../shared/message-anchor-text'
+import { remarkKeepWindowsPaths } from '../../../../shared/remark-windows-paths'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { extractComposerFileMentions, normalizeWorkspaceFilePath } from './composer-document'
 import {
@@ -43,6 +47,7 @@ export interface ProjectFileTarget {
   commentId?: string
   quote?: string
   initialView?: 'preview' | 'code'
+  rootScope?: ProjectPreviewRootScope | undefined
   /** Clamp unverified/drifted line targets on the live file instead of rejecting out-of-range lines. */
   clampLineRange?: boolean
   autoComment?: {
@@ -65,6 +70,7 @@ interface MessageMarkdownProps {
   independentCheckRoleSlug?: string | undefined
   onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   documentSelection?: DocumentSelectionAdapter | undefined
+  resolveRelativePath?: ((rawPath: string) => string) | undefined
 }
 
 type AlertKind = 'note' | 'tip' | 'important' | 'warning' | 'caution'
@@ -240,6 +246,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   independentCheckRoleSlug,
   onIndependentCheck,
   documentSelection,
+  resolveRelativePath,
 }: MessageMarkdownProps): React.JSX.Element {
   const openProjectFileRef = useRef(onOpenProjectFile)
   useLayoutEffect(() => {
@@ -316,11 +323,18 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   const isTreeMode = Boolean(tree)
   // Semantic decoration identity keeps completed text stable across callback/metadata updates.
   const markdownComponents = useMemo(
-    // oxlint-disable-next-line react/refs -- The factory stores this ref only in click handlers; it never reads current during render.
-    () => createMarkdownComponents(openProjectFileRef, decoration, streaming, isTreeMode),
-    [decoration, streaming, isTreeMode],
+    () =>
+      createMarkdownComponents(
+        // oxlint-disable-next-line react/refs -- The factory stores this ref only in click handlers; it never reads current during render.
+        openProjectFileRef,
+        decoration,
+        streaming,
+        isTreeMode,
+        resolveRelativePath,
+      ),
+    [decoration, streaming, isTreeMode, resolveRelativePath],
   )
-  const remarkPlugins = useMemo(() => [remarkGfm], [])
+  const remarkPlugins = useMemo(() => [remarkGfm, remarkKeepWindowsPaths], [])
   const rehypePlugins = useMemo(
     () => [markdownProjectionRehypePlugin, richMarkdownRehypePlugin],
     [],
@@ -403,6 +417,7 @@ function createMarkdownComponents(
   decoration?: { content: string; ranges: SkillRange[] },
   streaming = false,
   isTreeMode = false,
+  resolveRelativePath?: (rawPath: string) => string,
 ): Components {
   return {
     span: ({ node, children, ...rawProps }) => {
@@ -558,30 +573,31 @@ function createMarkdownComponents(
     a: ({ href, children }) => {
       const target = href ? projectFileTarget(href) : undefined
       if (target) {
-        const isHtmlFile = /\.html?$/iu.test(target.path)
-        const fileLinkButton = (
+        const isImageFile = isLocalImagePath(target.path, {
+          literalPath: !/^file:/iu.test(target.path),
+        })
+        return (
           <button
-            className="inline-flex items-baseline gap-1 font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
+            className="inline-flex cursor-pointer items-baseline gap-1 font-medium text-status-info-foreground underline decoration-status-info/40 underline-offset-4 hover:decoration-status-info"
             type="button"
             title={target.path}
             onClick={() => onOpenProjectFile.current(target)}
           >
-            <FileText
-              aria-hidden="true"
-              className="relative top-0.5 size-3.5 shrink-0"
-              strokeWidth={1.75}
-            />
+            {isImageFile ? (
+              <ImageIcon
+                aria-hidden="true"
+                className="relative top-0.5 size-3.5 shrink-0"
+                strokeWidth={1.75}
+              />
+            ) : (
+              <FileText
+                aria-hidden="true"
+                className="relative top-0.5 size-3.5 shrink-0"
+                strokeWidth={1.75}
+              />
+            )}
             <span>{children}</span>
           </button>
-        )
-        if (!isHtmlFile) return fileLinkButton
-        return (
-          <span className="inline-flex items-baseline gap-1.5">
-            {fileLinkButton}
-            <HtmlPreviewLinkButton
-              onClick={() => onOpenProjectFile.current({ ...target, initialView: 'preview' })}
-            />
-          </span>
         )
       }
       const isWebLink = href !== undefined && /^https?:/iu.test(href)
@@ -604,7 +620,12 @@ function createMarkdownComponents(
         </a>
       )
     },
-    img: ({ src, alt }) => <WorkspaceImageEmbed src={src} alt={alt} />,
+    img: ({ src, alt }) => (
+      <WorkspaceImageEmbed
+        src={src && resolveRelativePath ? resolveRelativePath(src) : src}
+        alt={alt}
+      />
+    ),
     h1: ({ children }) => (
       <h1 className="mb-2 mt-4 text-subtitle font-semibold tracking-[-0.015em] text-balance">
         {children}
@@ -772,20 +793,6 @@ function createMarkdownComponents(
   }
 }
 
-function HtmlPreviewLinkButton({ onClick }: { onClick: () => void }): React.JSX.Element {
-  const { t } = useI18n()
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-surface-raised px-1.5 py-0.5 text-[11.5px] font-medium text-secondary transition-colors hover:border-focus hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-    >
-      <Eye aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
-      <span>{t('message.preview.open_html_preview')}</span>
-    </button>
-  )
-}
-
 const ALERT_STYLES: Record<
   AlertKind,
   { border: string; bg: string; title: string; icon: typeof Info }
@@ -868,15 +875,20 @@ interface SkillRange {
 }
 
 function safeMarkdownUrl(url: string): string {
-  if (/^[a-z]:[\\/]/iu.test(url)) return url
+  if (/^[a-z]:(?:[\\/]|%5c)/iu.test(url)) return url.replace(/%5c/giu, '\\')
   if (/^(https?:|mailto:|file:)/iu.test(url)) return url
+  if (/^sandbox:\/(?:$|[^/]|\/\/)/iu.test(url)) return url
   if (/^[a-z][a-z\d+.-]*:/iu.test(url)) return ''
   return url
 }
 
 function projectFileTarget(href: string): ProjectFileTarget | undefined {
   if (/^(https?|mailto):/iu.test(href) || href.startsWith('#')) return undefined
-  if (/^[a-z][a-z\d+.-]*:/iu.test(href) && !/^file:/iu.test(href) && !/^[a-z]:[\\/]/iu.test(href)) {
+  if (
+    /^[a-z][a-z\d+.-]*:/iu.test(href) &&
+    !/^(?:file|sandbox):/iu.test(href) &&
+    !/^[a-z]:(?:[\\/]|%5c)/iu.test(href)
+  ) {
     return undefined
   }
   const hashIndex = href.lastIndexOf('#')
@@ -892,11 +904,20 @@ function projectFileTarget(href: string): ProjectFileTarget | undefined {
   if (hash && !range) return undefined
   const suffixRange = hash ? undefined : /^(.*):(\d+)(?::\d+)?(?:-(\d+))?$/u.exec(path)
   if (suffixRange?.[1]) path = suffixRange[1]
-  try {
-    // Utility decodes file URLs with the host platform's native path rules.
-    if (!/^file:/iu.test(path)) path = decodeURIComponent(path)
-  } catch {
-    return undefined
+  if (/^sandbox:/iu.test(path)) {
+    const normalizedSandbox = normalizeLocalMediaPath(path, {
+      allowFileUrl: false,
+      allowSandboxUrl: true,
+    })
+    if (!normalizedSandbox) return undefined
+    path = normalizedSandbox
+  } else {
+    try {
+      // Utility decodes file URLs with the host platform's native path rules.
+      if (!/^file:/iu.test(path)) path = decodeURIComponent(path)
+    } catch {
+      // Keep raw local paths containing literal `%` characters (e.g. `100%.png`).
+    }
   }
   const lineStart = range?.[1]
     ? Number(range[1])

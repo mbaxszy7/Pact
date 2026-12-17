@@ -970,6 +970,7 @@ function InteractiveComposerIsland({
             stoppingBackgroundRunId={stoppingBackgroundRunId}
             onStopBackground={onStopBackground}
             onOpenSetup={onOpenSetup}
+            onNotice={onNotice}
           />
         ) : null}
 

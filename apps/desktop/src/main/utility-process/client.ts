@@ -37,6 +37,7 @@ import {
   type ConversationReturnedInputActionInput,
   type ConversationSendInput,
   type ConversationStopInput,
+  type RecoverOccupiedContextInput,
   type CreateSessionGroupInput,
   type CreateSideChatInput,
   type CreateSideChatReceipt,
@@ -83,8 +84,8 @@ import {
   type ProjectDirectoryAddInput,
   type ProjectFile,
   type ProjectFileReadInput,
-  type ProjectImage,
   type ProjectImageReadInput,
+  type UtilityProjectImage,
   type ProjectNameChange,
   type ProjectScript,
   type ProjectScriptDeleteInput,
@@ -489,6 +490,9 @@ export interface UtilityProcessClient {
     ownerKey?: string,
   ): Promise<RpcResult<ConversationPatch>>
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>>
+  recoverOccupiedNativeContext?(
+    input: RecoverOccupiedContextInput,
+  ): Promise<RpcResult<ConversationPatch>>
   steerQueuedConversationMessage(
     input: ConversationQueueActionInput,
   ): Promise<RpcResult<ConversationPatch>>
@@ -543,7 +547,9 @@ export interface UtilityProcessClient {
   readProjectImage(
     input: ProjectImageReadInput,
     remoteRestricted?: boolean,
-  ): Promise<RpcResult<ProjectImage>>
+    options?: { readonly streamGrant?: boolean | undefined },
+  ): Promise<RpcResult<UtilityProjectImage>>
+  cancelProjectPreviewRead?(requestId: string): Promise<RpcResult<{ ready: true }>>
   listTerminals(input: TerminalListInput, ownerKey?: string): Promise<RpcResult<TerminalListResult>>
   createTerminal(input: TerminalCreateInput, ownerKey?: string): Promise<RpcResult<TerminalSummary>>
   setTerminalVisibility(
@@ -995,16 +1001,26 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   readProjectImage(
     input: ProjectImageReadInput,
     remoteRestricted?: boolean,
-  ): Promise<RpcResult<ProjectImage>> {
+    options?: { readonly streamGrant?: boolean | undefined },
+  ): Promise<RpcResult<UtilityProjectImage>> {
     return this.transport.callResult(
       {
         type: 'project-image.read.request',
         input,
         ...(remoteRestricted ? { remoteRestricted: true } : {}),
+        ...(options?.streamGrant ? { streamGrant: true } : {}),
       },
       'project-image.response',
       WORKSPACE_OPERATION_TIMEOUT_MS,
       'Unexpected Project image response.',
+    )
+  }
+  cancelProjectPreviewRead(requestId: string): Promise<RpcResult<{ ready: true }>> {
+    return this.transport.callResult(
+      { type: 'project-preview.cancel.request', input: { requestId } },
+      'project-preview.cancel.response',
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+      'Unexpected Project preview cancel response.',
     )
   }
 
@@ -1512,6 +1528,14 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
       { type: 'conversation.stop.request', input },
+      WORKSPACE_OPERATION_TIMEOUT_MS,
+    )
+  }
+  recoverOccupiedNativeContext(
+    input: RecoverOccupiedContextInput,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.transport.callPatch(
+      { type: 'conversation.recover-occupied-context.request', input },
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }

@@ -1814,6 +1814,7 @@ export class ArchiveAndQuitCoordinator {
 
   private async close(shutdown?: { flushDeadlineAt?: number }): Promise<void> {
     this.core.sessionControlTools.dispose()
+    this.core.codexWriterReleaseTracker.dispose()
     this.core.disposed = true
     this.core.drainingForClose = true
     if (this.core.pendingContinuationImmediate)

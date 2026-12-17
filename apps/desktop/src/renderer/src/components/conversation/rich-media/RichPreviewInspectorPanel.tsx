@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react'
+
 import { ChevronLeft, Maximize2, Minimize2, Sparkles, X } from 'lucide-react'
 
 import type { RichPreviewPayload } from './rich-media-types'
@@ -8,6 +10,7 @@ import { RichBlockFrame } from './RichBlockFrame'
 interface RichPreviewInspectorPanelProps {
   payload: RichPreviewPayload
   expanded: boolean
+  tabStrip?: ReactNode | undefined
   onExpandedChange: (expanded: boolean) => void
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
@@ -35,6 +38,7 @@ export function richPreviewPayloadKey(payload: RichPreviewPayload): string {
 export function RichPreviewInspectorPanel({
   payload,
   expanded,
+  tabStrip,
   onExpandedChange,
   onClose,
   onBackToSideChat,
@@ -68,6 +72,7 @@ export function RichPreviewInspectorPanel({
           </button>
         </div>
       ) : null}
+      {tabStrip}
       <header className="flex shrink-0 items-center justify-between gap-group border-b border-border px-panel py-group">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-status-info-muted text-status-info-foreground">

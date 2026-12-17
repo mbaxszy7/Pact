@@ -65,6 +65,29 @@ export {
 } from './project-scripts-repository.js'
 export { isRetiredAgentRecoverySettled, projectSessionIssues } from './session-issues.js'
 export {
+  readSessionAssistantBatchedHeads,
+  readSessionAssistantCitationSignature,
+  readSessionAssistantCitationSnapshot,
+  readSessionAssistantFullMessageText,
+  readSessionAssistantGiantMessageHeadAndTail,
+  readSessionAssistantGiantMessageSlice,
+  readSessionAssistantMessageHeaderPage,
+  resolveSessionCitationScopes,
+  scanSessionAssistantCitationSlices,
+  SESSION_CITATION_BATCH_HEAD_BYTES,
+  SESSION_CITATION_GIANT_SLICE_BYTES,
+  SESSION_CITATION_SINGLE_READ_MAX_BYTES,
+  SESSION_CITATION_SLICE_BYTES,
+  SESSION_CITATION_SLICE_OVERLAP_BYTES,
+  type SessionAssistantBatchedHeadRow,
+  type SessionAssistantCitationCursor,
+  type SessionAssistantCitationScanOptions,
+  type SessionAssistantCitationScanResult,
+  type SessionAssistantCitationSnapshot,
+  type SessionAssistantMessageHeader,
+  type SessionAssistantStreamingHeader,
+} from './session-cited-paths-queries.js'
+export {
   SideChatPersistenceError,
   type CapturedCutoffRecord,
   type CutoffCatalogItem,
