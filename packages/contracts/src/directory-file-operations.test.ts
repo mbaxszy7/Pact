@@ -5,6 +5,7 @@ import {
   directoryFileOperationResultSchema,
   PROJECT_FILE_PREVIEW_BYTES,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
+  PROJECT_HTML_FILE_PREVIEW_BYTES,
 } from './directory-file-operations.js'
 
 const root = {
@@ -95,6 +96,28 @@ describe('directoryFileOperationResultSchema', () => {
         preview: {
           content: 'x'.repeat(PROJECT_FILE_PREVIEW_BYTES + 1),
           updatedAt: new Date().toISOString(),
+        },
+      }).success,
+    ).toBe(false)
+    expect(
+      directoryFileOperationResultSchema.safeParse({
+        ok: true,
+        ...base,
+        preview: {
+          content: 'x'.repeat(2 * 1024 * 1024),
+          updatedAt: new Date().toISOString(),
+          htmlDocument: true,
+        },
+      }).success,
+    ).toBe(true)
+    expect(
+      directoryFileOperationResultSchema.safeParse({
+        ok: true,
+        ...base,
+        preview: {
+          content: 'x'.repeat(PROJECT_HTML_FILE_PREVIEW_BYTES + 1),
+          updatedAt: new Date().toISOString(),
+          htmlDocument: true,
         },
       }).success,
     ).toBe(false)

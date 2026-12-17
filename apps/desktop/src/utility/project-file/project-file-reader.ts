@@ -21,7 +21,10 @@ import {
   isRemoteSensitivePath,
   isUncOrDevicePath,
   normalizeLocalMediaPath,
+  PROJECT_FILE_PREVIEW_BYTES,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
+  PROJECT_HTML_FILE_PREVIEW_BYTES,
+  PROJECT_HTML_FILE_PREVIEW_JSON_BYTES,
   validateRemoteWorkspaceRelativePath,
 } from '@pact/contracts'
 import { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
@@ -47,7 +50,6 @@ import {
   type CitedExternalPathCheckResult,
 } from './session-cited-external-paths'
 
-const MAX_FILE_BYTES = 1024 * 1024
 const MAX_WORKSPACE_SYMLINK_HOPS = 8
 const ZERO_CONTENT_HASH = '0'.repeat(64)
 
@@ -766,6 +768,13 @@ export class ProjectFileReader {
       if (!read.preview || read.hash === null)
         throw new ProjectFileError('Pact could not read this local file.')
       const { content, updatedAt } = read.preview
+      const isHtmlDocument = Boolean(read.preview.htmlDocument) && /\.html?$/iu.test(canonicalPath)
+      const maxContentBytes = isHtmlDocument
+        ? PROJECT_HTML_FILE_PREVIEW_BYTES
+        : PROJECT_FILE_PREVIEW_BYTES
+      if (Buffer.byteLength(content, 'utf8') > maxContentBytes) {
+        throw new ProjectFileError('This file is too large to preview.')
+      }
 
       const lineCount = content ? content.replace(/\r\n?/gu, '\n').split('\n').length : 0
       if (input.lineStart && input.lineStart > lineCount) {
@@ -806,7 +815,10 @@ export class ProjectFileReader {
           ...(lineEnd ? { lineEnd } : {}),
         },
       }
-      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_FILE_BYTES) {
+      const maxSerializedBytes = isHtmlDocument
+        ? PROJECT_HTML_FILE_PREVIEW_JSON_BYTES
+        : PROJECT_FILE_PREVIEW_BYTES
+      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > maxSerializedBytes) {
         throw new ProjectFileError('This file is too large to preview.')
       }
       return result

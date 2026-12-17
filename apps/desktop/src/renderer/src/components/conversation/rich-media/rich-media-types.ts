@@ -1,8 +1,9 @@
 import { createContext, useContext } from 'react'
 
-import type { ProjectPreviewRootScope } from '@pact/contracts'
+import { PROJECT_HTML_FILE_PREVIEW_BYTES, type ProjectPreviewRootScope } from '@pact/contracts'
 
 export const MAX_RICH_PAYLOAD_BYTES = 1024 * 1024
+export const MAX_HTML_FILE_PREVIEW_BYTES = PROJECT_HTML_FILE_PREVIEW_BYTES
 
 export type RichPreviewKind = 'html' | 'mermaid' | 'chart' | 'svg'
 
@@ -52,6 +53,13 @@ export function isRichPayloadWithinBudget(text: string, knownByteLength?: number
   if (text.length > MAX_RICH_PAYLOAD_BYTES) return false
   if (text.length * 3 <= MAX_RICH_PAYLOAD_BYTES) return true
   return utf8ByteLength(text) <= MAX_RICH_PAYLOAD_BYTES
+}
+
+export function isHtmlFilePayloadWithinBudget(text: string, knownByteLength?: number): boolean {
+  if (knownByteLength !== undefined) return knownByteLength <= MAX_HTML_FILE_PREVIEW_BYTES
+  if (text.length > MAX_HTML_FILE_PREVIEW_BYTES) return false
+  if (text.length * 3 <= MAX_HTML_FILE_PREVIEW_BYTES) return true
+  return utf8ByteLength(text) <= MAX_HTML_FILE_PREVIEW_BYTES
 }
 
 export function readCurrentDocumentTheme(): 'light' | 'dark' {
