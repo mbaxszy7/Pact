@@ -1,6 +1,7 @@
 import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  type DelegationStageRejectionReason,
 } from '@pact/contracts'
 
 import { isValidAgyTrajectoryId } from '../agy-native-storage'
@@ -99,8 +100,14 @@ export class McpCallCorrelator {
 
   private titleConfirmed = false
   private pendingTitleOwner: string | undefined
-  private confirmedDelegationCount = 0
-  private hasWriteDelegation = false
+  private readonly delegationCommits = new Map<
+    string,
+    {
+      readonly capability: 'read_only' | 'write'
+      readonly resumeNativeSessionId?: string | undefined
+      state: 'committing' | 'committed'
+    }
+  >()
   private readonly pendingDelegationOwners = new Map<string, 'read_only' | 'write'>()
   private openPlanFinalized = false
   private acknowledgedFinalOpenPlan = false
@@ -152,9 +159,45 @@ export class McpCallCorrelator {
     return this.isDelegationSlotTakenFor('read_only')
   }
 
+  private hasActiveWriteDelegation(): boolean {
+    if ([...this.pendingDelegationOwners.values()].includes('write')) return true
+    for (const commit of this.delegationCommits.values()) {
+      if (commit.capability === 'write') return true
+    }
+    return false
+  }
+
+  private hasActiveResumeThread(nativeSessionId: string): boolean {
+    for (const commit of this.delegationCommits.values()) {
+      if (commit.resumeNativeSessionId === nativeSessionId) return true
+    }
+    for (const entry of this.stagedOutcomes.values()) {
+      if (
+        entry.kind.type === 'delegate_role' &&
+        entry.kind.resumeNativeSessionId === nativeSessionId
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  settleDelegationCommit(nativeCallId: string, outcome: 'committed' | 'rollback'): void {
+    const entry = this.delegationCommits.get(nativeCallId)
+    if (!entry) return
+    if (outcome === 'committed') {
+      entry.state = 'committed'
+      return
+    }
+    if (entry.state === 'committing') {
+      this.delegationCommits.delete(nativeCallId)
+      this.syncReservationAfterShrink()
+    }
+  }
+
   isDelegationSlotTakenFor(capability: 'read_only' | 'write'): boolean {
-    const total = this.confirmedDelegationCount + this.pendingDelegationOwners.size
-    if (this.hasWriteDelegation) return true
+    const total = this.delegationCommits.size + this.pendingDelegationOwners.size
+    if (this.hasActiveWriteDelegation()) return true
     if (capability === 'write') return total > 0
     return total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN
   }
@@ -354,6 +397,11 @@ export class McpCallCorrelator {
         rec.httpFingerprint.approxBytes +
         rec.payloadBytes +
         32
+    }
+    for (const commit of this.delegationCommits.values()) {
+      if (commit.resumeNativeSessionId) {
+        metadataBytes += Buffer.byteLength(commit.resumeNativeSessionId, 'utf8') + 32
+      }
     }
     let planBufferBytes = 0
     for (const chunk of this.pendingPlanChunks) {
@@ -606,11 +654,7 @@ export class McpCallCorrelator {
       this.pendingTitleOwner = undefined
     }
     if (this.pendingDelegationOwners.has(ownerKey)) {
-      const removedCap = this.pendingDelegationOwners.get(ownerKey)
       this.pendingDelegationOwners.delete(ownerKey)
-      if (removedCap === 'write' && this.confirmedDelegationCount === 0) {
-        this.hasWriteDelegation = [...this.pendingDelegationOwners.values()].includes('write')
-      }
     }
     this.markClaimedTokenConsumedForOwner(ownerKey, staged?.progressToken)
     const failedChunkIdx = this.pendingPlanChunks.findIndex(
@@ -1794,7 +1838,13 @@ export class McpCallCorrelator {
     kind: StagedMcpOutcomeKind,
     isCurrent: () => boolean,
     planChunk?: { offset: number; bytes: Buffer; hasNonWhitespace: boolean; complete: boolean },
-  ): { ok: true; ownerKey: string } | { ok: false; error: string } {
+  ):
+    | { ok: true; ownerKey: string }
+    | {
+        ok: false
+        error: string
+        delegationStageReason?: DelegationStageRejectionReason | undefined
+      } {
     const live = this.revalidateLiveClaim(
       auth.progressToken,
       toolName,
@@ -1810,21 +1860,38 @@ export class McpCallCorrelator {
       this.stagedOutcomes.has(ownerKey) ||
       (planChunk && this.pendingPlanChunks.length >= 64)
     ) {
-      return { ok: false, error: 'Too many pending Pact MCP outcomes in this turn.' }
+      return {
+        ok: false,
+        error: 'Too many pending Pact MCP outcomes in this turn.',
+        ...(kind.type === 'delegate_role' ? { delegationStageReason: 'capacity' as const } : {}),
+      }
     }
     if (kind.type === 'title' && this.isTitleSlotTaken) {
       return { ok: false, error: 'A session title was already submitted in this turn.' }
     }
-    if (
-      kind.type === 'delegate_role' &&
-      this.isDelegationSlotTakenFor(kind.capability ?? 'read_only')
-    ) {
-      return {
-        ok: false,
-        error:
-          kind.capability === 'write'
-            ? 'Cannot mix file-editing and parallel read-only delegations in the same turn.'
-            : `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued per Lead turn.`,
+    if (kind.type === 'delegate_role') {
+      const cap = kind.capability ?? 'read_only'
+      const total = this.delegationCommits.size + this.pendingDelegationOwners.size
+      if (this.hasActiveWriteDelegation() || (cap === 'write' && total > 0)) {
+        return {
+          ok: false,
+          error: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
+          delegationStageReason: 'write_conflict',
+        }
+      }
+      if (kind.resumeNativeSessionId && this.hasActiveResumeThread(kind.resumeNativeSessionId)) {
+        return {
+          ok: false,
+          error: 'delegation_resume_busy',
+          delegationStageReason: 'duplicate_resume',
+        }
+      }
+      if (total >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
+        return {
+          ok: false,
+          error: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued per Lead turn.`,
+          delegationStageReason: 'capacity',
+        }
       }
     }
     if (kind.type === 'publish_plan_chunk' && this.isOpenPlanFinalizedOrPendingFinal) {
@@ -1855,6 +1922,9 @@ export class McpCallCorrelator {
       return {
         ok: false,
         error: 'Antigravity MCP correlation memory budget exceeded for this turn.',
+        ...(kind.type === 'delegate_role'
+          ? { delegationStageReason: 'metadata_budget' as const }
+          : {}),
       }
     }
 
@@ -1886,7 +1956,6 @@ export class McpCallCorrelator {
     } else if (kind.type === 'delegate_role') {
       const cap = kind.capability ?? 'read_only'
       this.pendingDelegationOwners.set(ownerKey, cap)
-      if (cap === 'write') this.hasWriteDelegation = true
     }
     return { ok: true, ownerKey }
   }
@@ -2122,14 +2191,21 @@ export class McpCallCorrelator {
       if (
         info.toolName === 'delegate_role' &&
         (cap === 'read_only'
-          ? this.confirmedDelegationCount < MAX_READ_ONLY_DELEGATIONS_PER_TURN
-          : this.confirmedDelegationCount === 0)
+          ? this.delegationCommits.size < MAX_READ_ONLY_DELEGATIONS_PER_TURN &&
+            ![...this.delegationCommits.values()].some((commit) => commit.capability === 'write')
+          : this.delegationCommits.size === 0)
       ) {
-        this.confirmedDelegationCount += 1
-        if (cap === 'write') this.hasWriteDelegation = true
+        const nativeCallId = `agy:${info.toolCallId.slice(0, 220)}`
+        this.delegationCommits.set(nativeCallId, {
+          capability: cap,
+          ...(kind.resumeNativeSessionId
+            ? { resumeNativeSessionId: kind.resumeNativeSessionId }
+            : {}),
+          state: 'committing',
+        })
         promoted = {
           type: 'delegate_role',
-          nativeCallId: `agy:${info.toolCallId.slice(0, 220)}`,
+          nativeCallId,
           args: kind.args,
         }
       }
@@ -2298,6 +2374,7 @@ export class McpCallCorrelator {
     this.stagedOutcomes.clear()
     this.pendingTitleOwner = undefined
     this.pendingDelegationOwners.clear()
+    this.delegationCommits.clear()
     this.pendingPlanChunks.length = 0
     this.confirmedPlanChunks.length = 0
     this.confirmedPlanBytes = 0

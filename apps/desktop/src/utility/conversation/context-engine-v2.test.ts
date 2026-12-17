@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -636,7 +637,7 @@ describe('Phase 1 Context Engine v2', () => {
     )
   })
 
-  it('forces clean_brief write delegations to ephemeral_cold, preserves persistent handoffRange watermark, and suppresses root inputBatch grants', async () => {
+  it('rejects clean_brief on new write delegations, normalizes legacy pre-upgrade queued write rows to persistent incremental_handoff, and suppresses root inputBatch grants when requested', async () => {
     const f = await createSessionFixture()
     const repo = f.db.conversationRepository
 
@@ -674,7 +675,7 @@ describe('Phase 1 Context Engine v2', () => {
     const implRole = writeSession.session.settings.roles.find((r) => r.slug === 'implementer')!
     const persistedWriteRoleId = implRole.id
 
-    // Turn 1: persistent write role completes an incremental_handoff turn (watermark = seq 1).
+    // Turn 1: persistent write role completes an incremental_handoff turn (watermark = seq 0).
     const firstMsgId = randomUUID()
     const firstWriteRun = repo.beginRun({
       sessionId,
@@ -735,8 +736,8 @@ describe('Phase 1 Context Engine v2', () => {
       'Lead noted change A.',
     )
 
-    // Lead receives a large root user message (creates an input batch) and delegates to @implementer
-    // with explicit contextMode: 'clean_brief'.
+    // Lead receives a large root user message (creates an input batch) and attempts to delegate to
+    // @implementer with explicit contextMode: 'clean_brief' -> MUST be rejected with invalid_arguments!
     const bigRootUserMsg = `Lead prompt with bias: ${'B'.repeat(20 * 1024)}`
     const leadTurn = repo.beginRun({
       sessionId,
@@ -756,19 +757,37 @@ describe('Phase 1 Context Engine v2', () => {
       route: { type: 'primary', agentId: 'claude' },
     })
     expect(repo.inputBatchForMessage(sessionId, leadTurn.run.userMessageId)).toBeTruthy()
-    const enq = repo.enqueueRoleDelegation({
+    const rejectedCleanWrite = repo.enqueueRoleDelegation({
       sessionId,
       parentRunId: leadTurn.run.id,
       rootUserMessageId: leadTurn.run.userMessageId,
-      nativeCallId: 'call-write-clean-brief',
+      nativeCallId: 'call-write-clean-brief-rejected',
       roleSlug: 'implementer',
       goal: 'Independent clean edit',
       doneCriteria: 'Finish cleanly',
       contextMode: 'clean_brief',
     })
+    expect(rejectedCleanWrite).toMatchObject({ ok: false, code: 'invalid_arguments' })
+
+    // Normal write delegation omits contextMode -> always persistent + incremental_handoff.
+    const enq = repo.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: leadTurn.run.id,
+      rootUserMessageId: leadTurn.run.userMessageId,
+      nativeCallId: 'call-write-normal',
+      roleSlug: 'implementer',
+      goal: 'Persistent follow-up edit',
+      doneCriteria: 'Finish cleanly',
+    })
     expect(enq.ok).toBe(true)
     if (!enq.ok) throw new Error('Expected delegation ok')
-    expect(repo.getRoleDelegation(enq.delegationId)?.rolePersistence).toBe('ephemeral_cold')
+    expect(repo.getRoleDelegation(enq.delegationId)?.rolePersistence).toBe('persistent')
+    expect(repo.getRoleDelegation(enq.delegationId)?.contextMode).toBe('incremental_handoff')
+
+    // Simulate a pre-upgrade legacy queued write delegation row that still had clean_brief / ephemeral_cold.
+    f.db.drizzle.run(
+      sql`UPDATE role_delegations SET context_mode = 'clean_brief', role_persistence = 'ephemeral_cold' WHERE id = ${enq.delegationId}`,
+    )
 
     // Finish Lead turn so delegation can start.
     repo.applyEvent(sessionId, leadTurn.run.id, {
@@ -812,47 +831,46 @@ describe('Phase 1 Context Engine v2', () => {
     })
     expect(started.ok).toBe(true)
     if (!started.ok) throw new Error('Expected specialist start ok')
-    // Must be ephemeral_cold and must NOT attach rootUserMessageId batch grant!
-    expect(started.run.rolePersistence).toBe('ephemeral_cold')
-    expect(started.run.contextMode).toBe('clean_brief')
-    expect(repo.readRunSources(started.run.id).items).toEqual([])
+    // Legacy pre-upgrade write row normalizes to persistent + incremental_handoff and preserves root batch grant!
+    expect(started.run.rolePersistence).toBe('persistent')
+    expect(started.run.contextMode).toBe('incremental_handoff')
+    expect(repo.readRunSources(started.run.id).items.length).toBeGreaterThan(0)
 
-    // Complete clean_brief write run with a cold native session.
+    // Complete persistent write run continuing the same native thread.
     repo.applyEvent(sessionId, started.run.id, {
       type: 'session.started',
       agentId: 'codex',
-      nativeSessionId: 'codex-cold-clean-brief',
+      nativeSessionId: 'codex-impl-persist-1',
     })
     repo.applyEvent(sessionId, started.run.id, {
       type: 'turn.started',
       agentId: 'codex',
-      turnId: 'clean-turn-2',
+      turnId: 'impl-turn-2',
     })
     repo.applyEvent(sessionId, started.run.id, {
       type: 'text.completed',
       agentId: 'codex',
-      turnId: 'clean-turn-2',
+      turnId: 'impl-turn-2',
       outputId: `${started.run.id}:answer`,
-      text: 'Done cleanly.',
+      text: 'Done persistently.',
     })
     repo.applyEvent(sessionId, started.run.id, {
       type: 'turn.completed',
       agentId: 'codex',
-      turnId: 'clean-turn-2',
+      turnId: 'impl-turn-2',
       outcome: 'completed',
     })
 
-    // Watermark for persistent @implementer MUST still sit at turn 1 (never jumped past Change A!).
-    const rangeAfterCleanBrief = repo.handoffRange(
+    // Persistent watermark advances cleanly past Change A after the continued persistent turn.
+    const rangeAfterPersistentTurn = repo.handoffRange(
       sessionId,
       'codex',
       persistedWriteRoleId,
       'persistent',
     )
-    expect(rangeAfterCleanBrief.throughSequence).toBeGreaterThan(turn1Watermark)
-    expect(rangeAfterCleanBrief.afterSequence).toBe(turn1Watermark)
+    expect(rangeAfterPersistentTurn.afterSequence).toBeGreaterThan(turn1Watermark)
 
-    // CrossAgentContextBroker suppresses inputBatchRef and images when suppressInputBatch is set.
+    // CrossAgentContextBroker still suppresses inputBatchRef and images when suppressInputBatch is set (used by read-only clean_brief).
     const broker = new CrossAgentContextBroker({ conversations: repo })
     const cleanEnvelope = broker.buildPromptEnvelope({
       sessionId,

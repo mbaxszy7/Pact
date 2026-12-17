@@ -766,6 +766,8 @@ export const agentRunSchema = z.strictObject({
   turnWriteAccess: turnWriteAccessSchema.optional(),
   contextMode: contextModeSchema.optional(),
   delegationId: z.string().uuid().optional(),
+  resumeFromDelegationId: z.string().uuid().optional(),
+  resumeFromRunId: z.string().uuid().optional(),
   fanoutBatchId: z.string().uuid().optional(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
   attemptCount: z.number().int().positive(),

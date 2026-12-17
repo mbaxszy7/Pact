@@ -14,11 +14,12 @@ import {
   USER_SKIPPED_QUEUED_REASON,
   delegateRoleInputSchema,
   delegationClarificationSchema,
-  deriveRolePersistence,
   normalizeDelegationOutcomeKind,
   resolveLeadDelegationPolicy,
+  resolveRoleExecutionPolicy,
   defaultLeadPermissionMode,
   writeApprovalGrantSchema,
+  type AgentRun,
   type CollaborationTask,
   type ContextMode,
   type ConversationPatch,
@@ -29,6 +30,7 @@ import {
   type LeadDelegationPolicy,
   type RoleDelegationApprovalKind,
   type RoleDelegationSummary,
+  type RoleExecutionPolicyResult,
   type SessionPermissionMode,
   type WriteApprovalGrant,
 } from '@pact/contracts'
@@ -152,6 +154,7 @@ export interface StoredRoleDelegationRecord extends RoleDelegationSummary {
   readonly nativeCallId: string
   readonly rolePersistence: 'persistent' | 'ephemeral_cold'
   readonly contextMode: ContextMode
+  readonly resumeFromDelegationId: string | null
   readonly brief: string | null
   readonly contextRefs: string[]
   readonly suggestedPaths: string[]
@@ -309,6 +312,7 @@ export const delegationSummaryColumns = {
   turnWriteAccess: roleDelegations.turnWriteAccess,
   rolePersistence: roleDelegations.rolePersistence,
   contextMode: roleDelegations.contextMode,
+  resumeFromDelegationId: roleDelegations.resumeFromDelegationId,
   fanoutBatchId: roleDelegations.fanoutBatchId,
   status: roleDelegations.status,
   approvalKind: roleDelegations.approvalKind,
@@ -392,6 +396,7 @@ export function toDelegationRecord(
     nativeCallId: row.nativeCallId,
     rolePersistence: row.rolePersistence,
     contextMode: row.contextMode ?? defaultDelegationContextMode(row.capability),
+    resumeFromDelegationId: row.resumeFromDelegationId ?? null,
     contextRefs: parseJsonStringArray(row.contextRefsJson),
     suggestedPaths: parseJsonStringArray(row.suggestedPathsJson),
     resultSummary: row.resultSummary,
@@ -912,8 +917,254 @@ export type ValidateRoleDelegationResult =
       readonly ok: true
       readonly targetRoleSlug: string
       readonly capability: 'read_only' | 'write'
+      readonly resumeNativeSessionId?: string | undefined
     }
   | Extract<DelegateRoleResult, { readonly ok: false }>
+
+export type DelegationResumeTargetResult =
+  | { readonly ok: true; readonly nativeSessionId: string }
+  | Extract<DelegateRoleResult, { readonly ok: false }>
+
+/**
+ * Validates and resolves the reusable native session for a read-only delegation targeted by
+ * `resumeDelegationId`, enforcing same-session/same-role/same-CLI/completed invariants and
+ * forbidding concurrent active delegations or runs on the same native session chain.
+ */
+export function resolveDelegationResumeTargetTx(
+  transaction: DbHandle,
+  params: {
+    readonly sessionId: string
+    readonly resumeFromDelegationId: string
+    readonly targetRole: {
+      readonly id: string
+      readonly slug: string
+      readonly agentId: 'claude' | 'codex' | 'agy'
+      readonly capability: 'read_only' | 'write'
+    }
+    readonly excludeDelegationId?: string | undefined
+    readonly excludeRunId?: string | undefined
+    readonly checkActiveCollision?: boolean | undefined
+  },
+): DelegationResumeTargetResult {
+  const { sessionId, resumeFromDelegationId, targetRole } = params
+  if (targetRole.capability !== 'read_only') {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: `Write role @${targetRole.slug} already resumes its persistent session automatically; omit resumeDelegationId.`,
+      nextStep: 'Retry delegate_role without resumeDelegationId.',
+    }
+  }
+  const source = transaction
+    .select({
+      id: roleDelegations.id,
+      targetRoleId: roleDelegations.targetRoleId,
+      targetAgentId: roleDelegations.targetAgentId,
+      capability: roleDelegations.capability,
+      turnWriteAccess: roleDelegations.turnWriteAccess,
+      rolePersistence: roleDelegations.rolePersistence,
+      status: roleDelegations.status,
+      specialistRunId: roleDelegations.specialistRunId,
+    })
+    .from(roleDelegations)
+    .where(
+      and(eq(roleDelegations.id, resumeFromDelegationId), eq(roleDelegations.sessionId, sessionId)),
+    )
+    .get()
+  if (!source) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'resumeDelegationId does not match any delegation in this session.',
+      nextStep:
+        'Pass the delegationId of a completed read-only delegation in this session, or omit resumeDelegationId for a fresh review.',
+    }
+  }
+  if (
+    source.targetRoleId !== targetRole.id ||
+    source.targetAgentId !== targetRole.agentId ||
+    source.capability !== 'read_only' ||
+    source.turnWriteAccess !== 'read_only' ||
+    source.rolePersistence !== 'ephemeral_cold'
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: `resumeDelegationId does not match a read-only delegation for @${targetRole.slug} on its current CLI (${targetRole.agentId}).`,
+      nextStep:
+        'Omit resumeDelegationId to start a fresh independent review on the current role and CLI.',
+    }
+  }
+  if (source.status !== 'completed' || !source.specialistRunId) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'resumeDelegationId must reference a completed read-only delegation.',
+      nextStep:
+        'Wait for that delegation to complete, or omit resumeDelegationId for a fresh independent review.',
+    }
+  }
+  const sourceRun = transaction
+    .select({
+      status: agentRuns.status,
+      agentId: agentRuns.agentId,
+      roleId: agentRuns.roleId,
+      delegationId: agentRuns.delegationId,
+      roleCapability: agentRuns.roleCapability,
+      turnWriteAccess: agentRuns.turnWriteAccess,
+      rolePersistence: agentRuns.rolePersistence,
+      controlDisposition: agentRuns.controlDisposition,
+      nativeSessionId: agentRuns.nativeSessionId,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+      dispatchPhase: agentRuns.dispatchPhase,
+      nativeOutcome: agentRuns.nativeOutcome,
+    })
+    .from(agentRuns)
+    .where(and(eq(agentRuns.id, source.specialistRunId), eq(agentRuns.sessionId, sessionId)))
+    .get()
+  const targetNativeSessionId = sourceRun?.nativeSessionId?.trim()
+  if (
+    !sourceRun ||
+    sourceRun.status !== 'completed' ||
+    sourceRun.agentId !== targetRole.agentId ||
+    sourceRun.roleId !== targetRole.id ||
+    sourceRun.delegationId !== source.id ||
+    sourceRun.roleCapability !== 'read_only' ||
+    sourceRun.turnWriteAccess !== 'read_only' ||
+    sourceRun.rolePersistence !== 'ephemeral_cold' ||
+    !targetNativeSessionId
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'The referenced delegation does not have a resumable native review thread.',
+      nextStep: 'Omit resumeDelegationId to start a fresh independent read-only review.',
+    }
+  }
+  if (sourceRun.controlDisposition === 'abandoned') {
+    return {
+      ok: false,
+      code: 'delegation_resume_busy',
+      message: 'The referenced review thread was abandoned and can no longer be resumed.',
+      nextStep: 'Omit resumeDelegationId to start a separate fresh review.',
+    }
+  }
+  if (params.checkActiveCollision !== false) {
+    if (
+      sourceRun.nativeEffectsState === 'pending' ||
+      sourceRun.nativeEffectsState === 'unknown' ||
+      ((sourceRun.dispatchPhase === 'possibly_sent' || sourceRun.dispatchPhase === 'accepted') &&
+        sourceRun.nativeOutcome === null)
+    ) {
+      return {
+        ok: false,
+        code: 'delegation_resume_busy',
+        message: 'The referenced review thread still has unsettled or unconfirmed native work.',
+        nextStep:
+          'Wait for that review thread to settle, or omit resumeDelegationId to start a separate fresh review.',
+      }
+    }
+    const activeRunCollision = transaction
+      .select({ id: agentRuns.id })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, sessionId),
+          eq(agentRuns.agentId, targetRole.agentId),
+          or(
+            eq(agentRuns.nativeSessionId, targetNativeSessionId),
+            and(
+              isNull(agentRuns.nativeSessionId),
+              isNotNull(agentRuns.delegationId),
+              ne(agentRuns.roleId, LEAD_ROLE_ID),
+              eq(agentRuns.roleId, targetRole.id),
+              sql`EXISTS (
+                SELECT 1 FROM role_delegations d
+                JOIN role_delegations src ON src.id = d.resume_from_delegation_id
+                JOIN agent_runs sr ON sr.id = src.specialist_run_id
+                WHERE d.id = ${agentRuns.delegationId}
+                  AND d.specialist_run_id = ${agentRuns.id}
+                  AND d.session_id = ${sessionId}
+                  AND src.session_id = ${sessionId}
+                  AND sr.session_id = ${sessionId}
+                  AND sr.agent_id = ${targetRole.agentId}
+                  AND sr.native_session_id = ${targetNativeSessionId}
+              )`,
+            ),
+          ),
+          or(
+            eq(agentRuns.controlDisposition, 'abandoned'),
+            inArray(agentRuns.status, ['starting', 'running', 'recovering']),
+            inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
+            and(
+              inArray(agentRuns.dispatchPhase, ['possibly_sent', 'accepted']),
+              isNull(agentRuns.nativeOutcome),
+            ),
+          ),
+          params.excludeRunId ? ne(agentRuns.id, params.excludeRunId) : undefined,
+        ),
+      )
+      .limit(1)
+      .get()
+    if (activeRunCollision) {
+      return {
+        ok: false,
+        code: 'delegation_resume_busy',
+        message:
+          'This delegated review thread is still active, abandoned, or has unconfirmed prior native execution.',
+        nextStep:
+          'Wait for the active or unconfirmed review thread to settle, or omit resumeDelegationId to start a separate fresh review in parallel.',
+      }
+    }
+    const activeDelegationCollision = transaction
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.sessionId, sessionId),
+          inArray(roleDelegations.status, [
+            'queued_on_turn',
+            'awaiting_approval',
+            'approved',
+            'running',
+          ]),
+          params.excludeDelegationId
+            ? ne(roleDelegations.id, params.excludeDelegationId)
+            : undefined,
+          or(
+            sql`EXISTS (
+              SELECT 1 FROM agent_runs r
+              WHERE r.id = ${roleDelegations.specialistRunId}
+                AND r.session_id = ${sessionId}
+                AND r.agent_id = ${targetRole.agentId}
+                AND r.native_session_id = ${targetNativeSessionId}
+            )`,
+            sql`EXISTS (
+              SELECT 1 FROM role_delegations src
+              JOIN agent_runs sr ON sr.id = src.specialist_run_id
+              WHERE src.id = ${roleDelegations.resumeFromDelegationId}
+                AND src.session_id = ${sessionId}
+                AND sr.session_id = ${sessionId}
+                AND sr.agent_id = ${targetRole.agentId}
+                AND sr.native_session_id = ${targetNativeSessionId}
+            )`,
+          ),
+        ),
+      )
+      .limit(1)
+      .get()
+    if (activeDelegationCollision) {
+      return {
+        ok: false,
+        code: 'delegation_resume_busy',
+        message: 'Another active or queued delegation is already resuming this review thread.',
+        nextStep:
+          'Wait for that resumed delegation to finish, or omit resumeDelegationId to start a separate fresh review in parallel.',
+      }
+    }
+  }
+  return { ok: true, nativeSessionId: targetNativeSessionId }
+}
 
 export function resolveParentRunDelegationPolicyTx(
   host: ConversationRepositoryHost,
@@ -1082,6 +1333,8 @@ function validateRoleDelegationCandidateTx(
     readonly roleSlug: string
     readonly goal: string
     readonly doneCriteria: string
+    readonly contextMode?: ContextMode | undefined
+    readonly resumeDelegationId?: string | undefined
   },
   forbidWriteRoles: boolean,
   parentRun: {
@@ -1095,6 +1348,8 @@ function validateRoleDelegationCandidateTx(
   | {
       readonly ok: true
       readonly activeRole: typeof sessionRoles.$inferSelect
+      readonly executionPolicy: Extract<RoleExecutionPolicyResult, { readonly ok: true }>
+      readonly resumeNativeSessionId?: string | undefined
     }
   | Extract<DelegateRoleResult, { readonly ok: false }> {
   const allowCompletedWake = input.allowCompletedWake === true
@@ -1178,15 +1433,6 @@ function validateRoleDelegationCandidateTx(
       nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
     }
   }
-  if (existingOnParent.some((row) => row.capability === 'write')) {
-    return {
-      ok: false,
-      code: 'delegation_already_queued',
-      message: 'Only one file-editing delegation may be queued per Lead turn.',
-      nextStep: 'Finish this short turn so Pact can execute the queued delegation.',
-    }
-  }
-
   const activeRole = transaction
     .select()
     .from(sessionRoles)
@@ -1248,22 +1494,37 @@ function validateRoleDelegationCandidateTx(
     }
   }
 
-  if (existingOnParent.length > 0) {
-    if (activeRole.capability !== 'read_only') {
-      return {
-        ok: false,
-        code: 'delegation_already_queued',
-        message: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
-        nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
-      }
+  // Validate role execution policy (contextMode / resumeDelegationId compatibility) BEFORE
+  // turn-level write/mix conflict checks so semantically invalid arguments consistently report
+  // `invalid_arguments` regardless of whether a prior call is still staged or already enqueued.
+  const inheritWorkflowScope = Boolean(host.collaborationTurnAuthorization(input.parentRunId))
+  const turnWriteAccess = activeRole.capability === 'write' ? 'write' : 'read_only'
+  const executionPolicy = resolveRoleExecutionPolicy({
+    roleId: activeRole.id,
+    capability: activeRole.capability,
+    turnWriteAccess,
+    delegated: true,
+    requestedContextMode: parsedData.contextMode ?? input.contextMode,
+    resumeDelegationId: parsedData.resumeDelegationId,
+    inheritWorkflowScope,
+  })
+  if (!executionPolicy.ok) return executionPolicy
+
+  if (existingOnParent.some((row) => row.capability === 'write')) {
+    return {
+      ok: false,
+      code: 'delegation_already_queued',
+      message: 'Only one file-editing delegation may be queued per Lead turn.',
+      nextStep: 'Finish this short turn so Pact can execute the queued delegation.',
     }
-    if (existingOnParent.length >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
-      return {
-        ok: false,
-        code: 'delegation_already_queued',
-        message: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued in parallel per Lead turn.`,
-        nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
-      }
+  }
+
+  if (existingOnParent.length > 0 && activeRole.capability !== 'read_only') {
+    return {
+      ok: false,
+      code: 'delegation_already_queued',
+      message: 'Cannot mix file-editing and parallel read-only delegations in the same turn.',
+      nextStep: 'Finish this short turn so Pact can execute the queued read-only delegations.',
     }
   }
 
@@ -1333,7 +1594,37 @@ function validateRoleDelegationCandidateTx(
     }
   }
 
-  return { ok: true, activeRole }
+  let resumeNativeSessionId: string | undefined
+  if (parsedData.resumeDelegationId !== undefined) {
+    const resolvedResume = resolveDelegationResumeTargetTx(transaction, {
+      sessionId: input.sessionId,
+      resumeFromDelegationId: parsedData.resumeDelegationId,
+      targetRole: {
+        id: activeRole.id,
+        slug: activeRole.slug,
+        agentId: activeRole.agentId,
+        capability: activeRole.capability,
+      },
+    })
+    if (!resolvedResume.ok) return resolvedResume
+    resumeNativeSessionId = resolvedResume.nativeSessionId
+  }
+
+  if (existingOnParent.length >= MAX_READ_ONLY_DELEGATIONS_PER_TURN) {
+    return {
+      ok: false,
+      code: 'delegation_already_queued',
+      message: `At most ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only delegations may be queued in parallel per Lead turn.`,
+      nextStep: 'Finish this short turn so Pact can execute the queued parallel delegations.',
+    }
+  }
+
+  return {
+    ok: true,
+    activeRole,
+    executionPolicy,
+    ...(resumeNativeSessionId !== undefined ? { resumeNativeSessionId } : {}),
+  }
 }
 
 function parseRoleDelegationInput(input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>) {
@@ -1345,6 +1636,9 @@ function parseRoleDelegationInput(input: Omit<EnqueueRoleDelegationInput, 'nativ
     ...(input.contextRefs !== undefined ? { contextRefs: [...input.contextRefs] } : {}),
     ...(input.suggestedPaths !== undefined ? { suggestedPaths: [...input.suggestedPaths] } : {}),
     ...(input.contextMode !== undefined ? { contextMode: input.contextMode } : {}),
+    ...(input.resumeDelegationId !== undefined
+      ? { resumeDelegationId: input.resumeDelegationId }
+      : {}),
   })
 }
 
@@ -1419,6 +1713,98 @@ function resolveRoleDelegationCallerContextTx(
   }
 }
 
+export type RunDelegationResumeResolution =
+  | { readonly kind: 'fresh' }
+  | { readonly kind: 'resume'; readonly nativeSessionId: string }
+  | { readonly kind: 'invalid'; readonly message: string }
+
+/**
+ * Authoritative dispatch-time resolution of a specialist run's delegated resume target,
+ * reusing `resolveDelegationResumeTargetTx` so pre-validation, enqueue, launch, and dispatch
+ * enforce one identical eligibility & abandoned-thread predicate (zero silent cold-start).
+ */
+export function hasEnqueuedRoleDelegation(
+  host: ConversationRepositoryHost,
+  parentRunId: string,
+  nativeCallId: string,
+): boolean {
+  const trimmed = nativeCallId.trim()
+  if (!trimmed) return false
+  return Boolean(
+    host.database
+      .select({ id: roleDelegations.id })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.parentRunId, parentRunId),
+          eq(roleDelegations.nativeCallId, trimmed),
+        ),
+      )
+      .get(),
+  )
+}
+
+export function resolveDelegationResumeForRun(
+  host: ConversationRepositoryHost,
+  run: Pick<
+    AgentRun,
+    | 'id'
+    | 'sessionId'
+    | 'agentId'
+    | 'roleId'
+    | 'roleSlug'
+    | 'roleCapability'
+    | 'turnWriteAccess'
+    | 'rolePersistence'
+    | 'delegationId'
+  >,
+): RunDelegationResumeResolution {
+  if (
+    !run.delegationId ||
+    !run.roleId ||
+    run.roleId === LEAD_ROLE_ID ||
+    run.roleCapability !== 'read_only' ||
+    run.turnWriteAccess !== 'read_only' ||
+    run.rolePersistence !== 'ephemeral_cold'
+  ) {
+    return { kind: 'fresh' }
+  }
+  const delegation = host.database
+    .select()
+    .from(roleDelegations)
+    .where(
+      and(eq(roleDelegations.id, run.delegationId), eq(roleDelegations.sessionId, run.sessionId)),
+    )
+    .get()
+  if (
+    !delegation?.resumeFromDelegationId ||
+    delegation.specialistRunId !== run.id ||
+    delegation.targetRoleId !== run.roleId ||
+    delegation.targetAgentId !== run.agentId ||
+    delegation.capability !== 'read_only' ||
+    delegation.turnWriteAccess !== 'read_only' ||
+    delegation.rolePersistence !== 'ephemeral_cold'
+  ) {
+    return { kind: 'fresh' }
+  }
+  const resolved = resolveDelegationResumeTargetTx(host.database, {
+    sessionId: run.sessionId,
+    resumeFromDelegationId: delegation.resumeFromDelegationId,
+    targetRole: {
+      id: delegation.targetRoleId,
+      slug: run.roleSlug ?? delegation.targetRoleSlug,
+      agentId: delegation.targetAgentId,
+      capability: delegation.capability,
+    },
+    excludeDelegationId: delegation.id,
+    excludeRunId: run.id,
+  })
+  if (!resolved.ok) {
+    return { kind: 'invalid', message: resolved.message }
+  }
+  return { kind: 'resume', nativeSessionId: resolved.nativeSessionId }
+}
+
 /**
  * Read-only pre-validation of a `delegate_role` call (used before ACP tool completion staging so
  * models receive immediate structured feedback without mutating SQLite before confirmation).
@@ -1453,6 +1839,9 @@ export function validateRoleDelegation(
     ok: true,
     targetRoleSlug: validated.activeRole.slug,
     capability: validated.activeRole.capability,
+    ...(validated.resumeNativeSessionId !== undefined
+      ? { resumeNativeSessionId: validated.resumeNativeSessionId }
+      : {}),
   }
 }
 
@@ -1507,26 +1896,71 @@ export function enqueueRoleDelegation(
       .get()
 
     const isWorkflowParent = Boolean(host.collaborationTurnAuthorization(input.parentRunId))
-    const resolveEffectiveContextMode = (capability: 'read_only' | 'write'): ContextMode =>
-      isWorkflowParent
-        ? 'incremental_handoff'
-        : (parsed.data.contextMode ?? input.contextMode ?? defaultDelegationContextMode(capability))
 
     if (existingSameCall) {
-      const requestedMode = resolveEffectiveContextMode(existingSameCall.capability)
-      const existingMode =
-        existingSameCall.contextMode ??
-        (isWorkflowParent
-          ? 'incremental_handoff'
-          : defaultDelegationContextMode(existingSameCall.capability))
+      const targetForPolicy =
+        existingSameCall.targetRoleSlug === parsed.data.roleSlug
+          ? {
+              id: existingSameCall.targetRoleId,
+              capability: existingSameCall.capability,
+              turnWriteAccess: existingSameCall.turnWriteAccess,
+            }
+          : (() => {
+              const role = transaction
+                .select({ id: sessionRoles.id, capability: sessionRoles.capability })
+                .from(sessionRoles)
+                .where(
+                  and(
+                    eq(sessionRoles.sessionId, input.sessionId),
+                    eq(sessionRoles.slug, parsed.data.roleSlug),
+                    isNull(sessionRoles.retiredAt),
+                  ),
+                )
+                .get()
+              return role
+                ? {
+                    id: role.id,
+                    capability: role.capability,
+                    turnWriteAccess:
+                      role.capability === 'write' ? ('write' as const) : ('read_only' as const),
+                  }
+                : {
+                    id: existingSameCall.targetRoleId,
+                    capability: existingSameCall.capability,
+                    turnWriteAccess: existingSameCall.turnWriteAccess,
+                  }
+            })()
+      const requestedPolicy = resolveRoleExecutionPolicy({
+        roleId: targetForPolicy.id,
+        capability: targetForPolicy.capability,
+        turnWriteAccess: targetForPolicy.turnWriteAccess,
+        delegated: true,
+        requestedContextMode: parsed.data.contextMode ?? input.contextMode,
+        resumeDelegationId: parsed.data.resumeDelegationId,
+        inheritWorkflowScope: isWorkflowParent,
+      })
+      if (!requestedPolicy.ok) return requestedPolicy
+      const existingPolicy = resolveRoleExecutionPolicy({
+        roleId: existingSameCall.targetRoleId,
+        capability: existingSameCall.capability,
+        turnWriteAccess: existingSameCall.turnWriteAccess,
+        delegated: true,
+        requestedContextMode: existingSameCall.contextMode,
+        resumeDelegationId: existingSameCall.resumeFromDelegationId,
+        inheritWorkflowScope: isWorkflowParent,
+        normalizeLegacy: true,
+      })
       const samePayload =
+        existingPolicy.ok &&
         existingSameCall.targetRoleSlug === parsed.data.roleSlug &&
         existingSameCall.goal === parsed.data.goal &&
         existingSameCall.doneCriteria === parsed.data.doneCriteria &&
         (existingSameCall.brief ?? null) === (parsed.data.brief ?? null) &&
         existingSameCall.contextRefsJson === contextRefsJson &&
         existingSameCall.suggestedPathsJson === suggestedPathsJson &&
-        existingMode === requestedMode &&
+        existingPolicy.contextMode === requestedPolicy.contextMode &&
+        (existingSameCall.resumeFromDelegationId ?? null) ===
+          (parsed.data.resumeDelegationId ?? null) &&
         !(forbidWriteRoles && existingSameCall.capability === 'write')
       if (samePayload && existingSameCall.status === 'queued_on_turn') {
         return {
@@ -1555,7 +1989,7 @@ export function enqueueRoleDelegation(
       parentRun,
     )
     if (!validated.ok) return validated
-    const { activeRole } = validated
+    const { activeRole, executionPolicy } = validated
 
     const latestOrdinalRow = transaction
       .select({
@@ -1574,13 +2008,8 @@ export function enqueueRoleDelegation(
     const delegationId = randomUUID()
     const timestamp = new Date().toISOString()
     const turnWriteAccess = activeRole.capability === 'write' ? 'write' : 'read_only'
-    const effectiveContextMode: ContextMode = resolveEffectiveContextMode(activeRole.capability)
-    const rolePersistence =
-      effectiveContextMode === 'clean_brief'
-        ? 'ephemeral_cold'
-        : deriveRolePersistence(activeRole.id, activeRole.capability, turnWriteAccess, {
-            delegated: true,
-          })
+    const effectiveContextMode: ContextMode = executionPolicy.contextMode
+    const rolePersistence = executionPolicy.rolePersistence
 
     const existingReadOnlySiblings =
       activeRole.capability === 'read_only'
@@ -1632,6 +2061,7 @@ export function enqueueRoleDelegation(
         turnWriteAccess,
         rolePersistence,
         contextMode: effectiveContextMode,
+        resumeFromDelegationId: parsed.data.resumeDelegationId ?? null,
         goal: parsed.data.goal,
         doneCriteria: parsed.data.doneCriteria,
         brief: parsed.data.brief ?? null,

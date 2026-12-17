@@ -83,6 +83,8 @@ export interface AgentAdapter {
   hasLiveBackgroundWork?(runId?: string): boolean
   /** True while this adapter still holds any active run, check, fork, or settings resource. */
   hasActiveResources?(): boolean
+  /** Resolves once any unconfirmed closing native processes owned by this adapter exit. */
+  whenPhysicallyReleased?(): Promise<void> | undefined
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
   /** Send native cancellation to that owner. The observation still proves settlement. */
@@ -345,6 +347,7 @@ export interface AgentDelegationEnqueueInput {
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
   readonly contextMode?: ContextMode | undefined
+  readonly resumeDelegationId?: string | undefined
 }
 
 export type AgentDelegationEnqueueResult = DelegateRoleResult
@@ -354,6 +357,7 @@ export type AgentDelegationValidationResult =
       readonly targetRoleSlug: string
       readonly capability?: 'read_only' | 'write' | undefined
       readonly droppedPaths?: readonly string[] | undefined
+      readonly resumeNativeSessionId?: string | undefined
     }
   | Extract<DelegateRoleResult, { readonly ok: false }>
 
@@ -374,6 +378,7 @@ export interface RunWorkflowSink {
         input: AgentDelegationEnqueueInput,
       ) => Promise<AgentDelegationEnqueueResult> | AgentDelegationEnqueueResult)
     | undefined
+  hasEnqueuedDelegation?: ((nativeCallId: string) => boolean) | undefined
   enqueueWakeDelegation?:
     | ((
         input: AgentDelegationEnqueueInput,

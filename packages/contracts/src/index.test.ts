@@ -1498,6 +1498,30 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }).success,
     ).toBe(false)
     expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Re-verify fixes',
+        doneCriteria: 'Confirm findings resolved',
+        resumeDelegationId: uuid(902),
+      }).success,
+    ).toBe(true)
+    expect(
+      delegateRoleInputSchema.safeParse({
+        roleSlug: 'advisor',
+        goal: 'Re-verify fixes',
+        doneCriteria: 'Confirm findings resolved',
+        resumeDelegationId: 'not-a-uuid',
+      }).success,
+    ).toBe(false)
+    expect(
+      delegateRoleResultSchema.safeParse({
+        ok: false,
+        code: 'delegation_resume_busy',
+        message: 'Another active or queued delegation is already resuming this review thread.',
+        nextStep: 'Wait for that resumed delegation to finish or omit resumeDelegationId.',
+      }).success,
+    ).toBe(true)
+    expect(
       delegateRoleResultSchema.safeParse({
         ok: true,
         delegationId: uuid(901),
@@ -1516,7 +1540,9 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     ])
     expect(enrichedRoster).toContain('codex · gpt-5.4')
     expect(enrichedRoster).toContain('custom playbook')
-    expect(buildDelegateRoleToolDescription(enrichedRoster)).toContain('@advisor (read-only)')
+    const enrichedDesc = buildDelegateRoleToolDescription(enrichedRoster)
+    expect(enrichedDesc).toContain('@advisor (read-only)')
+    expect(enrichedDesc).toContain('resumeDelegationId')
 
     // Carbon M3 #3 & #4: bracketed model IDs (opus[1m]) & displayName brackets preserve exact capability;
     // readOnlyOnly (/plan) filters out write roles and suppresses write-delegation prompt text.

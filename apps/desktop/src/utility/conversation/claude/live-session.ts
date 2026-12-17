@@ -249,11 +249,12 @@ export interface ClaudeLiveSessionOwner {
     args: import('@pact/contracts').DelegateRoleInput,
   ) => string | undefined
   readonly isDelegationSlotTaken: (capability?: 'read_only' | 'write') => boolean
-  readonly recordValidatedDelegation: (
+  readonly stageValidatedDelegation: (
     args: import('@pact/contracts').DelegateRoleInput,
     toolUseId?: string,
     capability?: 'read_only' | 'write',
-  ) => string | boolean
+    resumeNativeSessionId?: string,
+  ) => import('./plan-capture-coordinator').StageDelegationResult
   readonly recordRejectedDelegationCall: (
     toolUseId?: string,
     args?: import('@pact/contracts').DelegateRoleInput,

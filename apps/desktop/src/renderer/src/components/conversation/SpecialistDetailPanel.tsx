@@ -1,7 +1,18 @@
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Sparkles, Square, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  RotateCcw,
+  Sparkles,
+  Square,
+  X,
+} from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 
 import {
+  LEAD_ROLE_ID,
   stripSpecialistOutcomeTag,
   type AgentActivity,
   type AgentRun,
@@ -115,6 +126,8 @@ export interface SpecialistDetailPanelProps {
   readonly navigation?: ConversationMessageNavigation | undefined
   readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
   readonly delegation?: RoleDelegationSummary | undefined
+  readonly previousReviewRunId?: string | undefined
+  readonly onSelectSpecialistRun?: ((runId: string) => void) | undefined
   readonly activities: readonly AgentActivity[]
   readonly activitiesLoading?: boolean | undefined
   readonly activityError?: string | undefined
@@ -157,6 +170,7 @@ export function SpecialistInspectorPane({
   independentCheckRoleSlug,
   onIndependentCheck,
   onStopSpecialist,
+  onSelectSpecialistRun,
 }: {
   readonly canLoadActivities: boolean
   readonly run: AgentRun
@@ -178,6 +192,7 @@ export function SpecialistInspectorPane({
   readonly independentCheckRoleSlug?: string | undefined
   readonly onIndependentCheck?: ((selection: MessageTextSelection) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
+  readonly onSelectSpecialistRun?: ((runId: string) => void) | undefined
 }): React.JSX.Element {
   const acquireActivities = useEffectEvent((targetRunId: string, targetSegment: number) => {
     void conversationHistory.loadActivities(targetRunId, targetSegment, false)
@@ -193,6 +208,25 @@ export function SpecialistInspectorPane({
   const segKey = activitySegmentKey(run.id, segmentOrdinal)
   const messageMeta = message ? conversationHistory.window?.messageMeta[message.id] : undefined
   const segmentMeta = conversationHistory.window?.activitySegments[segKey]
+  const delegation = conversation?.delegations?.find(
+    (candidate) =>
+      candidate.specialistRunId === run.id ||
+      (run.delegationId !== undefined && candidate.id === run.delegationId),
+  )
+  const priorDelegationId = run.resumeFromDelegationId ?? delegation?.resumeFromDelegationId
+  const priorRunId =
+    run.resumeFromRunId ??
+    (priorDelegationId
+      ? conversation?.delegations?.find((candidate) => candidate.id === priorDelegationId)
+          ?.specialistRunId
+      : undefined)
+  const previousReviewRunId =
+    priorRunId &&
+    conversation?.runs.some(
+      (candidate) => candidate.id === priorRunId && candidate.roleId !== LEAD_ROLE_ID,
+    )
+      ? priorRunId
+      : undefined
   return (
     <SpecialistDetailPanel
       run={run}
@@ -202,11 +236,9 @@ export function SpecialistInspectorPane({
       segmentOutcome={deriveSpecialistSegmentOutcome(run, message)}
       navigation={navigation}
       onNavigationApplied={onNavigationApplied}
-      delegation={conversation?.delegations?.find(
-        (candidate) =>
-          candidate.specialistRunId === run.id ||
-          (run.delegationId !== undefined && candidate.id === run.delegationId),
-      )}
+      delegation={delegation}
+      previousReviewRunId={previousReviewRunId}
+      onSelectSpecialistRun={onSelectSpecialistRun}
       activities={(conversation?.activities ?? []).filter(
         (activity) =>
           activity.runId === run.id && (activity.segmentOrdinal ?? 0) === segmentOrdinal,
@@ -248,6 +280,8 @@ export function SpecialistDetailPanel({
   navigation,
   onNavigationApplied,
   delegation,
+  previousReviewRunId,
+  onSelectSpecialistRun,
   activities,
   activitiesLoading = false,
   activityError,
@@ -327,7 +361,9 @@ export function SpecialistDetailPanel({
     : delegation?.targetRoleSlug
       ? `@${delegation.targetRoleSlug}`
       : (run.roleDisplayName ?? agentName(run.agentId))
-  const isCleanBrief = run.contextMode === 'clean_brief'
+  const isResumedReview = Boolean(run.resumeFromDelegationId ?? delegation?.resumeFromDelegationId)
+  const isWriteRole = (run.roleCapability ?? delegation?.capability) === 'write'
+  const showNoPriorChatBadge = !isResumedReview && !isWriteRole && run.contextMode === 'clean_brief'
   const rawContent = message?.content?.trim() ?? ''
   const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
 
@@ -431,9 +467,32 @@ export function SpecialistDetailPanel({
               </span>
             ) : null}
           </div>
-          {isCleanBrief || metadataParts.length > 0 ? (
+          {isResumedReview || showNoPriorChatBadge || metadataParts.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-tertiary">
-              {isCleanBrief ? (
+              {isResumedReview ? (
+                previousReviewRunId && onSelectSpecialistRun ? (
+                  <button
+                    type="button"
+                    data-pact-resumed-review-badge="interactive"
+                    title={t('conversation.context_mode.view_previous_review')}
+                    aria-label={`${t('conversation.context_mode.resumed_review')} — ${t('conversation.context_mode.view_previous_review')}`}
+                    onClick={() => onSelectSpecialistRun(previousReviewRunId)}
+                    className="pact-pressable inline-flex cursor-pointer items-center gap-1 rounded-pill border border-focus/35 bg-accent-soft px-2 py-0.5 font-medium text-focus transition-colors hover:border-focus/55 focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                    <span>{t('conversation.context_mode.resumed_review')}</span>
+                    <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+                  </button>
+                ) : (
+                  <span
+                    data-pact-resumed-review-badge="static"
+                    className="inline-flex items-center gap-1 rounded-pill border border-focus/35 bg-accent-soft px-2 py-0.5 font-medium text-focus"
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                    <span>{t('conversation.context_mode.resumed_review')}</span>
+                  </span>
+                )
+              ) : showNoPriorChatBadge ? (
                 <span className="inline-flex items-center gap-1 rounded-pill border border-border bg-surface-muted/70 px-2 py-0.5 text-secondary">
                   <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
                   <span>{t('conversation.context_mode.clean_on')}</span>

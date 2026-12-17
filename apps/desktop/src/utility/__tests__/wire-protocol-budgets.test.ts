@@ -1579,7 +1579,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         permissionWait: new NativePermissionWait(),
         isRetired: () => false,
         canRetainPlan: () => false,
-        recordValidatedDelegation: () => true,
+        stageValidatedDelegation: () => ({ ok: true, stageToken: 'stage:test' }),
       }),
     )
 
@@ -1643,7 +1643,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         permissionWait: new NativePermissionWait(),
         isRetired: () => false,
         canRetainPlan: () => false,
-        recordValidatedDelegation: () => true,
+        stageValidatedDelegation: () => ({ ok: true, stageToken: 'stage:test' }),
       }),
     )
     expect(
@@ -1721,7 +1721,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         permissionWait: new NativePermissionWait(),
         isRetired: () => false,
         canRetainPlan: () => true,
-        recordValidatedDelegation: () => true,
+        stageValidatedDelegation: () => ({ ok: true, stageToken: 'stage:test' }),
       }),
     )
     const allAlwaysLoadedNames = fullWorkflowTools
@@ -1855,7 +1855,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         permissionWait: new NativePermissionWait(),
         isRetired: () => false,
         canRetainPlan: () => false,
-        recordValidatedDelegation: () => true,
+        stageValidatedDelegation: () => ({ ok: true, stageToken: 'stage:test' }),
       }),
     )
     const claudeLeadAlwaysLoadedBytes = Buffer.byteLength(

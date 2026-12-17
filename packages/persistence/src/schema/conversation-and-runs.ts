@@ -738,6 +738,7 @@ export const roleDelegations = sqliteTable(
     turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] }).notNull(),
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }).notNull(),
     contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
+    resumeFromDelegationId: text('resume_from_delegation_id'),
     goal: text('goal').notNull(),
     doneCriteria: text('done_criteria').notNull(),
     brief: text('brief'),

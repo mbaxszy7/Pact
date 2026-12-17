@@ -47,6 +47,7 @@ import {
   recordClosingNativeEvidence,
   resolveSessionRoleConfig,
   RETURNABLE_PRE_DISPATCH_FAILURE_KINDS,
+  runAdapterSlotSuffix,
   settleRunPreDispatchFailure,
   type ActiveExecution,
   type AdapterSlotReservation,
@@ -361,7 +362,7 @@ export class RunExecutor {
             this.core.clearLoopBreakerRun(run.sessionId, run.id)
             this.core.recovery.scheduleDrainPendingSilentChecks()
           }
-          if (run.fanoutBatchId) {
+          if (runAdapterSlotSuffix(run)) {
             void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
           }
           if (!this.core.disposed && finished) {
@@ -782,7 +783,7 @@ export class RunExecutor {
         (acquired) => {
           execution.adapter = acquired
         },
-        run.fanoutBatchId ? `fanout:${run.id}` : undefined,
+        runAdapterSlotSuffix(run),
         adapterReservation,
       )
       if (canonicalWriteCwd) {
@@ -1178,7 +1179,7 @@ export class RunExecutor {
       if (this.core.activeExecutions.getByRunId(run.id)) return
       const cleanupDeferredRun = (): void => {
         this.core.clearLoopBreakerRun(run.sessionId, run.id)
-        if (run.fanoutBatchId) {
+        if (runAdapterSlotSuffix(run)) {
           void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
         }
       }
@@ -1444,6 +1445,15 @@ export class RunExecutor {
       ]
         .filter((part): part is string => Boolean(part))
         .join('\n\n')
+      const resumeResolution = context?.nativeSessionId
+        ? undefined
+        : this.core.conversations.resolveDelegationResumeForRun(run)
+      if (resumeResolution?.kind === 'invalid') {
+        throw new AgentExecutionError('context_resume_failed', resumeResolution.message, false)
+      }
+      const effectiveNativeSessionId =
+        context?.nativeSessionId ??
+        (resumeResolution?.kind === 'resume' ? resumeResolution.nativeSessionId : undefined)
       execution.promptEnvelope = promptEnvelope
       adapter.preflightPrompt?.({
         runId: run.id,
@@ -1460,7 +1470,7 @@ export class RunExecutor {
         ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
         cwd,
         promptEnvelope,
-        ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
+        ...(effectiveNativeSessionId ? { nativeSessionId: effectiveNativeSessionId } : {}),
         permissionMode: run.permissionMode,
         peerAssistanceAllowed,
         model: effectiveModel,
@@ -1510,27 +1520,15 @@ export class RunExecutor {
         }).droppedPaths
         return droppedPaths.length > 0 ? { ...result, droppedPaths } : result
       }
-      const toDelegationPayload = (req: {
-        readonly roleSlug: string
-        readonly goal: string
-        readonly doneCriteria: string
-        readonly brief?: string | undefined
-        readonly contextRefs?: readonly string[] | undefined
-        readonly suggestedPaths?: readonly string[] | undefined
-        readonly contextMode?: 'clean_brief' | 'incremental_handoff' | undefined
-      }) => ({
+      const toDelegationPayload = (
+        req: Omit<import('@pact/agent-runtime').AgentDelegationEnqueueInput, 'nativeCallId'>,
+      ) => ({
+        ...req,
         sessionId: run.sessionId,
         parentRunId: run.id,
         rootUserMessageId: run.userMessageId,
-        roleSlug: req.roleSlug,
         expectedRole:
           settings.roles.find((role) => !role.retiredAt && role.slug === req.roleSlug) ?? null,
-        goal: req.goal,
-        doneCriteria: req.doneCriteria,
-        ...(req.brief !== undefined ? { brief: req.brief } : {}),
-        contextRefs: req.contextRefs,
-        suggestedPaths: req.suggestedPaths,
-        ...(req.contextMode ? { contextMode: req.contextMode } : {}),
         forbidWriteRoles: forbidWriteRolesForLead,
       })
       const hasReviewOrInputCmd = collaborationReviewOrInputCommand(
@@ -1939,40 +1937,41 @@ export class RunExecutor {
           validateDelegation:
             leadDelegationPolicy === 'none'
               ? undefined
-              : (req) => {
-                  if (!stillOwned()) {
-                    return {
-                      ok: false as const,
-                      code: 'unauthorized_caller' as const,
-                      message: 'This delegation request belongs to a retired Lead turn.',
-                      nextStep: 'Finish this turn without delegating.',
-                    }
-                  }
-                  return attachDroppedSuggestedPaths(
-                    this.core.conversations.validateRoleDelegation(toDelegationPayload(req)),
-                    req.suggestedPaths,
-                  )
-                },
+              : (req) =>
+                  stillOwned()
+                    ? attachDroppedSuggestedPaths(
+                        this.core.conversations.validateRoleDelegation(toDelegationPayload(req)),
+                        req.suggestedPaths,
+                      )
+                    : {
+                        ok: false as const,
+                        code: 'unauthorized_caller' as const,
+                        message: 'This delegation request belongs to a retired Lead turn.',
+                        nextStep: 'Finish this turn without delegating.',
+                      },
           enqueueDelegation:
             leadDelegationPolicy === 'none'
               ? undefined
-              : (req) => {
-                  if (!stillOwned()) {
-                    return {
-                      ok: false as const,
-                      code: 'unauthorized_caller' as const,
-                      message: 'This delegation request belongs to a retired Lead turn.',
-                      nextStep: 'Finish this turn without delegating.',
-                    }
-                  }
-                  return attachDroppedSuggestedPaths(
-                    this.core.conversations.enqueueRoleDelegation({
-                      ...toDelegationPayload(req),
-                      nativeCallId: req.nativeCallId,
-                    }),
-                    req.suggestedPaths,
-                  )
-                },
+              : (req) =>
+                  stillOwned()
+                    ? attachDroppedSuggestedPaths(
+                        this.core.conversations.enqueueRoleDelegation({
+                          ...toDelegationPayload(req),
+                          nativeCallId: req.nativeCallId,
+                        }),
+                        req.suggestedPaths,
+                      )
+                    : {
+                        ok: false as const,
+                        code: 'unauthorized_caller' as const,
+                        message: 'This delegation request belongs to a retired Lead turn.',
+                        nextStep: 'Finish this turn without delegating.',
+                      },
+          hasEnqueuedDelegation:
+            leadDelegationPolicy === 'none'
+              ? undefined
+              : (nativeCallId) =>
+                  this.core.conversations.hasEnqueuedRoleDelegation(run.id, nativeCallId),
           enqueueWakeDelegation:
             leadDelegationPolicy === 'none'
               ? undefined
@@ -2080,7 +2079,7 @@ export class RunExecutor {
         ...(run.delegationId ? { delegationId: run.delegationId } : {}),
         ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
         permissionMode: run.permissionMode,
-        ...(context?.nativeSessionId ? { nativeSessionId: context.nativeSessionId } : {}),
+        ...(effectiveNativeSessionId ? { nativeSessionId: effectiveNativeSessionId } : {}),
         nativeGeneration: generation,
         bindingGeneration: run.bindingGeneration ?? 1,
         peerAssistanceAllowed,

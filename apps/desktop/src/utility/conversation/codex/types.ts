@@ -36,6 +36,7 @@ import {
   collaborationAskMode,
   delegateRoleInputSchema,
   LEAD_ROLE_ID,
+  resolveRoleExecutionPolicy,
   type NativePermissionRequest,
 } from '@pact/contracts'
 
@@ -1609,11 +1610,33 @@ export function buildCodexStartupRequest(
       },
     }
   }
+  const isClarificationLead =
+    Boolean(input.delegationId) && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+  const policy = resolveRoleExecutionPolicy({
+    roleId: input.roleId ?? LEAD_ROLE_ID,
+    capability: input.roleCapability ?? (readOnly ? 'read_only' : 'write'),
+    turnWriteAccess: input.turnWriteAccess ?? (readOnly ? 'read_only' : 'write'),
+    delegated: Boolean(input.delegationId),
+    ...(input.promptEnvelope.collaboration?.stage
+      ? { collaborationStage: input.promptEnvelope.collaboration.stage }
+      : {}),
+    ...(!input.delegationId && input.rolePersistence === 'persistent' && readOnly
+      ? { planReviewReply: true }
+      : {}),
+    isSideChat: input.isSideChat,
+    isClarificationLead,
+    normalizeLegacy: true,
+  })
+  const ephemeral = isClarificationLead
+    ? true
+    : policy.ok
+      ? !policy.persistNativeThread
+      : input.rolePersistence === 'ephemeral_cold'
   return {
     method: 'thread/start',
     params: {
       cwd: input.cwd,
-      ephemeral: input.rolePersistence === 'ephemeral_cold',
+      ephemeral,
       allowProviderModelFallback: false,
       config: toolConfig.config,
       ...(readOnly || (input.permissionMode && input.permissionMode !== 'native')
@@ -1953,13 +1976,18 @@ export function applyCodexWorkflowMcpToolCall(params: {
       Reflect.get(receipt, 'ok') === true &&
       Reflect.get(receipt, 'staged') === true
     ) {
-      const committedArgs = peerToolServer.commitStagedDelegation(peerReceipt, stageToken)
+      const nativeCallId = `codex:${rawId.trim().slice(0, 200)}`
+      const committedArgs = peerToolServer.commitStagedDelegation(
+        peerReceipt,
+        stageToken,
+        nativeCallId,
+      )
       if (committedArgs) {
-        captureDelegation(`codex:${rawId.trim().slice(0, 200)}`, committedArgs)
+        captureDelegation(nativeCallId, committedArgs)
       } else if (stageToken === undefined) {
         const parsed = delegateRoleInputSchema.safeParse(Reflect.get(item, 'arguments'))
         if (parsed.success) {
-          captureDelegation(`codex:${rawId.trim().slice(0, 200)}`, parsed.data)
+          captureDelegation(nativeCallId, parsed.data)
         }
       }
     }

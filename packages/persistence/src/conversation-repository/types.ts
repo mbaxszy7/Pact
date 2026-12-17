@@ -90,6 +90,12 @@ export const publicRunColumns = {
   turnWriteAccess: agentRuns.turnWriteAccess,
   contextMode: agentRuns.contextMode,
   delegationId: agentRuns.delegationId,
+  resumeFromDelegationId: sql<
+    string | null
+  >`(SELECT d.resume_from_delegation_id FROM role_delegations d WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold')`,
+  resumeFromRunId: sql<
+    string | null
+  >`(SELECT src.specialist_run_id FROM role_delegations d JOIN role_delegations src ON src.id = d.resume_from_delegation_id WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold' AND src.session_id = "agent_runs"."session_id")`,
   fanoutBatchId: agentRuns.fanoutBatchId,
   status: agentRuns.status,
   attemptCount: agentRuns.attemptCount,
@@ -458,6 +464,7 @@ export interface EnqueueRoleDelegationInput {
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
   readonly contextMode?: ContextMode | undefined
+  readonly resumeDelegationId?: string | undefined
   readonly forbidWriteRoles?: boolean | undefined
   readonly allowCompletedWake?: boolean | undefined
 }

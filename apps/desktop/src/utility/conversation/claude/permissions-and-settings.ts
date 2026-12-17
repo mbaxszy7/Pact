@@ -41,6 +41,7 @@ import {
   collaborationPlanRetentionAllowed,
   nativePermissionRequestSchema,
   resolvePactMcpServerName,
+  resolveRoleExecutionPolicy,
 } from '@pact/contracts'
 
 import type { TurnResourceScope } from '../turn-resource-scope'
@@ -1544,6 +1545,7 @@ export interface ClaudeTurnPolicy {
   readonly workflow: CollaborationTask | undefined
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly persistentEligible: boolean
+  readonly persistSession: boolean
   readonly isLeadRoot: boolean
   readonly showReasoningSummaries: boolean
   readonly nativePlanning: boolean
@@ -1587,6 +1589,15 @@ export function resolveClaudeTurnPolicy(
   const authorization = input.promptEnvelope.collaborationAuthorization
   const isLeadRoot =
     (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
+  const isClarificationLead =
+    Boolean(input.delegationId) && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+  if (isClarificationLead && input.nativeSessionId) {
+    throw new AgentExecutionError(
+      'protocol_error',
+      'Silent Lead clarification cannot resume an existing native session.',
+      false,
+    )
+  }
   const nativePlanning = isLeadRoot && collaborationPlanMode(workflow, authorization)
   const nativeRetention = isLeadRoot && collaborationPlanRetentionAllowed(workflow, authorization)
   const nativeOpenPlanPublish =
@@ -1646,11 +1657,28 @@ export function resolveClaudeTurnPolicy(
     (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
     input.host?.sessionControl?.canProposeLeadHandoff === true
 
+  const executionPolicy = resolveRoleExecutionPolicy({
+    roleId: input.roleId ?? LEAD_ROLE_ID,
+    capability: input.roleCapability ?? (roFlags.effectiveReadOnly ? 'read_only' : 'write'),
+    turnWriteAccess: input.turnWriteAccess ?? (roFlags.effectiveReadOnly ? 'read_only' : 'write'),
+    delegated: Boolean(input.delegationId),
+    ...(workflow?.stage ? { collaborationStage: workflow.stage } : {}),
+    ...(input.isSideChat ? { isSideChat: true } : {}),
+    ...(isClarificationLead ? { isClarificationLead: true } : {}),
+    normalizeLegacy: true,
+  })
+  const persistSession = isClarificationLead
+    ? false
+    : Boolean(input.nativeSessionId) ||
+      input.rolePersistence === 'persistent' ||
+      (executionPolicy.ok && executionPolicy.persistNativeThread)
+
   return {
     workflow,
     authorization,
     persistentEligible:
       input.rolePersistence !== 'ephemeral_cold' && !workflow && !input.host?.recovery?.expected,
+    persistSession,
     isLeadRoot,
     showReasoningSummaries: supportsReasoningSummaries(input.model),
     nativePlanning,

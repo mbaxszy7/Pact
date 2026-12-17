@@ -662,6 +662,10 @@ export class CodexAgentAdapter implements AgentAdapter {
     )
   }
 
+  whenPhysicallyReleased(): Promise<void> | undefined {
+    return this.connections.whenUnconfirmedClosingsReleased()
+  }
+
   hasActiveBackgroundWork(runId?: string): boolean {
     return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
   }

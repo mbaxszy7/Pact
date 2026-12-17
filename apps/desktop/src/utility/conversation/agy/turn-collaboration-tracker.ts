@@ -13,9 +13,8 @@ import type { AgyAdapterRuntime } from './adapter-runtime'
 import type { AgyRunMcpServer } from './peer-mcp-server'
 import type { ActiveAgyRun } from './types'
 
-import { recordDiagnostic } from '../../../diagnostics/utility-log'
-import { classifyAgentError } from '../agent-execution-error'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
+import { enqueueDelegationAndSettle } from '../conversation-types'
 import { computeRetainedPlanTextBytes } from './frame-validator'
 
 export interface AgyTurnCollaborationTrackerOptions {
@@ -164,50 +163,18 @@ export class AgyTurnCollaborationTracker {
       }) => {
         const enqueue = input.host?.workflow?.enqueueDelegation
         if (typeof enqueue !== 'function') return
-        const pending = Promise.resolve()
-          .then(() =>
-            enqueue({
-              nativeCallId,
-              roleSlug: args.roleSlug,
-              goal: args.goal,
-              doneCriteria: args.doneCriteria,
-              ...(args.brief !== undefined ? { brief: args.brief } : {}),
-              ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
-              ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
-              ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
-            }),
-          )
-          .then((result) => {
-            if (!result.ok) {
-              recordDiagnostic({
-                operation: 'native_check',
-                phase: 'blocked',
-                level: 'warn',
-                scope: 'run',
-                sessionId: input.sessionId,
-                runId: input.runId,
-                agentId: 'agy',
-                runtimeBoundary: 'workflow_reconcile',
-                code: 'CONFLICT',
-              })
-            }
-            return undefined
-          })
-          .catch((error: unknown) => {
-            const classified = classifyAgentError(error)
-            recordDiagnostic({
-              operation: 'native_check',
-              phase: 'failed',
-              level: 'error',
-              scope: 'run',
-              sessionId: input.sessionId,
-              runId: input.runId,
-              agentId: 'agy',
-              runtimeBoundary: 'workflow_reconcile',
-              code: classified.kind,
-            })
-          })
-        this.pendingDelegationCommits.push(pending)
+        this.pendingDelegationCommits.push(
+          enqueueDelegationAndSettle({
+            agentId: 'agy',
+            sessionId: input.sessionId,
+            runId: input.runId,
+            nativeCallId,
+            args,
+            enqueue,
+            hasEnqueued: input.host?.workflow?.hasEnqueuedDelegation,
+            settle: (outcome) => params.mcpServer.settleDelegationCommit(nativeCallId, outcome),
+          }),
+        )
       },
     }
   }

@@ -296,6 +296,7 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'doneCriteria',
   'brief',
   'contextMode',
+  'resumeDelegationId',
   'contextRefs',
   'suggestedPaths',
   'sessionId',
@@ -1735,6 +1736,7 @@ export type StagedMcpOutcomeKind =
       type: 'delegate_role'
       args: DelegateRoleInput
       capability?: 'read_only' | 'write' | undefined
+      resumeNativeSessionId?: string | undefined
     }
 
 export interface StagedMcpOutcomeRecord {
@@ -1799,6 +1801,8 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
         estimateJsStringBytes(kind.args.doneCriteria) +
         estimateJsStringBytes(kind.args.brief) +
         estimateJsStringBytes(kind.args.contextMode) +
+        estimateJsStringBytes(kind.args.resumeDelegationId) +
+        estimateJsStringBytes(kind.resumeNativeSessionId) +
         estimateJsStringListBytes(kind.args.contextRefs) +
         estimateJsStringListBytes(kind.args.suggestedPaths)
       )

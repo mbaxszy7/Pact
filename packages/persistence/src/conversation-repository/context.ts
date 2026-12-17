@@ -578,6 +578,8 @@ export interface ConversationRepositoryHost {
       workflowTaskId?: string | null
       collaborationPlanVersion?: number | null
       steerSummaryJson?: string | null
+      resumeFromDelegationId?: string | null
+      resumeFromRunId?: string | null
     },
   ): AgentRun
   rebuildOperations(sessionId: string): PendingNativeRebuild[]

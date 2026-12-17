@@ -1777,8 +1777,7 @@ export class ClaudeTurnSession {
       consumeAdmittedWakeDelegationCall: (toolUseId, args) =>
         this.planCapture.consumeAdmittedWakeDelegationCall(toolUseId, args),
       isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
-      recordValidatedDelegation: (args, toolUseId, capability) =>
-        this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
+      stageValidatedDelegation: (...args) => this.planCapture.stageValidatedDelegation(...args),
       recordRejectedDelegationCall: (toolUseId, args) =>
         this.planCapture.recordRejectedDelegationCall(toolUseId, args),
     }
@@ -1839,10 +1838,10 @@ export class ClaudeTurnSession {
         live
           ? (live.owner?.isDelegationSlotTaken(capability) ?? true)
           : this.planCapture.isDelegationSlotTaken(capability),
-      recordValidatedDelegation: (args, toolUseId, capability) =>
+      stageValidatedDelegation: (...args) =>
         live
-          ? (live.owner?.recordValidatedDelegation(args, toolUseId, capability) ?? false)
-          : this.planCapture.recordValidatedDelegation(args, toolUseId, capability),
+          ? (live.owner?.stageValidatedDelegation(...args) ?? { ok: false, reason: 'capacity' })
+          : this.planCapture.stageValidatedDelegation(...args),
       recordRejectedDelegationCall: (toolUseId, args) => {
         if (live) live.owner?.recordRejectedDelegationCall(toolUseId, args)
         else this.planCapture.recordRejectedDelegationCall(toolUseId, args)
@@ -2237,7 +2236,7 @@ export class ClaudeTurnSession {
           hooks: live
             ? wrapClaudeLiveSessionHooks(live, this.usesHookOnFailureBlock())
             : this.planCapture.buildSdkHooks(),
-          persistSession: true,
+          persistSession: this.policy.persistSession,
           includePartialMessages: true,
           includeHookEvents: true,
           settingSources: ['user', 'project', 'local'],
