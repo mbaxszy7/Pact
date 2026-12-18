@@ -7,8 +7,8 @@ import {
   isReservedRoleSlug,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
+  projectAssistantDisplayText,
   ROLE_SLUG_PATTERN,
-  stripSpecialistOutcomeTag,
   type AgentRun,
   type ConversationMessage,
   type RoleDelegationSummary,
@@ -90,7 +90,7 @@ function extractResumableThreadTitle(
   }
   const assistantMessage = assistantMessageByRunId.get(run.id)
   if (assistantMessage?.content) {
-    const firstLine = stripSpecialistOutcomeTag(assistantMessage.content)
+    const firstLine = projectAssistantDisplayText(assistantMessage.content, { phase: 'preview' })
       .split(/\r?\n/u)
       .map((line) => line.replace(/^#+\s*/u, '').trim())
       .find((line) => line.length > 0)

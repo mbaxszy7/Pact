@@ -795,6 +795,7 @@ it('inspects parallel fan-out specialists with real useConversation without cras
   const targetRoleId = crypto.randomUUID()
 
   const specialistRunA: AgentRun = {
+    contextMode: 'clean_brief',
     id: triageRunAId,
     sessionId: session.id,
     userMessageId,
@@ -813,6 +814,7 @@ it('inspects parallel fan-out specialists with real useConversation without cras
     updatedAt: timestamp,
   }
   const specialistRunB: AgentRun = {
+    contextMode: 'clean_brief',
     id: triageRunBId,
     sessionId: session.id,
     userMessageId,
@@ -1164,6 +1166,7 @@ it('does not re-run specialist activity loading when a caller passes unstable hi
   const releaseCalls: string[] = []
 
   const specialistRun: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: specialistRunId,
     sessionId: session.id,
     userMessageId: crypto.randomUUID(),
@@ -1257,6 +1260,7 @@ it('clears inspected specialist on session switch and search jump, and isolates 
   const releaseCalls: string[] = []
 
   const specialistRun: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: specialistRunId,
     sessionId: sessionA.id,
     userMessageId: crypto.randomUUID(),
@@ -1585,6 +1589,7 @@ it('renders Undo-only WorkspaceChangesCard in SpecialistDetailPanel, navigates t
 
   try {
     const specialistRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: specialistRunId,
       sessionId: sessionA.id,
       userMessageId: crypto.randomUUID(),

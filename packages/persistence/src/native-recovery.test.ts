@@ -263,6 +263,7 @@ describe('Native cursor health after local NoStart failures', () => {
     try {
       const createdAt = new Date().toISOString()
       const unrelated = Array.from({ length: 1000 }, (_, index) => ({
+        contextMode: 'incremental_handoff' as const,
         id: randomUUID(),
         sessionId: f.sessionId,
         userMessageId: f.cursor.userMessageId,
@@ -1024,6 +1025,7 @@ it('uses partial unsettled-work indexes without scanning a thousand ended histor
         .insert(agentRuns)
         .values(
           Array.from({ length: count }, () => ({
+            contextMode: 'incremental_handoff' as const,
             id: randomUUID(),
             sessionId: f.sessionId,
             userMessageId: original.userMessageId,
@@ -1170,6 +1172,7 @@ it('excludes inherited Fork Runs from both native-work gates even when their his
     f.db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: randomUUID(),
         sessionId: f.sessionId,
         userMessageId: source.userMessageId,

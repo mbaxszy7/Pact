@@ -35,43 +35,62 @@ export const collaborationSourceCutoffPartSchema = z.enum([
 ])
 export type CollaborationSourceCutoffPart = z.infer<typeof collaborationSourceCutoffPartSchema>
 
-const collaborationSourceReadWithCutoffSchema = z.strictObject({
-  runId: z.string().uuid(),
-  grant: z.string().uuid(),
-  source: z
-    .enum(['document', 'batch', 'inputs', 'handoff_sources', 'cutoff', 'search'])
-    .default('document'),
+const sourceKind = z.enum([
+  'document',
+  'batch',
+  'inputs',
+  'handoff_sources',
+  'cutoff',
+  'search',
+  'session_history',
+])
+const sourcePart = z.enum([
+  ...collaborationSourceCutoffPartSchema.options,
+  'terminal',
+  'images',
+  'image',
+])
+const sourceFields = {
   document: collaborationDocumentSchema.optional(),
   batchId: z.string().uuid().optional(),
   cutoffId: z.string().uuid().optional(),
-  part: collaborationSourceCutoffPartSchema.optional(),
+  originMessageId: z.string().uuid().optional(),
+  imageId: z.string().uuid().optional(),
   messageId: z.string().uuid().optional(),
   commentId: z.string().uuid().optional(),
+  ordinal: z.number().int().nonnegative().optional(),
+  revision: z.number().int().nonnegative().optional(),
   query: z.string().trim().min(1).max(SESSION_SEARCH_MAX_QUERY_CHARS).optional(),
   limit: z.number().int().min(1).max(SESSION_SEARCH_MAX_RESULTS).optional(),
   offset: z.number().int().nonnegative(),
-})
-
-/**
- * Legacy 4-source routing schema preserved with exact static and runtime parity for routing evidence verification.
- */
-export const collaborationSourceReadSchema = z.strictObject({
+}
+const sourceRequest = z.strictObject({
   runId: z.string().uuid(),
   grant: z.string().uuid(),
-  source: z.enum(['document', 'batch', 'inputs', 'handoff_sources']).default('document'),
-  document: collaborationDocumentSchema.optional(),
-  batchId: z.string().uuid().optional(),
-  offset: z.number().int().nonnegative(),
+  source: sourceKind.default('document'),
+  part: sourcePart.optional(),
+  ...sourceFields,
 })
-export type CollaborationSourceRead = z.infer<typeof collaborationSourceReadSchema>
-
-/** Full host-owned frozen source schema admitting both routing sources and conversation cutoffs. */
-export const collaborationSourceAnyReadSchema = collaborationSourceReadWithCutoffSchema
+export const collaborationSourceAnyReadSchema = sourceRequest.refine(
+  (value) =>
+    value.source === 'session_history' ||
+    value.source === 'search' ||
+    value.part === 'image' ||
+    value.part === 'images' ||
+    value.imageId !== undefined ||
+    value.originMessageId !== undefined ||
+    value.ordinal !== undefined ||
+    value.revision !== undefined
+      ? validSourceSelection(value)
+      : true,
+  'Invalid history source selection.',
+)
 export type CollaborationSourceAnyRead = z.infer<typeof collaborationSourceAnyReadSchema>
 
 export const collaborationSourceCutoffTargetSchema = z
   .strictObject({
     source: z.literal('cutoff'),
+    originMessageId: z.string().uuid().optional(),
     cutoffId: z.string().uuid(),
     part: collaborationSourceCutoffPartSchema,
     messageId: z.string().uuid().optional(),
@@ -89,133 +108,96 @@ export const collaborationSourceCutoffTargetSchema = z
 export type CollaborationSourceCutoffTarget = z.infer<typeof collaborationSourceCutoffTargetSchema>
 
 /** Fixed native Tool schema. Authentication and the exclusive request forms are checked by its owner. */
-export const collaborationSourceWireReadSchema = z.strictObject({
-  sourceReference: z.string().min(1).max(2048).optional(),
-  runId: z.string().uuid().optional(),
-  grant: z.string().uuid().optional(),
-  source: z.enum(['document', 'batch', 'inputs', 'handoff_sources', 'cutoff', 'search']).optional(),
-  document: collaborationDocumentSchema.optional(),
-  batchId: z.string().uuid().optional(),
-  cutoffId: z.string().uuid().optional(),
-  part: collaborationSourceCutoffPartSchema.optional(),
-  messageId: z.string().uuid().optional(),
-  commentId: z.string().uuid().optional(),
-  query: z.string().trim().min(1).max(SESSION_SEARCH_MAX_QUERY_CHARS).optional(),
-  limit: z.number().int().min(1).max(SESSION_SEARCH_MAX_RESULTS).optional(),
-  offset: z.number().int().nonnegative(),
-})
-export type CollaborationSourceWireRead = z.infer<typeof collaborationSourceWireReadSchema>
-/** Codex supplies caller identity through its request metadata, never through model arguments. */
-export const collaborationSourceNativeReadSchema = z
-  .strictObject({
-    context: z.literal('native-root-v1'),
-    source: z.enum([
-      'document',
-      'batch',
-      'root_batch',
-      'root_document',
-      'inputs',
-      'handoff_sources',
-      'cutoff',
-      'search',
-    ]),
-    part: z
-      .enum([
-        'body',
-        'user_information',
-        'clarification_answer',
-        'comment',
-        'catalog',
-        'message',
-        'comments',
-      ])
-      .optional(),
-    ordinal: z.number().int().nonnegative().optional(),
-    document: collaborationDocumentSchema.optional(),
-    batchId: z.string().uuid().optional(),
-    cutoffId: z.string().uuid().optional(),
-    messageId: z.string().uuid().optional(),
-    commentId: z.string().uuid().optional(),
-    query: z.string().trim().min(1).max(SESSION_SEARCH_MAX_QUERY_CHARS).optional(),
-    limit: z.number().int().min(1).max(SESSION_SEARCH_MAX_RESULTS).optional(),
-    offset: z.number().int().nonnegative(),
+export const collaborationSourceWireReadSchema = sourceRequest
+  .partial({
+    runId: true,
+    grant: true,
+    source: true,
   })
-  .refine(
-    (value) =>
-      value.source === 'search'
-        ? value.query !== undefined &&
-          value.document === undefined &&
-          value.batchId === undefined &&
-          value.cutoffId === undefined &&
-          value.messageId === undefined &&
-          value.commentId === undefined &&
-          value.part === undefined &&
-          value.ordinal === undefined
-        : value.query !== undefined || value.limit !== undefined
-          ? false
-          : value.source === 'root_document'
-            ? value.document === undefined &&
-              value.batchId === undefined &&
-              value.cutoffId === undefined &&
-              value.messageId === undefined &&
-              value.commentId === undefined &&
-              (value.part === 'body' ||
-                value.part === 'user_information' ||
-                value.part === 'clarification_answer' ||
-                value.part === 'comment') &&
-              (value.part === 'comment' ? value.ordinal !== undefined : value.ordinal === undefined)
-            : value.source === 'cutoff'
-              ? value.document === undefined &&
-                value.batchId === undefined &&
-                value.ordinal === undefined &&
-                value.cutoffId !== undefined &&
-                (value.part === 'catalog' ||
-                  value.part === 'message' ||
-                  value.part === 'comments' ||
-                  value.part === 'comment') &&
-                (value.part === 'catalog'
-                  ? value.messageId === undefined && value.commentId === undefined
-                  : value.part === 'comment'
-                    ? value.messageId === undefined && value.commentId !== undefined
-                    : value.messageId !== undefined && value.commentId === undefined)
-              : value.part === undefined &&
-                value.ordinal === undefined &&
-                value.cutoffId === undefined &&
-                value.messageId === undefined &&
-                value.commentId === undefined &&
-                (value.source === 'document'
-                  ? value.document !== undefined && value.batchId === undefined
-                  : value.source === 'batch'
-                    ? value.batchId !== undefined && value.document === undefined
-                    : value.document === undefined && value.batchId === undefined),
-    'Supply only the explicit target for this native source selection.',
-  )
+  .extend({
+    source: sourceKind.optional(),
+    sourceReference: z.string().min(1).max(2048).optional(),
+  })
+export type CollaborationSourceWireRead = z.infer<typeof collaborationSourceWireReadSchema>
+
+const nativeSource = z.enum([...sourceKind.options, 'root_batch', 'root_document'])
+const nativePart = z.enum([
+  ...sourcePart.options,
+  'body',
+  'user_information',
+  'clarification_answer',
+])
+const nativeSelection = z.strictObject({
+  context: z.literal('native-root-v1'),
+  source: nativeSource,
+  part: nativePart.optional(),
+  ...sourceFields,
+})
+
+/** Common target exclusivity for host navigation, signed references and native selections. */
+export function validSourceSelection(
+  value: Omit<z.infer<typeof nativeSelection>, 'context'>,
+): boolean {
+  const {
+    source,
+    part,
+    messageId,
+    commentId,
+    ordinal,
+    revision,
+    document,
+    batchId,
+    cutoffId,
+    originMessageId,
+    query,
+    limit,
+  } = value
+  if (source !== 'search' && (query !== undefined || limit !== undefined)) return false
+  if (source !== 'session_history' && revision !== undefined) return false
+  if ((source === 'session_history' && part === 'image') !== !!value.imageId) return false
+  if (source !== 'cutoff' && (originMessageId || cutoffId)) return false
+  if (source === 'document')
+    return !!document && !batchId && !part && !messageId && !commentId && ordinal === undefined
+  if (source === 'batch')
+    return !!batchId && !document && !part && !messageId && !commentId && ordinal === undefined
+  if (document || batchId) return false
+  if (source === 'session_history') {
+    if (part === 'catalog')
+      return !messageId && !commentId && ordinal === undefined && revision === undefined
+    if (!messageId || (part === 'comment') !== !!commentId) return false
+    return (
+      part === 'terminal' ||
+      (ordinal === undefined &&
+        (part === 'message' ||
+          part === 'comments' ||
+          part === 'comment' ||
+          part === 'images' ||
+          part === 'image'))
+    )
+  }
+  if (source === 'cutoff') {
+    if (!cutoffId || ordinal !== undefined) return false
+    if (part === 'catalog') return !messageId && !commentId
+    if (part === 'comment') return !messageId && !!commentId
+    return (part === 'message' || part === 'comments') && !!messageId && !commentId
+  }
+  if (messageId || commentId) return false
+  if (source === 'root_document')
+    return part === 'comment'
+      ? ordinal !== undefined
+      : ordinal === undefined &&
+          (part === 'body' || part === 'user_information' || part === 'clarification_answer')
+  return !part && ordinal === undefined && (source !== 'search' || !!query)
+}
+
+export const collaborationSourceNativeReadSchema = nativeSelection.refine(
+  validSourceSelection,
+  'Supply only the explicit target for this native source selection.',
+)
 export const codexCollaborationSourceWireReadSchema = collaborationSourceWireReadSchema.extend({
   context: z.literal('native-root-v1').optional(),
-  source: z
-    .enum([
-      'document',
-      'batch',
-      'root_batch',
-      'root_document',
-      'inputs',
-      'handoff_sources',
-      'cutoff',
-      'search',
-    ])
-    .optional(),
-  part: z
-    .enum([
-      'body',
-      'user_information',
-      'clarification_answer',
-      'comment',
-      'catalog',
-      'message',
-      'comments',
-    ])
-    .optional(),
-  ordinal: z.number().int().nonnegative().optional(),
+  source: nativeSource.optional(),
+  part: nativePart.optional(),
 })
 export type CodexCollaborationSourceWireRead = z.infer<
   typeof codexCollaborationSourceWireReadSchema
@@ -237,17 +219,13 @@ export const collaborationSourceReferenceReadSchema = z.strictObject({
   sourceReference: z.string().min(1).max(2048),
   offset: z.number().int().nonnegative(),
 })
-export const collaborationSourceReferencePayloadSchema = z.strictObject({
-  version: z.literal('pact-source-reference-v1'),
-  request: collaborationSourceReadSchema.omit({ offset: true }),
-})
 export const collaborationSourceAnyReferencePayloadSchema = z.strictObject({
   version: z.literal('pact-source-reference-v1'),
-  request: collaborationSourceAnyReadSchema.omit({ offset: true }),
+  request: sourceRequest.omit({ offset: true }),
 })
 
 const collaborationSourcePageShape = {
-  source: z.enum(['document', 'batch', 'inputs', 'handoff_sources', 'cutoff', 'search']),
+  source: sourceKind,
   text: z.string(),
   offset: z.number().int().nonnegative(),
   nextOffset: z.number().int().nonnegative().nullable(),
@@ -284,6 +262,10 @@ export const collaborationSourceIndexNavigationSchema = z.strictObject({
         messageRead: codexCollaborationSourceWireReadSchema.optional(),
         commentsRead: codexCollaborationSourceWireReadSchema.optional(),
         commentRead: codexCollaborationSourceWireReadSchema.optional(),
+        terminalRead: codexCollaborationSourceWireReadSchema.optional(),
+        imagesRead: codexCollaborationSourceWireReadSchema.optional(),
+        imageRead: codexCollaborationSourceWireReadSchema.optional(),
+        cutoffRead: codexCollaborationSourceWireReadSchema.optional(),
         documents: z
           .array(
             z.strictObject({
@@ -305,12 +287,13 @@ export type CollaborationSourceIndexNavigation = z.infer<
 export function collaborationSourceIndexNavigation(
   source: CollaborationSourceReadResult['source'],
   text: string,
-  part?: CollaborationSourceCutoffPart,
+  part?: CollaborationSourceAnyRead['part'],
 ): CollaborationSourceIndexNavigation {
   if (source === 'document' || source === 'search') return {}
   const object = z.record(z.string(), z.unknown())
-  if (source === 'cutoff') {
-    if (part === 'message' || part === 'comment') return {}
+  if (source === 'cutoff' || source === 'session_history') {
+    if (part === 'message' || part === 'comment' || part === 'terminal' || part === 'image')
+      return {}
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
@@ -326,6 +309,10 @@ export function collaborationSourceIndexNavigation(
         if (item['messageRead'] !== undefined) value['messageRead'] = item['messageRead']
         if (item['commentsRead'] !== undefined) value['commentsRead'] = item['commentsRead']
         if (item['commentRead'] !== undefined) value['commentRead'] = item['commentRead']
+        if (item['terminalRead'] !== undefined) value['terminalRead'] = item['terminalRead']
+        if (item['imagesRead'] !== undefined) value['imagesRead'] = item['imagesRead']
+        if (item['imageRead'] !== undefined) value['imageRead'] = item['imageRead']
+        if (item['cutoffRead'] !== undefined) value['cutoffRead'] = item['cutoffRead']
         if (item['bodyRead'] !== undefined) value['bodyRead'] = item['bodyRead']
         return value
       }),

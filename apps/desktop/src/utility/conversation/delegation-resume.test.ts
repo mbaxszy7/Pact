@@ -17,10 +17,17 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
+import {
+  workspaceChangeSets,
+  workspaceFileChanges,
+  agentEventJournal,
+} from '@pact/persistence/schema'
 
+import * as deliveryLog from '../../diagnostics/utility-log'
 import { ProjectFileReader } from '../project-file/project-file-reader'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support'
+import { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import { AgentExecutionError } from './agent-execution-error'
 import {
   buildCompactArgsFingerprint,
@@ -228,7 +235,389 @@ function readPlanDetails(rows: readonly unknown[]): string[] {
   )
 }
 
+function seedPeerChanges(
+  { db, sessionId, projectId, dir, createdAt }: Awaited<ReturnType<typeof createFixture>>,
+  runId: string,
+) {
+  db.drizzle
+    .insert(workspaceChangeSets)
+    .values({
+      id: runId,
+      runId: runId,
+      sessionId,
+      projectId,
+      agentId: 'claude',
+      root: dir,
+      state: 'ready',
+      fileCount: 1,
+      createdAt,
+      finalizedAt: createdAt,
+    })
+    .run()
+  db.drizzle
+    .insert(workspaceFileChanges)
+    .values({
+      changeSetId: runId,
+      path: 'src/peer.ts',
+      kind: 'modified',
+      beforeBytes: 2,
+      afterBytes: 4,
+      beforeMode: 420,
+      afterMode: 420,
+      additions: 1,
+      deletions: 1,
+    })
+    .run()
+  db.drizzle
+    .insert(agentEventJournal)
+    .values({
+      sessionId,
+      runId: runId,
+      sequence: db.conversationRepository.latestJournalSequence(sessionId)! + 1,
+      eventType: 'workspace.round_undone',
+      payload: JSON.stringify({
+        changeSetId: runId,
+        appliedFileCount: 1,
+        files: [{ path: 'src/undo.ts', action: 'undo' }],
+      }),
+      createdAt,
+    })
+    .run()
+}
+
 describe('Read-only delegation resume via resumeDelegationId', () => {
+  it.each(['unavailable', 'audit'])(
+    'acknowledges a %s notice once without replaying later peer edits and Undo',
+    async (gap) => {
+      const f = await createFixture()
+      const { db, sessionId, settingsRevision, dir } = f
+      const repo = db.conversationRepository
+      const lead = beginLeadTurn(db, sessionId, settingsRevision, 'Consult')
+      const delegated = repo.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: lead.run.id,
+        rootUserMessageId: lead.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Inspect',
+        doneCriteria: 'Reviewed',
+      })
+      if (!delegated.ok) throw Error(delegated.message)
+      completeLeadTurn(db, sessionId, lead.run.id, lead.nativeTurnId)
+      repo.reconcileLeadTurnDelegations(lead.run.id, { planSubmitted: false })
+      const peer = completeSpecialistDelegationRun(
+        db,
+        sessionId,
+        delegated.delegationId,
+        randomUUID(),
+        'Inspected',
+      )
+      const runId = peer.run.id
+      if (gap === 'audit')
+        repo.recordReadOnlyGitAuditResult({
+          sessionId,
+          runId,
+          outcome: { status: 'modified', paths: ['src/a.ts'], pathHashes: [], totalCount: 1 },
+        })
+      else repo.recordWorkspaceRecordingUnavailable(runId, 'No recorder')
+      const broker = new CrossAgentContextBroker({
+        conversations: repo,
+        workspaceChanges: new WorkspaceChanges(
+          db.workspaceChangesRepository,
+          db.sessionRepository,
+          db.projectCatalogRepository,
+          dir,
+        ),
+      })
+      const deliver = () => {
+        const env = broker.buildPromptEnvelope({
+          sessionId,
+          message: { id: lead.run.userMessageId, content: 'Verify' },
+          comments: [],
+        })
+        const watermark = broker.prepareDelivery(
+          lead.run,
+          env,
+          new AbortController().signal,
+          broker.historyAccess(lead.run, env, true),
+        )
+        return { env, watermark }
+      }
+      const first = deliver()
+      expect(first.env.workspaceCoverage).toBe('partial')
+      expect(serializeAgentPromptEnvelope(first.env)).toContain('Inspect current files')
+      expect(first.watermark).toBe(repo.latestJournalSequence(sessionId))
+      expect(repo.advanceWorkspaceSyncWatermark(sessionId, 'claude', 1, first.watermark)).toBe(true)
+      seedPeerChanges(f, runId)
+      db.drizzle
+        .insert(agentEventJournal)
+        .values({
+          sessionId,
+          runId,
+          eventType: 'workspace.changes_updated',
+          sequence: repo.latestJournalSequence(sessionId)! + 1,
+          payload: '{}',
+          createdAt: f.createdAt,
+        })
+        .run()
+      const next = deliver()
+      expect(next.env.workspaceCoverage).toBeUndefined()
+      expect(next.env.peerWorkspaceChanges).toHaveLength(1)
+      expect(next.env.workspaceStateEvents).toHaveLength(1)
+      expect(repo.advanceWorkspaceSyncWatermark(sessionId, 'claude', 1, next.watermark)).toBe(true)
+      const last = deliver().env
+      expect(last.peerWorkspaceChanges).toBeUndefined()
+      expect(last.workspaceStateEvents).toBeUndefined()
+    },
+  )
+
+  it.each([false, true])(
+    'delivers fresh direct reader workspace updates unless independentReview=%s',
+    async (independent) => {
+      const f = await createFixture()
+      const { db, sessionId, settingsRevision, dir } = f
+      const repo = db.conversationRepository
+      const peer = beginLeadTurn(db, sessionId, settingsRevision, 'Peer edits')
+      completeLeadTurn(db, sessionId, peer.run.id, peer.nativeTurnId)
+      seedPeerChanges(f, peer.run.id)
+      const { run } = repo.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleCapability: 'read_only',
+        turnWriteAccess: 'read_only',
+        content: '@advisor Review',
+        independentReview: independent ? true : undefined,
+        settingsRevision,
+        model: null,
+        effort: null,
+        commentIds: [],
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      const broker = new CrossAgentContextBroker({
+        conversations: repo,
+        workspaceChanges: new WorkspaceChanges(
+          db.workspaceChangesRepository,
+          db.sessionRepository,
+          db.projectCatalogRepository,
+          dir,
+        ),
+      })
+      const env = broker.buildPromptEnvelope({
+        sessionId,
+        message: { id: run.userMessageId, content: 'Review' },
+        comments: [],
+      })
+      const access = broker.historyAccess(run, env, true)
+      expect(broker.prepareDelivery(run, env, new AbortController().signal, access)).toBe(-1)
+      expect(env.peerWorkspaceChanges?.[0]?.files[0]?.path).toBe(
+        independent ? undefined : 'src/peer.ts',
+      )
+      expect(env.workspaceStateEvents?.[0]?.files[0]?.path).toBe(
+        independent ? undefined : 'src/undo.ts',
+      )
+    },
+  )
+
+  it.each(['direct', 'delegated'])(
+    'syncs peer files and Undo independently of chat on %s native resume',
+    async (kind) => {
+      const f = await createFixture()
+      const { db, sessionId, settingsRevision, dir } = f
+      const repo = db.conversationRepository
+      const lead = beginLeadTurn(db, sessionId, settingsRevision, 'Private original question')
+      const enqueue = (
+        parentRunId: string,
+        rootUserMessageId: string,
+        resumeDelegationId?: string,
+      ) => {
+        const result = repo.enqueueRoleDelegation({
+          sessionId,
+          parentRunId,
+          rootUserMessageId,
+          nativeCallId: randomUUID(),
+          roleSlug: 'advisor',
+          goal: 'Review',
+          doneCriteria: 'Report',
+          resumeDelegationId,
+        })
+        if (!result.ok) throw Error(result.message)
+        return result.delegationId
+      }
+      const id = enqueue(lead.run.id, lead.run.userMessageId)
+      completeLeadTurn(db, sessionId, lead.run.id, lead.nativeTurnId)
+      const first = completeSpecialistDelegationRun(
+        db,
+        sessionId,
+        id,
+        'thread-1',
+        'Initial findings',
+      )
+      const peer = beginLeadTurn(db, sessionId, settingsRevision, 'Check fixes')
+      const nextId =
+        kind === 'delegated' ? enqueue(peer.run.id, peer.run.userMessageId, id) : undefined
+      completeLeadTurn(db, sessionId, peer.run.id, peer.nativeTurnId)
+      seedPeerChanges(f, peer.run.id)
+      const next = nextId
+        ? repo.beginDelegatedSpecialistRun({
+            delegationId: nextId,
+            authorization: { mode: 'auto', isGitRepo: false },
+          })
+        : {
+            ok: true as const,
+            run: repo.beginRun({
+              sessionId,
+              clientMessageId: randomUUID(),
+              agentId: 'codex',
+              roleId: BUILTIN_ADVISOR_ROLE_ID,
+              roleSlug: 'advisor',
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              content: '@advisor Check fixes',
+              resumeFromRunId: first.run.id,
+              settingsRevision,
+              model: null,
+              effort: null,
+              commentIds: [],
+              expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+            }).run,
+          }
+      if (!next.ok) throw Error(next.reason)
+      const broker = new CrossAgentContextBroker({
+        conversations: repo,
+        workspaceChanges: new WorkspaceChanges(
+          db.workspaceChangesRepository,
+          db.sessionRepository,
+          db.projectCatalogRepository,
+          dir,
+        ),
+      })
+      const log = vi.spyOn(deliveryLog, 'recordDiagnostic')
+      const deliver = () => {
+        const env = broker.buildPromptEnvelope({
+          sessionId,
+          message: { id: next.run.userMessageId, content: 'Check fixes' },
+          comments: [],
+          suppressInputBatch: true,
+        })
+        const access = broker.historyAccess(next.run, env, true)
+        expect(access.history).toBeUndefined()
+        expect(broker.prepareDelivery(next.run, env, new AbortController().signal, access)).toBe(-1)
+        return env
+      }
+      const env = deliver()
+      expect(env.peerWorkspaceChanges?.[0]?.files[0]?.path).toBe('src/peer.ts')
+      expect(env.workspaceStateEvents?.[0]?.files[0]?.path).toBe('src/undo.ts')
+      expect(env.handoffContext).toBeUndefined()
+      expect(serializeAgentPromptEnvelope(env)).not.toContain('Private original question')
+      const diagnostic = log.mock.calls.at(-1)![0]
+      expect(diagnostic.contextDelivery).toMatchObject({
+        invocation: kind,
+        workspaceBasis: 'resume_run',
+        workspaceCoverage: 'complete',
+        peerFileCount: 1,
+        workspaceEventCount: 1,
+      })
+      expect(JSON.stringify(diagnostic)).not.toContain('src/')
+      // oxlint-disable-next-line typescript/unbound-method -- The page spy forwards its live WorkspaceChanges receiver.
+      const original = WorkspaceChanges.prototype.readPage
+      const pages = vi
+        .spyOn(WorkspaceChanges.prototype, 'readPage')
+        .mockImplementationOnce(function (this: WorkspaceChanges, input) {
+          return { ...original.call(this, input), nextPath: 'src/peer.ts' }
+        })
+        .mockImplementationOnce(() => {
+          throw Error('later page unavailable')
+        })
+      try {
+        const partial = deliver()
+        expect(partial.workspaceCoverage).toBe('partial')
+        expect(serializeAgentPromptEnvelope(partial)).toContain('Inspect current files')
+      } finally {
+        pages.mockRestore()
+      }
+      repo.recordWorkspaceRecordingUnavailable(peer.run.id, 'Recorder at capacity')
+      expect(deliver().workspaceCoverage).toBe('partial')
+      db.drizzle.run(
+        sql`DELETE FROM agent_event_journal WHERE run_id=${first.run.id} AND event_type='turn.started'`,
+      )
+      expect(serializeAgentPromptEnvelope(deliver())).toContain('Recheck the current files')
+      expect(log.mock.calls.at(-1)![0].contextDelivery?.failure).toBe('workspace_basis_missing')
+    },
+  )
+
+  it('freezes queued independent review intent and rejects a changed replay', async () => {
+    const { db, sessionId, settingsRevision } = await createFixture()
+    const repo = db.conversationRepository
+    const lead = beginLeadTurn(db, sessionId, settingsRevision, 'Do not repeat')
+    const clientMessageId = randomUUID(),
+      owner = 'independent',
+      content = '@advisor Inspect'
+    const { inputId } = repo.writeConversationInput(
+      { type: 'begin', sessionId, clientMessageId },
+      owner,
+    )
+    repo.writeConversationInput(
+      { type: 'append', sessionId, inputId, offset: 0, text: content },
+      owner,
+    )
+    repo.writeConversationInput({ type: 'seal', sessionId, inputId }, owner)
+    const input = {
+      sessionId,
+      clientMessageId,
+      content: '',
+      inputId,
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      commentIds: [],
+      route: { type: 'agent' as const, agentId: 'codex' as const },
+      independentReview: true as const,
+    }
+    repo.receiveCollaborationInput(
+      input,
+      inputId,
+      'codex',
+      'next_round',
+      owner,
+      true,
+      lead.run.id,
+      { targetRoleId: BUILTIN_ADVISOR_ROLE_ID, targetRoleSlug: 'advisor' },
+    )
+    expect(
+      repo.receivedInputReceipt(sessionId, clientMessageId, input, true, 'codex'),
+    ).toBeDefined()
+    expect(() =>
+      repo.receivedInputReceipt(
+        sessionId,
+        clientMessageId,
+        { ...input, independentReview: undefined },
+        true,
+        'codex',
+      ),
+    ).toThrow(/different input/u)
+    completeLeadTurn(db, sessionId, lead.run.id, lead.nativeTurnId)
+    repo.recordNativeEffects(lead.run.id, 'settled')
+    const next = repo.beginRun({
+      sessionId,
+      clientMessageId,
+      content,
+      receivedInputId: clientMessageId,
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'codex',
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      roleSlug: 'advisor',
+      roleCapability: 'read_only',
+      turnWriteAccess: 'read_only',
+      settingsRevision,
+      model: null,
+      effort: null,
+    })
+    expect(next.run.contextMode).toBe('clean_brief')
+    expect(repo.message(clientMessageId, sessionId)?.contextMode).toBe('clean_brief')
+  })
+
   it('chains Round 1 -> Round 2 -> Round 3 natively without touching native_agent_contexts and allows parallel fresh reviews', async () => {
     const { db, sessionId, settingsRevision } = await createFixture()
     const repo = db.conversationRepository
@@ -312,7 +701,11 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       doneCriteria: 'Answer',
       resumeDelegationId: d1.delegationId,
     })
-    expect(d2Collision).toMatchObject({ ok: false, code: 'delegation_resume_busy' })
+    expect(d2Collision).toMatchObject({
+      ok: false,
+      code: 'delegation_resume_busy',
+      resumeFailure: 'thread_busy',
+    })
 
     // A separate fresh @advisor (no resumeDelegationId) in the same turn is allowed in parallel!
     const d2ParallelFresh = repo.enqueueRoleDelegation({
@@ -462,7 +855,11 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       doneCriteria: 'Done',
       resumeDelegationId: d1.delegationId,
     })
-    expect(cliChanged).toMatchObject({ ok: false, code: 'invalid_arguments' })
+    expect(cliChanged).toMatchObject({
+      ok: false,
+      code: 'invalid_arguments',
+      resumeFailure: 'source_cli_changed',
+    })
   })
 
   it('passes resolved nativeSessionId through RunExecutor and handles context_resume_failed cleanly without polluting native_agent_contexts', async () => {
@@ -701,7 +1098,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
 
     // Delegated read-only specialist -> persisted so future rounds can thread/resume.
     const delegatedReadOnly = buildCodexStartupRequest(
-      { ...baseInput, delegationId: randomUUID() },
+      { ...baseInput, delegationId: randomUUID(), persistNativeThread: true },
       toolConfig,
       true,
     )
@@ -728,6 +1125,8 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
         delegationId: randomUUID(),
         roleId: randomUUID(),
         roleCapability: 'write',
+        rolePersistence: 'persistent',
+        persistNativeThread: true,
         turnWriteAccess: 'write',
       },
       toolConfig,
@@ -751,7 +1150,11 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     expect(standaloneReviewOnWriteRole.params.ephemeral).toBe(true)
 
     // Non-delegated direct @advisor in main session -> MUST persist for future follow-up/Lead reuse.
-    const nonDelegatedMain = buildCodexStartupRequest(baseInput, toolConfig, true)
+    const nonDelegatedMain = buildCodexStartupRequest(
+      { ...baseInput, persistNativeThread: true },
+      toolConfig,
+      true,
+    )
     expect(nonDelegatedMain.method).toBe('thread/start')
     expect(nonDelegatedMain.params.ephemeral).toBe(false)
 
@@ -1498,7 +1901,6 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
         undefined,
         undefined,
         undefined,
-        undefined,
         {
           serverTier: PACT_MCP_SERVER_NAMES.lead,
           sideChat: false,
@@ -1982,8 +2384,10 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       resolveClaudeTurnPolicy({ ...baseClaudeInput, nativeSessionId: 'stale-thread' }, false),
     ).toThrow(/Silent Lead clarification/)
     expect(
-      resolveClaudeTurnPolicy({ ...baseClaudeInput, roleId: BUILTIN_ADVISOR_ROLE_ID }, false)
-        .persistSession,
+      resolveClaudeTurnPolicy(
+        { ...baseClaudeInput, roleId: BUILTIN_ADVISOR_ROLE_ID, persistNativeThread: true },
+        false,
+      ).persistSession,
     ).toBe(true)
 
     // 4. enqueueDelegationAndSettle: explicit rejection -> rollback; throw + hasEnqueued=false -> rollback;
@@ -2313,6 +2717,39 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       expectedSpecialistRunId: specStart.run.id,
       resultSummary: 'Confirmed final diff is clean.',
     })
+
+    const taskId = randomUUID()
+    const now = new Date().toISOString()
+    db.drizzle.run(
+      sql`INSERT INTO collaboration_tasks(id,session_id,state_json,active,updated_at) VALUES(${taskId},${sessionId},'{}',0,${now})`,
+    )
+    db.drizzle
+      .run(sql`INSERT INTO workflow_turns(run_id,task_id,stage,actor,input_sequence,authorization_json,state_json,created_at)
+      VALUES(${leadTurn.run.id},${taskId},'implement','claude',1,'{}','{}',${now})`)
+    expect(repo.findRun(specStart.run.id)?.resumable).toBeUndefined()
+    expect(repo.findRun(direct1.run.id)?.resumable).toBeUndefined()
+    expect(
+      repo.readPage({
+        scope: 'resumable-readonly-threads',
+        sessionId,
+        roleId: securityRoleId,
+        agentId: 'codex',
+      }),
+    ).toMatchObject({ threads: [] })
+    expect(
+      repo.resolveReadOnlyResumeTarget({
+        sessionId,
+        resumeFromRunId: direct2.run.id,
+        targetRole: {
+          id: securityRoleId,
+          agentId: 'codex',
+          slug: 'security',
+          capability: 'read_only',
+        },
+        checkActiveCollision: true,
+      }),
+    ).toMatchObject({ ok: false })
+    db.drizzle.run(sql`DELETE FROM workflow_turns WHERE run_id=${leadTurn.run.id}`)
 
     // 5. Direct user follow-up resuming the completed Lead-delegated specialist run!
     const directAfterDel = repo.beginRun({
@@ -3227,11 +3664,11 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
               VALUES (${msgId}, ${sessionId}, 'user', ${`@advisor Busy round ${i + 1}`}, 0, 'complete', ${100 + i}, ${ts}, ${ts})`,
         )
         tx.run(
-          sql`INSERT INTO agent_runs (
+          sql`INSERT INTO agent_runs (context_mode,
                 id, session_id, user_message_id, agent_id, role_id, role_slug, role_capability, role_persistence,
                 turn_write_access, native_thread_persisted, status, attempt_count, settings_revision,
                 native_session_id, native_effects_state, dispatch_phase, native_outcome, created_at, updated_at
-              ) VALUES (
+              ) VALUES ('incremental_handoff',
                 ${runId}, ${sessionId}, ${msgId}, 'codex', ${BUILTIN_ADVISOR_ROLE_ID}, 'advisor', 'read_only', 'ephemeral_cold',
                 'read_only', 1, 'completed', 1, ${settingsRevision},
                 'th-busy-210', 'settled', 'ended', 'completed', ${ts}, ${ts}

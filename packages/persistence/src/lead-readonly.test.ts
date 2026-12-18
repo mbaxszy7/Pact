@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   buildLeadCompactRosterPrompt,
+  collaborationAvailableActions,
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   DEFAULT_COLLABORATION_LIMITS,
@@ -1485,7 +1486,11 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     db.conversationRepository.cancelPreparedCollaborationAction(prepExec.receipt.id)
   })
 
-  it('enforces read-only settlement, multi-delegation review scope, inherited source auth, same-CLI routing, loop guard, and missing-batch fail-closed', async () => {
+  it.each(['declined', 'conflict', 'partial', 'plan', 'revised'])(
+    'enforces read-only settlement, multi-delegation review scope, inherited source auth, same-CLI routing, loop guard, and missing-batch fail-closed (%s)',
+    checkReadOnlySettlement,
+  )
+  async function checkReadOnlySettlement(result: string) {
     const coder = makeCoderRole({ agentId: 'codex' }) // Same CLI as Lead ('codex')!
     const { db, projectId, sessionId } = await openMemoryDb({
       leadAgentId: 'codex',
@@ -1582,10 +1587,19 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       expectedCollaborationRevision: afterPlan.revision,
       collaborationActionReceiptId: prepRev.receipt.id,
     })
-    db.conversationRepository.recordWorkflowReview(revRun.run.id, { verdict: 'accepted' })
-    completeRun(db, sessionId, revRun.run.id, 'claude', 'Approved open plan.')
+    db.conversationRepository.recordWorkflowReview(revRun.run.id, {
+      verdict: result === 'plan' ? 'changes_requested' : 'accepted',
+    })
+    completeRun(
+      db,
+      sessionId,
+      revRun.run.id,
+      'claude',
+      result === 'plan' ? 'Update plan' : 'Approved open plan.',
+    )
     db.conversationRepository.finishCollaboration(revRun.run.id, true)
 
+    if (result === 'plan') return checkWriter(startFix())
     // Start Implement plan under Read-only Lead, complete WITHOUT delegating -> MUST remain recoverable!
     const approved = db.conversationRepository.collaboration(sessionId)!
     const zeroImplMsgId = randomUUID()
@@ -1686,7 +1700,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     const spec1 = db.conversationRepository.beginDelegatedSpecialistRun({
       delegationId: del1.delegationId,
       effectivePermissionMode: 'ask',
-      inheritWorkflowScope: true,
       authorization: { mode: 'user_approved', isGitRepo: false },
     })
     expect(spec1.ok).toBe(true)
@@ -1733,7 +1746,9 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(del2.ok).toBe(true)
     if (!del2.ok) throw new Error('expected del2 ok')
     completeRun(db, sessionId, resume1.run.id, 'codex', 'Delegating part 2 to @coder.')
-    db.conversationRepository.reconcileLeadTurnDelegations(resume1.run.id, { planSubmitted: false })
+    db.conversationRepository.reconcileLeadTurnDelegations(resume1.run.id, {
+      planSubmitted: false,
+    })
     db.conversationRepository.markDelegationAwaitingApproval(del2.delegationId, 'write_non_git')
     db.conversationRepository.recordDelegationDecision({
       sessionId,
@@ -1745,7 +1760,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     const spec2 = db.conversationRepository.beginDelegatedSpecialistRun({
       delegationId: del2.delegationId,
       effectivePermissionMode: 'ask',
-      inheritWorkflowScope: true,
       authorization: { mode: 'user_approved', isGitRepo: false },
     })
     expect(spec2.ok).toBe(true)
@@ -1863,38 +1877,102 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     completeRun(db, sessionId, codeRevRun.run.id, 'claude', 'Fix edge case in b.ts.')
     db.conversationRepository.finishCollaboration(codeRevRun.run.id, true)
 
-    const afterCodeChanges = db.conversationRepository.collaboration(sessionId)!
-    const fixMsgId = randomUUID()
-    const prepFix = db.conversationRepository.prepareCollaborationAction(
-      {
+    function startFix() {
+      const afterCodeChanges = db.conversationRepository.collaboration(sessionId)!
+      const fixMsgId = randomUUID()
+      const prepFix = db.conversationRepository.prepareCollaborationAction(
+        {
+          sessionId,
+          taskId: afterCodeChanges.id,
+          revision: afterCodeChanges.revision,
+          clientMessageId: fixMsgId,
+          action: 'fix',
+        },
+        DEFAULT_COLLABORATION_LIMITS,
+      )
+      return db.conversationRepository.beginRun({
         sessionId,
-        taskId: afterCodeChanges.id,
-        revision: afterCodeChanges.revision,
         clientMessageId: fixMsgId,
-        action: 'fix',
-      },
-      DEFAULT_COLLABORATION_LIMITS,
-    )
-    const fixRun = db.conversationRepository.beginRun({
-      sessionId,
-      clientMessageId: fixMsgId,
-      content: 'Fix issues found in code review.',
-      agentId: 'codex',
-      roleId: LEAD_ROLE_ID,
-      roleSlug: 'lead',
-      roleDisplayName: 'Lead',
-      roleCapability: 'read_only',
-      rolePersistence: 'persistent',
-      turnWriteAccess: 'read_only',
-      settingsRevision: 1,
-      model: null,
-      effort: null,
-      commentIds: [],
-      expectedCommentsRevision: 5,
-      collaboration: prepFix.next!,
-      expectedCollaborationRevision: afterCodeChanges.revision,
-      collaborationActionReceiptId: prepFix.receipt.id,
-    })
+        content: 'Fix issues found in code review.',
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        commentIds: [],
+        expectedCommentsRevision: result === 'plan' ? 2 : 5,
+        collaboration: prepFix.next!,
+        expectedCollaborationRevision: afterCodeChanges.revision,
+        collaborationActionReceiptId: prepFix.receipt.id,
+      })
+    }
+    const fixRun = startFix()
+    function checkWriter(fix: ReturnType<typeof startFix>) {
+      const repo = db.conversationRepository
+      const perform = (lead: typeof fix.run, revised: boolean) => {
+        const proposed = repo.enqueueRoleDelegation({
+          sessionId,
+          rootUserMessageId: lead.userMessageId,
+          parentRunId: lead.id,
+          nativeCallId: randomUUID(),
+          roleSlug: 'coder',
+          goal: revised ? 'Fix with revised scope' : 'Fix edge case',
+          doneCriteria: 'Verified',
+        })
+        if (!proposed.ok) throw Error(proposed.message)
+        const delegationId = proposed.delegationId
+        completeRun(db, sessionId, lead.id, 'codex', 'Delegating')
+        repo.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+        repo.markDelegationAwaitingApproval(delegationId, 'write_non_git')
+        repo.recordDelegationDecision({
+          sessionId,
+          delegationId,
+          decision: 'allow_once',
+          isGitRepo: false,
+          expectedApprovalKind: 'write_non_git',
+        })
+        const spec = repo.beginDelegatedSpecialistRun({
+          delegationId,
+          effectivePermissionMode: 'ask',
+          authorization: { mode: 'user_approved', isGitRepo: false },
+        })
+        if (!spec.ok) throw Error(spec.reason)
+        completeRun(
+          db,
+          sessionId,
+          spec.run.id,
+          'codex',
+          revised
+            ? result === 'partial'
+              ? 'Incomplete.\n<pact_outcome status="partial"/>'
+              : 'Fixed'
+            : 'Conflicting brief.\n<pact_outcome status="blocked" reason="brief_conflict"/>',
+        )
+        repo.settleDelegatedSpecialistRun({
+          delegationId,
+          status: 'completed',
+          expectedSpecialistRunId: spec.run.id,
+          outcomeKind: revised ? (result === 'partial' ? 'partial' : 'done') : 'blocked',
+          outcomeCode: revised ? undefined : 'brief_conflict',
+        })
+        return repo.beginDelegationResumeLeadRun({ delegationId })!.run
+      }
+      const first = perform(fix.run, false)
+      const last = result === 'revised' || result === 'partial' ? perform(first, true) : first
+      completeRun(db, sessionId, last.id, 'codex', result === 'revised' ? 'Done' : 'What scope?')
+      repo.finishCollaboration(last.id, true)
+      const review = repo.collaboration(sessionId)!.review!
+      expect(review.resolvedByRunId).toBe(result === 'revised' ? last.id : undefined)
+      expect(collaborationAvailableActions(repo.collaboration(sessionId)!).includes('fix')).toBe(
+        result !== 'revised',
+      )
+    }
+    if (result !== 'declined') return checkWriter(fixRun)
     const declinedDel = db.conversationRepository.enqueueRoleDelegation({
       sessionId,
       rootUserMessageId: fixRun.run.userMessageId,
@@ -1907,7 +1985,9 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(declinedDel.ok).toBe(true)
     if (!declinedDel.ok) throw new Error('expected declinedDel ok')
     completeRun(db, sessionId, fixRun.run.id, 'codex', 'Delegating fix to @coder.')
-    db.conversationRepository.reconcileLeadTurnDelegations(fixRun.run.id, { planSubmitted: false })
+    db.conversationRepository.reconcileLeadTurnDelegations(fixRun.run.id, {
+      planSubmitted: false,
+    })
     db.conversationRepository.markDelegationAwaitingApproval(
       declinedDel.delegationId,
       'write_non_git',
@@ -2024,7 +2104,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     const pausedAfterMissingBatch = db.conversationRepository.collaboration(sessionId)!
     expect(pausedAfterMissingBatch.pauseReason).toBe('failure')
     expect(pausedAfterMissingBatch.notice).toMatch(/frozen workflow input batch/iu)
-  })
+  }
 
   it('projects hasBrief on delegation summaries and serves full brief strictly scoped to the owning session', async () => {
     const { db, projectId, sessionId } = await openMemoryDb()
@@ -2252,7 +2332,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     })
     const planSpec = planEnv.db.conversationRepository.beginDelegatedSpecialistRun({
       delegationId: planDel.delegationId,
-      inheritWorkflowScope: true,
       authorization: { mode: 'auto', isGitRepo: true },
     })
     expect(planSpec.ok).toBe(true)
@@ -3034,7 +3113,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       roleSlug: 'advisor',
       goal: 'Check logs',
       doneCriteria: 'Done',
-      contextMode: 'clean_brief',
     })
     if (!archEnq.ok) throw new Error('expected archEnq')
     completeRun(envArch.db, envArch.sessionId, archLead.id, 'claude', 'Delegated')
@@ -3085,7 +3163,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       roleSlug: 'advisor',
       goal: 'Inspect',
       doneCriteria: 'Done',
-      contextMode: 'clean_brief',
     })
     if (!stopEnq.ok) throw new Error('expected stopEnq')
     completeRun(envStop.db, envStop.sessionId, stopLead.id, 'claude', 'Delegated')
@@ -3164,7 +3241,6 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       roleSlug: 'advisor',
       goal: 'Check',
       doneCriteria: 'Done',
-      contextMode: 'clean_brief',
     })
     if (!cancEnq.ok) throw new Error('expected cancEnq')
     completeRun(envCanc.db, envCanc.sessionId, cancLead.id, 'claude', 'Delegated')

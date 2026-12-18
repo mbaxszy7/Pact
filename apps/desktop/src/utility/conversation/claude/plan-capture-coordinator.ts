@@ -132,7 +132,6 @@ export function digestDelegateRoleInput(args: DelegateRoleInput): string {
         brief: args.brief ?? null,
         contextRefs: args.contextRefs ?? [],
         suggestedPaths: args.suggestedPaths ?? [],
-        contextMode: args.contextMode ?? null,
         resumeDelegationId: args.resumeDelegationId ?? null,
       }),
     )
@@ -1045,7 +1044,7 @@ export class ClaudePlanCaptureCoordinator {
     // can never steal an earlier unbound sibling's entry.
     let index = this.validatedDelegations.findIndex((entry) => entry.toolUseId === toolUseId)
     // Pass 2: only when no exact `toolUseId` exists, match an unbound entry by full canonical
-    // input digest (including brief/contextRefs/suggestedPaths/contextMode).
+    // input digest (including brief/contextRefs/suggestedPaths).
     this.markDelegationToolSettled(toolUseId)
     if (index < 0 && summary.inputDigest) {
       index = this.validatedDelegations.findIndex(

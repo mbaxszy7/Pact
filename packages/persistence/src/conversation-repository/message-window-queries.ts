@@ -117,7 +117,7 @@ import {
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
-import { projectNativeContext, toRun } from './message-window-projections.js'
+import { projectNativeContext, projectPageMessage, toRun } from './message-window-projections.js'
 import { readDelegationBrief } from './role-delegation-queries.js'
 import { readConversationTimelinePage } from './timeline-queries.js'
 
@@ -1290,26 +1290,16 @@ export function readPage(
         row.role === 'assistant' && row.runId
           ? workLogSummaries.get(workLogSegmentKey(row.runId, segMeta?.segmentOrdinal ?? 0))
           : undefined
-      const pageMessage =
-        row.contentBytes > INLINE_CONTENT_BYTES
-          ? ({
-              kind: 'oversized',
-              message: projectedMessage,
-              contentBytes: row.contentBytes,
-              preview: row.content,
-              previewChars: Array.from(row.content).length,
-              ...(workLogSummary ? { workLogSummary } : {}),
-              hasComments: Boolean(row.hasComments),
-            } as const)
-          : ({
-              kind: 'complete',
-              message: { ...projectedMessage, content: row.content },
-              ...(workLogSummary ? { workLogSummary } : {}),
-              hasComments: Boolean(row.hasComments),
-            } as const)
-      const candidateRun =
-        row.runId && !runIds.has(row.runId) ? candidateRuns.get(row.runId) : undefined
-      page.messages.push(pageMessage)
+      const candidateRun = row.runId && !runIds.has(row.runId) && candidateRuns.get(row.runId)
+      page.messages.push(
+        projectPageMessage(
+          projectedMessage,
+          row.content,
+          row.contentBytes,
+          Boolean(row.hasComments),
+          workLogSummary,
+        ),
+      )
       if (candidateRun) {
         const runSummary = toRun(repo, candidateRun, workLogSummaries)
         delete runSummary.failureMessage
@@ -1740,6 +1730,10 @@ export function readPage(
   return page
 }
 
+function messageInSession(messageId: string, sessionId: string) {
+  return and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId))
+}
+
 export function message(
   repo: ConversationRepositoryHost,
   messageId: string,
@@ -1783,9 +1777,7 @@ export function message(
       >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
     })
     .from(conversationMessages)
-    .where(
-      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
-    )
+    .where(messageInSession(messageId, sessionId))
     .get()
   if (!row) return undefined
   if (row.content === null) throw new OversizedConversationEntityError()
@@ -1806,9 +1798,7 @@ export function internalMessage(
       >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${BODY_INTERNAL_READ_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
     })
     .from(conversationMessages)
-    .where(
-      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
-    )
+    .where(messageInSession(messageId, sessionId))
     .get()
   if (!row) return undefined
   if (row.content === null)
@@ -1822,16 +1812,15 @@ export function messageMetadata(
   repo: ConversationRepositoryHost,
   messageId: string,
   sessionId: string,
-): { contentRevision: number; contentBytes: number } | undefined {
+): { contentRevision: number; contentBytes: number; sequence: number } | undefined {
   return repo.database
     .select({
+      sequence: conversationMessages.sequence,
       contentRevision: conversationMessages.contentRevision,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
     })
     .from(conversationMessages)
-    .where(
-      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
-    )
+    .where(messageInSession(messageId, sessionId))
     .get()
 }
 
@@ -1848,9 +1837,7 @@ export function messagePreview(
       preview: sql<string>`substr(${conversationMessages.content}, 1, ${limit})`,
     })
     .from(conversationMessages)
-    .where(
-      and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId)),
-    )
+    .where(messageInSession(messageId, sessionId))
     .get()
   if (row?.preview && row.preview.trim().length > 0) return row.preview
   const part = repo.database
@@ -2332,7 +2319,7 @@ export function submittedRunReceipt(
       : []
     if (
       existingMessage.content !== input.content ||
-      (existingMessage.contextMode ?? undefined) !== (input.contextMode ?? undefined) ||
+      (existingMessage.contextMode === 'clean_brief') !== Boolean(input.independentReview) ||
       !isDeepStrictEqual(
         repo.imagesForMessage(existingMessage.id).map((img) => img.id),
         input.imageIds ?? [],

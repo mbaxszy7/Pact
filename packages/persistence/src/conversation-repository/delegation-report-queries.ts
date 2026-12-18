@@ -19,6 +19,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -84,6 +85,7 @@ export function findResumableDirectReadOnlyRuns(
         isNull(sessions.parentSessionId),
         isNull(agentRuns.forkSourceRunId),
         eq(agentRuns.nativeThreadPersisted, true),
+        ordinaryReviewThread(),
         isNull(agentRuns.delegationId),
         isNull(agentRuns.collaborationStage),
         ne(agentRuns.roleId, LEAD_ROLE_ID),
@@ -251,6 +253,7 @@ export function readResumableReadOnlyThreadsPage(
     eq(agentRuns.roleId, activeRole.id),
     eq(agentRuns.agentId, activeRole.agentId),
     eq(agentRuns.nativeThreadPersisted, true),
+    ordinaryReviewThread(),
     isNull(agentRuns.forkSourceRunId),
     isNull(agentRuns.collaborationStage),
     eq(agentRuns.roleCapability, 'read_only'),
@@ -311,7 +314,7 @@ export function readResumableReadOnlyThreadsPage(
       WHERE ar.session_id = ${input.sessionId}
         AND ar.role_id = ${activeRole.id}
         AND ar.agent_id = ${activeRole.agentId}
-        AND ar.native_thread_persisted = 1
+        AND ar.native_thread_persisted = 1 AND ${ordinaryReviewThread(sql`ar`)}
         AND ar.fork_source_run_id IS NULL
         AND ar.collaboration_stage IS NULL
         AND ar.role_capability = 'read_only'

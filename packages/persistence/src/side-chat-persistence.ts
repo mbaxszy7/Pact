@@ -25,6 +25,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { historyAllowed } from './live-predicates.js'
 import { updateSessionNativeMetadata } from './native-presence-metadata.js'
 import {
   agentRuns,
@@ -1333,6 +1334,7 @@ export function readMessageOriginCutoffs(
         and(
           eq(conversationMessages.sessionId, sessionId),
           inArray(conversationMessages.id, chunk),
+          historyAllowed(),
           isNotNull(conversationMessages.originSideChatJson),
         ),
       )

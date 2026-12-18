@@ -21,6 +21,7 @@ import { createHash, randomUUID } from 'node:crypto'
 
 import {
   LEAD_ROLE_ID,
+  projectAssistantDisplayText,
   collaborationTaskSchema,
   defaultLeadPermissionMode,
   isConversationBackgroundReport,
@@ -182,7 +183,17 @@ export function selectForkSource(
     const leadAgentId = settings.lead.agentId
     const session = database.select().from(sessions).where(eq(sessions.id, sourceSessionId)).get()
     const selected = database
-      .select()
+      .select({
+        id: conversationMessages.id,
+        role: conversationMessages.role,
+        state: conversationMessages.state,
+        isVisible: conversationMessages.isVisible,
+        runId: conversationMessages.runId,
+        sequence: conversationMessages.sequence,
+        sourceMessageId: conversationMessages.sourceMessageId,
+        contentRevision: conversationMessages.contentRevision,
+        preview: sql<string>`substr(${conversationMessages.content}, 1, 1024)`,
+      })
       .from(conversationMessages)
       .where(
         and(
@@ -410,7 +421,7 @@ export function selectForkSource(
         settingsRevision: session.settingsRevision,
         sourceRevision,
         sequence: selectedSequence,
-        preview: selected.content.slice(0, 256),
+        preview: projectAssistantDisplayText(selected.preview, { phase: 'preview' }).slice(0, 256),
         settings,
       },
     }
@@ -437,7 +448,7 @@ export function evaluateCheckpointRestoreContext(
           .select({
             id: conversationMessages.id,
             agentId: conversationMessages.agentId,
-            content: conversationMessages.content,
+            preview: sql<string>`substr(${conversationMessages.content}, 1, 1024)`,
             state: conversationMessages.state,
             createdAt: conversationMessages.createdAt,
             runId: conversationMessages.runId,
@@ -462,7 +473,10 @@ export function evaluateCheckpointRestoreContext(
       ? {
           agentId: reply.agentId,
           createdAt: reply.createdAt,
-          preview: reply.content.replaceAll(/\s+/gu, ' ').trim().slice(0, 200),
+          preview: projectAssistantDisplayText(reply.preview, { phase: 'preview' })
+            .replaceAll(/\s+/gu, ' ')
+            .trim()
+            .slice(0, 200),
           messageId: reply.id,
         }
       : null

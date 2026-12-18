@@ -105,6 +105,8 @@ export {
   workspaceArchiveBlocked,
   archiveScopeHasNativeWork,
 } from './workspace-archive-repository.js'
+export { fitTextToBudget } from './side-chat-cutoff-storage.js'
+export type { SessionHistoryScope } from './conversation-repository/session-history-queries.js'
 export { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
 export { resolveWriteDelegationApprovalKind } from './conversation-repository/role-delegation-queries.js'
 export {

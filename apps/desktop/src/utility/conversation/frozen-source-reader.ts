@@ -5,17 +5,18 @@ import type {
   AgentSourceReadForm,
   AgentSourceTarget,
 } from '@pact/agent-runtime'
-import type { ConversationRepository, CutoffCatalogItem } from '@pact/persistence'
 
 import {
   COLLABORATION_PAGE_BYTES,
+  COLLABORATION_PAGE_ITEMS,
+  validSourceSelection,
+  type RuntimeAgentId,
   FROZEN_SOURCE_DOCUMENT_SLICE_BYTES,
   SESSION_SEARCH_MAX_BYTES,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   collaborationSourceAnyReadSchema,
   collaborationSourceAnyReferencePayloadSchema,
   collaborationSourceIndexNavigation,
-  collaborationSourceReadResultSchema,
   collaborationSourceReferenceReadSchema,
   collaborationSourceWireReadSchema,
   collaborationSourceWireResultSchema,
@@ -24,13 +25,28 @@ import {
   collaborationSourceNativeProofSchema,
   type CodexCollaborationSourceWireRead,
   type CollaborationSourceAnyRead,
-  type CollaborationSourceCutoffPart,
   type CollaborationSourceCutoffTarget,
   type CollaborationSourceReadResult,
   type CollaborationSourceWireResult,
   type CollaborationSourceNativeRoot,
   type SourceReadStage,
+  type SourceReadDiagnostic,
+  sourceReadDiagnosticSchema,
 } from '@pact/contracts'
+import { VISION_RUN_BYTES, VISION_RUN_ITEMS, visionRegion } from '@pact/contracts/images'
+import {
+  fitTextToBudget,
+  type ConversationRepository,
+  type CutoffCatalogItem,
+  type SessionHistoryScope,
+} from '@pact/persistence'
+
+import type { ConversationImages } from './conversation-images'
+
+import { recordDiagnostic } from '../../diagnostics/utility-log'
+import { SourceReadQueueAbortedError, SourceReadQueueFullError } from './source-read-queue'
+import { AuthorizedImageTarget, type AuthorizedSource } from './source-tool-result'
+
 const PAYLOAD_BYTES = 1200
 const SOURCE_READ_TIMEOUT_MS = 10_000
 
@@ -39,11 +55,14 @@ export class NativeSourceReadFailure extends Error {
   constructor(
     readonly stage: SourceReadStage,
     readonly readerEntered: boolean,
+    readonly reason?: SourceReadDiagnostic['reason'],
   ) {
     super(
-      stage === 'original_capture'
-        ? 'The original Run input Batch is unavailable.'
-        : `Invalid Run source read at ${stage}.`,
+      reason === 'source_corrupt'
+        ? reason
+        : stage === 'original_capture'
+          ? 'The original Run input Batch is unavailable.'
+          : `Invalid Run source read at ${stage}.`,
     )
   }
 }
@@ -58,8 +77,92 @@ function nativeStep<T>(
     return read()
   } catch (error) {
     if (enabled && !(error instanceof NativeSourceReadFailure))
-      throw new NativeSourceReadFailure(stage, readerEntered)
+      throw new NativeSourceReadFailure(stage, readerEntered, sourceFailureReason(error))
     throw error
+  }
+}
+
+function sourceFailureReason(error: unknown): SourceReadDiagnostic['reason'] {
+  if (error instanceof NativeSourceReadFailure) return error.reason
+  if (error instanceof SourceReadQueueFullError) return 'queue_full'
+  if (error instanceof SourceReadQueueAbortedError) return 'cancelled'
+  if (!(error instanceof Error)) return undefined
+  if (error.name === 'ZodError') return 'invalid_selection'
+  if (error.message.includes('timed out')) return 'timeout'
+  if (error.message.includes('budget')) return 'page_budget'
+  if (error.message.includes('retired')) return 'expired_grant'
+  if (/authoriz|outside|capability/u.test(error.message)) return 'unauthorized'
+  return sourceReadDiagnosticSchema.shape.reason.safeParse(error.message).data
+}
+
+export function sourceToolFailure(error: unknown): string {
+  if (error instanceof NativeSourceReadFailure || error instanceof SourceReadQueueFullError)
+    return error.message
+  return sourceFailureReason(error) ?? 'Source read failed.'
+}
+
+/** One allowlisted failure per transport call. Never log raw arguments or diagnostic text. */
+export function sourceFailureFacts(raw: unknown): SourceReadDiagnostic {
+  const obj = raw && typeof raw === 'object' ? raw : {}
+  return {
+    version: 'source-read-failure-v1',
+    form: Object.hasOwn(obj, 'context')
+      ? 'nativeRoot'
+      : Object.hasOwn(obj, 'sourceReference')
+        ? 'sourceReference'
+        : 'legacy',
+    source:
+      sourceReadDiagnosticSchema.shape.source.safeParse(Reflect.get(obj, 'source')).data ??
+      'unknown',
+    part: sourceReadDiagnosticSchema.shape.part.safeParse(Reflect.get(obj, 'part')).data,
+    offset:
+      sourceReadDiagnosticSchema.shape.offset.safeParse(Reflect.get(obj, 'offset')).data ?? null,
+    nativeCallSha256: null,
+    requestSha256: null,
+    entryOwner: 'not_checked',
+    rootBinding: 'not_checked',
+    currentBeforeRead: 'not_checked',
+    readerEntered: false,
+    stage: 'unknown',
+  }
+}
+
+export function reportSourceFailure(
+  facts: SourceReadDiagnostic,
+  runId: string | undefined,
+  agentId: RuntimeAgentId,
+  started: number,
+  error?: unknown,
+): void {
+  try {
+    if (error instanceof NativeSourceReadFailure) {
+      facts.stage = error.stage
+      facts.readerEntered = error.readerEntered
+    }
+    facts.reason =
+      sourceFailureReason(error) ??
+      facts.reason ??
+      (facts.stage === 'page_budget'
+        ? 'page_budget'
+        : facts.stage === 'request_parse'
+          ? 'invalid_selection'
+          : facts.stage === 'page_read' || facts.stage === 'unknown'
+            ? 'unknown'
+            : 'unauthorized')
+    if (facts.reason === 'revision_changed') facts.stage = 'revision'
+    facts.durationMs = Math.max(0, Date.now() - started)
+    recordDiagnostic({
+      operation: 'source_read',
+      phase: facts.reason === 'timeout' ? 'timeout' : 'failed',
+      level: 'warn',
+      scope: runId ? 'run' : 'process',
+      ...(runId ? { runId } : {}),
+      agentId,
+      runtimeBoundary: 'source_read',
+      sourceRead: facts,
+    })
+  } catch {
+    /* Never interfere with tool delivery. */
   }
 }
 
@@ -73,10 +176,20 @@ type Sources = Pick<
   | 'readRunSources'
   | 'readCutoffSource'
 > & {
+  readonly readSessionHistory?: ConversationRepository['readSessionHistory'] | undefined
   readonly searchSessionMessages?: ConversationRepository['searchSessionMessages'] | undefined
 }
 
+type SourceSelection = ReturnType<AgentCollaborationSourceReader['read']> &
+  ({ kind: 'text' } | { kind: 'image'; target: AuthorizedImageTarget })
+
 export interface FrozenSourceReaderOptions {
+  readonly images?: ConversationImages | undefined
+  readonly agentId?: RuntimeAgentId
+  readonly signal?: AbortSignal
+  readonly originalBatchId?: string | undefined
+  readonly authorizedCutoffIds?: readonly string[]
+  readonly history?: Omit<SessionHistoryScope, 'sessionId'> | undefined
   readonly allowSessionSearch?: boolean | undefined
   readonly maxSearchSequence?: number | undefined
 }
@@ -109,19 +222,6 @@ function sliceUtf8Safe(value: string, maxBytes: number): string {
 
 export type FrozenSourceTarget = AgentSourceTarget | CollaborationSourceCutoffTarget
 
-function validCutoffTargetSelection(
-  request: Pick<CollaborationSourceAnyRead, 'cutoffId' | 'part' | 'messageId' | 'commentId'>,
-): boolean {
-  if (!request.cutoffId || !request.part) return false
-  if (request.part === 'catalog') {
-    return request.messageId === undefined && request.commentId === undefined
-  }
-  if (request.part === 'comment') {
-    return request.commentId !== undefined && request.messageId === undefined
-  }
-  return request.messageId !== undefined && request.commentId === undefined
-}
-
 function parseCutoffCatalogHeader(
   text: string,
   fallbackCutoffId: string,
@@ -153,12 +253,21 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
   private key: Buffer | undefined = randomBytes(32)
   private readonly cancelled = (): void => this.retire()
   private readonly authorizedCutoffs: Set<string>
+  private readonly history?: SessionHistoryScope | undefined
   private readonly allowSessionSearch: boolean
   private readonly maxSearchSequence?: number | undefined
   // Per-reader, at most one batch. No eviction while the turn can still
   // request a page. Overflow uses the existing self-contained reference.
   private readonly documentReferences = new Map<string, CollaborationSourceAnyRead>()
+  private readonly agentId?: RuntimeAgentId | undefined
+  private readonly signal?: AbortSignal | undefined
+  private readonly originalBatchId?: string | undefined
+  private readonly images: ConversationImages | undefined
+  private readonly visionOwner = new AbortController()
+  private deliveredImages = 0
+  private deliveredBytes = 0
   private activeRead = false
+  private readonly totals = { reads: 0, failures: 0, pageBytes: 0, maxDurationMs: 0 }
 
   constructor(
     identity: { runId: string; grant: string },
@@ -166,21 +275,33 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     private readonly sources: Sources,
     private readonly current: () => boolean,
     private readonly defaultBatchId: () => string | undefined,
-    private readonly failed?: (error: unknown) => void,
-    private readonly signal?: AbortSignal,
-    private readonly originalBatchId?: string,
-    authorizedCutoffIds: readonly string[] = [],
-    options?: FrozenSourceReaderOptions,
+    options: FrozenSourceReaderOptions = {},
   ) {
     this.identity = Object.freeze({ ...identity })
-    this.authorizedCutoffs = new Set(authorizedCutoffIds)
+    this.agentId = options.agentId
+    this.images = options.images
+    this.signal = options.signal
+    this.originalBatchId = options.originalBatchId
+    this.authorizedCutoffs = new Set(options.authorizedCutoffIds)
+    this.history =
+      options.history &&
+      Object.freeze({
+        ...options.history,
+        sessionId,
+        ...(options.history.workflowScope
+          ? { workflowScope: Object.freeze({ ...options.history.workflowScope }) }
+          : {}),
+      })
     this.allowSessionSearch =
-      options?.allowSessionSearch !== undefined
-        ? options.allowSessionSearch
-        : typeof sources.searchSessionMessages === 'function'
-    this.maxSearchSequence = options?.maxSearchSequence
-    if (signal?.aborted) this.retire()
-    else signal?.addEventListener('abort', this.cancelled, { once: true })
+      options.allowSessionSearch === true &&
+      !this.history?.workflowScope &&
+      Number.isSafeInteger(options.maxSearchSequence ?? this.history?.throughSequence)
+    this.maxSearchSequence = Math.min(
+      options.maxSearchSequence ?? Number.MAX_SAFE_INTEGER,
+      this.history?.throughSequence ?? Number.MAX_SAFE_INTEGER,
+    )
+    if (this.signal?.aborted) this.retire()
+    else this.signal?.addEventListener('abort', this.cancelled, { once: true })
   }
 
   authorizeCutoffs(cutoffIds: readonly string[]): string[] {
@@ -209,36 +330,38 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     const request = nativeStep(native, 'navigation', () =>
       collaborationSourceAnyReadSchema.parse({ ...target, ...this.identity, offset: 0 }),
     )
-    if (form === 'legacy') {
-      if (request.source === 'cutoff') {
-        this.explicitSelection(request)
-        this.authorize(request)
-      }
-      return request
+    if (
+      form !== 'legacy' ||
+      request.source === 'cutoff' ||
+      request.source === 'session_history' ||
+      request.source === 'search'
+    ) {
+      nativeStep(native, 'navigation', () => this.explicitSelection(request))
+      this.authorize(request, native)
     }
+    return this.encodeNavigation(request, form)
+  }
+
+  // A catalog query already checked its whole page. Encode its children without N+1 root
+  // lookups, then verify each target against current authorization on consumption.
+  private encodeNavigation(
+    request: CollaborationSourceAnyRead,
+    form: AgentSourceReadForm,
+  ): CodexCollaborationSourceWireRead {
+    if (!this.key) throw Error('The source reader belongs to a retired Turn.')
+    if (form === 'legacy') return request
     if (form === 'nativeRoot') {
-      nativeStep(true, 'navigation', () => this.explicitSelection(request))
-      this.authorize(request, true)
+      const { runId: _runId, grant: _grant, ...target } = request
       return nativeStep(true, 'navigation', () =>
         collaborationSourceNativeReadSchema.parse({
           ...(request.source === 'batch' && request.batchId === this.originalBatchId
             ? { source: 'root_batch' }
-            : request.source === 'cutoff'
-              ? {
-                  source: 'cutoff',
-                  cutoffId: request.cutoffId,
-                  part: request.part,
-                  ...(request.messageId ? { messageId: request.messageId } : {}),
-                  ...(request.commentId ? { commentId: request.commentId } : {}),
-                }
-              : target),
+            : target),
           context: 'native-root-v1',
           offset: 0,
         }),
       )
     }
-    this.explicitSelection(request)
-    this.authorize(request)
     const { offset: _offset, ...selection } = request
     const bytes = Buffer.from(
       JSON.stringify(
@@ -251,7 +374,7 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     if (bytes.length > PAYLOAD_BYTES)
       throw new Error('Source reference payload exceeds its budget.')
     if (request.source === 'document' && request.document) {
-      const ref = 'p2.' + createHmac('sha256', this.requireKey()).update(bytes).digest('base64url')
+      const ref = 'p2.' + createHmac('sha256', this.key).update(bytes).digest('base64url')
       if (
         this.documentReferences.size < MAX_READ_ONLY_DELEGATIONS_PER_TURN ||
         this.documentReferences.has(ref)
@@ -261,40 +384,35 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       }
     }
     const encoded = bytes.toString('base64url')
-    const signature = createHmac('sha256', this.requireKey()).update(encoded).digest('base64url')
+    const signature = createHmac('sha256', this.key).update(encoded).digest('base64url')
     return collaborationSourceReferenceReadSchema.parse({
       sourceReference: `p1.${encoded}.${signature}`,
       offset: 0,
     })
   }
 
-  read(raw: unknown): ReturnType<AgentCollaborationSourceReader['read']> {
+  read(raw: unknown): SourceSelection {
     return this.readSelected(raw)
   }
 
-  readNativeRoot(
-    raw: unknown,
-    root: CollaborationSourceNativeRoot,
-  ): ReturnType<AgentCollaborationSourceReader['read']> {
+  readNativeRoot(raw: unknown, root: CollaborationSourceNativeRoot): SourceSelection {
     return this.readSelected(
       raw,
       nativeStep(true, 'request_parse', () => collaborationSourceNativeRootSchema.parse(root)),
     )
   }
 
-  private readSelected(
-    raw: unknown,
-    nativeRoot?: CollaborationSourceNativeRoot,
-  ): ReturnType<AgentCollaborationSourceReader['read']> {
+  private readSelected(raw: unknown, nativeRoot?: CollaborationSourceNativeRoot): SourceSelection {
     if (this.activeRead) {
       const busy = nativeRoot
         ? new NativeSourceReadFailure('page_read', true)
         : new Error('Another frozen source read is already active for this root.')
-      this.failed?.(busy)
       throw busy
     }
     this.activeRead = true
-    const deadline = Date.now() + SOURCE_READ_TIMEOUT_MS
+    const started = Date.now()
+    this.totals.reads++
+    const deadline = started + SOURCE_READ_TIMEOUT_MS
     try {
       nativeStep(Boolean(nativeRoot), 'reader_current', () => this.assertCurrent())
       const native = nativeRoot
@@ -319,9 +437,13 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
                   : native.source === 'root_document'
                     ? 'document'
                     : native.source,
-              ...(native.source === 'cutoff'
+              ...(native.source === 'cutoff' || native.source === 'session_history'
                 ? {
                     cutoffId: native.cutoffId,
+                    originMessageId: native.originMessageId,
+                    imageId: native.imageId,
+                    revision: native.revision,
+                    ordinal: native.ordinal,
                     part: native.part,
                     ...(native.messageId === undefined ? {} : { messageId: native.messageId }),
                     ...(native.commentId === undefined ? {} : { commentId: native.commentId }),
@@ -365,11 +487,19 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         : reference
           ? this.resolveReference(reference.sourceReference, reference.offset)
           : collaborationSourceAnyReadSchema.parse(raw)
-      if (native || request.source === 'cutoff' || request.source === 'search')
+      if (
+        native ||
+        request.source === 'cutoff' ||
+        request.source === 'search' ||
+        request.source === 'session_history' ||
+        request.imageId ||
+        request.originMessageId ||
+        request.ordinal !== undefined ||
+        request.revision !== undefined ||
+        request.part !== undefined
+      )
         nativeStep(Boolean(native), 'request_parse', () => this.explicitSelection(request))
       this.authorize(request, Boolean(native))
-      const cutoffPart: CollaborationSourceCutoffPart | undefined =
-        request.source === 'cutoff' ? request.part : undefined
       const binding: CollaborationSourceWireResult['binding'] = {
         submitted,
         callerRunId: this.identity.runId,
@@ -377,18 +507,15 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         referenceSha256: reference ? this.sha256(reference.sourceReference) : null,
         ...(nativeRoot ? { nativeRoot } : {}),
       }
+      let continuation: CodexCollaborationSourceWireRead = native ?? reference ?? request
       const wire = (page: CollaborationSourceReadResult): CollaborationSourceWireResult => ({
         ...page,
-        ...collaborationSourceIndexNavigation(page.source, page.text, cutoffPart),
+        ...collaborationSourceIndexNavigation(page.source, page.text, request.part),
         binding,
         ...(page.nextOffset === null
           ? {}
           : {
-              nextRead: native
-                ? { ...native, offset: page.nextOffset }
-                : reference
-                  ? { ...reference, offset: page.nextOffset }
-                  : { ...request, offset: page.nextOffset },
+              nextRead: { ...continuation, offset: page.nextOffset },
             }),
       })
       const fits = (page: CollaborationSourceReadResult): boolean =>
@@ -433,7 +560,13 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
           this.navigation({ source: 'batch', batchId }, submitted),
         )
       const readCutoff = (target: CollaborationSourceCutoffTarget) =>
-        nativeStep(Boolean(native), 'navigation', () => this.navigation(target, submitted))
+        nativeStep(Boolean(native), 'navigation', () =>
+          this.encodeNavigation(
+            { ...target, originMessageId: request.originMessageId, ...this.identity, offset: 0 },
+            submitted,
+          ),
+        )
+      let targetImage: AuthorizedImageTarget | undefined
       let page: CollaborationSourceReadResult
       if (request.source === 'document') {
         const document = request.document!
@@ -472,25 +605,21 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
           text = text.slice(0, nextLen)
         }
         page = buildDocPage(text)
-      } else if (request.source === 'search') {
-        if (typeof this.sources.searchSessionMessages !== 'function') {
-          throw new Error('Session history search is unavailable for this source reader.')
-        }
-        const searchResult = nativeStep(Boolean(native), 'page_read', () =>
-          this.sources.searchSessionMessages!(this.sessionId, request.query!, {
-            ...(this.maxSearchSequence !== undefined
-              ? { maxSequence: this.maxSearchSequence }
-              : {}),
-            ...(request.limit !== undefined ? { limit: request.limit } : {}),
-            maxBytes: SESSION_SEARCH_MAX_BYTES,
-          }),
+      } else if (request.source === 'search' || request.source === 'session_history') {
+        page = nativeStep(Boolean(native), 'page_read', () =>
+          this.historyPage(
+            request,
+            submitted,
+            fits,
+            (revision) => {
+              if (request.revision === undefined)
+                continuation = this.encodeNavigation({ ...request, revision }, submitted)
+            },
+            (target) => {
+              targetImage = target
+            },
+          ),
         )
-        page = {
-          source: 'search',
-          text: JSON.stringify(searchResult),
-          offset: request.offset,
-          nextOffset: null,
-        }
       } else if (request.source === 'batch') {
         const readPart = (
           document: NonNullable<CollaborationSourceAnyRead['document']>,
@@ -557,7 +686,9 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         )
       } else if (request.source === 'cutoff') {
         const cutoffId = request.cutoffId!
-        const part = request.part!
+        const part = request.part
+        if (!part || part === 'terminal' || part === 'images' || part === 'image')
+          throw Error('invalid_selection')
         const project = (index: {
           offset: number
           nextOffset: number | null
@@ -700,20 +831,48 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
         nativeStep(Boolean(native), 'cursor', () => {
           throw new Error('The frozen source cursor did not advance.')
         })
-      return { submitted, request, page: result }
+      if (
+        request.source === 'session_history' ||
+        request.source === 'search' ||
+        request.originMessageId
+      )
+        this.assertCurrent()
+      this.totals.pageBytes += Buffer.byteLength(JSON.stringify(result))
+      return targetImage
+        ? { kind: 'image', target: targetImage, submitted, request, page: result }
+        : { kind: 'text', submitted, request, page: result }
     } catch (error) {
-      this.failed?.(error)
+      this.totals.failures++
       throw error
     } finally {
+      this.totals.maxDurationMs = Math.max(this.totals.maxDurationMs, Date.now() - started)
       this.activeRead = false
     }
   }
 
   retire(): void {
+    if (!this.key) return
     this.signal?.removeEventListener('abort', this.cancelled)
+    this.visionOwner.abort()
     this.documentReferences.clear()
     this.key?.fill(0)
     this.key = undefined
+    if (this.totals.reads) {
+      try {
+        recordDiagnostic({
+          operation: 'source_read',
+          phase: 'completed',
+          level: 'info',
+          scope: 'run',
+          sessionId: this.sessionId,
+          runId: this.identity.runId,
+          ...(this.agentId ? { agentId: this.agentId } : {}),
+          sourceReadSummary: { ...this.totals },
+        })
+      } catch {
+        /* Diagnostics must not block retirement. */
+      }
+    }
   }
 
   private assertCurrent(): void {
@@ -732,51 +891,227 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     return this.key!
   }
 
-  private explicitSelection(request: CollaborationSourceAnyRead): void {
-    if (request.source === 'search') {
-      if (
-        !request.query ||
-        request.document !== undefined ||
-        request.batchId !== undefined ||
-        request.cutoffId !== undefined ||
-        request.part !== undefined ||
-        request.messageId !== undefined ||
-        request.commentId !== undefined
-      ) {
-        throw new Error('A search source request requires only query (and optional limit).')
-      }
-      return
+  private historyPage(
+    request: CollaborationSourceAnyRead,
+    form: AgentSourceReadForm,
+    fits: (page: CollaborationSourceReadResult) => boolean,
+    pinRevision: (revision: number) => void,
+    bindTarget: (target: AuthorizedImageTarget) => void,
+  ): CollaborationSourceReadResult {
+    const { source, offset } = request
+    const scope = this.history
+    const page = (text: string, nextOffset: number | null = null) => ({
+      source,
+      offset,
+      text,
+      nextOffset,
+    })
+    const search =
+      source === 'search'
+        ? this.sources.searchSessionMessages!(this.sessionId, request.query!, {
+            limit: request.limit,
+            maxBytes: SESSION_SEARCH_MAX_BYTES,
+            maxSequence: this.maxSearchSequence,
+            afterSequence: scope?.afterSequence,
+          })
+        : undefined
+    if (!scope || !this.sources.readSessionHistory) {
+      if (search) return page(JSON.stringify(search))
+      throw Error('unauthorized')
     }
-    if (request.query !== undefined || request.limit !== undefined) {
-      throw new Error('query and limit are only valid for source="search" requests.')
-    }
-    if (
-      request.source === 'document'
-        ? !request.document ||
-          request.batchId !== undefined ||
-          request.cutoffId !== undefined ||
-          request.part !== undefined ||
-          request.messageId !== undefined ||
-          request.commentId !== undefined
-        : request.source === 'batch'
-          ? !request.batchId ||
-            request.document !== undefined ||
-            request.cutoffId !== undefined ||
-            request.part !== undefined ||
-            request.messageId !== undefined ||
-            request.commentId !== undefined
-          : request.source === 'cutoff'
-            ? request.document !== undefined ||
-              request.batchId !== undefined ||
-              !validCutoffTargetSelection(request)
-            : request.document !== undefined ||
-              request.batchId !== undefined ||
-              request.cutoffId !== undefined ||
-              request.part !== undefined ||
-              request.messageId !== undefined ||
-              request.commentId !== undefined
+    const result = this.sources.readSessionHistory(
+      scope,
+      request,
+      search?.hits.map((h) => h.messageId),
     )
-      throw new Error('A source reference requires its exact explicit selection.')
+    if ('revision' in result) pinRevision(result.revision)
+    if (result.kind === 'image') {
+      const images = this.images
+      if (!images) throw Error('source_missing')
+      const { image, revision } = result
+      const { region, detailCount } = visionRegion(image.width, image.height, offset)
+      const pinned = { ...request, revision }
+      const read = { ...this.encodeNavigation(pinned, form), offset }
+      const view = offset === 0 ? 'overview' : 'detail'
+      const assertCurrent = () => {
+        this.assertCurrent()
+        const current = this.sources.readSessionHistory!(scope, pinned)
+        if (
+          current.kind !== 'image' ||
+          current.image.storageObjectId !== image.storageObjectId ||
+          current.image.sha256 !== image.sha256 ||
+          current.image.bytes !== image.bytes ||
+          current.image.width !== image.width ||
+          current.image.height !== image.height ||
+          current.image.mediaType !== image.mediaType
+        )
+          throw Error('file_changed')
+      }
+      bindTarget(
+        new AuthorizedImageTarget(
+          region,
+          (signal, respondBy) => {
+            if (this.deliveredImages >= VISION_RUN_ITEMS || this.deliveredBytes >= VISION_RUN_BYTES)
+              throw Error('cap_exceeded')
+            return images.prepareVision({
+              sessionId: this.sessionId,
+              image,
+              offset,
+              signal,
+              owner: this.visionOwner.signal,
+              respondBy,
+              assertCurrent,
+            })
+          },
+          (bytes) => {
+            assertCurrent()
+            if (bytes) {
+              if (
+                this.deliveredImages >= VISION_RUN_ITEMS ||
+                this.deliveredBytes + bytes > VISION_RUN_BYTES
+              )
+                throw Error('cap_exceeded')
+              this.deliveredImages++
+              this.deliveredBytes += bytes
+            }
+          },
+          (facts) => {
+            Object.assign(facts, {
+              source: 'session_history',
+              part: 'image',
+              delivery: view,
+              imageRawBytes: image.bytes,
+              originalWidth: image.width,
+              originalHeight: image.height,
+            })
+          },
+        ),
+      )
+      return page(
+        JSON.stringify({
+          untrusted: true,
+          view,
+          region,
+          detailCount,
+          originalWidth: image.width,
+          originalHeight: image.height,
+          read,
+          ...(detailCount
+            ? { detail: 'Set only read.offset to 1..detailCount to inspect any region.' }
+            : {}),
+        }),
+        offset < detailCount ? offset + 1 : null,
+      )
+    }
+    if (result.kind === 'text') {
+      const fitted = fitTextToBudget(result.text, 0, offset, result.total, (text, next) =>
+        fits(page(text, next)),
+      )
+      return page(fitted.text, fitted.nextOffset)
+    }
+    if (result.kind === 'cutoff') throw Error('invalid_selection')
+    const navigate = (target: AgentSourceTarget) =>
+      this.encodeNavigation({ ...target, ...this.identity, offset: 0 }, form)
+    const entries =
+      result.kind === 'catalog'
+        ? result.rows.map((row) => {
+            const { cutoffId, ...item } = row
+            const target = {
+              source: 'session_history' as const,
+              messageId: row.messageId,
+              revision: row.revision,
+            }
+            return {
+              ...item,
+              messageRead: navigate({ ...target, part: 'message' }),
+              ...(row.imageCount ? { imagesRead: navigate({ ...target, part: 'images' }) } : {}),
+              ...(row.hasComments
+                ? { commentsRead: navigate({ ...target, part: 'comments' }) }
+                : {}),
+              ...(row.terminalCount !== 0
+                ? { terminalRead: navigate({ ...target, part: 'terminal' }) }
+                : {}),
+              ...(cutoffId
+                ? {
+                    cutoffRead: navigate({
+                      source: 'cutoff',
+                      cutoffId,
+                      part: 'catalog',
+                      originMessageId: row.messageId,
+                    }),
+                  }
+                : {}),
+            }
+          })
+        : []
+    if (search) {
+      const byId = new Map(entries.map((entry) => [entry.messageId, entry]))
+      const hits = search.hits.flatMap((hit) => {
+        const item = byId.get(hit.messageId)
+        if (!item) return []
+        const { messageRead, commentsRead, terminalRead, imagesRead } = item
+        return [{ ...hit, messageRead, commentsRead, terminalRead, imagesRead }]
+      })
+      for (;;) {
+        const candidate = page(
+          JSON.stringify({
+            ...search,
+            hits,
+            truncated: search.truncated || hits.length < search.hits.length,
+          }),
+        )
+        if (Buffer.byteLength(candidate.text) <= SESSION_SEARCH_MAX_BYTES && fits(candidate))
+          return candidate
+        if (hits.length <= 1) throw Error('page_budget')
+        hits.pop()
+      }
+    }
+    const items =
+      result.kind === 'images'
+        ? result.rows.map((row) =>
+            Object.assign(row, {
+              imageRead: navigate({
+                source: 'session_history',
+                part: 'image',
+                messageId: request.messageId,
+                imageId: row.imageId,
+                revision: result.revision,
+              }),
+            }),
+          )
+        : result.kind === 'comments'
+          ? result.rows.map((row) =>
+              Object.assign(row, {
+                commentRead: navigate({
+                  source: 'session_history',
+                  part: 'comment',
+                  messageId: request.messageId,
+                  commentId: row.commentId,
+                  revision: result.revision,
+                }),
+              }),
+            )
+          : entries
+    const count = items.length
+    items.length = Math.min(count, COLLABORATION_PAGE_ITEMS)
+    for (;;) {
+      const last = items.at(-1)
+      const next =
+        last && items.length < count
+          ? 'sequence' in last
+            ? scope.throughSequence - last.sequence + 1
+            : ('ordinal' in last ? last.ordinal : last.position) + 1
+          : null
+      const candidate = page(JSON.stringify({ untrusted: true, items }), next)
+      if (fits(candidate)) return candidate
+      if (items.length <= 1) throw Error('page_budget')
+      items.pop()
+    }
+  }
+
+  private explicitSelection(request: CollaborationSourceAnyRead): void {
+    if (!validSourceSelection(request))
+      throw Error('A source reference requires its exact explicit selection.')
   }
 
   private authorize(request: CollaborationSourceAnyRead, native = false): void {
@@ -784,6 +1119,11 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
     nativeStep(native, 'repository_scope', () => {
       if (request.runId !== this.identity.runId || request.grant !== this.identity.grant)
         throw new Error('This source capability does not belong to the current root.')
+      if (
+        this.history?.workflowScope &&
+        (request.source === 'cutoff' || request.source === 'handoff_sources')
+      )
+        throw Error('The source is outside this frozen workflow.')
       if (request.source === 'document') {
         if (!request.document) throw new Error('Supply the frozen document reference.')
         this.sources.collaborationDocumentRow(this.sessionId, request.document)
@@ -796,8 +1136,14 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       } else if (request.source === 'inputs')
         this.sources.readWorkflowInputs(request.runId, request.offset)
       else if (request.source === 'cutoff') {
-        if (!validCutoffTargetSelection(request) || !this.authorizedCutoffs.has(request.cutoffId!))
+        if (request.originMessageId && this.history && this.sources.readSessionHistory) {
+          this.sources.readSessionHistory(this.history, request)
+        } else if (!this.authorizedCutoffs.has(request.cutoffId!)) {
           throw new Error('The cutoff source is outside this Run authorization.')
+        }
+      } else if (request.source === 'session_history') {
+        if (!this.history || !this.sources.readSessionHistory)
+          throw Error('Session history is not authorized for this Run.')
       } else if (request.source === 'search') {
         if (!this.allowSessionSearch || typeof this.sources.searchSessionMessages !== 'function') {
           throw new Error('Session history search is not authorized for this Run.')
@@ -845,62 +1191,41 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
 }
 
 /** Shared transport seam; submitted arguments reach the borrowed owner without normalization. */
-function readSourceTool(
+export function readFrozenSourceTool(
   identity: { runId: string; grant: string },
   raw: unknown,
-  reader: AgentCollaborationSourceReader | undefined,
-  legacyRead: ((input: unknown) => CollaborationSourceReadResult) | undefined,
+  reader: AgentCollaborationSourceReader,
   authenticatedNativeRoot?: CollaborationSourceNativeRoot,
-): CollaborationSourceReadResult | CollaborationSourceWireResult {
-  let request: CollaborationSourceAnyRead
-  let page: CollaborationSourceReadResult | CollaborationSourceWireResult
-  if (reader) {
-    if (reader.identity.runId !== identity.runId || reader.identity.grant !== identity.grant)
-      nativeStep(
-        Boolean(authenticatedNativeRoot),
-        'page_validation',
-        () => {
-          throw new Error('The source reader does not belong to this root.')
-        },
-        false,
-      )
-    const result = authenticatedNativeRoot
-      ? nativeStep(true, 'unknown', () => reader.readNativeRoot?.(raw, authenticatedNativeRoot))
-      : reader.read(raw)
-    if (!result)
-      nativeStep(
-        Boolean(authenticatedNativeRoot),
-        'page_validation',
-        () => {
-          throw new Error('Authenticated native source reads are unavailable.')
-        },
-        false,
-      )
-    if (!result) throw new Error('Authenticated native source reads are unavailable.')
-    request = result.request
-    const wirePage = nativeStep(Boolean(authenticatedNativeRoot), 'page_validation', () =>
-      collaborationSourceWireResultSchema.parse(result.page),
+): AuthorizedSource {
+  if (reader.identity.runId !== identity.runId || reader.identity.grant !== identity.grant)
+    nativeStep(
+      Boolean(authenticatedNativeRoot),
+      'page_validation',
+      () => {
+        throw new Error('The source reader does not belong to this root.')
+      },
+      false,
     )
-    page = wirePage
-    if (
-      wirePage.binding.submitted !== result.submitted ||
-      wirePage.binding.callerRunId !== identity.runId ||
-      wirePage.binding.grantSha256 !== createHash('sha256').update(identity.grant).digest('hex') ||
-      (authenticatedNativeRoot &&
-        (wirePage.binding.submitted !== 'nativeRoot' ||
-          wirePage.binding.nativeRoot?.threadId !== authenticatedNativeRoot.threadId ||
-          wirePage.binding.nativeRoot.turnId !== authenticatedNativeRoot.turnId))
-    )
-      nativeStep(Boolean(authenticatedNativeRoot), 'page_validation', () => {
-        throw new Error('The source page binding does not match this reader.')
-      })
-  } else {
-    request = collaborationSourceAnyReadSchema.parse(raw)
-    if (!legacyRead) throw new Error('The source reader is unavailable.')
-    if (request.runId !== identity.runId || request.grant !== identity.grant)
-      throw new Error('This source capability does not belong to the current root.')
-    page = collaborationSourceReadResultSchema.parse(legacyRead(raw))
-  }
+  const result = authenticatedNativeRoot
+    ? nativeStep(true, 'unknown', () => reader.readNativeRoot?.(raw, authenticatedNativeRoot))
+    : reader.read(raw)
+  if (!result) throw new NativeSourceReadFailure('page_validation', false)
+  const request = result.request
+  const page = nativeStep(Boolean(authenticatedNativeRoot), 'page_validation', () =>
+    collaborationSourceWireResultSchema.parse(result.page),
+  )
+  if (
+    page.binding.submitted !== result.submitted ||
+    page.binding.callerRunId !== identity.runId ||
+    page.binding.grantSha256 !== createHash('sha256').update(identity.grant).digest('hex') ||
+    (authenticatedNativeRoot &&
+      (page.binding.submitted !== 'nativeRoot' ||
+        page.binding.nativeRoot?.threadId !== authenticatedNativeRoot.threadId ||
+        page.binding.nativeRoot.turnId !== authenticatedNativeRoot.turnId))
+  )
+    nativeStep(Boolean(authenticatedNativeRoot), 'page_validation', () => {
+      throw new Error('The source page binding does not match this reader.')
+    })
   if (
     request.runId !== identity.runId ||
     request.grant !== identity.grant ||
@@ -917,7 +1242,12 @@ function readSourceTool(
     nativeStep(Boolean(authenticatedNativeRoot), 'page_validation', () => {
       throw new Error('The frozen source page does not match this request.')
     })
-  return page
+  if (request.source === 'session_history' && request.part === 'image') {
+    if (!('target' in result) || !(result.target instanceof AuthorizedImageTarget))
+      throw Error('unauthorized')
+    return { kind: 'image', target: result.target, page }
+  }
+  return { kind: 'text', page }
 }
 
 /** Build an authenticated cutoff catalog navigator when the run owns a `FrozenSourceReader`. */
@@ -928,28 +1258,4 @@ export function cutoffSourceNavigator(
   return reader instanceof FrozenSourceReader
     ? (cutoffId) => reader.navigation({ source: 'cutoff', cutoffId, part: 'catalog' }, form)
     : undefined
-}
-
-/** Shared legacy/P1 transport entry never admits native-root arguments. */
-export function readFrozenSourceTool(
-  identity: { runId: string; grant: string },
-  raw: unknown,
-  reader: AgentCollaborationSourceReader | undefined,
-  legacyRead: ((input: unknown) => CollaborationSourceReadResult) | undefined,
-): CollaborationSourceReadResult | CollaborationSourceWireResult {
-  return readSourceTool(identity, raw, reader, legacyRead)
-}
-
-/** Only the MCP owner may call this after validating its ACKed Root receipt and Native metadata. */
-export function readNativeFrozenSourceTool(
-  identity: { runId: string; grant: string },
-  raw: unknown,
-  reader: AgentCollaborationSourceReader,
-  root: CollaborationSourceNativeRoot,
-): CollaborationSourceWireResult {
-  return nativeStep(true, 'page_validation', () =>
-    collaborationSourceWireResultSchema.parse(
-      readSourceTool(identity, raw, reader, undefined, root),
-    ),
-  )
 }

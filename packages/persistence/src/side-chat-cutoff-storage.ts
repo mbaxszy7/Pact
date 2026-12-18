@@ -7,6 +7,7 @@ import {
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   SIDE_CHAT_QUOTE_PREVIEW_MAX_CHARS,
   originSideChatSchema,
+  projectAssistantDisplayText,
   storedCommentAnchor,
   type OriginSideChat,
   type RuntimeAgentId,
@@ -15,6 +16,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { historyAllowed } from './live-predicates.js'
 import {
   anchoredComments,
   conversationBodyInputs,
@@ -178,7 +180,7 @@ export function buildSideChatTitle(): {
  * Trim any incomplete trailing multi-byte UTF-8 sequence when reading before totalBytes,
  * and advance past up to 3 leading continuation bytes if byteOffset landed mid-codepoint.
  */
-function sliceValidUtf8Window(
+export function sliceValidUtf8Window(
   raw: Buffer,
   byteOffset: number,
   totalBytes: number,
@@ -745,7 +747,7 @@ export function readCutoffMessageBoundedText(
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function fitTextToBudget(
+export function fitTextToBudget(
   candidate: string,
   leadSkip: number,
   byteOffset: number,
@@ -878,6 +880,7 @@ function listCutoffVisibleCandidates(
       and(
         eq(conversationMessages.sessionId, cutoff.sourceSessionId),
         seqBounds,
+        historyAllowed(),
         sql`COALESCE(
           (SELECT r.is_visible FROM conversation_cutoff_revisions r
            WHERE r.preserved_message_id = "conversation_messages"."id"
@@ -1006,6 +1009,7 @@ export function loadCutoffVisibleMessage(
       sessionId: conversationMessages.sessionId,
       sequence: conversationMessages.sequence,
       isVisible: conversationMessages.isVisible,
+      eligible: historyAllowed(),
     })
     .from(conversationMessages)
     .where(
@@ -1016,7 +1020,10 @@ export function loadCutoffVisibleMessage(
     )
     .get()
   const revision = readCutoffRevision(database, messageId, cutoff.sessionMutationSeq)
-  if (!msg && (!revision || revision.sourceSessionId !== cutoff.sourceSessionId)) {
+  if (
+    (msg && !msg.eligible) ||
+    (!msg && (!revision || revision.sourceSessionId !== cutoff.sourceSessionId))
+  ) {
     throw new SideChatPersistenceError('Cutoff message does not exist inside this cutoff.')
   }
   const sequence = revision ? revision.messageSequence : msg!.sequence
@@ -1133,7 +1140,15 @@ export function readCutoffSource(
         agentId: row.agentId ?? null,
         state: row.state,
         contentBytes: row.contentBytes,
-        preview: trimToSurrogateSafePrefix(row.previewRaw.replace(/\s+/gu, ' ').trim(), 240),
+        preview: trimToSurrogateSafePrefix(
+          (row.role === 'assistant'
+            ? projectAssistantDisplayText(row.previewRaw, { phase: 'preview' })
+            : row.previewRaw
+          )
+            .replace(/\s+/gu, ' ')
+            .trim(),
+          240,
+        ),
         hasComments: Boolean(row.hasComments),
         ...(originSideChat ? { originSideChat } : {}),
       }
@@ -1329,6 +1344,8 @@ export function readCutoffSource(
         eq(anchoredComments.sessionId, cutoff.sourceSessionId),
         isNotNull(anchoredComments.sentWithMessageId),
         gte(anchoredComments.position, input.offset),
+        sql`NOT EXISTS (SELECT 1 FROM conversation_messages m
+          WHERE m.id = ${anchoredComments.sentWithMessageId} AND NOT ${historyAllowed(sql`m`)})`,
         input.messageId ? eq(anchoredComments.sentWithMessageId, input.messageId) : undefined,
         sql`COALESCE(
           (SELECT r.is_visible FROM conversation_cutoff_revisions r
@@ -1511,7 +1528,11 @@ export function buildCutoffInlineTail(
     const { text: decoded } = sliceValidUtf8Window(buf, 0, totalMsgBytes)
     const messageTruncated = totalMsgBytes > Buffer.byteLength(decoded, 'utf8')
     const suffix = messageTruncated ? '\n...[truncated; read full message via cutoff]' : ''
-    const block = `${prefix}${decoded}${suffix}`
+    const visible =
+      row.role === 'assistant'
+        ? projectAssistantDisplayText(decoded, { phase: 'preview' })
+        : decoded
+    const block = `${prefix}${visible}${suffix}`
     const sepBytes = selectedBlocks.length > 0 ? 2 : 0
     const blockBytes = Buffer.byteLength(block, 'utf8')
 
@@ -1528,8 +1549,8 @@ export function buildCutoffInlineTail(
         'utf8',
       )
       const contentBudget = Math.max(0, availableBodyBytes - prefixBytes)
-      const trimmedContent = trimToUtf8ByteLimit(decoded, contentBudget)
-      const fallbackBlock = `${prefix}${trimmedContent}${trimmedContent.length < decoded.length || messageTruncated ? '\n...[truncated; read full message via cutoff]' : ''}`
+      const trimmedContent = trimToUtf8ByteLimit(visible, contentBudget)
+      const fallbackBlock = `${prefix}${trimmedContent}${trimmedContent.length < visible.length || messageTruncated ? '\n...[truncated; read full message via cutoff]' : ''}`
       selectedBlocks.push(trimToUtf8ByteLimit(fallbackBlock, availableBodyBytes))
     }
     truncated = true

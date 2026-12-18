@@ -85,6 +85,7 @@ async function createFixture() {
   db.drizzle
     .insert(agentRuns)
     .values({
+      contextMode: 'incremental_handoff' as const,
       id: runId,
       sessionId,
       userMessageId: userMsgId,
@@ -242,7 +243,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     ws.markFilesUndone(f.runId, ['src/b.ts'], undefined, ['src/b.ts'])
 
     // Brand-new Agents (no native_agent_contexts row yet) see sequence=0 AND sequence=2 (skipping seq=1 no-op).
-    const claudeUnseenBeforeStart = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)
+    const claudeUnseenBeforeStart = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events
     expect(claudeUnseenBeforeStart).toHaveLength(2)
     expect(claudeUnseenBeforeStart[0]).toMatchObject({
       sequence: 0,
@@ -291,30 +292,31 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       .run()
 
     // Stale bindingGeneration is strictly fenced.
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2)).toEqual([])
+    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2).events).toEqual([])
     expect(repo.advanceWorkspaceSyncWatermark(f.sessionId, 'claude', 2, 2)).toBe(false)
 
     // Advance claude to sequence 0 first -> claude still sees sequence 2; codex still sees both 0 and 2.
     expect(repo.advanceWorkspaceSyncWatermark(f.sessionId, 'claude', 1, 0)).toBe(true)
     expect(
-      repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).map((e) => e.sequence),
+      repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events.map((e) => e.sequence),
     ).toEqual([2])
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1).map((e) => e.sequence)).toEqual(
-      [0, 2],
-    )
+    expect(
+      repo.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1).events.map((e) => e.sequence),
+    ).toEqual([0, 2])
 
     // Advance claude to sequence 2; monotonic max prevents regression to sequence 0.
     expect(repo.advanceWorkspaceSyncWatermark(f.sessionId, 'claude', 1, 2)).toBe(true)
     expect(repo.advanceWorkspaceSyncWatermark(f.sessionId, 'claude', 1, 0)).toBe(true)
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)).toEqual([])
+    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events).toEqual([])
     // Codex remains independent and still sees both unseen events.
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1)).toHaveLength(2)
+    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1).events).toHaveLength(2)
 
     // session.started reconnect for the SAME nativeSessionId preserves claude's watermark (2).
     const claudeRunId = randomUUID()
     f.db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: claudeRunId,
         sessionId: f.sessionId,
         userMessageId: f.userMsgId,
@@ -335,7 +337,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       agentId: 'claude',
       nativeSessionId: 'native-claude-1',
     })
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)).toEqual([])
+    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events).toEqual([])
 
     // Verify WORKSPACE_STATE_SYNC_MAX_EVENTS (4) cap returns the 4 newest in ascending order.
     for (let index = 0; index < 6; index += 1) {
@@ -355,7 +357,8 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
         })
         .run()
     }
-    const capped = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)
+    const { events: capped, hasMore } = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)
+    expect(hasMore).toBe(true)
     expect(capped).toHaveLength(WORKSPACE_STATE_SYNC_MAX_EVENTS)
     expect(capped.map((event) => event.sequence)).toEqual([12, 13, 14, 15])
   })
@@ -595,7 +598,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     }
 
     // [HIGH-3]: SQL filters appliedFileCount > 0 before LIMIT, so seq=0 is NEVER pushed out by 20 no-ops.
-    const unseenAfterNoops = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1)
+    const unseenAfterNoops = repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events
     expect(unseenAfterNoops).toHaveLength(1)
     expect(unseenAfterNoops[0]).toMatchObject({
       sequence: 0,
@@ -617,6 +620,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     f.db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: round2RunId,
         sessionId: f.sessionId,
         userMessageId: f.userMsgId,
@@ -657,11 +661,11 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       })
       .run()
 
-    // [MED-1 Part B]: Brand-new Secondary Agent receiving Round 2 via handoff does NOT get stale seq=0 restore.
+    // [MED-1 Part B]: A fresh reader with the explicit Round 2 journal baseline does NOT get stale seq=0 restore.
     expect(
       repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1, {
-        coveredHandoffMessageIds: [round2MsgId],
-      }),
+        afterJournalSeq: 25,
+      }).events,
     ).toEqual([])
 
     // [MED-1 Part A]: Native context rebuild covering through sequence 2 initializes workspaceSyncJournalSeq=25.
@@ -686,7 +690,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       })
       .run()
     repo.completeNativeRebuild(rebuildId, 'rebuilt-claude-2', randomUUID())
-    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2)).toEqual([])
+    expect(repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2).events).toEqual([])
 
     // A NEW restore AFTER Round 2 and Rebuild IS visible to both the rebuilt Agent and brand-new handoff Agents.
     const nextRestoreSeq = (repo.latestJournalSequence(f.sessionId) ?? 25) + 1
@@ -706,14 +710,14 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       })
       .run()
     expect(
-      repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2).map((e) => e.sequence),
+      repo.unseenWorkspaceStateEvents(f.sessionId, 'claude', 2).events.map((e) => e.sequence),
     ).toEqual([nextRestoreSeq])
     expect(
       repo
         .unseenWorkspaceStateEvents(f.sessionId, 'agy', 1, {
-          coveredHandoffMessageIds: [round2MsgId],
+          afterJournalSeq: 25,
         })
-        .map((e) => e.sequence),
+        .events.map((e) => e.sequence),
     ).toEqual([nextRestoreSeq])
   })
 
@@ -728,6 +732,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     f.db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: reviewRunId,
         sessionId: f.sessionId,
         userMessageId: f.userMsgId,
@@ -906,6 +911,7 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       f.db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: reviewRunId,
           sessionId: f.sessionId,
           userMessageId: f.userMsgId,

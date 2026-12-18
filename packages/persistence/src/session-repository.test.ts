@@ -158,6 +158,7 @@ describe('SessionRepository Catalog projection', () => {
         database.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: randomUUID(),
             sessionId: activeId,
             userMessageId: randomUUID(),
@@ -614,6 +615,7 @@ async function seedCatalogBenchmark(
           transaction
             .insert(agentRuns)
             .values({
+              contextMode: 'incremental_handoff' as const,
               id: randomUUID(),
               sessionId,
               userMessageId: randomUUID(),

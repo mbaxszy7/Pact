@@ -10,6 +10,7 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 
+import { hydrateLinkedTargetStates } from './conversation-repository/cross-session-inbox-queries.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
@@ -70,6 +71,60 @@ function hasLoneSurrogate(text: string): boolean {
 }
 
 describe('conversation timeline persistence projection', () => {
+  it('keeps raw message bodies but projects timeline, linked-session and oversized previews', async () => {
+    const { db, sessionId, createdAt } = await createSessionFixture()
+    const repo = db.conversationRepository
+    const user = randomUUID()
+    const answer = randomUUID()
+    const raw = 'Checked <pact_outcome status="done"/>'
+    const base = {
+      sessionId,
+      role: 'assistant' as const,
+      state: 'complete' as const,
+      createdAt,
+      updatedAt: createdAt,
+    }
+    const delegated = {
+      ...base,
+      replyToMessageId: user,
+      delegationId: randomUUID(),
+      fanoutBatchId: randomUUID(),
+    }
+    db.drizzle
+      .insert(conversationMessages)
+      .values([
+        { ...base, id: user, role: 'user', sequence: 1, content: 'Check this' },
+        { ...delegated, id: answer, sequence: 2, roleId: 'builtin:advisor', content: raw },
+        { ...delegated, id: randomUUID(), sequence: 3, roleId: 'lead', content: 'Silent question' },
+      ])
+      .run()
+    expect(repo.readPage({ scope: 'timeline', sessionId })).toMatchObject({
+      turns: [{ replyMessageId: answer, replyPreview: 'Checked' }],
+    })
+    expect(hydrateLinkedTargetStates(db.drizzle, [sessionId]).get(sessionId)?.latestSummary).toBe(
+      'Checked',
+    )
+    const largeId = randomUUID()
+    const large =
+      'Long reply\n<pact_outcome status="blocked" reason="' + 'x'.repeat(140_000) + '"/>'
+    db.drizzle
+      .insert(conversationMessages)
+      .values({ ...base, id: largeId, sequence: 4, content: large })
+      .run()
+    const page = repo.readPage({ scope: 'messages', sessionId })
+    if (page.scope !== 'messages') throw new Error('Expected messages')
+    expect(page.messages.find((item) => item.message.id === answer)).toMatchObject({
+      kind: 'complete',
+      message: { content: raw },
+    })
+    expect(page.messages.find((item) => item.message.id === largeId)).toMatchObject({
+      kind: 'oversized',
+      preview: 'Long reply',
+      previewChars: 10,
+    })
+    expect(repo.internalMessage(largeId, sessionId)?.content).toBe(large)
+  })
+
   it('enforces 200-turn cap, 128 KiB wire cap, UTF-16 safe truncation, and indexed query plans', async () => {
     const { db, sessionId } = await createSessionFixture(true)
     const baseMs = new Date('2026-12-14T08:00:00.000Z').getTime()
@@ -108,6 +163,7 @@ describe('conversation timeline persistence projection', () => {
         updatedAt: ts,
       })
       runs.push({
+        contextMode: 'incremental_handoff' as const,
         id: runId,
         sessionId,
         userMessageId: userId,
@@ -173,8 +229,8 @@ describe('conversation timeline persistence projection', () => {
     )
 
     const newPlans = afterDiag.queryPlans.slice(beforePlans)
-    expect(afterDiag.planOverflow).toBe(false)
     expect(afterDiag.firstPlanFailure).toBeUndefined()
+    expect(afterDiag.planOverflow).toBe(false)
     expect(newPlans.length).toBeGreaterThan(0)
     const planText = newPlans.flatMap((plan) => plan.details).join('\n')
     expect(planText).not.toMatch(/SCAN (?:conversation_messages|agent_runs)\b/u)
@@ -525,6 +581,7 @@ describe('conversation timeline persistence projection', () => {
       tx.insert(agentRuns)
         .values([
           {
+            contextMode: 'incremental_handoff' as const,
             id: handoffRunId,
             sessionId,
             userMessageId: uHandoff,
@@ -536,6 +593,7 @@ describe('conversation timeline persistence projection', () => {
             updatedAt: createdAt,
           },
           {
+            contextMode: 'incremental_handoff' as const,
             id: steerRunId,
             sessionId,
             userMessageId: uSteer1,
@@ -551,6 +609,7 @@ describe('conversation timeline persistence projection', () => {
             updatedAt: createdAt,
           },
           {
+            contextMode: 'incremental_handoff' as const,
             id: crashRunId,
             sessionId,
             userMessageId: uCrash,
@@ -563,6 +622,7 @@ describe('conversation timeline persistence projection', () => {
             updatedAt: createdAt,
           },
           {
+            contextMode: 'incremental_handoff' as const,
             id: failRunId,
             sessionId,
             userMessageId: uFail,
@@ -574,6 +634,7 @@ describe('conversation timeline persistence projection', () => {
             updatedAt: createdAt,
           },
           {
+            contextMode: 'incremental_handoff' as const,
             id: leadRunId,
             sessionId,
             userMessageId: uLeadVsDel,
@@ -587,6 +648,7 @@ describe('conversation timeline persistence projection', () => {
             updatedAt: createdAt,
           },
           {
+            contextMode: 'incremental_handoff' as const,
             id: delegationRunId,
             sessionId,
             userMessageId: uLeadVsDel,

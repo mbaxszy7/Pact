@@ -219,16 +219,9 @@ beforeAll(async () => {
   templateDbPath = join(templateRoot, 'pact.sqlite')
   await mkdir(templateGitRepo, { recursive: true })
   await writeFile(join(templateGitRepo, 'index.ts'), 'export const ok = true\n')
-  const gitEnv = {
-    ...process.env,
-    GIT_AUTHOR_NAME: 'Test',
-    GIT_AUTHOR_EMAIL: 'test@example.com',
-    GIT_COMMITTER_NAME: 'Test',
-    GIT_COMMITTER_EMAIL: 'test@example.com',
-  }
-  execFileSync('git', ['init', '--quiet'], { cwd: templateGitRepo, env: gitEnv })
-  execFileSync('git', ['add', '-A'], { cwd: templateGitRepo, env: gitEnv })
-  execFileSync('git', ['commit', '-m', 'init', '--quiet'], { cwd: templateGitRepo, env: gitEnv })
+  // Exercise workspace checkpoints from an initialized working tree with a staged baseline.
+  execFileSync('git', ['init', '--quiet'], { cwd: templateGitRepo })
+  execFileSync('git', ['add', '-A'], { cwd: templateGitRepo })
   const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
   templateDb.close()
   await import('../../shared/message-anchor-text.js')
@@ -1947,6 +1940,12 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       try {
         const session = f.db.sessionRepository.find(f.sessionId)!
         const siblingRole = session.settings.roles.find((r) => r.agentId === 'claude')!
+        f.db.sessionRepository.saveSettings(f.sessionId, {
+          lead: session.settings.lead,
+          roles: session.settings.roles.map((r) =>
+            r.id === siblingRole.id ? Object.assign({}, r, { capability: 'write' as const }) : r,
+          ),
+        })
         for (const [roleId, sid] of [
           [LEAD_ROLE_ID, 'sid-lead-timeout'],
           [siblingRole.id, 'sid-sibling-ok'],
@@ -1963,10 +1962,10 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
             commentIds: [],
             agentId: 'claude',
             roleId,
-            roleCapability: roleId === LEAD_ROLE_ID ? 'write' : 'read_only',
+            roleCapability: 'write',
             rolePersistence: 'persistent',
-            turnWriteAccess: roleId === LEAD_ROLE_ID ? 'write' : 'read_only',
-            settingsRevision: 1,
+            turnWriteAccess: 'write',
+            settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
             model: null,
             effort: null,
           })
@@ -2597,16 +2596,26 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
         const roles = [
           ...session.settings.roles,
           {
+            ...session.settings.roles[0]!,
+            id: randomUUID(),
+            slug: 'claudewriter',
+            displayName: 'Claude Writer',
+            agentId: 'claude' as const,
+            isBuiltin: false,
+            capability: 'write' as const,
+            position: session.settings.roles.length + 1,
+          },
+          {
             id: agyRoleId,
             slug: 'agycheck',
             displayName: 'AGY Check',
             specialty: 'Check AGY recovery',
-            instructions: 'Read only',
-            position: session.settings.roles.length + 1,
+            instructions: 'Check recovery',
+            position: session.settings.roles.length + 2,
             agentId: 'agy' as const,
             model: null,
             effort: null,
-            capability: 'read_only' as const,
+            capability: 'write' as const,
             isBuiltin: false,
             definitionRevision: 1,
           },
@@ -2615,7 +2624,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
           lead: session.settings.lead,
           roles,
         })
-        const claudeRole = roles.find((r) => r.agentId === 'claude')!
+        const claudeRole = roles.find((r) => r.slug === 'claudewriter')!
         const targets: Array<{ agentId: RuntimeAgentId; roleId: string; sid: string }> = [
           { agentId: 'codex', roleId: LEAD_ROLE_ID, sid: 'sid-codex-r8' },
           { agentId: 'claude', roleId: claudeRole.id, sid: 'sid-claude-r8' },
@@ -2634,9 +2643,9 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
             commentIds: [],
             agentId: t.agentId,
             roleId: t.roleId,
-            roleCapability: t.roleId === LEAD_ROLE_ID ? 'write' : 'read_only',
+            roleCapability: 'write',
             rolePersistence: 'persistent',
-            turnWriteAccess: t.roleId === LEAD_ROLE_ID ? 'write' : 'read_only',
+            turnWriteAccess: 'write',
             settingsRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
             model: null,
             effort: null,

@@ -764,6 +764,7 @@ describe('Conversation interest IPC owner', () => {
         {
           id: randomUUID(),
           sessionId,
+          contextMode: 'incremental_handoff' as const,
           userMessageId: randomUUID(),
           agentId: 'codex' as const,
           status: 'completed' as const,
@@ -807,6 +808,7 @@ describe('Conversation interest IPC owner', () => {
         {
           id: randomUUID(),
           sessionId,
+          contextMode: 'incremental_handoff' as const,
           userMessageId: randomUUID(),
           agentId: 'codex' as const,
           roleId: 'builtin:advisor',

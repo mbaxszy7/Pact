@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gt, isNotNull, isNull, lte, max, ne, or, sql } from
 import {
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
+  projectAssistantDisplayText,
   SESSION_SEARCH_MAX_BYTES,
   SESSION_SEARCH_MAX_RESULTS,
   type RolePersistence,
@@ -12,6 +13,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffBundle, HandoffRow } from './types.js'
 
+import { historyAllowed, askOnlyAuthorization } from '../live-predicates.js'
 import {
   agentRunActivities,
   agentRuns,
@@ -150,7 +152,7 @@ export function handoffRange(
               eq(agentRuns.nativeSessionId, context.nativeSessionId),
               eq(agentRuns.bindingGeneration, context.bindingGeneration),
               isNotNull(agentRuns.nativeTurnId),
-              or(isNull(agentRuns.contextMode), ne(agentRuns.contextMode, 'clean_brief')),
+              eq(agentRuns.contextMode, 'incremental_handoff'),
               or(
                 sql`${agentRuns.failureKind} IS NULL`,
                 sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
@@ -239,6 +241,7 @@ export function selectBoundedEphemeralColdHandoffRows(
       and(
         eq(conversationMessages.sessionId, sessionId),
         eq(conversationMessages.isVisible, true),
+        historyAllowed(),
         ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
         gt(conversationMessages.sequence, afterSequence),
         lte(conversationMessages.sequence, throughSequence),
@@ -315,6 +318,7 @@ export function selectBoundedEphemeralColdHandoffRows(
           and(
             eq(conversationMessages.sessionId, sessionId),
             eq(conversationMessages.isVisible, true),
+            historyAllowed(),
             ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
             gt(conversationMessages.sequence, afterSequence),
             sql`${conversationMessages.sequence} < ${oldestIncluded}`,
@@ -338,11 +342,9 @@ export function selectBoundedEphemeralColdHandoffRows(
 export async function* readEphemeralColdTailSources(
   repo: ConversationRepositoryHost,
   sessionId: string,
-  afterSequence: number,
-  throughSequence: number,
+  rows: readonly EphemeralColdHandoffRow[],
   signal: AbortSignal,
   deadline: number,
-  excludeMessageId: string | undefined,
   deps: {
     readonly hydrateRow: (
       repo: ConversationRepositoryHost,
@@ -357,13 +359,6 @@ export async function* readEphemeralColdTailSources(
     ) => void
   },
 ): AsyncIterable<HandoffBundle> {
-  const { rows } = selectBoundedEphemeralColdHandoffRows(
-    repo,
-    sessionId,
-    afterSequence,
-    throughSequence,
-    excludeMessageId,
-  )
   if (rows.length === 0) return
   const hydratedDesc: HandoffBundle[] = []
   let totalBytes = 0
@@ -444,6 +439,7 @@ export function readInitialUserRequestAnchor(
       and(
         eq(conversationMessages.sessionId, sessionId),
         eq(conversationMessages.isVisible, true),
+        historyAllowed(),
         eq(conversationMessages.role, 'user'),
         isNull(conversationMessages.originCrossSessionJson),
         ...(options?.excludeMessageId
@@ -513,10 +509,14 @@ export function readRecentActivityErrorSummary(
     })
     .from(agentRunActivities)
     .innerJoin(agentRuns, eq(agentRuns.id, agentRunActivities.runId))
+    .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
     .where(
       and(
         eq(agentRunActivities.sessionId, sessionId),
         eq(agentRunActivities.kind, 'tool'),
+        historyAllowed(),
+        sql`NOT EXISTS (SELECT 1 FROM workflow_turns w WHERE w.run_id=${agentRuns.id} AND ${askOnlyAuthorization(sql`w.authorization_json`)})`,
+        sql`NOT (${agentRuns.delegationId} IS NOT NULL AND coalesce(${agentRuns.roleId},'lead')='lead')`,
         ne(agentRunActivities.status, 'running'),
         ne(agentRuns.controlDisposition, 'abandoned'),
         isNull(agentRuns.forkSourceRunId),
@@ -654,6 +654,7 @@ export function searchSessionMessages(
   query: string,
   options?: {
     readonly maxSequence?: number | undefined
+    readonly afterSequence?: number | undefined
     readonly limit?: number | undefined
     readonly maxBytes?: number | undefined
   },
@@ -669,7 +670,8 @@ export function searchSessionMessages(
     Math.max(1024, options?.maxBytes ?? SESSION_SEARCH_MAX_BYTES),
   )
   const lowerTokens = tokens.map((token) => token.toLowerCase())
-  const maxSeq = options?.maxSequence
+  const maxSeq = options?.maxSequence ?? Number.MAX_SAFE_INTEGER
+  const after = options?.afterSequence ?? -1
 
   const seenIds = new Set<string>()
   const collected: RawSessionSearchRow[] = []
@@ -678,8 +680,7 @@ export function searchSessionMessages(
   if (!isShortTrigramQuery(tokens)) {
     const ftsMatch = `body_text : (${buildFts5MatchExpression(tokens)})`
     const ftsRows = repo.database.all<RawSessionSearchRow>(
-      maxSeq !== undefined
-        ? sql`
+      sql`
             SELECT
               m.id AS messageId,
               m.sequence AS sequence,
@@ -696,29 +697,9 @@ export function searchSessionMessages(
               AND d.entity_kind = 'message'
               AND m.session_id = ${sessionId}
               AND m.is_visible = 1
+              AND ${historyAllowed(sql`m`)}
               AND m.state = 'complete'
-              AND m.sequence <= ${maxSeq}
-            ORDER BY bm25(search_fts, 4.0, 2.0, 1.0) ASC, m.sequence DESC
-            LIMIT ${limit + 1}
-          `
-        : sql`
-            SELECT
-              m.id AS messageId,
-              m.sequence AS sequence,
-              m.role AS role,
-              m.agent_id AS agentId,
-              m.role_slug AS roleSlug,
-              m.created_at AS createdAt,
-              d.body_text AS bodyText
-            FROM search_fts
-            INNER JOIN search_documents d ON d.doc_id = search_fts.rowid
-            INNER JOIN conversation_messages m ON m.id = d.message_id
-            WHERE search_fts MATCH ${ftsMatch}
-              AND d.session_id = ${sessionId}
-              AND d.entity_kind = 'message'
-              AND m.session_id = ${sessionId}
-              AND m.is_visible = 1
-              AND m.state = 'complete'
+              AND m.sequence <= ${maxSeq} AND m.sequence > ${after}
             ORDER BY bm25(search_fts, 4.0, 2.0, 1.0) ASC, m.sequence DESC
             LIMIT ${limit + 1}
           `,
@@ -734,39 +715,15 @@ export function searchSessionMessages(
   } else {
     const firstToken = lowerTokens[0] ?? ''
     const shortRows = repo.database.all<RawSessionSearchRow>(
-      maxSeq !== undefined
-        ? sql`
+      sql`
             WITH recent_msgs AS (
               SELECT id, sequence, role, agent_id, role_slug, created_at
               FROM conversation_messages
               WHERE session_id = ${sessionId}
                 AND is_visible = 1
+                AND ${historyAllowed()}
                 AND state = 'complete'
-                AND sequence <= ${maxSeq}
-              ORDER BY sequence DESC
-              LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}
-            )
-            SELECT
-              m.id AS messageId,
-              m.sequence AS sequence,
-              m.role AS role,
-              m.agent_id AS agentId,
-              m.role_slug AS roleSlug,
-              m.created_at AS createdAt,
-              d.body_text AS bodyText
-            FROM recent_msgs m
-            INNER JOIN search_documents d
-              ON d.entity_kind = 'message' AND d.entity_id = m.id
-            WHERE instr(lower(d.body_text), ${firstToken}) > 0
-            ORDER BY m.sequence DESC
-          `
-        : sql`
-            WITH recent_msgs AS (
-              SELECT id, sequence, role, agent_id, role_slug, created_at
-              FROM conversation_messages
-              WHERE session_id = ${sessionId}
-                AND is_visible = 1
-                AND state = 'complete'
+                AND sequence <= ${maxSeq} AND sequence > ${after}
               ORDER BY sequence DESC
               LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}
             )
@@ -802,40 +759,15 @@ export function searchSessionMessages(
   // `(entity_kind, entity_id)` index so long fully-backfilled sessions stay O(1) bounded.
   if (collected.length < limit) {
     const recentRows = repo.database.all<RawSessionSearchRow>(
-      maxSeq !== undefined
-        ? sql`
+      sql`
             WITH recent_msgs AS (
               SELECT id, sequence, role, agent_id, role_slug, created_at, substr(content, 1, 32768) AS bodyText
               FROM conversation_messages
               WHERE session_id = ${sessionId}
                 AND is_visible = 1
+                AND ${historyAllowed()}
                 AND state = 'complete'
-                AND sequence <= ${maxSeq}
-              ORDER BY sequence DESC
-              LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}
-            )
-            SELECT
-              m.id AS messageId,
-              m.sequence AS sequence,
-              m.role AS role,
-              m.agent_id AS agentId,
-              m.role_slug AS roleSlug,
-              m.created_at AS createdAt,
-              m.bodyText AS bodyText
-            FROM recent_msgs m
-            WHERE NOT EXISTS (
-              SELECT 1 FROM search_documents d
-              WHERE d.entity_kind = 'message' AND d.entity_id = m.id
-            )
-            ORDER BY m.sequence DESC
-          `
-        : sql`
-            WITH recent_msgs AS (
-              SELECT id, sequence, role, agent_id, role_slug, created_at, substr(content, 1, 32768) AS bodyText
-              FROM conversation_messages
-              WHERE session_id = ${sessionId}
-                AND is_visible = 1
-                AND state = 'complete'
+                AND sequence <= ${maxSeq} AND sequence > ${after}
               ORDER BY sequence DESC
               LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}
             )
@@ -878,7 +810,13 @@ export function searchSessionMessages(
     'utf8',
   )
   for (const row of collected) {
-    const { snippet } = buildSearchSnippet(row.bodyText, '', lowerTokens)
+    const body =
+      row.role === 'assistant'
+        ? projectAssistantDisplayText(row.bodyText, { phase: 'preview' })
+        : row.bodyText
+    if (body !== row.bodyText && !lowerTokens.every((token) => body.toLowerCase().includes(token)))
+      continue
+    const { snippet } = buildSearchSnippet(body, '', lowerTokens)
     const hit: SessionSearchMessageHit = {
       messageId: row.messageId,
       sequence: row.sequence,

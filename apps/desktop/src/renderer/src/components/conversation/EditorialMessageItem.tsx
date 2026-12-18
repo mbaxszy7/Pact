@@ -40,7 +40,7 @@ import {
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
-  stripSpecialistOutcomeTag,
+  projectAssistantDisplayText,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
@@ -361,6 +361,14 @@ function formatExpertRowMeta(
   return { ...(accent ? { accent } : {}), text: parts.join(' · ') }
 }
 
+function assistantDisplayPhase(state: ConversationViewProjection['messages'][number]['state']) {
+  return state === 'streaming'
+    ? ('streaming' as const)
+    : state === 'incomplete'
+      ? ('incomplete' as const)
+      : ('complete' as const)
+}
+
 export function EditorialMessageItem({
   archived,
   row,
@@ -465,10 +473,16 @@ export function EditorialMessageItem({
           },
           t,
         )
+        const footerContent =
+          turnFooterMessage.role === 'assistant'
+            ? projectAssistantDisplayText(turnFooterMessage.content, {
+                phase: assistantDisplayPhase(turnFooterMessage.state),
+              })
+            : turnFooterMessage.content
         return (
           <MessageHoverActions
             messageId={turnFooterMessage.id}
-            content={turnFooterMessage.content}
+            content={footerContent}
             longMessage={Boolean(footerMeta?.oversized)}
             createdAt={turnFooterMessage.createdAt}
             speaker={footerSpeaker}
@@ -1012,7 +1026,12 @@ export function EditorialMessageItem({
         })()
       : undefined
   const activityRunId = messageRun?.id ?? message.runId
-  const visibleContent = message.content
+  const visibleContent =
+    message.role === 'assistant'
+      ? projectAssistantDisplayText(message.content, {
+          phase: assistantDisplayPhase(message.state),
+        })
+      : message.content
   const messageMeta = history.window?.messageMeta[message.id]
   const sentComments = history.window?.sentCommentsByMessage[message.id]
   const commentsLoaded = Boolean(history.window?.loadedCommentMessageIds[message.id])
@@ -1150,10 +1169,9 @@ export function EditorialMessageItem({
       },
       t,
     )
-    const cleanedSpecialistContent = visibleContent ? stripSpecialistOutcomeTag(visibleContent) : ''
     const summary = extractExpertRowSummary(
       matchingDelegation?.goal,
-      cleanedSpecialistContent,
+      visibleContent,
       runActive,
       messageRun?.status,
       t,
@@ -1438,7 +1456,15 @@ export function EditorialMessageItem({
                   {t('conversation.message.background_unsaved')}
                 </p>
               ) : messageMeta?.oversized ? (
-                <LargeMessagePreview preview={messageMeta.oversized.preview} />
+                <LargeMessagePreview
+                  preview={
+                    message.role === 'assistant'
+                      ? projectAssistantDisplayText(messageMeta.oversized.preview, {
+                          phase: 'preview',
+                        })
+                      : messageMeta.oversized.preview
+                  }
+                />
               ) : !commentOnly && !terminalOnly ? (
                 <MessageMarkdown
                   content={visibleContent}

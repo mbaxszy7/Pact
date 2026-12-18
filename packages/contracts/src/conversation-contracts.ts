@@ -768,7 +768,8 @@ export const agentRunSchema = z.strictObject({
   roleCapability: roleCapabilitySchema.optional(),
   rolePersistence: rolePersistenceSchema.optional(),
   turnWriteAccess: turnWriteAccessSchema.optional(),
-  contextMode: contextModeSchema.optional(),
+  contextMode: contextModeSchema,
+  persistNativeThread: z.boolean().optional(),
   delegationId: z.string().uuid().optional(),
   resumeFromDelegationId: z.string().uuid().optional(),
   resumeFromRunId: z.string().uuid().optional(),
@@ -1880,8 +1881,7 @@ export const conversationSendInputSchema = z
         z.strictObject({ type: z.literal('all') }),
       ])
       .optional(),
-    /** Optional per-turn context delivery mode (clean_brief is only valid for read-only non-Lead roles). */
-    contextMode: contextModeSchema.optional(),
+    independentReview: z.literal(true).optional(),
     /** Optional completed read-only run ID to natively continue for direct `@<read_only_role>` follow-ups. */
     resumeFromRunId: z.string().uuid().optional(),
     /** Optional failed direct-resumed read-only run ID to resend faithfully in a fresh native thread. */
@@ -1894,7 +1894,7 @@ export const conversationSendInputSchema = z
       input.askOnly &&
       (input.freezeDrafts !== false ||
         input.route ||
-        input.contextMode ||
+        input.independentReview ||
         input.resumeFromRunId ||
         input.resendFreshFromRunId ||
         input.userInformation ||
@@ -1912,20 +1912,18 @@ export const conversationSendInputSchema = z
         path: ['askOnly'],
       })
     if (
-      input.resumeFromRunId &&
+      (input.independentReview || input.resumeFromRunId) &&
       (input.replyToDecision ||
         input.replaceTask ||
-        input.resendFreshFromRunId ||
-        input.contextMode !== undefined ||
-        input.route?.type === 'all')
-    ) {
+        input.route?.type === 'all' ||
+        (input.resumeFromRunId && input.independentReview))
+    )
       context.addIssue({
         code: 'custom',
         message:
-          'Resuming a review thread is only available for direct messages to one read-only role.',
-        path: ['resumeFromRunId'],
+          'Independent and resumed reviews are mutually exclusive direct read-only requests.',
+        path: [input.resumeFromRunId ? 'resumeFromRunId' : 'independentReview'],
       })
-    }
     if (
       input.resendFreshFromRunId &&
       (input.freezeDrafts !== false ||
@@ -1935,7 +1933,7 @@ export const conversationSendInputSchema = z
         input.imageIds?.length ||
         input.terminalAttachments?.length ||
         input.commentIds.length > 0 ||
-        input.contextMode !== undefined ||
+        input.independentReview !== undefined ||
         input.resumeFromRunId ||
         input.replyToDecision ||
         input.replaceTask ||
@@ -2028,7 +2026,7 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
     .min(2)
     .max(MAX_PARALLEL_READ_ONLY_FANOUT)
     .optional(),
-  contextMode: contextModeSchema.optional(),
+  independentReview: z.literal(true).optional(),
   resumeFromRunId: z.string().uuid().optional(),
   planReviewerRoleId: roleIdSchema.optional(),
   replyToDecision: conversationSendInputSchema.shape.replyToDecision,

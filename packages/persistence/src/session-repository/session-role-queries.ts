@@ -169,6 +169,7 @@ export function buildResetRoleNativeContextValues(
     rebuildMessageCount: null,
     rebuiltThroughSequence: null,
     forkThroughSequence: null,
+    occupiedFromGeneration: null,
     deliveredCutoffIdsJson: null,
     workspaceSyncJournalSeq: -1,
     updatedAt,

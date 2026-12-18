@@ -15,7 +15,7 @@ import { useEffect, useId, useState } from 'react'
 import {
   decodeDelegationResumeFailure,
   fanoutTerminationReason,
-  stripSpecialistOutcomeTag,
+  projectAssistantDisplayText,
   USER_SKIPPED_QUEUED_REASON,
   type AgentRun,
   type ConversationMessage,
@@ -326,8 +326,17 @@ function resolveEntryDetailLine(
   }
   const settledOutcome = classifySettledEntry(entry)
   if (settledOutcome === 'done' || settledOutcome === 'partial' || settledOutcome === 'blocked') {
-    const rawContent = entry.message?.content?.trim()
-    const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
+    const rawContent = entry.message?.content
+    const content = rawContent
+      ? projectAssistantDisplayText(rawContent, {
+          phase:
+            entry.message?.state === 'streaming'
+              ? 'streaming'
+              : entry.message?.state === 'incomplete'
+                ? 'incomplete'
+                : 'complete',
+        }).trim()
+      : ''
     if (content) {
       const firstLine = content
         .split(/\r?\n/u)

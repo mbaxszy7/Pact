@@ -1,7 +1,3 @@
-import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, open } from 'node:fs/promises'
-
 import type { CodexCollaborationSourceWireRead } from '@pact/contracts'
 
 import {
@@ -11,8 +7,11 @@ import {
   type AgentPromptImage,
   type AgentSourceNavigation,
 } from '@pact/agent-runtime'
+import { VISION_IMAGE_BYTES, type VisionResult } from '@pact/contracts/images'
 
 import { AgentExecutionError } from './agent-execution-error'
+import { NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
+import { verifyImageSource } from './verified-image-source'
 
 export interface PromptCutoffSupplement {
   cutoffIds: string[]
@@ -121,10 +120,45 @@ export interface AgyImageBlock {
 
 export type AgyPromptContentBlock = { type: 'text'; text: string } | AgyImageBlock
 
+// Keep the owner off serializable prompt DTOs. Only managed images can use the codec.
+const nativeVision = new WeakMap<AgentPromptImage, (signal: AbortSignal) => Promise<VisionResult>>()
+export function bindNativeVision(
+  image: AgentPromptImage,
+  prepare: (signal: AbortSignal) => Promise<VisionResult>,
+): void {
+  if (image.bytes > VISION_IMAGE_BYTES) nativeVision.set(image, prepare)
+}
+
+// Admission and encoding must select the same representations for the whole prompt.
+// Agy retains six bytes per Base64 character while the outbound UTF-16 frame is queued.
+function requiresVision(images: readonly AgentPromptImage[], agyTextLength?: number) {
+  if (
+    agyTextLength !== undefined &&
+    images.reduce(
+      (sum, image) => sum + Math.ceil(image.bytes / 3) * 4 * 8 + 2048,
+      256 * 1024 + agyTextLength * 4,
+    ) >= NATIVE_OWNER_WORKING_BYTES
+  )
+    return true
+  return images.reduce((sum, image) => sum + image.bytes, 0) > 12 * 1024 * 1024
+}
+
+export function agyPromptMemoryBytes(blocks: AgyPromptContentBlock[]) {
+  return blocks.reduce(
+    (sum, block) =>
+      sum + (block.type === 'text' ? block.text.length * 2 : block.data.length * 6 + 1024),
+    64 * 1024,
+  )
+}
+
 export function nativeImagePreparationBytes(images: readonly AgentPromptImage[]): number {
+  const bounded = requiresVision(images)
+  const sizes = images.map((image) =>
+    bounded && nativeVision.has(image) ? VISION_IMAGE_BYTES : image.bytes,
+  )
   return (
-    images.reduce((bytes, image) => bytes + Math.ceil(image.bytes / 3) * 4 * 6 + 1024, 0) +
-    Math.max(0, ...images.map((image) => image.bytes))
+    sizes.reduce((bytes, size) => bytes + Math.ceil(size / 3) * 4 * 6 + 1024, 0) +
+    Math.max(0, ...sizes)
   )
 }
 
@@ -132,55 +166,62 @@ export function nativeImagePreparationBytes(images: readonly AgentPromptImage[])
 export async function nativeImageBlock(
   image: AgentPromptImage,
   signal?: AbortSignal,
+  bounded = requiresVision([image]),
 ): Promise<NativeImageBlock> {
-  const observed = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-    : AbortSignal.timeout(10_000)
+  const deadline = AbortSignal.timeout(10_000)
+  const observed = signal ? AbortSignal.any([signal, deadline]) : deadline
+  const prepare = bounded && nativeVision.get(image)
+  if (prepare) {
+    let result: VisionResult
+    try {
+      observed.throwIfAborted()
+      result = await prepare(observed)
+      observed.throwIfAborted()
+    } catch (error) {
+      if (signal?.aborted && signal.reason?.name !== 'TimeoutError') throw signal.reason
+      if (
+        observed.aborted ||
+        (error instanceof Error && (error.message === 'busy' || error.message === 'timeout'))
+      )
+        throw new AgentExecutionError(
+          'transient_transport',
+          'Native image preparation is temporarily unavailable. Try again shortly.',
+          true,
+        )
+      throw error
+    }
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: 'image/webp',
+        data: Buffer.from(result.data.buffer, result.data.byteOffset, result.data.length).toString(
+          'base64',
+        ),
+      },
+    }
+  }
   observed.throwIfAborted()
-  const named = process.platform === 'win32' ? await lstat(image.path, { bigint: true }) : undefined
-  if (named && (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n))
-    throw new AgentExecutionError('protocol_error', 'The saved Pact image is unavailable.', false)
-  const handle = await open(image.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
-    const before = await handle.stat({ bigint: true })
-    if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(image.bytes))
-      throw new AgentExecutionError('protocol_error', 'The saved Pact image is unavailable.', false)
-    if (
-      named &&
-      (named.dev !== before.dev ||
-        named.ino !== before.ino ||
-        named.size !== before.size ||
-        named.mtimeNs !== before.mtimeNs ||
-        named.ctimeNs !== before.ctimeNs)
-    )
-      throw new AgentExecutionError('protocol_error', 'The saved Pact image changed.', false)
-    const bytes = await handle.readFile({ signal: observed })
-    const after = await handle.stat({ bigint: true })
-    const current = named ? await lstat(image.path, { bigint: true }) : undefined
-    if (
-      bytes.byteLength !== image.bytes ||
-      before.ino !== after.ino ||
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs ||
-      (current &&
-        (!current.isFile() ||
-          current.isSymbolicLink() ||
-          current.nlink !== 1n ||
-          current.dev !== after.dev ||
-          current.ino !== after.ino ||
-          current.size !== after.size ||
-          current.mtimeNs !== after.mtimeNs ||
-          current.ctimeNs !== after.ctimeNs)) ||
-      createHash('sha256').update(bytes).digest('hex') !== image.sha256
-    )
-      throw new AgentExecutionError('protocol_error', 'The saved Pact image changed.', false)
+    const { bytes } = await verifyImageSource(image.path, image, true, observed)
+    observed.throwIfAborted()
     return {
       type: 'image',
       source: { type: 'base64', media_type: image.mediaType, data: bytes.toString('base64') },
     }
-  } finally {
-    await handle.close()
+  } catch {
+    if (signal?.aborted) throw signal.reason
+    if (deadline.aborted)
+      throw new AgentExecutionError(
+        'transient_transport',
+        'Native image preparation timed out.',
+        true,
+      )
+    throw new AgentExecutionError(
+      'protocol_error',
+      'The saved Pact image changed or is unavailable.',
+      false,
+    )
   }
 }
 
@@ -249,6 +290,7 @@ export async function claudePromptContent(
   const groups = agentPromptImageGroups(envelope)
   if (!groups.length) return text
   const blocks: Array<{ type: 'text'; text: string } | NativeImageBlock> = [{ type: 'text', text }]
+  const bounded = requiresVision(groups.flatMap((group) => group.images))
   for (const group of groups) {
     blocks.push({
       type: 'text',
@@ -256,7 +298,7 @@ export async function claudePromptContent(
     })
     for (const image of group.images) {
       // oxlint-disable-next-line no-await-in-loop -- Preserve message/image order and one read buffer.
-      blocks.push(await nativeImageBlock(image, signal))
+      blocks.push(await nativeImageBlock(image, signal, bounded))
     }
   }
   return blocks
@@ -265,8 +307,9 @@ export async function claudePromptContent(
 export async function agyImageBlock(
   image: AgentPromptImage,
   signal?: AbortSignal,
+  bounded = requiresVision([image], 0),
 ): Promise<AgyImageBlock> {
-  const verified = await nativeImageBlock(image, signal)
+  const verified = await nativeImageBlock(image, signal, bounded)
   return {
     type: 'image',
     mimeType: verified.source.media_type,
@@ -339,63 +382,102 @@ export async function agyPromptInput(
   // Keep the user request as text rather than triggering Antigravity ACP slash-command expansion.
   const text = envelope.collaboration ? `Pact user request:\n${serialized}` : serialized
   const blocks: AgyPromptContentBlock[] = [{ type: 'text', text }]
-  for (const group of agentPromptImageGroups(envelope)) {
+  const groups = agentPromptImageGroups(envelope)
+  const bounded = requiresVision(
+    groups.flatMap((group) => group.images),
+    text.length,
+  )
+  for (const group of groups) {
     blocks.push({
       type: 'text',
       text: `Pact images from message ${group.messageId}, in reference order:`,
     })
     for (const image of group.images) {
       // oxlint-disable-next-line no-await-in-loop -- Preserve message/image order and one read buffer.
-      blocks.push(await agyImageBlock(image, signal))
+      blocks.push(await agyImageBlock(image, signal, bounded))
     }
   }
   return blocks
 }
 
-/** Only real user image blocks can account for the larger encoded-history allowance. */
-export function nativeHistoryImageBytes(value: unknown): number {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return 0
-  const record = value
-  const payload = Reflect.get(record, 'payload')
-  const message =
-    Reflect.get(record, 'type') === 'user'
-      ? Reflect.get(record, 'message')
-      : Reflect.get(record, 'type') === 'response_item' &&
-          payload &&
-          typeof payload === 'object' &&
-          Reflect.get(payload, 'type') === 'message' &&
-          Reflect.get(payload, 'role') === 'user'
-        ? payload
-        : undefined
-  if (!message || typeof message !== 'object') return 0
-  const content = Reflect.get(message, 'content')
-  if (!Array.isArray(content)) return 0
-  let bytes = 0
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue
-    const type = Reflect.get(block, 'type')
-    let data: unknown
-    if (type === 'input_image') {
-      const url = Reflect.get(block, 'image_url')
-      if (typeof url === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/u.test(url))
-        data = url.slice(url.indexOf(',') + 1)
-    } else if (type === 'image') {
-      const source = Reflect.get(block, 'source')
-      if (
-        source &&
-        typeof source === 'object' &&
-        Reflect.get(source, 'type') === 'base64' &&
-        ['image/png', 'image/jpeg', 'image/webp'].includes(Reflect.get(source, 'media_type'))
-      )
-        data = Reflect.get(source, 'data')
-      else if (
-        source === undefined &&
-        ['image/png', 'image/jpeg', 'image/webp'].includes(String(Reflect.get(block, 'mimeType')))
-      )
-        data = Reflect.get(block, 'data')
-    }
-    if (typeof data === 'string' && data.length > 0 && /^[A-Za-z0-9+/]*={0,2}$/u.test(data))
-      bytes += data.length
+function field(value: unknown, key: string): unknown {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? Reflect.get(value, key)
+    : undefined
+}
+
+const historyImageTypes = new Set<unknown>(['image/png', 'image/jpeg', 'image/webp'])
+
+function canonicalBase64(data: string): boolean {
+  if (data.length < 4 || data.length % 4 !== 0) return false
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  const end = data.length - padding
+  let sextet = 0
+  for (let i = 0; i < end; i++) {
+    const c = data.charCodeAt(i)
+    if (c >= 65 && c <= 90) sextet = c - 65
+    else if (c >= 97 && c <= 122) sextet = c - 71
+    else if (c >= 48 && c <= 57) sextet = c + 4
+    else if (c === 43 || c === 47) sextet = c === 43 ? 62 : 63
+    else return false
   }
+  return (sextet & (padding === 2 ? 15 : padding === 1 ? 3 : 0)) === 0
+}
+
+function historyImageBlockBytes(block: unknown): number {
+  const type = field(block, 'type')
+  let data: unknown
+  if (type === 'input_image') {
+    const url = field(block, 'image_url')
+    if (typeof url === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/u.test(url))
+      data = url.slice(url.indexOf(',') + 1)
+  } else if (type === 'image') {
+    const source = field(block, 'source')
+    if (field(source, 'type') === 'base64' && historyImageTypes.has(field(source, 'media_type')))
+      data = field(source, 'data')
+    else if (source === undefined && historyImageTypes.has(field(block, 'mimeType')))
+      data = field(block, 'data')
+  }
+  return typeof data === 'string' && canonicalBase64(data) ? data.length : 0
+}
+
+function imageListBytes(blocks: unknown): number {
+  if (!Array.isArray(blocks)) return 0
+  let bytes = 0
+  for (const block of blocks) bytes += historyImageBlockBytes(block)
   return bytes
+}
+
+/** Fixed provider paths in the bounded JSONL record. Never traverse arbitrary tool JSON or text. */
+export function nativeHistoryImageBytes(value: unknown): number {
+  const type = field(value, 'type')
+  if (type === 'user') {
+    const blocks = field(field(value, 'message'), 'content')
+    if (!Array.isArray(blocks)) return 0
+    let bytes = 0,
+      hasResult = false
+    for (const block of blocks) {
+      if (field(block, 'type') === 'tool_result') {
+        hasResult = true
+        bytes += imageListBytes(field(block, 'content'))
+      } else bytes += historyImageBlockBytes(block)
+    }
+    if (hasResult) {
+      const mirror = field(value, 'toolUseResult')
+      bytes += historyImageBlockBytes(mirror) || imageListBytes(field(mirror, 'content') ?? mirror)
+    }
+    return bytes
+  }
+  const payload = field(value, 'payload'),
+    kind = field(payload, 'type')
+  if (type === 'response_item') {
+    if (kind === 'message' && field(payload, 'role') === 'user')
+      return imageListBytes(field(payload, 'content'))
+    if (kind === 'function_call_output') return imageListBytes(field(payload, 'output'))
+  }
+  if (type === 'event_msg' && kind === 'mcp_tool_call_end') {
+    const result = field(payload, 'result')
+    return imageListBytes(field(field(result, 'Ok') ?? result, 'content'))
+  }
+  return 0
 }

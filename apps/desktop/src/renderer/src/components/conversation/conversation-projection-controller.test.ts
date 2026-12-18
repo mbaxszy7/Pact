@@ -39,6 +39,7 @@ function createRun(
   status: AgentRun['status'],
 ): AgentRun {
   return {
+    contextMode: 'incremental_handoff',
     id: runId,
     sessionId,
     userMessageId,

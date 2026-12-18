@@ -83,6 +83,15 @@ function prompt(images: AgentPromptImage[]): AgentPromptEnvelope {
   }
 }
 
+const historyImageBytes = (data: string) =>
+  nativeHistoryImageBytes({
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }],
+    },
+  })
+
 describe('Native image input', () => {
   it.each([false, true])(
     'sends Pact planning text without exposing a native slash command; images=%s',
@@ -131,31 +140,29 @@ describe('Native image input', () => {
     expect(content).toContain('Explicit native Skill request: use /plan.')
   })
 
-  it.skipIf(process.platform !== 'win32')(
-    'refuses a named Windows image replaced during its opened read',
-    async () => {
-      const image = await savedImage()
-      const handle = await open(image.path, 'r')
-      const prototype: FileHandle = Object.getPrototypeOf(handle)
-      // oxlint-disable-next-line typescript/unbound-method -- The intercept invokes the original with its actual FileHandle receiver.
-      const originalRead = prototype.readFile
-      await handle.close()
-      const intercepted = vi
-        .spyOn(prototype, 'readFile')
-        .mockImplementationOnce(async function (this: FileHandle, options) {
-          const bytes = await originalRead.call(this, options)
-          await rename(image.path, image.path + '.original')
-          await writeFile(image.path, Buffer.from('immutable original image'))
-          return bytes
-        })
-      try {
-        await expect(nativeImageBlock(image)).rejects.toThrow(/Pact image changed/u)
-        expect(await readFile(image.path)).toEqual(Buffer.from('immutable original image'))
-      } finally {
-        intercepted.mockRestore()
-      }
-    },
-  )
+  it('refuses a named image replaced during its opened read', async () => {
+    const image = await savedImage()
+    const handle = await open(image.path, 'r')
+    const prototype: FileHandle = Object.getPrototypeOf(handle)
+    // oxlint-disable-next-line typescript/unbound-method -- The intercept invokes the original with its actual FileHandle receiver.
+    const originalRead = prototype.read
+    await handle.close()
+    const intercepted = vi.spyOn(prototype, 'read').mockImplementationOnce(async function (
+      this: FileHandle,
+      ...args
+    ) {
+      const bytes = await Reflect.apply(originalRead, this, args)
+      await rename(image.path, image.path + '.original')
+      await writeFile(image.path, Buffer.from('immutable original image'))
+      return bytes
+    })
+    try {
+      await expect(nativeImageBlock(image)).rejects.toThrow(/Pact image changed/u)
+      expect(await readFile(image.path)).toEqual(Buffer.from('immutable original image'))
+    } finally {
+      intercepted.mockRestore()
+    }
+  })
 
   it('delivers original bytes above the old frame ceiling without altering the saved file', async () => {
     const bytes = Buffer.alloc(1024 * 1024 + 1, 0xab)
@@ -424,6 +431,11 @@ describe('Native history image accounting', () => {
     },
   )
 
+  it('only exempts canonical Base64 with correct pad bits', () => {
+    for (const data of ['A', 'AAAAA', 'YQ', 'YR==', 'YWJ=', 'AA=A', '====', 'AAAA==='])
+      expect(historyImageBytes(data)).toBe(0)
+    for (const data of ['YQ==', 'YWI=', 'YWJj']) expect(historyImageBytes(data)).toBe(4)
+  })
   it('counts Antigravity ACP user image blocks with top-level mimeType and base64 data', () => {
     expect(
       nativeHistoryImageBytes({

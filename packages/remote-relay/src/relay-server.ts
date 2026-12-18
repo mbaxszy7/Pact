@@ -725,8 +725,11 @@ export async function createRemoteRelayServer(
       const timestampMs = typeof msg.timestampMs === 'number' ? msg.timestampMs : 0
       const signature = typeof msg.signature === 'string' ? msg.signature : ''
 
+      if (msg.version !== PROTOCOL_VERSION) {
+        conn.socket.close(4002, 'Incompatible Pact protocol version')
+        return
+      }
       if (
-        msg.version !== PROTOCOL_VERSION ||
         !verifyRelayHostAuth({
           hostId,
           ed25519PublicKey,
@@ -1158,6 +1161,10 @@ export async function createRemoteRelayServer(
       const target = room?.clients.get(peerId)
       if (room && target) {
         room.clients.delete(peerId)
+        if (reason === 'incompatible_version') {
+          target.socket.close(4002, 'Incompatible Pact protocol version')
+          return
+        }
         const closeCode = reason === 'timeout' || reason === 'protocol' ? 4008 : 4003
         const closeText =
           reason === 'timeout'

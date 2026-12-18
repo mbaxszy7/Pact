@@ -1036,6 +1036,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
     })
     conversationState.mainSnapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: runningLeadRunId,
         sessionId: fixtureRunning.mainSessionId,
         userMessageId: crypto.randomUUID(),

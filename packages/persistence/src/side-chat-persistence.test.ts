@@ -396,6 +396,7 @@ describe('side-chat persistence', () => {
         db.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId: sideChatId,
             userMessageId: userMsgId,
@@ -921,6 +922,7 @@ describe('side-chat persistence', () => {
         db.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: randomUUID(),
             sessionId: sid,
             userMessageId: userMsgId,
@@ -1185,6 +1187,7 @@ describe('side-chat persistence', () => {
       db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: randomUUID(),
           sessionId: withRunId,
           userMessageId: randomUUID(),
@@ -1333,6 +1336,7 @@ describe('side-chat persistence', () => {
       db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: parentRunForChangeSet,
           sessionId: parentId,
           userMessageId: anchorMsgId,

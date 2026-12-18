@@ -49,8 +49,14 @@ import {
   collaborationPlanRetentionReceiptText,
   collaborationSourceToolDescription,
 } from '../collaboration-prompt'
-import { readFrozenSourceTool } from '../frozen-source-reader'
+import {
+  readFrozenSourceTool,
+  reportSourceFailure,
+  sourceFailureFacts,
+  sourceToolFailure,
+} from '../frozen-source-reader'
 import { BoundedSourceReadQueue } from '../source-read-queue'
+import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import { claudeTurnInstructions } from './permissions-and-settings'
 
 interface ClaudeOpenPlanPublishState {
@@ -551,9 +557,6 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                       ...(parsedWake.data.suggestedPaths !== undefined
                         ? { suggestedPaths: parsedWake.data.suggestedPaths }
                         : {}),
-                      ...(parsedWake.data.contextMode !== undefined
-                        ? { contextMode: parsedWake.data.contextMode }
-                        : {}),
                       ...(parsedWake.data.resumeDelegationId !== undefined
                         ? { resumeDelegationId: parsedWake.data.resumeDelegationId }
                         : {}),
@@ -630,9 +633,6 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     : {}),
                   ...(parsed.data.suggestedPaths !== undefined
                     ? { suggestedPaths: parsed.data.suggestedPaths }
-                    : {}),
-                  ...(parsed.data.contextMode !== undefined
-                    ? { contextMode: parsed.data.contextMode }
                     : {}),
                   ...(parsed.data.resumeDelegationId !== undefined
                     ? { resumeDelegationId: parsed.data.resumeDelegationId }
@@ -1304,14 +1304,22 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
 
   if (hasSourceReader) {
     const sourceReadQueue = new BoundedSourceReadQueue()
+    const drains = new SourceResponseDrains()
     const disposeSignal = queueDisposeSignal ?? sessionControlSignal
     if (disposeSignal) {
       if (disposeSignal.aborted) {
         sourceReadQueue.dispose()
       } else {
-        disposeSignal.addEventListener('abort', () => sourceReadQueue.dispose(), {
-          once: true,
-        })
+        disposeSignal.addEventListener(
+          'abort',
+          () => {
+            sourceReadQueue.dispose()
+            drains.close()
+          },
+          {
+            once: true,
+          },
+        )
       }
     }
     peerServer.instance.registerTool(
@@ -1328,18 +1336,50 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         _meta: { 'anthropic/alwaysLoad': true },
       },
       async (raw: unknown, extra?: { signal?: AbortSignal }) => {
-        const activeGrant = getSourceGrant ? getSourceGrant() : sourceGrant
-        const activeReader = getSourceReader ? getSourceReader() : sourceReader
-        if (isRetired() || activeGrant?.active !== true || !activeReader)
-          throw new Error('This source reader belongs to a retired root Turn.')
-        return await sourceReadQueue.run(() => {
-          const currentGrant = getSourceGrant ? getSourceGrant() : sourceGrant
-          const currentReader = getSourceReader ? getSourceReader() : sourceReader
-          if (isRetired() || currentGrant?.active !== true || !currentReader)
+        const validatedRunId = currentInput().runId
+        const facts = sourceFailureFacts(raw)
+        const started = Date.now()
+        facts.stage = 'entry_owner'
+        try {
+          const activeGrant = getSourceGrant ? getSourceGrant() : sourceGrant
+          const activeReader = getSourceReader ? getSourceReader() : sourceReader
+          if (isRetired() || activeGrant?.active !== true || !activeReader)
             throw new Error('This source reader belongs to a retired root Turn.')
-          const page = readFrozenSourceTool(currentGrant, raw, currentReader, undefined)
-          return { content: [{ type: 'text' as const, text: JSON.stringify(page) }] }
-        }, mergeSessionControlSignal(extra))
+          facts.stage = 'queue'
+          const runSignal = mergeSessionControlSignal(extra)
+          const deadline = AbortSignal.timeout(10_000)
+          const signal = runSignal ? AbortSignal.any([runSignal, deadline]) : deadline
+          const current = () => {
+            const grant = getSourceGrant ? getSourceGrant() : sourceGrant
+            return (
+              !isRetired() &&
+              grant?.active === true &&
+              grant.grant === activeGrant.grant &&
+              grant.runId === activeGrant.runId &&
+              (getSourceReader ? getSourceReader() : sourceReader) === activeReader
+            )
+          }
+          const read = await sourceReadQueue.run(() => {
+            facts.queueWaitMs = Math.max(0, Date.now() - started)
+            facts.stage = 'reader_current'
+            if (!current()) throw Error('This source reader belongs to a retired root Turn.')
+            facts.stage = 'page_read'
+            facts.readerEntered = true
+            return readFrozenSourceTool(activeGrant, raw, activeReader)
+          }, signal)
+          return await resolveSourceToolResult(read, {
+            drains,
+            drainSignal: runSignal,
+            agentId: 'claude',
+            signal,
+            started,
+            facts,
+            current,
+          })
+        } catch (error) {
+          reportSourceFailure(facts, validatedRunId, 'claude', started, error)
+          throw Error(sourceToolFailure(error), { cause: error })
+        }
       },
     )
   }

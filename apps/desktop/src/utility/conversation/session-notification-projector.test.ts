@@ -62,6 +62,7 @@ function makeRun(
   return {
     id: overrides.id ?? randomUUID(),
     sessionId,
+    contextMode: 'incremental_handoff' as const,
     userMessageId: overrides.userMessageId ?? randomUUID(),
     agentId: overrides.agentId ?? 'codex',
     status: overrides.status ?? 'running',

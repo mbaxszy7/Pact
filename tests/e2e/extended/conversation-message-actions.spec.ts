@@ -132,6 +132,7 @@ test('keeps message actions with their bubble and collapses a long Work log from
           sessionId,
           userMessageId,
           agentId: 'codex',
+          contextMode: 'incremental_handoff',
           status: 'completed',
           attemptCount: 1,
           settingsRevision: 1,

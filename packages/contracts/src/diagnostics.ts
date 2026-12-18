@@ -211,6 +211,14 @@ export type DiagnosticFailureSource = z.infer<typeof diagnosticFailureSourceSche
 
 const boundedCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 export const sourceReadStageSchema = z.enum([
+  'file_verify',
+  'decode',
+  'encode',
+  'vision_prepare',
+  'revalidate',
+  'queue',
+  'revision',
+  'response',
   'entry_owner',
   'request_parse',
   'native_root',
@@ -226,34 +234,93 @@ export const sourceReadStageSchema = z.enum([
   'unknown',
 ])
 const sourceCheckSchema = z.enum(['passed', 'rejected', 'not_checked'])
-export const sourceReadDiagnosticSchema = z.strictObject({
-  version: z.literal('source-read-failure-v1'),
-  form: z.enum(['nativeRoot', 'sourceReference', 'legacy', 'unknown']),
-  source: z.enum([
-    'document',
-    'batch',
-    'root_batch',
-    'root_document',
-    'inputs',
-    'handoff_sources',
-    'cutoff',
-    'unknown',
-  ]),
-  offset: boundedCount.nullable(),
-  nativeCallSha256: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/u)
-    .nullable(),
-  requestSha256: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/u)
-    .nullable(),
-  entryOwner: sourceCheckSchema,
-  rootBinding: sourceCheckSchema,
-  currentBeforeRead: sourceCheckSchema,
-  readerEntered: z.boolean().nullable(),
-  stage: sourceReadStageSchema,
-})
+export const sourceReadDiagnosticSchema = z
+  .strictObject({
+    version: z.enum(['source-read-failure-v1', 'source-read-vision-v1']),
+    form: z.enum(['nativeRoot', 'sourceReference', 'legacy', 'unknown']),
+    source: z.enum([
+      'document',
+      'batch',
+      'root_batch',
+      'root_document',
+      'inputs',
+      'handoff_sources',
+      'search',
+      'session_history',
+      'cutoff',
+      'unknown',
+    ]),
+    offset: boundedCount.nullable(),
+    nativeCallSha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/u)
+      .nullable(),
+    requestSha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/u)
+      .nullable(),
+    entryOwner: sourceCheckSchema,
+    rootBinding: sourceCheckSchema,
+    currentBeforeRead: sourceCheckSchema,
+    readerEntered: z.boolean().nullable(),
+    stage: sourceReadStageSchema,
+    part: z
+      .enum([
+        'body',
+        'comment',
+        'comments',
+        'terminal',
+        'image',
+        'images',
+        'message',
+        'catalog',
+        'user_information',
+        'clarification_answer',
+      ])
+      .optional(),
+    reason: z
+      .enum([
+        'unauthorized',
+        'expired_grant',
+        'queue_full',
+        'cancelled',
+        'timeout',
+        'invalid_selection',
+        'source_missing',
+        'revision_changed',
+        'source_corrupt',
+        'file_changed',
+        'too_large',
+        'decode_failed',
+        'encode_failed',
+        'cap_exceeded',
+        'busy',
+        'invalid_offset',
+        'page_budget',
+        'unknown',
+      ])
+      .optional(),
+    durationMs: boundedCount.optional(),
+    queueWaitMs: boundedCount.optional(),
+    imageRawBytes: boundedCount.optional(),
+    imageDeliveredBytes: z
+      .number()
+      .int()
+      .min(0)
+      .max(512 * 1024)
+      .optional(),
+    originalWidth: boundedCount.optional(),
+    originalHeight: boundedCount.optional(),
+    deliveredWidth: boundedCount.optional(),
+    deliveredHeight: boundedCount.optional(),
+    downscaled: z.boolean().optional(),
+    cache: z.enum(['hit', 'miss', 'shared']).optional(),
+    delivery: z.enum(['overview', 'detail', 'preparing']).optional(),
+  })
+  .refine(
+    (facts) => facts.source !== 'search' || facts.requestSha256 === null,
+    'Search requests cannot carry a diagnostic query digest.',
+  )
 export type SourceReadDiagnostic = z.infer<typeof sourceReadDiagnosticSchema>
 export type SourceReadStage = z.infer<typeof sourceReadStageSchema>
 
@@ -271,6 +338,115 @@ export function sourceReadCallIdentity(
     return undefined
   return `pact-source-read-call-v1\0${JSON.stringify([threadId, turnId, callId])}`
 }
+
+export const resumeFailureSchema = z.enum([
+  'source_not_completed',
+  'source_abandoned',
+  'source_cli_changed',
+  'source_role_changed',
+  'native_effects_unsettled',
+  'thread_busy',
+  'adapter_cleanup_pending',
+  'native_thread_missing',
+  'native_resume_rejected',
+  'workspace_basis_missing',
+])
+export type ResumeFailure = z.infer<typeof resumeFailureSchema>
+const sequence = z.number().int().min(-1).max(Number.MAX_SAFE_INTEGER)
+export const contextDeliveryDiagnosticSchema = z.strictObject({
+  invocation: z.enum(['lead', 'direct', 'delegated', 'lead_clarification']),
+  contextMode: z.enum(['clean_brief', 'incremental_handoff', 'brief_on_demand']).optional(),
+  threadMode: z.enum(['role_session', 'fresh_thread', 'resume_delegation']).optional(),
+  rolePersistence: z.enum(['persistent', 'ephemeral_cold']).optional(),
+  historyAccess: z.enum(['none', 'search', 'session_history', 'workflow']).optional(),
+  workflowStage: z
+    .enum([
+      'plan',
+      'plan_review',
+      'implement',
+      'code_review',
+      'repair',
+      'collaborate',
+      'respond',
+      'reply',
+    ])
+    .optional(),
+  afterSequence: sequence.optional(),
+  throughSequence: sequence.optional(),
+  inlineCount: boundedCount.optional(),
+  spineCount: boundedCount.optional(),
+  peerRunCount: boundedCount.optional(),
+  peerFileCount: boundedCount.optional(),
+  workspaceEventCount: boundedCount.optional(),
+  rootImageCount: boundedCount.optional(),
+  foldedImageOmittedCount: boundedCount.optional(),
+  skippedHistoryBytesEstimate: boundedCount.optional(),
+  workspaceBasis: z.enum(['initial', 'role_session', 'resume_run', 'missing', 'none']).optional(),
+  workspaceAfterJournalSeq: sequence.optional(),
+  workspaceThroughJournalSeq: sequence.optional(),
+  workspaceCoverage: z.enum(['complete', 'partial', 'missing', 'none']).optional(),
+  failure: resumeFailureSchema.optional(),
+})
+export type ContextDeliveryDiagnostic = z.infer<typeof contextDeliveryDiagnosticSchema>
+
+export const fanoutDispatchFailureSchema = z.strictObject({
+  kind: z.literal('direct'),
+  targetOrdinal: boundedCount.min(1),
+  stage: z.enum([
+    'history',
+    'budget',
+    'capacity',
+    'create_run',
+    'publish',
+    'sandbox',
+    'execute',
+    'adapter',
+    'preflight',
+  ]),
+  runCreated: z.boolean(),
+  reason: z.enum([
+    'handoff_too_large',
+    'source_unavailable',
+    'run_conflict',
+    'role_changed',
+    'slot_failed',
+    'sandbox_blocked',
+    'budget_failed',
+    'publish_failed',
+    'adapter_failed',
+    'dispatch_failed',
+  ]),
+})
+export type FanoutDispatchFailure = z.infer<typeof fanoutDispatchFailureSchema>
+export const fanoutPreparationSchema = z.union([
+  z.strictObject({
+    kind: z.literal('direct'),
+    targets: boundedCount.min(2),
+    historySelections: boundedCount.max(1),
+    snapshotBytes: boundedCount,
+    sharedTargets: boundedCount,
+    throughSequence: sequence,
+    imageCount: boundedCount,
+  }),
+  fanoutDispatchFailureSchema,
+])
+
+export const delegationOutcomeSchema = z
+  .strictObject({
+    kind: z.literal('blocked'),
+    conflictCount: z.number().int().min(1).max(2),
+    writeUsed: boundedCount,
+    changedFileCount: boundedCount.nullable(),
+    workspaceEvidence: z.enum(['recorded', 'unavailable', 'none']),
+  })
+  .refine((value) =>
+    value.workspaceEvidence === 'unavailable'
+      ? value.changedFileCount === null
+      : value.workspaceEvidence === 'none'
+        ? value.changedFileCount === 0
+        : value.changedFileCount !== null && value.changedFileCount > 0,
+  )
+export type DelegationOutcome = z.infer<typeof delegationOutcomeSchema>
 
 export const diagnosticEventSchema = z.strictObject({
   inputAdviceResult: z
@@ -295,10 +471,41 @@ export const diagnosticEventSchema = z.strictObject({
   informationAdviceRefusal: z
     .enum(['missing_field', 'unavailable_field', 'field_mismatch', 'host_validation'])
     .optional(),
+  contextDelivery: contextDeliveryDiagnosticSchema.optional(),
   sourceRead: sourceReadDiagnosticSchema.optional(),
+  sourceReadSummary: z
+    .strictObject({
+      reads: boundedCount,
+      failures: boundedCount,
+      pageBytes: boundedCount,
+      maxDurationMs: boundedCount,
+    })
+    .optional(),
+  protocolAnomaly: z
+    .strictObject({
+      audience: z.enum(['direct', 'delegated', 'lead']),
+      tag: z.enum(['outcome', 'needs_lead', 'needs_user', 'lead_clarification']),
+      form: z.enum([
+        'unexpected_audience',
+        'invalid_status',
+        'extra_attribute',
+        'paired_tag',
+        'markdown_wrapped',
+        'incomplete_tail',
+        'duplicate_tag',
+        'invalid_payload',
+      ]),
+      strictAccepted: z.boolean(),
+      displayHidden: z.boolean(),
+      resumed: z.boolean(),
+    })
+    .optional(),
   planStage: z.enum(['capture', 'submission']).optional(),
+  fanoutPreparation: fanoutPreparationSchema.optional(),
   delegationStage: z
     .enum([
+      'fanout_prepare',
+      'fanout_dispatch',
       'admit',
       'evaluate',
       'dispatch',
@@ -327,8 +534,11 @@ export const diagnosticEventSchema = z.strictObject({
       'timeout_absorbed',
     ])
     .optional(),
+  delegationOutcome: delegationOutcomeSchema.optional(),
   delegationReason: z
     .enum([
+      'brief_conflict',
+      'duplicate_brief_conflict',
       'prep_timeout',
       'role_cli_unavailable',
       'codex_unverified_version',
@@ -578,6 +788,8 @@ export const diagnosticEventSchema = z.strictObject({
     'send',
     'stop',
     'native_check',
+    'source_read',
+    'context_delivery',
     'claude_plan',
     'agy_plan',
     'native_rebuild',

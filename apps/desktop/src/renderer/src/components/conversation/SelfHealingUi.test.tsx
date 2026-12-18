@@ -593,4 +593,109 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
     )
     expect(screen.getByText(/· Windows process ownership could not be confirmed\./u)).toBeTruthy()
   })
+
+  it('projects trailing protocol tags out of EditorialMessageItem body and Copy while keeping prose and raw content intact', async () => {
+    const sessionId = crypto.randomUUID()
+    const rawContent =
+      'Discussing `<pact_outcome>` in prose stays visible.\n\n<pact_outcome status="completed">completed</pact_outcome>'
+    const message: ConversationMessage = {
+      id: 'msg-proto-1',
+      sessionId,
+      runId: 'run-proto-1',
+      role: 'assistant',
+      agentId: 'codex',
+      content: rawContent,
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+    }
+    const row: ConversationTranscriptRow = {
+      key: message.id,
+      message,
+      run: undefined,
+    }
+    const onCopyMessage = vi.fn<(messageId: string, content: string) => Promise<void>>(
+      async () => undefined,
+    )
+    const historyFixture: ConversationHistoryControls = {
+      protectReading: vi.fn<ConversationHistoryControls['protectReading']>(),
+      readingPositionLost: false,
+      retryRead: vi.fn<ConversationHistoryControls['retryRead']>(),
+      loadingPage: false,
+      gapRecoveryPending: false,
+      draftLimitExceeded: false,
+      draftsLoading: false,
+      draftError: false,
+      retryDrafts: vi.fn<ConversationHistoryControls['retryDrafts']>(),
+      retryComments: vi.fn<ConversationHistoryControls['retryComments']>(),
+      oversizedActivities: {},
+      loadOlder: vi.fn<ConversationHistoryControls['loadOlder']>(async () => undefined),
+      loadLatest: vi.fn<ConversationHistoryControls['loadLatest']>(async () => undefined),
+      recoverFromGap: vi.fn<ConversationHistoryControls['recoverFromGap']>(async () => undefined),
+      historyResyncToken: 0,
+      ensureMessage: vi.fn<ConversationHistoryControls['ensureMessage']>(async () => undefined),
+      loadActivities: vi.fn<ConversationHistoryControls['loadActivities']>(async () => undefined),
+      loadRunArtifacts: vi.fn<ConversationHistoryControls['loadRunArtifacts']>(
+        async () => undefined,
+      ),
+      closeRunArtifacts: vi.fn<ConversationHistoryControls['closeRunArtifacts']>(),
+      loadMoreActivityBody: vi.fn<ConversationHistoryControls['loadMoreActivityBody']>(),
+    }
+
+    stubLocale('en')
+    const { container } = render(
+      <LocaleProvider>
+        <EditorialMessageItem
+          row={row}
+          rows={[row]}
+          session={makeSessionFixture(sessionId)}
+          history={historyFixture}
+          isSideChat={false}
+          runsById={new Map()}
+          activitiesBySegment={new Map()}
+          activityOwnerMessageByRun={new Map()}
+          recoveryLocked={false}
+          inputTakeover={false}
+          disabled={false}
+          responseInProgress={false}
+          feedbackDraft={false}
+          loading={false}
+          sending={false}
+          stopping={false}
+          canFork={false}
+          onRegisterMessageElement={vi.fn<(id: string, el: HTMLElement | null) => void>()}
+          onBeginDetailRead={vi.fn<() => void>()}
+          onCopyMessage={onCopyMessage}
+          onRequestFork={vi.fn<(id: string) => void>()}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onCreateMessageComment={vi.fn<() => void>()}
+          onCreatePlanComment={vi.fn<() => void>()}
+          onOpenComment={vi.fn<() => void>()}
+          onOpenGallery={vi.fn<() => void>()}
+          onOpenRecordedPlan={vi.fn<() => void>()}
+          onReportReady={vi.fn<() => undefined>(() => undefined)}
+          onViewSavedResponse={vi.fn<() => void>()}
+          renderWorkspaceChanges={vi.fn<() => React.JSX.Element>(() => (
+            <div />
+          ))}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).toContain('Discussing <pact_outcome> in prose stays visible.')
+    expect(container.textContent).not.toContain('status="completed"')
+    expect(container.textContent).not.toContain('</pact_outcome>')
+    expect(message.content).toBe(rawContent)
+
+    const copyButton = await waitFor(() =>
+      screen.getByRole('button', { name: 'Copy Lead message' }),
+    )
+    fireEvent.click(copyButton)
+    expect(onCopyMessage).toHaveBeenCalledWith(
+      'msg-proto-1',
+      'Discussing `<pact_outcome>` in prose stays visible.',
+    )
+  })
 })

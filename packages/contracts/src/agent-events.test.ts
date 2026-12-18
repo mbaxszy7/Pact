@@ -215,6 +215,7 @@ describe('Lead run progress checklist contracts', () => {
         {
           id: '00000000-0000-4000-8000-000000000003',
           sessionId: '00000000-0000-4000-8000-000000000001',
+          contextMode: 'incremental_handoff' as const,
           userMessageId: '00000000-0000-4000-8000-000000000004',
           agentId: 'codex',
           status: 'running',

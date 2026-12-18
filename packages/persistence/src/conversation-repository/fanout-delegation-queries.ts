@@ -6,7 +6,7 @@ import {
   LEAD_ROLE_ID,
   MAX_PARALLEL_READ_ONLY_FANOUT,
   type AgentRun,
-  type ContextMode,
+  resolveRoleExecutionPolicy,
   type ConversationPatch,
   type DelegationClarification,
   type DelegationClarificationOption,
@@ -29,7 +29,6 @@ import {
   sessionRoles,
   sessions,
   sessionSettingsRevisions,
-  workflowTurns,
 } from '../schema/index.js'
 import { resolveDelegationRoleTx } from '../session-repository/session-role-queries.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
@@ -210,11 +209,6 @@ export function recordDelegationClarification(
         .get()!
       return { kind: 'recorded' as const, row: cancelled }
     }
-    const clarification: DelegationClarification = delegationClarificationSchema.parse({
-      status: input.status,
-      question: input.question.trim().slice(0, 400),
-      ...(input.options?.length ? { options: input.options.slice(0, 4) } : {}),
-    })
     let mergedModifiedPathsJson: string | undefined
     if (input.repoModifiedPaths?.length || input.repoModifiedPathHashes?.length) {
       mergedModifiedPathsJson = mergeStoredRepoModifiedEvidence(
@@ -224,44 +218,8 @@ export function recordDelegationClarification(
         input.repoModifiedPathHashes,
       )?.json
     }
-    const nextRow = transaction
-      .update(roleDelegations)
-      .set({
-        ...(input.status === 'pending_user' ? { status: 'awaiting_approval' as const } : {}),
-        clarificationJson: JSON.stringify(clarification),
-        ...(mergedModifiedPathsJson !== undefined
-          ? { repoModifiedPathsJson: mergedModifiedPathsJson }
-          : {}),
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(roleDelegations.id, row.id),
-          ...(input.expectedSpecialistRunId
-            ? [
-                eq(roleDelegations.status, 'running'),
-                eq(roleDelegations.specialistRunId, input.expectedSpecialistRunId),
-              ]
-            : []),
-        ),
-      )
-      .returning()
-      .get()
+    const nextRow = parkQuestionTx(transaction, row, input, now, mergedModifiedPathsJson)
     if (!nextRow) return undefined
-    appendAgentEvent(transaction, {
-      sessionId: row.sessionId,
-      runId: row.specialistRunId ?? row.parentRunId,
-      eventType:
-        input.status === 'pending_user'
-          ? 'delegation.clarification_needs_user'
-          : 'delegation.clarification_needs_lead',
-      payload: JSON.stringify({
-        delegationId: row.id,
-        targetRoleSlug: row.targetRoleSlug,
-        question: clarification.question,
-      }),
-      createdAt: now,
-    })
     return { kind: 'recorded' as const, row: nextRow }
   })
   if (!updated) return undefined
@@ -275,6 +233,100 @@ export function recordDelegationClarification(
     delegation: toDelegationRecord(updated.row),
     patch: host.metadataPatch(updated.row.sessionId),
   }
+}
+
+function parkQuestionTx(
+  transaction: ConversationRepositoryHost['database'],
+  row: typeof roleDelegations.$inferSelect,
+  input: Parameters<typeof recordDelegationClarification>[1],
+  now: string,
+  mergedModifiedPathsJson?: string,
+) {
+  const clarification: DelegationClarification = delegationClarificationSchema.parse({
+    status: input.status,
+    question: input.question.trim().slice(0, 400),
+    ...(input.options?.length ? { options: input.options.slice(0, 4) } : {}),
+  })
+  const nextRow = transaction
+    .update(roleDelegations)
+    .set({
+      status: input.status === 'pending_user' ? 'awaiting_approval' : 'running',
+      ...(row.status === 'completed'
+        ? {
+            resumeClaimedAt: null,
+            resumeFailedAt: null,
+            resumeFailureReason: null,
+            declineReason: null,
+            outcomeKind: null,
+            outcomeCode: null,
+            resultSummary: null,
+          }
+        : {}),
+      clarificationJson: JSON.stringify(clarification),
+      ...(mergedModifiedPathsJson !== undefined
+        ? { repoModifiedPathsJson: mergedModifiedPathsJson }
+        : {}),
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(roleDelegations.id, row.id),
+        isNull(roleDelegations.resumeLeadRunId),
+        ...(input.expectedSpecialistRunId
+          ? [
+              eq(roleDelegations.status, row.status),
+              eq(roleDelegations.specialistRunId, input.expectedSpecialistRunId),
+            ]
+          : []),
+      ),
+    )
+    .returning()
+    .get()
+  if (!nextRow) return undefined
+  appendAgentEvent(transaction, {
+    sessionId: row.sessionId,
+    runId: row.specialistRunId ?? row.parentRunId,
+    eventType:
+      input.status === 'pending_user'
+        ? 'delegation.clarification_needs_user'
+        : 'delegation.clarification_needs_lead',
+    payload: JSON.stringify({
+      delegationId: row.id,
+      targetRoleSlug: row.targetRoleSlug,
+      question: clarification.question,
+    }),
+    createdAt: now,
+  })
+
+  return nextRow
+}
+
+export function restoreTailClarificationTx(
+  host: ConversationRepositoryHost,
+  tx: ConversationRepositoryHost['database'],
+  row: typeof roleDelegations.$inferSelect,
+  question: import('@pact/contracts').SpecialistNeedsLeadPayload,
+) {
+  if (
+    !row.specialistRunId ||
+    row.declineReason !== 'specialist_tail_unavailable' ||
+    cancelSupersededClarificationTx(host, tx, row)
+  )
+    throw new RunOperationConflictError('The original specialist role is unavailable.')
+  const parked = parkQuestionTx(
+    tx,
+    row,
+    {
+      delegationId: row.id,
+      expectedSpecialistRunId: row.specialistRunId,
+      status: question.needsUserDecision ? 'pending_user' : 'pending_lead',
+      question: question.question,
+      options: question.options,
+    },
+    new Date().toISOString(),
+  )
+  if (!parked) throw new RunOperationConflictError('The specialist question is no longer current.')
+  return parked
 }
 
 // A question can outlive its parent while a user or the silent Lead is deciding.
@@ -661,14 +713,6 @@ export function beginFanoutClarificationLeadRun(
       return undefined
     }
 
-    const isWorkflowParent = Boolean(
-      transaction
-        .select({ runId: workflowTurns.runId })
-        .from(workflowTurns)
-        .where(eq(workflowTurns.runId, delegation.parentRunId))
-        .limit(1)
-        .get(),
-    )
     const now = new Date().toISOString()
     const runId = input.runId ?? randomUUID()
     transaction
@@ -707,7 +751,7 @@ export function beginFanoutClarificationLeadRun(
       .set({ status: 'discussing', updatedAt: now })
       .where(and(eq(sessions.id, delegation.sessionId), ne(sessions.status, 'archived')))
       .run()
-    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], isWorkflowParent)
+    host.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     const startedRun = host.findRun(runId)
     if (!startedRun) return undefined
     const patch = host.runPatch(startedRun.id)
@@ -734,7 +778,8 @@ export function beginDirectFanoutSiblingRun(
     readonly effort: string | null
     readonly speed: 'native' | 'standard' | 'fast'
     readonly settingsRevision: number
-    readonly contextMode?: ContextMode | undefined
+    readonly expectedRoleRevision: number
+    readonly independentReview?: true | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
   },
 ): { readonly run: AgentRun; readonly patch: ConversationPatch } {
@@ -780,9 +825,16 @@ export function beginDirectFanoutSiblingRun(
         ),
       )
       .get()
-    if (!activeRole || activeRole.capability !== 'read_only') {
+    if (
+      !activeRole ||
+      activeRole.capability !== 'read_only' ||
+      activeRole.agentId !== input.agentId ||
+      activeRole.slug !== input.roleSlug ||
+      activeRole.definitionRevision !== input.expectedRoleRevision
+    ) {
       throw new RunOperationConflictError(
-        `Parallel @${input.roleSlug} requires an active read-only role.`,
+        `Parallel @${input.roleSlug} requires the same active read-only role.`,
+        { cause: 'role_changed' },
       )
     }
 
@@ -801,6 +853,14 @@ export function beginDirectFanoutSiblingRun(
         ),
       )
       .get()
+    const policy = resolveRoleExecutionPolicy({
+      roleId: input.roleId,
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      invocation: { kind: 'direct', independentReview: input.independentReview },
+      isSideChat: sessionRow?.parentSessionId !== null,
+    })
+    if (!policy.ok) throw new RunOperationConflictError(policy.message)
     const siblingPermissionMode =
       sessionRow?.parentSessionId !== null ? 'ask' : (revRow?.leadPermissionMode ?? 'ask')
 
@@ -819,9 +879,9 @@ export function beginDirectFanoutSiblingRun(
         roleCapability: 'read_only',
         rolePersistence: 'ephemeral_cold',
         turnWriteAccess: 'read_only',
-        contextMode: input.contextMode ?? null,
+        contextMode: policy.contextMode,
         delegationId: null,
-        nativeThreadPersisted: sessionRow?.parentSessionId === null,
+        nativeThreadPersisted: policy.persistNativeThread,
         fanoutBatchId: input.fanoutBatchId,
         status: 'starting',
         bindingGeneration: 1,
@@ -843,7 +903,7 @@ export function beginDirectFanoutSiblingRun(
       .set({ status: 'discussing', updatedAt: now })
       .where(and(eq(sessions.id, input.sessionId), ne(sessions.status, 'archived')))
       .run()
-    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], false)
+    host.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     ensureRootUserBatchGrantTx(host, transaction, runId, input.sessionId, input.userMessageId)
     const run = host.findRun(runId)
     if (!run) throw new RunOperationConflictError('The fan-out Run could not be loaded.')

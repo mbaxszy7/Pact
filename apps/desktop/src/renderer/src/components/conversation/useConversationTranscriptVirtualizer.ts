@@ -357,9 +357,9 @@ export function useConversationTranscriptVirtualizer(
     const isSilentClarificationLeadRun = (run: AgentRun | undefined): boolean =>
       Boolean(
         run &&
-        (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
         run.delegationId &&
-        run.fanoutBatchId,
+        (run.roleId === LEAD_ROLE_ID ||
+          (run.roleId == null && run.rolePersistence === 'ephemeral_cold')),
       )
 
     const lastAssistantMessageByRunId = new Map<string, ConversationMessage>()

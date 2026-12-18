@@ -41,7 +41,6 @@ import {
   collaborationPlanRetentionAllowed,
   nativePermissionRequestSchema,
   resolvePactMcpServerName,
-  resolveRoleExecutionPolicy,
 } from '@pact/contracts'
 
 import type { TurnResourceScope } from '../turn-resource-scope'
@@ -1657,22 +1656,10 @@ export function resolveClaudeTurnPolicy(
     (input.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
     input.host?.sessionControl?.canProposeLeadHandoff === true
 
-  const executionPolicy = resolveRoleExecutionPolicy({
-    roleId: input.roleId ?? LEAD_ROLE_ID,
-    capability: input.roleCapability ?? (roFlags.effectiveReadOnly ? 'read_only' : 'write'),
-    turnWriteAccess: input.turnWriteAccess ?? (roFlags.effectiveReadOnly ? 'read_only' : 'write'),
-    delegated: Boolean(input.delegationId),
-    ...(workflow?.stage ? { collaborationStage: workflow.stage } : {}),
-    ...(input.isSideChat ? { isSideChat: true } : {}),
-    ...(roFlags.strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
-    ...(isClarificationLead ? { isClarificationLead: true } : {}),
-    normalizeLegacy: true,
-  })
-  const persistSession = isClarificationLead
-    ? false
-    : Boolean(input.nativeSessionId) ||
-      input.rolePersistence === 'persistent' ||
-      (executionPolicy.ok && executionPolicy.persistNativeThread)
+  const persistSession =
+    Boolean(input.nativeSessionId) ||
+    input.rolePersistence !== 'ephemeral_cold' ||
+    input.persistNativeThread === true
 
   return {
     workflow,

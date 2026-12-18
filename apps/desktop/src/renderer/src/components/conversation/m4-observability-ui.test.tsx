@@ -787,6 +787,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
       ],
     })
     const baseRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: 'run-1',
       sessionId: session.id,
       userMessageId: 'msg-1',
@@ -947,6 +948,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           agentId: 'codex',
           roleId,
           delegationId: 'del-2',
+          contextMode: 'clean_brief',
           status: 'completed',
           attemptCount: 1,
           settingsRevision: 1,
@@ -983,6 +985,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     const sessionA = { ...makeSession(), id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }
     const sessionB = { ...makeSession(), id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
     const runA: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: 'run-a',
       sessionId: sessionA.id,
       userMessageId: 'u1',
@@ -1072,6 +1075,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
 
     // 1. Older live run sample (00:00:03) must NOT overwrite newer compacted snapshot (00:00:05).
     const olderLive: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: 'run-live',
       sessionId: session.id,
       userMessageId: 'u1',

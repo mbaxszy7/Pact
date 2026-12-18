@@ -6,9 +6,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
-  conversationPageSchema,
   defaultBuiltInAdvisorRole,
   defaultBuiltInSessionAdvisorRole,
+  REMOTE_PROTOCOL_VERSION,
   REMOTE_ALLOWED_RPC_METHODS,
   remoteEncryptedAppMessageSchema,
   remoteImageWriteInputSchema,
@@ -40,8 +40,6 @@ import { RemoteHostService } from '../remote-host/remote-host-service'
 import { sanitizeRuntimePreparationForRemote } from '../remote-host/remote-rpc-executor'
 import { ActiveHostRouter, REMOTE_WORKSPACE_RPC_METHODS } from './active-host-router'
 import {
-  normalizeLegacyRemoteWireAppMessage,
-  normalizeLegacyRemoteWireRpcValue,
   REMOTE_MEDIA_TIMEOUT_METHODS,
   REMOTE_MUTATION_METHODS,
   REMOTE_SEND_TIMEOUT_METHODS,
@@ -530,136 +528,139 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     }
   })
 
-  it('rejects spoofed relayOrigin and stale hostHello timestamps during handshake (F-5)', async () => {
-    const relay = await createRemoteRelayServer({
-      host: '127.0.0.1',
-      port: 0,
-      relayOrigin: 'wss://evil-relay.example.com/v1',
-    })
-    const hostIdentity = generateDeviceIdentity()
-    const clientIdentity = generateDeviceIdentity()
-    const states: string[] = []
-    const transport = new RemoteClientTransport({
-      host: {
-        hostId: hostIdentity.deviceId,
-        name: 'Spoofed Host',
-        platform: 'darwin',
-        ed25519PublicKey: hostIdentity.ed25519PublicKey,
-        x25519PublicKey: hostIdentity.x25519PublicKey,
-        pairedAt: '2026-12-10T01:30:00.000Z',
-        connectionState: 'disconnected',
-      },
-      relayUrl: relay.url,
-      clientIdentity,
-      onStateChange: (s) => states.push(s),
-      onConversationPatch: () => undefined,
-      onSessionCatalogPush: () => undefined,
-    })
-
-    try {
-      const ok = await transport.waitUntilConnected(2_000)
-      expect(ok).toBe(false)
-      expect(states).toContain('error')
-    } finally {
-      transport.dispose()
-      await relay.close()
-    }
-
-    // Stale hostHello timestamp (> 120s skew) must also be rejected!
-    const relay2 = await createRemoteRelayServer({ host: '127.0.0.1', port: 0 })
-    const hostWs = new globalThis.WebSocket(relay2.url)
-    let hostRegistered = false
-    hostWs.addEventListener('message', (ev) => {
-      const parsedMsg = remoteRelayServerMessageSchema.safeParse(JSON.parse(String(ev.data)))
-      if (!parsedMsg.success) return
-      const msg = parsedMsg.data
-      if (msg.type === 'relay.challenge') {
-        const ts = Date.now()
-        hostWs.send(
-          JSON.stringify({
-            type: 'relay.host_register',
-            version: 1,
-            hostId: hostIdentity.deviceId,
-            ed25519PublicKey: hostIdentity.ed25519PublicKey,
-            timestampMs: ts,
-            signature: signRelayHostAuth(hostIdentity.ed25519PrivateKeyDer, {
-              relayOrigin: msg.relayOrigin,
-              timestampMs: ts,
-              challenge: msg.challenge,
-            }),
-          }),
-        )
-      } else if (msg.type === 'relay.host_registered') {
-        hostRegistered = true
-      } else if (msg.type === 'relay.client_connected') {
-        const parsedHello = remoteSessionHandshakeMessageSchema.safeParse(JSON.parse(msg.payload))
-        if (!parsedHello.success || parsedHello.data.kind !== 'session.client_hello') return
-        const hello = parsedHello.data
-        const hostEph = createEphemeralX25519KeyPair()
-        const hostNonce = randomNonce32()
-        const staleTs = Date.now() - 300_000 // 5 minutes stale!
-        const th = computeSessionTranscriptHash({
-          relayOrigin: relay2.url,
+  it.each(['stale timestamp', 'v1 host'])(
+    'rejects spoofed relayOrigin and %s during handshake (F-5)',
+    async (fault) => {
+      const relay = await createRemoteRelayServer({
+        host: '127.0.0.1',
+        port: 0,
+        relayOrigin: 'wss://evil-relay.example.com/v1',
+      })
+      const hostIdentity = generateDeviceIdentity()
+      const clientIdentity = generateDeviceIdentity()
+      const states: string[] = []
+      const transport = new RemoteClientTransport({
+        host: {
           hostId: hostIdentity.deviceId,
-          clientId: clientIdentity.deviceId,
-          hostEphemeralPublicKey: hostEph.publicKey,
-          clientEphemeralPublicKey: hello.clientEphemeralPublicKey,
-          hostNonce,
-          clientNonce: hello.clientNonce,
-          clientTimestampMs: hello.timestampMs,
-          hostTimestampMs: staleTs,
-        })
-        hostWs.send(
-          JSON.stringify({
-            type: 'relay.frame',
-            peerId: msg.peerId,
-            payload: JSON.stringify({
-              kind: 'session.host_hello',
-              version: 1,
-              hostId: hostIdentity.deviceId,
-              clientId: clientIdentity.deviceId,
-              hostEphemeralPublicKey: hostEph.publicKey,
-              hostNonce,
-              timestampMs: staleTs,
-              hostSignature: signTranscript(
-                hostIdentity.ed25519PrivateKeyDer,
-                'pact-session-host-v1',
-                th,
-              ),
-            }),
-          }),
-        )
+          name: 'Spoofed Host',
+          platform: 'darwin',
+          ed25519PublicKey: hostIdentity.ed25519PublicKey,
+          x25519PublicKey: hostIdentity.x25519PublicKey,
+          pairedAt: '2026-12-10T01:30:00.000Z',
+          connectionState: 'disconnected',
+        },
+        relayUrl: relay.url,
+        clientIdentity,
+        onStateChange: (s) => states.push(s),
+        onConversationPatch: () => undefined,
+        onSessionCatalogPush: () => undefined,
+      })
+
+      try {
+        const ok = await transport.waitUntilConnected(2_000)
+        expect(ok).toBe(false)
+        expect(states).toContain('error')
+      } finally {
+        transport.dispose()
+        await relay.close()
       }
-    })
-    expect(await waitFor(() => hostRegistered)).toBe(true)
 
-    const transport2 = new RemoteClientTransport({
-      host: {
-        hostId: hostIdentity.deviceId,
-        name: 'Stale Clock Host',
-        platform: 'darwin',
-        ed25519PublicKey: hostIdentity.ed25519PublicKey,
-        x25519PublicKey: hostIdentity.x25519PublicKey,
-        pairedAt: '2026-12-10T01:30:00.000Z',
-        connectionState: 'disconnected',
-      },
-      relayUrl: relay2.url,
-      clientIdentity,
-      onStateChange: () => undefined,
-      onConversationPatch: () => undefined,
-      onSessionCatalogPush: () => undefined,
-    })
+      // Change just one field on an otherwise authenticated host hello.
+      const relay2 = await createRemoteRelayServer({ host: '127.0.0.1', port: 0 })
+      const hostWs = new globalThis.WebSocket(relay2.url)
+      let hostRegistered = false
+      hostWs.addEventListener('message', (ev) => {
+        const parsedMsg = remoteRelayServerMessageSchema.safeParse(JSON.parse(String(ev.data)))
+        if (!parsedMsg.success) return
+        const msg = parsedMsg.data
+        if (msg.type === 'relay.challenge') {
+          const ts = Date.now()
+          hostWs.send(
+            JSON.stringify({
+              type: 'relay.host_register',
+              version: REMOTE_PROTOCOL_VERSION,
+              hostId: hostIdentity.deviceId,
+              ed25519PublicKey: hostIdentity.ed25519PublicKey,
+              timestampMs: ts,
+              signature: signRelayHostAuth(hostIdentity.ed25519PrivateKeyDer, {
+                relayOrigin: msg.relayOrigin,
+                timestampMs: ts,
+                challenge: msg.challenge,
+              }),
+            }),
+          )
+        } else if (msg.type === 'relay.host_registered') {
+          hostRegistered = true
+        } else if (msg.type === 'relay.client_connected') {
+          const parsedHello = remoteSessionHandshakeMessageSchema.safeParse(JSON.parse(msg.payload))
+          if (!parsedHello.success || parsedHello.data.kind !== 'session.client_hello') return
+          const hello = parsedHello.data
+          const hostEph = createEphemeralX25519KeyPair()
+          const hostNonce = randomNonce32()
+          const hostTs = Date.now() - (fault === 'v1 host' ? 0 : 300_000)
+          const th = computeSessionTranscriptHash({
+            relayOrigin: relay2.url,
+            hostId: hostIdentity.deviceId,
+            clientId: clientIdentity.deviceId,
+            hostEphemeralPublicKey: hostEph.publicKey,
+            clientEphemeralPublicKey: hello.clientEphemeralPublicKey,
+            hostNonce,
+            clientNonce: hello.clientNonce,
+            clientTimestampMs: hello.timestampMs,
+            hostTimestampMs: hostTs,
+          })
+          hostWs.send(
+            JSON.stringify({
+              type: 'relay.frame',
+              peerId: msg.peerId,
+              payload: JSON.stringify({
+                kind: 'session.host_hello',
+                version: fault === 'v1 host' ? 1 : REMOTE_PROTOCOL_VERSION,
+                hostId: hostIdentity.deviceId,
+                clientId: clientIdentity.deviceId,
+                hostEphemeralPublicKey: hostEph.publicKey,
+                hostNonce,
+                timestampMs: hostTs,
+                hostSignature: signTranscript(
+                  hostIdentity.ed25519PrivateKeyDer,
+                  'pact-session-host-v1',
+                  th,
+                ),
+              }),
+            }),
+          )
+        }
+      })
+      expect(await waitFor(() => hostRegistered)).toBe(true)
 
-    try {
-      const ok = await transport2.waitUntilConnected(600)
-      expect(ok).toBe(false)
-      expect(transport2.getState()).not.toBe('connected')
-    } finally {
-      transport2.dispose()
-      hostWs.close(1000)
-      await relay2.close()
-    }
-  })
+      const transport2 = new RemoteClientTransport({
+        host: {
+          hostId: hostIdentity.deviceId,
+          name: 'Stale Clock Host',
+          platform: 'darwin',
+          ed25519PublicKey: hostIdentity.ed25519PublicKey,
+          x25519PublicKey: hostIdentity.x25519PublicKey,
+          pairedAt: '2026-12-10T01:30:00.000Z',
+          connectionState: 'disconnected',
+        },
+        relayUrl: relay2.url,
+        clientIdentity,
+        onStateChange: () => undefined,
+        onConversationPatch: () => undefined,
+        onSessionCatalogPush: () => undefined,
+      })
+
+      try {
+        const ok = await transport2.waitUntilConnected(600)
+        expect(ok).toBe(false)
+        expect(transport2.getState()).toBe(fault === 'v1 host' ? 'error' : 'reconnecting')
+      } finally {
+        transport2.dispose()
+        hostWs.close(1000)
+        await relay2.close()
+      }
+    },
+  )
 
   it('halts auto-reconnect on Host explicit disconnect (4003), paginates >5 sessions and >12 projects, and fails on page error', async () => {
     const relay = await createRemoteRelayServer({
@@ -1344,6 +1345,28 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       delegations: [legacyDelegation],
       terminalPreStartDelegations: [legacyDelegation],
     }
+    const writer = await resolveRpc('conversation.send.request', {
+      ...rawPatch,
+      runs: [
+        {
+          id: runId,
+          sessionId,
+          userMessageId: runId,
+          agentId: 'codex',
+          roleCapability: 'write',
+          contextMode: 'brief_on_demand',
+          rolePersistence: 'persistent',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    })
+    expect(writer.value).toMatchObject({ runs: [{ contextMode: 'brief_on_demand' }] })
     const sendRes = await resolveRpc('conversation.send.request', rawPatch)
     expect(sendRes.ok).toBe(true)
     expect(sendRes.value).toMatchObject({
@@ -2005,184 +2028,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     }
   })
 
-  it('normalizes retired limit_read_only approvalKind on settled legacy remote wire delegations without rewriting live awaiting prompts', () => {
-    const now = '2026-12-16T10:00:00.000Z'
-    const sessionId = randomUUID()
-    const rootMsgId = randomUUID()
-    const parentRunId = randomUUID()
-    const incarnation = randomUUID()
-    const baseSession = {
-      id: sessionId,
-      title: 'Legacy remote session',
-      titleSource: 'user' as const,
-      status: 'idle' as const,
-      activity: { state: 'idle' as const },
-      hasUnread: false,
-      updatedAt: now,
-    }
-    const makeLegacyDelegation = (status: 'completed' | 'cancelled' | 'awaiting_approval') => ({
-      id: randomUUID(),
-      sessionId,
-      rootUserMessageId: rootMsgId,
-      parentRunId,
-      turnSequenceOrdinal: 1,
-      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
-      targetRoleSlug: 'advisor',
-      targetRoleDisplayName: 'Advisor',
-      targetRoleRevision: 1,
-      targetAgentId: 'codex' as const,
-      capability: 'read_only' as const,
-      turnWriteAccess: 'read_only' as const,
-      contextMode: 'clean_brief' as const,
-      status,
-      approvalKind: 'limit_read_only',
-      goal: 'Inspect architecture',
-      doneCriteria: 'Return findings',
-      createdAt: now,
-      updatedAt: now,
-    })
-
-    // 1. Settled legacy limit_read_only in conversation.get.request is normalized and passes strict schema.
-    const legacyPage = {
-      scope: 'messages',
-      sessionId,
-      observation: { incarnation, sequence: 5 },
-      header: {
-        session: baseSession,
-        commentsRevision: 0,
-        delegations: [makeLegacyDelegation('completed')],
-      },
-      messages: [],
-      runs: [],
-      pageDelegations: [makeLegacyDelegation('completed')],
-      terminalPreStartDelegations: [makeLegacyDelegation('cancelled')],
-      hasOlder: false,
-      hasNewer: false,
-    }
-    expect(conversationPageSchema.safeParse(legacyPage).success).toBe(false)
-    const normalizedPage = normalizeLegacyRemoteWireRpcValue('conversation.get.request', legacyPage)
-    const parsedPage = conversationPageSchema.safeParse(normalizedPage)
-    expect(parsedPage.success).toBe(true)
-
-    // 2. Settled legacy limit_read_only in push.conversation_patch and batch passes strict schema.
-    const legacyPatch = {
-      version: 'conversation-patch-v1',
-      sessionId,
-      observation: { incarnation, sequence: 6 },
-      session: baseSession,
-      messages: [],
-      runs: [],
-      activities: [],
-      activityStates: [],
-      delegations: [makeLegacyDelegation('completed')],
-      terminalPreStartDelegations: [makeLegacyDelegation('cancelled')],
-    }
-    const pushSingle = { kind: 'push.conversation_patch', patch: legacyPatch, progress: false }
-    expect(remoteEncryptedAppMessageSchema.safeParse(pushSingle).success).toBe(false)
-    expect(
-      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(pushSingle))
-        .success,
-    ).toBe(true)
-
-    const pushBatch = {
-      kind: 'push.conversation_patch_batch',
-      items: [{ patch: legacyPatch, progress: false }],
-    }
-    expect(remoteEncryptedAppMessageSchema.safeParse(pushBatch).success).toBe(false)
-    expect(
-      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(pushBatch))
-        .success,
-    ).toBe(true)
-
-    // 3. Adversarial invariant: an active awaiting_approval limit_read_only prompt MUST NOT be rewritten.
-    const livePromptPage = {
-      ...legacyPage,
-      header: {
-        ...legacyPage.header,
-        delegations: [makeLegacyDelegation('awaiting_approval')],
-      },
-      pageDelegations: [],
-      terminalPreStartDelegations: [],
-    }
-    const untouchedLivePrompt = normalizeLegacyRemoteWireRpcValue(
-      'conversation.get.request',
-      livePromptPage,
-    )
-    expect(untouchedLivePrompt).toBe(livePromptPage)
-    expect(conversationPageSchema.safeParse(untouchedLivePrompt).success).toBe(false)
-
-    // 4. Zero-copy fast path when no legacy approvalKind exists, plus mixed batch & direct patch RPC.
-    const modernPage = {
-      ...legacyPage,
-      header: { session: baseSession, commentsRevision: 0 },
-      pageDelegations: [],
-      terminalPreStartDelegations: [],
-    }
-    expect(normalizeLegacyRemoteWireRpcValue('conversation.get.request', modernPage)).toBe(
-      modernPage,
-    )
-    const modernPatch = {
-      ...legacyPatch,
-      delegations: undefined,
-      terminalPreStartDelegations: undefined,
-    }
-    const modernBatch = {
-      kind: 'push.conversation_patch_batch',
-      items: [{ patch: modernPatch, progress: true }],
-    }
-    expect(normalizeLegacyRemoteWireAppMessage(modernBatch)).toBe(modernBatch)
-
-    const mixedBatch = {
-      kind: 'push.conversation_patch_batch',
-      items: [
-        { patch: modernPatch, progress: true },
-        { patch: legacyPatch, progress: false },
-      ],
-    }
-    expect(
-      remoteEncryptedAppMessageSchema.safeParse(normalizeLegacyRemoteWireAppMessage(mixedBatch))
-        .success,
-    ).toBe(true)
-
-    const directPatchRpc = normalizeLegacyRemoteWireRpcValue(
-      'conversation.send.request',
-      legacyPatch,
-    )
-    expect(
-      remoteEncryptedAppMessageSchema.safeParse({
-        kind: 'push.conversation_patch',
-        patch: directPatchRpc,
-        progress: false,
-      }).success,
-    ).toBe(true)
-
-    const mixedWithLivePromptBatch = {
-      kind: 'push.conversation_patch_batch',
-      items: [
-        { patch: legacyPatch, progress: false },
-        {
-          patch: { ...legacyPatch, delegations: [makeLegacyDelegation('awaiting_approval')] },
-          progress: false,
-        },
-      ],
-    }
-    expect(
-      remoteEncryptedAppMessageSchema.safeParse(
-        normalizeLegacyRemoteWireAppMessage(mixedWithLivePromptBatch),
-      ).success,
-    ).toBe(false)
-
-    // Oversized delegation arrays (> MAX_DELEGATION_PATCH_ITEMS) are left untouched for strict schema rejection.
-    const oversizedPatch = {
-      ...legacyPatch,
-      delegations: Array.from({ length: 5 }, () => makeLegacyDelegation('completed')),
-      terminalPreStartDelegations: undefined,
-    }
-    expect(normalizeLegacyRemoteWireRpcValue('conversation.send.request', oversizedPatch)).toBe(
-      oversizedPatch,
-    )
-  })
-
   it('hydrates remote full-session effectiveDefaultPermissionMode on the same connection only, without reconnecting on 4003 or disturbing host switches', async () => {
     const relay = await createRemoteRelayServer({
       host: '127.0.0.1',
@@ -2527,7 +2372,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     // Wrong relayOrigin on relay.challenge -> dropped + closes + halts reconnect.
     const badOriginChallenge = JSON.stringify({
       type: 'relay.challenge',
-      version: 1,
+      version: REMOTE_PROTOCOL_VERSION,
       challenge: randomNonce32(),
       timestampMs: Date.now(),
       relayOrigin: 'https://evil.example',
@@ -2561,7 +2406,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       JSON.stringify({
         type: 'relay.frame',
         peerId: hostIdentity.deviceId,
-        payload: JSON.stringify({ kind: 'session.host_hello', version: 1 }),
+        payload: JSON.stringify({ kind: 'session.host_hello', version: REMOTE_PROTOCOL_VERSION }),
       }),
     ])
     expect(droppedEvents).toHaveLength(11)

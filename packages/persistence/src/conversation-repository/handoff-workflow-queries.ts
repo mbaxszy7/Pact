@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNotNull, lte, ne, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm'
 
 import {
   agentDisplayName,
@@ -6,85 +6,91 @@ import {
   MAX_ROLE_DISPLAY_NAME_CHARS,
   runtimeAgentIdSchema,
   type WorkflowHandoffMessageMeta,
+  type AgentRun,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import {
-  agentRuns,
-  conversationMessages,
-  workflowTurns,
-  workspaceChangeSets,
-} from '../schema/index.js'
+import { agentRuns, conversationMessages, workflowTurns } from '../schema/index.js'
 import { truncateUtf16Safe } from './helpers.js'
 import { HANDOFF_SOURCE_IDS_BYTES } from './types.js'
+
+// A resume is anchored to the start of the reviewed Turn so concurrent writes are included.
+// Persistent roles acknowledge this independent journal cursor only after native acceptance.
+export function workspaceDelivery(repo: ConversationRepositoryHost, run: AgentRun) {
+  const { sessionId, resumeFromRunId } = run
+  const through = repo.database.get<{ seq: number }>(
+    sql`SELECT coalesce(max(sequence),-1) seq FROM agent_event_journal WHERE session_id=${sessionId}`,
+  ).seq
+  const binding =
+    !resumeFromRunId && run.rolePersistence === 'persistent' && run.roleId
+      ? repo.sourceQueries.nativeContext().get({ sessionId, roleId: run.roleId })
+      : undefined
+  const bound =
+    binding?.nativeSessionId &&
+    binding.bindingGeneration === run.bindingGeneration &&
+    binding.state !== 'missing'
+      ? binding
+      : undefined
+  // No accepted physical watermark means no proven coverage. Never infer it from a chat turn.
+  const source = resumeFromRunId
+  const after = source
+    ? repo.database.get<{ seq: number }>(sql`SELECT sequence seq FROM agent_event_journal
+    WHERE run_id=${source} AND session_id=${sessionId} AND event_type='turn.started' ORDER BY sequence LIMIT 1`)
+        ?.seq
+    : (bound?.workspaceSyncJournalSeq ?? -1)
+  const basis =
+    after === undefined
+      ? 'missing'
+      : resumeFromRunId
+        ? 'resume_run'
+        : bound
+          ? 'role_session'
+          : 'initial'
+  // Bound work even when a long-running session has a large journal or no new changes.
+  const peerWindow = sql`FROM agent_event_journal j JOIN agent_runs r ON r.id=j.run_id AND r.session_id=j.session_id
+    WHERE j.session_id=${sessionId} AND j.sequence>${after ?? -1} AND j.sequence<=${through}
+      AND r.id<>${run.id} AND r.id<>${source ?? ''}
+      AND NOT (coalesce(r.role_id,'lead')=${run.roleId ?? 'lead'} AND r.agent_id=${run.agentId} AND r.binding_generation=${run.bindingGeneration ?? 1} AND r.role_persistence='persistent')`
+  // A historical warning is deliverable. An unfinished recording still needs its files.
+  const gaps = repo.database.get<{ historical: number; pending: number }>(sql`SELECT
+    EXISTS(SELECT 1 ${peerWindow} AND (
+      j.event_type='workspace.recording_unavailable'
+      OR (j.event_type='run.readonly_audit_result' AND json_extract(j.payload,'$.status')='modified')
+      OR (j.event_type IN ('workspace.changes_updated','turn.completed','turn.failed','turn.interrupted') AND EXISTS (
+        SELECT 1 FROM workspace_change_sets w WHERE w.run_id=r.id AND (w.effects_uncertain=1 OR (w.file_count=0 AND w.undo_unavailable_reason IS NOT NULL)))))) historical,
+    EXISTS(SELECT 1 ${peerWindow} AND j.event_type IN ('workspace.changes_updated','turn.started','turn.completed','turn.failed','turn.interrupted')
+      AND EXISTS (SELECT 1 FROM workspace_change_sets w WHERE w.run_id=r.id AND w.state IN ('recording','recovery_required'))) pending`)
+  const rows = repo.database.all<PeerWorkspaceChangeCandidate>(sql`
+    SELECT w.id changeSetId,w.run_id runId,r.user_message_id messageId,
+      (SELECT max(j.sequence) FROM agent_event_journal j WHERE j.run_id=w.run_id AND j.session_id=${sessionId}
+        AND j.event_type IN ('workspace.changes_updated','turn.completed') AND j.sequence<=${through}) AS sequence
+    FROM workspace_change_sets w INDEXED BY workspace_change_sets_session_active_created_idx
+    CROSS JOIN agent_runs r ON r.id=w.run_id
+    WHERE w.session_id=${sessionId} AND w.state!='undone' AND w.file_count>0 AND r.session_id=w.session_id
+      AND NOT (coalesce(r.role_id,'lead')=${run.roleId ?? 'lead'} AND r.agent_id=${run.agentId} AND r.binding_generation=${run.bindingGeneration ?? 1} AND r.role_persistence='persistent')
+      AND w.run_id<>${run.id} AND w.run_id<>${source ?? ''}
+      AND EXISTS (SELECT 1 FROM workspace_file_changes f WHERE f.change_set_id=w.id AND f.hidden=0 AND f.undone=0)
+    ORDER BY w.created_at DESC LIMIT 65`)
+  const candidates = rows
+    .filter((row) => row.sequence !== null && row.sequence > (after ?? -1))
+    .toSorted((a, b) => b.sequence - a.sequence)
+  return {
+    basis,
+    after,
+    through,
+    candidates,
+    recordingGap: Boolean(gaps.historical),
+    truncated:
+      Boolean(gaps.pending) || candidates.length > 64 || rows.some((row) => row.sequence === null),
+  } as const
+}
 
 export interface PeerWorkspaceChangeCandidate {
   messageId: string
   sequence: number
   runId: string
   changeSetId: string
-}
-
-/** Metadata-only bounded lookup of recent unseen peer turns with active non-undone workspace changes. */
-export function recentPeerWorkspaceChangeCandidates(
-  repo: ConversationRepositoryHost,
-  input: {
-    sessionId: string
-    messageIds: readonly string[]
-    limit: number
-    check?: () => void
-  },
-): PeerWorkspaceChangeCandidate[] {
-  const maxItems = Math.max(0, Math.min(input.limit, 64))
-  if (!maxItems || !input.messageIds.length) return []
-  const seenRunIds = new Set<string>()
-  const collected: PeerWorkspaceChangeCandidate[] = []
-  for (let end = input.messageIds.length; end > 0 && collected.length < maxItems; end -= 256) {
-    input.check?.()
-    const start = Math.max(0, end - 256)
-    const chunk = input.messageIds.slice(start, end)
-    const rows = repo.database
-      .select({
-        messageId: conversationMessages.id,
-        sequence: conversationMessages.sequence,
-        runId: workspaceChangeSets.runId,
-        changeSetId: workspaceChangeSets.id,
-      })
-      .from(conversationMessages)
-      .innerJoin(
-        workspaceChangeSets,
-        and(
-          eq(workspaceChangeSets.runId, conversationMessages.runId),
-          eq(workspaceChangeSets.sessionId, conversationMessages.sessionId),
-        ),
-      )
-      .where(
-        and(
-          eq(conversationMessages.sessionId, input.sessionId),
-          inArray(conversationMessages.id, chunk),
-          isNotNull(conversationMessages.runId),
-          ne(workspaceChangeSets.state, 'undone'),
-          gt(workspaceChangeSets.fileCount, 0),
-          sql`EXISTS (
-            SELECT 1 FROM workspace_file_changes f
-            WHERE f.change_set_id = ${workspaceChangeSets.id}
-              AND f.hidden = 0
-              AND f.undone = 0
-          )`,
-        ),
-      )
-      .orderBy(desc(conversationMessages.sequence))
-      .limit(maxItems)
-      .all()
-    for (const row of rows) {
-      if (seenRunIds.has(row.runId)) continue
-      seenRunIds.add(row.runId)
-      collected.push(row)
-      if (collected.length >= maxItems) break
-    }
-  }
-  return collected
 }
 
 /** Validated frozen handoff message IDs within throughSequence that carry a Side Chat origin cutoff. */

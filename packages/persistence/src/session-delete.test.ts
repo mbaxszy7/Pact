@@ -238,6 +238,7 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
     raw
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: runId,
         sessionId,
         userMessageId: userMsgId,
@@ -1078,6 +1079,7 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
     raw
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: runA,
         sessionId: sessionA,
         userMessageId: userMsgA,
@@ -1429,6 +1431,7 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
     raw
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: runSourceId,
         sessionId: sourceId,
         userMessageId: userMsgId,
@@ -1492,6 +1495,7 @@ describe('SessionRepository.deletePermanently (Module D)', () => {
     raw
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: forkChildRunId,
         sessionId: forkChildId,
         userMessageId: forkChildUserMsgId,

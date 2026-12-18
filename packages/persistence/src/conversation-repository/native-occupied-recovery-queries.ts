@@ -60,6 +60,7 @@ export function rebindOccupiedThreadToFork(
         continuationState: nativeAgentContexts.continuationState,
         rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
         forkThroughSequence: nativeAgentContexts.forkThroughSequence,
+        occupiedFromGeneration: nativeAgentContexts.occupiedFromGeneration,
         executorId: nativeAgentContexts.executorId,
       })
       .from(nativeAgentContexts)
@@ -166,7 +167,7 @@ export function rebindOccupiedThreadToFork(
           eq(agentRuns.nativeSessionId, existing.nativeSessionId),
           eq(agentRuns.bindingGeneration, existing.bindingGeneration),
           isNotNull(agentRuns.nativeTurnId),
-          or(isNull(agentRuns.contextMode), ne(agentRuns.contextMode, 'clean_brief')),
+          eq(agentRuns.contextMode, 'incremental_handoff'),
           or(
             sql`${agentRuns.failureKind} IS NULL`,
             sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
@@ -195,6 +196,7 @@ export function rebindOccupiedThreadToFork(
         recoveryAction: null,
         recoveryFailureKind: null,
         recoveryFailureMessage: null,
+        occupiedFromGeneration: existing.occupiedFromGeneration ?? existing.bindingGeneration,
         forkThroughSequence: preservedSequence >= 0 ? preservedSequence : null,
         executorId: input.executorId ?? existing.executorId ?? null,
         updatedAt: now,

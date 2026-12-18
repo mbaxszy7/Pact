@@ -61,7 +61,11 @@ import {
 } from './agy/types'
 import { NativeCheckOperation } from './native-check-operation'
 import { NativeForkFiles } from './native-fork-files'
-import { agyPromptInput, nativeImagePreparationBytes } from './native-image-content'
+import {
+  agyPromptInput,
+  agyPromptMemoryBytes,
+  nativeImagePreparationBytes,
+} from './native-image-content'
 import {
   AgySkillProbeOwner,
   bindAgySkillSelections,
@@ -394,6 +398,7 @@ export class AgyAgentAdapter implements AgentAdapter {
         32 * 1024 + nativeImagePreparationBytes(images),
       )
       const promptBlocks = await agyPromptInput(steerInput.promptEnvelope, signal)
+      reservation.resize(agyPromptMemoryBytes(promptBlocks))
       if (!activeRun.isSteerLeaseOpen()) {
         activeRun.steeredInputs.delete(steerInput.inputId)
         return {

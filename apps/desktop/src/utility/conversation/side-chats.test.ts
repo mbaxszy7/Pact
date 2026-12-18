@@ -541,10 +541,7 @@ describe('FrozenSourceReader authorizedCutoffIds enforcement and bounds', () => 
       repo,
       () => true,
       () => undefined,
-      undefined,
-      undefined,
-      undefined,
-      [cutoffA],
+      { authorizedCutoffIds: [cutoffA] },
     )
 
     try {

@@ -107,6 +107,10 @@ import * as roleDelegationLifecycleQueries from './conversation-repository/role-
 import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
 import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
+import {
+  readSessionHistory,
+  type SessionHistoryScope,
+} from './conversation-repository/session-history-queries.js'
 import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
 import {
@@ -234,6 +238,9 @@ export class ConversationRepository {
     return mediaAndBodyQueries.imageStorageObjectId(this.host, id)
   }
 
+  pruneDeletedImage(id: string) {
+    return mediaAndBodyQueries.pruneDeletedImage(this.host, id)
+  }
   imageStorageObjectReferenced(storageObjectId: string): boolean {
     return mediaAndBodyQueries.imageStorageObjectReferenced(this.host, storageObjectId)
   }
@@ -406,23 +413,18 @@ export class ConversationRepository {
     )
   }
 
+  workspaceDelivery(run: AgentRun) {
+    return handoffWorkflowQueries.workspaceDelivery(this.host, run)
+  }
   unseenWorkspaceStateEvents(
-    sessionId: string,
-    agentId: RuntimeAgentId,
-    expectedBindingGeneration?: number,
-    options?: {
-      coveredHandoffMessageIds?: readonly string[]
-      roleId?: string
-      ephemeralCold?: boolean
-    },
-  ): import('@pact/contracts').WorkspaceStateSyncEvent[] {
-    return mediaAndBodyQueries.unseenWorkspaceStateEvents(
-      this.host,
-      sessionId,
-      agentId,
-      expectedBindingGeneration,
-      options,
-    )
+    ...args: [
+      sessionId: string,
+      agentId: RuntimeAgentId,
+      expectedBindingGeneration?: number,
+      options?: Parameters<typeof mediaAndBodyQueries.unseenWorkspaceStateEvents>[4],
+    ]
+  ) {
+    return mediaAndBodyQueries.unseenWorkspaceStateEvents(this.host, ...args)
   }
 
   advanceWorkspaceSyncWatermark(
@@ -688,7 +690,19 @@ export class ConversationRepository {
     targetRoleId?: string,
     targetRolePersistence: RolePersistence = 'persistent',
     resumeParentRunId?: string,
+    onTailSelected?: (omittedEarlierCount: number) => void,
   ): AsyncIterable<HandoffBundle> {
+    signal.throwIfAborted()
+    const tail =
+      targetRolePersistence === 'ephemeral_cold' && !workflow
+        ? this.selectBoundedEphemeralColdHandoffRows(
+            sessionId,
+            afterSequence,
+            throughSequence,
+            excludeMessageId,
+          )
+        : undefined
+    if (tail) onTailSelected?.(tail.omittedEarlierCount)
     return handoffSourceQueries.readHandoffSources(
       this.host,
       sessionId,
@@ -697,7 +711,7 @@ export class ConversationRepository {
       throughSequence,
       signal,
       excludeMessageId,
-      workflow,
+      tail?.rows,
       targetRoleId,
       targetRolePersistence,
       resumeParentRunId,
@@ -736,11 +750,20 @@ export class ConversationRepository {
     return contextEngineQueries.readLatestRoleContextUsage(this.host, sessionId, roleId)
   }
 
+  readSessionHistory(
+    scope: SessionHistoryScope,
+    request: import('@pact/contracts').CollaborationSourceAnyRead,
+    ids?: string[],
+  ) {
+    return readSessionHistory(this.host, scope, request, ids)
+  }
+
   searchSessionMessages(
     sessionId: string,
     query: string,
     options?: {
       readonly maxSequence?: number | undefined
+      readonly afterSequence?: number | undefined
       readonly limit?: number | undefined
       readonly maxBytes?: number | undefined
     },
@@ -1337,7 +1360,7 @@ export class ConversationRepository {
   messageMetadata(
     messageId: string,
     sessionId: string,
-  ): { contentRevision: number; contentBytes: number } | undefined {
+  ): { contentRevision: number; contentBytes: number; sequence: number } | undefined {
     return messageWindowQueries.messageMetadata(this.host, messageId, sessionId)
   }
 
@@ -1763,15 +1786,6 @@ export class ConversationRepository {
     maxItems?: number | undefined
   }): Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>> {
     return mediaAndBodyQueries.readFrozenBatchInlineComments(this.host, input)
-  }
-
-  recentPeerWorkspaceChangeCandidates(input: {
-    sessionId: string
-    messageIds: readonly string[]
-    limit: number
-    check?: () => void
-  }): handoffWorkflowQueries.PeerWorkspaceChangeCandidate[] {
-    return handoffWorkflowQueries.recentPeerWorkspaceChangeCandidates(this.host, input)
   }
 
   frozenRunHandoffMessageIdsWithOriginCutoffs(runId: string, sessionId: string): string[] {
@@ -2223,7 +2237,7 @@ export class ConversationRepository {
     return roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure(this.host, input)
   }
 
-  retryDelegationResume(input: { readonly sessionId: string; readonly delegationId: string }) {
+  retryDelegationResume(input: roleDelegationResumeQueries.RetryInput) {
     return roleDelegationResumeQueries.retryDelegationResume(this.host, input)
   }
 

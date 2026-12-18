@@ -502,6 +502,7 @@ async function seedLongConversation(fixture: RuntimeFixture): Promise<{
       sessionId,
       userMessageId: messageIds[messageCount - 2]!,
       agentId: 'codex',
+      contextMode: 'incremental_handoff',
       status: 'running',
       nativeTurnId: 'fixture-stream-turn',
       attemptCount: 1,

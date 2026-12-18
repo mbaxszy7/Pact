@@ -1080,6 +1080,10 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
       repo,
       () => true,
       () => repo.inputBatchForRun(targetRun.run.id)?.id,
+      {
+        agentId: 'codex',
+        history: { throughSequence: repo.handoffRange(fixture.sessionId, 'codex').throughSequence },
+      },
     )
     const navHandoff = reader.navigation({ source: 'handoff_sources' }, 'sourceReference')
     const handoffIndexPage = reader.read(navHandoff).page
@@ -1110,6 +1114,22 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
       nextRead = slice.nextRead
     }
     expect(JSON.parse(reconstructed)).toEqual(threeLargeSnapshots)
+    // The Run's sealed terminal document takes precedence over a later Message projection.
+    fixture.db.drizzle.run(
+      sql`UPDATE conversation_messages SET terminal_attachments_json = '[]' WHERE id = ${largeTurnMsgId}`,
+    )
+    const terminalPage = reader.read({
+      ...reader.identity,
+      source: 'session_history',
+      part: 'terminal',
+      messageId: largeTurnMsgId,
+      ordinal: 1,
+      offset: 0,
+    }).page
+    expect(JSON.parse(terminalPage.text)).toEqual(threeLargeSnapshots[1])
+    fixture.db.drizzle.run(
+      sql`UPDATE conversation_messages SET terminal_attachments_json = ${reconstructed} WHERE id = ${largeTurnMsgId}`,
+    )
     reader.retire()
     repo.applyEvent(fixture.sessionId, targetRun.run.id, {
       agentId: 'codex',

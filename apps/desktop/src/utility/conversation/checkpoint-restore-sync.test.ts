@@ -194,7 +194,6 @@ beforeAll(async () => {
   git(templateRepo, ['init', '--quiet'])
   await writeFile(join(templateRepo, 'src', 'app.ts'), 'export const version = 0\n')
   git(templateRepo, ['add', '-A'])
-  git(templateRepo, ['commit', '-m', 'initial', '--quiet'])
   const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
   templateDb.close()
 })
@@ -345,6 +344,7 @@ async function createEndToEndFixture(options: { claudeFullAccess?: boolean } = {
       .values({
         id: turn.runId,
         sessionId,
+        contextMode: 'incremental_handoff' as const,
         userMessageId: turn.userMsgId,
         agentId: turn.agentId,
         roleId: turn.agentId === sessionSettings.lead.agentId ? 'lead' : 'builtin:advisor',
@@ -561,7 +561,7 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
           f.sessionId,
           agentId,
           1,
-        )
+        ).events
         expect(unseen).toHaveLength(1)
         expect(unseen[0]).toMatchObject({
           kind: 'checkpoint_restored',
@@ -628,7 +628,7 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
         },
       })
       expect(
-        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events,
       ).toHaveLength(1)
 
       // Child session contains ONLY Turn 1 & Turn 2 messages (4 total), NO restore divider, and ZERO unseen sync events.
@@ -636,10 +636,10 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
       expect(childMessages).toHaveLength(4)
       expect(childMessages.some((message) => message.workspaceRestore !== undefined)).toBe(false)
       expect(
-        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'claude'),
+        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'claude').events,
       ).toEqual([])
       expect(
-        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'codex'),
+        f.db.conversationRepository.unseenWorkspaceStateEvents(childSessionId, 'codex').events,
       ).toEqual([])
 
       // [MED-4]: Idempotent replay with the same operationId returns the truthful persisted receipt
@@ -817,7 +817,7 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
           .messages.some((message) => message.workspaceRestore !== undefined),
       ).toBe(false)
       expect(
-        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1),
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'claude', 1).events,
       ).toEqual([])
     })
   })
@@ -909,7 +909,7 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
       })
       expect(parentDivider?.workspaceRestore?.forkedSessionId).toBeUndefined()
       expect(
-        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1),
+        f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1).events,
       ).toHaveLength(1)
     })
   })

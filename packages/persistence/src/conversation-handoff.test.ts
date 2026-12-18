@@ -329,6 +329,7 @@ describe('Conversation handoff through the repository Interface', () => {
           tx.insert(agentRuns)
             .values(
               rows.map(({ index, runId, userId }) => ({
+                contextMode: 'incremental_handoff' as const,
                 id: runId,
                 sessionId: f.sessionId,
                 userMessageId: userId,

@@ -59,7 +59,15 @@ export const searchDocuments = sqliteTable(
  */
 export const searchBackfillState = sqliteTable('search_backfill_state', {
   sourceKind: text('source_kind', {
-    enum: ['session', 'worktree', 'message', 'comment', 'plan', 'review_finding'],
+    enum: [
+      'session',
+      'worktree',
+      'message',
+      'comment',
+      'plan',
+      'review_finding',
+      'assistant_display',
+    ],
   }).primaryKey(),
   cursorKey: text('cursor_key').notNull().default(''),
   completed: integer('completed', { mode: 'boolean' }).notNull().default(false),

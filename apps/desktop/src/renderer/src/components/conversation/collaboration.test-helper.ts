@@ -15,6 +15,7 @@ const timestamp = '2026-10-10T01:00:00.000Z'
 export function collaborationFixture() {
   const sessionId = crypto.randomUUID()
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId,
     userMessageId: crypto.randomUUID(),

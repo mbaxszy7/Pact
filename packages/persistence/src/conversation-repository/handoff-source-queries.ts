@@ -43,6 +43,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { historyAllowed } from '../live-predicates.js'
 import {
   agentRuns,
   anchoredComments,
@@ -63,7 +64,16 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../schema/index.js'
-import { handoffRange, readEphemeralColdTailSources } from './context-engine-queries.js'
+import {
+  handoffRange,
+  readEphemeralColdTailSources,
+  type EphemeralColdHandoffRow,
+} from './context-engine-queries.js'
+import {
+  delegatedWorkflowScope,
+  delegatedDocumentAuthorized,
+  scopedWorkflowInput,
+} from './delegated-workflow-sources.js'
 import {
   excludeDeliveredReports,
   findResumableDirectReadOnlyRunsForMessages,
@@ -101,26 +111,6 @@ import {
   type WorkflowInputsPage,
 } from './types.js'
 
-function askOnlySource(
-  repo: ConversationRepositoryHost,
-  message: {
-    runId: SQLWrapper
-    sourceMessageId: SQLWrapper
-    sessionId: SQLWrapper
-    role: SQLWrapper
-  },
-) {
-  return sql`EXISTS (SELECT 1 FROM workflow_turns question
-      WHERE question.run_id = coalesce(${message.runId},
-        CASE WHEN ${message.role} = 'assistant' THEN (
-          SELECT origin.run_id FROM conversation_messages origin
-          WHERE origin.id = ${message.sourceMessageId}
-            AND origin.session_id = ${message.sessionId} AND origin.role = 'user'
-        ) END)
-      AND (json_extract(question.authorization_json, '$.replyIntentBasis.kind') = 'ask_only'
-        OR json_extract(question.authorization_json, '$.historicalInputKind') = 'ask_only'))`
-}
-
 function handoffRows(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -128,7 +118,6 @@ function handoffRows(
   afterSequence: number,
   throughSequence: number,
   excludeMessageId?: string,
-  workflow = false,
   targetRoleId?: string,
   targetRolePersistence: RolePersistence = 'persistent',
   resumeParentRunId?: string,
@@ -147,6 +136,7 @@ function handoffRows(
           bindingGeneration: nativeAgentContexts.bindingGeneration,
           rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
           forkThroughSequence: nativeAgentContexts.forkThroughSequence,
+          occupiedFromGeneration: nativeAgentContexts.occupiedFromGeneration,
         })
         .from(nativeAgentContexts)
         .where(
@@ -227,7 +217,7 @@ function handoffRows(
         eq(conversationMessages.sessionId, sessionId),
         eq(conversationMessages.isVisible, true),
         ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
-        ...(workflow ? [sql`NOT ${askOnlySource(repo, conversationMessages)}`] : []),
+        historyAllowed(),
         gt(conversationMessages.sequence, afterSequence),
         lte(conversationMessages.sequence, throughSequence),
         or(
@@ -268,7 +258,13 @@ function handoffRows(
                     ne(agentRuns.roleId, resolvedRoleId),
                     ne(agentRuns.agentId, targetAgentId),
                     eq(agentRuns.rolePersistence, 'ephemeral_cold'),
-                    staleGenerationUncovered(agentRuns),
+                    // Occupied recovery inherits the native outputs, never the skipped chat.
+                    targetContext?.occupiedFromGeneration != null
+                      ? and(
+                          staleGenerationUncovered(agentRuns),
+                          sql`${agentRuns.bindingGeneration} NOT BETWEEN ${targetContext.occupiedFromGeneration} AND ${targetContext.bindingGeneration}`,
+                        )
+                      : staleGenerationUncovered(agentRuns),
                     inheritedSameAgentRunUncovered(agentRuns),
                   ),
                 ]),
@@ -332,7 +328,6 @@ export function readHandoffPage(
     afterSequence,
     throughSequence,
     undefined,
-    false,
     targetRoleId,
     targetRolePersistence,
   )
@@ -369,26 +364,17 @@ export async function* readHandoffSources(
   throughSequence: number,
   signal: AbortSignal,
   excludeMessageId?: string,
-  workflow = false,
+  tail?: readonly EphemeralColdHandoffRow[],
   targetRoleId?: string,
   targetRolePersistence: RolePersistence = 'persistent',
   resumeParentRunId?: string,
 ): AsyncIterable<HandoffBundle> {
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
-  if (targetRolePersistence === 'ephemeral_cold' && !workflow) {
-    yield* readEphemeralColdTailSources(
-      repo,
-      sessionId,
-      afterSequence,
-      throughSequence,
-      signal,
-      deadline,
-      excludeMessageId,
-      {
-        hydrateRow: readHandoffSource,
-        checkBackgroundReport: backgroundReportDocument,
-      },
-    )
+  if (tail) {
+    yield* readEphemeralColdTailSources(repo, sessionId, tail, signal, deadline, {
+      hydrateRow: readHandoffSource,
+      checkBackgroundReport: backgroundReportDocument,
+    })
     return
   }
   let cursor = afterSequence,
@@ -403,7 +389,6 @@ export async function* readHandoffSources(
       cursor,
       throughSequence,
       excludeMessageId,
-      workflow,
       targetRoleId,
       targetRolePersistence,
       resumeParentRunId,
@@ -1387,21 +1372,17 @@ export function freezeRunSources(
   repo: ConversationRepositoryHost,
   runId: string,
   refs: ReadonlyArray<HandoffSourceRef>,
-  workflow: boolean,
 ): void {
   const run = repo.findRun(runId)!
   for (const ref of refs) {
     if (
-      workflow &&
       repo.database
         .select({ id: conversationMessages.id })
         .from(conversationMessages)
-        .where(and(eq(conversationMessages.id, ref.id), askOnlySource(repo, conversationMessages)))
+        .where(and(eq(conversationMessages.id, ref.id), sql`NOT ${historyAllowed()}`))
         .get()
     )
-      throw new HandoffSourceUnavailableError(
-        'A question is outside the automatic workflow handoff.',
-      )
+      throw new HandoffSourceUnavailableError('The source is outside the authorized handoff.')
     const source = quotedSource(repo, run.sessionId, ref.id)
     if (source.sourceRevision !== ref.revision)
       throw new HandoffSourceUnavailableError('The quoted source changed before Run authorization.')
@@ -1429,7 +1410,7 @@ export function freezeRunSources(
       AND n.through_sequence=${context.rebuiltThroughSequence ?? -1} AND m.sequence<=n.through_sequence
       AND m.is_visible=1
       AND (s.batch_id IS NULL OR NOT EXISTS (SELECT 1 FROM conversation_input_batches cb WHERE cb.id=s.batch_id AND cb.body_state='withdrawn'))
-      ${workflow ? sql`AND NOT ${askOnlySource(repo, { runId: sql`m.run_id`, sourceMessageId: sql`m.source_message_id`, sessionId: sql`m.session_id`, role: sql`m.role` })}` : sql``}
+      AND ${historyAllowed(sql`m`)}
       AND ((n.agent_id='codex' AND n.initialization_witness_json IS NOT NULL
           AND json_extract(n.initialization_witness_json,'$.kind')='codex_rollout_v1'
           AND json_extract(n.initialization_witness_json,'$.nativeSessionId')=n.provisional_native_session_id)
@@ -1600,29 +1581,10 @@ function delegatedRootChangeEvidence(
   return results
 }
 
-function resolveAuthorizedWorkflowAuth(
-  repo: ConversationRepositoryHost,
-  runId: string,
-): CollaborationTurnAuthorization | undefined {
-  const direct = repo.collaborationTurnAuthorization(runId)
-  if (direct) return direct
-  const run = repo.findRun(runId)
-  if (!run?.delegationId) return undefined
-  const delegationRow = repo.database
-    .select({ parentRunId: roleDelegations.parentRunId })
-    .from(roleDelegations)
-    .where(eq(roleDelegations.id, run.delegationId))
-    .get()
-  if (!delegationRow) return undefined
-  return repo.collaborationTurnAuthorization(delegationRow.parentRunId)
-}
-
 function frozenSourceDocuments(
   repo: ConversationRepositoryHost,
-  runId: string,
-  auth: CollaborationTurnAuthorization | undefined = resolveAuthorizedWorkflowAuth(repo, runId),
+  auth: CollaborationTurnAuthorization,
 ): CollaborationDocument[] {
-  if (!auth) return []
   const frozen = repo.database
     .select({ state: workflowTurns.stateJson })
     .from(workflowTurns)
@@ -1656,11 +1618,17 @@ export function sourceDocumentAuthorized(
   } catch {
     return false
   }
+  const delegated = run.delegationId && delegatedWorkflowScope(repo, runId)
+  if (delegated)
+    return (
+      !!body.sourceRunId &&
+      delegatedDocumentAuthorized(repo, runId, delegated, document.id, body.sourceRunId)
+    )
   if (body.sourceRunId === runId) return true
-  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
+  const auth = repo.collaborationTurnAuthorization(runId)
   if (auth) {
     if (
-      frozenSourceDocuments(repo, auth.runId, auth).some(
+      frozenSourceDocuments(repo, auth).some(
         (ref) => ref.id === document.id && ref.sha256 === document.sha256,
       )
     )
@@ -1691,7 +1659,8 @@ export function readWorkflowInputs(
   offset = 0,
   fitsTransport?: (page: WorkflowInputsPage) => boolean,
 ): WorkflowInputsPage {
-  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
+  const direct = repo.collaborationTurnAuthorization(runId)
+  const auth = direct ?? delegatedWorkflowScope(repo, runId)
   if (!auth || !Number.isSafeInteger(offset) || offset < 0)
     throw new RunOperationConflictError('The frozen workflow input scope is unavailable.')
   const rows = repo.database
@@ -1700,6 +1669,7 @@ export function readWorkflowInputs(
     .where(
       and(
         eq(conversationInputBatches.taskId, auth.taskId),
+        direct ? undefined : scopedWorkflowInput(conversationInputBatches),
         lte(conversationInputBatches.sequence, auth.inputSequence),
         gt(conversationInputBatches.sequence, offset),
         ne(conversationInputBatches.bodyState, 'withdrawn'),
@@ -1754,20 +1724,25 @@ export function readFrozenInputBatch(
   fitsTransport?: (page: FrozenInputBatchPage) => boolean,
 ): FrozenInputBatchPage {
   const run = repo.findRun(runId)
+  const delegated = run?.delegationId ? delegatedWorkflowScope(repo, runId) : undefined
   const batch = repo.database
     .select()
     .from(conversationInputBatches)
-    .where(eq(conversationInputBatches.id, batchId))
+    .where(
+      and(
+        eq(conversationInputBatches.id, batchId),
+        delegated ? scopedWorkflowInput(conversationInputBatches) : undefined,
+      ),
+    )
     .get()
-  const auth = resolveAuthorizedWorkflowAuth(repo, runId)
+  const auth = delegated ?? repo.collaborationTurnAuthorization(runId)
   const allowed =
     batch &&
     run &&
     batch.sessionId === run.sessionId &&
     isVisibleBatchAndMessage(repo, batch) &&
-    (batch.runId === runId ||
-      (auth?.taskId === batch.taskId && batch.sequence <= auth.inputSequence) ||
-      runHasBatchHandoff(repo, runId, batchId))
+    ((auth?.taskId === batch.taskId && batch.sequence <= auth.inputSequence) ||
+      (!delegated && (batch.runId === runId || runHasBatchHandoff(repo, runId, batchId))))
   if (!allowed || !batch || !run)
     throw new RunOperationConflictError('The input Batch is outside this Run authorization.')
   if (!Number.isSafeInteger(afterOrdinal) || afterOrdinal < -1)
@@ -1779,6 +1754,7 @@ export function readFrozenInputBatch(
     .where(
       and(
         eq(conversationInputBatchMembers.batchId, batchId),
+        delegated ? ne(conversationInputBatchMembers.state, 'withdrawn') : undefined,
         gt(conversationInputBatchMembers.ordinal, afterOrdinal),
       ),
     )

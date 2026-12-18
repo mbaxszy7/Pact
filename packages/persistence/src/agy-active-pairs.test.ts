@@ -1021,6 +1021,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
           .run()
         tx.insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId,
             userMessageId: userMsgId,

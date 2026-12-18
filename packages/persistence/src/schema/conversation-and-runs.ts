@@ -29,7 +29,9 @@ export const conversationMessages = sqliteTable(
     roleDisplayName: text('role_display_name'),
     roleCapability: text('role_capability', { enum: ['read_only', 'write'] }),
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }),
-    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
+    contextMode: text('context_mode', {
+      enum: ['clean_brief', 'incremental_handoff', 'brief_on_demand'],
+    }),
     delegationId: text('delegation_id'),
     fanoutBatchId: text('fanout_batch_id'),
     routeKind: text('route_kind', { enum: ['primary', 'agent', 'all'] }),
@@ -125,7 +127,9 @@ export const agentRuns = sqliteTable(
     turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] })
       .notNull()
       .default('write'),
-    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
+    contextMode: text('context_mode', {
+      enum: ['clean_brief', 'incremental_handoff', 'brief_on_demand'],
+    }).notNull(),
     delegationId: text('delegation_id'),
     resumeFromRunId: text('resume_from_run_id'),
     nativeThreadPersisted: integer('native_thread_persisted', { mode: 'boolean' })
@@ -596,6 +600,7 @@ export const nativeAgentContexts = sqliteTable(
     rebuildMessageCount: integer('rebuild_message_count'),
     rebuiltThroughSequence: integer('rebuilt_through_sequence'),
     forkThroughSequence: integer('fork_through_sequence'),
+    occupiedFromGeneration: integer('occupied_from_generation'),
     deliveredCutoffIdsJson: text('delivered_cutoff_ids_json'),
     workspaceSyncJournalSeq: integer('workspace_sync_journal_seq').notNull().default(-1),
     updatedAt: text('updated_at').notNull(),
@@ -744,7 +749,9 @@ export const roleDelegations = sqliteTable(
     capability: text('capability', { enum: ['read_only', 'write'] }).notNull(),
     turnWriteAccess: text('turn_write_access', { enum: ['read_only', 'write'] }).notNull(),
     rolePersistence: text('role_persistence', { enum: ['persistent', 'ephemeral_cold'] }).notNull(),
-    contextMode: text('context_mode', { enum: ['clean_brief', 'incremental_handoff'] }),
+    contextMode: text('context_mode', {
+      enum: ['clean_brief', 'incremental_handoff', 'brief_on_demand'],
+    }).notNull(),
     resumeFromDelegationId: text('resume_from_delegation_id'),
     resumeFromRunId: text('resume_from_run_id'),
     goal: text('goal').notNull(),
@@ -765,6 +772,7 @@ export const roleDelegations = sqliteTable(
       ],
     }).notNull(),
     outcomeKind: text('outcome_kind', { enum: ['done', 'partial', 'blocked'] }),
+    outcomeCode: text('outcome_code'),
     repoModifiedPathsJson: text('repo_modified_paths_json'),
     approvalKind: text('approval_kind', {
       enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_write'],

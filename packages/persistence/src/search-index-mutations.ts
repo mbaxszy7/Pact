@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm'
 
 import {
+  projectAssistantDisplayText,
   WORKSPACE_SEARCH_DOC_MAX_BYTES,
   WORKSPACE_SEARCH_MAX_TITLE_CHARS,
   type WorkspaceSearchDbEntityKind,
@@ -8,6 +9,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { isSilentClarification } from './live-predicates.js'
 import {
   agentRuns,
   anchoredComments,
@@ -264,6 +266,7 @@ export function extractPlanTitle(planText: string): string {
 }
 
 interface SearchDocumentUpsertInput {
+  assistant?: boolean
   entityKind: WorkspaceSearchDbEntityKind
   entityId: string
   projectId: string
@@ -298,10 +301,13 @@ function upsertSearchDocumentTx(
 ): number {
   const title = normalizeSingleLine(doc.title)
   const subtitle = normalizeSingleLine(doc.subtitle)
-  const { text: bodyText, truncated } = truncateUtf8Bytes(
-    doc.bodyText,
-    WORKSPACE_SEARCH_DOC_MAX_BYTES,
-  )
+  const { text, truncated } = truncateUtf8Bytes(doc.bodyText, WORKSPACE_SEARCH_DOC_MAX_BYTES)
+  // Project the actual byte-bounded prefix so even a tag cut by the index cap is hidden.
+  const bodyText = doc.assistant ? projectAssistantDisplayText(text, { phase: 'preview' }) : text
+  if (doc.assistant && !bodyText.trim()) {
+    if (!options?.insertOnly) deleteSearchDocumentTx(db, doc.entityKind, doc.entityId)
+    return 0
+  }
   const indexedBytes =
     Buffer.byteLength(title, 'utf8') +
     Buffer.byteLength(subtitle, 'utf8') +
@@ -453,7 +459,8 @@ export function syncMessageSearchDocTx(
       agentId: conversationMessages.agentId,
       roleId: conversationMessages.roleId,
       roleDisplayName: conversationMessages.roleDisplayName,
-      content: conversationMessages.content,
+      silent: isSilentClarification(),
+      content: sql<string>`substr(${conversationMessages.content}, 1, ${WORKSPACE_SEARCH_DOC_MAX_BYTES + 1})`,
       state: conversationMessages.state,
       sequence: conversationMessages.sequence,
       updatedAt: conversationMessages.updatedAt,
@@ -471,8 +478,9 @@ export function syncMessageSearchDocTx(
   if (
     !row ||
     !row.isVisible ||
+    row.silent ||
     (row.state !== 'complete' && row.state !== 'incomplete') ||
-    row.content.trim().length === 0
+    !row.content.trim()
   ) {
     if (!options?.insertOnly) deleteSearchDocumentTx(db, 'message', messageId)
     return 0
@@ -493,6 +501,7 @@ export function syncMessageSearchDocTx(
       lineNumber: null,
       title: row.sessionTitle,
       subtitle: messageRoleLabel(row.role, row.agentId, row.roleId, row.roleDisplayName),
+      assistant: row.role === 'assistant',
       bodyText: row.content,
       isArchived: Boolean(row.sessionArchivedAt || row.sessionStatus === 'archived'),
       updatedAt: row.updatedAt,

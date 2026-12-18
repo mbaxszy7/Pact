@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import {
   delegationPermissionMode,
   type SessionRole,
+  type DelegatedWorkflowSources,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
@@ -15,6 +16,8 @@ import {
   type ContextMode,
   type ConversationPatch,
   type DelegationOutcomeKind,
+  type DelegationOutcomeCode,
+  type DelegationOutcome,
   type RevokeDelegationPolicyInput,
   type RoleDelegationApprovalKind,
   type RoleDelegationDecision,
@@ -30,6 +33,7 @@ import {
   agentEventJournal,
   agentRuns,
   collaborationInputs,
+  delegationRoleSnapshots,
   nativeAgentContexts,
   roleDelegations,
   sessions,
@@ -43,18 +47,20 @@ import {
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { freezeDelegatedWorkflowSources } from './delegated-workflow-sources.js'
 import { cancelSupersededClarificationTx } from './fanout-delegation-queries.js'
 import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import {
+  briefConflictOutcome,
   mergeDelegationRepoModifiedPathsTx,
   mergeStoredRepoModifiedEvidence,
 } from './role-delegation-audit-queries.js'
 import {
+  countRootDelegationUsage,
   cancelStaleRoleDelegationTx,
   resolveDelegationResumeTargetTx,
   clearAwaitingDelegationOnPlanTx,
-  ensureRootUserBatchGrantTx,
   evaluateRequiredApprovalKindTx,
   findRestartPausedWorkflowTaskForDelegation,
   isLeadRunSupersededTx,
@@ -687,6 +693,7 @@ export type BeginDelegatedSpecialistRunResult =
       readonly ok: true
       readonly run: AgentRun
       readonly executionRole: SessionRole
+      readonly delegatedWorkflowSources?: DelegatedWorkflowSources | undefined
       readonly delegation: StoredRoleDelegationRecord
       readonly resumeNativeSessionId?: string | undefined
       readonly patch?: ConversationPatch | undefined
@@ -713,7 +720,6 @@ export function beginDelegatedSpecialistRun(
     readonly runId?: string | undefined
     readonly effectivePermissionMode?: SessionPermissionMode | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
-    readonly inheritWorkflowScope?: boolean | undefined
     readonly authorization:
       | { readonly mode: 'user_approved'; readonly isGitRepo?: boolean | undefined }
       | { readonly mode: 'auto'; readonly isGitRepo: boolean }
@@ -845,6 +851,7 @@ export function beginDelegatedSpecialistRun(
         taskId: workflowTurns.taskId,
         stage: workflowTurns.stage,
         inputSequence: workflowTurns.inputSequence,
+        state: workflowTurns.stateJson,
         planBodyId: workflowTurns.planBodyId,
         planNativeId: workflowTurns.planNativeId,
         verdict: workflowTurns.verdict,
@@ -997,6 +1004,17 @@ export function beginDelegatedSpecialistRun(
     // Clamp permissionMode to 'ask' strictly for frozen workflow stages (e.g. /plan draft)
     // and Side Chats; custom read-only roles outside frozen stages inherit leadPermissionMode.
     const parentAuth = host.collaborationTurnAuthorization(delegation.parentRunId)
+    if (
+      parentAuth &&
+      (parentAuth.runId !== delegation.parentRunId ||
+        parentAuth.stage !== parentWfTurn?.stage ||
+        parentAuth.taskId !== parentWfTurn.taskId ||
+        parentAuth.inputSequence !== parentWfTurn.inputSequence ||
+        input.handoffSourceRefs?.length)
+    )
+      throw new RunOperationConflictError(
+        'Workflow delegation requires the exact frozen source scope.',
+      )
     const isStrictFrozen =
       session.parentSessionId !== null ||
       parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
@@ -1012,14 +1030,14 @@ export function beginDelegatedSpecialistRun(
       roleId: activeRole.id,
       capability: activeRole.capability,
       turnWriteAccess,
-      delegated: true,
+      invocation: {
+        kind: 'delegated',
+        resumeDelegationId:
+          delegation.resumeFromDelegationId ?? delegation.resumeFromRunId ?? undefined,
+      },
       isSideChat: session.parentSessionId !== null,
       strictFrozenReadOnly: isStrictFrozen,
-      requestedContextMode: delegation.contextMode,
-      resumeDelegationId: delegation.resumeFromDelegationId,
-      resumeFromRunId: delegation.resumeFromRunId,
-      inheritWorkflowScope: input.inheritWorkflowScope,
-      normalizeLegacy: true,
+      collaborationStage: parentAuth?.stage,
     })
     if (!policy.ok) {
       throw new RunOperationConflictError(policy.message)
@@ -1139,17 +1157,18 @@ export function beginDelegatedSpecialistRun(
         updatedAt: now,
       })
       .run()
-    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], Boolean(input.inheritWorkflowScope))
-    if (effectiveContextMode !== 'clean_brief') {
-      ensureRootUserBatchGrantTx(
-        host,
-        transaction,
-        runId,
-        delegation.sessionId,
-        delegation.rootUserMessageId,
-      )
-    }
-
+    const delegatedWorkflowSources =
+      parentAuth && parentWfTurn
+        ? freezeDelegatedWorkflowSources(
+            host,
+            runId,
+            delegation.sessionId,
+            parentAuth,
+            parentWfTurn.state,
+          )
+        : undefined
+    if (input.handoffSourceRefs?.length)
+      throw new RunOperationConflictError('Delegated roles cannot inherit chat handoff grants.')
     const updatedDelegation = transaction
       .update(roleDelegations)
       .set({
@@ -1200,6 +1219,7 @@ export function beginDelegatedSpecialistRun(
       kind: 'started' as const,
       run: startedRun,
       executionRole: activeRole,
+      delegatedWorkflowSources,
       delegation: updatedDelegation,
       ...(resumeNativeSessionId !== undefined ? { resumeNativeSessionId } : {}),
     }
@@ -1230,6 +1250,7 @@ export function beginDelegatedSpecialistRun(
     ok: true,
     run: created.run,
     executionRole: created.executionRole,
+    delegatedWorkflowSources: created.delegatedWorkflowSources,
     delegation: toDelegationRecord(created.delegation),
     ...(created.resumeNativeSessionId !== undefined
       ? { resumeNativeSessionId: created.resumeNativeSessionId }
@@ -1244,6 +1265,7 @@ export function settleDelegatedSpecialistRun(
     readonly delegationId: string
     readonly status: 'completed' | 'failed' | 'cancelled'
     readonly outcomeKind?: DelegationOutcomeKind | undefined
+    readonly outcomeCode?: DelegationOutcomeCode | undefined
     readonly repoModifiedPaths?: readonly string[] | undefined
     readonly repoModifiedPathHashes?: readonly string[] | undefined
     readonly repoModifiedTotalCount?: number | undefined
@@ -1257,6 +1279,7 @@ export function settleDelegatedSpecialistRun(
 ): {
   readonly updated: boolean
   readonly evidenceUpdated?: boolean | undefined
+  readonly delegationOutcome?: DelegationOutcome | undefined
   readonly delegation?: StoredRoleDelegationRecord | undefined
   readonly patch?: ConversationPatch | undefined
 } {
@@ -1268,6 +1291,7 @@ export function settleDelegatedSpecialistRun(
         : undefined
     const existingRow = transaction
       .select({
+        capability: roleDelegations.capability,
         id: roleDelegations.id,
         parentRunId: roleDelegations.parentRunId,
         nativeCallId: roleDelegations.nativeCallId,
@@ -1353,6 +1377,19 @@ export function settleDelegatedSpecialistRun(
             .trim()
             .slice(0, MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS)
         : undefined
+    // The settlement trigger drops the last active role snapshot. An unreadable
+    // first answer can still reopen that exact role revision for clarification.
+    const pausedReader =
+      input.declineReason === 'specialist_tail_unavailable' &&
+      existingRow.capability === 'read_only' &&
+      !existingClarStatus
+        ? transaction
+            .select()
+            .from(roleDelegations)
+            .where(eq(roleDelegations.id, input.delegationId))
+            .get()
+        : undefined
+    const frozenRole = pausedReader && resolveDelegationRoleTx(transaction, pausedReader)
     const allowedStatuses = input.expectedSpecialistRunId
       ? (['running'] as const)
       : (['queued_on_turn', 'awaiting_approval', 'approved', 'running'] as const)
@@ -1364,6 +1401,14 @@ export function settleDelegatedSpecialistRun(
           ? { clarificationJson: null }
           : {}),
         ...(input.outcomeKind !== undefined ? { outcomeKind: input.outcomeKind } : {}),
+        outcomeCode:
+          existingRow.capability === 'write' &&
+          input.expectedSpecialistRunId &&
+          input.status === 'completed' &&
+          input.outcomeKind === 'blocked' &&
+          input.outcomeCode === 'brief_conflict'
+            ? input.outcomeCode
+            : null,
         ...(mergedEvidence !== undefined ? { repoModifiedPathsJson: mergedEvidence.json } : {}),
         ...(summary !== undefined ? { resultSummary: summary } : {}),
         ...(input.declineReason !== undefined
@@ -1489,18 +1534,39 @@ export function settleDelegatedSpecialistRun(
         createdAt: now,
       })
     }
+    if (frozenRole)
+      transaction
+        .insert(delegationRoleSnapshots)
+        .values({
+          sessionId: row.sessionId,
+          roleId: row.targetRoleId,
+          revision: row.targetRoleRevision,
+          roleJson: JSON.stringify(frozenRole),
+        })
+        .onConflictDoNothing()
+        .run()
+    const delegationOutcome =
+      row.outcomeCode === 'brief_conflict' && row.specialistRunId
+        ? briefConflictOutcome(
+            transaction,
+            row,
+            row.specialistRunId,
+            countRootDelegationUsage(host, row.sessionId, row.rootUserMessageId).writeUsed,
+          )
+        : undefined
     appendAgentEvent(transaction, {
       sessionId: row.sessionId,
       runId: row.specialistRunId ?? row.parentRunId,
       eventType: `delegation.${input.status}`,
       payload: JSON.stringify({
+        delegationOutcome,
         delegationId: row.id,
         targetRoleSlug: row.targetRoleSlug,
         ...(input.declineReason ? { reason: input.declineReason } : {}),
       }),
       createdAt: now,
     })
-    return { kind: 'settled' as const, row }
+    return { kind: 'settled' as const, row, delegationOutcome }
   })
   if (!settled) return { updated: false }
   if (settled.kind === 'evidence_only') {
@@ -1513,6 +1579,7 @@ export function settleDelegatedSpecialistRun(
   return {
     updated: true,
     delegation: toDelegationRecord(settled.row),
+    delegationOutcome: settled.delegationOutcome,
     patch: host.metadataPatch(settled.row.sessionId, {
       fanoutBatchId: settled.row.fanoutBatchId ?? undefined,
       ...(settled.row.specialistRunId ? { extraRunIds: [settled.row.specialistRunId] } : {}),

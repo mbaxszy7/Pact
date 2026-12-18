@@ -5,6 +5,8 @@ import type { AgentRun, ConversationPatch, RuntimeAgentId } from '@pact/contract
 
 import {
   buildLeadCompactRosterPrompt,
+  classifySpecialistOutcome,
+  parseSpecialistNeedsLeadTag,
   isDelegationResult,
   parseLeadClarificationTag,
   LEAD_ROLE_ID,
@@ -19,6 +21,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import { WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE } from '../codex/types'
 import {
   hasPendingIsolatedAdapterForNativeSession,
+  recordResumeRejection,
   MAX_AGENT_OPERATIONS,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
   runAdapterKey,
@@ -31,11 +34,36 @@ import {
 } from './delegation-prep-slots'
 import {
   buildClarificationLeadPrompt,
-  buildInheritedWorkflowRefs,
   buildLeadResumePromptPayload,
   buildSpecialistTaskPrompt,
   categorizeSuggestedPaths,
 } from './role-delegation-prompt'
+
+// A failed read is not an empty answer. Both settlement and retry inspect the sealed output.
+export function terminalSpecialistOutcome(core: ConversationRuntimeCore, run: AgentRun) {
+  if (run.status !== 'completed' || !run.delegationId || run.roleId === LEAD_ROLE_ID)
+    return undefined
+  let tailText: string | undefined
+  try {
+    if (run.responseMessageId) {
+      tailText = core.conversations.messageTail(run.responseMessageId, run.sessionId, 8192)
+      if (tailText === undefined) return undefined
+    }
+  } catch {
+    return undefined
+  }
+  const needsLead =
+    run.roleCapability === 'read_only' && tailText
+      ? parseSpecialistNeedsLeadTag(tailText)
+      : undefined
+  const classified = classifySpecialistOutcome({ tailText })
+  return {
+    needsLead,
+    classified,
+    outcomeKind: needsLead ? ('blocked' as const) : classified.outcomeKind,
+    outcomeCode: run.roleCapability === 'write' ? classified.outcomeCode : undefined,
+  }
+}
 
 const MAX_RESOLUTION_FILES = 16
 
@@ -80,7 +108,7 @@ export interface RoleDelegationExecutionHost {
     unavailablePrefix?: string,
   ): ReturnType<typeof prepareSessionForDelegationSlot>
   publish(patch: ConversationPatch | undefined): void
-  readSpecialistResponseTail(run: AgentRun): string | undefined
+  readClarificationTail(run: AgentRun): string | undefined
   recordDelegationDiagnostic(input: {
     readonly phase: 'started' | 'failed' | 'blocked'
     readonly level?: 'info' | 'warn' | undefined
@@ -678,7 +706,7 @@ export class RoleDelegationExecution {
           options: freshDelegation.clarification.options,
         }
       : freshLeadRun.status === 'completed'
-        ? parseLeadClarificationTag(this.host.readSpecialistResponseTail(freshLeadRun) ?? '')
+        ? parseLeadClarificationTag(this.host.readClarificationTail(freshLeadRun) ?? '')
         : undefined
     if (!classified) return this.finishUnansweredClarification(freshDelegation)
     if (classified.kind === 'needs_user') {
@@ -728,11 +756,6 @@ export class RoleDelegationExecution {
       return this.host.core.conversations.metadataPatch(delegation.sessionId)
     }
     this.host.dispatchingDelegationIds.add(delegationId)
-
-    const parentWorkflowAuth = this.host.core.conversations.collaborationTurnAuthorization(
-      delegation.parentRunId,
-    )
-    const inheritWorkflowScope = Boolean(parentWorkflowAuth)
 
     // Perform ALL async preparation AND the synchronous slot handoff into `activeExecutions`
     // inside the unified global slot without gap; Layer-3 Git snapshots are owned per `run.id`
@@ -816,7 +839,6 @@ export class RoleDelegationExecution {
               return { kind: 'patch' as const, patch: waiting.patch }
             }
           }
-          let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
           const parentAuth = this.host.core.conversations.collaborationTurnAuthorization(
             delegation.parentRunId,
           )
@@ -831,49 +853,48 @@ export class RoleDelegationExecution {
             roleId: delegation.targetRoleId,
             capability: delegation.capability,
             turnWriteAccess: delegation.turnWriteAccess,
-            delegated: true,
+            invocation: {
+              kind: 'delegated',
+              resumeDelegationId:
+                delegation.resumeFromDelegationId ?? delegation.resumeFromRunId ?? undefined,
+            },
             isSideChat: isSideChatSession,
             strictFrozenReadOnly: isStrictFrozen,
-            requestedContextMode: delegation.contextMode,
-            resumeDelegationId: delegation.resumeFromDelegationId,
-            resumeFromRunId: delegation.resumeFromRunId,
-            inheritWorkflowScope,
-            normalizeLegacy: true,
+            collaborationStage: parentAuth?.stage,
           })
           if (!executionPolicy.ok) {
             return { kind: 'prep_error' as const, reason: executionPolicy.message }
           }
-          const effectiveContextMode = executionPolicy.contextMode
           const effectiveRolePersistence = executionPolicy.rolePersistence
-          const fanoutCutoff = delegation.fanoutBatchId
+          const cutoff = delegation.fanoutBatchId
             ? this.host.getOrFreezeFanoutContextCutoff(
                 delegation.sessionId,
                 delegation.fanoutBatchId,
               )
             : undefined
+          let handoff: Awaited<ReturnType<ConversationRuntimeCore['collectHandoff']>>
           try {
             handoff = await this.host.core.collectHandoff(
               delegation.sessionId,
               delegation.targetAgentId,
               prepSignal,
               undefined,
-              fanoutCutoff?.messageThroughSequence,
-              inheritWorkflowScope,
+              cutoff?.messageThroughSequence,
+              Boolean(parentAuth),
               delegation.targetRoleId,
               effectiveRolePersistence,
-              effectiveContextMode,
-              fanoutCutoff?.activityThroughSequence,
+              executionPolicy.contextMode,
+              cutoff?.activityThroughSequence,
             )
           } catch (error) {
             if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
             return {
               kind: 'prep_error' as const,
-              reason:
-                prepSignal.reason === this.host.prepTimeoutReason
-                  ? 'prep_timeout'
-                  : error instanceof Error
-                    ? `handoff_failed: ${error.message}`
-                    : 'handoff_failed: Specialist handoff preparation failed.',
+              reason: prepSignal.aborted
+                ? 'prep_timeout'
+                : error instanceof Error
+                  ? 'handoff_failed: ' + error.message
+                  : 'handoff_failed',
             }
           }
           if (this.host.isPrepCancelled(prepSignal)) return { kind: 'stopped' as const }
@@ -954,19 +975,7 @@ export class RoleDelegationExecution {
             resolveActiveRoles(session.settings.roles),
             latest.targetRoleId,
           )
-          const inheritedWorkflowRefs = buildInheritedWorkflowRefs(
-            parentWorkflowAuth,
-            parentWorkflowAuth
-              ? this.host.core.conversations.collaboration(latest.sessionId)
-              : undefined,
-          )
           if (this.host.isDelegationBreakerPaused(latest)) return { kind: 'deferred' as const }
-          const isStrictFrozenDelegation = Boolean(
-            session.parentSessionId ||
-            (parentWorkflowAuth &&
-              (parentWorkflowAuth.replyIntentBasis?.kind === 'ask_only' ||
-                !['implement', 'repair', 'collaborate'].includes(parentWorkflowAuth.stage))),
-          )
           let specialistPrompt: ReturnType<
             ConversationRuntimeCore['contextBroker']['buildPromptEnvelope']
           >
@@ -974,10 +983,8 @@ export class RoleDelegationExecution {
             const categorizedPaths = categorizeSuggestedPaths(
               prepared.value.projectDirectory,
               latest.suggestedPaths,
-              { allowTmpdir: !isStrictFrozenDelegation },
+              { allowTmpdir: !isStrictFrozen },
             )
-            const suppressRootUserInput =
-              !inheritWorkflowScope && effectiveContextMode === 'clean_brief'
             specialistPrompt = this.host.core.contextBroker.buildPromptEnvelope({
               sessionId: latest.sessionId,
               message: {
@@ -993,11 +1000,10 @@ export class RoleDelegationExecution {
                   tmpPaths: categorizedPaths.tmpPaths,
                   writeScope: activeRole?.writeScope,
                   turnWriteAccess: latest.turnWriteAccess,
-                  strictFrozenReadOnly: isStrictFrozenDelegation,
+                  strictFrozenReadOnly: isStrictFrozen,
                   ...(latest.resumeFromDelegationId || latest.resumeFromRunId
                     ? { resumedFromDelegation: true }
                     : {}),
-                  ...(inheritedWorkflowRefs.length > 0 ? { inheritedWorkflowRefs } : {}),
                   ...(latest.clarification?.status === 'answered' &&
                   latest.clarification.answer &&
                   latest.clarification.resolvedBy
@@ -1013,7 +1019,8 @@ export class RoleDelegationExecution {
               },
               comments: [],
               handoff,
-              ...(suppressRootUserInput ? { pendingImages: [], suppressInputBatch: true } : {}),
+              pendingImages: [],
+              suppressInputBatch: true,
               suppressSkillInvocation: true,
             })
             specialistPrompt.targetAgentId = latest.targetAgentId
@@ -1061,6 +1068,11 @@ export class RoleDelegationExecution {
                 sourceNativeSessionId,
               )
             ) {
+              recordResumeRejection(
+                { sessionId: latest.sessionId, agentId: latest.targetAgentId },
+                'delegated',
+                'adapter_cleanup_pending',
+              )
               return { kind: 'deferred' as const }
             }
           }
@@ -1103,8 +1115,6 @@ export class RoleDelegationExecution {
             started = this.host.core.conversations.beginDelegatedSpecialistRun({
               delegationId: latest.id,
               runId: preallocatedRunId,
-              handoffSourceRefs: handoff.sourceRefs,
-              inheritWorkflowScope,
               authorization: effectiveAuthorization,
             })
           } catch (error) {
@@ -1143,6 +1153,7 @@ export class RoleDelegationExecution {
                 started.run.sessionId,
                 started.run.settingsRevision,
               ) ?? session.settings
+            specialistPrompt.delegatedWorkflowSources = started.delegatedWorkflowSources
             this.host.publish(started.patch)
             void this.host.core.executor.execute(
               started.run,
@@ -1757,6 +1768,7 @@ export class RoleDelegationExecution {
             isResumeThreadUnavailable(item) ? { ...item, resumeThreadUnavailable: true } : item
           const { resolutions, resolution, resumeInstruction } = buildLeadResumePromptPayload({
             settledDelegation: withResumeStatus(settledDelegation),
+            delegationOutcome: resumed.delegationOutcome,
             reportRef,
             batchDelegations: batchDelegations?.map((entry) => ({
               delegation: withResumeStatus(entry.delegation),
@@ -1780,7 +1792,8 @@ export class RoleDelegationExecution {
           leadPrompt.targetAgentId = run.agentId
           if (compactRoster) leadPrompt.compactRoster = compactRoster
           leadPrompt.delegationResolution = resolution
-          if (resolutions.length > 1) leadPrompt.delegationResolutions = resolutions
+          if (resolutions.length > 1 || resolution.outcomeCode)
+            leadPrompt.delegationResolutions = resolutions
           if (collaboration) leadPrompt.collaboration = collaboration
           if (collaborationAuthorization) {
             leadPrompt.collaborationAuthorization = collaborationAuthorization

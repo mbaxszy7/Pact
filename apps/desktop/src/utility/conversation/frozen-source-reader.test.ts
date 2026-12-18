@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { resolve } from 'node:path'
@@ -10,6 +11,7 @@ import {
   collaborationSourceNativeProofSchema,
   type CollaborationSourceWireRead,
   type CollaborationSourceReadResult,
+  diagnosticEventSchema,
   sourceReadCallIdentity,
   sourceReadDiagnosticSchema,
   COLLABORATION_PAGE_BYTES,
@@ -17,11 +19,19 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
+import {
+  conversationMessages,
+  conversationCutoffs,
+  collaborationTasks,
+  workflowTurns,
+} from '@pact/persistence/schema'
 
 import { assembleFrozenBatch } from '../../../../../tests/e2e/frozen-batch-evidence.js'
 import * as sourceLog from '../../diagnostics/utility-log'
+import { AgyRunMcpServer } from './agy/peer-mcp-server'
 import { FrozenSourceReader, readFrozenSourceTool } from './frozen-source-reader'
 import { PactPeerToolServer } from './pact-peer-tool-server'
+import { SessionControlToolBroker } from './session-control-tools'
 
 const databases: PactDatabase[] = []
 const readers: FrozenSourceReader[] = []
@@ -30,12 +40,10 @@ afterEach(() => {
   for (const db of databases.splice(0)) db.close()
 })
 
-async function fixture(
-  originalBatch = false,
-  userInformation?: import('@pact/contracts').UserInformationDeclaration,
-) {
+async function sessionFixture(measurePerformance = false) {
   const db = await PactDatabase.open({
     filePath: ':memory:',
+    measurePerformance,
     migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
   })
   databases.push(db)
@@ -56,7 +64,14 @@ async function fixture(
       roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
-  const repo = db.conversationRepository
+  return { db, sessionId, repo: db.conversationRepository }
+}
+
+async function fixture(
+  originalBatch = false,
+  userInformation?: import('@pact/contracts').UserInformationDeclaration,
+) {
+  const { db, sessionId, repo } = await sessionFixture()
   const content = 'Complete immutable user text αβ🤝\n'.repeat(900)
   const started = repo.beginRun({
     sessionId,
@@ -80,9 +95,7 @@ async function fixture(
     repo,
     () => active,
     () => batch.id,
-    undefined,
-    signal.signal,
-    originalBatch ? batch.id : undefined,
+    { signal: signal.signal, originalBatchId: originalBatch ? batch.id : undefined },
   )
   readers.push(reader)
   return {
@@ -148,6 +161,44 @@ describe('FrozenSourceReader', () => {
       effort: null,
     })
     const batch = f.repo.inputBatchForRun(next.run.id)!
+    const history = new FrozenSourceReader(
+      f.reader.identity,
+      f.sessionId,
+      f.repo,
+      () => true,
+      () => undefined,
+      { agentId: 'codex', history: { throughSequence: 100 } },
+    )
+    readers.push(history)
+    const target = {
+      ...history.identity,
+      source: 'session_history',
+      messageId: next.run.userMessageId,
+      offset: 0,
+    }
+    let commentPage = history.read({ ...target, part: 'comments' }).page
+    const frozenIds: string[] = []
+    for (;;) {
+      for (const item of commentPage.items ?? []) {
+        const comment: { commentId: string; body: string } = JSON.parse(
+          history.read(item.commentRead).page.text,
+        )
+        expect(comment.body).toBe(`Comment ${frozenIds.length} αβ🤝`)
+        frozenIds.push(comment.commentId)
+      }
+      if (!commentPage.nextRead) break
+      commentPage = history.read(commentPage.nextRead).page
+    }
+    expect(frozenIds).toEqual(commentIds)
+    expect(() =>
+      history.read({
+        ...target,
+        part: 'comment',
+        messageId: f.started.run.userMessageId,
+        commentId: commentIds[0],
+      }),
+    ).toThrow(/unauthorized/u)
+
     const reader = new FrozenSourceReader(
       { runId: next.run.id, grant: randomUUID() },
       f.sessionId,
@@ -190,9 +241,7 @@ describe('FrozenSourceReader', () => {
         f.repo,
         () => true,
         () => batch.id,
-        undefined,
-        undefined,
-        batch.id,
+        { originalBatchId: batch.id },
       ),
       root = { threadId: randomUUID(), turnId: randomUUID() }
     readers.push(nativeReader)
@@ -217,6 +266,25 @@ describe('FrozenSourceReader', () => {
       nativeRequest = page.nextRead
     }
     expect(nativeComments).toEqual(commentIds)
+    // Fork materializes a new client nonce while retaining the message binding.
+    f.db.drizzle.run(
+      sql`UPDATE conversation_input_batches SET client_message_id=${randomUUID()} WHERE id=${batch.id}`,
+    )
+    f.db.drizzle.run(
+      sql`UPDATE conversation_input_batch_members SET comment_revision=comment_revision+1 WHERE comment_id=${commentIds[0]}`,
+    )
+    expect(() => history.read({ ...target, part: 'comment', commentId: commentIds[0] })).toThrow(
+      /revision_changed/u,
+    )
+    f.db.drizzle.run(
+      sql`UPDATE conversation_input_batch_members SET comment_revision=comment_revision-1 WHERE comment_id=${commentIds[0]}`,
+    )
+    f.db.drizzle.run(
+      sql`UPDATE conversation_input_batch_members SET anchor_json='{' WHERE comment_id=${commentIds[0]}`,
+    )
+    expect(() => history.read({ ...target, part: 'comment', commentId: commentIds[0] })).toThrow(
+      /source_corrupt/u,
+    )
     const alternating = captured.sourceReference.map(
       (_page, index) => captured[index % 2 ? 'legacy' : 'sourceReference'][index]!,
     )
@@ -231,11 +299,7 @@ describe('FrozenSourceReader', () => {
     const f = await fixture(),
       server = new PactPeerToolServer()
     const url = await server.start()
-    const legacy = (raw: unknown) => {
-      const { binding: _binding, nextRead: _nextRead, ...page } = f.reader.read(raw).page
-      return page
-    }
-    server.beginTurn('claude', false, undefined, false, legacy, f.reader.identity, f.reader)
+    server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
     const reference = f.reader.navigation(
       { source: 'document', document: f.body },
       'sourceReference',
@@ -279,7 +343,7 @@ describe('FrozenSourceReader', () => {
         text = '',
         pages = 0
       for (;;) {
-        const result = readFrozenSourceTool(f.reader.identity, request, f.reader, undefined)
+        const result = readFrozenSourceTool(f.reader.identity, request, f.reader).page
         expect(result).toHaveProperty('binding.submitted', form)
         expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(48 * 1024)
         expect(result.offset).toBe(text.length)
@@ -387,7 +451,7 @@ it('authenticated native entry keeps complete navigation, pagination and a bound
     server = new PactPeerToolServer(),
     root = { threadId: randomUUID(), turnId: randomUUID() }
   try {
-    server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+    server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
     server.bindNativeSourceRoot(
       f.reader.identity,
       { ...root, executorId: randomUUID() },
@@ -396,7 +460,7 @@ it('authenticated native entry keeps complete navigation, pagination and a bound
     const url = await server.start(),
       args = f.reader.navigation({ source: 'batch', batchId: f.batch.id }, 'nativeRoot')
     expect(() => f.reader.read(args)).toThrow(/Unrecognized key/u)
-    expect(() => readFrozenSourceTool(f.reader.identity, args, f.reader, undefined)).toThrow(
+    expect(() => readFrozenSourceTool(f.reader.identity, args, f.reader)).toThrow(
       /Unrecognized key/u,
     )
     const reply = await nativeSourceCall(url, args, nativeSourceMeta(root)),
@@ -482,7 +546,7 @@ it.each([
     }
   let current = true
   try {
-    server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+    server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
     if (kind !== 'before-ack')
       server.bindNativeSourceRoot(
         f.reader.identity,
@@ -548,7 +612,7 @@ it('native Root retirement cannot adopt or revoke a replacement owner', async ()
   const oldRead = vi.spyOn(old.reader, 'readNativeRoot'),
     nextRead = vi.spyOn(next.reader, 'readNativeRoot')
   try {
-    server.beginTurn('claude', false, undefined, false, undefined, old.reader.identity, old.reader)
+    server.beginTurn('claude', false, undefined, false, old.reader.identity, old.reader)
     server.bindNativeSourceRoot(
       old.reader.identity,
       { ...root, executorId: randomUUID() },
@@ -558,15 +622,7 @@ it('native Root retirement cannot adopt or revoke a replacement owner', async ()
       oldArgs = old.reader.navigation({ source: 'batch', batchId: old.batch.id }, 'nativeRoot')
     server.retireSourceReader(old.reader.identity)
     const nextRoot = { threadId: root.threadId, turnId: randomUUID() }
-    server.beginTurn(
-      'claude',
-      false,
-      undefined,
-      false,
-      undefined,
-      next.reader.identity,
-      next.reader,
-    )
+    server.beginTurn('claude', false, undefined, false, next.reader.identity, next.reader)
     server.bindNativeSourceRoot(
       next.reader.identity,
       { ...nextRoot, executorId: randomUUID() },
@@ -599,7 +655,7 @@ it('native authentication preserves Repository document authorization and refuse
     root = { threadId: randomUUID(), turnId: randomUUID() },
     bodyRead = vi.spyOn(f.repo, 'readPage')
   try {
-    server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+    server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
     server.bindNativeSourceRoot(
       f.reader.identity,
       { ...root, executorId: randomUUID() },
@@ -657,15 +713,7 @@ it.each(['replacement', 'dispose'] as const)(
       nextRead = vi.spyOn(next.reader, 'readNativeRoot')
     let closing: Promise<void> | undefined
     try {
-      server.beginTurn(
-        'claude',
-        false,
-        undefined,
-        false,
-        undefined,
-        old.reader.identity,
-        old.reader,
-      )
+      server.beginTurn('claude', false, undefined, false, old.reader.identity, old.reader)
       server.bindNativeSourceRoot(
         old.reader.identity,
         { ...root, executorId: randomUUID() },
@@ -715,15 +763,7 @@ it.each(['replacement', 'dispose'] as const)(
       if (action === 'dispose') closing = server.dispose()
       else {
         server.retireSourceReader(old.reader.identity)
-        server.beginTurn(
-          'claude',
-          false,
-          undefined,
-          false,
-          undefined,
-          next.reader.identity,
-          next.reader,
-        )
+        server.beginTurn('claude', false, undefined, false, next.reader.identity, next.reader)
         server.bindNativeSourceRoot(
           next.reader.identity,
           { ...nextRoot, executorId: randomUUID() },
@@ -751,9 +791,7 @@ it('root_batch freezes the original selection independently from the legacy defa
       f.repo,
       () => true,
       () => later,
-      undefined,
-      undefined,
-      f.batch.id,
+      { originalBatchId: f.batch.id },
     )
   readers.push(reader)
   const request = { context: 'native-root-v1', source: 'root_batch', offset: 0 }
@@ -816,7 +854,7 @@ it.each(['valid', 'before-ack', 'wrong-root', 'mixed-correct-batch', 'retired'])
       read = vi.spyOn(f.reader, 'readNativeRoot'),
       args: Record<string, unknown> = { context: 'native-root-v1', source: 'root_batch', offset: 0 }
     try {
-      server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+      server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
       if (mode !== 'before-ack')
         server.bindNativeSourceRoot(
           f.reader.identity,
@@ -937,7 +975,7 @@ it.each([
       }
       if (mode === 'no_owner') server.beginTurn('claude', false)
       else {
-        server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+        server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
         server.bindNativeSourceRoot(
           f.reader.identity,
           { ...root, executorId: randomUUID() },
@@ -1018,7 +1056,7 @@ it('a failing diagnostic writer cannot change the source refusal response', asyn
     throw Error('PRIVATE_WRITER_FAILURE')
   })
   try {
-    server.beginTurn('claude', false, undefined, false, undefined, f.reader.identity, f.reader)
+    server.beginTurn('claude', false, undefined, false, f.reader.identity, f.reader)
     server.bindNativeSourceRoot(
       f.reader.identity,
       { ...root, executorId: randomUUID() },
@@ -1088,7 +1126,7 @@ it('current document selectors retain complete Unicode pages, canonical authoriz
     server = new PactPeerToolServer(),
     authorized = vi.spyOn(f.repo, 'sourceDocumentAuthorized')
   try {
-    server.beginTurn('codex', false, undefined, false, undefined, f.reader.identity, f.reader)
+    server.beginTurn('codex', false, undefined, false, f.reader.identity, f.reader)
     server.bindNativeSourceRoot(
       f.reader.identity,
       { ...root, executorId: randomUUID() },
@@ -1324,4 +1362,580 @@ it('navigates and reads all 4 cutoff parts (catalog, message, comments, comment)
   // Revoking cutoff immediately blocks further reads!
   f.reader.revokeCutoffs([cutoffId])
   expect(() => f.reader.readNativeRoot(catalogNav, root)).toThrow(/repository_scope|cutoff/iu)
+})
+
+describe('session_history', () => {
+  it('walks 500 turns newest first within the actual wire budget and binds each message revision', async () => {
+    const { db, sessionId, repo } = await sessionFixture(true)
+    const earlierId = randomUUID()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: earlierId,
+        sessionId,
+        role: 'user',
+        state: 'complete',
+        sequence: 0,
+        content: 'excluded',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      })
+      .run()
+    const createdAt = new Date().toISOString()
+    const large = '😀\\\"\n'.repeat(6000) + 'end'
+    const messages = Array.from({ length: 1000 }, (_, index) => ({
+      id: randomUUID(),
+      sessionId,
+      sequence: index + 1,
+      createdAt,
+      updatedAt: createdAt,
+      role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      state: 'complete' as const,
+      content:
+        index === 999
+          ? large + '\n<pact_outcome status="done"/>'
+          : '😀'.repeat(120) +
+            'x'.repeat(8500) +
+            'visible ' +
+            index +
+            '\n<pact_outcome status="done"/>',
+    }))
+    for (let i = 0; i < messages.length; i += 50)
+      db.drizzle
+        .insert(conversationMessages)
+        .values(messages.slice(i, i + 50))
+        .run()
+    const current = vi.fn<() => boolean>(() => true)
+    const reader = new FrozenSourceReader(
+      { runId: randomUUID(), grant: randomUUID() },
+      sessionId,
+      repo,
+      current,
+      () => undefined,
+      { agentId: 'codex', history: { throughSequence: 1000, afterSequence: 0 } },
+    )
+    readers.push(reader)
+    const request = { source: 'session_history', part: 'catalog' } as const
+    const before = db.performanceDiagnostics()!.sqlite.queryPlans.length
+    const sequences: number[] = []
+    let next: unknown = reader.navigation(request, 'sourceReference')
+    let firstRead: unknown
+    while (next) {
+      current.mockClear()
+      const { page } = reader.read(next)
+      expect(current.mock.calls.length).toBeLessThanOrEqual(5)
+      const rows: { items: Array<{ sequence: number; messageRead: unknown; preview: string }> } =
+        JSON.parse(page.text)
+      expect(rows.items.length).toBeLessThanOrEqual(24)
+      expect(
+        Buffer.byteLength(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { content: [{ type: 'text', text: JSON.stringify(page) }] },
+          }),
+        ),
+      ).toBeLessThanOrEqual(COLLABORATION_PAGE_BYTES)
+      firstRead ??= rows.items[0]?.messageRead
+      for (const row of rows.items) {
+        expect(row.preview.length).toBeLessThanOrEqual(160)
+        sequences.push(row.sequence)
+      }
+      if (sequences.length > 1000 || !rows.items.length) throw Error('Catalog did not advance')
+      next = page.nextRead
+    }
+    expect(sequences).toEqual(messages.map((m) => m.sequence).toReversed())
+    const perf = db.performanceDiagnostics()!.sqlite
+    const plans = perf.queryPlans
+      .slice(before)
+      .flatMap((plan) => plan.details)
+      .join('\n')
+    expect(perf.firstPlanFailure).toBeUndefined()
+    expect(plans).toContain('conversation_messages_session_visible_sequence_idx')
+    expect(plans).not.toMatch(/SCAN (?:m|conversation_messages|b)\b|TEMP B-TREE/u)
+    let restored = ''
+    next = firstRead
+    while (next) {
+      const { page } = reader.read(next)
+      restored += page.text
+      expect(page.nextOffset).toBe(restored === large ? null : Buffer.byteLength(restored))
+      next = page.nextRead
+    }
+    expect(restored).toBe(large)
+    const messageId = messages.at(-1)!.id
+    const direct = {
+      ...reader.identity,
+      source: 'session_history',
+      part: 'message',
+      messageId,
+      offset: 0,
+    }
+    const continuation = reader.read(direct).page.nextRead
+    expect(continuation?.revision).toBe(0)
+    expect(() => reader.read({ ...direct, offset: 1 })).toThrow(/invalid_offset/u)
+    db.drizzle.run(
+      sql`UPDATE conversation_messages SET content_revision=content_revision+1 WHERE id=${messageId}`,
+    )
+    expect(() => reader.read(firstRead)).toThrow(/revision_changed/u)
+    expect(() => reader.read(continuation)).toThrow(/revision_changed/u)
+    expect(() =>
+      reader.read({
+        ...reader.identity,
+        source: 'session_history',
+        part: 'message',
+        messageId: earlierId,
+        offset: 0,
+      }),
+    ).toThrow(/unauthorized/u)
+    expect(() =>
+      reader.read({ ...reader.identity, ...request, throughSequence: 1002, offset: 0 }),
+    ).toThrow(/Unrecognized/u)
+  })
+
+  it('denies implicit grants, adds signed search navigation only with history and rejects corrupt terminals', async () => {
+    const f = await fixture()
+    const identity = f.reader.identity
+    const messageId = f.started.run.userMessageId
+    const query = { ...identity, source: 'search', query: 'immutable', offset: 0 }
+    const catalog = { ...identity, source: 'session_history', part: 'catalog', offset: 0 }
+    expect(() => f.reader.read(query)).toThrow(/authorized/u)
+    expect(() => f.reader.read(catalog)).toThrow(/authorized/u)
+    const snapshot = {
+      terminalId: randomUUID(),
+      title: 'build',
+      state: 'exited',
+      exitCode: 1,
+      excerpt: 'failure\n' + '🤝'.repeat(1900),
+      truncated: false,
+      capturedAt: new Date().toISOString(),
+      cwd: '/workspace',
+    }
+    const json = JSON.stringify([
+      snapshot,
+      { ...snapshot, terminalId: randomUUID(), excerpt: 'second' },
+    ])
+    f.db.drizzle.run(
+      sql`UPDATE conversation_messages SET terminal_attachments_json=${json} WHERE id=${messageId}`,
+    )
+    const searchOnly = new FrozenSourceReader(
+      identity,
+      f.sessionId,
+      f.repo,
+      () => true,
+      () => undefined,
+      { agentId: 'codex', allowSessionSearch: true, maxSearchSequence: 0 },
+    )
+    readers.push(searchOnly)
+    expect(searchOnly.read(query).page.text).not.toContain('messageRead')
+    expect(() => searchOnly.read(catalog)).toThrow(/authorized/u)
+    const reader = new FrozenSourceReader(
+      identity,
+      f.sessionId,
+      f.repo,
+      () => true,
+      () => undefined,
+      { agentId: 'codex', allowSessionSearch: true, history: { throughSequence: 0 } },
+    )
+    readers.push(reader)
+    const root = { threadId: randomUUID(), turnId: randomUUID() }
+    for (const form of ['legacy', 'sourceReference', 'nativeRoot'] as const) {
+      const read = (args: unknown) =>
+        form === 'nativeRoot' ? reader.readNativeRoot(args, root).page : reader.read(args).page
+      const result = read(reader.navigation({ source: 'search', query: 'immutable' }, form))
+      const search: { hits: Array<{ messageRead: unknown; terminalRead: unknown }> } = JSON.parse(
+        result.text,
+      )
+      const hit = search.hits[0]!
+      expect(read(hit.messageRead).text).toContain('immutable')
+      expect(read(hit.terminalRead).text).toBe(json)
+      const one = read(
+        reader.navigation(
+          { source: 'session_history', part: 'terminal', messageId, ordinal: 1 },
+          form,
+        ),
+      )
+      expect(JSON.parse(one.text)).toMatchObject({ excerpt: 'second' })
+    }
+    f.db.drizzle.run(
+      sql`UPDATE conversation_messages SET terminal_attachments_json=NULL WHERE id=${messageId}`,
+    )
+    expect(() => reader.read({ ...catalog, part: 'terminal', messageId })).toThrow(
+      /source_missing/u,
+    )
+    for (const broken of ['{', '[{"title":"bad"}]']) {
+      f.db.drizzle.run(
+        sql`UPDATE conversation_messages SET terminal_attachments_json=${broken} WHERE id=${messageId}`,
+      )
+      expect(() => reader.read({ ...catalog, part: 'terminal', messageId })).toThrow(
+        /source_corrupt/u,
+      )
+    }
+  })
+
+  it('checks the originating message on every cutoff page without granting the cutoff globally', async () => {
+    const f = await fixture()
+    const sideChatId = f.repo.createSideChat({
+      origin: 'btw',
+      operationId: randomUUID(),
+      parentSessionId: f.sessionId,
+    }).sideChat.id
+    const cutoffId = randomUUID()
+    const createdAt = new Date().toISOString()
+    f.db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: randomUUID(),
+        sessionId: sideChatId,
+        role: 'user',
+        content: 'side evidence',
+        state: 'complete',
+        sequence: 0,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run()
+    f.db.drizzle
+      .insert(conversationCutoffs)
+      .values({
+        id: cutoffId,
+        sourceSessionId: sideChatId,
+        ownerKind: 'sync_main',
+        ownerOperationId: randomUUID(),
+        maxMessageSequence: 0,
+        sessionMutationSeq: 1,
+        createdAt,
+      })
+      .run()
+    const messageId = f.started.run.userMessageId
+    f.db.drizzle.run(
+      sql`UPDATE conversation_messages SET origin_side_chat_json=${JSON.stringify({ sideChatId, cutoffId, sideChatTitle: 'Side' })} WHERE id=${messageId}`,
+    )
+    const reader = new FrozenSourceReader(
+      f.reader.identity,
+      f.sessionId,
+      f.repo,
+      () => true,
+      () => undefined,
+      { agentId: 'codex', history: { throughSequence: 0 } },
+    )
+    readers.push(reader)
+    const catalog = reader.read(
+      reader.navigation({ source: 'session_history', part: 'catalog' }, 'sourceReference'),
+    ).page
+    const cutoffRead = catalog.items![0]!.cutoffRead!
+    const child = reader.read(cutoffRead).page.items![0]!.messageRead!
+    expect(reader.read(child).page.text).toBe('side evidence')
+    expect(() =>
+      reader.read({ ...reader.identity, source: 'cutoff', part: 'catalog', offset: 0, cutoffId }),
+    ).toThrow(/outside this Run/u)
+    f.db.drizzle.run(sql`UPDATE conversation_messages SET is_visible=0 WHERE id=${messageId}`)
+    expect(() => reader.read(cutoffRead)).toThrow(/unauthorized/u)
+    expect(() => reader.read(child)).toThrow(/unauthorized/u)
+  })
+})
+
+it('rechecks ask_only for every session_history target, all search paths, handoff and same-session reads', async () => {
+  const f = await fixture()
+  const { db, sessionId, repo, started } = f
+  const runId = started.run.id
+  const sideChatSessionId = repo.createSideChat({
+    origin: 'btw',
+    operationId: randomUUID(),
+    parentSessionId: sessionId,
+  }).sideChat.id
+  repo.applyEvent(sessionId, runId, { type: 'turn.started', agentId: 'codex', turnId: 'question' })
+  repo.applyEvent(sessionId, runId, {
+    type: 'text.completed',
+    agentId: 'codex',
+    turnId: 'question',
+    outputId: 'answer',
+    text: 'immutable private reply',
+  })
+  repo.applyEvent(sessionId, runId, {
+    type: 'turn.completed',
+    agentId: 'codex',
+    turnId: 'question',
+    outcome: 'completed',
+  })
+  const throughSequence = repo.handoffRange(sessionId, 'claude').throughSequence
+  const reader = new FrozenSourceReader(
+    f.reader.identity,
+    sessionId,
+    repo,
+    () => true,
+    () => undefined,
+    { agentId: 'codex', allowSessionSearch: true, history: { throughSequence } },
+  )
+  readers.push(reader)
+  const request = { ...reader.identity, source: 'session_history', part: 'catalog', offset: 0 }
+  const initial = reader.read(request).page
+  expect(initial.items).toHaveLength(2)
+  const lookup = (query: string) =>
+    repo.searchSessionMessages(sessionId, query, { maxSequence: throughSequence }).hits
+  expect(lookup('immutable')).toHaveLength(2)
+  expect(lookup('im')).toHaveLength(2)
+  const taskId = randomUUID()
+  const now = new Date().toISOString()
+  db.drizzle
+    .insert(collaborationTasks)
+    .values({ id: taskId, sessionId, stateJson: '{}', active: false, updatedAt: now })
+    .run()
+  db.drizzle
+    .insert(workflowTurns)
+    .values({
+      runId,
+      taskId,
+      stage: 'reply',
+      actor: 'codex',
+      inputSequence: 1,
+      authorizationJson: JSON.stringify({ replyIntentBasis: { kind: 'ask_only' } }),
+      stateJson: '{}',
+      createdAt: now,
+    })
+    .run()
+  db.drizzle
+    .run(sql`INSERT INTO agent_run_activities(id,session_id,run_id,agent_id,native_id,kind,title,status,sequence,created_at,updated_at)
+    VALUES (${randomUUID()},${sessionId},${runId},'codex','t','tool','secret-error','failed',1,${now},${now})`)
+  db.drizzle
+    .insert(conversationMessages)
+    .values({
+      id: randomUUID(),
+      sessionId,
+      role: 'assistant',
+      state: 'complete',
+      sequence: throughSequence + 2,
+      content: 'immutable detached',
+      sourceMessageId: started.run.userMessageId,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run()
+  const checkIsolation = () => {
+    expect(JSON.stringify(db.sessionRepository.readForSessionControl({ sessionId }))).not.toContain(
+      'immutable',
+    )
+    expect(
+      JSON.stringify(
+        db.sessionRepository.readParentForSideChat({ sideChatSessionId, afterSequence: -1 }),
+      ),
+    ).not.toContain('immutable')
+    expect(repo.readRecentActivityErrorSummary(sessionId)).toEqual([])
+  }
+  checkIsolation()
+  for (const item of initial.items!)
+    expect(() => reader.read(item.messageRead)).toThrow(/unauthorized/u)
+  expect(reader.read(request).page.items).toEqual([])
+  for (const part of ['comments', 'comment', 'terminal']) {
+    expect(() =>
+      reader.read({
+        ...request,
+        part,
+        messageId: started.run.userMessageId,
+        ...(part === 'comment' ? { commentId: randomUUID() } : {}),
+      }),
+    ).toThrow(/unauthorized/u)
+  }
+  expect(lookup('immutable')).toEqual([])
+  expect(lookup('im')).toEqual([])
+  db.drizzle.run(
+    sql`DELETE FROM search_documents WHERE session_id=${sessionId} AND entity_kind='message'`,
+  )
+  expect(lookup('immutable')).toEqual([])
+  expect(lookup('im')).toEqual([])
+  expect(repo.readHandoffPage(sessionId, 'claude', -1, throughSequence).messages).toEqual([])
+  expect(repo.selectBoundedEphemeralColdHandoffRows(sessionId, -1, throughSequence).rows).toEqual(
+    [],
+  )
+  const port = new SessionControlToolBroker({
+    sessions: db.sessionRepository,
+    conversations: repo,
+  }).createPortForRun({
+    sessionId,
+    runId,
+    roleId: 'builtin:advisor',
+    subagentDepth: 0,
+    isSideChat: false,
+    hasReviewTool: false,
+    sameSessionThroughSequence: throughSequence,
+    isTurnActive: () => true,
+  })!
+  db.drizzle
+    .insert(conversationMessages)
+    .values({
+      id: randomUUID(),
+      sessionId,
+      role: 'assistant',
+      state: 'complete',
+      content: 'future sibling',
+      sequence: throughSequence + 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run()
+  expect(await port.readSession({ sessionId })).toMatchObject({
+    ok: true,
+    messages: [],
+    latestPlan: null,
+  })
+  expect(reader.read(request).page.items).toEqual([])
+  db.drizzle.run(
+    sql`UPDATE workflow_turns SET authorization_json='{"historicalInputKind":"ask_only"}' WHERE run_id=${runId}`,
+  )
+  expect(reader.read(request).page.items).toEqual([])
+  checkIsolation()
+  db.drizzle.run(sql`UPDATE workflow_turns SET authorization_json='{}' WHERE run_id=${runId}`)
+  expect(repo.readRecentActivityErrorSummary(sessionId)).toHaveLength(1)
+  expect(JSON.stringify(db.sessionRepository.readForSessionControl({ sessionId }))).toContain(
+    'immutable',
+  )
+  expect(
+    JSON.stringify(
+      db.sessionRepository.readParentForSideChat({ sideChatSessionId, afterSequence: -1 }),
+    ),
+  ).toContain('immutable')
+  const scope = { sessionId, throughSequence, workflowScope: { taskId, inputSequence: 0 } }
+  const selected = {
+    ...request,
+    source: 'session_history' as const,
+    part: 'message' as const,
+    messageId: started.run.userMessageId,
+  }
+  expect(() => repo.readSessionHistory(scope, selected)).toThrow(/unauthorized/u)
+  scope.workflowScope.inputSequence = 1
+  expect(repo.readSessionHistory(scope, selected).kind).toBe('text')
+  expect(() => repo.readSessionHistory({ ...scope, sessionId: randomUUID() }, selected)).toThrow(
+    /unauthorized/u,
+  )
+  db.drizzle.run(
+    sql`UPDATE conversation_input_batches SET body_state='withdrawn' WHERE message_id=${selected.messageId}`,
+  )
+  expect(() => reader.read(selected)).toThrow(/unauthorized/u)
+  checkIsolation()
+})
+
+it('reports one source_read refusal and one aggregate on retirement without query, digest or grant', async () => {
+  const f = await fixture()
+  const identity = f.reader.identity
+  const root = { threadId: randomUUID(), turnId: randomUUID() }
+  const query = 'very-private-needle'
+  const args = { context: 'native-root-v1', source: 'search', query, offset: 0 }
+  const log = vi.spyOn(sourceLog, 'recordDiagnostic')
+  const server = new PactPeerToolServer()
+  try {
+    server.beginTurn('codex', false, undefined, false, identity, f.reader)
+    server.bindNativeSourceRoot(identity, { ...root, executorId: randomUUID() }, () => true)
+    const url = await server.start()
+    const response = await fetch(url, {
+      method: 'POST',
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'read_collaboration_source',
+          arguments: args,
+          _meta: nativeSourceMeta(root),
+        },
+      }),
+    })
+    expect(await response.json()).toHaveProperty('error')
+    f.reader.read({ ...identity, source: 'batch', batchId: f.batch.id, offset: 0 })
+    f.reader.retire()
+    f.reader.retire()
+    const events = log.mock.calls
+      .map(([event]) => event)
+      .filter((e) => e.operation === 'source_read')
+    expect(events).toHaveLength(2)
+    expect(events[0]).toMatchObject({
+      phase: 'failed',
+      sourceRead: {
+        form: 'nativeRoot',
+        source: 'search',
+        requestSha256: null,
+        reason: 'unauthorized',
+      },
+    })
+    expect(events[1]).toMatchObject({
+      phase: 'completed',
+      level: 'info',
+      sourceReadSummary: { reads: 2, failures: 1 },
+    })
+    expect(events[1]!.sourceReadSummary!.pageBytes).toBeGreaterThan(0)
+    const encoded = JSON.stringify(events)
+    for (const text of [
+      query,
+      identity.grant,
+      createHash('sha256').update(JSON.stringify(args)).digest('hex'),
+    ])
+      expect(encoded).not.toContain(text)
+    for (const event of events) expect(diagnosticEventSchema.safeParse(event).success).toBe(true)
+  } finally {
+    log.mockRestore()
+    await server.dispose()
+  }
+})
+
+it('serves signed session_history through Antigravity only after a matching live ACP claim', async () => {
+  const f = await fixture()
+  const reader = new FrozenSourceReader(
+    f.reader.identity,
+    f.sessionId,
+    f.repo,
+    () => true,
+    () => undefined,
+    { agentId: 'agy', history: { throughSequence: 0 } },
+  )
+  readers.push(reader)
+  const session = randomUUID(),
+    trajectory = randomUUID(),
+    executor = randomUUID()
+  const server = new AgyRunMcpServer({
+    runId: reader.identity.runId,
+    roleId: 'builtin:advisor',
+    getNativeSessionId: () => session,
+    getExecutorId: () => executor,
+    getRootStepIdx: () => 0,
+    hasZeroTurnStepBoundary: () => true,
+    bindingGeneration: 1,
+    isRootCurrent: () => true,
+    isSourceCurrent: () => true,
+    workflow: undefined,
+    authorization: undefined,
+    requestSessionTitle: false,
+    sourceGrant: reader.identity,
+    sourceReader: reader,
+    isPlanRetentionCurrent: () => false,
+  })
+  try {
+    const endpoint = await server.start()
+    server.pinRootTrajectoryId(trajectory)
+    const args = reader.navigation(
+      { source: 'session_history', part: 'catalog' },
+      'sourceReference',
+    )
+    const meta = {
+      'antigravity.google/root_conversation_id': session,
+      'antigravity.google/conversation_id': session,
+      progressToken: trajectory + ':1',
+    }
+    const denied = await nativeSourceCall(endpoint.url, args, {
+      ...meta,
+      'antigravity.google/conversation_id': randomUUID(),
+    })
+    expect(denied.isError).toBe(true)
+    server.observeAcpToolCall({
+      toolCallId: 'call-1',
+      rawToolName: 'mcp_' + endpoint.name + '_read_collaboration_source',
+      status: 'in_progress',
+      args,
+      progressToken: meta.progressToken,
+      trajectoryId: trajectory,
+      stepIdx: 1,
+    })
+    const result = await nativeSourceCall(endpoint.url, args, meta)
+    expect(result.isError).not.toBe(true)
+    expect(JSON.stringify(result)).toContain('messageRead')
+  } finally {
+    await server.close()
+  }
 })

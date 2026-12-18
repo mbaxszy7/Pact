@@ -225,6 +225,7 @@ describe('Phase 1 Conversation + Worktree coordinator integration', () => {
       .values({
         id: runId,
         sessionId,
+        contextMode: 'incremental_handoff' as const,
         userMessageId: userMsgId,
         agentId: 'codex',
         status: 'completed',

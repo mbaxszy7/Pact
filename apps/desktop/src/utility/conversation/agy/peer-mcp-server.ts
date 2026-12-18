@@ -12,7 +12,6 @@ import {
   type RunWorkflowSink,
 } from '@pact/agent-runtime'
 import {
-  COLLABORATION_PAGE_BYTES,
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   LEAD_ROLE_ID,
@@ -62,12 +61,14 @@ import {
   collaborationReviewMode,
 } from '../collaboration-prompt'
 import {
-  NativeSourceReadFailure,
+  sourceToolFailure,
+  reportSourceFailure,
+  sourceFailureFacts,
   readFrozenSourceTool,
-  readNativeFrozenSourceTool,
 } from '../frozen-source-reader'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { BoundedSourceReadQueue } from '../source-read-queue'
+import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import {
   buildCompactArgsFingerprint,
   canonicalizeProgressToken,
@@ -143,6 +144,8 @@ export class AgyRunMcpServer {
   private readonly activeHttpRequests = new Map<string, AbortController>()
   private httpClosed = false
   private activeRequests = 0
+  private controls = 0
+  private readonly drains = new SourceResponseDrains()
   private readonly sourceReadQueue = new BoundedSourceReadQueue()
   private readonly correlator: McpCallCorrelator
   readonly sourceCapability: AgentCollaborationSourceCapability
@@ -449,10 +452,10 @@ export class AgyRunMcpServer {
     const prefix = `mcp_${this.serverName}_`
     if (this.allowedToolNames.has('read_collaboration_source')) {
       const legacyForm =
-        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, part?: "catalog"|"message"|"comments"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
+        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, ordinal?: integer, part?: "catalog"|"message"|"comments"|"terminal"|"images"|"image"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const sourceRefForm = '{ sourceReference: string, offset: integer }'
       const nativeRootForm =
-        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
+        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments"|"terminal"|"images"|"image", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const supportedForms: string[] = []
       if (this.sourceCapability.sourceReference) supportedForms.push(sourceRefForm)
       if (this.sourceCapability.nativeRoot) supportedForms.push(nativeRootForm)
@@ -482,7 +485,7 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('delegate_role')) {
       contracts.push(
-        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, contextMode?: "clean_brief"|"incremental_handoff", resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
     if (this.allowedToolNames.has('list_sessions')) {
@@ -596,6 +599,7 @@ export class AgyRunMcpServer {
 
   async close(deadlineMs = AGY_MCP_CLOSE_TIMEOUT_MS): Promise<void> {
     this.httpClosed = true
+    this.drains.close()
     this.sourceReadQueue.dispose('This Antigravity MCP server was closed.')
     for (const controller of this.activeHttpRequests.values()) {
       controller.abort()
@@ -649,11 +653,13 @@ export class AgyRunMcpServer {
       response.writeHead(413).end()
       return
     }
-    if (this.activeRequests >= AGY_MCP_MAX_CONCURRENT_REQUESTS) {
+    const controlOnly = this.activeRequests >= AGY_MCP_MAX_CONCURRENT_REQUESTS
+    if (controlOnly && (this.controls >= 2 || declaredBytes > 4096)) {
       response.writeHead(429).end()
       return
     }
-    this.activeRequests += 1
+    if (controlOnly) this.controls++
+    else this.activeRequests += 1
     const chunks: Buffer[] = []
     let bytes = 0
     let settled = false
@@ -661,7 +667,8 @@ export class AgyRunMcpServer {
       if (settled) return
       settled = true
       clearTimeout(timeout)
-      this.activeRequests = Math.max(0, this.activeRequests - 1)
+      if (controlOnly) this.controls--
+      else this.activeRequests--
     }
     const timeout = setTimeout(() => request.destroy(), AGY_MCP_REQUEST_TIMEOUT_MS)
     let processing = false
@@ -670,8 +677,11 @@ export class AgyRunMcpServer {
     })
     request.on('data', (chunk: Buffer) => {
       bytes += chunk.length
-      if (bytes > AGY_MCP_REQUEST_BYTES) request.destroy()
-      else chunks.push(chunk)
+      if (bytes > (controlOnly ? 4096 : AGY_MCP_REQUEST_BYTES)) {
+        if (controlOnly) response.writeHead(429).end()
+        settle()
+        request.destroy()
+      } else chunks.push(chunk)
     })
     request.on('end', () => {
       processing = true
@@ -704,11 +714,21 @@ export class AgyRunMcpServer {
             ...('params' in parsed ? { params: parsed.params } : {}),
           }
         } catch {
+          if (controlOnly) {
+            response.writeHead(429).end()
+            settle()
+            return
+          }
           this.replyJson(response, {
             jsonrpc: '2.0',
             id: null,
             error: { code: -32_700, message: 'Invalid MCP request.' },
           })
+          settle()
+          return
+        }
+        if (controlOnly && (rpc.id !== undefined || rpc.method !== 'notifications/cancelled')) {
+          response.writeHead(429).end()
           settle()
           return
         }
@@ -734,7 +754,7 @@ export class AgyRunMcpServer {
         }
         response.once('close', onResponseClose)
         try {
-          const result = await this.dispatchRpc(rpc, requestAbort.signal)
+          const result = await this.dispatchRpc(rpc, response, requestAbort.signal)
           this.replyJson(response, { jsonrpc: '2.0', id: rpc.id, result })
         } catch (error) {
           this.replyJson(response, {
@@ -743,7 +763,11 @@ export class AgyRunMcpServer {
             error: {
               code: -32_602,
               message: safeNativePermissionText(
-                error instanceof Error ? error.message : 'MCP tool invocation failed.',
+                isPlainObject(rpc.params) && rpc.params.name === 'read_collaboration_source'
+                  ? sourceToolFailure(error)
+                  : error instanceof Error
+                    ? error.message
+                    : 'MCP tool invocation failed.',
                 512,
               ),
             },
@@ -770,7 +794,11 @@ export class AgyRunMcpServer {
       .end(payload)
   }
 
-  private async dispatchRpc(rpc: McpJsonRpcRequest, requestSignal?: AbortSignal): Promise<object> {
+  private async dispatchRpc(
+    rpc: McpJsonRpcRequest,
+    response: ServerResponse,
+    requestSignal?: AbortSignal,
+  ): Promise<object> {
     if (rpc.method === 'initialize') {
       return {
         protocolVersion: '2025-03-26',
@@ -786,7 +814,7 @@ export class AgyRunMcpServer {
       return { tools: this.describeTools() }
     }
     if (rpc.method === 'tools/call') {
-      return this.callTool(rpc.params, requestSignal)
+      return this.callTool(rpc.params, rpc.id, response, requestSignal)
     }
     throw new Error(`Unsupported MCP method: ${rpc.method}`)
   }
@@ -996,6 +1024,7 @@ export class AgyRunMcpServer {
         progressToken: string
         ownerKey: string
         httpFingerprint: CompactArgsFingerprint
+        checkRootProof: () => RootProofCheckResult
       }
     | { ok: false; error: string }
   > {
@@ -1136,6 +1165,7 @@ export class AgyRunMcpServer {
         nativeSessionId: expectedSessionId,
         progressToken: canonicalPt,
         ownerKey: claimed.ownerKey,
+        checkRootProof,
         httpFingerprint,
       }
     } finally {
@@ -1143,7 +1173,12 @@ export class AgyRunMcpServer {
     }
   }
 
-  private async callTool(params: unknown, requestSignal?: AbortSignal): Promise<object> {
+  private async callTool(
+    params: unknown,
+    id: McpJsonRpcRequest['id'],
+    response: ServerResponse,
+    requestSignal?: AbortSignal,
+  ): Promise<object> {
     if (!isPlainObject(params) || typeof params.name !== 'string') {
       return this.toolError('Invalid MCP tool call parameters.')
     }
@@ -1152,14 +1187,19 @@ export class AgyRunMcpServer {
       return this.toolError(`Tool ${toolName} is not authorized for this turn.`)
     }
     const rawArgs = params.arguments ?? {}
+    const started = Date.now()
+    const facts = toolName === 'read_collaboration_source' ? sourceFailureFacts(rawArgs) : undefined
+    if (facts) facts.stage = 'native_root'
     if (requestSignal?.aborted) {
       return this.toolError('This MCP tool call was cancelled.')
     }
     const auth = await this.verifyFourTupleRoot(toolName, rawArgs, Reflect.get(params, '_meta'))
     if (!auth.ok) {
+      if (facts) reportSourceFailure(facts, this.config.runId, 'agy', started)
       return this.toolError(auth.error)
     }
-    const rejectClaimedTool = (message: string): object => {
+    const rejectClaimedTool = (message: string, error?: unknown): object => {
+      if (facts) reportSourceFailure(facts, this.config.runId, 'agy', started, error)
       this.correlator.consumeRejectedClaim(auth.progressToken)
       return this.toolError(message)
     }
@@ -1168,7 +1208,7 @@ export class AgyRunMcpServer {
     }
     const isCurrent = (): boolean =>
       toolName === 'read_collaboration_source'
-        ? this.config.isSourceCurrent()
+        ? this.config.isSourceCurrent() && auth.checkRootProof() === 'ok'
         : this.config.isRootCurrent()
     const liveClaim = this.correlator.revalidateLiveClaim(
       auth.progressToken,
@@ -1180,19 +1220,19 @@ export class AgyRunMcpServer {
       return rejectClaimedTool(liveClaim.error)
     }
 
-    if (toolName === 'read_collaboration_source') {
+    if (facts) {
       if (!this.config.sourceGrant) {
         return rejectClaimedTool('No source capability is bound to this root.')
       }
       let releaseSourceSlot: (() => void) | undefined
       try {
+        facts.stage = 'queue'
+        const queued = Date.now()
         releaseSourceSlot = await this.sourceReadQueue.acquire(requestSignal)
+        facts.queueWaitMs = Math.max(0, Date.now() - queued)
+        facts.stage = 'native_current'
       } catch (error) {
-        const message =
-          error instanceof Error
-            ? error.message
-            : 'Concurrent source reads exceeded the per-root limit.'
-        return rejectClaimedTool(safeNativePermissionText(message, 512))
+        return rejectClaimedTool(sourceToolFailure(error), error)
       }
       try {
         if (requestSignal?.aborted || this.httpClosed || !this.config.isSourceCurrent()) {
@@ -1207,6 +1247,7 @@ export class AgyRunMcpServer {
         if (!postWaitClaim.ok) {
           return rejectClaimedTool(postWaitClaim.error)
         }
+        facts.stage = 'request_parse'
         const nativeReq = collaborationSourceNativeReadSchema.safeParse(rawArgs)
         if (nativeReq.success && !this.sourceCapability.nativeRoot) {
           return rejectClaimedTool(
@@ -1222,37 +1263,48 @@ export class AgyRunMcpServer {
         if (!nativeReq.success && !hasSourceRefArg && !this.sourceCapability.legacy) {
           return rejectClaimedTool('Legacy source reads are not supported by this source reader.')
         }
-        const page =
-          nativeReq.success && this.sourceCapability.nativeRoot && this.config.sourceReader
-            ? readNativeFrozenSourceTool(
-                this.config.sourceGrant,
-                rawArgs,
-                this.config.sourceReader,
-                { threadId: auth.nativeSessionId, turnId: this.config.runId },
-              )
-            : readFrozenSourceTool(
-                this.config.sourceGrant,
-                rawArgs,
-                hasSourceRefArg
-                  ? this.sourceCapability.sourceReference
-                    ? this.config.sourceReader
-                    : undefined
-                  : this.sourceCapability.legacy
-                    ? this.config.sourceReader
-                    : undefined,
-                undefined,
-              )
-        const serialized = JSON.stringify(page)
-        if (Buffer.byteLength(serialized, 'utf8') > COLLABORATION_PAGE_BYTES * 2) {
-          return rejectClaimedTool('Source page exceeded its bounded transport size.')
-        }
-        return { content: [{ type: 'text', text: serialized }] }
+        if (!this.config.sourceReader)
+          return rejectClaimedTool('No source reader is bound to this root.')
+        facts.stage = 'page_read'
+        facts.readerEntered = true
+        const grant = this.config.sourceGrant,
+          reader = this.config.sourceReader
+        const executor = this.config.getExecutorId(),
+          generation = this.config.bindingGeneration
+        const read = readFrozenSourceTool(
+          grant,
+          rawArgs,
+          reader,
+          nativeReq.success
+            ? { threadId: auth.nativeSessionId, turnId: this.config.runId }
+            : undefined,
+        )
+        if (read.kind === 'image') releaseSourceSlot()
+        return await resolveSourceToolResult(read, {
+          drains: this.drains,
+          id,
+          agentId: 'agy',
+          signal: requestSignal,
+          response,
+          started,
+          facts,
+          current: () =>
+            !this.httpClosed &&
+            grant === this.config.sourceGrant &&
+            reader === this.config.sourceReader &&
+            this.config.getNativeSessionId() === auth.nativeSessionId &&
+            this.config.getExecutorId() === executor &&
+            generation === this.config.bindingGeneration &&
+            isCurrent() &&
+            this.correlator.revalidateLiveClaim(
+              auth.progressToken,
+              toolName,
+              auth.httpFingerprint,
+              isCurrent,
+            ).ok,
+        })
       } catch (error) {
-        const message =
-          error instanceof NativeSourceReadFailure || error instanceof Error
-            ? error.message
-            : 'Source read failed.'
-        return rejectClaimedTool(safeNativePermissionText(message, 512))
+        return rejectClaimedTool(sourceToolFailure(error), error)
       } finally {
         releaseSourceSlot()
       }
@@ -1480,7 +1532,6 @@ export class AgyRunMcpServer {
         ...(parsed.data.suggestedPaths !== undefined
           ? { suggestedPaths: parsed.data.suggestedPaths }
           : {}),
-        ...(parsed.data.contextMode !== undefined ? { contextMode: parsed.data.contextMode } : {}),
         ...(parsed.data.resumeDelegationId !== undefined
           ? { resumeDelegationId: parsed.data.resumeDelegationId }
           : {}),

@@ -29,8 +29,6 @@ import {
   codexCollaborationSourceWireReadSchema,
   collaborationSourceNativeReadSchema,
   collaborationSourceNativeRootSchema,
-  collaborationSourceNativeProofSchema,
-  COLLABORATION_PAGE_BYTES,
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   collaborationPublishPlanInputSchema,
@@ -46,20 +44,17 @@ import {
   formatStagedDelegationRejection,
   type DelegationStageRejectionReason,
   type CollaborationInputObservation,
-  type CollaborationSourceReadResult,
   type CollaborationReviewObservation,
   type DelegateRoleInput,
   type RuntimeAgentId,
   sessionTitleInputSchema,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
-  sourceReadDiagnosticSchema,
   sourceReadCallIdentity,
   type SourceReadDiagnostic,
 } from '@pact/contracts'
 import { canonicalizeSessionControlCallId } from '@pact/persistence'
 
-import { recordDiagnostic } from '../../diagnostics/utility-log'
 import {
   collaborationInputResultAllowed,
   collaborationInputResultDescription,
@@ -69,11 +64,12 @@ import {
   collaborationSourceToolDescription,
 } from './collaboration-prompt'
 import {
-  NativeSourceReadFailure,
+  reportSourceFailure,
+  sourceFailureFacts,
   readFrozenSourceTool,
-  readNativeFrozenSourceTool,
 } from './frozen-source-reader'
 import { BoundedSourceReadQueue } from './source-read-queue'
+import { resolveSourceToolResult, SourceResponseDrains } from './source-tool-result'
 
 const jsonSha256 = (input: unknown) =>
   createHash('sha256').update(JSON.stringify(input)).digest('hex')
@@ -172,6 +168,8 @@ export class PactPeerToolServer {
   readonly capabilityReceipt = randomUUID()
   private http: HttpServer | undefined
   private activeRequests = 0
+  private controls = 0
+  private readonly drains = new SourceResponseDrains()
   private readonly sourceReadQueue = new BoundedSourceReadQueue()
   private readonly activeHttpRequests = new Map<string, AbortController>()
   private origin: string | undefined
@@ -196,8 +194,8 @@ export class PactPeerToolServer {
         grant: string
         serverTier: PactMcpServerName
         sideChat: boolean
-        reader?: ((input: unknown) => CollaborationSourceReadResult) | undefined
-        sourceReader?: AgentCollaborationSourceReader | undefined
+        sourceReader: AgentCollaborationSourceReader
+        readonly requireNativeRoot: boolean
         nativeRoot?: {
           executorId: string
           threadId: string
@@ -428,7 +426,6 @@ export class PactPeerToolServer {
     _allowed: boolean,
     collaboration?: CollaborationTask,
     requestSessionTitle = false,
-    sourceReader?: (input: unknown) => CollaborationSourceReadResult,
     sourceGrant?: { runId: string; grant: string },
     frozenReader?: AgentCollaborationSourceReader,
     authorization?: CollaborationTurnAuthorization,
@@ -436,8 +433,7 @@ export class PactPeerToolServer {
     turnOptions?: PactTurnMcpOptions,
   ): string {
     if (this.sourceGrant) throw new Error('A previous native root still owns its source grant.')
-    if ((sourceReader || frozenReader) && !sourceGrant)
-      throw new Error('The source reader requires its exact owner.')
+    if (frozenReader && !sourceGrant) throw new Error('The source reader requires its exact owner.')
     const roleId = turnOptions?.roleId ?? LEAD_ROLE_ID
     const subagentDepth = turnOptions?.subagentDepth ?? 0
     const serverTier = turnOptions?.serverTier ?? PACT_MCP_SERVER_NAMES.lead
@@ -472,13 +468,14 @@ export class PactPeerToolServer {
           : undefined
     this.agyRoot = undefined
     this.sourceGrant =
-      (sourceReader || frozenReader) && sourceGrant
+      frozenReader && sourceGrant
         ? {
             ...sourceGrant,
             serverTier,
             sideChat,
-            reader: sourceReader,
             sourceReader: frozenReader,
+            requireNativeRoot:
+              turnOptions?.requireNativeTurnRoot || this.codexNativeTurnRootSupported,
           }
         : undefined
     this.collaboration = collaboration
@@ -632,7 +629,7 @@ export class PactPeerToolServer {
 
   retireSourceReader(owner: { runId: string; grant: string }): void {
     if (this.sourceGrant?.runId === owner.runId && this.sourceGrant.grant === owner.grant) {
-      this.sourceGrant.sourceReader?.retire()
+      this.sourceGrant.sourceReader.retire()
       this.sourceGrant = undefined
     }
   }
@@ -654,7 +651,7 @@ export class PactPeerToolServer {
     this.titleAllowed = false
     this.titleAccepted = false
     if (wasAgyRoot && this.sourceGrant) {
-      this.sourceGrant.sourceReader?.retire()
+      this.sourceGrant.sourceReader.retire()
       this.sourceGrant = undefined
     }
   }
@@ -910,11 +907,13 @@ export class PactPeerToolServer {
         response.writeHead(413).end()
         return
       }
-      if (this.activeRequests >= REQUESTS) {
+      const controlOnly = this.activeRequests >= REQUESTS
+      if (controlOnly && (this.controls >= 2 || declaredBytes > 4096)) {
         response.writeHead(429).end()
         return
       }
-      this.activeRequests += 1
+      if (controlOnly) this.controls++
+      else this.activeRequests += 1
       const chunks: Buffer[] = []
       let bytes = 0
       let settled = false
@@ -922,7 +921,8 @@ export class PactPeerToolServer {
         if (settled) return
         settled = true
         clearTimeout(timeout)
-        this.activeRequests = Math.max(0, this.activeRequests - 1)
+        if (controlOnly) this.controls--
+        else this.activeRequests--
       }
       const timeout = setTimeout(() => request.destroy(), REQUEST_TIMEOUT_MS)
       let processing = false
@@ -931,8 +931,11 @@ export class PactPeerToolServer {
       })
       request.on('data', (chunk: Buffer) => {
         bytes += chunk.length
-        if (bytes > REQUEST_BYTES) request.destroy()
-        else chunks.push(chunk)
+        if (bytes > (controlOnly ? 4096 : REQUEST_BYTES)) {
+          if (controlOnly) response.writeHead(429).end()
+          settle()
+          request.destroy()
+        } else chunks.push(chunk)
       })
       request.on('end', () => {
         processing = true
@@ -953,11 +956,21 @@ export class PactPeerToolServer {
             ...(Reflect.has(parsed, 'params') ? { params: Reflect.get(parsed, 'params') } : {}),
           }
         } catch {
+          if (controlOnly) {
+            response.writeHead(429).end()
+            settle()
+            return
+          }
           this.reply(response, {
             jsonrpc: '2.0',
             id: null,
             error: { code: -32_700, message: 'Invalid MCP request.' },
           })
+          settle()
+          return
+        }
+        if (controlOnly && (rpc.id !== undefined || rpc.method !== 'notifications/cancelled')) {
+          response.writeHead(429).end()
           settle()
           return
         }
@@ -998,56 +1011,27 @@ export class PactPeerToolServer {
           meta && typeof meta === 'object' ? Reflect.get(meta, 'callId') : undefined,
         )
         const nativeRequest = collaborationSourceNativeReadSchema.safeParse(args)
-        const sourceFailure: SourceReadDiagnostic | undefined = sourceCall
-          ? {
-              version: 'source-read-failure-v1',
-              form:
-                args && typeof args === 'object'
-                  ? Object.hasOwn(args, 'context')
-                    ? 'nativeRoot'
-                    : Object.hasOwn(args, 'sourceReference')
-                      ? 'sourceReference'
-                      : 'legacy'
-                  : 'unknown',
-              source:
-                sourceReadDiagnosticSchema.shape.source.safeParse(
-                  args && typeof args === 'object' ? Reflect.get(args, 'source') : undefined,
-                ).data ?? 'unknown',
-              offset:
-                args &&
-                typeof args === 'object' &&
-                Number.isSafeInteger(Reflect.get(args, 'offset')) &&
-                Reflect.get(args, 'offset') >= 0
-                  ? Reflect.get(args, 'offset')
-                  : null,
-              nativeCallSha256: callIdentity
-                ? createHash('sha256').update(callIdentity).digest('hex')
-                : null,
-              requestSha256: nativeRequest.success ? jsonSha256(nativeRequest.data) : null,
-              entryOwner: 'not_checked',
-              rootBinding: 'not_checked',
-              currentBeforeRead: 'not_checked',
-              readerEntered: false,
-              stage: 'unknown',
-            }
-          : undefined
-        let sourceFailureRecorded = false
-        const recordSourceFailure = (): void => {
-          if (!sourceFailure || sourceFailureRecorded) return
-          sourceFailureRecorded = true
-          try {
-            recordDiagnostic({
-              operation: 'native_check',
-              phase: 'failed',
-              level: 'warn',
-              scope: entrySource ? 'run' : 'process',
-              ...(entrySource ? { runId: entrySource.runId } : {}),
-              runtimeBoundary: 'source_read',
-              sourceRead: sourceFailure,
-            })
-          } catch {
-            /* Diagnostics cannot change a Tool result. */
-          }
+        const sourceFailure = sourceCall ? sourceFailureFacts(args) : undefined
+        const sourceStarted = Date.now()
+        if (sourceFailure) {
+          sourceFailure.nativeCallSha256 = callIdentity
+            ? createHash('sha256').update(callIdentity).digest('hex')
+            : null
+          if (nativeRequest.success && nativeRequest.data.source !== 'search')
+            sourceFailure.requestSha256 = jsonSha256(nativeRequest.data)
+        }
+        let recorded = false
+        const recordSourceFailure = (error?: unknown): void => {
+          if (recorded) return
+          recorded = true
+          if (sourceFailure)
+            reportSourceFailure(
+              sourceFailure,
+              entrySource?.runId,
+              this.agyRoot ? 'agy' : 'codex',
+              sourceStarted,
+              error,
+            )
         }
         if (sourceCall ? entrySource !== this.sourceGrant : entryTurn !== this.turn) {
           if (sourceFailure) {
@@ -1082,6 +1066,8 @@ export class PactPeerToolServer {
               entrySource,
               sourceFailure,
               requestAbort.signal,
+              response,
+              sourceStarted,
             )
             const body = Reflect.get(result, 'result')
             if (
@@ -1093,18 +1079,18 @@ export class PactPeerToolServer {
               recordSourceFailure()
             this.reply(response, result)
           } catch (error) {
-            if (sourceFailure) {
-              if (error instanceof NativeSourceReadFailure) {
-                sourceFailure.stage = error.stage
-                sourceFailure.readerEntered = error.readerEntered
-              }
-              recordSourceFailure()
-            }
+            recordSourceFailure(error)
             if (!response.destroyed)
               this.reply(response, {
                 jsonrpc: '2.0',
                 id: rpc.id,
-                error: { code: -32_603, message: 'The peer Tool request failed.' },
+                error: {
+                  code: -32_603,
+                  message:
+                    sourceFailure?.reason === 'source_corrupt' || sourceFailure?.part === 'image'
+                      ? (sourceFailure.reason ?? 'unauthorized')
+                      : 'The peer Tool request failed.',
+                },
               })
           } finally {
             if (this.activeHttpRequests.get(requestKey) === requestAbort) {
@@ -1140,6 +1126,7 @@ export class PactPeerToolServer {
   async dispose(): Promise<void> {
     this.origin = undefined
     this.codexNativeTurnRootSupported = false
+    this.drains.close()
     this.sourceReadQueue.dispose('This Pact MCP server has been disposed.')
     for (const controller of this.activeHttpRequests.values()) {
       controller.abort()
@@ -1147,12 +1134,14 @@ export class PactPeerToolServer {
     this.activeHttpRequests.clear()
     if (this.turn) this.endTurn(this.turn.receipt)
     this.planPublishState = undefined
-    this.sourceGrant?.sourceReader?.retire()
+    this.sourceGrant?.sourceReader.retire()
     this.sourceGrant = undefined
     const http = this.http
     this.http = undefined
     if (!http) return
-    await new Promise<void>((resolve) => http.close(() => resolve()))
+    await new Promise<void>((resolve) => {
+      http.close(() => resolve())
+    })
   }
 
   private async handle(
@@ -1162,6 +1151,8 @@ export class PactPeerToolServer {
     sourceGrant = this.sourceGrant,
     sourceFailure?: SourceReadDiagnostic,
     requestSignal?: AbortSignal,
+    response?: ServerResponse,
+    sourceStarted = Date.now(),
   ): Promise<object> {
     const endpointTier = endpoint.tier
     const isLeadEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.lead
@@ -1601,8 +1592,14 @@ export class PactPeerToolServer {
         if (name === 'read_collaboration_source') {
           let releaseSourceSlot: (() => void) | undefined
           try {
+            const queued = Date.now()
             releaseSourceSlot = await this.sourceReadQueue.acquire(requestSignal)
+            if (sourceFailure) sourceFailure.queueWaitMs = Math.max(0, Date.now() - queued)
           } catch (error) {
+            if (sourceFailure) {
+              sourceFailure.stage = 'queue'
+              sourceFailure.reason = requestSignal?.aborted ? 'cancelled' : 'queue_full'
+            }
             return {
               jsonrpc: '2.0',
               id: request.id,
@@ -1631,12 +1628,13 @@ export class PactPeerToolServer {
             }
             const nativeForm =
               args !== null && typeof args === 'object' && Object.hasOwn(args, 'context')
-            const supplied = sourceGrant?.sourceReader
-              ? nativeForm
-                ? collaborationSourceNativeReadSchema.safeParse(args)
-                : collaborationSourceWireReadSchema.safeParse(args)
-              : collaborationSourceAnyReadSchema.safeParse(args)
+            const supplied = nativeForm
+              ? collaborationSourceNativeReadSchema.safeParse(args)
+              : args && typeof args === 'object' && Object.hasOwn(args, 'sourceReference')
+                ? collaborationSourceWireReadSchema.safeParse(args)
+                : collaborationSourceAnyReadSchema.safeParse(args)
             const root = sourceGrant?.nativeRoot
+            const requireRoot = Boolean(sourceGrant?.requireNativeRoot || root || nativeForm)
             const meta =
               request.params && typeof request.params === 'object'
                 ? Reflect.get(request.params, '_meta')
@@ -1647,7 +1645,7 @@ export class PactPeerToolServer {
                 : undefined
             const codexRootMatches = Boolean(
               root &&
-              sourceGrant?.sourceReader?.readNativeRoot &&
+              (!nativeForm || sourceGrant?.sourceReader.readNativeRoot) &&
               meta &&
               typeof meta === 'object' &&
               inner &&
@@ -1659,44 +1657,43 @@ export class PactPeerToolServer {
             const agyRootMatches = Boolean(
               this.agyRoot &&
               root &&
-              sourceGrant?.sourceReader?.readNativeRoot &&
+              (!nativeForm || sourceGrant?.sourceReader.readNativeRoot) &&
               root.threadId === this.agyRoot.receipt.nativeSessionId &&
               root.turnId === this.agyRoot.owner.runId,
             )
-            const rootMatches = codexRootMatches || agyRootMatches
-            if (sourceFailure && nativeForm)
+            const rootMatches = this.agyRoot ? agyRootMatches : codexRootMatches
+            const current = () =>
+              Boolean(
+                sourceGrant &&
+                sourceGrant === this.sourceGrant &&
+                sourceGrant.serverTier === endpoint.tier &&
+                sourceGrant.sideChat === endpoint.sideChat &&
+                root === sourceGrant.nativeRoot &&
+                (!requireRoot || (rootMatches && root?.current())),
+              )
+            if (sourceFailure && requireRoot)
               sourceFailure.rootBinding = rootMatches ? 'passed' : 'rejected'
-            const nativeAuthenticated = Boolean(
-              rootMatches &&
-              root &&
-              (() => {
-                if (sourceFailure && nativeForm) {
-                  sourceFailure.stage = 'native_current'
-                  sourceFailure.currentBeforeRead = 'rejected'
-                }
-                const current = root.current()
-                if (sourceFailure && nativeForm)
-                  sourceFailure.currentBeforeRead = current ? 'passed' : 'rejected'
-                return current
-              })(),
-            )
+            const nativeAuthenticated = current()
+            if (sourceFailure && requireRoot && rootMatches)
+              sourceFailure.currentBeforeRead = nativeAuthenticated ? 'passed' : 'rejected'
+            const mismatchedGrant =
+              supplied.success &&
+              !nativeForm &&
+              !Object.hasOwn(supplied.data, 'sourceReference') &&
+              (Reflect.get(supplied.data, 'runId') !== sourceGrant?.runId ||
+                Reflect.get(supplied.data, 'grant') !== sourceGrant?.grant)
             if (
               !sourceGrant ||
-              sourceGrant !== this.sourceGrant ||
-              sourceGrant.serverTier !== endpoint.tier ||
-              sourceGrant.sideChat !== endpoint.sideChat ||
               !supplied.success ||
-              (nativeForm && !nativeAuthenticated) ||
-              (!sourceGrant.sourceReader &&
-                (Reflect.get(supplied.data, 'runId') !== sourceGrant.runId ||
-                  Reflect.get(supplied.data, 'grant') !== sourceGrant.grant))
+              !nativeAuthenticated ||
+              (!root && mismatchedGrant)
             ) {
               if (sourceFailure && sourceFailure.entryOwner === 'passed')
                 sourceFailure.stage = !supplied.success
                   ? 'request_parse'
-                  : nativeForm && !rootMatches
+                  : requireRoot && !rootMatches
                     ? 'native_root'
-                    : nativeForm && !nativeAuthenticated
+                    : requireRoot && !nativeAuthenticated
                       ? 'native_current'
                       : 'request_parse'
               return {
@@ -1714,64 +1711,37 @@ export class PactPeerToolServer {
               }
             }
             if (sourceFailure) sourceFailure.stage = 'native_current'
-            if (
-              sourceGrant !== this.sourceGrant ||
-              (nativeForm &&
-                !(() => {
-                  if (sourceFailure) sourceFailure.currentBeforeRead = 'rejected'
-                  const current = root?.current()
-                  if (sourceFailure)
-                    sourceFailure.currentBeforeRead = current ? 'passed' : 'rejected'
-                  return current
-                })())
-            )
-              throw new Error('The native source owner expired before reading.')
+            if (!current()) throw new Error('The native source owner expired before reading.')
+            if (mismatchedGrant) throw Error('Invalid source grant.')
             const nativeRoot =
               nativeForm && root ? { threadId: root.threadId, turnId: root.turnId } : undefined
             if (sourceFailure) {
               sourceFailure.stage = 'unknown'
               sourceFailure.readerEntered = null
             }
-            const value = nativeRoot
-              ? readNativeFrozenSourceTool(sourceGrant, args, sourceGrant.sourceReader!, nativeRoot)
-              : readFrozenSourceTool(
-                  sourceGrant,
-                  args,
-                  sourceGrant.sourceReader,
-                  sourceGrant.reader,
-                )
+            const read = readFrozenSourceTool(
+              sourceGrant,
+              args,
+              sourceGrant.sourceReader,
+              nativeRoot,
+            )
             if (sourceFailure) {
               sourceFailure.readerEntered = true
               sourceFailure.stage = 'page_validation'
             }
-            const proof = nativeRoot
-              ? collaborationSourceNativeProofSchema.parse({
-                  version: 'pact-native-source-root-v1',
-                  root: nativeRoot,
-                  callerRunId: sourceGrant.runId,
-                  grantSha256: createHash('sha256').update(sourceGrant.grant).digest('hex'),
-                  requestSha256: jsonSha256(collaborationSourceNativeReadSchema.parse(args)),
-                  pageSha256: jsonSha256(value),
-                })
-              : undefined
-            const reply = {
-              jsonrpc: '2.0' as const,
+            if (read.kind === 'image') releaseSourceSlot()
+            const result = await resolveSourceToolResult(read, {
+              drains: this.drains,
               id: request.id,
-              result: {
-                content: [{ type: 'text' as const, text: JSON.stringify(value) }],
-                ...(proof ? { _meta: { pactSourceRoot: proof } } : {}),
-              },
-            }
-            if (
-              (proof &&
-                Buffer.byteLength(JSON.stringify({ page: value, proof })) >
-                  COLLABORATION_PAGE_BYTES) ||
-              Buffer.byteLength(JSON.stringify(reply)) > COLLABORATION_PAGE_BYTES
-            ) {
-              if (sourceFailure) sourceFailure.stage = 'page_budget'
-              throw new Error('The source page and its native proof exceed the page budget.')
-            }
-            return reply
+              agentId: this.agyRoot ? 'agy' : 'codex',
+              signal: requestSignal,
+              response,
+              started: sourceStarted,
+              facts: sourceFailure,
+              nativeArgs: nativeRoot ? args : undefined,
+              current,
+            })
+            return { jsonrpc: '2.0', id: request.id, result }
           } finally {
             releaseSourceSlot()
           }

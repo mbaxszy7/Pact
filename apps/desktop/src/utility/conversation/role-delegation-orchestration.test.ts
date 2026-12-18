@@ -35,10 +35,13 @@ import {
   resolveWriteDelegationApprovalKind,
 } from '@pact/persistence'
 
+import * as utilityLog from '../../diagnostics/utility-log.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
+import { WorkspaceChanges } from '../workspace-changes/workspace-changes.js'
 import { Conversation } from './conversation.js'
+import { USER_FACING_REPLY_REMINDER } from './coordinators/role-delegation-prompt.js'
 import { CrossAgentContextBroker } from './cross-agent-context-broker.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
@@ -59,6 +62,7 @@ interface TurnDirective {
   readonly recordInputProcessed?: boolean
   readonly inputResultBeforeDelegate?: boolean
   readonly answer?: string
+  readonly streamBeforeHold?: string
   readonly hold?: Promise<void>
   readonly throwError?: Error
   readonly deferNativeEffects?: (settle: () => void, input: AgentRunInput) => void
@@ -132,6 +136,15 @@ async function* runMockAgent(
   input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
   yield { agentId, type: 'turn.started', turnId: input.runId }
 
+  if (directive?.streamBeforeHold) {
+    yield {
+      agentId,
+      type: 'text.delta',
+      turnId: input.runId,
+      outputId: input.runId,
+      text: directive.streamBeforeHold,
+    }
+  }
   if (directive?.hold) {
     await Promise.race([
       directive.hold,
@@ -327,6 +340,7 @@ async function createDelegationFixture(
     advisorAgent?: RuntimeAgentId
     extraRoles?: SessionRoleInput[]
     gitRepo?: boolean
+    recorder?: boolean
     readyAgents?: RuntimeAgentId[]
   } = {},
 ) {
@@ -335,11 +349,8 @@ async function createDelegationFixture(
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-delegation-')))
   if (options.gitRepo) {
     execFileSync('git', ['init', '-q'], { cwd: directory })
-    execFileSync('git', ['config', 'user.email', 'test@pact.local'], { cwd: directory })
-    execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: directory })
     await writeFile(join(directory, 'README.md'), '# Pact Test\n', 'utf8')
     execFileSync('git', ['add', 'README.md'], { cwd: directory })
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: directory })
   }
 
   const db = await PactDatabase.open({
@@ -389,12 +400,21 @@ async function createDelegationFixture(
     },
   }))
 
+  const recorder = options.recorder
+    ? new WorkspaceChanges(
+        db.workspaceChangesRepository,
+        db.sessionRepository,
+        db.projectCatalogRepository,
+        directory,
+      )
+    : undefined
   const flow = new Conversation(
     db.conversationRepository,
     db.sessionRepository,
     db.projectCatalogRepository,
     preparation,
     new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    recorder,
   )
 
   cleanups.push(async () => {
@@ -435,12 +455,78 @@ async function createDelegationFixture(
     projectId,
     sessionId,
     readySet,
+    recorder,
     makeSendInput,
     waitForIdle,
   }
 }
 
 describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integration', () => {
+  it('records protocol anomalies once on completion, including direct native resume, never on deltas', async () => {
+    const f = await createDelegationFixture()
+    const log = vi.spyOn(utilityLog, 'recordDiagnostic')
+    const anomalies = () =>
+      log.mock.calls.map(([event]) => event).filter((event) => event.protocolAnomaly)
+    const gate = Promise.withResolvers<void>()
+    const answer = 'Review finished.\n<pact_outcome status="blocked" reason="private evidence"/>'
+    try {
+      harness.queue.push({ streamBeforeHold: answer, hold: gate.promise, answer }, { answer })
+      expect((await f.flow.send(f.makeSendInput('@advisor Review the change'))).ok).toBe(true)
+      await vi.waitFor(
+        () => {
+          expect(f.db.conversationRepository.read(f.sessionId).messages).toContainEqual(
+            expect.objectContaining({ role: 'assistant', state: 'streaming', content: answer }),
+          )
+        },
+        { timeout: 3000 },
+      )
+      expect(anomalies()).toHaveLength(0)
+      gate.resolve()
+      await f.waitForIdle()
+      expect(anomalies()).toHaveLength(1)
+      const first = harness.runs[0]!
+      expect(first.roleInstructions).toContain(USER_FACING_REPLY_REMINDER)
+      expect(first.promptEnvelope.hasSessionHistory).toBe(true)
+      const thread = f.db.conversationRepository.findRun(first.runId)?.nativeSessionId
+      expect(thread).toBeTruthy()
+      expect(
+        (
+          await f.flow.send({
+            ...f.makeSendInput('@advisor Recheck the change'),
+            resumeFromRunId: first.runId,
+          })
+        ).ok,
+      ).toBe(true)
+      await f.waitForIdle()
+      expect(harness.runs).toHaveLength(2)
+      expect(harness.runs[1]!.nativeSessionId).toBe(thread)
+      expect(harness.runs[1]!.roleInstructions).toBe(first.roleInstructions)
+      expect(harness.runs[1]!.promptEnvelope.hasSessionHistory).toBe(false)
+      expect(anomalies()).toHaveLength(2)
+      for (const [index, run] of harness.runs.entries()) {
+        expect(anomalies()[index]).toMatchObject({
+          operation: 'send',
+          phase: 'completed',
+          level: 'warn',
+          runId: run.runId,
+          sessionId: f.sessionId,
+          protocolAnomaly: {
+            audience: 'direct',
+            tag: 'outcome',
+            form: 'unexpected_audience',
+            strictAccepted: true,
+            displayHidden: true,
+            resumed: index === 1,
+          },
+        })
+      }
+      expect(JSON.stringify(anomalies())).not.toContain('private evidence')
+    } finally {
+      gate.resolve()
+      log.mockRestore()
+    }
+  })
+
   it('supports first-turn /plan consultation before submitting Plan, resumes Lead via CAS without pseudo user messages, and runs deterministic @advisor review', async () => {
     const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
 
@@ -456,7 +542,21 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       },
       // Turn 2: @advisor specialist executes read-only
       {
-        answer: 'Drop child tables first; keep collaboration_action_receipts history.',
+        onRun: ({ host, promptEnvelope }) => {
+          expect(Object.keys(host!.workflow!)).toEqual(['sourceReader'])
+          expect(promptEnvelope.collaboration).toBeUndefined()
+          expect(promptEnvelope.collaborationAuthorization).toBeUndefined()
+          expect(promptEnvelope.handoffContext).toBeUndefined()
+          expect(promptEnvelope.handoffSpine).toBeUndefined()
+          expect(promptEnvelope.inputBatchRef).toBeUndefined()
+          expect(promptEnvelope.delegatedWorkflowSources?.stage).toBe('plan')
+          const reader = host!.workflow!.sourceReader!
+          const request = reader.navigation({ source: 'inputs' }, 'legacy')
+          const body = reader.read(request).page.items?.[0]?.bodyRead
+          expect(reader.read(body).page.text).toContain('/plan')
+        },
+        answer:
+          'Drop child tables first; keep collaboration_action_receipts history.\n<pact_outcome status="done"/>',
       },
       // Turn 3: Lead resumes automatically, reads reportRef via live FrozenSourceReader, submits official Plan
       {
@@ -470,6 +570,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
             offset: 0,
           }).page
           expect(page.text).toContain('Drop child tables first')
+          expect(page.text).toContain('<pact_outcome')
         },
         submitPlan: '# Official Plan\n\n1. Drop child tables\n2. Add role_delegations',
         answer: 'Submitted official Plan after incorporating @advisor findings.',
@@ -504,6 +605,9 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
 
     // Turn 2: @advisor runs cold read-only with NO compactRoster, NO enqueueDelegation, and clean read-only rules
     expect(harness.runs[1]!.roleId).toBe(BUILTIN_ADVISOR_ROLE_ID)
+    expect(harness.runs[1]!.roleInstructions ?? '').not.toContain(USER_FACING_REPLY_REMINDER)
+    expect(harness.runs[3]!.promptEnvelope.collaboration?.stage).toBe('plan_review')
+    expect(harness.runs[3]!.roleInstructions).toContain(USER_FACING_REPLY_REMINDER)
     expect(harness.runs[1]!.rolePersistence).toBe('ephemeral_cold')
     expect(harness.runs[1]!.turnWriteAccess).toBe('read_only')
     expect(harness.runs[1]!.subagentDepth).toBe(1)
@@ -516,6 +620,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
 
     // Turn 3: Lead resumed with untrusted_model_output delegationResolution + readable reportRef + microLedger <= 2 KiB
     const resumedLead = harness.runs[2]!
+    expect(resumedLead.promptEnvelope.message.content).toContain(USER_FACING_REPLY_REMINDER)
+    expect(resumedLead.promptEnvelope.delegationResolution?.summary).toBe(
+      'Drop child tables first; keep collaboration_action_receipts history.',
+    )
     expect(resumedLead.roleId).toBe(LEAD_ROLE_ID)
     expect(resumedLead.promptEnvelope.delegationResolution).toMatchObject({
       provenance: 'untrusted_model_output',
@@ -895,6 +1003,354 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       position: 1,
     })
 
+  it.each([true, false])(
+    'parks the original question after recovering an unreadable tail (user=%s)',
+    async (needsUserDecision) => {
+      const f = await createDelegationFixture()
+      const { db, sessionId } = f
+      const repo = db.conversationRepository
+      const question = 'Choose scope'
+      const options = [{ label: 'Only API', recommended: true }, { label: 'Everything' }]
+      const answer =
+        '<pact_needs_lead>' +
+        JSON.stringify({ question, options, needsUserDecision }) +
+        '</pact_needs_lead>'
+      const read = vi.spyOn(repo, 'messageTail')
+      const hold = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      try {
+        harness.queue.push(
+          { delegate: { roleSlug: 'advisor', goal: 'Inspect', doneCriteria: 'Report' } },
+          {
+            answer,
+            onRun: () => {
+              if (needsUserDecision)
+                read.mockImplementation(() => {
+                  throw Error('temporary read error')
+                })
+              else read.mockReturnValue(undefined)
+            },
+          },
+          ...(!needsUserDecision
+            ? [
+                {
+                  answer: '<pact_lead_clarification>Only API</pact_lead_clarification>',
+                  hold: hold.promise,
+                },
+              ]
+            : []),
+          { answer, hold: gate.promise },
+          { answer: 'Final' },
+        )
+        expect((await f.flow.send(f.makeSendInput('Check scope'))).ok).toBe(true)
+        await vi.waitFor(
+          () => expect(repo.listDelegationsForSession(sessionId)[0]?.resumeFailedAt).toBeTruthy(),
+          { timeout: 4000 },
+        )
+        read.mockRestore()
+        const paused = repo.listDelegationsForSession(sessionId)[0]!
+        const live = db.sessionRepository.find(sessionId)!
+        db.sessionRepository.saveSettings(
+          sessionId,
+          {
+            lead: live.settings.lead,
+            roles: live.settings.roles.map((r) =>
+              Object.assign({}, r, { instructions: 'New instructions' }),
+            ),
+          },
+          live.settingsRevision,
+        )
+        const retry = await f.flow.respondRoleDelegation({
+          sessionId,
+          delegationId: paused.id,
+          decision: 'retry_resume',
+        })
+        expect(retry).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(needsUserDecision ? 2 : 3))
+        const parked = repo.getRoleDelegation(paused.id)!
+        expect(parked.clarification).toMatchObject({
+          status: needsUserDecision ? 'pending_user' : 'pending_lead',
+          question,
+          options,
+        })
+        expect(parked.resumeLeadRunId).toBeNull()
+        expect(parked.specialistRunId).toBe(paused.specialistRunId)
+        expect(repo.beginDelegationResumeLeadRun({ delegationId: paused.id })).toBeUndefined()
+        const decision = needsUserDecision
+          ? await f.flow.respondRoleDelegation({
+              sessionId,
+              delegationId: paused.id,
+              decision: 'answer_clarification',
+              optionIndex: 0,
+            })
+          : retry
+        expect(decision.ok).toBe(true)
+        hold.resolve()
+        await vi.waitFor(
+          () => expect(harness.runs.filter((r) => r.roleId !== LEAD_ROLE_ID)).toHaveLength(2),
+          { timeout: 4000 },
+        )
+        expect(repo.getRoleDelegation(paused.id)?.clarification).toMatchObject({
+          status: 'answered',
+          answer: 'Only API',
+        })
+        gate.resolve()
+        await f.waitForIdle()
+        await vi.waitFor(() =>
+          expect(harness.runs.at(-1)?.promptEnvelope.delegationResolution?.outcomeKind).toBe(
+            'blocked',
+          ),
+        )
+      } finally {
+        read.mockRestore()
+        hold.resolve()
+        gate.resolve()
+      }
+    },
+    15000,
+  )
+
+  it.each(['workspace', 'tail'])(
+    'recovers a paused brief conflict after %s failure without rerunning the writer',
+    async (fault) => {
+      const f = await createDelegationFixture({
+        extraRoles: [makeWriteFrontendRole()],
+        recorder: fault === 'workspace',
+      })
+      const { db, sessionId } = f
+      db.sessionRepository.savePermission({
+        sessionId,
+        agentId: 'codex',
+        mode: 'full',
+        expectedRevision: db.sessionRepository.find(sessionId)!.settingsRevision,
+        confirmedFullAccess: true,
+      })
+      const repo = db.conversationRepository
+      const read = vi.spyOn(repo, 'messageTail')
+      harness.queue.push(
+        { delegate: { roleSlug: 'frontend', goal: 'Fix color', doneCriteria: 'Approved color' } },
+        {
+          answer: 'User says green.\n<pact_outcome status="blocked" reason="brief_conflict"/>',
+          onRun: () => {
+            if (fault === 'workspace')
+              vi.spyOn(f.recorder!, 'finish').mockRejectedValueOnce(Error('record failed'))
+            else
+              read.mockImplementation(() => {
+                throw Error('read failed')
+              })
+          },
+        },
+        { answer: 'Which color?' },
+      )
+      expect((await f.flow.send(f.makeSendInput('Fix color'))).ok).toBe(true)
+      await vi.waitFor(
+        () => expect(repo.listDelegationsForSession(sessionId)[0]?.resumeFailedAt).toBeTruthy(),
+        { timeout: 4000 },
+      )
+      const paused = repo.listDelegationsForSession(sessionId)[0]!
+      expect(paused.outcomeKind).toBe('blocked')
+      expect(paused.outcomeCode).toBe(fault === 'workspace' ? 'brief_conflict' : undefined)
+      const blockedRetry =
+        fault === 'tail'
+          ? await f.flow.respondRoleDelegation({
+              sessionId,
+              delegationId: paused.id,
+              decision: 'retry_resume',
+            })
+          : undefined
+      expect(blockedRetry?.ok).toBe(fault === 'tail' ? false : undefined)
+      read.mockRestore()
+      expect(harness.runs).toHaveLength(2)
+      expect(
+        await f.flow.respondRoleDelegation({
+          sessionId,
+          delegationId: paused.id,
+          decision: 'retry_resume',
+        }),
+      ).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(3))
+      await f.waitForIdle()
+      expect(harness.runs[2]!.promptEnvelope.delegationResolution).toMatchObject({
+        outcomeCode: 'brief_conflict',
+        conflictCount: 1,
+        writeUsed: 1,
+      })
+    },
+  )
+
+  it('stops repeated brief conflicts under full permission and reports actual workspace evidence', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const { db, sessionId, projectId } = f
+    db.sessionRepository.savePermission({
+      sessionId,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: db.sessionRepository.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const log = vi.spyOn(utilityLog, 'recordDiagnostic')
+    const task = {
+      roleSlug: 'frontend',
+      goal: 'Update button',
+      doneCriteria: 'Test passes',
+      brief: 'Use private blue',
+    }
+    const revised = { ...task, brief: 'Use the approved red' }
+    const answer = 'User requested green.\n<pact_outcome status="blocked" reason="brief_conflict"/>'
+    const rejections: unknown[] = []
+    const repo = db.workspaceChangesRepository
+    const record = (runId: string) =>
+      repo.begin({
+        runId,
+        sessionId,
+        projectId,
+        agentId: 'claude',
+        root: f.directory,
+        preCheckpointId: null,
+        preTreeOid: null,
+      })
+    try {
+      harness.queue.push(
+        { delegate: task },
+        {
+          answer,
+          onRun: ({ runId }) => {
+            record(runId)
+            repo.discardEmptyRecording(runId)
+          },
+        },
+        {
+          onRun: ({ host }) => {
+            rejections.push(
+              host!.workflow!.enqueueDelegation!({
+                ...task,
+                nativeCallId: randomUUID(),
+                goal: ' Update  button ',
+                doneCriteria: 'Test   passes',
+                brief: 'Use  private\nblue',
+              }),
+            )
+          },
+          delegate: revised,
+        },
+        {
+          answer,
+          onRun: ({ runId }) => {
+            record(runId)
+            db.conversationRepository.recordWorkspaceChanges(
+              repo.settle({
+                id: runId,
+                postCheckpointId: null,
+                postTreeOid: null,
+                files: [
+                  {
+                    path: 'src/ui/button.ts',
+                    previousPath: null,
+                    kind: 'modified',
+                    before: { hash: 'a'.repeat(64), bytes: 2, mode: 420 },
+                    after: { hash: 'b'.repeat(64), bytes: 4, mode: 420 },
+                    beforeBlobOid: '1'.repeat(40),
+                    afterBlobOid: '2'.repeat(40),
+                    beforeAvailable: true,
+                    afterAvailable: true,
+                    modeKnown: true,
+                    undoStrategy: 'three_way',
+                    additions: 1,
+                    deletions: 1,
+                    hidden: false,
+                    reason: null,
+                  },
+                ],
+              }),
+            )
+          },
+        },
+        {
+          onRun: ({ host }) => {
+            const next = { ...task, brief: 'Yet another revision' }
+            rejections.push(host!.workflow!.validateDelegation!(next))
+            rejections.push(
+              host!.workflow!.enqueueDelegation!({ ...next, nativeCallId: randomUUID() }),
+            )
+          },
+          answer: 'Which color should I use?',
+        },
+      )
+      expect((await f.flow.send(f.makeSendInput('Use green'))).ok).toBe(true)
+      await f.waitForIdle()
+      expect(harness.runs).toHaveLength(5)
+      expect(harness.runs[1]!.promptEnvelope.message.content).toContain('reason="brief_conflict"')
+      expect(rejections).toEqual(
+        [/Revise/, /Stop automatic/, /Stop automatic/].map((nextStep) =>
+          expect.objectContaining({
+            ok: false,
+            code: 'duplicate_brief_conflict',
+            nextStep: expect.stringMatching(nextStep),
+          }),
+        ),
+      )
+      const evidence = [
+        { conflictCount: 1, workspaceEvidence: 'none', changedFileCount: 0 },
+        { conflictCount: 2, workspaceEvidence: 'recorded', changedFileCount: 1 },
+      ]
+      const rows = db.conversationRepository.listDelegationsForSession(sessionId)
+      expect(rows).toHaveLength(2)
+      for (const row of rows)
+        expect(row).toMatchObject({
+          status: 'completed',
+          outcomeKind: 'blocked',
+          outcomeCode: 'brief_conflict',
+        })
+      for (const [i, facts] of evidence.entries()) {
+        const lead = harness.runs[2 + 2 * i]!
+        expect(lead.roleId).toBe(LEAD_ROLE_ID)
+        expect(lead.promptEnvelope.delegationResolutions).toMatchObject([
+          {
+            ...facts,
+            writeUsed: i + 1,
+            outcomeCode: 'brief_conflict',
+            summary:
+              i === 0 ? 'User requested green.' : '1 file edited (+1/-1) — User requested green.',
+          },
+        ])
+        expect(lead.promptEnvelope.message.content).toContain(
+          i === 0 ? 'revised brief' : 'Stop automatic delegation',
+        )
+      }
+      const events = log.mock.calls
+        .map(([event]) => event)
+        .filter((event) => event.delegationReason?.includes('brief_conflict'))
+      expect(events.filter((event) => event.delegationStage === 'settlement')).toMatchObject(
+        evidence.map((facts) => ({
+          phase: 'blocked',
+          level: 'warn',
+          delegationReason: 'brief_conflict',
+          delegationOutcome: { kind: 'blocked', ...facts, writeUsed: facts.conflictCount },
+        })),
+      )
+      expect(
+        events.filter(
+          (event) =>
+            event.delegationStage === 'admit' &&
+            event.delegationReason === 'duplicate_brief_conflict',
+        ),
+      ).toHaveLength(3)
+      expect(JSON.stringify(events)).not.toMatch(
+        /private blue|button\.ts|frontend|requested green/iu,
+      )
+      harness.queue.push({ delegate: task }, { answer }, { answer: 'Please confirm.' })
+      expect((await f.flow.send(f.makeSendInput('Reconsider blue'))).ok).toBe(true)
+      await f.waitForIdle()
+      expect(harness.runs[7]!.promptEnvelope.delegationResolution).toMatchObject({
+        conflictCount: 1,
+        workspaceEvidence: 'unavailable',
+        changedFileCount: null,
+      })
+    } finally {
+      log.mockRestore()
+    }
+  }, 20000)
+
   it('enforces write_non_git approval honesty (allows allow_once and rejects allow_session and disable_limit_and_allow)', async () => {
     const frontendRole = makeWriteFrontendRole()
     const nonGit = await createDelegationFixture({
@@ -911,7 +1367,28 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           doneCriteria: 'Button updated',
         },
       },
-      { answer: 'Updated button.' },
+      {
+        answer: 'Updated button.',
+        onRun: ({ promptEnvelope, host, persistNativeThread }) => {
+          expect(persistNativeThread).toBe(true)
+          expect(promptEnvelope.contextMode).toBe('brief_on_demand')
+          expect(promptEnvelope.inputBatchRef).toBeUndefined()
+          expect(promptEnvelope.handoffContext).toBeUndefined()
+          expect(promptEnvelope.handoffSpine).toBeUndefined()
+          expect(promptEnvelope.initialUserRequest).toBeUndefined()
+          expect(promptEnvelope.recentActivitySummary).toBeUndefined()
+          expect(promptEnvelope.message.content).not.toContain('Polish button')
+          const reader = host!.workflow!.sourceReader!
+          expect(
+            reader.read(reader.navigation({ source: 'session_history', part: 'catalog' }, 'legacy'))
+              .page.text,
+          ).toContain('Polish button')
+          expect(
+            reader.read(reader.navigation({ source: 'search', query: 'Polish' }, 'legacy')).page
+              .text,
+          ).toContain('Polish button')
+        },
+      },
       { answer: 'Done.' },
     )
     expect((await nonGit.flow.send(nonGit.makeSendInput('Polish button'))).ok).toBe(true)
@@ -1449,7 +1926,6 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         false,
         undefined,
         false,
-        undefined,
         undefined,
         undefined,
         undefined,
@@ -2711,7 +3187,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const directSend = await f.flow.send({
       ...f.makeSendInput(`@advisor Check this large snippet: ${'D'.repeat(20 * 1024)}`),
       commentIds: [c2Id],
-      contextMode: 'clean_brief',
+      independentReview: true,
     })
     expect(directSend).toMatchObject({ ok: true })
     await f.waitForIdle()
@@ -2721,6 +3197,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       .find((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
     expect(directAdvisorRun).toBeDefined()
     expect(directAdvisorRun!.promptEnvelope.contextMode).toBe('clean_brief')
+    expect(directAdvisorRun!.promptEnvelope.hasSessionHistory).toBe(false)
     expect(directAdvisorRun!.promptEnvelope.inputBatchRef).toBeDefined()
     expect(directAdvisorRun!.promptEnvelope.comments).toHaveLength(1)
     expect(directAdvisorRun!.promptEnvelope.handoffContext).toBeUndefined()
@@ -3229,8 +3706,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         model: null,
         effort: null,
         speed: 'native',
+        expectedRoleRevision: persistedSession.settings.roles.find(
+          (r) => r.id === BUILTIN_ADVISOR_ROLE_ID,
+        )!.definitionRevision,
         settingsRevision: persistedSession.settingsRevision,
-        contextMode: 'incremental_handoff',
         handoffSourceRefs: [],
       }).run
       f.db.conversationRepository.applyEvent(f.sessionId, directRun.id, {
@@ -3261,8 +3740,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         model: null,
         effort: null,
         speed: 'native',
+        expectedRoleRevision: persistedSession.settings.roles.find(
+          (r) => r.id === BUILTIN_ADVISOR_ROLE_ID,
+        )!.definitionRevision,
         settingsRevision: persistedSession.settingsRevision,
-        contextMode: 'incremental_handoff',
         handoffSourceRefs: [],
       }).run
       f.db.conversationRepository.failRun(

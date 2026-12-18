@@ -14,6 +14,7 @@ import type {
   ConversationSendInput,
   ConversationSnapshot,
   FrozenSkillInvocation,
+  FanoutDispatchFailure,
   RpcResult,
   RuntimeAgentId,
   SessionRole,
@@ -347,7 +348,7 @@ export class SendAndSteerCoordinator {
       }
       this.core.conversations.assertTaskReplacement(input, Boolean(prefix.pact) && !inTaskReview)
       validateDirectReadOnlySendContextOrThrow({
-        contextMode: input.contextMode,
+        independentReview: input.independentReview,
         resumeFromRunId: input.resumeFromRunId,
         isSideChat: Boolean(targetSession?.parentSessionId),
         hasCollaboration: Boolean(task),
@@ -408,7 +409,7 @@ export class SendAndSteerCoordinator {
           hasWorkflowTask: Boolean(task),
           hasPactCommand: Boolean(prefix.pact),
           isParallelFanout: parallelReadOnlyRoles.length >= 2,
-          isCleanBrief: input.contextMode === 'clean_brief' || Boolean(input.resumeFromRunId),
+          isCleanBrief: input.independentReview === true || Boolean(input.resumeFromRunId),
           isAskOnly: Boolean(input.askOnly),
           isReplyToDecision: Boolean(input.replyToDecision),
           observedStop: observedNormalStopAfterAttach,
@@ -1299,12 +1300,11 @@ export class SendAndSteerCoordinator {
     options: SendOptions,
   ): Promise<RpcResult<ConversationPatch>> {
     const cancelled = Promise.withResolvers<RpcResult<PreparedSession>>()
-    const onAbort = (): void => {
-      cancelled.resolve({
-        ok: false,
-        error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
-      })
-    }
+    const timedOut = {
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
+    } as const
+    const onAbort = (): void => cancelled.resolve(timedOut)
     controller.signal.addEventListener('abort', onAbort, { once: true })
     if (controller.signal.aborted) onAbort()
     const isCrossSession = Boolean(options.originCrossSession)
@@ -1396,11 +1396,7 @@ export class SendAndSteerCoordinator {
         cancelled.promise,
       ])
       if (this.core.disposed) return this.core.shuttingDown()
-      if (controller.signal.aborted)
-        return {
-          ok: false,
-          error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
-        }
+      if (controller.signal.aborted) return timedOut
       if (!context.ok) return context
       const commandPrefix: ComposerCommandPrefix = isCrossSession
         ? { skills: [], argumentsStart: 0 }
@@ -1698,6 +1694,7 @@ export class SendAndSteerCoordinator {
         ((options.queuedParallelTargets && options.queuedParallelTargets.length >= 2) ||
           (commandPrefix.roleSlugs && commandPrefix.roleSlugs.length >= 2)),
       )
+      const directFanoutBatchId = isPreDirectFanout ? randomUUID() : undefined
       const isolatedPreSendSlotPrefix = resolveIsolatedPreSendSlotPrefix({
         isPreDirectFanout,
         agentId,
@@ -1707,12 +1704,14 @@ export class SendAndSteerCoordinator {
         rolePersistence,
       })
       const preparing = this.core.preparingSends.get(input.clientMessageId)
-      if (isolatedPreSendSlotPrefix) {
-        this.core.recovery.preemptSilentNativeChecksForCapacity()
-        firstFanoutSlot = this.core.tryReserveAdapterSlot(
-          `${input.sessionId}:${agentId}:${isolatedPreSendSlotPrefix}:${input.clientMessageId}`,
+      const reserveInitialSlot = (target: RuntimeAgentId) =>
+        this.core.tryReserveAdapterSlot(
+          `${input.sessionId}:${target}:${isolatedPreSendSlotPrefix}:${input.clientMessageId}`,
           { maxSlots: MAX_ADAPTER_SLOTS, admissionClass: 'foreground', allowFanoutRebind: true },
         )
+      if (isolatedPreSendSlotPrefix) {
+        this.core.recovery.preemptSilentNativeChecksForCapacity()
+        firstFanoutSlot = reserveInitialSlot(agentId)
         if (!firstFanoutSlot) return this.core.capacityFailure()
       }
       const adapter = isolatedPreSendSlotPrefix
@@ -1734,16 +1733,16 @@ export class SendAndSteerCoordinator {
         rolePersistence === 'persistent'
           ? this.core.conversations.nativeContext(input.sessionId, agentId, roleConfig.roleId)
           : undefined
-      const { requestedContextMode: effectiveContextMode, handoffContextMode } =
+      const { handoffContextMode, omitFoldedImages } =
         await resolveDirectSendContextAndResumeOrThrow({
           conversations: this.core.conversations,
           adapters: this.core.adapters,
           sessionId: input.sessionId,
           agentId,
           signal: controller.signal,
-          contextMode: input.contextMode,
+          independentReview: input.independentReview,
           resumeFromRunId: input.resumeFromRunId,
-          ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
+          receivedInputId: options.receivedInputId,
           isSideChat: Boolean(context.value.session.parentSessionId),
           isCrossSession,
           hasCollaboration: Boolean(options.collaboration),
@@ -1755,37 +1754,37 @@ export class SendAndSteerCoordinator {
           roleSlug: roleConfig.roleSlug,
           roleCapability: roleConfig.roleCapability,
         })
-      const preSendFanoutThroughSequence = isPreDirectFanout
-        ? this.core.conversations.handoffRange(
-            input.sessionId,
-            agentId,
-            roleConfig.roleId,
-            'ephemeral_cold',
-          ).throughSequence
-        : undefined
       const preSendActivityThroughSequence = isPreDirectFanout
         ? this.core.conversations.latestActivitySequence(input.sessionId)
         : undefined
-      const handoff = await this.core.collectHandoff(
-        input.sessionId,
-        agentId,
-        controller.signal,
-        undefined,
-        preSendFanoutThroughSequence,
-        Boolean(options.collaboration || commandPrefix.pact),
-        roleConfig.roleId,
-        rolePersistence,
-        handoffContextMode,
-        preSendActivityThroughSequence,
-      )
+      const handoff = await this.core
+        .collectHandoff(
+          input.sessionId,
+          agentId,
+          controller.signal,
+          undefined,
+          undefined,
+          Boolean(options.collaboration || commandPrefix.pact),
+          roleConfig.roleId,
+          rolePersistence,
+          handoffContextMode,
+          preSendActivityThroughSequence,
+          undefined,
+          omitFoldedImages,
+        )
+        .catch((error: unknown) => {
+          if (directFanoutBatchId && !controller.signal.aborted)
+            this.core.contextBroker.reportFanoutFailure(
+              { sessionId: input.sessionId, agentId, fanoutBatchId: directFanoutBatchId },
+              1,
+              'history',
+              error,
+            )
+          throw error
+        })
       if (this.core.disposed) return this.core.shuttingDown()
-      if (controller.signal.aborted)
-        return {
-          ok: false,
-          error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
-        }
-      // The Repository freezes every draft member atomically at the expected revision.
-      // The prompt carries only the resulting Batch reference; no mounted-page IDs limit delivery.
+      if (controller.signal.aborted) return timedOut
+      // The repository freezes all drafts and supplies only their Batch reference.
       const drafts: AnchoredComment[] = []
       const effectiveTerminalAttachments = options.resolvedTerminalAttachments?.length
         ? options.resolvedTerminalAttachments
@@ -1800,7 +1799,7 @@ export class SendAndSteerCoordinator {
               },
             )
           : undefined
-      const prompt = this.promptEnvelope(
+      let prompt = this.promptEnvelope(
         input.sessionId,
         { id: input.clientMessageId, content: input.content },
         drafts,
@@ -1886,7 +1885,7 @@ export class SendAndSteerCoordinator {
         prompt.skillInvocation = skillInvocation
         prompt.targetAgentId = agentId
       }
-      this.core.contextBroker.assertPromptFitsBudget(prompt, agentId)
+      if (!directFanoutBatchId) this.core.contextBroker.assertPromptFitsBudget(prompt, agentId)
       if (!collaboration)
         adapter?.preflightPrompt?.({
           runId: input.clientMessageId,
@@ -1901,11 +1900,7 @@ export class SendAndSteerCoordinator {
           effort: roleConfig.effort,
         })
       if (this.core.disposed) return this.core.shuttingDown()
-      if (controller.signal.aborted)
-        return {
-          ok: false,
-          error: { code: 'TIMEOUT', message: 'Agent preparation took too long. Try again.' },
-        }
+      if (controller.signal.aborted) return timedOut
       if (
         this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
           allowUnconfirmedHistory: true,
@@ -2111,7 +2106,28 @@ export class SendAndSteerCoordinator {
         commandPrefix,
         queuedParallelTargets: options.queuedParallelTargets,
       })
-      const directFanoutBatchId = directFanoutRoles.length >= 2 ? randomUUID() : undefined
+      const pendingTargets = directFanoutBatchId
+        ? this.core.contextBroker.prepareDirectFanout(
+            directFanoutBatchId,
+            directFanoutRoles,
+            prompt,
+            handoff,
+          )
+        : []
+      const primary = pendingTargets.shift()
+      if (primary) {
+        if (primary.role.agentId !== agentId) {
+          firstFanoutSlot?.release()
+          firstFanoutSlot = reserveInitialSlot(primary.role.agentId)
+          if (!firstFanoutSlot) return this.core.capacityFailure()
+        }
+        prompt = primary.prompt
+        effectiveRoleConfig = resolveSessionRoleConfig(
+          effectiveSessionSettings,
+          primary.role.agentId,
+          primary.role.id,
+        )
+      }
       const started = this.core.conversations.beginRun({
         ...(options.receivedInputId ? { receivedInputId: options.receivedInputId } : {}),
         ...(options.expectedReceivedQueueRevision !== undefined
@@ -2153,14 +2169,14 @@ export class SendAndSteerCoordinator {
         commentIds: input.commentIds,
         freezeDrafts: input.freezeDrafts ?? !options.preserveDraftComments,
         ...(input.batchId ? { batchId: input.batchId } : {}),
-        agentId,
+        agentId: primary?.role.agentId ?? agentId,
         roleId: effectiveRoleConfig.roleId,
         roleSlug: effectiveRoleConfig.roleSlug,
         roleDisplayName: effectiveRoleConfig.roleDisplayName,
         roleCapability: effectiveRoleConfig.roleCapability,
         rolePersistence,
         turnWriteAccess,
-        ...(effectiveContextMode ? { contextMode: effectiveContextMode } : {}),
+        independentReview: input.independentReview,
         ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
         ...(directFanoutBatchId ? { fanoutBatchId: directFanoutBatchId } : {}),
         settingsRevision: effectiveSettingsRevision,
@@ -2184,6 +2200,7 @@ export class SendAndSteerCoordinator {
             }
           : {}),
       })
+      let firstFailure: unknown
       let handoffFirstSlot: AdapterSlotReservation | undefined
       let frozenSettingsForExecution = effectiveSessionSettings
       try {
@@ -2231,222 +2248,189 @@ export class SendAndSteerCoordinator {
             'Execution failed to start.',
             'run_start_failed',
           )
+          if (primary)
+            this.core.contextBroker.reportFanoutFailure(
+              started.run,
+              primary.targetOrdinal,
+              'execute',
+              execError,
+            )
           noteLocalTelemetryDirectFanoutPreExecFailure(
             () => this.core.conversations.findRun(started.run.id),
             started.run,
-            true,
+            !pendingTargets.length,
           )
         }
-        throw execError
+        if (!started.created || !pendingTargets.length) throw execError
+        firstFailure = execError
+        firstFanoutSlot?.release()
+        firstFanoutSlot = undefined
       }
-      if (started.created) {
-        if (directFanoutBatchId && directFanoutRoles.length >= 2) {
-          const siblingRoles = directFanoutRoles.slice(1)
-          const batchUserSeq = this.core.conversations.internalMessage(
-            started.run.userMessageId,
-            input.sessionId,
-          )?.sequence
-          const preUserSeq = batchUserSeq !== undefined ? batchUserSeq - 1 : undefined
-          const batchThroughSequence =
-            preSendFanoutThroughSequence !== undefined && preUserSeq !== undefined
-              ? Math.min(preSendFanoutThroughSequence, preUserSeq)
-              : (preSendFanoutThroughSequence ?? preUserSeq)
-          const fanoutController = new AbortController()
-          const sessionOwners =
-            this.activeDirectFanouts.get(input.sessionId) ?? new Set<DirectFanoutOwner>()
-          this.activeDirectFanouts.set(input.sessionId, sessionOwners)
-          const fanoutOwner: DirectFanoutOwner = {
-            sessionId: input.sessionId,
-            batchId: directFanoutBatchId,
-            controller: fanoutController,
-            completion: Promise.resolve(),
-          }
-          sessionOwners.add(fanoutOwner)
-          type SiblingLaunchOutcome =
-            | { readonly kind: 'launched'; readonly completion: Promise<void> }
-            | { readonly kind: 'retry' }
-            | { readonly kind: 'stopped' }
-            | { readonly kind: 'failed' }
-          const isFanoutStopped = (): boolean =>
-            fanoutController.signal.aborted ||
-            this.core.disposed ||
-            this.core.gate.nativeQuitSealed()
-          const launchSibling = async (
+      if (started.created && directFanoutBatchId) {
+        const fanoutController = new AbortController()
+        const sessionOwners =
+          this.activeDirectFanouts.get(input.sessionId) ?? new Set<DirectFanoutOwner>()
+        this.activeDirectFanouts.set(input.sessionId, sessionOwners)
+        const fanoutOwner: DirectFanoutOwner = {
+          sessionId: input.sessionId,
+          batchId: directFanoutBatchId,
+          controller: fanoutController,
+          completion: Promise.resolve(),
+        }
+        sessionOwners.add(fanoutOwner)
+        // The committed batch now owns cancellation and capacity, including a failed primary.
+        if (preparing?.controller === controller)
+          this.core.preparingSends.delete(input.clientMessageId)
+        const admittedSibling = Promise.withResolvers<void>()
+        const isFanoutStopped = (): boolean =>
+          fanoutController.signal.aborted || this.core.disposed || this.core.gate.nativeQuitSealed()
+        let launched = !firstFailure
+        fanoutOwner.completion = (async () => {
+          const sleepBounded = (): Promise<void> =>
+            sleepWithAbortSignal(250, fanoutController.signal)
+          const waitForCapacity = async (
             siblingRole: SessionRole,
-            takeSiblingSlot: () => AdapterSlotReservation | undefined,
-          ): Promise<SiblingLaunchOutcome> => {
-            if (isFanoutStopped()) return { kind: 'stopped' }
-            if (
-              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-                allowUnconfirmedHistory: true,
-                ignoreFanoutBatchId: directFanoutBatchId,
-              })
-            ) {
-              return { kind: 'retry' }
-            }
-            const sibHandoff = await this.core.collectHandoff(
-              input.sessionId,
-              siblingRole.agentId,
-              fanoutController.signal,
-              started.run.userMessageId,
-              batchThroughSequence,
-              false,
-              siblingRole.id,
-              'ephemeral_cold',
-              effectiveContextMode,
-              preSendActivityThroughSequence,
-            )
-            if (isFanoutStopped()) return { kind: 'stopped' }
-            if (
-              this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-                allowUnconfirmedHistory: true,
-                ignoreFanoutBatchId: directFanoutBatchId,
-              })
-            ) {
-              return { kind: 'retry' }
-            }
-            const sibPrompt = this.promptEnvelope(
-              input.sessionId,
-              { id: started.run.userMessageId, content: input.content },
-              drafts,
-              sibHandoff,
-              this.core.conversations.resolveMessageImages(
-                input.sessionId,
-                input.imageIds ?? [],
-                options.imageOwnerKey,
-              ),
-              options.imageOwnerKey,
-            )
-            sibPrompt.targetAgentId = siblingRole.agentId
-            sibPrompt.inputBatchRef = prompt.inputBatchRef
-            if (prompt.terminalAttachments?.length) {
-              sibPrompt.terminalAttachments = prompt.terminalAttachments
-            }
-            if (prompt.sessionWorktreeBranch !== undefined) {
-              sibPrompt.sessionWorktreeBranch = prompt.sessionWorktreeBranch
-            }
-            const sibStarted = this.core.conversations.beginDirectFanoutSiblingRun({
-              sessionId: input.sessionId,
-              userMessageId: started.run.userMessageId,
-              fanoutBatchId: directFanoutBatchId,
-              roleId: siblingRole.id,
-              roleSlug: siblingRole.slug,
-              roleDisplayName: siblingRole.displayName,
-              agentId: siblingRole.agentId,
-              model: siblingRole.model,
-              effort: siblingRole.effort,
-              speed: siblingRole.speed ?? 'native',
-              settingsRevision: started.run.settingsRevision,
-              contextMode: effectiveContextMode,
-              handoffSourceRefs: sibHandoff.sourceRefs,
-            })
-            this.core.publish(sibStarted.patch)
-            if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(sibStarted.run)) {
-              noteLocalTelemetryDirectFanoutPreExecFailure(
-                () => this.core.conversations.findRun(sibStarted.run.id),
-                sibStarted.run,
-              )
-              return { kind: 'failed' }
-            }
-            let handoffSlot: AdapterSlotReservation | undefined
-            try {
-              handoffSlot = takeSiblingSlot()
-              const completion = this.core.executor.execute(
-                sibStarted.run,
-                sibPrompt,
-                context.value.projectDirectory,
-                frozenSettingsForExecution,
-                context.value.executablePaths,
-                handoffSlot,
-              )
-              handoffSlot = undefined
-              return { kind: 'launched', completion }
-            } catch (execError) {
-              handoffSlot?.release()
-              failUnstartedRunBestEffort(
-                this.core,
-                sibStarted.run.id,
-                execError,
-                'Parallel specialist execution failed to start.',
-                'direct_fanout_start_failed',
-              )
-              noteLocalTelemetryDirectFanoutPreExecFailure(
-                () => this.core.conversations.findRun(sibStarted.run.id),
-                sibStarted.run,
-              )
-              return { kind: 'failed' }
+          ): Promise<AdapterSlotReservation | undefined> => {
+            for (;;) {
+              if (isFanoutStopped()) return undefined
+              this.core.recovery.preemptSilentNativeChecksForCapacity()
+              const available = Math.max(0, MAX_AGENT_OPERATIONS - this.core.gate.operationCount())
+              const sessionActive = this.core.activeExecutions.forSession(input.sessionId).length
+              const canAdmit = sessionActive === 0 ? available >= 1 : available >= 2
+              if (
+                canAdmit &&
+                !this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
+                  allowUnconfirmedHistory: true,
+                  ignoreFanoutBatchId: directFanoutBatchId,
+                })
+              ) {
+                const siblingSlot = this.core.tryReserveAdapterSlot(
+                  `${input.sessionId}:${siblingRole.agentId}:fanout-prep:${directFanoutBatchId}:${siblingRole.id}`,
+                  {
+                    maxSlots: MAX_ADAPTER_SLOTS,
+                    admissionClass: 'foreground',
+                    allowFanoutRebind: true,
+                  },
+                )
+                if (siblingSlot) {
+                  this.core.directFanoutPrepCount++
+                  return siblingSlot
+                }
+              }
+              // oxlint-disable-next-line no-await-in-loop -- Bounded sleep until capacity frees or fan-out aborts.
+              await sleepBounded()
             }
           }
-          fanoutOwner.completion = (async () => {
-            const sleepBounded = (): Promise<void> =>
-              sleepWithAbortSignal(250, fanoutController.signal)
-            const waitForCapacity = async (
-              siblingRole: SessionRole,
-            ): Promise<AdapterSlotReservation | undefined> => {
-              for (;;) {
-                if (isFanoutStopped()) return undefined
-                this.core.recovery.preemptSilentNativeChecksForCapacity()
-                const available = Math.max(
-                  0,
-                  MAX_AGENT_OPERATIONS - this.core.gate.operationCount(),
-                )
-                const sessionActive = this.core.activeExecutions.forSession(input.sessionId).length
-                const canAdmit = sessionActive === 0 ? available >= 1 : available >= 2
-                if (canAdmit) {
-                  const siblingSlot = this.core.tryReserveAdapterSlot(
-                    `${input.sessionId}:${siblingRole.agentId}:fanout-prep:${directFanoutBatchId}:${siblingRole.id}`,
-                    {
-                      maxSlots: MAX_ADAPTER_SLOTS,
-                      admissionClass: 'foreground',
-                      allowFanoutRebind: true,
-                    },
+          try {
+            while (pendingTargets.length && !isFanoutStopped()) {
+              const { role, prompt: siblingPrompt, targetOrdinal } = pendingTargets[0]!
+              let slot: AdapterSlotReservation | undefined
+              let admitted = false
+              let run: AgentRun | undefined
+              let stage: FanoutDispatchFailure['stage'] = 'capacity'
+              try {
+                // oxlint-disable-next-line no-await-in-loop -- Preserve admission order and the foreground reserve.
+                slot = await waitForCapacity(role)
+                if (!slot) break
+                admitted = true
+                if (isFanoutStopped()) break
+                stage = 'create_run'
+                const sibling = this.core.conversations.beginDirectFanoutSiblingRun({
+                  sessionId: input.sessionId,
+                  userMessageId: started.run.userMessageId,
+                  fanoutBatchId: directFanoutBatchId,
+                  roleId: role.id,
+                  roleSlug: role.slug,
+                  roleDisplayName: role.displayName,
+                  expectedRoleRevision: role.definitionRevision,
+                  agentId: role.agentId,
+                  model: role.model,
+                  effort: role.effort,
+                  speed: role.speed ?? 'native',
+                  settingsRevision: started.run.settingsRevision,
+                  independentReview: input.independentReview,
+                  handoffSourceRefs: handoff.sourceRefs,
+                })
+                run = sibling.run
+                stage = 'publish'
+                this.core.publish(sibling.patch)
+                stage = 'sandbox'
+                if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(run)) {
+                  this.core.contextBroker.reportFanoutFailure(run, targetOrdinal, stage)
+                  noteLocalTelemetryDirectFanoutPreExecFailure(
+                    () => this.core.conversations.findRun(sibling.run.id),
+                    run,
                   )
-                  if (siblingSlot) {
-                    this.core.directFanoutPrepCount += 1
-                    return siblingSlot
-                  }
+                } else {
+                  stage = 'execute'
+                  void this.core.executor.execute(
+                    run,
+                    siblingPrompt,
+                    context.value.projectDirectory,
+                    frozenSettingsForExecution,
+                    context.value.executablePaths,
+                    slot,
+                  )
+                  slot = undefined
+                  launched = true
+                  admittedSibling.resolve()
                 }
-                // oxlint-disable-next-line no-await-in-loop -- Bounded sleep until capacity frees or fan-out aborts.
-                await sleepBounded()
+              } catch (error) {
+                this.core.contextBroker.reportFanoutFailure(
+                  run ?? {
+                    sessionId: input.sessionId,
+                    agentId: role.agentId,
+                    fanoutBatchId: directFanoutBatchId,
+                  },
+                  targetOrdinal,
+                  stage,
+                  error,
+                )
+                if (run) {
+                  const failed = run
+                  failUnstartedRunBestEffort(
+                    this.core,
+                    failed.id,
+                    error,
+                    'Parallel specialist execution failed to start.',
+                    'direct_fanout_start_failed',
+                  )
+                  noteLocalTelemetryDirectFanoutPreExecFailure(
+                    () => this.core.conversations.findRun(failed.id),
+                    failed,
+                  )
+                }
+              } finally {
+                if (admitted) this.core.directFanoutPrepCount--
+                slot?.release()
               }
+              pendingTargets.shift()
             }
-            try {
-              for (let index = 0; index < siblingRoles.length;) {
-                const siblingRole = siblingRoles[index]!
-                // oxlint-disable-next-line no-await-in-loop -- Admit siblings serially as capacity slots become available.
-                const siblingSlot = await waitForCapacity(siblingRole)
-                if (!siblingSlot) break
-                let siblingSlotOwner: AdapterSlotReservation | undefined = siblingSlot
-                let outcome: SiblingLaunchOutcome
-                try {
-                  // oxlint-disable-next-line no-await-in-loop -- Each sibling commits handoff and execution before releasing its prep slot.
-                  outcome = await launchSibling(siblingRole, () => {
-                    const taken = siblingSlotOwner
-                    siblingSlotOwner = undefined
-                    return taken
-                  }).catch((): SiblingLaunchOutcome => ({ kind: 'failed' }))
-                } finally {
-                  siblingSlotOwner?.release()
-                  this.core.directFanoutPrepCount = Math.max(0, this.core.directFanoutPrepCount - 1)
-                }
-                if (outcome.kind === 'stopped') break
-                if (outcome.kind === 'retry') {
-                  // oxlint-disable-next-line no-await-in-loop -- Back off iteratively while unrelated recovery blocks input.
-                  await sleepBounded()
-                  continue
-                }
-                index += 1
-              }
-            } finally {
-              const currentSet = this.activeDirectFanouts.get(input.sessionId)
-              currentSet?.delete(fanoutOwner)
-              if (currentSet && currentSet.size === 0)
-                this.activeDirectFanouts.delete(input.sessionId)
-              if (!this.core.disposed) this.core.collaboration.schedulePendingRoutedContinuations()
-              if (!this.core.disposed && !this.core.gate.nativeQuitSealed())
-                noteLocalTelemetryDirectFanoutLaunchDone(input.sessionId, directFanoutBatchId)
-            }
-          })()
+          } finally {
+            pendingTargets.length = 0
+            const currentSet = this.activeDirectFanouts.get(input.sessionId)
+            currentSet?.delete(fanoutOwner)
+            if (currentSet && currentSet.size === 0)
+              this.activeDirectFanouts.delete(input.sessionId)
+            if (!this.core.disposed) this.core.collaboration.schedulePendingRoutedContinuations()
+            if (!this.core.disposed && !this.core.gate.nativeQuitSealed())
+              noteLocalTelemetryDirectFanoutLaunchDone(input.sessionId, directFanoutBatchId)
+          }
+        })()
+        if (firstFailure) {
+          // Return the durable receipt once a sibling launches or admission is still queued.
+          const finished = await Promise.race([
+            fanoutOwner.completion.then(() => true),
+            admittedSibling.promise,
+            sleepWithAbortSignal(250, fanoutController.signal),
+          ])
+          if (!launched && (finished || isFanoutStopped())) throw firstFailure
+          return {
+            ok: true,
+            value: this.core.conversations.metadataPatch(input.sessionId, {
+              fanoutBatchId: directFanoutBatchId,
+            }),
+          }
         }
       }
       firstFanoutSlot?.release()

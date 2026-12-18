@@ -357,6 +357,7 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
       isSideChat: false,
       hasReviewTool: false,
       isTurnActive: () => true,
+      sameSessionThroughSequence: repo.handoffRange(rootSessionId, 'claude').throughSequence,
     })!
 
     const res = await port.readSession({ sessionId: rootSessionId })
@@ -653,7 +654,20 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     db.conversationRepository.recordNativeEffects(planTurn.run.id, 'settled')
     db.conversationRepository.finishCollaboration(planTurn.run.id, true)
 
-    const planReadRes = await port.readSession({ sessionId: rootSessionId, includePlan: true })
+    expect(await port.readSession({ sessionId: rootSessionId })).toMatchObject({
+      ok: false,
+      code: 'unauthorized_caller',
+    })
+    const other = broker.createPortForRun({
+      sessionId: randomUUID(),
+      runId: randomUUID(),
+      roleId: LEAD_ROLE_ID,
+      subagentDepth: 0,
+      isSideChat: false,
+      hasReviewTool: false,
+      isTurnActive: () => true,
+    })!
+    const planReadRes = await other.readSession({ sessionId: rootSessionId, includePlan: true })
     expect(planReadRes.ok).toBe(true)
     if (!planReadRes.ok) return
     expect(planReadRes.latestPlan).not.toBeNull()
@@ -2528,8 +2542,8 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
       outcome: 'completed',
     })
     db.drizzle.run(
-      sql`INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, status, attempt_count, settings_revision, created_at, updated_at)
-          VALUES (${resumedRunId}, ${hopSessionId}, ${hopBaseTurn.run.userMessageId}, 'claude', ${LEAD_ROLE_ID}, 'running', 1, 1, '2026-12-08T12:04:02.000Z', '2026-12-08T12:04:02.000Z')`,
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, status, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${resumedRunId}, ${hopSessionId}, ${hopBaseTurn.run.userMessageId}, 'claude', ${LEAD_ROLE_ID}, 'running', 1, 1, '2026-12-08T12:04:02.000Z', '2026-12-08T12:04:02.000Z')`,
     )
     db.drizzle.run(
       sql`INSERT INTO collaboration_tasks (id, session_id, state_json, active, updated_at)

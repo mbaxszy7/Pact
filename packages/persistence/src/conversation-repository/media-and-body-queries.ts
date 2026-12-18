@@ -356,6 +356,14 @@ export function imageStorageObjectReferenced(
   )
 }
 
+// A held image may outlive permanent deletion. Never remove a live owner or linked asset.
+export function pruneDeletedImage(repo: ConversationRepositoryHost, id: string) {
+  return repo.database.get<{ storage: string }>(sql`DELETE FROM conversation_image_assets
+    WHERE id=${id} AND NOT EXISTS(SELECT 1 FROM sessions WHERE id=conversation_image_assets.owner_session_id)
+      AND NOT EXISTS(SELECT 1 FROM conversation_message_images WHERE image_id=${id})
+    RETURNING coalesce(storage_object_id,id) storage`)?.storage
+}
+
 export function releaseImageAsset(
   repo: ConversationRepositoryHost,
   id: string,
@@ -718,11 +726,11 @@ export function unseenWorkspaceStateEvents(
   agentId: RuntimeAgentId,
   expectedBindingGeneration?: number,
   options?: {
-    coveredHandoffMessageIds?: readonly string[]
+    afterJournalSeq?: number | undefined
     roleId?: string
     ephemeralCold?: boolean
   },
-): WorkspaceStateSyncEvent[] {
+): { events: WorkspaceStateSyncEvent[]; hasMore: boolean } {
   const targetRoleId = options?.ephemeralCold
     ? undefined
     : resolvePersistentRoleId(repo.database, sessionId, agentId, options?.roleId)
@@ -734,30 +742,9 @@ export function unseenWorkspaceStateEvents(
     expectedBindingGeneration !== undefined &&
     row.bindingGeneration !== expectedBindingGeneration
   ) {
-    return []
+    return { events: [], hasMore: false }
   }
-  let watermark = row?.workspaceSyncJournalSeq ?? -1
-  if (!row && options?.coveredHandoffMessageIds?.length) {
-    const handoffIds = [...new Set(options.coveredHandoffMessageIds)].slice(0, 256)
-    const coveredSeq = repo.database
-      .select({ value: max(agentEventJournal.sequence) })
-      .from(agentEventJournal)
-      .where(
-        and(
-          eq(agentEventJournal.sessionId, sessionId),
-          sql`${agentEventJournal.runId} IN (
-            SELECT DISTINCT run_id FROM ${conversationMessages}
-            WHERE ${conversationMessages.sessionId} = ${sessionId}
-              AND ${conversationMessages.runId} IS NOT NULL
-              AND ${inArray(conversationMessages.id, handoffIds)}
-          )`,
-        ),
-      )
-      .get()?.value
-    if (coveredSeq !== null && coveredSeq !== undefined && coveredSeq > watermark) {
-      watermark = coveredSeq
-    }
-  }
+  const watermark = options?.afterJournalSeq ?? row?.workspaceSyncJournalSeq ?? -1
   const rows = repo.database
     .select({
       sequence: agentEventJournal.sequence,
@@ -778,7 +765,7 @@ export function unseenWorkspaceStateEvents(
       ),
     )
     .orderBy(desc(agentEventJournal.sequence))
-    .limit(WORKSPACE_STATE_SYNC_MAX_EVENTS * 2)
+    .limit(WORKSPACE_STATE_SYNC_MAX_EVENTS + 1)
     .all()
 
   const events: WorkspaceStateSyncEvent[] = []
@@ -835,7 +822,7 @@ export function unseenWorkspaceStateEvents(
     })
     if (candidate.success) events.push(candidate.data)
   }
-  return events.toReversed()
+  return { events: events.toReversed(), hasMore: rows.length > WORKSPACE_STATE_SYNC_MAX_EVENTS }
 }
 
 export function advanceWorkspaceSyncWatermark(

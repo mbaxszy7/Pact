@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { AGENTS } from './collaboration.js'
+import { resumeFailureSchema } from './diagnostics.js'
 import {
   agentSpeedSchema,
   sessionPermissionModeSchema,
@@ -67,7 +68,7 @@ const LEAD_DELEGATION_POLICY =
 export const COMPACT_ROSTER_PLANNING_RULES = [
   'Own the goal, decisions, verification and delivery. Follow user instructions, including requests to work alone.',
   LEAD_DELEGATION_POLICY,
-  'Prefer roles for independent review. Submit independent read-only scopes together. Respect dependencies, skips and declines.',
+  'Brief writers on requirements, constraints and acceptance tests. Prefer roles for independent review. Submit independent read-only scopes together. Respect dependencies, skips and declines.',
   'Handle trivial or unmatched work and coordination directly. Reuse results. Use native read-only subagents only when authorized.',
 ].join('\n')
 
@@ -125,8 +126,8 @@ export function buildDelegateRoleToolDescription(compactRoster?: string): string
     planningReadOnlyOnly
       ? 'with file-editing roles disabled during planning.'
       : 'or 1 exclusive write role per turn.',
-    'Give each call one narrow, self-contained scope, goal and done criteria. Keep brief concise (16 KiB max). Reference evidence via suggestedPaths.',
-    'Writable roles automatically continue their persistent session thread with incremental handoff (omit contextMode and resumeDelegationId). Ordinary read-only calls default to clean_brief on a fresh independent thread (supports parallel scopes); pass resumeDelegationId (a completed read-only delegationId or direct read-only resume_id from handoff, without contextMode) to natively continue that review thread for targeted follow-up re-reviews or questions, or omit it for a fresh independent review. Workflow calls inherit their frozen context. End the turn after submitting. Pact resumes you after the batch settles.',
+    'Give each call one narrow, self-contained scope. Specify requirements, constraints and acceptance tests in goal, doneCriteria and brief (16 KiB max). Cite suggestedPaths.',
+    'Writers retain their thread and get your brief and workspace updates. They read chat on demand. Read-only calls start fresh. Pass resumeDelegationId only to continue a completed read-only delegationId or direct resume_id. Workflow calls receive frozen evidence. End the turn after submitting. Pact resumes you after the batch settles.',
   ].join(' ')
   if (!compactRoster) return base
   const roleBadges: string[] = []
@@ -267,29 +268,28 @@ export type RolePersistence = z.infer<typeof rolePersistenceSchema>
 export const roleThreadModeSchema = z.enum(['role_session', 'fresh_thread', 'resume_delegation'])
 export type RoleThreadMode = z.infer<typeof roleThreadModeSchema>
 
-export const contextModeSchema = z.enum(['clean_brief', 'incremental_handoff'])
+export const contextModeSchema = z.enum(['clean_brief', 'incremental_handoff', 'brief_on_demand'])
 export type ContextMode = z.infer<typeof contextModeSchema>
 
-export function defaultDelegationContextMode(capability: RoleCapability): ContextMode {
-  return capability === 'read_only' ? 'clean_brief' : 'incremental_handoff'
-}
+export type RoleInvocation =
+  | { readonly kind: 'lead' }
+  | {
+      readonly kind: 'direct'
+      readonly independentReview?: true | undefined
+      readonly resumeFromRunId?: string | undefined
+    }
+  | { readonly kind: 'delegated'; readonly resumeDelegationId?: string | undefined }
+  | { readonly kind: 'lead_clarification' }
 
 export interface RoleExecutionPolicyInput {
   readonly roleId: string
   readonly capability: RoleCapability
   readonly turnWriteAccess: TurnWriteAccess
-  readonly delegated: boolean
-  readonly requestedContextMode?: ContextMode | null | undefined
-  readonly resumeDelegationId?: string | null | undefined
-  readonly resumeFromRunId?: string | null | undefined
-  readonly inheritWorkflowScope?: boolean | undefined
+  readonly invocation: RoleInvocation
   readonly collaborationStage?: RolePersistenceContext['collaborationStage'] | null | undefined
   readonly planReviewReply?: boolean | undefined
   readonly strictFrozenReadOnly?: boolean | undefined
   readonly isSideChat?: boolean | undefined
-  readonly isClarificationLead?: boolean | undefined
-  /** Normalize legacy pre-upgrade queued rows instead of rejecting them at launch. */
-  readonly normalizeLegacy?: boolean | undefined
 }
 
 export type RoleExecutionPolicyResult =
@@ -300,6 +300,8 @@ export type RoleExecutionPolicyResult =
       readonly contextMode: ContextMode
       /** Whether the native CLI thread should persist on disk (non-ephemeral) for follow-up resume. */
       readonly persistNativeThread: boolean
+      readonly syncWorkspace: boolean
+      readonly historyAccess: 'none' | 'search' | 'session_history' | 'workflow'
     }
   | {
       readonly ok: false
@@ -308,114 +310,73 @@ export type RoleExecutionPolicyResult =
       readonly nextStep: string
     }
 
-/**
- * Single authoritative policy separating native thread continuity (`role_session` vs `fresh_thread`
- * vs `resume_delegation`) from parent-chat handoff (`clean_brief` vs `incremental_handoff`).
- * Enforces one uniform contract across direct `@role` messages, Lead `delegate_role`, RunExecutor,
- * and native CLI adapters so `contextMode` can never downgrade a persistent writable role to cold start.
- */
+const invalidRoleInvocation = (message: string) => ({
+  ok: false as const,
+  code: 'invalid_arguments' as const,
+  message,
+  nextStep: 'Start a fresh independent read-only review instead.',
+})
+
 export function resolveRoleExecutionPolicy(
   input: RoleExecutionPolicyInput,
 ): RoleExecutionPolicyResult {
-  const isClarificationLead =
-    input.isClarificationLead === true || (input.delegated && input.roleId === LEAD_ROLE_ID)
-  if (isClarificationLead) {
+  const { invocation, capability, turnWriteAccess, roleId, collaborationStage } = input
+  const lead = invocation.kind === 'lead'
+  if ((lead || invocation.kind === 'lead_clarification') !== (roleId === LEAD_ROLE_ID))
+    return invalidRoleInvocation('The invocation does not match the assigned role.')
+  if (invocation.kind === 'lead_clarification')
     return {
       ok: true,
       threadMode: 'fresh_thread',
       rolePersistence: 'ephemeral_cold',
       contextMode: 'incremental_handoff',
       persistNativeThread: false,
+      syncWorkspace: false,
+      historyAccess: 'none',
     }
-  }
-
-  const basePersistence = deriveRolePersistence(
-    input.roleId,
-    input.capability,
-    input.turnWriteAccess,
-    {
-      delegated: input.delegated,
-      ...(input.collaborationStage ? { collaborationStage: input.collaborationStage } : {}),
-      ...(input.planReviewReply ? { planReviewReply: true } : {}),
-    },
-  )
-
-  const hasResumeTarget = Boolean(input.resumeDelegationId || input.resumeFromRunId)
-
-  if (basePersistence === 'persistent') {
-    if (hasResumeTarget && !input.normalizeLegacy) {
-      return {
-        ok: false,
-        code: 'invalid_arguments',
-        message:
-          'Resuming a prior review thread is only supported for read-only roles; writable roles continue their persistent session thread automatically.',
-        nextStep: 'Omit resumeDelegationId to continue this role’s persistent session context.',
-      }
-    }
-    if (input.requestedContextMode === 'clean_brief' && !input.normalizeLegacy) {
-      return {
-        ok: false,
-        code: 'invalid_arguments',
-        message:
-          'clean_brief is only available for read-only roles; writable roles always continue their persistent session thread with incremental handoff.',
-        nextStep: 'Omit contextMode so this role continues its persistent session context.',
-      }
-    }
-    return {
-      ok: true,
-      threadMode: 'role_session',
-      rolePersistence: 'persistent',
-      contextMode: 'incremental_handoff',
-      persistNativeThread: true,
-    }
-  }
-
-  // Ephemeral non-Lead role (direct @role, delegated read-only specialist, or read-only stage on write role).
-  const isReadOnlyRole = input.capability === 'read_only' && input.roleId !== LEAD_ROLE_ID
-  const canPersistReadOnlyThread =
-    isReadOnlyRole && !input.isSideChat && !input.strictFrozenReadOnly && !input.collaborationStage
-  if (hasResumeTarget) {
-    if (!canPersistReadOnlyThread) {
-      return {
-        ok: false,
-        code: 'invalid_arguments',
-        message:
-          'Resuming a read-only review thread is only supported for read-only roles in main sessions outside frozen workflows.',
-        nextStep: 'Omit resume target to start a fresh independent check.',
-      }
-    }
-    if (
-      !input.inheritWorkflowScope &&
-      !input.normalizeLegacy &&
-      (input.requestedContextMode === 'incremental_handoff' ||
-        (!input.delegated && input.requestedContextMode !== undefined))
-    ) {
-      return {
-        ok: false,
-        code: 'invalid_arguments',
-        message:
-          'Cannot combine a resumed review thread with an explicit context mode; a resumed read-only review already retains its prior review thread.',
-        nextStep: 'Omit contextMode when resuming a prior read-only review.',
-      }
-    }
-    return {
-      ok: true,
-      threadMode: 'resume_delegation',
-      rolePersistence: 'ephemeral_cold',
-      contextMode: input.inheritWorkflowScope ? 'incremental_handoff' : 'clean_brief',
-      persistNativeThread: true,
-    }
-  }
-
-  const contextMode: ContextMode = input.inheritWorkflowScope
-    ? 'incremental_handoff'
-    : (input.requestedContextMode ?? (input.delegated ? 'clean_brief' : 'incremental_handoff'))
+  const delegated = invocation.kind === 'delegated'
+  const independent = invocation.kind === 'direct' && invocation.independentReview
+  const resume = delegated
+    ? invocation.resumeDelegationId
+    : invocation.kind === 'direct'
+      ? invocation.resumeFromRunId
+      : undefined
+  const reader = capability === 'read_only' && turnWriteAccess === 'read_only' && !lead
+  const ordinary = !input.isSideChat && !input.strictFrozenReadOnly && !collaborationStage
+  if ((resume || independent) && (!reader || !ordinary || (resume && independent)))
+    return invalidRoleInvocation(
+      'Resuming a review thread or requesting an independent review requires an ordinary main-session read-only role. The two options are mutually exclusive.',
+    )
+  const rolePersistence = deriveRolePersistence(roleId, capability, turnWriteAccess, {
+    delegated,
+    collaborationStage: collaborationStage ?? undefined,
+    planReviewReply: input.planReviewReply,
+  })
+  const persistent = rolePersistence === 'persistent'
+  const threadMode = resume ? 'resume_delegation' : persistent ? 'role_session' : 'fresh_thread'
+  const contextMode = delegated
+    ? persistent
+      ? 'brief_on_demand'
+      : 'clean_brief'
+    : independent || resume
+      ? 'clean_brief'
+      : 'incremental_handoff'
+  const historyAccess =
+    delegated && collaborationStage
+      ? 'workflow'
+      : !ordinary || contextMode === 'clean_brief'
+        ? 'none'
+        : reader || delegated
+          ? 'session_history'
+          : 'search'
   return {
     ok: true,
-    threadMode: 'fresh_thread',
-    rolePersistence: 'ephemeral_cold',
+    threadMode,
+    rolePersistence,
     contextMode,
-    persistNativeThread: canPersistReadOnlyThread,
+    persistNativeThread: persistent || (reader && ordinary),
+    syncWorkspace: persistent || !!resume || contextMode === 'incremental_handoff',
+    historyAccess,
   }
 }
 
@@ -851,7 +812,11 @@ function extractTerminalTagBody(
   return body || undefined
 }
 
+export const delegationOutcomeCodeSchema = z.enum(['brief_conflict'])
+export type DelegationOutcomeCode = z.infer<typeof delegationOutcomeCodeSchema>
+
 export interface SpecialistOutcomeTag {
+  readonly outcomeCode?: DelegationOutcomeCode
   readonly status: DelegationOutcomeKind
   readonly reason?: string | undefined
 }
@@ -875,7 +840,7 @@ function parseTrailingOutcomeTagSlice(text: string): {
   // Tokenize quoted attributes sequentially so a `reason` value mentioning `status=...` can never
   // spoof the actual `status` attribute, and reject duplicate/ambiguous attributes.
   const inner = rawTag.slice(TRAILING_OUTCOME_TAG_START.length, -2).trim()
-  const attrRe = /\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/guy
+  const attrRe = /(?:^|\s+)([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/guy
   let parsedStatus: string | undefined
   let parsedReason: string | undefined
   let pos = 0
@@ -906,7 +871,11 @@ function parseTrailingOutcomeTagSlice(text: string): {
     stripped,
     tag: {
       status: normalizedStatus,
-      ...(reason ? { reason } : {}),
+      ...(normalizedStatus === 'blocked' && parsedReason === 'brief_conflict'
+        ? { outcomeCode: 'brief_conflict' as const }
+        : reason
+          ? { reason }
+          : {}),
     },
   }
 }
@@ -920,12 +889,164 @@ export function parseSpecialistOutcomeTag(text: string): SpecialistOutcomeTag | 
   return parseTrailingOutcomeTagSlice(text).tag
 }
 
-/**
- * Removes an optional trailing `<pact_outcome .../>` tag for display and `<pact_needs_lead>` parsing.
- */
-export function stripSpecialistOutcomeTag(text: string): string {
-  const { stripped, tag } = parseTrailingOutcomeTagSlice(text)
-  return tag ? stripped : text
+export type AssistantDisplayPhase = 'streaming' | 'complete' | 'incomplete' | 'preview'
+export type AssistantDisplayAudience = 'direct' | 'delegated' | 'lead'
+export type AssistantProtocolAnomalyTag =
+  | 'outcome'
+  | 'needs_lead'
+  | 'needs_user'
+  | 'lead_clarification'
+export type AssistantProtocolAnomalyKind =
+  | 'unexpected_audience'
+  | 'invalid_status'
+  | 'extra_attribute'
+  | 'paired_tag'
+  | 'markdown_wrapped'
+  | 'incomplete_tail'
+  | 'duplicate_tag'
+  | 'invalid_payload'
+
+export interface AssistantProtocolAnomaly {
+  readonly tag: AssistantProtocolAnomalyTag
+  readonly form: AssistantProtocolAnomalyKind
+  readonly strictAccepted: boolean
+}
+
+export interface AssistantDisplayProjection {
+  readonly text: string
+  readonly stripped: boolean
+  readonly anomaly?: AssistantProtocolAnomaly | undefined
+}
+
+interface AssistantDisplayOptions {
+  readonly phase?: AssistantDisplayPhase
+  readonly audience?: AssistantDisplayAudience
+}
+
+const displayTags = ['outcome', 'needs_lead', 'needs_user', 'lead_clarification'] as const
+
+function malformedOutcomeForm(raw: string): AssistantProtocolAnomalyKind {
+  const attributes = raw.replace(/"[^"]*"|'[^']*'/gu, '""')
+  if (/\s(?!status\b|reason\b)[\w-]+\s*=/iu.test(attributes)) return 'extra_attribute'
+  const status = /\bstatus\s*=\s*["']?([\w-]+)/iu.exec(raw)?.[1]
+  return status && !normalizeDelegationOutcomeKind(status.toLowerCase())
+    ? 'invalid_status'
+    : 'invalid_payload'
+}
+
+function isPartialControl(
+  raw: string,
+  tag: AssistantProtocolAnomalyTag,
+  standalone: boolean,
+  opening: string | undefined,
+): boolean {
+  if (raw.includes('</pact_' + tag + '>') || opening?.endsWith('/>')) return false
+  if (!opening) {
+    // Allow a final unfinished attribute, not a sentence following a literal tag name.
+    const head = raw.replace(/"[^"]*"?|'[^']*'?/gu, '_')
+    return /^<pact_\w*(?:\s+[\w-]+\s*=\s*[^\s<>]+)*(?:\s+[\w-]+(?:\s*=)?)?\/?$/u.test(head)
+  }
+  // Preserve prose discussing an opening tag in the middle of a sentence.
+  const body = raw.slice(opening.length).trimStart()
+  if (!body) return standalone || /\s[^\s>]/u.test(opening)
+  if (tag === 'outcome')
+    return '</pact_outcome>'.startsWith(body) || (standalone && /\sstatus\s*=/iu.test(opening))
+  return body.startsWith('{') || (tag === 'lead_clarification' && standalone)
+}
+
+/** Only project a contiguous protocol suffix. Never use this tolerant view for settlement. */
+export function projectAssistantDisplay(
+  text: string,
+  { phase = 'complete', audience = 'direct' }: AssistantDisplayOptions = {},
+): AssistantDisplayProjection {
+  const tailStart = Math.max(0, text.length - 8192)
+  let tail = text.slice(tailStart).trimEnd()
+  let previous: AssistantProtocolAnomalyTag | undefined
+  let anomaly: AssistantProtocolAnomaly | undefined
+  for (;;) {
+    let start = tail.lastIndexOf('<pact_')
+    if (start < 0) break
+    const candidate = tail.slice(start)
+    const tag = displayTags.find((name) => {
+      const opening = '<pact_' + name
+      return (
+        candidate === opening ||
+        (phase === 'streaming' && opening.startsWith(candidate)) ||
+        (candidate.startsWith(opening) && /^[\s/>]/u.test(candidate.slice(opening.length)))
+      )
+    })
+    if (!tag) break
+
+    const before = tail.slice(0, start)
+    const fenceTail = before.slice(-128)
+    const possibleFence = /(?:^|\n)[ \t]*(```|~~~)[\w-]*[ \t]*\r?\n[ \t]*$/u.exec(fenceTail)
+    // A bare fence immediately before a standalone tag may close a prose code block.
+    const fence =
+      possibleFence &&
+      (candidate.endsWith(possibleFence[1]!) ||
+        possibleFence[0].trim() !== possibleFence[1] ||
+        (tailStart === 0 &&
+          !/(?:^|\n)[ \t]*(?:```|~~~)/u.test(
+            before.slice(0, before.length - fenceTail.length + possibleFence.index),
+          )))
+        ? possibleFence
+        : undefined
+    const wrapper = fence?.[1] ?? (before.endsWith('`') ? '`' : '')
+    const wrapped = Boolean(wrapper && candidate.endsWith(wrapper))
+    const partialFence =
+      fence && !wrapped ? /\n[ \t]*(?:`{1,2}|~{1,2})$/u.exec(candidate)?.[0] : undefined
+    const boundary = wrapped ? wrapper.length : (partialFence?.length ?? 0)
+    const raw = boundary ? candidate.slice(0, -boundary).trimEnd() : candidate
+    const close = '</pact_' + tag + '>'
+    const paired = raw.endsWith(close) && raw.indexOf(close) === raw.length - close.length
+    const outcome = tag === 'outcome' ? parseSpecialistOutcomeTag(raw) : undefined
+    const opening = /^<pact_\w+\b(?:[^>"']|"[^"]*"|'[^']*')*>/u.exec(raw)?.[0]
+    const selfClosing = tag === 'outcome' && opening === raw && raw.endsWith('/>')
+    const incomplete = !paired && !selfClosing
+    if (wrapper && !wrapped && raw.includes(wrapper)) break
+    if (fence) start -= fence[0].length
+    else if (wrapper) start -= wrapper.length
+    if (
+      incomplete &&
+      !isPartialControl(raw, tag, /(?:^|\n)[ \t]*$/u.test(tail.slice(0, start)), opening)
+    )
+      break
+
+    const strictAccepted =
+      !wrapper &&
+      !incomplete &&
+      Boolean(
+        tag === 'outcome'
+          ? outcome
+          : tag === 'needs_lead'
+            ? parseSpecialistNeedsLeadTag(raw)
+            : parseLeadClarificationTag(raw),
+      )
+    let form: AssistantProtocolAnomalyKind | undefined
+    if (previous && !(tag === 'needs_lead' && previous === 'outcome')) form = 'duplicate_tag'
+    else if (incomplete || (wrapper && !wrapped)) form = 'incomplete_tail'
+    else if (wrapped) form = 'markdown_wrapped'
+    else if (paired && tag === 'outcome') form = 'paired_tag'
+    else if (!strictAccepted)
+      form = tag === 'outcome' ? malformedOutcomeForm(raw) : 'invalid_payload'
+    else if (audience !== 'delegated' || tag === 'needs_user' || tag === 'lead_clarification')
+      form = 'unexpected_audience'
+    if (form) anomaly = { tag, form, strictAccepted }
+    previous = tag
+    tail = tail.slice(0, start).trimEnd()
+  }
+  return {
+    text: previous ? text.slice(0, tailStart + tail.length) : text,
+    stripped: Boolean(previous),
+    ...(anomaly ? { anomaly } : {}),
+  }
+}
+
+export function projectAssistantDisplayText(
+  text: string,
+  options?: AssistantDisplayOptions,
+): string {
+  return projectAssistantDisplay(text, options).text
 }
 
 export const CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS = [
@@ -985,6 +1106,7 @@ export function isConfirmedUnstartedRunFields(
  */
 export function classifySpecialistOutcome(input: { readonly tailText?: string | undefined }): {
   readonly outcomeKind: DelegationOutcomeKind
+  readonly outcomeCode?: DelegationOutcomeCode
   readonly reason?: string | undefined
 } {
   const tail = input.tailText ?? ''
@@ -993,6 +1115,7 @@ export function classifySpecialistOutcome(input: { readonly tailText?: string | 
     if (tag) {
       return {
         outcomeKind: tag.status,
+        ...(tag.outcomeCode ? { outcomeCode: tag.outcomeCode } : {}),
         ...(tag.reason ? { reason: tag.reason } : {}),
       }
     }
@@ -1007,7 +1130,7 @@ export function classifySpecialistOutcome(input: { readonly tailText?: string | 
  * Mid-report quoted examples are ignored because the closing tag must end the response.
  */
 export function parseSpecialistNeedsLeadTag(text: string): SpecialistNeedsLeadPayload | undefined {
-  const normalized = stripSpecialistOutcomeTag(text)
+  const normalized = parseTrailingOutcomeTagSlice(text).stripped
   const body = extractTerminalTagBody(normalized, '<pact_needs_lead>', '</pact_needs_lead>')
   if (!body) return undefined
   try {
@@ -1169,6 +1292,7 @@ export const roleDelegationSummarySchema = z
     resumeFromDelegationId: z.string().uuid().nullable().optional(),
     status: roleDelegationStatusSchema,
     outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
+    outcomeCode: delegationOutcomeCodeSchema.optional(),
     approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
     goal: z.string().min(1).max(240),
     doneCriteria: z.string().min(1).max(240),
@@ -1193,6 +1317,15 @@ export const roleDelegationSummarySchema = z
     updatedAt: z.string().datetime(),
   })
   .refine(
+    (value) =>
+      !value.outcomeCode ||
+      (value.status === 'completed' &&
+        value.capability === 'write' &&
+        value.turnWriteAccess === 'write' &&
+        value.outcomeKind === 'blocked'),
+    'A brief conflict requires a completed blocked writer.',
+  )
+  .refine(
     (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_SUMMARY_BYTES,
     `Role delegation summary must not exceed ${MAX_DELEGATION_SUMMARY_BYTES} UTF-8 bytes.`,
   )
@@ -1201,8 +1334,7 @@ export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
 export const MAX_FANOUT_MEMBER_GOAL_CHARS = 120
 const MAX_FANOUT_MEMBER_GOAL_JSON_BYTES = 160
 
-// Keep free-form diagnostics off compact projections. Remote v1 carries the same
-// codes in its existing delegation summary, without any new wire fields.
+// Keep free-form diagnostics off compact projections.
 const fanoutTerminationReasonSchema = z.enum([
   'role_definition_changed',
   'role_retired',
@@ -1688,6 +1820,13 @@ export function buildBoundedDelegationSummary(
       : {}),
     status: input.status,
     ...(normalizedOutcomeKind ? { outcomeKind: normalizedOutcomeKind } : {}),
+    ...(normalizedOutcomeKind === 'blocked' &&
+    input.status === 'completed' &&
+    input.capability === 'write' &&
+    input.turnWriteAccess === 'write' &&
+    input.outcomeCode
+      ? { outcomeCode: input.outcomeCode }
+      : {}),
     ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
     goal: baseGoal,
     doneCriteria: baseDone,
@@ -1895,7 +2034,6 @@ export const delegateRoleInputShape = {
     )
     .max(MAX_DELEGATION_SUGGESTED_PATHS)
     .optional(),
-  contextMode: contextModeSchema.optional(),
   resumeDelegationId: z.string().uuid().optional(),
 } as const
 
@@ -1914,6 +2052,7 @@ export const delegateRoleErrorCodeSchema = z.enum([
   'turn_superseded',
   'role_cli_unavailable',
   'role_declined_on_message',
+  'duplicate_brief_conflict',
 ])
 export type DelegateRoleErrorCode = z.infer<typeof delegateRoleErrorCodeSchema>
 
@@ -1932,6 +2071,7 @@ export const delegateRoleResultSchema = z.union([
   z.strictObject({
     ok: z.literal(false),
     code: delegateRoleErrorCodeSchema,
+    resumeFailure: resumeFailureSchema.optional(),
     message: z.string().min(1).max(320),
     nextStep: z.string().min(1).max(240),
   }),

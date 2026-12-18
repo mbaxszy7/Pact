@@ -734,6 +734,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: secondRunId,
         sessionId,
         userMessageId: advisorStart.run.userMessageId,
@@ -1039,7 +1040,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     expect(
       db.conversationRepository.unseenWorkspaceStateEvents(sessionId, 'claude', 1, {
         roleId: LEAD_ROLE_ID,
-      }),
+      }).events,
     ).toHaveLength(1)
 
     // Guard #3: Same user_message_id + same roleId ('lead' and 'builtin:advisor') keeps BOTH completed replies visible
@@ -1047,6 +1048,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: leadSecondSameUserId,
         sessionId,
         userMessageId: leadTurn2.run.userMessageId,
@@ -1095,6 +1097,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     db.drizzle
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id: advSecondSameUserId,
         sessionId,
         userMessageId: advRun1.run.userMessageId,
@@ -1568,6 +1571,85 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       sql`SELECT continuation_state FROM native_agent_contexts WHERE continuation_state = 'idle'`,
     )
     expect(invalidStates).toHaveLength(0)
+  })
+
+  it('0135 preserves actual deliveries, expires unstarted scope changes and leaves message bytes intact', async () => {
+    const raw = new Database(await tempDbPath('pact-upgrade-0135-'))
+    try {
+      raw.pragma('foreign_keys = ON')
+      raw.transaction(() => {
+        for (const m of allMigrations.slice(0, 135)) for (const stmt of m.sql) raw.exec(stmt)
+      })()
+      raw.exec(`
+        INSERT INTO projects(id,name,directory_path,kind,created_at) VALUES ('p','p','/p','directory','${now}');
+        INSERT INTO sessions(id,project_id,title,title_source,status,settings_revision,comments_revision,created_at,updated_at) VALUES ('s','p','Session','local','discussing',1,0,'${now}','${now}');
+        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at) VALUES
+          ('user','s','user','original','complete',1,'${now}','${now}'),('notice','s','system','retained','complete',2,'${now}','${now}');
+      `)
+      const insert =
+        raw.prepare(`INSERT INTO agent_runs(id,session_id,user_message_id,role_id,role_capability,agent_id,status,attempt_count,settings_revision,context_mode,resume_from_run_id,delegation_id,dispatch_phase,created_at,updated_at)
+         VALUES (?,'s','user',?,?,'codex','completed',1,1,?,?,?,?,'${now}','${now}')`)
+      insert.run('lead', 'lead', 'write', null, null, null, 'ended')
+      insert.run('old', 'writer', 'write', 'incremental_handoff', null, 'executed', 'ended')
+      insert.run('uncertain', 'writer', 'write', null, null, 'uncertain', 'possibly_sent')
+      insert.run('reader', 'advisor', 'read_only', 'clean_brief', null, null, 'ended')
+      insert.run('resume', 'advisor', 'read_only', null, 'reader', null, 'ended')
+      const delegate =
+        raw.prepare(`INSERT INTO role_delegations(id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,goal,done_criteria,status,specialist_run_id,context_mode,created_at,updated_at)
+        VALUES (?,'s','user','lead',?,?,'writer','writer','Writer',1,'codex','write','persistent','write','goal','done',?,?,?,'${now}','${now}')`)
+      delegate.run('executed', 'a', 1, 'completed', 'old', null)
+      delegate.run('uncertain', 'b', 2, 'approved', null, 'incremental_handoff')
+      delegate.run('pending', 'c', 3, 'awaiting_approval', null, 'incremental_handoff')
+      delegate.run('approved', 'd', 4, 'approved', null, null)
+      delegate.run('workflow-reader', 'e', 5, 'completed', 'reader', 'clean_brief')
+      raw.exec(`
+        UPDATE role_delegations SET target_role_id='advisor',capability='read_only',turn_write_access='read_only',role_persistence='ephemeral_cold' WHERE id='workflow-reader';
+        UPDATE agent_runs SET native_thread_persisted=1 WHERE id IN ('reader','resume');
+        UPDATE agent_runs SET delegation_id='workflow-reader' WHERE id='reader';
+        INSERT INTO collaboration_tasks(id,session_id,state_json,active,updated_at) VALUES('wf','s','{}',0,'${now}');
+        INSERT INTO workflow_turns(run_id,task_id,stage,actor,input_sequence,authorization_json,state_json,created_at)
+          VALUES('lead','wf','implement','codex',1,'{}','{}','${now}');
+      `)
+      const messages = raw.prepare('SELECT * FROM conversation_messages ORDER BY sequence')
+      const before = messages.all()
+      raw.transaction(() => {
+        for (const stmt of allMigrations[135]!.sql) raw.exec(stmt)
+      })()
+      expect(messages.all()).toEqual(before)
+      expect(
+        raw.prepare('SELECT id,context_mode FROM agent_runs ORDER BY rowid').raw().all(),
+      ).toEqual([
+        ['lead', 'incremental_handoff'],
+        ['old', 'incremental_handoff'],
+        ['uncertain', 'incremental_handoff'],
+        ['reader', 'clean_brief'],
+        ['resume', 'clean_brief'],
+      ])
+      expect(
+        raw
+          .prepare('SELECT id,status,outcome_code FROM role_delegations ORDER BY rowid')
+          .raw()
+          .all(),
+      ).toEqual([
+        ['executed', 'completed', null],
+        ['uncertain', 'approved', null],
+        ['pending', 'cancelled', null],
+        ['approved', 'cancelled', null],
+        ['workflow-reader', 'completed', null],
+      ])
+      expect(
+        raw
+          .prepare(
+            "SELECT native_thread_persisted FROM agent_runs WHERE id IN ('reader','resume') ORDER BY id",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([0, 1])
+      expect(() => raw.exec('UPDATE agent_runs SET context_mode=NULL')).toThrow(/NOT NULL/u)
+      expect(raw.pragma('foreign_key_check')).toEqual([])
+    } finally {
+      raw.close()
+    }
   })
 
   it('0134 backfill stays conservative for unproved pre-0133 Codex delegations while preserving proved 0133 Codex chains and historical Claude delegations', async () => {

@@ -167,7 +167,7 @@ describe('Module D Utility delete coordinator (prepareDeleteSession + confirmDel
   })
 
   it('commits atomic delete, unlinks only unreferenced image files, deletes checkpoint refs, emits session-deleted push, supports idempotent retries, and survives Phase 4 cleanup errors', async () => {
-    const { db, root, projectId, sessionId, siblingId, flow, deleteSessionCheckpointRefs } =
+    const { db, root, projectId, sessionId, siblingId, flow, images, deleteSessionCheckpointRefs } =
       await createDeleteCoordinatorFixture()
     const now = '2026-12-08T12:00:00.000Z'
 
@@ -224,7 +224,17 @@ describe('Module D Utility delete coordinator (prepareDeleteSession + confirmDel
     const prepared = await flow.prepareDeleteSession({ operationId, sessionId })
     expect(prepared.ok).toBe(true)
 
-    const confirmed = await flow.confirmDeleteSession({ operationId, sessionId })
+    const exit = Promise.withResolvers<void>()
+    const drain = vi.spyOn(images, 'cancelSessionVision').mockImplementationOnce(() => exit.promise)
+    const pending = flow.confirmDeleteSession({ operationId, sessionId })
+    try {
+      await vi.waitFor(() => expect(drain).toHaveBeenCalledWith(sessionId))
+      expect(db.sessionRepository.find(sessionId)).toBeDefined()
+      await expect(stat(exclusiveFile)).resolves.toBeDefined()
+    } finally {
+      exit.resolve()
+    }
+    const confirmed = await pending
     expect(confirmed.ok).toBe(true)
     if (!confirmed.ok) return
 
@@ -340,6 +350,7 @@ describe('Module D Utility delete coordinator (prepareDeleteSession + confirmDel
         {
           id: runId,
           sessionId,
+          contextMode: 'incremental_handoff' as const,
           userMessageId: randomUUID(),
           agentId: 'claude',
           status: 'completed',

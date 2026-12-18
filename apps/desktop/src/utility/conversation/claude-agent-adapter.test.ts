@@ -5182,9 +5182,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
       repo,
       () => true,
       () => batch.id,
-      undefined,
-      undefined,
-      batch.id,
+      { originalBatchId: batch.id, history: { throughSequence: history.sequence } },
     )
     const input: AgentRunInput = {
       ...runInput(),
@@ -5255,7 +5253,7 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
       sdk('tools/call', { name: 'read_collaboration_source', arguments: args })
     const root = { threadId: randomUUID(), turnId: randomUUID() }
     peer = new PactPeerToolServer()
-    peer.beginTurn('claude', false, undefined, false, undefined, identity, reader)
+    peer.beginTurn('claude', false, undefined, false, identity, reader)
     peer.bindNativeSourceRoot(identity, { ...root, executorId: randomUUID() }, () => true)
     const url = await peer.start()
     const httpReply = async (args: unknown, turnId = root.turnId) => {
@@ -5351,6 +5349,16 @@ it('roundtrips actual immutable current and historical Sources through SDK and n
       expect(historical).toBeDefined()
       expect(historical['clarificationAnswerRead']).toBeUndefined()
       return { calls, documents: documents.size, historical }
+    }
+    for (const form of ['legacy', 'nativeRoot'] as const) {
+      const read = form === 'legacy' ? call : http
+      const catalogArgs = reader.navigation({ source: 'session_history', part: 'catalog' }, form)
+      // oxlint-disable-next-line no-await-in-loop -- Each transport must supply its own navigation.
+      const catalogPage = decode(await read(catalogArgs))
+      expect(catalogPage.binding.submitted).toBe(form)
+      // oxlint-disable-next-line no-await-in-loop -- Follow the authenticated catalog entry.
+      const body = decode(await read(catalogPage.items![0]!.messageRead))
+      expect(body.text).toBe(history.content)
     }
     const batchPage = decode(await call(context['sourceReadArguments']))
     expect(batchPage.source).toBe('batch')

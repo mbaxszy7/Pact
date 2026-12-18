@@ -2,7 +2,11 @@ import { z } from 'zod'
 
 import { runFailureKindSchema } from './conversation-contracts.js'
 import { loopBreakerReasonSchema, loopBreakerStatusSchema } from './observability.js'
-import { delegationResumeFailureCodeSchema, USER_SKIPPED_QUEUED_REASON } from './roles.js'
+import {
+  contextModeSchema,
+  delegationResumeFailureCodeSchema,
+  USER_SKIPPED_QUEUED_REASON,
+} from './roles.js'
 
 export const LOCAL_TELEMETRY_CONFIG_FILENAME = 'local-telemetry.json' as const
 export const LOCAL_TELEMETRY_DEFAULT_SHORTCUT = 'CommandOrControl+Shift+D' as const
@@ -344,7 +348,7 @@ export const localTelemetryRunMetadataSchema = z.strictObject({
   roleCapability: z.enum(['read_only', 'write']).nullable(),
   rolePersistence: z.enum(['persistent', 'ephemeral_cold']),
   turnWriteAccess: z.enum(['read_only', 'write']),
-  contextMode: z.enum(['clean_brief', 'incremental_handoff']).nullable(),
+  contextMode: contextModeSchema,
   delegationId: z.string().uuid().nullable(),
   fanoutBatchId: z.string().uuid().nullable(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
@@ -379,7 +383,7 @@ export const localTelemetryDelegationMetadataSchema = z.strictObject({
   capability: z.enum(['read_only', 'write']),
   turnWriteAccess: z.enum(['read_only', 'write']),
   rolePersistence: z.enum(['persistent', 'ephemeral_cold']),
-  contextMode: z.enum(['clean_brief', 'incremental_handoff']).nullable(),
+  contextMode: contextModeSchema,
   status: z.enum([
     'queued_on_turn',
     'awaiting_approval',

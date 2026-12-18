@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises'
 import type {
   AgentRun,
   ConversationPatch,
+  DelegationOutcome,
   RevokeDelegationPolicyInput,
   RoleDelegationRespondInput,
   RpcResult,
@@ -13,10 +14,9 @@ import {
   classifySpecialistOutcome,
   isDelegationResult,
   LEAD_ROLE_ID,
-  parseSpecialistNeedsLeadTag,
   resolveActiveRoles,
   resolveRoleById,
-  stripSpecialistOutcomeTag,
+  projectAssistantDisplayText,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -46,7 +46,7 @@ import {
   reconcilePendingDelegationSessions,
 } from './delegation-reconciler'
 import { setBoundedMapEntry } from './read-only-dirty-check'
-import { RoleDelegationExecution } from './role-delegation-execution'
+import { RoleDelegationExecution, terminalSpecialistOutcome } from './role-delegation-execution'
 
 export { categorizeSuggestedPaths, type CategorizedSuggestedPaths } from './role-delegation-prompt'
 
@@ -170,7 +170,7 @@ export class RoleDelegationCoordinator {
           unavailablePrefix,
         ),
       publish: (patch) => this.core.publish(patch),
-      readSpecialistResponseTail: (run) => this.readSpecialistResponseTail(run),
+      readClarificationTail: (run) => this.readClarificationTail(run),
       recordDelegationDiagnostic: (input) => this.recordDelegationDiagnostic(input),
       recordResumeFailureAndPause: (
         delegation,
@@ -575,12 +575,24 @@ export class RoleDelegationCoordinator {
     )
   }
 
+  recordBriefConflictRejection(run: AgentRun): void {
+    this.recordDelegationDiagnostic({
+      sessionId: run.sessionId,
+      runId: run.id,
+      agentId: run.agentId,
+      phase: 'blocked',
+      stage: 'admit',
+      reason: 'duplicate_brief_conflict',
+    })
+  }
+
   private recordDelegationDiagnostic(input: {
+    readonly delegationOutcome?: DelegationOutcome
     readonly phase: 'started' | 'failed' | 'blocked'
     readonly level?: 'info' | 'warn' | undefined
     readonly sessionId: string
     readonly runId?: string | null | undefined
-    readonly delegationId: string
+    readonly delegationId?: string
     readonly agentId?: RuntimeAgentId | undefined
     readonly stage:
       | 'admit'
@@ -591,6 +603,8 @@ export class RoleDelegationCoordinator {
       | 'resume'
       | 'retry_resume'
     readonly reason?:
+      | 'brief_conflict'
+      | 'duplicate_brief_conflict'
       | 'prep_timeout'
       | 'role_cli_unavailable'
       | 'role_definition_changed'
@@ -616,7 +630,8 @@ export class RoleDelegationCoordinator {
         scope: 'run',
         sessionId: input.sessionId,
         ...(input.runId ? { runId: input.runId } : {}),
-        operationId: input.delegationId,
+        ...(input.delegationId ? { operationId: input.delegationId } : {}),
+        ...(input.delegationOutcome ? { delegationOutcome: input.delegationOutcome } : {}),
         ...(input.agentId ? { agentId: input.agentId } : {}),
         delegationStage: input.stage,
         ...(input.reason ? { delegationReason: input.reason } : {}),
@@ -1161,6 +1176,19 @@ export class RoleDelegationCoordinator {
     readonly patch: ConversationPatch | undefined
   } {
     const settled = this.core.conversations.settleDelegatedSpecialistRun(input)
+    if (settled.updated && settled.delegation && settled.delegationOutcome) {
+      const row = settled.delegation
+      this.recordDelegationDiagnostic({
+        sessionId: row.sessionId,
+        delegationId: row.id,
+        runId: row.specialistRunId,
+        agentId: row.targetAgentId,
+        phase: 'blocked',
+        stage: 'settlement',
+        reason: 'brief_conflict',
+        delegationOutcome: settled.delegationOutcome,
+      })
+    }
     if (settled.patch) {
       if (options?.swallowPublishError) {
         this.core.publish(settled.patch)
@@ -1202,10 +1230,25 @@ export class RoleDelegationCoordinator {
     if (run.delegationId) {
       const { repoAudit } = this.resolveAndRecordReadOnlyRepoAudit(run, run.delegationId)
       const effectiveModified = repoAudit?.status === 'modified' ? repoAudit.diff : undefined
+      const terminal = terminalSpecialistOutcome(this.core, run)
+      const unreadable = run.status === 'completed' && !terminal && run.roleId !== LEAD_ROLE_ID
       const settled = this.settleDelegationAndObserveBreaker({
         delegationId: run.delegationId,
-        status: 'failed',
-        declineReason: boundedReason,
+        expectedSpecialistRunId: run.id,
+        ...(terminal?.outcomeCode
+          ? {
+              status: 'completed',
+              outcomeKind: 'blocked',
+              outcomeCode: terminal.outcomeCode,
+              resultSummary: this.summarizeSpecialistRun(run, terminal.classified),
+            }
+          : unreadable
+            ? {
+                status: 'completed',
+                outcomeKind: 'blocked',
+                declineReason: 'specialist_tail_unavailable',
+              }
+            : { status: 'failed', declineReason: boundedReason }),
         suppressLeadResume: true,
         pauseNotice: `Delegated changes could not be recorded safely: ${boundedReason}`,
         ...(effectiveModified
@@ -1422,10 +1465,26 @@ export class RoleDelegationCoordinator {
       let transferredSlot = false
       try {
         const outcome = this.core.conversations.retryDelegationResume({
+          recoverTail: (run) => {
+            const terminal = terminalSpecialistOutcome(this.core, run)
+            if (!terminal)
+              throw new RunOperationConflictError(
+                'The saved specialist answer is still unavailable.',
+              )
+            return {
+              needsLead: terminal.needsLead,
+              outcomeKind: terminal.outcomeKind,
+              outcomeCode: terminal.outcomeCode,
+              resultSummary:
+                terminal.needsLead?.question ??
+                this.summarizeSpecialistRun(run, terminal.classified),
+            }
+          },
           sessionId: input.sessionId,
           delegationId: input.delegationId,
         })
-        if (outcome.action === 'retried' && outcome.wasBreakerPause) {
+        const parked = outcome.action === 'clarification_parked'
+        if ((outcome.action === 'retried' || parked) && outcome.wasBreakerPause) {
           const pauseKey = this.retryResumeKey(input.sessionId, outcome.delegation)
           const recordedSig = this.breakerPauses.getSnapshot(pauseKey)
           const currentSig = this.breakerPauseSignature(input.sessionId)
@@ -1437,7 +1496,9 @@ export class RoleDelegationCoordinator {
           this.breakerPauses.deleteBatchPaused(pauseKey)
         }
         this.core.publish(outcome.patch)
-        if (outcome.action === 'retried' || outcome.action === 'already_pending') {
+        if (parked && outcome.delegation.clarification?.status === 'pending_user')
+          return { ok: true, value: outcome.patch }
+        if (parked || outcome.action === 'retried' || outcome.action === 'already_pending') {
           this.recordDelegationDiagnostic({
             phase: 'started',
             level: 'info',
@@ -1455,6 +1516,8 @@ export class RoleDelegationCoordinator {
             this.delegationAdvanceIdentity(outcome.delegation, 'retry_resume'),
             async () => {
               try {
+                if (parked)
+                  return await this.runSilentLeadClarification(outcome.delegation.id, slot)
                 return await this.resumeLeadAfterDelegation(outcome.delegation.id, 0, 0, slot, true)
               } finally {
                 this.activeRetryResumes.delete(retryKey)
@@ -1862,13 +1925,21 @@ export class RoleDelegationCoordinator {
           return false
         }
         if (freshRun.status === 'completed') {
-          const fullResponse = this.readSpecialistResponseTail(freshRun)
-          // Only a completed read-only attempt may ask. An answered task cannot
-          // open a second clarification or silently turn an unresolved question into success.
-          const needsLead =
-            delegation.capability === 'read_only' && fullResponse
-              ? parseSpecialistNeedsLeadTag(fullResponse)
-              : undefined
+          const terminal = terminalSpecialistOutcome(this.core, freshRun)
+          if (!terminal) {
+            this.settleDelegationAndObserveBreaker({
+              delegationId: delegation.id,
+              status: 'completed',
+              outcomeKind: 'blocked',
+              declineReason: 'specialist_tail_unavailable',
+              expectedSpecialistRunId: freshRun.id,
+              suppressLeadResume: true,
+              pauseNotice: 'The saved specialist answer could not be read. Retry Lead resumption.',
+              ...repoEvidenceFields,
+            })
+            return true
+          }
+          const { needsLead, classified } = terminal
           if (
             needsLead &&
             !delegation.clarification &&
@@ -1900,14 +1971,14 @@ export class RoleDelegationCoordinator {
               return true
             }
           }
-          const classified = classifySpecialistOutcome({ tailText: fullResponse })
           const resultSummary = needsLead
             ? needsLead.question
             : this.summarizeSpecialistRun(freshRun, classified)
           this.settleDelegationAndObserveBreaker({
             delegationId: delegation.id,
             status: 'completed',
-            outcomeKind: needsLead ? 'blocked' : classified.outcomeKind,
+            outcomeKind: terminal.outcomeKind,
+            outcomeCode: terminal.outcomeCode,
             expectedSpecialistRunId: freshRun.id,
             ...repoEvidenceFields,
             resultSummary,
@@ -2195,7 +2266,7 @@ export class RoleDelegationCoordinator {
     return await this.resumeLeadAfterDelegation(resumeTarget.id, 0, 0, inheritedSlot)
   }
 
-  private readSpecialistResponseTail(run: AgentRun): string | undefined {
+  private readClarificationTail(run: AgentRun): string | undefined {
     if (!run.responseMessageId) return undefined
     try {
       return this.core.conversations.messageTail(run.responseMessageId, run.sessionId, 8_192)
@@ -2307,9 +2378,13 @@ export class RoleDelegationCoordinator {
         const rawSnippet = this.core.conversations.messagePreview(
           run.responseMessageId,
           run.sessionId,
-          SUMMARY_PREVIEW_CHARS,
+          2048,
         )
-        const snippet = rawSnippet ? stripSpecialistOutcomeTag(rawSnippet).trim() : ''
+        const visible = projectAssistantDisplayText(rawSnippet ?? '', {
+          phase: 'preview',
+          audience: 'delegated',
+        })
+        const snippet = Array.from(visible.trim()).slice(0, SUMMARY_PREVIEW_CHARS).join('')
         if (snippet && !parts.includes(snippet)) parts.push(snippet)
       } catch {
         // Bounded preview fallback: never let summary projection block delegation settlement.

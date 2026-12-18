@@ -956,7 +956,7 @@ describe('complete migration compatibility through PactDatabase.open', () => {
         sessionId,
         'claude',
         1,
-      )
+      ).events
       expect(unseen).toHaveLength(1)
       expect(unseen[0]?.sequence).toBe(0)
     } finally {

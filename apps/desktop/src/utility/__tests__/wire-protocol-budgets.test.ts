@@ -73,6 +73,7 @@ import { buildAgyTurnSystemAppend } from '../conversation/agy/permission-and-eli
 import { ClaudeAgentAdapter } from '../conversation/claude-agent-adapter'
 import { createClaudeTurnMcpServer } from '../conversation/claude/turn-mcp-server'
 import { buildCodexTurnStartParams } from '../conversation/codex/types'
+import { fixtureSourceReader } from '../conversation/collaboration-fixture.test-support'
 import { boundConversationPatchToBudget } from '../conversation/conversation-runtime-core'
 import { CrossAgentContextBroker } from '../conversation/cross-agent-context-broker'
 import { NativePermissionWait } from '../conversation/native-permission-wait'
@@ -464,6 +465,7 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         {
           id: runId,
           sessionId,
+          contextMode: 'incremental_handoff' as const,
           userMessageId: randomUUID(),
           agentId: 'codex',
           status: 'failed',
@@ -997,6 +999,7 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         {
           id: runId,
           sessionId,
+          contextMode: 'incremental_handoff' as const,
           userMessageId,
           agentId: 'codex',
           status: 'completed',
@@ -1516,6 +1519,32 @@ function makeBudgetRunInput(options: {
   }
 }
 
+function checkSourceTools(tools: ListedMcpTool[]) {
+  const source = tools.find((tool) => tool.name === 'read_collaboration_source')!
+  const schema = JSON.stringify(source.inputSchema)
+  for (const name of [
+    'session_history',
+    'catalog',
+    'terminal',
+    '"images"',
+    '"image"',
+    'imageId',
+    'ordinal',
+    'originMessageId',
+    'revision',
+  ])
+    expect(schema).toContain(name)
+  expect(Buffer.byteLength(JSON.stringify(source.raw))).toBeLessThanOrEqual(7 * 1024)
+  const logs = tools.find((tool) => tool.name === 'read_pact_logs')
+  if (
+    logs &&
+    !['source_read', 'context_delivery'].every((operation) =>
+      JSON.stringify(logs.inputSchema).includes(operation),
+    )
+  )
+    throw Error('Missing context or source log filter')
+}
+
 describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Antigravity', () => {
   const CLAUDE_ALWAYS_LOAD_ALLOWLIST = new Set([
     'submit_input_result',
@@ -1724,6 +1753,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         stageValidatedDelegation: () => ({ ok: true, stageToken: 'stage:test' }),
       }),
     )
+    checkSourceTools(fullWorkflowTools)
     const allAlwaysLoadedNames = fullWorkflowTools
       .filter((toolDef) => getToolMeta(toolDef, 'anthropic/alwaysLoad') === true)
       .map((toolDef) => toolDef.name)
@@ -1894,7 +1924,6 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         undefined,
         undefined,
         undefined,
-        undefined,
         {
           serverTier: PACT_MCP_SERVER_NAMES.lead,
           sideChat: false,
@@ -1932,6 +1961,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
           'organize_session',
         ]),
       )
+      checkSourceTools(codexLeadTools)
       const codexLeadSchemaBytes = Buffer.byteLength(
         JSON.stringify(codexLeadTools.map((toolDef) => toolDef.raw)),
         'utf8',
@@ -1972,7 +2002,6 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
         false,
         undefined,
         false,
-        undefined,
         undefined,
         undefined,
         undefined,
@@ -2076,8 +2105,35 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
       sourceReader: undefined,
       isPlanRetentionCurrent: () => false,
     })
+    const identity = { runId: randomUUID(), grant: randomUUID() }
+    const agySource = new AgyRunMcpServer({
+      runId: identity.runId,
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      getNativeSessionId: () => 'agy-budget',
+      getExecutorId: () => 'agy-exec',
+      getRootStepIdx: () => 0,
+      hasZeroTurnStepBoundary: () => true,
+      bindingGeneration: 1,
+      isRootCurrent: () => true,
+      isSourceCurrent: () => true,
+      workflow: undefined,
+      authorization: undefined,
+      requestSessionTitle: false,
+      sourceGrant: identity,
+      sessionControl,
+      sourceReader: {
+        ...fixtureSourceReader(identity, () => {
+          throw Error('no read')
+        }),
+        readNativeRoot: () => {
+          throw Error('no read')
+        },
+      },
+      isPlanRetentionCurrent: () => false,
+    })
     const agyLeadEndpoint = await agyLeadServer.start()
     try {
+      checkSourceTools(await listHttpMcpTools((await agySource.start()).url))
       const agyLeadTools = await listHttpMcpTools(agyLeadEndpoint.url)
       expect(agyLeadTools).toHaveLength(9)
       expect(agyLeadTools.map((toolDef) => toolDef.name)).toEqual(
@@ -2110,7 +2166,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
       })
       const agyLeadSystemBytes = Buffer.byteLength(agyLeadSystemAppend, 'utf8')
       const agyLeadPromptBytes = Buffer.byteLength(agyLeadPrompt, 'utf8')
-      expect(agyLeadSystemAppend).toContain('contextMode?: "clean_brief"|"incremental_handoff"')
+      expect(agyLeadSystemAppend).not.toContain('contextMode?:')
       expect(agyLeadSchemaBytes).toBeLessThanOrEqual(14 * 1024)
       expect(agyLeadSystemBytes).toBeLessThanOrEqual(6 * 1024)
       expect(agyLeadPromptBytes).toBeLessThanOrEqual(8 * 1024)
@@ -2138,6 +2194,7 @@ describe('Phase 4 prompt + MCP tool schema budgets across Claude, Codex, and Ant
       expect(agyCleanBriefTotalBytes).toBeLessThanOrEqual(6 * 1024)
     } finally {
       await agyLeadServer.close()
+      await agySource.close()
       await agyCleanBriefServer.close()
     }
   })

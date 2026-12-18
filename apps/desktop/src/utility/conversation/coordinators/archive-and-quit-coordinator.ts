@@ -756,6 +756,7 @@ export class ArchiveAndQuitCoordinator {
         destructive: true,
         onCommitted: publishCommittedDelete,
         beforeClaim: assertDeleteScopeUnchanged,
+        visionSessions: [input.sessionId, ...pendingScope.sideChatIds],
       },
     )
     if (!outcome.ok) {
@@ -1184,6 +1185,7 @@ export class ArchiveAndQuitCoordinator {
       destructive?: boolean | undefined
       onCommitted?: ((value: T) => void) | undefined
       beforeClaim?: (() => void) | undefined
+      visionSessions?: readonly string[]
     },
   ): Promise<RpcResult<T>> {
     if (this.core.disposed) return this.core.shuttingDown()
@@ -1502,7 +1504,12 @@ export class ArchiveAndQuitCoordinator {
           'Not archived. Some tasks stopped, but active work couldn’t be confirmed finished. Stopped tasks will not restart automatically.',
         )
       await ArchiveAndQuitCoordinator.awaitArchiveFinalization(
-        this.awaitScopeWorkspaceFinalization(scope),
+        Promise.all([
+          this.awaitScopeWorkspaceFinalization(scope),
+          ...(options?.visionSessions ?? []).map((sid) =>
+            this.core.images?.cancelSessionVision(sid),
+          ),
+        ]).then(() => undefined),
         deadline,
       )
       if (

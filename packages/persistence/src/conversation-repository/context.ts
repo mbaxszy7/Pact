@@ -260,7 +260,7 @@ export interface ConversationRepositoryHost {
     batchId: string | null
     documentsJson: string
   }
-  freezeRunSources(runId: string, refs: ReadonlyArray<HandoffSourceRef>, workflow: boolean): void
+  freezeRunSources(runId: string, refs: ReadonlyArray<HandoffSourceRef>): void
   sourceDocumentAuthorized(runId: string, document: CollaborationDocument): boolean
   collaborationContextSuffix(messageId: string): string
   readRunArtifacts(
@@ -545,7 +545,6 @@ export interface ConversationRepositoryHost {
       typeof agentRuns.$inferSelect,
       | 'handoffSourceIds'
       | 'nativeInputIdsJson'
-      | 'nativeThreadPersisted'
       | 'answerFormat'
       | 'automaticRecoveryRevoked'
       | 'peerProposalId'

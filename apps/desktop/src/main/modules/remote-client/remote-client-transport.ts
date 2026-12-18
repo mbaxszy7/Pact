@@ -20,13 +20,11 @@ import type {
 
 import {
   appErrorSchema,
-  CONVERSATION_PAGE_ITEMS,
   conversationPageSchema,
   conversationPatchSchema,
   defaultSessionSettingsEditorStateSchema,
   imageReadPartSchema,
   locatedSessionNavigationSchema,
-  MAX_DELEGATION_PATCH_ITEMS,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
   projectNameChangeSchema,
@@ -35,10 +33,10 @@ import {
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
-  REMOTE_CONVERSATION_PATCH_RPC_METHODS,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PROTOCOL_VERSION,
+  remoteVersionMismatch,
   REMOTE_RPC_TIMEOUT_MS,
   remoteEncryptedAppMessageSchema,
   remoteProjectImageWireSchema,
@@ -339,140 +337,6 @@ function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
   return REMOTE_RPC_TIMEOUT_MS.read
 }
 
-const MAX_CONVERSATION_PATCH_BATCH_ITEMS = 64
-
-/**
- * Strips the retired `'limit_read_only'` approvalKind from non-awaiting delegation summaries sent
- * by pre-migration-0132 remote hosts (mirroring `0132_delegation_lifecycle.sql` without ever
- * rewriting an active `'awaiting_approval'` prompt or loosening `@pact/contracts` schemas).
- */
-function normalizeLegacyDelegationArray(raw: unknown, maxItems: number): unknown[] | undefined {
-  if (!Array.isArray(raw) || raw.length > maxItems) return undefined
-  let changed = false
-  for (const entry of raw) {
-    if (
-      entry &&
-      typeof entry === 'object' &&
-      Reflect.get(entry, 'approvalKind') === 'limit_read_only' &&
-      Reflect.get(entry, 'status') !== 'awaiting_approval'
-    ) {
-      changed = true
-      break
-    }
-  }
-  if (!changed) return undefined
-  return raw.map((entry) => {
-    if (
-      entry &&
-      typeof entry === 'object' &&
-      Reflect.get(entry, 'approvalKind') === 'limit_read_only' &&
-      Reflect.get(entry, 'status') !== 'awaiting_approval'
-    ) {
-      return Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'approvalKind'))
-    }
-    return entry
-  })
-}
-
-function normalizeLegacyConversationPatchForClient(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object') return raw
-  const nextDelegations = normalizeLegacyDelegationArray(
-    Reflect.get(raw, 'delegations'),
-    MAX_DELEGATION_PATCH_ITEMS,
-  )
-  const nextTerminalPreStart = normalizeLegacyDelegationArray(
-    Reflect.get(raw, 'terminalPreStartDelegations'),
-    MAX_DELEGATION_PATCH_ITEMS,
-  )
-  if (!nextDelegations && !nextTerminalPreStart) return raw
-  return {
-    ...Object.fromEntries(Object.entries(raw)),
-    ...(nextDelegations ? { delegations: nextDelegations } : {}),
-    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
-  }
-}
-
-function normalizeLegacyConversationPageForClient(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object' || Reflect.get(raw, 'scope') !== 'messages') return raw
-  const rawHeader: unknown = Reflect.get(raw, 'header')
-  const nextHeaderDelegations =
-    rawHeader && typeof rawHeader === 'object'
-      ? normalizeLegacyDelegationArray(
-          Reflect.get(rawHeader, 'delegations'),
-          MAX_DELEGATION_PATCH_ITEMS,
-        )
-      : undefined
-  const nextPageDelegations = normalizeLegacyDelegationArray(
-    Reflect.get(raw, 'pageDelegations'),
-    CONVERSATION_PAGE_ITEMS,
-  )
-  const nextTerminalPreStart = normalizeLegacyDelegationArray(
-    Reflect.get(raw, 'terminalPreStartDelegations'),
-    CONVERSATION_PAGE_ITEMS,
-  )
-  if (!nextHeaderDelegations && !nextPageDelegations && !nextTerminalPreStart) return raw
-  return {
-    ...Object.fromEntries(Object.entries(raw)),
-    ...(nextHeaderDelegations && rawHeader && typeof rawHeader === 'object'
-      ? {
-          header: {
-            ...Object.fromEntries(Object.entries(rawHeader)),
-            delegations: nextHeaderDelegations,
-          },
-        }
-      : {}),
-    ...(nextPageDelegations ? { pageDelegations: nextPageDelegations } : {}),
-    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
-  }
-}
-
-export function normalizeLegacyRemoteWireAppMessage(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object') return raw
-  const kind = Reflect.get(raw, 'kind')
-  if (kind === 'push.conversation_patch') {
-    const rawPatch: unknown = Reflect.get(raw, 'patch')
-    const nextPatch = normalizeLegacyConversationPatchForClient(rawPatch)
-    return nextPatch === rawPatch
-      ? raw
-      : { ...Object.fromEntries(Object.entries(raw)), patch: nextPatch }
-  }
-  if (kind === 'push.conversation_patch_batch') {
-    const rawItems: unknown = Reflect.get(raw, 'items')
-    if (!Array.isArray(rawItems) || rawItems.length > MAX_CONVERSATION_PATCH_BATCH_ITEMS) return raw
-    let nextItems: unknown[] | undefined
-    for (let i = 0; i < rawItems.length; i += 1) {
-      const item: unknown = rawItems[i]
-      if (!item || typeof item !== 'object') {
-        if (nextItems) nextItems.push(item)
-        continue
-      }
-      const rawPatch: unknown = Reflect.get(item, 'patch')
-      const nextPatch = normalizeLegacyConversationPatchForClient(rawPatch)
-      if (nextPatch === rawPatch) {
-        if (nextItems) nextItems.push(item)
-        continue
-      }
-      if (!nextItems) nextItems = rawItems.slice(0, i)
-      nextItems.push(Object.assign({}, item, { patch: nextPatch }))
-    }
-    return nextItems ? Object.assign({}, raw, { items: nextItems }) : raw
-  }
-  return raw
-}
-
-export function normalizeLegacyRemoteWireRpcValue(
-  method: RemoteAllowedRpcMethod,
-  value: unknown,
-): unknown {
-  if (method === 'conversation.get.request') {
-    return normalizeLegacyConversationPageForClient(value)
-  }
-  if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
-    return normalizeLegacyConversationPatchForClient(value)
-  }
-  return value
-}
-
 function openRelayWebSocket(url: string, token?: string): WebSocket {
   const args: unknown[] = token ? [url, { headers: { Authorization: `Bearer ${token}` } }] : [url]
   const ws: unknown = Reflect.construct(globalThis.WebSocket, args)
@@ -561,6 +425,7 @@ export class RemoteClientTransport {
   private pingTimer: ReturnType<typeof setInterval> | undefined
   private reconnectAttempt = 0
   private haltReconnect = false
+  private incompatibleVersion = false
   private pendingCloseState: RemoteHostConnectionState | undefined
   private uploadBucketTokens = CLIENT_UPLOAD_BUCKET_BURST_BYTES
   private uploadBucketLastRefillMs = performance.now()
@@ -706,6 +571,8 @@ export class RemoteClientTransport {
       return { ok: false, error: { code, message } }
     }
 
+    if (this.incompatibleVersion)
+      return failBeforeSend('RUNTIME_UNAVAILABLE', 'Incompatible Pact protocol version.')
     if (this.disposed) {
       return failBeforeSend(
         'RUNTIME_UNAVAILABLE',
@@ -951,7 +818,8 @@ export class RemoteClientTransport {
       this.rejectAllPending()
       const closeState = this.pendingCloseState
       this.pendingCloseState = undefined
-      if (event.code === 4029 || event.code === 4003) {
+      if (event.code === 4002) this.incompatibleVersion = true
+      if (event.code === 4029 || event.code === 4003 || this.incompatibleVersion) {
         this.haltReconnect = true
       }
       if (!this.disposed) {
@@ -986,6 +854,7 @@ export class RemoteClientTransport {
     }
     const parsed = remoteRelayServerMessageSchema.safeParse(raw)
     if (!parsed.success) {
+      if (remoteVersionMismatch(raw)) return this.rejectHandshakeFrame(true)
       this.emitProtocolDropDiagnostic()
       return
     }
@@ -1098,9 +967,7 @@ export class RemoteClientTransport {
       this.emitProtocolDropDiagnostic()
       return
     }
-    const appChecked = remoteEncryptedAppMessageSchema.safeParse(
-      normalizeLegacyRemoteWireAppMessage(appRaw),
-    )
+    const appChecked = remoteEncryptedAppMessageSchema.safeParse(appRaw)
     if (!appChecked.success) {
       this.emitProtocolDropDiagnostic()
       return
@@ -1108,8 +975,17 @@ export class RemoteClientTransport {
     this.handleEncryptedAppMessage(appChecked.data)
   }
 
-  private rejectHandshakeFrame(): void {
+  private rejectHandshakeFrame(incompatible = false): void {
     this.emitProtocolDropDiagnostic()
+    if (incompatible) {
+      this.incompatibleVersion = true
+      this.haltReconnect = true
+      this.pendingHandshake = undefined
+      this.setState('error')
+      this.notifyReadyWaiters(false)
+      this.ws?.close(4002, 'Incompatible Pact protocol version')
+      return
+    }
     this.ws?.close()
   }
 
@@ -1128,7 +1004,7 @@ export class RemoteClientTransport {
     }
     const parsed = remoteSessionHandshakeMessageSchema.safeParse(raw)
     if (!parsed.success || parsed.data.kind !== 'session.host_hello') {
-      this.rejectHandshakeFrame()
+      this.rejectHandshakeFrame(remoteVersionMismatch(raw))
       return
     }
     const hostHello = parsed.data
@@ -1197,10 +1073,7 @@ export class RemoteClientTransport {
       if (msg.ok) {
         const validator = RESPONSE_VALIDATORS[pending.method]
         const missingValue = msg.value === undefined
-        const normalizedValue = missingValue
-          ? msg.value
-          : normalizeLegacyRemoteWireRpcValue(pending.method, msg.value)
-        const parsed = validator && !missingValue ? validator.safeParse(normalizedValue) : undefined
+        const parsed = validator && !missingValue ? validator.safeParse(msg.value) : undefined
         if (missingValue || (parsed && !parsed.success)) {
           const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
           const code = isMutation ? 'UNCERTAIN' : 'RUNTIME_UNAVAILABLE'
@@ -1220,7 +1093,7 @@ export class RemoteClientTransport {
           )
           return
         }
-        pending.resolve({ ok: true, value: parsed ? parsed.data : normalizedValue })
+        pending.resolve({ ok: true, value: parsed ? parsed.data : msg.value })
       } else {
         const parsedCode = appErrorSchema.shape.code.safeParse(msg.error?.code)
         const rawCode = parsedCode.success ? parsedCode.data : 'RUNTIME_UNAVAILABLE'

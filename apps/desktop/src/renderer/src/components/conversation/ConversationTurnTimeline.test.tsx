@@ -579,4 +579,142 @@ describe('ConversationTurnTimeline', () => {
     expect(onJumpToTurn).toHaveBeenCalledWith(u2)
     expect(popover.getAttribute('data-open')).toBe('false')
   })
+
+  it('projects trailing protocol tags out of cached assistant previews and ignores silent clarification micro-turns', async () => {
+    const session = makeSession()
+    const inc = crypto.randomUUID()
+    const u1 = crypto.randomUUID()
+    const a1 = crypto.randomUUID()
+    const silentClarification = crypto.randomUUID()
+    const u2 = crypto.randomUUID()
+    const a2 = crypto.randomUUID()
+
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async () => ({
+      ok: true,
+      value: {
+        scope: 'timeline',
+        sessionId: session.id,
+        observation: { incarnation: inc, sequence: 5 },
+        turns: [
+          {
+            userMessageId: u1,
+            sequence: 1,
+            createdAt: timestamp,
+            promptPreview: 'Verify projection',
+            promptKind: 'text',
+            replyMessageId: a1,
+            replyPreview: 'Initial timeline reply',
+            replyState: 'complete',
+          },
+          {
+            userMessageId: u2,
+            sequence: 4,
+            createdAt: timestamp,
+            promptPreview: 'Second turn',
+            promptKind: 'text',
+            replyMessageId: a2,
+            replyPreview: 'Second reply',
+            replyState: 'complete',
+          },
+        ],
+        hasOlderTurns: false,
+      } satisfies Extract<ConversationPage, { scope: 'timeline' }>,
+    }))
+
+    const env = setupEnvironment({ locale: 'en', getConversation })
+    const snapshot = makeSnapshot(session, inc, 5, [
+      {
+        id: u1,
+        sessionId: session.id,
+        role: 'user',
+        content: 'Verify projection',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      {
+        id: a1,
+        sessionId: session.id,
+        role: 'assistant',
+        replyToMessageId: u1,
+        content: 'Projected assistant reply.\n<pact_outcome status="done"/>',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 2,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      {
+        id: silentClarification,
+        sessionId: session.id,
+        role: 'assistant',
+        roleId: 'lead',
+        delegationId: '00000000-0000-4000-8000-000000000099',
+        replyToMessageId: u1,
+        content:
+          'Internal single-delegation clarification note\n<pact_lead_clarification>{"decision":"answer"}</pact_lead_clarification>',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 3,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      {
+        id: u2,
+        sessionId: session.id,
+        role: 'user',
+        content: 'Second turn',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 4,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      {
+        id: a2,
+        sessionId: session.id,
+        role: 'assistant',
+        replyToMessageId: u2,
+        content: 'Second reply',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 5,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+    ])
+
+    const view = render(
+      <LocaleProvider>
+        <ConversationTurnTimeline
+          session={session}
+          visible
+          snapshot={snapshot}
+          latestRun={undefined}
+          latestCompleteAssistantSequence={5}
+          hasNewerHistory={false}
+          activeAnchor={{ atLatestTail: true }}
+          transcriptRef={env.transcriptRef}
+          transcriptContentRef={env.transcriptContentRef}
+          onJumpToTurn={vi.fn<(id: string) => void>()}
+        />
+      </LocaleProvider>,
+    )
+
+    await waitFor(() => {
+      expect(view.container.querySelectorAll('[data-pact-timeline-dot]')).toHaveLength(2)
+    })
+
+    const dot1 = view.container.querySelector<HTMLButtonElement>('[data-pact-timeline-dot="1"]')!
+    act(() => {
+      dot1.focus()
+    })
+    const popover = view.container.querySelector('[data-pact-turn-timeline-popover]')!
+    expect(popover.textContent).toContain('Projected assistant reply.')
+    expect(popover.textContent).not.toContain('pact_outcome')
+    expect(popover.textContent).not.toContain('pact_lead_clarification')
+    expect(popover.textContent).not.toContain('Internal single-delegation clarification note')
+  })
 })

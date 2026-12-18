@@ -41,6 +41,7 @@ import {
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   MAX_ROLE_INSTRUCTIONS_BYTES,
   measureLeadCompactRosterBytes,
+  parseLeadClarificationTag,
   parseSpecialistNeedsLeadTag,
   parseSpecialistOutcomeTag,
   pendingNativeInteractionSchema,
@@ -54,7 +55,8 @@ import {
   serializeCompactRoster,
   sessionCreationPrepareInputSchema,
   sessionSettingsInputSchema,
-  stripSpecialistOutcomeTag,
+  projectAssistantDisplay,
+  projectAssistantDisplayText,
   utf8ByteLength,
   IPC_TRAFFIC_UNIT,
   ipcTrafficSchema,
@@ -67,6 +69,131 @@ import {
 
 const uuid = (index: number): string =>
   `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+
+describe('assistant protocol display', () => {
+  const prefix = '  🧭  First line\n\t**证据** here'
+  const blocked = '<pact_outcome status="blocked"/>'
+  const question = '<pact_needs_lead>{"question":"Which scope?"}</pact_needs_lead>'
+  const phases = ['streaming', 'complete', 'incomplete', 'preview'] as const
+
+  it.each([
+    ['<pact_outcome status="done">completed</pact_outcome>', 'paired_tag'],
+    ['`<pact_outcome status="blocked"/>`', 'markdown_wrapped'],
+    ['```xml\n<pact_outcome status="done"/>\n```', 'markdown_wrapped'],
+    ['<pact_outcome status="failed" reason="a -> b"/>', 'invalid_status'],
+    ['<pact_outcome status="failed" reason="x = y"/>', 'invalid_status'],
+    ['<pact_outcome status="blocked" extra="x"/>', 'extra_attribute'],
+    ['<pact_outcome status="done">', 'incomplete_tail'],
+    ['<pact_outcome status="done">body', 'incomplete_tail'],
+    ['<pact_outcome status="do', 'incomplete_tail'],
+    ['<pact_outcome status="blocked" reason="a -> b', 'incomplete_tail'],
+  ])('hides %s consistently without accepting it as an outcome', (suffix, form) => {
+    const text = prefix + '\n' + suffix + '\n '
+    for (const phase of phases) {
+      expect(projectAssistantDisplay(text, { phase, audience: 'delegated' })).toEqual({
+        text: prefix,
+        stripped: true,
+        anomaly: { tag: 'outcome', form, strictAccepted: false },
+      })
+    }
+    expect(parseSpecialistOutcomeTag(text)).toBeUndefined()
+    expect(classifySpecialistOutcome({ tailText: text })).toEqual({ outcomeKind: 'done' })
+  })
+
+  it('accepts the writer conflict code only from a strict terminal blocked tag', () => {
+    const tag = '<pact_outcome status="blocked" reason="brief_conflict"/>'
+    const tailText = 'Conflicting requirements.\n' + tag
+    expect(parseSpecialistOutcomeTag(tailText)).toEqual({
+      status: 'blocked',
+      outcomeCode: 'brief_conflict',
+    })
+    expect(classifySpecialistOutcome({ tailText })).toEqual({
+      outcomeKind: 'blocked',
+      outcomeCode: 'brief_conflict',
+    })
+    expect(projectAssistantDisplayText(tailText)).toBe('Conflicting requirements.')
+    const prose = 'Example\n```ts\nconst answer = 42\n```'
+    expect(projectAssistantDisplayText(prose + '\n' + tag)).toBe(prose)
+    const longProse = 'Details. '.repeat(40) + prose
+    expect(projectAssistantDisplayText(longProse + '\n<pact_outcome status="done"/>')).toBe(
+      longProse,
+    )
+    expect(projectAssistantDisplayText('Answer\n```xml\n' + tag)).toBe('Answer')
+    for (const example of [
+      'brief_conflict',
+      tag + ' in prose',
+      tag.replace('blocked', 'partial'),
+      tag.replace(' reason', 'reason'),
+      tag.replace('brief_conflict', 'brief_conflict?'),
+      tag.replace('/>', ' extra="x"/>'),
+      tag.replace('/>', ' reason="brief_conflict"/>'),
+      tag.slice(0, -1),
+    ]) {
+      expect(classifySpecialistOutcome({ tailText: example }).outcomeCode).toBeUndefined()
+    }
+  })
+
+  it('preserves ordinary prose, quoted examples and all visible prefix offsets', () => {
+    for (const phase of phases) {
+      for (const prose of [
+        'the <pact_outcome> tag is optional.',
+        'Without the <pact_outcome tag, Pact defaults to done.',
+        'The <pact_outcome attribute syntax is documented here',
+        'Example: ' + blocked + ' followed by more text.',
+      ])
+        expect(projectAssistantDisplay(prose, { phase })).toEqual({ text: prose, stripped: false })
+      const text = prefix + '\n' + question + '\n' + blocked
+      const projected = projectAssistantDisplay(text, { phase, audience: 'delegated' })
+      expect(projected).toEqual({ text: prefix, stripped: true })
+      expect(projected.text.indexOf('证据')).toBe(text.indexOf('证据'))
+    }
+    expect(projectAssistantDisplayText(prefix + '\n<pact_', { phase: 'streaming' })).toBe(prefix)
+    expect(projectAssistantDisplayText(prefix + '\n<pact_')).toBe(prefix + '\n<pact_')
+  })
+
+  it('limits suffix recognition to 8192 UTF-16 units and identifies duplicates and leaks', () => {
+    const within = blocked.padEnd(8192)
+    expect(projectAssistantDisplayText(prefix + within)).toBe(prefix)
+    expect(projectAssistantDisplayText(prefix + within + ' ')).toBe(prefix + within + ' ')
+    expect(
+      projectAssistantDisplay(blocked + '\n' + blocked, { audience: 'delegated' }).anomaly,
+    ).toEqual({ tag: 'outcome', form: 'duplicate_tag', strictAccepted: true })
+    for (const audience of ['direct', 'lead'] as const)
+      expect(projectAssistantDisplay(blocked, { audience }).anomaly).toEqual({
+        tag: 'outcome',
+        form: 'unexpected_audience',
+        strictAccepted: true,
+      })
+  })
+
+  it('hides truncated questions and malformed payloads without driving clarification', () => {
+    for (const phase of phases) {
+      expect(
+        projectAssistantDisplay(prefix + '\n<pact_needs_lead>{"question":"Which', { phase }),
+      ).toEqual({
+        text: prefix,
+        stripped: true,
+        anomaly: { tag: 'needs_lead', form: 'incomplete_tail', strictAccepted: false },
+      })
+    }
+    for (const tag of ['needs_lead', 'needs_user', 'lead_clarification']) {
+      const text = prefix + '\n<pact_' + tag + '>{}</pact_' + tag + '>'
+      expect(projectAssistantDisplay(text)).toEqual({
+        text: prefix,
+        stripped: true,
+        anomaly: { tag, form: 'invalid_payload', strictAccepted: false },
+      })
+      expect(parseSpecialistNeedsLeadTag(text)).toBeUndefined()
+      expect(parseLeadClarificationTag(text)).toBeUndefined()
+    }
+    expect(parseSpecialistNeedsLeadTag(question + '\n' + blocked)).toEqual({
+      question: 'Which scope?',
+    })
+    expect(
+      parseLeadClarificationTag('<pact_lead_clarification>Only A</pact_lead_clarification>'),
+    ).toEqual({ kind: 'answer', answer: 'Only A' })
+  })
+})
 
 describe('foundation contracts', () => {
   it('preserves a bounded shutdown epoch deadline while accepting legacy requests without one', () => {
@@ -795,6 +922,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
 
     const baseRun = {
       id: uuid(70),
+      contextMode: 'incremental_handoff',
       sessionId: uuid(71),
       userMessageId: uuid(72),
       agentId: 'agy' as const,
@@ -1011,9 +1139,13 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     expect(tool).toContain('16 independent read-only calls per turn')
     expect(tool).toContain('6 run concurrently and extra calls queue automatically')
     expect(tool).toContain('one narrow, self-contained scope')
-    expect(tool).toContain('clean_brief')
-    expect(tool).toContain('Workflow calls inherit their frozen context')
+    expect(tool).not.toContain('contextMode')
+    expect(tool).toContain('Workflow calls receive frozen evidence')
     expect(tool).toContain('suggestedPaths')
+    expect(tool).toContain(
+      'requirements, constraints and acceptance tests in goal, doneCriteria and brief',
+    )
+    expect(tool).toContain('read chat on demand')
     expect(renderedPrompt).not.toContain('bundle related independent targets')
     expect(renderedPrompt).not.toContain('only when an isolated submodule')
     const renderedReadOnlyLeadPrompt = buildLeadCompactRosterPrompt(
@@ -1247,6 +1379,14 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       MAX_DELEGATION_SUMMARY_BYTES,
     )
     expect(extremeSummary.outcomeKind).toBe('blocked')
+    expect(
+      roleDelegationSummarySchema.safeParse({
+        ...extremeSummary,
+        goal: 'Check',
+        doneCriteria: 'Verified',
+        outcomeCode: 'brief_conflict',
+      }).success,
+    ).toBe(false)
     expect(extremeSummary.repoModifiedCount).toBe(5)
     expect((extremeSummary.repoModifiedPaths ?? []).length).toBeLessThanOrEqual(4)
 
@@ -1264,7 +1404,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       ),
     ).toBeUndefined()
     expect(
-      stripSpecialistOutcomeTag(
+      projectAssistantDisplayText(
         'Done inspecting.\n<pact_outcome status="partial" reason="1 check skipped"/>',
       ),
     ).toBe('Done inspecting.')
@@ -1296,7 +1436,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       ),
     ).toEqual({ status: 'blocked', reason: 'git status -> permission denied' })
     expect(
-      stripSpecialistOutcomeTag(
+      projectAssistantDisplayText(
         'Checked logs.\n<pact_outcome status="blocked" reason="git status -> permission denied"/>',
       ),
     ).toBe('Checked logs.')
@@ -1336,7 +1476,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }),
     ).toEqual({ outcomeKind: 'done' })
     // Legacy wire/prompt <pact_outcome status="verified"/> strips cleanly and normalizes to 'done'.
-    expect(stripSpecialistOutcomeTag('Checked.\n<pact_outcome status="verified"/>')).toBe(
+    expect(projectAssistantDisplayText('Checked.\n<pact_outcome status="verified"/>')).toBe(
       'Checked.',
     )
     expect(
@@ -2031,25 +2171,125 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }).success,
     ).toBe(false)
 
+    expect(
+      conversationSendInputSchema.safeParse({ ...baseSend, independentReview: true }).success,
+    ).toBe(true)
+    expect(
+      conversationSendInputSchema.safeParse({
+        ...baseSend,
+        independentReview: true,
+        resumeFromRunId: uuid(803),
+      }).success,
+    ).toBe(false)
+    for (const contextMode of ['clean_brief', 'incremental_handoff', 'brief_on_demand']) {
+      expect(
+        delegateRoleInputSchema.safeParse({
+          roleSlug: 'advisor',
+          goal: 'Inspect',
+          doneCriteria: 'Report',
+          contextMode,
+        }).success,
+      ).toBe(false)
+    }
+    const writer = { roleId: uuid(806), capability: 'write', turnWriteAccess: 'write' } as const
+    const reader = {
+      roleId: uuid(807),
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+    } as const
+    expect(resolveRoleExecutionPolicy({ ...writer, invocation: { kind: 'direct' } })).toMatchObject(
+      { threadMode: 'role_session', contextMode: 'incremental_handoff', syncWorkspace: true },
+    )
+    expect(
+      resolveRoleExecutionPolicy({ ...writer, invocation: { kind: 'delegated' } }),
+    ).toMatchObject({
+      threadMode: 'role_session',
+      contextMode: 'brief_on_demand',
+      historyAccess: 'session_history',
+      syncWorkspace: true,
+    })
+    expect(
+      resolveRoleExecutionPolicy({
+        ...writer,
+        invocation: { kind: 'delegated' },
+        collaborationStage: 'repair',
+      }),
+    ).toMatchObject({ contextMode: 'brief_on_demand', historyAccess: 'workflow' })
+    expect(
+      resolveRoleExecutionPolicy({ ...reader, invocation: { kind: 'delegated' } }),
+    ).toMatchObject({
+      contextMode: 'clean_brief',
+      historyAccess: 'none',
+      persistNativeThread: true,
+      syncWorkspace: false,
+    })
+    expect(
+      resolveRoleExecutionPolicy({
+        ...reader,
+        invocation: { kind: 'delegated', resumeDelegationId: uuid(805) },
+      }),
+    ).toMatchObject({
+      threadMode: 'resume_delegation',
+      syncWorkspace: true,
+      contextMode: 'clean_brief',
+    })
+    expect(
+      resolveRoleExecutionPolicy({
+        ...reader,
+        invocation: { kind: 'direct', independentReview: true },
+      }),
+    ).toMatchObject({
+      threadMode: 'fresh_thread',
+      syncWorkspace: false,
+      contextMode: 'clean_brief',
+    })
+    expect(
+      resolveRoleExecutionPolicy({
+        ...reader,
+        roleId: 'lead',
+        invocation: { kind: 'lead_clarification' },
+      }),
+    ).toMatchObject({
+      threadMode: 'fresh_thread',
+      persistNativeThread: false,
+      historyAccess: 'none',
+    })
+    expect(
+      resolveRoleExecutionPolicy({ ...reader, roleId: 'lead', invocation: { kind: 'lead' } }),
+    ).toMatchObject({ threadMode: 'role_session', contextMode: 'incremental_handoff' })
+    for (const invocation of [
+      { kind: 'direct', independentReview: true },
+      { kind: 'direct', resumeFromRunId: uuid(803) },
+      { kind: 'delegated', resumeDelegationId: uuid(804) },
+    ] as const)
+      expect(resolveRoleExecutionPolicy({ ...writer, invocation }).ok).toBe(false)
+    expect(
+      resolveRoleExecutionPolicy({
+        ...reader,
+        invocation: { kind: 'direct', independentReview: true, resumeFromRunId: uuid(803) },
+      }).ok,
+    ).toBe(false)
     // Direct non-Lead read-only role persists in main session, stays ephemeral in side chat / strictFrozenReadOnly.
     const directReadOnly = resolveRoleExecutionPolicy({
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: false,
+      invocation: { kind: 'direct' },
     })
     expect(directReadOnly).toEqual({
       ok: true,
       threadMode: 'fresh_thread',
       rolePersistence: 'ephemeral_cold',
       contextMode: 'incremental_handoff',
+      syncWorkspace: true,
+      historyAccess: 'session_history',
       persistNativeThread: true,
     })
     const directSideChat = resolveRoleExecutionPolicy({
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: false,
+      invocation: { kind: 'direct' },
       isSideChat: true,
     })
     expect(directSideChat.ok && directSideChat.persistNativeThread).toBe(false)
@@ -2057,18 +2297,17 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: false,
+      invocation: { kind: 'direct' },
       strictFrozenReadOnly: true,
     })
     expect(directStrictFrozen.ok && directStrictFrozen.persistNativeThread).toBe(false)
-    // Delegated read-only specialist under a frozen workflow (/plan) must stay non-persisted and forbid resume even with normalizeLegacy.
+    // Delegated read-only specialist under a frozen workflow (/plan) must stay non-persisted and forbid resume.
     const delegatedStrictFrozenFresh = resolveRoleExecutionPolicy({
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: true,
+      invocation: { kind: 'delegated' },
       strictFrozenReadOnly: true,
-      normalizeLegacy: true,
     })
     expect(delegatedStrictFrozenFresh.ok && delegatedStrictFrozenFresh.persistNativeThread).toBe(
       false,
@@ -2077,10 +2316,8 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: true,
+      invocation: { kind: 'delegated', resumeDelegationId: uuid(803) },
       strictFrozenReadOnly: true,
-      resumeDelegationId: uuid(803),
-      normalizeLegacy: true,
     })
     expect(delegatedStrictFrozenResume.ok).toBe(false)
 
@@ -2089,15 +2326,14 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       roleId: uuid(811),
       capability: 'write',
       turnWriteAccess: 'read_only',
-      delegated: false,
+      invocation: { kind: 'direct' },
     })
     expect(writeRoleReadOnly.ok && writeRoleReadOnly.persistNativeThread).toBe(false)
     const writeRoleResume = resolveRoleExecutionPolicy({
       roleId: uuid(811),
       capability: 'write',
       turnWriteAccess: 'read_only',
-      delegated: false,
-      resumeFromRunId: uuid(803),
+      invocation: { kind: 'direct', resumeFromRunId: uuid(803) },
     })
     expect(writeRoleResume.ok).toBe(false)
 
@@ -2106,14 +2342,15 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       roleId: uuid(810),
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      delegated: false,
-      resumeFromRunId: uuid(803),
+      invocation: { kind: 'direct', resumeFromRunId: uuid(803) },
     })
     expect(directResumed).toEqual({
       ok: true,
       threadMode: 'resume_delegation',
       rolePersistence: 'ephemeral_cold',
       contextMode: 'clean_brief',
+      syncWorkspace: true,
+      historyAccess: 'none',
       persistNativeThread: true,
     })
   })

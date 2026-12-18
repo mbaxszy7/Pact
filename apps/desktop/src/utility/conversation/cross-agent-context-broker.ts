@@ -9,6 +9,10 @@ import type {
 } from '@pact/agent-runtime'
 import type {
   AgentRun,
+  SessionRole,
+  FanoutDispatchFailure,
+  ContextDeliveryDiagnostic,
+  RoleInvocation,
   AnchoredComment,
   ContextMode,
   ConversationSnapshot,
@@ -31,19 +35,22 @@ import {
   FROZEN_EXECUTION_INPUT_ITEMS,
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
+  projectAssistantDisplayText,
+  resolveRoleExecutionPolicy,
   WORKSPACE_STATE_SYNC_MAX_BYTES,
-  WORKSPACE_STATE_SYNC_MAX_EVENTS,
 } from '@pact/contracts'
 import {
   HANDOFF_READ_DEADLINE_MS,
   HANDOFF_SAFETY_BYTES,
   HandoffSourceUnavailableError,
   HandoffTooLargeError,
+  RunOperationConflictError,
 } from '@pact/persistence'
 
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 
+import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { collaborationReviewOrInputCommand } from './collaboration-prompt'
 import {
   codexPromptInput,
@@ -88,6 +95,7 @@ export interface CollectedHandoff {
   targetAgentId: RuntimeAgentId
   contextMode?: ContextMode | undefined
   includeResumableHints?: boolean | undefined
+  historySelections?: number | undefined
   l1BudgetBytes?: number | undefined
   initialUserRequest?: InitialUserRequestSummary | undefined
   recentActivitySummary?: RecentActivityPromptEntry[] | undefined
@@ -100,7 +108,9 @@ export interface CollectedHandoff {
   }>
   spine: HandoffSpineEntry[]
   sourceRefs: HandoffSourceRef[]
-  peerWorkspaceChanges: PeerWorkspaceChangeLedgerEntry[]
+  foldedImageOmittedCount?: number | undefined
+  afterSequence?: number | undefined
+  throughSequence?: number | undefined
 }
 
 export interface CrossAgentContextBrokerDeps {
@@ -147,9 +157,17 @@ function summarizeTerminalAttachmentsForSpine(
     .join(' ')
 }
 
+function handoffText(speaker: HandoffBundle['speaker'], content: string): string {
+  return speaker === 'user' || speaker === 'cross_session_peer'
+    ? content
+    : projectAssistantDisplayText(content, { phase: 'preview' })
+}
+
 function toSpineEntry(bundle: HandoffBundle, includeResumableHints = false): HandoffSpineEntry {
   const terminalPrefix = summarizeTerminalAttachmentsForSpine(bundle.terminalAttachments)
-  const baseText = [terminalPrefix, bundle.content].filter(Boolean).join(' ')
+  const baseText = [terminalPrefix, handoffText(bundle.speaker, bundle.content)]
+    .filter(Boolean)
+    .join(' ')
   const previewSource =
     !bundle.inputBatchRef && bundle.comments.length > 0
       ? `[${bundle.comments.length} comment(s)] ${baseText}`
@@ -199,6 +217,14 @@ function boundUtf8Text(text: string, maxChars: number, maxBytes: number): string
  * Codex, Antigravity, and Side Chat Cutoff sources.
  */
 export class CrossAgentContextBroker {
+  private readonly ranges = new WeakMap<
+    AgentPromptEnvelope,
+    {
+      afterSequence?: number | undefined
+      throughSequence?: number | undefined
+      targetOrdinal?: number
+    }
+  >()
   private readonly envelopeTargets = new WeakMap<AgentPromptEnvelope, RuntimeAgentId>()
   private readonly envelopeInlineSequences = new WeakMap<AgentPromptEnvelope, Map<string, number>>()
   private readonly envelopeL1Budgets = new WeakMap<AgentPromptEnvelope, number>()
@@ -217,6 +243,7 @@ export class CrossAgentContextBroker {
     contextMode?: ContextMode | undefined
     activityThroughSequence?: number | undefined
     resumeParentRunId?: string | undefined
+    omitFoldedImages?: boolean | undefined
   }): Promise<CollectedHandoff> {
     const {
       sessionId,
@@ -230,20 +257,20 @@ export class CrossAgentContextBroker {
       contextMode,
       activityThroughSequence,
     } = input
-    if (contextMode === 'clean_brief') {
+    if (contextMode && contextMode !== 'incremental_handoff') {
       return {
         targetAgentId,
-        contextMode: 'clean_brief',
+        contextMode,
         l1BudgetBytes: CONTEXT_BROKER_L1_MAX_BYTES,
         earlierOmittedCount: 0,
         inlineBundles: [],
         foldedImageGroups: [],
         spine: [],
         sourceRefs: [],
-        peerWorkspaceChanges: [],
       }
     }
     const roleUsage =
+      targetRolePersistence !== 'ephemeral_cold' &&
       typeof this.deps.conversations.readLatestRoleContextUsage === 'function'
         ? this.deps.conversations.readLatestRoleContextUsage(sessionId, targetRoleId)
         : undefined
@@ -265,31 +292,20 @@ export class CrossAgentContextBroker {
       range.throughSequence,
       throughSequence ?? range.throughSequence,
     )
-    let earlierOmittedCount = 0
-    if (
-      targetRolePersistence === 'ephemeral_cold' &&
-      !workflow &&
-      typeof this.deps.conversations.selectBoundedEphemeralColdHandoffRows === 'function'
-    ) {
-      earlierOmittedCount = this.deps.conversations.selectBoundedEphemeralColdHandoffRows(
-        sessionId,
-        range.afterSequence,
-        effectiveThrough,
-        excludeMessageId,
-      ).omittedEarlierCount
-    }
+    let earlierOmittedCount = 0,
+      historySelections = 0
     const inlineBundles: HandoffBundle[] = []
     const foldedImageGroups: CollectedHandoff['foldedImageGroups'] = []
     const spine: HandoffSpineEntry[] = []
     const sourceRefs: HandoffSourceRef[] = []
-    const peerTurnCandidates: Array<{ messageId: string; sequence: number; speaker: string }> = []
+    let foldedImageOmittedCount = 0
     const seenMessageIds = new Set<string>()
     let spineBytes = 0
 
     const includeResumableHints = targetRoleId === LEAD_ROLE_ID
     const pushSpine = (bundle: HandoffBundle, maxSpineBytes: number): void => {
-      // Managed images from folded messages are preserved independently of text folding/caps.
-      if (bundle.images?.length) {
+      if (input.omitFoldedImages) foldedImageOmittedCount += bundle.images?.length ?? 0
+      else if (bundle.images?.length) {
         foldedImageGroups.push({
           messageId: bundle.messageId,
           sequence: bundle.sequence,
@@ -323,13 +339,6 @@ export class CrossAgentContextBroker {
       if (seenMessageIds.has(bundle.messageId)) return
       seenMessageIds.add(bundle.messageId)
       sourceRefs.push(toHandoffSourceRef(bundle))
-      if (bundle.speaker !== 'user' && bundle.speaker !== 'cross_session_peer') {
-        peerTurnCandidates.push({
-          messageId: bundle.messageId,
-          sequence: bundle.sequence,
-          speaker: bundle.speaker,
-        })
-      }
       inlineBundles.push(bundle)
       while (inlineBundles.length > CONTEXT_BROKER_RECENT_TURNS) {
         const folded = inlineBundles.shift()
@@ -349,17 +358,15 @@ export class CrossAgentContextBroker {
       targetRoleId,
       targetRolePersistence,
       input.resumeParentRunId,
+      (omitted) => {
+        earlierOmittedCount = omitted
+        historySelections++
+      },
     )) {
       checkDeadline()
       ingestBundle(message)
     }
 
-    const peerWorkspaceChanges = this.collectPeerWorkspaceChanges(
-      sessionId,
-      peerTurnCandidates,
-      signal,
-      deadline,
-    )
     const hasPriorHistory = inlineBundles.length > 0 || spine.length > 0 || earlierOmittedCount > 0
     const initialUserRequest =
       !workflow &&
@@ -385,8 +392,7 @@ export class CrossAgentContextBroker {
       ? Buffer.byteLength(JSON.stringify(initialUserRequest), 'utf8')
       : 0
     const activityBytes = encodedJsonBytes(recentActivitySummary)
-    const ledgerBytes = encodedJsonBytes(peerWorkspaceChanges)
-    const reservedMetaBytes = ledgerBytes + anchorBytes + activityBytes
+    const reservedMetaBytes = anchorBytes + activityBytes
     const sharedHistoryBudget = Math.max(0, l1BudgetBytes - reservedMetaBytes)
 
     // Trim oldest spine text entries if metadata + spine exceeds the dynamic L1 budget.
@@ -420,17 +426,21 @@ export class CrossAgentContextBroker {
       foldedImageGroups,
       spine,
       sourceRefs,
-      peerWorkspaceChanges,
+      historySelections,
+      afterSequence: range.afterSequence,
+      throughSequence: effectiveThrough,
+      ...(input.omitFoldedImages ? { foldedImageOmittedCount } : {}),
     }
   }
 
   private collectPeerWorkspaceChanges(
-    sessionId: string,
-    peerTurns: ReadonlyArray<{ messageId: string; sequence: number; speaker: string }>,
+    candidates: ReturnType<ConversationRepository['workspaceDelivery']>['candidates'],
     signal: AbortSignal,
-    deadline: number,
-  ): PeerWorkspaceChangeLedgerEntry[] {
-    if (!this.deps.workspaceChanges || !peerTurns.length) return []
+  ) {
+    if (!this.deps.workspaceChanges || !candidates.length)
+      return { peers: [] as PeerWorkspaceChangeLedgerEntry[], partial: candidates.length > 0 }
+    let partial = false
+    const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
     const checkDeadline = (): void => {
       if (signal.aborted || Date.now() >= deadline) {
         throw new HandoffSourceUnavailableError('Reading the Agent handoff timed out.')
@@ -439,20 +449,6 @@ export class CrossAgentContextBroker {
     const isCancellation = (error: unknown): boolean =>
       signal.aborted || Date.now() >= deadline || error instanceof HandoffSourceUnavailableError
     checkDeadline()
-    let candidates: ReturnType<ConversationRepository['recentPeerWorkspaceChangeCandidates']>
-    try {
-      candidates = this.deps.conversations.recentPeerWorkspaceChangeCandidates({
-        sessionId,
-        messageIds: peerTurns.map((turn) => turn.messageId),
-        limit: CONTEXT_BROKER_MAX_LEDGER_RUNS,
-        check: checkDeadline,
-      })
-    } catch (error) {
-      if (isCancellation(error)) throw error
-      return []
-    }
-    if (!candidates.length) return []
-
     const entries: PeerWorkspaceChangeLedgerEntry[] = []
     let totalLedgerBytes = 2
 
@@ -498,6 +494,7 @@ export class CrossAgentContextBroker {
           )
         } catch (error) {
           if (isCancellation(error)) throw error
+          partial = true
           break
         }
         for (const file of page.files) {
@@ -523,7 +520,11 @@ export class CrossAgentContextBroker {
           }
           files.push(projected)
         }
-        if (!page.nextPath || page.nextPath === afterPath) break
+        if (!page.nextPath) break
+        if (page.nextPath === afterPath) {
+          partial = true
+          break
+        }
         if (pageIndex === MAX_CHANGE_SET_PAGES - 1) {
           hitPageCapWithMore = true
           break
@@ -546,7 +547,13 @@ export class CrossAgentContextBroker {
       if (budgetExhausted) break
     }
 
-    return entries.toReversed()
+    return {
+      peers: entries.toReversed(),
+      partial:
+        partial ||
+        entries.length < candidates.length ||
+        entries.some((entry) => !!entry.truncatedFileCount),
+    }
   }
 
   buildPromptEnvelope(input: {
@@ -581,7 +588,6 @@ export class CrossAgentContextBroker {
     const inlineBundles = handoff?.inlineBundles ?? []
     const foldedImageGroups = handoff?.foldedImageGroups ?? []
     const spine = handoff?.spine ?? []
-    const peerWorkspaceChanges = handoff?.peerWorkspaceChanges ?? []
     const handoffImages = foldedImageGroups.map(({ messageId, images }) => ({
       messageId,
       images: images.map((image) => {
@@ -631,7 +637,7 @@ export class CrossAgentContextBroker {
                   ...(handoff?.includeResumableHints && resumableRoleSlug && resumableRunId
                     ? { resumableRoleSlug, resumableRunId }
                     : {}),
-                  content,
+                  content: handoffText(speaker, content),
                   comments: sent,
                   ...(terminalAttachments?.length ? { terminalAttachments } : {}),
                 }
@@ -647,10 +653,15 @@ export class CrossAgentContextBroker {
           }
         : {}),
       ...(spine.length > 0 ? { handoffSpine: spine } : {}),
-      // Preserve explicit [] on handoff envelopes so confirmed-unsent re-execution distinguishes
-      // newly captured empty ledgers from legacy pre-upgrade snapshots (undefined).
-      ...(handoff ? { peerWorkspaceChanges } : {}),
+      ...(handoff?.foldedImageOmittedCount !== undefined
+        ? { foldedImageOmittedCount: handoff.foldedImageOmittedCount }
+        : {}),
     }
+    if (handoff)
+      this.ranges.set(envelope, {
+        afterSequence: handoff.afterSequence,
+        throughSequence: handoff.throughSequence,
+      })
     if (handoff?.targetAgentId) {
       this.envelopeTargets.set(envelope, handoff.targetAgentId)
     }
@@ -666,9 +677,118 @@ export class CrossAgentContextBroker {
     return envelope
   }
 
+  // Only the batch owns this template. Mutable L1 windows and grants belong to each Run.
+  prepareDirectFanout(
+    batchId: string,
+    roles: readonly SessionRole[],
+    base: AgentPromptEnvelope,
+    handoff: CollectedHandoff,
+  ) {
+    const snapshotBytes = freezeNativeJsonFrame({ base, sourceRefs: handoff.sourceRefs })
+    const imageCount = agentPromptImageGroups(base).reduce(
+      (sum, group) => sum + group.images.length,
+      0,
+    )
+    const range = this.ranges.get(base)
+    const sequences = this.envelopeInlineSequences.get(base)
+    let firstError: unknown
+    const targets = roles.flatMap((role, index) => {
+      const targetOrdinal = index + 1
+      const prompt: AgentPromptEnvelope = {
+        ...base,
+        targetAgentId: role.agentId,
+        message: { ...base.message },
+        comments: [...base.comments],
+        ...(base.handoffContext ? { handoffContext: base.handoffContext.slice() } : {}),
+        handoffSpine: base.handoffSpine?.slice(),
+        recentActivitySummary: base.recentActivitySummary?.slice(),
+      }
+      this.ranges.set(prompt, { ...range, targetOrdinal })
+      this.envelopeL1Budgets.set(prompt, this.l1BudgetForEnvelope(base))
+      if (sequences) this.envelopeInlineSequences.set(prompt, new Map(sequences))
+      try {
+        this.assertPromptFitsBudget(prompt, role.agentId, role.instructions)
+        return [{ role, prompt, targetOrdinal }]
+      } catch (error) {
+        firstError ??= error
+        this.reportFanoutFailure(
+          { sessionId: base.sessionId, fanoutBatchId: batchId, agentId: role.agentId },
+          targetOrdinal,
+          'budget',
+          error,
+        )
+        return []
+      }
+    })
+    if (!targets.length) throw firstError ?? new HandoffSourceUnavailableError()
+    recordDiagnostic({
+      operation: 'delegation',
+      delegationStage: 'fanout_prepare',
+      phase: 'completed',
+      level: 'debug',
+      scope: 'request',
+      sessionId: base.sessionId,
+      operationId: batchId,
+      fanoutPreparation: {
+        kind: 'direct',
+        targets: roles.length,
+        historySelections: handoff.historySelections ?? 0,
+        snapshotBytes,
+        sharedTargets: targets.length - 1,
+        throughSequence: handoff.throughSequence ?? -1,
+        imageCount,
+      },
+    })
+    return targets
+  }
+
+  reportFanoutFailure(
+    owner: Pick<AgentRun, 'sessionId' | 'agentId' | 'fanoutBatchId'> & { id?: string },
+    target: number | AgentPromptEnvelope,
+    stage: FanoutDispatchFailure['stage'],
+    error?: unknown,
+  ) {
+    const targetOrdinal =
+      typeof target === 'number' ? target : this.ranges.get(target)?.targetOrdinal
+    if (!owner.fanoutBatchId || !targetOrdinal) return
+    let reason: FanoutDispatchFailure['reason'] = 'dispatch_failed'
+    if (error instanceof HandoffTooLargeError) reason = 'handoff_too_large'
+    else if (error instanceof HandoffSourceUnavailableError) reason = 'source_unavailable'
+    else if (error instanceof RunOperationConflictError)
+      reason = error.cause === 'role_changed' ? 'role_changed' : 'run_conflict'
+    else if (stage === 'capacity') reason = 'slot_failed'
+    else if (stage === 'sandbox') reason = 'sandbox_blocked'
+    else if (stage === 'adapter') reason = 'adapter_failed'
+    else if (stage === 'publish') reason = 'publish_failed'
+    else if (stage === 'budget') reason = 'budget_failed'
+    recordDiagnostic({
+      operation: 'delegation',
+      delegationStage: 'fanout_dispatch',
+      phase: 'failed',
+      level: 'warn',
+      scope: owner.id ? 'run' : 'request',
+      operationId: owner.fanoutBatchId,
+      sessionId: owner.sessionId,
+      runId: owner.id,
+      agentId: owner.agentId,
+      fanoutPreparation: { kind: 'direct', targetOrdinal, stage, reason, runCreated: !!owner.id },
+    })
+  }
+
+  checkFanoutBudget(prompt: AgentPromptEnvelope, agentId: RuntimeAgentId, instructions?: string) {
+    if (this.ranges.get(prompt)?.targetOrdinal)
+      this.assertPromptFitsBudget(prompt, agentId, instructions)
+  }
+
   /** Reject oversized serialized prompts or target-aware native image working budgets before acceptance. */
-  assertPromptFitsBudget(prompt: AgentPromptEnvelope, targetAgentId?: RuntimeAgentId): void {
-    const serializedBytes = Buffer.byteLength(serializeAgentPromptEnvelope(prompt), 'utf8')
+  assertPromptFitsBudget(
+    prompt: AgentPromptEnvelope,
+    targetAgentId?: RuntimeAgentId,
+    roleInstructions = '',
+  ): void {
+    const instructionBytes = Buffer.byteLength(roleInstructions)
+    const serializedBytes =
+      Buffer.byteLength(serializeAgentPromptEnvelope(prompt), 'utf8') + instructionBytes
     if (serializedBytes > HANDOFF_SAFETY_BYTES) {
       throw new HandoffTooLargeError('The Agent context is too large to send safely.')
     }
@@ -682,7 +802,7 @@ export class CrossAgentContextBroker {
         targetAgentId ?? prompt.targetAgentId ?? this.envelopeTargets.get(prompt)
       const estimatedWorkingBytes =
         effectiveTarget === 'codex'
-          ? freezeNativeJsonFrame(codexPromptInput(prompt)) + 256 * 1024
+          ? freezeNativeJsonFrame(codexPromptInput(prompt)) + instructionBytes * 2 + 256 * 1024
           : serializedBytes * 2 + nativeImagePreparationBytes(allImages) + 256 * 1024
       if (estimatedWorkingBytes > NATIVE_OWNER_WORKING_BYTES) {
         throw new HandoffTooLargeError(
@@ -737,18 +857,18 @@ export class CrossAgentContextBroker {
     sessionId: string,
     agentId: RuntimeAgentId,
     bindingGeneration: number,
-    options?: { roleId?: string | undefined; ephemeralCold?: boolean | undefined },
+    options?: {
+      roleId?: string | undefined
+      ephemeralCold?: boolean | undefined
+      afterJournalSeq?: number | undefined
+    },
   ): number {
-    const coveredHandoffMessageIds = [
-      ...(envelope.handoffSpine ?? []).map((entry) => entry.messageId),
-      ...(envelope.handoffContext ?? []).map((entry) => entry.messageId),
-    ]
-    const raw = this.deps.conversations.unseenWorkspaceStateEvents(
+    const { events: raw, hasMore } = this.deps.conversations.unseenWorkspaceStateEvents(
       sessionId,
       agentId,
       bindingGeneration,
       {
-        ...(coveredHandoffMessageIds.length > 0 ? { coveredHandoffMessageIds } : {}),
+        afterJournalSeq: options?.afterJournalSeq,
         ...(options?.roleId ? { roleId: options.roleId } : {}),
         ...(options?.ephemeralCold ? { ephemeralCold: true } : {}),
       },
@@ -758,7 +878,7 @@ export class CrossAgentContextBroker {
       return -1
     }
     const events: WorkspaceStateSyncEvent[] = []
-    for (const entry of raw.slice(-WORKSPACE_STATE_SYNC_MAX_EVENTS)) {
+    for (const entry of raw) {
       const filesCopy: WorkspaceStateSyncEvent['files'] = []
       for (const file of entry.files) {
         filesCopy.push({ path: file.path, action: file.action })
@@ -784,9 +904,12 @@ export class CrossAgentContextBroker {
     }
     const bounded = encodedJsonBytes(events) <= WORKSPACE_STATE_SYNC_MAX_BYTES ? events : []
     if (!bounded.length) {
+      envelope.workspaceCoverage = 'partial'
       envelope.workspaceStateEvents = undefined
       return -1
     }
+    if (hasMore || bounded.length < raw.length || bounded.some((e) => e.truncatedFileCount))
+      envelope.workspaceCoverage = 'partial'
     envelope.workspaceStateEvents = bounded
     this.trimL1HistoryToBudget(envelope, 0)
     return bounded.at(-1)?.sequence ?? -1
@@ -825,14 +948,18 @@ export class CrossAgentContextBroker {
     ) {
       const folded = envelope.handoffContext.shift()
       if (!folded) break
-      if (folded.images?.length) {
+      if (folded.images?.length && envelope.foldedImageOmittedCount !== undefined)
+        envelope.foldedImageOmittedCount += folded.images.length
+      else if (folded.images?.length) {
         envelope.handoffImages = [
           ...(envelope.handoffImages ?? []),
           { messageId: folded.messageId, images: folded.images },
         ]
       }
       const terminalPrefix = summarizeTerminalAttachmentsForSpine(folded.terminalAttachments)
-      const baseText = [terminalPrefix, folded.content].filter(Boolean).join(' ')
+      const baseText = [terminalPrefix, handoffText(folded.speaker, folded.content)]
+        .filter(Boolean)
+        .join(' ')
       const previewSource =
         !folded.inputBatchRef && folded.comments.length > 0
           ? `[${folded.comments.length} comment(s)] ${baseText}`
@@ -906,6 +1033,7 @@ export class CrossAgentContextBroker {
       l1HistoryBytes() + reservedBytes > budgetBytes
     ) {
       envelope.peerWorkspaceChanges.shift()
+      envelope.workspaceCoverage = 'partial'
     }
     if (envelope.peerWorkspaceChanges && envelope.peerWorkspaceChanges.length === 0) {
       delete envelope.peerWorkspaceChanges
@@ -990,6 +1118,197 @@ export class CrossAgentContextBroker {
       }
     }
     envelope.planSummary = summary
+  }
+
+  // Freeze the history boundary once, before the adapter receives any source handles.
+  historyThroughSequence(run: AgentRun, delegatedFanoutThrough?: number): number {
+    if (run.fanoutBatchId) {
+      if (run.delegationId) return delegatedFanoutThrough ?? -1
+      return (
+        (this.deps.conversations.messageMetadata(run.userMessageId, run.sessionId)?.sequence ?? 0) -
+        1
+      )
+    }
+    return this.deps.conversations.handoffRange(
+      run.sessionId,
+      run.agentId,
+      run.roleId,
+      'ephemeral_cold',
+    ).throughSequence
+  }
+
+  historyAccess(
+    run: AgentRun,
+    envelope: AgentPromptEnvelope,
+    mainSession: boolean,
+    fanoutThrough?: number,
+  ) {
+    const workflow = envelope.delegatedWorkflowSources
+    const parent = run.delegationId
+      ? this.deps.conversations.getRoleDelegation(run.delegationId)
+      : undefined
+    const auth = parent
+      ? this.deps.conversations.collaborationTurnAuthorization(parent.parentRunId)
+      : undefined
+    if (
+      (auth && run.roleId !== LEAD_ROLE_ID && !workflow) ||
+      (workflow &&
+        (!mainSession ||
+          !auth ||
+          auth.taskId !== workflow.taskId ||
+          auth.stage !== workflow.stage ||
+          auth.inputSequence !== workflow.inputSequence ||
+          parent?.specialistRunId !== run.id))
+    )
+      throw new HandoffSourceUnavailableError(
+        'The delegated workflow scope changed before dispatch.',
+      )
+    const roleId = run.roleId ?? LEAD_ROLE_ID
+    const invocation: RoleInvocation = run.delegationId
+      ? roleId === LEAD_ROLE_ID
+        ? { kind: 'lead_clarification' }
+        : {
+            kind: 'delegated',
+            resumeDelegationId: run.resumeFromDelegationId ?? run.resumeFromRunId,
+          }
+      : roleId === LEAD_ROLE_ID
+        ? { kind: 'lead' }
+        : {
+            kind: 'direct',
+            resumeFromRunId: run.resumeFromRunId,
+            independentReview:
+              run.contextMode === 'clean_brief' && !run.resumeFromRunId ? true : undefined,
+          }
+    const stage =
+      workflow?.stage ??
+      envelope.collaborationAuthorization?.stage ??
+      envelope.collaboration?.stage ??
+      run.collaboration?.stage
+    const policy = resolveRoleExecutionPolicy({
+      roleId,
+      capability: run.roleCapability ?? 'write',
+      turnWriteAccess: run.turnWriteAccess ?? 'write',
+      invocation,
+      collaborationStage: stage,
+      isSideChat: !mainSession,
+      planReviewReply: stage === 'reply' && run.rolePersistence === 'persistent',
+    })
+    if (!policy.ok) throw new HandoffSourceUnavailableError(policy.message)
+    const allowSessionSearch =
+      (policy.historyAccess === 'search' || policy.historyAccess === 'session_history') &&
+      (!run.delegationId || !!parent)
+    const throughSequence =
+      allowSessionSearch || workflow
+        ? ((run.fanoutBatchId && !run.delegationId
+            ? this.ranges.get(envelope)?.throughSequence
+            : undefined) ?? this.historyThroughSequence(run, fanoutThrough))
+        : undefined
+    const history =
+      throughSequence === undefined
+        ? undefined
+        : workflow
+          ? {
+              throughSequence,
+              workflowScope: { taskId: workflow.taskId, inputSequence: workflow.inputSequence },
+            }
+          : policy.historyAccess === 'session_history'
+            ? { throughSequence }
+            : undefined
+    return {
+      history,
+      allowSessionSearch,
+      maxSearchSequence: allowSessionSearch ? throughSequence : undefined,
+      policy,
+      invocation: invocation.kind,
+      stage,
+    }
+  }
+
+  prepareDelivery(
+    run: AgentRun,
+    envelope: AgentPromptEnvelope,
+    signal: AbortSignal,
+    access: ReturnType<CrossAgentContextBroker['historyAccess']>,
+  ) {
+    const { policy, invocation, stage } = access
+    const sync = policy.syncWorkspace ? this.deps.conversations.workspaceDelivery(run) : undefined
+    if (sync) {
+      const { peers, partial } = this.collectPeerWorkspaceChanges(sync.candidates, signal)
+      if (peers.length) envelope.peerWorkspaceChanges = peers
+      if (sync.truncated || partial) envelope.workspaceCoverage = 'partial'
+      this.attachWorkspaceStateEvents(
+        envelope,
+        run.sessionId,
+        run.agentId,
+        run.bindingGeneration ?? 1,
+        {
+          roleId: run.roleId,
+          ephemeralCold: run.rolePersistence === 'ephemeral_cold',
+          afterJournalSeq: sync.after ?? -1,
+        },
+      )
+      this.trimL1HistoryToBudget(envelope, 0)
+      if (sync.basis === 'missing') envelope.workspaceCoverage = 'missing'
+    }
+    this.attachPlanSummary(envelope, run.sessionId, run.id)
+    // Only an unrecoverable gap can be acknowledged by delivering the recheck notice itself.
+    const truncated = Boolean(envelope.workspaceCoverage)
+    if (sync?.recordingGap && !truncated) envelope.workspaceCoverage = 'partial'
+    const peers = envelope.peerWorkspaceChanges ?? []
+    const range = this.ranges.get(envelope)
+    const contextDelivery: ContextDeliveryDiagnostic = {
+      invocation,
+      contextMode: run.contextMode,
+      threadMode: policy.threadMode,
+      rolePersistence: run.rolePersistence,
+      historyAccess: policy.historyAccess,
+      workflowStage: stage,
+      afterSequence: range?.afterSequence,
+      throughSequence:
+        range?.throughSequence ?? access.history?.throughSequence ?? access.maxSearchSequence,
+      inlineCount: envelope.handoffContext?.length ?? 0,
+      spineCount: envelope.handoffSpine?.length ?? 0,
+      peerRunCount: peers.length,
+      peerFileCount: peers.reduce((total, entry) => total + entry.files.length, 0),
+      workspaceEventCount: envelope.workspaceStateEvents?.length ?? 0,
+      rootImageCount: envelope.message.images?.length ?? 0,
+      foldedImageOmittedCount: envelope.foldedImageOmittedCount,
+      workspaceBasis: sync?.basis ?? 'none',
+      workspaceAfterJournalSeq: sync?.after,
+      workspaceThroughJournalSeq: sync?.through,
+      workspaceCoverage: envelope.workspaceCoverage ?? (sync ? 'complete' : 'none'),
+      failure: sync?.basis === 'missing' ? 'workspace_basis_missing' : undefined,
+    }
+    recordDiagnostic({
+      operation: 'context_delivery',
+      scope: 'run',
+      level: contextDelivery.failure ? 'warn' : 'info',
+      phase: 'started',
+      agentId: run.agentId,
+      runId: run.id,
+      sessionId: run.sessionId,
+      contextDelivery,
+    })
+    return run.rolePersistence === 'persistent' && !truncated ? (sync?.through ?? -1) : -1
+  }
+
+  needsSourceGrant(
+    promptEnvelope: AgentPromptEnvelope,
+    authorizedCutoffIds: readonly string[],
+  ): boolean {
+    return Boolean(
+      promptEnvelope.hasSessionHistory ||
+      promptEnvelope.delegatedWorkflowSources ||
+      promptEnvelope.collaboration ||
+      promptEnvelope.inputBatchRef ||
+      promptEnvelope.handoffContext?.some((source) => source.inputBatchRef) ||
+      Boolean(promptEnvelope.handoffSpine?.length) ||
+      Boolean(promptEnvelope.handoffEarlierOmittedCount) ||
+      Boolean(promptEnvelope.handoffImages?.length) ||
+      Boolean(promptEnvelope.delegationResolution?.reportRef) ||
+      Boolean(promptEnvelope.delegationResolutions?.some((entry) => Boolean(entry.reportRef))) ||
+      authorizedCutoffIds.length > 0,
+    )
   }
 
   authorizedCutoffsForEnvelope(
@@ -1129,7 +1448,7 @@ export class CrossAgentContextBroker {
         roleId: input.run.roleId,
         ephemeralCold: input.run.rolePersistence === 'ephemeral_cold',
         isSideChat: input.isSideChat,
-        isCleanBrief: input.run.contextMode === 'clean_brief',
+        isCleanBrief: input.run.contextMode !== 'incremental_handoff',
         delegationId: input.run.delegationId,
       },
     )

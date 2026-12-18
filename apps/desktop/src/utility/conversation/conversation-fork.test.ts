@@ -201,6 +201,7 @@ async function fixture(filePath = ':memory:') {
       .values({
         id: runIds[index]!,
         sessionId: sourceId,
+        contextMode: 'incremental_handoff' as const,
         userMessageId: messageIds[index * 2]!,
         agentId,
         status: 'completed',
