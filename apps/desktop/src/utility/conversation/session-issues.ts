@@ -18,9 +18,17 @@ export function presentSessionIssues(
   cursors: Array<AgentRun | undefined> = [],
   incompleteResults: string[] = [],
   operations: Array<{ agentId: RuntimeAgentId; operation: NativeRebuildOperation }> = [],
+  stoppingRunId?: string,
+  extra?: {
+    readonly liveBackgroundRunIds?: ReadonlySet<string> | undefined
+    readonly priorityRunIds?: ReadonlySet<string> | undefined
+  },
 ): SessionIssues {
   return projectSessionIssues(sessionId, contexts, runs, cursors, incompleteResults, operations, {
     isArchivedRejection: isCodexArchivedSessionRejection,
     sanitize: safeNativePermissionText,
+    ...(stoppingRunId ? { stoppingRunId } : {}),
+    ...(extra?.liveBackgroundRunIds ? { liveBackgroundRunIds: extra.liveBackgroundRunIds } : {}),
+    ...(extra?.priorityRunIds ? { priorityRunIds: extra.priorityRunIds } : {}),
   })
 }

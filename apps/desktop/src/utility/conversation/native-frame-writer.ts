@@ -3,7 +3,7 @@ import type { Writable } from 'node:stream'
 import { AgentExecutionError } from './agent-execution-error'
 
 export const NATIVE_FRAME_WRITE_CHUNK_BYTES = 64 * 1024
-export const NATIVE_FRAME_WRITE_DEADLINE_MS = 10_000
+const NATIVE_FRAME_WRITE_DEADLINE_MS = 10_000
 
 /** The owner closes its transport after a partially written frame; another RPC cannot follow it. */
 export class NativeFrameWriteError extends AgentExecutionError {

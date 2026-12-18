@@ -7,9 +7,11 @@ import {
   type ImageWriteInput,
 } from '@pact/contracts/images'
 
-import { unwrapRpcResult } from '../../query-client'
+import { unwrapRpcResult } from '../../rpc-result'
 
-const IMAGE_TIMEOUT_MS = 10_000
+const IMAGE_READ_TIMEOUT_MS = 10_000
+const IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS = 35_000
+const IMAGE_UPLOAD_TOTAL_CEILING_MS = 180_000
 const PREVIEW_APP_BYTES = 768 * 1024 * 1024
 const THUMBNAIL_CACHE_BYTES = 32 * 1024 * 1024
 const THUMBNAIL_CACHE_ITEMS = 128
@@ -66,7 +68,21 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+export function clearConversationImageCaches(): void {
+  for (const entry of thumbnailCache.values()) {
+    if (entry.url) {
+      URL.revokeObjectURL(entry.url)
+      entry.url = undefined
+    }
+  }
+  thumbnailCache.clear()
+  thumbnailBytes = 0
+}
+
 export function releaseDraftImage(sessionId: string, imageId: string): void {
+  if (typeof window === 'undefined' || typeof window.pact?.writeConversationImage !== 'function') {
+    return
+  }
   void window.pact
     .writeConversationImage({ type: 'release', sessionId, imageId })
     .catch(() => undefined)
@@ -78,28 +94,36 @@ export async function uploadConversationImage(
   clientImageId: string,
   file: File,
   signal: AbortSignal,
+  onProgress?: () => void,
 ): Promise<ConversationImage> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
-    throw new Error('Choose a PNG, JPEG or WebP image.')
+    throw new Error('Use a PNG, JPEG, or WebP image.')
   if (file.size > IMAGE_ORIGINAL_WORK_BYTES)
-    throw new Error('This image needs too much memory to prepare. Choose a smaller image.')
+    throw new Error('This image is too large to add. Choose a smaller image.')
   let imageId: string | undefined
+  // Reuse caller-owned progress timer when `onProgress` is provided (avoid duplicate per-chunk timers).
+  const activity = onProgress ? undefined : createInactivitySignal(signal)
+  const activeSignal = activity ? activity.signal : signal
+  const markProgress = (): void => {
+    activity?.touch()
+    onProgress?.()
+  }
   const write = (input: ImageWriteInput) =>
-    wait(window.pact.writeConversationImage(input), signal, (reply) => {
+    wait(window.pact.writeConversationImage(input), activeSignal, (reply) => {
       if (reply.ok) releaseDraftImage(sessionId, reply.value.imageId)
     }).then(unwrapRpcResult)
   try {
     const initial = await write({ type: 'begin', sessionId, clientImageId, name: file.name })
     imageId = initial.imageId
-    if (initial.offset !== 0 || initial.ready)
-      throw new Error('Image preparation returned an invalid source.')
+    if (initial.offset !== 0 || initial.ready) throw new Error('Couldn’t start adding this image.')
+    markProgress()
     let offset = 0
     while (offset < file.size) {
-      cancelled(signal)
+      cancelled(activeSignal)
       // File.slice holds a bounded view; arrayBuffer creates only this segment.
       const bytes = new Uint8Array(
         // oxlint-disable-next-line no-await-in-loop -- Every byte segment depends on the previous acknowledged offset.
-        await wait(file.slice(offset, offset + IMAGE_IO_BYTES).arrayBuffer(), signal),
+        await wait(file.slice(offset, offset + IMAGE_IO_BYTES).arrayBuffer(), activeSignal),
       )
       // oxlint-disable-next-line no-await-in-loop -- Segments share one cancelled/deadline owner.
       const state = await write({
@@ -111,21 +135,24 @@ export async function uploadConversationImage(
       })
       offset += bytes.length
       if (state.imageId !== imageId || state.offset !== offset || state.ready)
-        throw new Error('Image preparation did not acknowledge the complete segment.')
+        throw new Error('Couldn’t finish uploading this image.')
+      markProgress()
     }
     const sealed = await write({ type: 'seal', sessionId, imageId })
-    cancelled(signal)
+    cancelled(activeSignal)
     if (
       !sealed.ready ||
       !sealed.image ||
       sealed.image.id !== imageId ||
       sealed.offset !== file.size
     )
-      throw new Error('Image preparation did not finish. Your draft was kept.')
+      throw new Error('Couldn’t attach this image. Your draft was kept.')
     return sealed.image
   } catch (error) {
     if (imageId) releaseDraftImage(sessionId, imageId)
     throw error
+  } finally {
+    activity?.dispose()
   }
 }
 
@@ -139,9 +166,7 @@ function reservePreview(image: ConversationImage): () => void {
     bytes > IMAGE_PREVIEW_WORK_BYTES ||
     workingBytes + bytes > PREVIEW_APP_BYTES
   )
-    throw new Error(
-      'This image needs too much memory to preview. Close another preview and try again.',
-    )
+    throw new Error('Not enough memory to preview this image. Close another preview and try again.')
   workingBytes += bytes
   let released = false
   return () => {
@@ -184,7 +209,7 @@ async function readOriginal(
       part.nextOffset > bytes.length ||
       part.hasMore !== part.nextOffset < bytes.length
     )
-      throw new Error('The saved image could not be read completely. Try again.')
+      throw new Error('Couldn’t load the full image. Try again.')
     for (let index = 0; index < binary.length; index += 1)
       bytes[offset + index] = binary.charCodeAt(index)
     offset = part.nextOffset
@@ -193,12 +218,47 @@ async function readOriginal(
   return new Blob([bytes], { type: image.mediaType })
 }
 
-function deadlineSignal(signal: AbortSignal): { signal: AbortSignal; dispose(): void } {
+function createInactivitySignal(signal: AbortSignal): {
+  signal: AbortSignal
+  touch(): void
+  dispose(): void
+} {
   const owner = new AbortController()
   const abort = () => owner.abort()
   signal.addEventListener('abort', abort, { once: true })
   if (signal.aborted) owner.abort()
-  const timer = window.setTimeout(abort, IMAGE_TIMEOUT_MS)
+  let timer: number | undefined = window.setTimeout(abort, IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS)
+  const ceilingTimer = window.setTimeout(abort, IMAGE_UPLOAD_TOTAL_CEILING_MS)
+  return {
+    signal: owner.signal,
+    touch: () => {
+      if (owner.signal.aborted) return
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = window.setTimeout(abort, IMAGE_UPLOAD_INACTIVITY_TIMEOUT_MS)
+    },
+    dispose: () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+      window.clearTimeout(ceilingTimer)
+      signal.removeEventListener('abort', abort)
+    },
+  }
+}
+
+function deadlineSignal(
+  signal: AbortSignal,
+  timeoutMs: number,
+): {
+  signal: AbortSignal
+  dispose(): void
+} {
+  const owner = new AbortController()
+  const abort = () => owner.abort()
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) owner.abort()
+  const timer = window.setTimeout(abort, timeoutMs)
   return {
     signal: owner.signal,
     dispose: () => {
@@ -214,7 +274,7 @@ export async function loadOriginalImage(
   signal: AbortSignal,
 ): Promise<ImageResource> {
   const release = reservePreview(image)
-  const owner = deadlineSignal(signal)
+  const owner = deadlineSignal(signal, IMAGE_READ_TIMEOUT_MS)
   try {
     const blob = await readOriginal(sessionId, image, owner.signal)
     const url = URL.createObjectURL(blob)
@@ -265,7 +325,7 @@ function acquireThumbnail(key: string): ImageResource | undefined {
 async function thumbnailSlot(signal: AbortSignal): Promise<() => void> {
   // oxlint-disable-next-line no-unmodified-loop-condition -- Other readers release this module-owned semaphore across the awaited capacity signal.
   while (activeThumbnailReads >= 4) {
-    if (thumbnailWaiters.size >= 64) throw new Error('Preview is busy. Click to retry.')
+    if (thumbnailWaiters.size >= 64) throw new Error('Too many previews loading. Click to retry.')
     // oxlint-disable-next-line no-await-in-loop -- Capacity is granted only after another bounded read settles.
     await new Promise<void>((resolve, reject) => {
       const resume = () => {
@@ -299,7 +359,7 @@ export async function loadImageThumbnail(
   const key = `${sessionId}:${image.id}:${image.sha256}`
   const cached = acquireThumbnail(key)
   if (cached) return cached
-  const owner = deadlineSignal(signal)
+  const owner = deadlineSignal(signal, IMAGE_READ_TIMEOUT_MS)
   let releaseSlot: (() => void) | undefined
   try {
     releaseSlot = await thumbnailSlot(owner.signal)
@@ -315,7 +375,7 @@ export async function loadImageThumbnail(
       ),
     )
     if (first.totalBytes <= 0 || first.totalBytes > 2 * 1024 * 1024)
-      throw new Error('Image thumbnail could not be prepared.')
+      throw new Error('Couldn’t load image thumbnail.')
     const bytes = new Uint8Array(first.totalBytes)
     let part = first,
       offset = 0
@@ -332,13 +392,13 @@ export async function loadImageThumbnail(
         part.nextOffset > bytes.length ||
         part.hasMore !== part.nextOffset < bytes.length
       )
-        throw new Error('Image thumbnail could not be read. Click to retry.')
+        throw new Error('Couldn’t load image thumbnail. Click to retry.')
       for (let index = 0; index < binary.length; index += 1)
         bytes[offset + index] = binary.charCodeAt(index)
       offset = part.nextOffset
       if (!part.hasMore) break
       part = unwrapRpcResult(
-        // oxlint-disable-next-line no-await-in-loop -- Thumbnail segments are ordered under one ten-second read owner.
+        // oxlint-disable-next-line no-await-in-loop -- Thumbnail segments are ordered under one bounded read owner.
         await wait(
           window.pact.readConversationImage({
             sessionId,
@@ -359,7 +419,7 @@ export async function loadImageThumbnail(
       thumbnailBytes + thumbnail.size > THUMBNAIL_CACHE_BYTES
     ) {
       const oldest = [...thumbnailCache.entries()].find(([, value]) => value.readers === 0)
-      if (!oldest) throw new Error('Preview is busy. Close another preview and try again.')
+      if (!oldest) throw new Error('Too many previews open. Close another preview and try again.')
       thumbnailCache.delete(oldest[0])
       thumbnailBytes -= oldest[1].blob.size
     }

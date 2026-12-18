@@ -1,6 +1,5 @@
-// @vitest-environment jsdom
-
 import type { ComponentProps } from 'react'
+// @vitest-environment jsdom
 
 import { QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -16,6 +15,8 @@ import type {
   WorkspaceArchiveReceipt,
 } from '@pact/contracts'
 
+import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
+
 import type { WorkspaceView } from './components/workspace/WorkspaceView'
 
 import App from './App'
@@ -24,7 +25,12 @@ import { createRendererQueryClient } from './query-client'
 // Exercise App's public workspace callbacks, real catalog hooks, and named Bridge operations.
 // Conversation rendering and navigation visuals have their own tests and are unrelated to archiving.
 vi.mock('./components/conversation/useConversation', () => ({
-  useConversation: () => ({ snapshot: undefined, composer: '', composerSkills: [] }),
+  useConversation: () => ({
+    snapshot: undefined,
+    composer: '',
+    composerSkills: [],
+    history: { window: undefined, retryRead: vi.fn<() => void>() },
+  }),
   commentDraftSaveSucceeded: vi.fn<() => void>(),
 }))
 vi.mock('./components/workspace/WorkspaceView', () => ({
@@ -35,6 +41,7 @@ vi.mock('./components/workspace/WorkspaceView', () => ({
       </button>
       <output aria-label="Selected Session">{props.selectedSessionId ?? 'none'}</output>
       <output aria-label="Selected Project">{props.selectedProjectId ?? 'none'}</output>
+      <output aria-label="Session to reveal">{props.navigationIntent?.sessionId ?? 'none'}</output>
       <nav aria-label="Projects">
         {props.projects.map((project) => (
           <button key={project.id} type="button" onClick={() => props.onArchiveProject(project.id)}>
@@ -108,12 +115,8 @@ function fixture(projectCount = 2) {
     activity: { state: 'idle' },
     hasUnread: false,
     settings: {
-      primaryAgentId: 'claude',
-      agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-      runningMessagePolicy: 'next_round',
-      maxDiscussionRounds: 3,
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('codex')],
     },
     settingsRevision: 1,
     createdAt: timestamp,
@@ -166,6 +169,24 @@ function fixture(projectCount = 2) {
     })),
     onUpdateStateChanged: vi.fn<DesktopBridge['onUpdateStateChanged']>(() => () => undefined),
     onNativePresenceChanged: vi.fn<DesktopBridge['onNativePresenceChanged']>(() => () => undefined),
+    setConversationInterest: vi.fn<DesktopBridge['setConversationInterest']>(async () => ({
+      ok: true,
+      value: { ready: true },
+    })),
+    listSideChats: vi.fn<DesktopBridge['listSideChats']>(async ({ parentSessionId }) => ({
+      ok: true,
+      value: {
+        parentSessionId,
+        items: [],
+        nextCursor: null,
+        prevCursor: null,
+        hasMoreOlder: false,
+        hasMoreNewer: false,
+        activeCount: 0,
+        attentionCount: 0,
+        unreadCount: 0,
+      },
+    })),
     getAppInfo: vi.fn<DesktopBridge['getAppInfo']>(async () => ({
       ok: true,
       value: { name: 'Pact', version: '0.0.0', platform: 'win32', arch: 'x64', packaged: false },
@@ -183,7 +204,14 @@ function fixture(projectCount = 2) {
     getAppearanceSettings: vi.fn<DesktopBridge['getAppearanceSettings']>(async () => ({
       ok: true,
       value: {
-        requested: { theme: 'light', windowMaterial: 'solid', materialOpacity: 85, revision: 1 },
+        requested: {
+          theme: 'light',
+          windowMaterial: 'solid',
+          materialOpacity: 85,
+          textSize: 'default',
+          conversationWidth: 'standard',
+          revision: 1,
+        },
         effective: { theme: 'light', windowMaterial: 'solid', revision: 1 },
         projectionVersion: 1,
       },
@@ -213,15 +241,18 @@ function fixture(projectCount = 2) {
       ok: true,
       value: catalog(),
     })),
-    getSessionCatalog: vi.fn<DesktopBridge['getSessionCatalog']>(async (projectId) => ({
+    getSessionPage: vi.fn<DesktopBridge['getSessionPage']>(async ({ projectId, scope }) => ({
       ok: true,
       value: {
         kind: 'page',
         projectId,
+        scope,
+        groupRevision: 0,
         revision,
         sessions: sessions
           .filter((session) => session.projectId === projectId && !archivedSessions.has(session.id))
           .toSorted((left, right) => right.id.localeCompare(left.id)),
+        hasGroups: false,
       },
     })),
     prepareWorkspaceArchive: vi.fn<DesktopBridge['prepareWorkspaceArchive']>(
@@ -288,6 +319,8 @@ function fixture(projectCount = 2) {
     | 'getUpdateState'
     | 'onUpdateStateChanged'
     | 'onNativePresenceChanged'
+    | 'setConversationInterest'
+    | 'listSideChats'
     | 'getAppInfo'
     | 'getRuntimePreparation'
     | 'getAppearanceSettings'
@@ -298,7 +331,7 @@ function fixture(projectCount = 2) {
     | 'getNativeQuitState'
     | 'recordNativeSessionOpened'
     | 'getProjectCatalog'
-    | 'getSessionCatalog'
+    | 'getSessionPage'
     | 'prepareWorkspaceArchive'
     | 'readWorkspaceArchive'
     | 'cancelWorkspaceArchive'
@@ -338,6 +371,7 @@ function dialog(): HTMLElement {
 describe('App archive flow through DesktopBridge', () => {
   it('keeps multiple success entries and removes only the independently restored item', async () => {
     const context = fixture()
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Session C' }))
     await archiveSession('A')
     await archiveSession('B')
     const list = expandResults()
@@ -349,30 +383,46 @@ describe('App archive flow through DesktopBridge', () => {
     )
     expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
     expect(context.bridge.restoreSession).toHaveBeenCalledExactlyOnceWith(context.sessions[0]!.id)
-    expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe(
+    expect(screen.getByRole('status', { name: 'Session to reveal' }).textContent).toBe(
       context.sessions[0]!.id,
+    )
+    expect(screen.getByRole('button', { name: 'Open Session A' })).not.toBeNull()
+    expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe(
+      context.sessions[2]!.id,
     )
     expect(context.bridge.prepareWorkspaceArchive).toHaveBeenCalledTimes(2)
     expect(context.bridge.archiveSession).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps both Undo entries when one restore fails', async () => {
-    const { bridge } = fixture()
-    await archiveSession('A')
-    await archiveSession('B')
-    bridge.restoreSession.mockResolvedValueOnce({
-      ok: false,
-      error: { code: 'INTERNAL', message: 'Restore unavailable.' },
-    })
-    expandResults()
-    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
-    await screen.findByText(
-      'Could not confirm the restore. Try Undo again to check its saved state.',
-    )
-    expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
-    expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
-    expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe('none')
-  })
+  it.each([
+    {
+      name: 'internal failure',
+      error: { code: 'INTERNAL' as const, message: 'Restore unavailable.' },
+      expectedMessage: 'Couldn’t restore the session.',
+    },
+    {
+      name: 'uncertain receipt',
+      error: { code: 'UNCERTAIN' as const, message: 'Restore result unconfirmed.' },
+      expectedMessage: 'The result is unconfirmed. Check the saved session state before retrying.',
+    },
+  ])(
+    'keeps both Undo entries when one restore fails ($name)',
+    async ({ error, expectedMessage }) => {
+      const { bridge } = fixture()
+      await archiveSession('A')
+      await archiveSession('B')
+      bridge.restoreSession.mockResolvedValueOnce({
+        ok: false,
+        error,
+      })
+      expandResults()
+      fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
+      await screen.findByText(expectedMessage)
+      expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
+      expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
+      expect(screen.getByRole('status', { name: 'Selected Session' }).textContent).toBe('none')
+    },
+  )
 
   it('cancels active-task preflight without sending Stop or changing catalog and selection', async () => {
     const { bridge, active, sessions } = fixture()
@@ -476,9 +526,7 @@ describe('App archive flow through DesktopBridge', () => {
     const operationId = context.bridge.prepareWorkspaceArchive.mock.calls[1]![0].operationId
     expect(within(dialog()).queryByRole('button', { name: 'Review again' })).toBeNull()
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Check status' }))
-    await within(dialog()).findByText(
-      'Could not check this archive. Try Check status again; its result is still unconfirmed.',
-    )
+    await within(dialog()).findByText('Couldn’t check status. Try Check status again.')
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }))
     expandResults()
     const check = screen.getByRole<HTMLButtonElement>('button', {
@@ -593,7 +641,7 @@ describe('App archive flow through DesktopBridge', () => {
     fireEvent.click(details)
     const panel = document.getElementById(details.getAttribute('aria-controls')!)!
     expect(panel.hidden).toBe(false)
-    expect(panel.textContent).toContain('The archive result could not be confirmed.')
+    expect(panel.textContent).toContain('Couldn’t confirm whether archiving finished.')
 
     const operationId = context.bridge.prepareWorkspaceArchive.mock.calls[1]![0].operationId
     context.operations.set(operationId, {
@@ -649,7 +697,7 @@ describe('App archive flow through DesktopBridge', () => {
     expandResults()
     fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
     expect(
-      screen.getByText('Restore or re-add its Project first, then undo this Session archive.'),
+      screen.getByText('Restore or re-add its Project first, then try Undo again.'),
     ).not.toBeNull()
     expect(context.bridge.restoreSession).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Undo archive of Project 1' }))
@@ -732,6 +780,7 @@ describe('App archive flow through DesktopBridge', () => {
 
   it('reads a lost success ACK before requesting its idempotent same-nonce catalog result', async () => {
     const context = fixture()
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
     context.bridge.archiveSession.mockImplementationOnce(async (_sessionId, operationId) => {
       context.operations.set(operationId!, {
         ...context.operations.get(operationId!)!,
@@ -749,8 +798,85 @@ describe('App archive flow through DesktopBridge', () => {
     expect(context.bridge.readWorkspaceArchive.mock.invocationCallOrder[0]).toBeLessThan(
       context.bridge.archiveSession.mock.invocationCallOrder[1]!,
     )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
     expandResults()
     expect(screen.getByRole('button', { name: 'Undo archive of A' })).not.toBeNull()
+  })
+
+  it('archives idle sessions and projects directly without opening the confirmation dialog while pending', async () => {
+    const context = fixture()
+    const showModalSpy = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
+    const originalArchiveSession = context.bridge.archiveSession.getMockImplementation()!
+    const pendingSession = Promise.withResolvers<void>()
+    context.bridge.archiveSession.mockImplementationOnce(async (...args) => {
+      await pendingSession.promise
+      return originalArchiveSession(...args)
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Archive Session A' }))
+    await waitFor(() => expect(context.bridge.archiveSession).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+
+    await act(async () => pendingSession.resolve())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Archive Session A' })).toBeNull(),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+    expandResults()
+    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of A' }))
+    await screen.findByRole('button', { name: 'Archive Session A' })
+
+    const originalArchiveProject = context.bridge.archiveProject.getMockImplementation()!
+    const pendingProject = Promise.withResolvers<void>()
+    context.bridge.archiveProject.mockImplementationOnce(async (...args) => {
+      await pendingProject.promise
+      return originalArchiveProject(...args)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Project Project 2' }))
+    await waitFor(() => expect(context.bridge.archiveProject).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+
+    await act(async () => pendingProject.resolve())
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Archive Project Project 2' })).toBeNull(),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(showModalSpy).not.toHaveBeenCalled()
+    expandResults()
+    fireEvent.click(screen.getByRole('button', { name: 'Undo archive of Project 2' }))
+    await screen.findByRole('button', { name: 'Archive Project Project 2' })
+    expect(showModalSpy).not.toHaveBeenCalled()
+  })
+
+  it('opens the incomplete dialog when an idle archive returns a non-archived receipt and frees busy state on close', async () => {
+    const context = fixture()
+    context.bridge.archiveSession.mockImplementationOnce(async (_sessionId, operationId) => {
+      const receipt = context.operations.get(operationId!)!
+      context.operations.set(operationId!, {
+        ...receipt,
+        state: 'not_archived',
+        message: 'Task started before archive committed.',
+      })
+      return { ok: false, error: { code: 'CONFLICT', message: 'Not archived.' } }
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Archive Session A' }))
+    await screen.findByRole('dialog', { name: 'Archive not completed' })
+    expect(within(dialog()).getByText('Task started before archive committed.')).not.toBeNull()
+    expect(within(dialog()).getByRole('button', { name: 'Review again' })).not.toBeNull()
+
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    await archiveSession('B')
+    expect(screen.queryByRole('button', { name: 'Archive Session B' })).toBeNull()
+    expandResults()
+    expect(screen.getByRole('button', { name: 'Undo archive of B' })).not.toBeNull()
   })
 
   it('records a blocked preflight as a failure while preserving earlier success without Stop', async () => {
@@ -785,19 +911,24 @@ describe('App archive flow through DesktopBridge', () => {
     const context = fixture(52)
     await screen.findByRole('button', { name: 'Archive Project Project 52' })
     for (const project of context.projects.slice(0, 50)) {
-      fireEvent.click(screen.getByRole('button', { name: `Archive Project ${project.name}` }))
+      const button = screen.getByRole('button', { name: `Archive Project ${project.name}` })
+      fireEvent.click(button)
       // Each operation must settle before the next user action; admission is deliberately serialized.
       // oxlint-disable-next-line eslint/no-await-in-loop
-      await waitFor(() =>
-        expect(
-          screen.queryByRole('button', { name: `Archive Project ${project.name}` }),
-        ).toBeNull(),
-      )
+      await waitFor(() => {
+        // A still-mounted button cannot satisfy the original global absence assertion.
+        expect(button.isConnected).toBe(false)
+        expect(screen.queryByRole('button', { name: `Archive Project ${project.name}` })).toBeNull()
+      })
     }
     expect(screen.getByText('50 archived')).not.toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Archive Project Project 51' }))
-    await screen.findByText('Review or dismiss some archive results before archiving more items.')
+    await screen.findByText('Dismiss or review older archive results before archiving more items.')
     expect(context.bridge.prepareWorkspaceArchive).toHaveBeenCalledTimes(50)
+    expect(context.bridge.archiveProject).toHaveBeenCalledTimes(50)
+    expect(context.bridge.archiveProject.mock.calls.map(([projectId]) => projectId)).toEqual(
+      context.projects.slice(0, 50).map((project) => project.id),
+    )
     const list = expandResults()
     fireEvent.click(
       within(list).getByRole('button', { name: 'Dismiss archive result for Project 50' }),
@@ -808,5 +939,23 @@ describe('App archive flow through DesktopBridge', () => {
     )
     expect(context.bridge.prepareWorkspaceArchive).toHaveBeenCalledTimes(51)
     expect(screen.getByText('50 archived')).not.toBeNull()
+    expect(context.bridge.archiveProject).toHaveBeenCalledTimes(51)
+    expect(screen.getByRole('button', { name: 'Archive Project Project 52' })).not.toBeNull()
+    const undoTitles: string[] = []
+    for (let page = 0; page < 50; page++) {
+      undoTitles.push(
+        ...within(expandResults())
+          .getAllByRole('button', { name: /^Undo archive of Project \d+$/u })
+          .map((button) => button.getAttribute('aria-label') ?? ''),
+      )
+      const next = screen.queryByRole<HTMLButtonElement>('button', { name: 'Next' })
+      if (!next || next.disabled) break
+      fireEvent.click(next)
+    }
+    expect(undoTitles.toSorted()).toEqual(
+      [...context.projects.slice(0, 49), context.projects[50]!]
+        .map((project) => `Undo archive of ${project.name}`)
+        .toSorted(),
+    )
   }, 15_000)
 })

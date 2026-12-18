@@ -1,45 +1,381 @@
-import { eq } from 'drizzle-orm'
+import { and, asc, eq } from 'drizzle-orm'
 
-import type { DefaultSessionSettings, DefaultSessionSettingsState } from '@pact/contracts'
+import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  defaultBuiltInAdvisorRole,
+  defaultSessionSettingsSchema,
+  roleWriteScopeSchema,
+  type DefaultRole,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsState,
+  type ProjectSessionDefaultsState,
+  type SessionPermissionMode,
+} from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
-import { appSetupState, defaultSessionSettings } from './schema/index.js'
+import {
+  appSetupState,
+  defaultRoles,
+  defaultSessionSettings,
+  projectDefaultRoles,
+  projectSessionDefaults,
+} from './schema/index.js'
+import { assertProjectAvailable } from './workspace-archive-repository.js'
 
 const DEFAULT_SESSION_SETTINGS_ID = 1
 
+type DrizzleTransaction = Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0]
 type DefaultSessionSettingsRow = typeof defaultSessionSettings.$inferSelect
 type DefaultSessionSettingsValues = typeof defaultSessionSettings.$inferInsert
+type DefaultRoleRow = typeof defaultRoles.$inferSelect
+type ProjectSessionDefaultsRow = typeof projectSessionDefaults.$inferSelect
+type ProjectDefaultRoleRow = typeof projectDefaultRoles.$inferSelect
+
+export class SessionPermissionConfirmationError extends Error {
+  constructor(message = 'Full access requires explicit confirmation.') {
+    super(message)
+    this.name = 'SessionPermissionConfirmationError'
+  }
+}
+
+function parseWriteScope(json: string | null): DefaultRole['writeScope'] {
+  if (!json) return null
+  const parsed = roleWriteScopeSchema.safeParse(JSON.parse(json))
+  return parsed.success && parsed.data.length > 0 ? parsed.data : null
+}
+
+function toDefaultRole(row: DefaultRoleRow | ProjectDefaultRoleRow): DefaultRole {
+  return {
+    id: row.id,
+    slug: row.slug,
+    isBuiltin: row.isBuiltin,
+    displayName: row.displayName,
+    specialty: row.specialty,
+    capability: row.capability,
+    writeScope: row.capability === 'write' ? parseWriteScope(row.writeScopeJson) : null,
+    agentId: row.agentId,
+    model: row.model,
+    effort: row.effort,
+    speed: row.speed,
+    instructions: row.instructions,
+    position: row.position,
+  }
+}
+
+function toDefaultSessionSettingsState(
+  row: Pick<
+    DefaultSessionSettingsRow | ProjectSessionDefaultsRow,
+    | 'leadAgentId'
+    | 'leadModel'
+    | 'leadEffort'
+    | 'leadSpeed'
+    | 'leadCapability'
+    | 'permissionMode'
+    | 'updatedAt'
+  >,
+  roles: DefaultRole[],
+): DefaultSessionSettingsState {
+  return {
+    settings: {
+      lead: {
+        agentId: row.leadAgentId,
+        model: row.leadModel,
+        effort: row.leadEffort,
+        speed: row.leadSpeed,
+        capability: row.leadCapability,
+      },
+      roles,
+      ...(row.permissionMode ? { permissionMode: row.permissionMode } : {}),
+    },
+    updatedAt: row.updatedAt,
+  }
+}
+
+function readAppDefaultsTx(
+  db: PactDrizzleDatabase | DrizzleTransaction,
+): DefaultSessionSettingsState | undefined {
+  const row = db
+    .select()
+    .from(defaultSessionSettings)
+    .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
+    .get()
+  if (!row) return undefined
+
+  const roleRows = db
+    .select()
+    .from(defaultRoles)
+    .orderBy(asc(defaultRoles.position), asc(defaultRoles.id))
+    .all()
+  const roles: DefaultRole[] =
+    roleRows.length > 0 ? roleRows.map(toDefaultRole) : [defaultBuiltInAdvisorRole(row.leadAgentId)]
+
+  return toDefaultSessionSettingsState(row, roles)
+}
+
+function readProjectOverrideTx(
+  db: PactDrizzleDatabase | DrizzleTransaction,
+  projectId: string,
+): DefaultSessionSettingsState | undefined {
+  const row = db
+    .select()
+    .from(projectSessionDefaults)
+    .where(eq(projectSessionDefaults.projectId, projectId))
+    .get()
+  if (!row) return undefined
+
+  const roleRows = db
+    .select()
+    .from(projectDefaultRoles)
+    .where(eq(projectDefaultRoles.projectId, projectId))
+    .orderBy(asc(projectDefaultRoles.position), asc(projectDefaultRoles.id))
+    .all()
+  const roles: DefaultRole[] =
+    roleRows.length > 0 ? roleRows.map(toDefaultRole) : [defaultBuiltInAdvisorRole(row.leadAgentId)]
+
+  return toDefaultSessionSettingsState(row, roles)
+}
+
+function toProjectDefaultsState(
+  projectId: string,
+  appDefaults: DefaultSessionSettingsState | undefined,
+  projectOverride: DefaultSessionSettingsState | undefined,
+): ProjectSessionDefaultsState {
+  const effective = projectOverride ?? appDefaults
+  return {
+    projectId,
+    mode: projectOverride ? 'custom' : 'inherit',
+    ...(projectOverride ? { projectOverride } : {}),
+    ...(appDefaults ? { appDefaults } : {}),
+    ...(effective ? { effective } : {}),
+  }
+}
+
+/**
+ * Resolves the effective default write permission for a project strictly under the two-state
+ * model: a project override row is authoritative on its own (no field-level fallback to App).
+ */
+export function readEffectiveDefaultPermissionModeTx(
+  db: PactDrizzleDatabase | DrizzleTransaction,
+  projectId: string,
+): { source: 'project' | 'app'; permissionMode: SessionPermissionMode | undefined } {
+  const projectRow = db
+    .select({ permissionMode: projectSessionDefaults.permissionMode })
+    .from(projectSessionDefaults)
+    .where(eq(projectSessionDefaults.projectId, projectId))
+    .get()
+  if (projectRow) {
+    return { source: 'project', permissionMode: projectRow.permissionMode ?? undefined }
+  }
+  const appRow = db
+    .select({ permissionMode: defaultSessionSettings.permissionMode })
+    .from(defaultSessionSettings)
+    .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
+    .get()
+  return { source: 'app', permissionMode: appRow?.permissionMode ?? undefined }
+}
+
+export function saveProjectOverrideTx(
+  transaction: DrizzleTransaction,
+  projectId: string,
+  rawSettings: DefaultSessionSettings,
+  options?: {
+    readonly confirmedFullAccess?: boolean | undefined
+    readonly now?: string | undefined
+  },
+): DefaultSessionSettingsState {
+  const settings = defaultSessionSettingsSchema.parse(rawSettings)
+  if (settings.permissionMode === 'full' && options?.confirmedFullAccess !== true) {
+    throw new SessionPermissionConfirmationError()
+  }
+  assertProjectAvailable(transaction, projectId)
+  const updatedAt = options?.now ?? new Date().toISOString()
+  const leadCapability = settings.lead.capability ?? 'write'
+  const permissionMode = settings.permissionMode ?? null
+
+  const saved = transaction
+    .insert(projectSessionDefaults)
+    .values({
+      projectId,
+      leadAgentId: settings.lead.agentId,
+      leadModel: settings.lead.model,
+      leadEffort: settings.lead.effort,
+      leadSpeed: settings.lead.speed ?? 'native',
+      leadCapability,
+      permissionMode,
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: projectSessionDefaults.projectId,
+      set: {
+        leadAgentId: settings.lead.agentId,
+        leadModel: settings.lead.model,
+        leadEffort: settings.lead.effort,
+        leadSpeed: settings.lead.speed ?? 'native',
+        leadCapability,
+        permissionMode,
+        updatedAt,
+      },
+    })
+    .returning()
+    .get()
+  if (!saved) throw new Error('Project default session settings were not saved.')
+
+  const existingCreatedAt = new Map(
+    transaction
+      .select({ id: projectDefaultRoles.id, createdAt: projectDefaultRoles.createdAt })
+      .from(projectDefaultRoles)
+      .where(eq(projectDefaultRoles.projectId, projectId))
+      .all()
+      .map((entry) => [entry.id, entry.createdAt]),
+  )
+
+  transaction
+    .delete(projectDefaultRoles)
+    .where(
+      and(eq(projectDefaultRoles.projectId, projectId), eq(projectDefaultRoles.isBuiltin, false)),
+    )
+    .run()
+
+  for (const [index, role] of settings.roles.entries()) {
+    const createdAt = existingCreatedAt.get(role.id) ?? updatedAt
+    const writeScopeJson =
+      role.capability === 'write' && role.writeScope && role.writeScope.length > 0
+        ? JSON.stringify(role.writeScope)
+        : null
+    const rowValues = {
+      projectId,
+      id: role.id,
+      slug: role.slug,
+      isBuiltin: role.isBuiltin,
+      displayName: role.displayName,
+      specialty: role.specialty,
+      capability: role.capability,
+      writeScopeJson,
+      agentId: role.agentId,
+      model: role.model,
+      effort: role.effort,
+      speed: role.speed ?? 'native',
+      instructions: role.instructions,
+      position: index,
+      createdAt,
+      updatedAt,
+    }
+    if (role.isBuiltin && role.id === BUILTIN_ADVISOR_ROLE_ID) {
+      transaction
+        .insert(projectDefaultRoles)
+        .values(rowValues)
+        .onConflictDoUpdate({
+          target: [projectDefaultRoles.projectId, projectDefaultRoles.id],
+          set: {
+            displayName: rowValues.displayName,
+            specialty: rowValues.specialty,
+            writeScopeJson: null,
+            agentId: rowValues.agentId,
+            model: rowValues.model,
+            effort: rowValues.effort,
+            speed: rowValues.speed,
+            instructions: rowValues.instructions,
+            position: rowValues.position,
+            updatedAt: rowValues.updatedAt,
+          },
+        })
+        .run()
+    } else {
+      transaction.insert(projectDefaultRoles).values(rowValues).run()
+    }
+  }
+
+  const savedRoles = transaction
+    .select()
+    .from(projectDefaultRoles)
+    .where(eq(projectDefaultRoles.projectId, projectId))
+    .orderBy(asc(projectDefaultRoles.position), asc(projectDefaultRoles.id))
+    .all()
+    .map(toDefaultRole)
+
+  return toDefaultSessionSettingsState(saved, savedRoles)
+}
 
 export class DefaultSessionSettingsRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
 
   read(): DefaultSessionSettingsState | undefined {
-    const row = this.database
-      .select()
-      .from(defaultSessionSettings)
-      .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
-      .get()
-
-    return row ? DefaultSessionSettingsRepository.toState(row) : undefined
+    return readAppDefaultsTx(this.database)
   }
 
-  save(settings: DefaultSessionSettings): DefaultSessionSettingsState {
+  readProjectOverride(projectId: string): DefaultSessionSettingsState | undefined {
+    return readProjectOverrideTx(this.database, projectId)
+  }
+
+  readProjectDefaultsState(projectId: string): ProjectSessionDefaultsState {
+    return this.database.transaction((transaction) => {
+      const appDefaults = readAppDefaultsTx(transaction)
+      const projectOverride = readProjectOverrideTx(transaction, projectId)
+      return toProjectDefaultsState(projectId, appDefaults, projectOverride)
+    })
+  }
+
+  readEffectivePermissionMode(projectId: string): {
+    source: 'project' | 'app'
+    permissionMode: SessionPermissionMode | undefined
+  } {
+    return readEffectiveDefaultPermissionModeTx(this.database, projectId)
+  }
+
+  saveProjectOverride(
+    projectId: string,
+    rawSettings: DefaultSessionSettings,
+    options?: { readonly confirmedFullAccess?: boolean | undefined },
+  ): ProjectSessionDefaultsState {
+    return this.database.transaction((transaction) => {
+      const projectOverride = saveProjectOverrideTx(transaction, projectId, rawSettings, options)
+      const appDefaults = readAppDefaultsTx(transaction)
+      return toProjectDefaultsState(projectId, appDefaults, projectOverride)
+    })
+  }
+
+  resetProjectOverride(projectId: string): ProjectSessionDefaultsState {
+    return this.database.transaction((transaction) => {
+      assertProjectAvailable(transaction, projectId)
+      transaction
+        .delete(projectSessionDefaults)
+        .where(eq(projectSessionDefaults.projectId, projectId))
+        .run()
+      const appDefaults = readAppDefaultsTx(transaction)
+      return toProjectDefaultsState(projectId, appDefaults, undefined)
+    })
+  }
+
+  save(
+    rawSettings: DefaultSessionSettings,
+    options?: { readonly confirmedFullAccess?: boolean | undefined },
+  ): DefaultSessionSettingsState {
+    const settings = defaultSessionSettingsSchema.parse(rawSettings)
+    if (settings.permissionMode === 'full' && options?.confirmedFullAccess !== true) {
+      throw new SessionPermissionConfirmationError()
+    }
     return this.database.transaction((transaction) => {
       const updatedAt = new Date().toISOString()
+      const existing = transaction
+        .select({
+          leadCapability: defaultSessionSettings.leadCapability,
+          permissionMode: defaultSessionSettings.permissionMode,
+        })
+        .from(defaultSessionSettings)
+        .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
+        .get()
+      const leadCapability = settings.lead.capability ?? existing?.leadCapability ?? 'write'
+      const permissionMode = settings.permissionMode ?? existing?.permissionMode ?? null
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
-        primaryAgentId: settings.primaryAgentId,
-        claudeModel: settings.agents.claude.model,
-        claudeEffort: settings.agents.claude.effort,
-        claudeSpeed: 'native',
-        codexModel: settings.agents.codex.model,
-        codexEffort: settings.agents.codex.effort,
-        codexSpeed: 'native',
-        maxDiscussionRounds: settings.maxDiscussionRounds,
-        runningMessagePolicy: settings.runningMessagePolicy,
-        maxReviewCycles: settings.maxReviewCycles,
-        maxRepairAttempts: settings.maxRepairAttempts,
+        leadAgentId: settings.lead.agentId,
+        leadModel: settings.lead.model,
+        leadEffort: settings.lead.effort,
+        leadSpeed: settings.lead.speed ?? 'native',
+        leadCapability,
+        permissionMode,
+        runningMessagePolicy: 'next_round',
         updatedAt,
       }
 
@@ -49,23 +385,79 @@ export class DefaultSessionSettingsRepository {
         .onConflictDoUpdate({
           target: defaultSessionSettings.id,
           set: {
-            primaryAgentId: values.primaryAgentId,
-            claudeModel: values.claudeModel,
-            claudeEffort: values.claudeEffort,
-            claudeSpeed: values.claudeSpeed,
-            codexModel: values.codexModel,
-            codexEffort: values.codexEffort,
-            codexSpeed: values.codexSpeed,
-            maxDiscussionRounds: values.maxDiscussionRounds,
+            leadAgentId: values.leadAgentId,
+            leadModel: values.leadModel,
+            leadEffort: values.leadEffort,
+            leadSpeed: values.leadSpeed,
+            leadCapability: values.leadCapability,
+            permissionMode: values.permissionMode,
             runningMessagePolicy: values.runningMessagePolicy,
-            maxReviewCycles: values.maxReviewCycles,
-            maxRepairAttempts: values.maxRepairAttempts,
             updatedAt: values.updatedAt,
           },
         })
         .returning()
         .get()
       if (!saved) throw new Error('Default Session Settings were not saved.')
+
+      const existingCreatedAt = new Map(
+        transaction
+          .select({ id: defaultRoles.id, createdAt: defaultRoles.createdAt })
+          .from(defaultRoles)
+          .all()
+          .map((entry) => [entry.id, entry.createdAt]),
+      )
+
+      // Hard-delete custom templates (no runtime bindings) to avoid transient slug swap conflicts;
+      // the built-in @advisor row is strictly updated in place per its DELETE trigger.
+      transaction.delete(defaultRoles).where(eq(defaultRoles.isBuiltin, false)).run()
+
+      for (const [index, role] of settings.roles.entries()) {
+        const createdAt = existingCreatedAt.get(role.id) ?? updatedAt
+        const writeScopeJson =
+          role.capability === 'write' && role.writeScope && role.writeScope.length > 0
+            ? JSON.stringify(role.writeScope)
+            : null
+        const rowValues = {
+          id: role.id,
+          slug: role.slug,
+          isBuiltin: role.isBuiltin,
+          displayName: role.displayName,
+          specialty: role.specialty,
+          capability: role.capability,
+          writeScopeJson,
+          agentId: role.agentId,
+          model: role.model,
+          effort: role.effort,
+          speed: role.speed ?? 'native',
+          instructions: role.instructions,
+          position: index,
+          createdAt,
+          updatedAt,
+        }
+        if (role.isBuiltin && role.id === BUILTIN_ADVISOR_ROLE_ID) {
+          transaction
+            .insert(defaultRoles)
+            .values(rowValues)
+            .onConflictDoUpdate({
+              target: defaultRoles.id,
+              set: {
+                displayName: rowValues.displayName,
+                specialty: rowValues.specialty,
+                writeScopeJson: null,
+                agentId: rowValues.agentId,
+                model: rowValues.model,
+                effort: rowValues.effort,
+                speed: rowValues.speed,
+                instructions: rowValues.instructions,
+                position: rowValues.position,
+                updatedAt: rowValues.updatedAt,
+              },
+            })
+            .run()
+        } else {
+          transaction.insert(defaultRoles).values(rowValues).run()
+        }
+      }
 
       const setupUpdate = transaction
         .update(appSetupState)
@@ -76,24 +468,14 @@ export class DefaultSessionSettingsRepository {
         throw new Error('App setup state is missing after migration.')
       }
 
-      return DefaultSessionSettingsRepository.toState(saved)
-    })
-  }
+      const savedRoles = transaction
+        .select()
+        .from(defaultRoles)
+        .orderBy(asc(defaultRoles.position), asc(defaultRoles.id))
+        .all()
+        .map(toDefaultRole)
 
-  private static toState(row: DefaultSessionSettingsRow): DefaultSessionSettingsState {
-    return {
-      settings: {
-        primaryAgentId: row.primaryAgentId,
-        agents: {
-          claude: { model: row.claudeModel, effort: row.claudeEffort, speed: 'native' },
-          codex: { model: row.codexModel, effort: row.codexEffort, speed: 'native' },
-        },
-        maxDiscussionRounds: row.maxDiscussionRounds,
-        runningMessagePolicy: row.runningMessagePolicy,
-        maxReviewCycles: row.maxReviewCycles,
-        maxRepairAttempts: row.maxRepairAttempts,
-      },
-      updatedAt: row.updatedAt,
-    }
+      return toDefaultSessionSettingsState(saved, savedRoles)
+    })
   }
 }

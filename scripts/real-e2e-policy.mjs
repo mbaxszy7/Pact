@@ -10,428 +10,149 @@ import {
 } from './e2e-report.mjs'
 import { isScriptEntry } from './script-entry.mjs'
 
-// Exact business cases, independent of a candidate's mutable tags or test outcome.
+// Exact physical-truth real CLI business cases, independent of mutable tags or outcomes.
 export const realCases = [
   {
-    path: 'tests/e2e/real-stop.spec.ts',
+    path: 'tests/e2e/real/01-claude-live-session-and-edits.spec.ts',
     title:
-      'real codex UI archive interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
+      'real Claude persistent session edits files, rejects Undo conflicts, and resumes cold via --resume',
+    tier: 'core',
+    scenario: 'claude-live-edits',
   },
   {
-    path: 'tests/e2e/real-stop.spec.ts',
+    path: 'tests/e2e/real/02-codex-app-server-and-checkpoint.spec.ts',
     title:
-      'real claude UI archive interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
+      'real Codex app-server edits via apply_patch, records Git checkpoints with Undo, and resumes cold via thread/resume',
+    tier: 'core',
+    scenario: 'codex-live-checkpoints',
   },
   {
-    path: 'tests/e2e/anchored-comments.spec.ts',
-    title: 'persists a Message Comment draft and restores its Composer chip after restart',
-    tier: 'extended',
-    scenario: 'comment-variants',
-  },
-  {
-    path: 'tests/e2e/anchored-comments.spec.ts',
+    path: 'tests/e2e/real/03-permissions-and-physical-stop.spec.ts',
     title:
-      'preserves an eleven-Comment draft bundle across restart without the retired ten-item limit',
-    tier: 'extended',
-    scenario: 'comment-variants',
+      'real ask permission executes its approved command once and does not grant a new Session',
+    tier: 'core',
+    scenario: 'permissions',
   },
   {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'previews and persists global Appearance settings across a real restart',
-    tier: 'extended',
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'restores the last committed appearance when a save fails',
-    tier: 'extended',
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/appearance.spec.ts',
-    title: 'macOS page Alpha follows transparency strength while Solid stays opaque',
-    tier: 'extended',
-    platforms: ['darwin'],
-    scenario: 'appearance',
-  },
-  {
-    path: 'tests/e2e/collaboration-result-real.spec.ts',
-    title: 'real codex submits a required plan in its first authorized root Turn @real',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/collaboration-result-real.spec.ts',
-    title: 'real claude submits a required plan in its first authorized root Turn @real',
-    tier: 'extended',
-    scenario: 'collaboration',
-  },
-  {
-    path: 'tests/e2e/conversation-history-performance.spec.ts',
-    title: 'opens a 10,000-Message Session through bounded pages and keeps large bodies bounded',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/conversation-history-performance.spec.ts',
+    path: 'tests/e2e/real/03-permissions-and-physical-stop.spec.ts',
     title:
-      'Comment navigation mounts the exact offscreen source and preserves its selection while scrolling',
-    tier: 'extended',
-    scenario: 'performance',
+      'real UI Stop physically terminates a delayed foreground shell command before its file write lands on disk',
+    tier: 'core',
+    scenario: 'physical-stop',
   },
   {
-    path: 'tests/e2e/conversation-visibility.spec.ts',
-    title: 'read Retry never resends and hidden detail cancellation permits another expansion',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/default-session-settings.spec.ts',
-    title: 'saves first-use defaults and reopens the singleton from Settings',
-    tier: 'extended',
-    scenario: 'first-use',
-  },
-  {
-    path: 'tests/e2e/project-catalog.spec.ts',
-    title: 'adds, restores, collapses, archives, and re-adds a local Project',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/project-file-performance.spec.ts',
-    title: 'keeps maximum-size plain files complete while mounting only viewport code rows',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/project-file-performance.spec.ts',
+    path: 'tests/e2e/real/04-role-delegation.spec.ts',
     title:
-      'recreates JSON language service across TypeScript and releases Workers after repeated views',
+      'real Claude Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
     tier: 'extended',
-    scenario: 'performance',
+    scenario: 'role-delegation',
   },
   {
-    path: 'tests/e2e/project-file-performance.spec.ts',
-    title: 'applies the same Comment quote limit to LF-normalized CRLF files',
+    path: 'tests/e2e/real/04-role-delegation.spec.ts',
+    title:
+      'real Codex Lead delegates read-only @advisor and writable @worker via delegate_role with Proposal Bar approval',
     tier: 'extended',
-    scenario: 'performance',
+    scenario: 'role-delegation',
   },
   {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real explicit Claude request after peer failure never reruns Codex',
+    path: 'tests/e2e/real/05-multimodal-image-input.spec.ts',
+    title:
+      'real Codex and Claude read the exact six-digit code that exists only in attached image pixels',
     tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
+    scenario: 'image-input',
   },
   {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real large text exceeds the old Composer ceiling and preserves original Comments',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real background model failure remains attached to its Session Run',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-context.spec.ts',
-    title: 'real Fork refuses a source without peer Native history',
-    tier: 'extended',
-    scenario: 'fault-and-capacity-variants',
-  },
-  {
-    path: 'tests/e2e/real-environment.spec.ts',
+    path: 'tests/e2e/real/06-cli-probe-and-auth-loss.spec.ts',
     title: 'real CLIs report independent readiness and first-use gating',
     tier: 'extended',
     scenario: 'first-use',
   },
   {
-    path: 'tests/e2e/real-environment.spec.ts',
-    title: 'real configuration loss offers configuration recovery',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-environment.spec.ts',
-    title: 'real configuration loss keeps existing work readable',
+    path: 'tests/e2e/real/06-cli-probe-and-auth-loss.spec.ts',
+    title: 'real configuration loss offers recovery and keeps existing work readable',
     tier: 'extended',
     scenario: 'recovery',
   },
   {
-    path: 'tests/e2e/real-image-input.spec.ts',
-    title: 'real @all Agents read the same code that exists only in attached image pixels',
-    tier: 'extended',
-    scenario: 'image-input',
-  },
-  {
-    path: 'tests/e2e/real-initialization.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
-      'real unconfirmed Fork keeps the committed child locked and resumes the same candidate once after restart',
+      'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',
     tier: 'extended',
-    scenario: 'candidate-recovery-variants',
-  },
-  {
-    path: 'tests/e2e/real-initialization.spec.ts',
-    title:
-      'real unconfirmed rebuild checks its actual candidate before one confirmed replacement and never replays',
-    tier: 'extended',
-    scenario: 'candidate-recovery-variants',
-  },
-  {
-    path: 'tests/e2e/real-input-return.spec.ts',
-    title: 'real occupied writer returns frozen Codex input and Comments; new draft empty',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-input-return.spec.ts',
-    title: 'real occupied writer returns frozen Codex input and Comments; new draft preserved',
-    tier: 'extended',
-    scenario: 'draft-integrity',
-  },
-  {
-    path: 'tests/e2e/real-inspection-fault.spec.ts',
-    title: 'real silent Retry reads actual evidence without authorizing generation',
-    tier: 'extended',
-    scenario: 'inspection-fault-variants',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real lost ACK recovers the actual completed result without resend; warm inspection',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real lost ACK recovers the actual completed result without resend; cold inspection',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real absence and empty interruption never authorize replay or old-task rebuild',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title: 'real completion releases the Composer while Native title evidence is delayed',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-lifecycle.spec.ts',
-    title:
-      'real graceful quit preserves interrupted text through a new explicit request and cold restart',
-    tier: 'extended',
-    scenario: 'recovery',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title: 'real @all completes each Agent once and keeps ordered distinct response rows',
-    tier: 'core',
-    scenario: 'routing',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title: 'real Claude follow-ups do not rerun Codex and both peer answers reach its next task',
-    tier: 'extended',
-    scenario: 'continuation',
-  },
-  {
-    path: 'tests/e2e/real-native.spec.ts',
-    title:
-      'real Native first title accepts an IPC rename and cold resume preserves title and identity',
-    tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
-    title:
-      'real claude structured peer request stays inert until Ask and executes the other Agent once',
-    tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
-      'real codex structured peer request stays inert until Ask and executes the other Agent once',
+      'opt-in real Primary codex plans and reviews code while Secondary agy reviews plan, implements under ask permissions, and cold session/load replay produces zero ghost edits',
     tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/real-peer-assistance.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
-      'real Not now dismisses the proposal without a peer task and plain mention text cannot create one',
+      'opt-in real Primary agy Lead delegates read-only @advisor and writable @worker via delegate_role to Secondary codex',
     tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'collaboration',
   },
   {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real five active Sessions reject a sixth without accepting input',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real sequential Sessions bound Adapter retention',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-performance.spec.ts',
-    title: 'real inactive Session streaming retains completion, unread and Selection',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/real-permissions.spec.ts',
-    title: 'real once permission executes its actual command and does not grant a new Session',
-    tier: 'extended',
-    scenario: 'permissions',
-  },
-  {
-    path: 'tests/e2e/real-permissions.spec.ts',
-    title: 'real session permission executes its actual command and does not grant a new Session',
-    tier: 'extended',
-    scenario: 'permissions',
-  },
-  {
-    path: 'tests/e2e/real-recovery.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
-      'real Fork preserves both Native histories and the source draft through cold initialization without a Model task',
+      'opt-in real Lead agy completes prompt, cold SQLite trajectory verification, and Fork in isolated HOME',
     tier: 'extended',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
     scenario: 'recovery',
   },
   {
-    path: 'tests/e2e/real-recovery.spec.ts',
+    path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
-      'real Retry inspection of a moved Native record keeps the draft read-only and rebuilds once without replay',
+      'opt-in real tri-agent collaboration coordinates Read-only agy Lead, claude @advisor, and codex @coder from /plan to code review',
     tier: 'extended',
-    scenario: 'additional-regression',
-  },
-  {
-    path: 'tests/e2e/real-routing.spec.ts',
-    title:
-      'real @all preserves distinct ordered rows while the second Agent waits for actual permission',
-    tier: 'extended',
-    scenario: 'routing',
-  },
-  {
-    path: 'tests/e2e/real-settings.spec.ts',
-    title:
-      'real defaults and Session overrides preserve frozen native settings, next-task routing and cold copies',
-    tier: 'extended',
-    scenario: 'settings',
-  },
-  {
-    path: 'tests/e2e/real-source-read.spec.ts',
-    title: 'real source-read refusal remains distinct and accepts no input',
-    tier: 'extended',
-    scenario: 'source-integrity',
-  },
-  {
-    path: 'tests/e2e/real-startup.spec.ts',
-    title: 'real Session startup closes its native catalog processes without a Model Turn',
-    tier: 'extended',
-    scenario: 'first-use',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop preserves received text and unsent input before one explicit continuation; @all never starts its secondary',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop preserves received text and unsent input before one explicit continuation',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop retires an unanswered native permission without executing its command',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real codex UI Stop interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop retires an unanswered native permission without executing its command',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-stop.spec.ts',
-    title:
-      'real claude UI Stop interrupts its foreground command before the delayed filesystem effect',
-    tier: 'extended',
-    scenario: 'stop',
-  },
-  {
-    path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title:
-      'real Claude edits preserve native versions and whole-card Undo rejects conflicts without partial writes',
-    tier: 'extended',
-    scenario: 'changes',
-  },
-  {
-    path: 'tests/e2e/real-workspace-changes.spec.ts',
-    title: 'real Codex applied patch remains reviewable while unavailable history disables Undo',
-    tier: 'extended',
-    scenario: 'changes',
-  },
-  {
-    path: 'tests/e2e/session-catalog-performance.spec.ts',
-    title: 'loads five Sessions at a time and preserves activity and unread state after restart',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/session-catalog-performance.spec.ts',
-    title: 'bounds Project DOM and preserves keyboard focus after scrolling a large Catalog',
-    tier: 'extended',
-    scenario: 'performance',
-  },
-  {
-    path: 'tests/e2e/session-workspace.spec.ts',
-    title: 'keeps Project context while creating, reopening, archiving, and restoring a Session',
-    tier: 'extended',
-    scenario: 'additional-regression',
+    optIn: 'PACT_E2E_REAL_AGY_COLLAB',
+    scenario: 'collaboration',
   },
 ]
 
+export const AGY_COLLAB_OPT_IN = 'PACT_E2E_REAL_AGY_COLLAB'
 export const realPolicyHash = createHash('sha256').update(JSON.stringify(realCases)).digest('hex')
 const caseKey = (path, title) => JSON.stringify([path, title])
 const registered = new Map(realCases.map((item) => [caseKey(item.path, item.title), item]))
+const isOptInEnabled = (item, env = process.env) => !item.optIn || env?.[item.optIn] === '1'
+
+export function agyCollaborationRealCases(cases = realCases) {
+  return cases.filter((item) => item.optIn === AGY_COLLAB_OPT_IN)
+}
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+
+export function agyCollaborationGrep(cases = realCases) {
+  const selected = agyCollaborationRealCases(cases)
+  if (!selected.length) {
+    throw new Error('No real Antigravity collaboration E2E cases are registered')
+  }
+  const branches = selected.map((item) => {
+    const fileLabel = escapeRegex(item.path.replace(/^tests\/e2e\//u, ''))
+    const titleLabel = escapeRegex(item.title)
+    return `${fileLabel} ${titleLabel}`
+  })
+  return `(?:^| )(?:${branches.join('|')})(?: @\\S+)*$`
+}
 
 export function requireRealScope(scope) {
   if (!['core', 'full'].includes(scope)) throw new Error('Real E2E scope must be core or full')
   return scope
 }
 
-export function realCaseRequired(target, scope, platform = process.platform) {
+export function realCaseRequired(target, scope, platform = process.platform, env = process.env) {
   requireRealScope(scope)
   if (target.project !== 'real') return true
   const item = registered.get(caseKey(target.path, target.title))
   if (!item) throw new Error('Real E2E case has no reviewed core/extended classification')
   return (
     (!item.platforms || item.platforms.includes(platform)) &&
+    isOptInEnabled(item, env) &&
     (scope === 'full' || item.tier === 'core')
   )
 }
@@ -476,6 +197,49 @@ export function realReportCases(report, workspace) {
   return items
 }
 
+function interpretObservedRealTest(test) {
+  const results = test.results ?? []
+  if (
+    results.length === 1 &&
+    ['passed', 'failed', 'timedOut', 'interrupted', 'skipped'].includes(results[0].status)
+  ) {
+    let status = results[0].status
+    const duration = results[0].duration
+    const durationValid = Number.isFinite(duration) && duration >= 0 && duration <= 2 * 60 * 60_000
+    if (status === 'passed' && (test.expectedStatus !== 'passed' || test.status !== 'expected')) {
+      status = 'failed'
+    }
+    return {
+      status,
+      durationMs: durationValid ? duration : 0,
+      invalidDuration: !durationValid,
+      invalidEvidence: false,
+      failureCategory: {
+        passed: 'none',
+        failed: 'case-failed',
+        timedOut: 'case-timeout',
+        interrupted: 'execution-interrupted',
+        skipped: 'case-skipped',
+      }[status],
+      reason:
+        status === 'passed'
+          ? 'All original case assertions passed.'
+          : status === 'skipped'
+            ? 'Skipped execution does not satisfy a required case.'
+            : 'Execution failed or was interrupted; private diagnostics are withheld.',
+    }
+  }
+  return {
+    status: 'not-run',
+    durationMs: 0,
+    invalidDuration: false,
+    invalidEvidence: true,
+    failureCategory: 'invalid-evidence',
+    reason:
+      'No execution result; missing prerequisites, cancellation or early failure cannot pass.',
+  }
+}
+
 /** Static case names and fixed reasons only: never export errors, attachments, output or config. */
 export function evaluateRealReport(
   report,
@@ -486,6 +250,7 @@ export function evaluateRealReport(
     identity = null,
     execution = 'completed',
     platform = process.platform,
+    env = process.env,
   } = {},
 ) {
   requireRealScope(suite)
@@ -511,6 +276,7 @@ export function evaluateRealReport(
   const cases = realCases.map((item) => {
     const test = observed.get(caseKey(item.path, item.title))
     const applicable = !item.platforms || item.platforms.includes(platform)
+    const optedIn = isOptInEnabled(item, env)
     let status = 'not-run',
       durationMs = 0,
       failureCategory = item.tier === 'extended' && suite === 'core' ? 'deferred' : 'missing-result'
@@ -519,44 +285,37 @@ export function evaluateRealReport(
         ? 'Deferred to explicitly requested manual full regression.'
         : 'No execution result; missing prerequisites, cancellation or early failure cannot pass.'
     if (test) {
-      const results = test.results ?? []
-      if (
-        results.length === 1 &&
-        ['passed', 'failed', 'timedOut', 'interrupted', 'skipped'].includes(results[0].status)
-      ) {
-        status = results[0].status
-        const duration = results[0].duration
-        if (Number.isFinite(duration) && duration >= 0 && duration <= 2 * 60 * 60_000)
-          durationMs = duration
-        else issues.push('invalid-case-duration')
-        if (status === 'passed' && (test.expectedStatus !== 'passed' || test.status !== 'expected'))
-          status = 'failed'
-        failureCategory = {
-          passed: 'none',
-          failed: 'case-failed',
-          timedOut: 'case-timeout',
-          interrupted: 'execution-interrupted',
-          skipped: 'case-skipped',
-        }[status]
-        reason =
-          status === 'passed'
-            ? 'All original case assertions passed.'
-            : status === 'skipped'
-              ? 'Skipped execution does not satisfy a required case.'
-              : 'Execution failed or was interrupted; private diagnostics are withheld.'
-      } else {
+      const interpreted = interpretObservedRealTest(test)
+      if (interpreted.invalidDuration) issues.push('invalid-case-duration')
+      if (interpreted.invalidEvidence) {
         issues.push('missing-result-or-retries')
-        failureCategory = 'invalid-evidence'
+        failureCategory = interpreted.failureCategory
+      } else {
+        status = interpreted.status
+        durationMs = interpreted.durationMs
+        failureCategory = interpreted.failureCategory
+        reason = interpreted.reason
       }
     }
+    const skippedByOptIn =
+      Boolean(test) &&
+      Array.isArray(test.results) &&
+      test.results.length === 1 &&
+      test.results[0].status === 'skipped'
+    const activeOptIn = optedIn || (Boolean(test) && !skippedByOptIn)
     if (!applicable && ['not-run', 'skipped'].includes(status)) {
       status = 'not-applicable'
       failureCategory = 'other-platform'
       reason = 'This native case is required on its declared target platform, not this runner.'
+    } else if (!activeOptIn && ['not-run', 'skipped'].includes(status)) {
+      status = 'not-run'
+      durationMs = 0
+      failureCategory = 'deferred'
+      reason = 'Deferred to explicitly opted-in provider regression.'
     }
     return Object.assign({}, item, {
       applicable,
-      required: applicable && (gate === 'full' || item.tier === 'core'),
+      required: applicable && activeOptIn && (gate === 'full' || item.tier === 'core'),
       status,
       durationMs,
       failureCategory,
@@ -647,6 +406,133 @@ export async function writeRealReport(report, directory, summary, options = {}) 
     summary,
     basename: 'real-summary',
     markdown: realReportMarkdown,
+  })
+}
+
+export function evaluateAgyCollaborationReport(
+  report,
+  {
+    cases = realCases,
+    workspace = resolve(import.meta.dirname, '..'),
+    identity = null,
+    execution = 'completed',
+    platform = process.platform,
+    env = process.env,
+  } = {},
+) {
+  if (!['completed', 'unavailable'].includes(execution))
+    throw new Error('Invalid real execution state')
+  const issues = []
+  const optedIn = env?.[AGY_COLLAB_OPT_IN] === '1'
+  if (!optedIn) issues.push('opt-in-disabled')
+  const selected = agyCollaborationRealCases(cases)
+  if (!selected.length) issues.push('no-registered-cases')
+  const selectedKeys = new Set(selected.map((item) => caseKey(item.path, item.title)))
+  let observed = new Map()
+  try {
+    if (!report || !Array.isArray(report.suites)) throw new Error('Missing execution evidence')
+    observed = realReportCases(report, workspace)
+    if (report.errors?.length) issues.push('playwright-global-error')
+  } catch {
+    issues.push('missing-or-invalid-execution-evidence')
+  }
+  const publicIdentity = publicReportIdentity(identity)
+  if (execution !== 'completed') issues.push('runner-or-preparation-failed')
+  if ([...observed.keys()].some((key) => !selectedKeys.has(key)))
+    issues.push('unexpected-case-executed')
+
+  let applicableCount = 0
+  let applicablePassed = 0
+  const evaluatedCases = selected.map((item) => {
+    const test = observed.get(caseKey(item.path, item.title))
+    const applicable = !item.platforms || item.platforms.includes(platform)
+    let status = 'not-run',
+      durationMs = 0,
+      failureCategory = applicable ? 'missing-result' : 'other-platform',
+      reason = applicable
+        ? 'No execution result; missing prerequisites, cancellation or early failure cannot pass.'
+        : 'This native case is required on its declared target platform, not this runner.'
+    if (test) {
+      const interpreted = interpretObservedRealTest(test)
+      if (interpreted.invalidDuration) issues.push('invalid-case-duration')
+      if (interpreted.invalidEvidence) {
+        issues.push('missing-result-or-retries')
+        failureCategory = interpreted.failureCategory
+      } else {
+        status = interpreted.status
+        durationMs = interpreted.durationMs
+        failureCategory = interpreted.failureCategory
+        reason = interpreted.reason
+      }
+    } else if (!applicable) {
+      status = 'not-applicable'
+    }
+    if (applicable) {
+      applicableCount += 1
+      if (status === 'passed') applicablePassed += 1
+      else issues.push('required-case-not-passed')
+    }
+    return Object.assign({}, item, {
+      applicable,
+      required: applicable,
+      status,
+      durationMs,
+      failureCategory,
+      reason,
+    })
+  })
+  if (applicableCount === 0) issues.push('no-applicable-cases-on-platform')
+  if (applicableCount > 0 && applicablePassed !== applicableCount)
+    issues.push('required-case-not-passed')
+
+  return {
+    schemaVersion: 1,
+    policyHash: realPolicyHash,
+    suite: 'agy-collaboration',
+    identity: publicIdentity,
+    platform,
+    architecture: process.arch,
+    issues: [...new Set(issues)],
+    cases: evaluatedCases,
+    gatePassed: issues.length === 0,
+  }
+}
+
+export function agyCollaborationReportMarkdown(report) {
+  const lines = [
+    '# Real Antigravity Collaboration E2E',
+    '',
+    `Suite: **${report.suite}**; gate: **${report.gatePassed ? 'PASS' : 'FAIL'}**.`,
+    `Platform: ${report.platform}/${report.architecture}; policy: \`${report.policyHash}\`.`,
+    reportIdentityMarkdown(report.identity),
+  ]
+  if (report.issues.length) lines.push('', `Evidence problems: ${report.issues.join(', ')}.`)
+  if (report.reportFiles) {
+    lines.push(
+      '',
+      `Report files: \`${report.reportFiles.json}\`, \`${report.reportFiles.markdown}\`.`,
+      `Persistent local report: \`${report.reportFiles.localDirectory}\`.`,
+    )
+  }
+  lines.push(
+    '',
+    '| Tier / scenario | Case | Required | Result | Duration (s) | Failure category | Reason |',
+    '| --- | --- | --- | --- | ---: | --- | --- |',
+  )
+  for (const item of report.cases)
+    lines.push(
+      `| ${item.tier} / ${item.scenario} | ${item.title.replaceAll('|', '\\|')} | ${item.required ? 'yes' : 'no'} | ${item.status} | ${(item.durationMs / 1000).toFixed(2)} | ${item.failureCategory} | ${item.reason} |`,
+    )
+  return `${lines.join('\n')}\n`
+}
+
+export async function writeAgyCollaborationReport(report, directory, summary, options = {}) {
+  return writeE2EReport(report, {
+    ...options,
+    directory,
+    summary,
+    basename: 'real-summary',
+    markdown: agyCollaborationReportMarkdown,
   })
 }
 

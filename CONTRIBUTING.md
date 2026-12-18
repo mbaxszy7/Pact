@@ -23,6 +23,30 @@ Keep pnpm's isolated dependency layout and exact lockfile. Do not switch to hois
 hand-edit links, or introduce another package manager. Native runtime dependencies belong in
 `apps/desktop/package.json` and must be rebuilt for Electron. Use Oxlint and Oxfmt only.
 
+Windows development and packaging also require Visual Studio Build Tools with the MSVC C++ tools
+and Windows SDK for the chosen architecture. `pnpm dev` works from ordinary PowerShell: the local
+development launcher opts into `--auto-msvc`, using Visual Studio Installer's `vswhere.exe` and
+Developer PowerShell to load the matching compiler environment automatically. An existing matching
+MSVC developer environment is reused. Setup changes only the build's child environment, shares
+the original 60-second build deadline and uses the same Job owner and cleanup policy as compilation.
+Missing tools produce an installation hint. CI and packaging retain their existing preconfigured
+MSVC environment and do not opt into automatic setup. Run local packaging from the matching MSVC
+Developer Command Prompt or Developer PowerShell. These build steps compile the owned-process helper;
+packaged applications use the bundled helper and never download or compile it at runtime.
+
+MSVC preparation uses the existing compiled Windows Job launcher and the system .NET Framework
+compiler to own the compiler's auxiliary processes. A successful compile requires its natural root
+exit, authenticated empty Job and closed launcher before validating or publishing the artifact.
+Packaged applications still use the native helper and do not acquire a .NET runtime dependency.
+Control files stay on the system temporary volume while compilation retains its own working
+directory. Preparation and execution share the original deadline; late preparation is reclaimed
+before its capacity is reused, and unconfirmed cleanup preserves its recovery files.
+The [compiler action owner](scripts/run-windows-compiler.mjs) admits one action per Node process
+with no queue. Native-helper builds use a 60-second absolute deadline and 256 KiB per output stream;
+the test observer uses 30 seconds and 64 KiB per stream. Preparation shares that deadline, startup
+uses at most 15 seconds, and failure cleanup has one fixed five-second window. Missing root,
+nonzero compilation, cancellation, protocol errors or unconfirmed release remain failures.
+
 Windows file-symlink boundary tests require permission to create symbolic links. Run them in a
 suitably privileged session, or manually enable
 [Developer Mode](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createsymboliclinkw)
@@ -41,6 +65,11 @@ runs formatting/lint, checks the complete staged publication file set, and scans
 A missing scanner, wrong version, error, timeout, or detected secret blocks the commit. Inline allow
 comments and local ignore files do not bypass scanning. Refresh changed hook configuration with
 `pnpm exec simple-git-hooks`.
+
+Local `pnpm test:infra` also requires that pinned scanner. On Windows, add Git for Windows' `bin`
+directory (containing `bash.exe`) to the verification process's PATH: workflow tests execute the
+actual Bash commands from the Actions definitions. Playwright discovery uses the workspace's
+installed CLI through Node and does not depend on whether pnpm is exposed as an EXE or shell shim.
 
 ```sh
 pnpm docs:check
@@ -77,8 +106,12 @@ The generated copy is ad-hoc signed without changing Electron's entitlements or 
 installed Electron remains untouched. The existing electron-vite CLI runs with that executable,
 including normal hot reload. One generated runtime is reused until its source, branding or launcher
 changes. Exit the running development instance before starting another from the same checkout.
-A forcibly terminated launch may leave `launch.lock`; remove only that generated lock after
-confirming the previous instance has exited. This development bundle is not a distribution package.
+`launch.lock` is a persistent file backing a macOS kernel lock, not an existence marker. The kernel
+releases ownership even after a forced exit; an abandoned empty lock from an older launcher is reused
+automatically. Do not delete the lock file: replacing its inode can bypass a live owner's lock.
+Startup checks also preserve live older launchers and development application/helper processes left
+behind after a launcher exits. Quit those processes before retrying; an unverifiable exit blocks
+runtime replacement. This development bundle is not a distribution package.
 
 `pnpm dist:win` and `pnpm dist:mac` explicitly build `Pact - Production - Local`. Its application ID,
 executable/bundle name, installation directory, shortcuts, package identity and persistent profile
@@ -186,10 +219,10 @@ installer or restart should be invoked by release checks.
 ## Documentation policy
 
 The reviewed Markdown allowlist is `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, the product and
-architecture specifications under `docs/`, and desktop `PRODUCT.md`/`DESIGN.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
+architecture specifications under `docs/`, desktop `PRODUCT.md`/`DESIGN.md`, and `packages/remote-relay/README.md`. `scripts/check-publication.mjs` enforces exact paths, English text, local
 links, and absence of private/generated material.
 
-Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), reads only the eight
+Publication inspection owns at most 4096 paths (1 MiB total, 1 KiB per path), reads only the nine
 reviewed documents (128 KiB each, 512 KiB total), and emits at most 128 diagnostics/64 KiB. Overflow
 fails visibly. Binary/source content is inspected by the secret scanner, not retained by this policy
 checker. Local documentation links must stay inside the repository.
@@ -211,27 +244,84 @@ Do not commit credentials, provider homes, environment files, databases, checkpo
 or raw user/agent output. Ignore rules do not protect tracked/forcibly added files. Test credentials
 must be unmistakably nonfunctional; never broadly exempt test directories from scanning.
 
+## Diagnostic logs
+
+Use **Diagnostics → Open log folder** when the native menu is available. For `pnpm dev`,
+the default directory is `<repository>/.pact-data/dev/logs/development` (on Windows,
+`.pact-data\dev\logs\development`). Logs live beside the active database, under
+`logs/development` or `logs/production`; Electron's AppData profile directory is not the
+source of truth. Custom database locations also relocate the log directory.
+
+Share the relevant `pact-*.jsonl` files with the approximate failure time and platform.
+Claude and Antigravity plan capture and submission events use `operation: "claude_plan"` or `operation: "agy_plan"`, with Session/Run
+identifiers, a phase and finite reason codes. Capture failures and submission rejections
+are warnings, and successful capture/submission are informational; neither requires Debug
+logging. `planCapture` is the latest capture failure hint, when present, and is not proof
+that it caused the current rejection. Repeated identical outcomes are deduplicated within
+the Run. The Adapter owns at most 64 fixed-enum keys (under 16 KiB), cleared on Run disposal;
+restart recreates them. Capture keys include tool/Hook phase; submission keys include only
+outcome reason, with no new timer or queue. Authentication and retry policy are unchanged.
+These records contain no plan body, source path, tool input, native receipt body,
+raw exception or credentials. Debug logging does not backfill earlier events.
+
 ## Testing
 
 ### Evidence and commands
 
-| Lane                  | Command                                                          | Prerequisites and evidence                                                              |
-| --------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Unit                  | `pnpm test`                                                      | Vitest; public, isolated fixtures, no paid models                                       |
-| Infrastructure        | `pnpm test:infra`                                                | Node tests for publication, baseline integrity, coverage, runners, and packaged harness |
-| UI                    | `pnpm test:e2e:ui`                                               | Real Electron UI with fixture data; no provider credentials                             |
-| Deterministic         | `pnpm test:e2e:deterministic`                                    | Electron plus controlled protocols/fixed loads; not real model evidence                 |
-| Real provider         | `pnpm test:e2e:real`                                             | Installed/authenticated CLIs and private configuration; paid model requests             |
-| Core real provider    | `pnpm test:e2e:real:core`                                        | The `@real-core` business cases; the same actual CLIs and isolated configuration        |
-| Complete E2E          | `pnpm test:e2e`                                                  | All three Electron lanes; private configuration admitted before the sole build          |
-| Native protocol       | `pnpm test:native`                                               | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models |
-| Packaged smoke        | Manifest-based commands below                                    | Actual installation/extraction, private data, seed and cold verification                |
-| Packaged visible core | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core` | Trusted local real-provider configuration; manual actual business observations required |
+| Lane                   | Command                                                           | Prerequisites and evidence                                                                     |
+| ---------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Unit                   | `pnpm test`                                                       | Vitest; public, isolated fixtures, no paid models                                              |
+| Infrastructure         | `pnpm test:infra`                                                 | Node tests for publication, CI workflow policy, change routing, runners, and packaged harness  |
+| Golden Electron        | `pnpm test:e2e:golden`                                            | Core product E2E journeys in real Electron with fixture CLIs; zero provider credentials        |
+| Extended Electron      | `pnpm test:e2e:extended`                                          | Stress, perf budgets, native shell, notifications, and error-recovery Electron E2E; zero creds |
+| Full uncredentialed    | `pnpm test:e2e:uncredentialed`                                    | Both Golden and Extended Electron lanes in one build; zero provider credentials                |
+| Core real provider     | `pnpm test:e2e:real:core`                                         | The 4 `@real-core` physical-truth cases; actual installed CLIs and private configuration       |
+| Real provider          | `pnpm test:e2e:real`                                              | All 9 default real CLI cases (4 core + 5 extended); paid model requests                        |
+| AGY real collaboration | `PACT_E2E_REAL_AGY_COLLAB=1 pnpm test:e2e:real:agy-collaboration` | Opt-in 5 real Antigravity multi-agent collaboration cases; paid model requests                 |
+| Complete E2E           | `pnpm test:e2e`                                                   | All three Electron lanes (`golden`, `extended`, `real`); private config admitted before build  |
+| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.163.0; owned reexecution, inline-provider and historical-owner proofs     |
+| Native protocol        | `pnpm test:native`                                                | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models        |
+| Packaged smoke         | Manifest-based commands below                                     | Actual installation/extraction, private data, seed and cold verification                       |
+| Packaged visible core  | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core`  | Trusted local real-provider configuration; manual actual business observations required        |
 
 Electron runners build the selected lane, use one Playwright worker, zero retries, and a two-hour
 total deadline with a five-minute build budget. Forward file names and `--grep` after `--`; do not
 override the project's lane with a second `--project`. UI/native changes follow the visual-first
 acceptance order in [change discipline above](#change-discipline).
+
+`pnpm test:native` retains the original Codex 0.159.2 and Claude Code 2.1.272 business-execution
+cases on each supported platform. `pnpm test:native:execution` preserves four exact cases across
+three files: two genuine Codex reexecution boundaries, thread-local provider configuration and
+historical native-owner recovery. It requires macOS arm64 with Codex 0.163.0. The required
+`native_mac` job runs both sequentially; skipped cases, missing files or a changed case inventory
+cannot satisfy the execution report gate. `node scripts/ci-native.mjs execution-codex` installs the second
+CLI through a separate private pnpm project, generates a lockfile, installs frozen and verifies
+its version. It publishes a separate executable namespace without replacing the legacy CLI or
+changing native homes. `node scripts/ci.mjs native execution-codex` selects that pinned executable
+and writes a separate sanitized, source-bound report through the existing native evidence owner.
+These profiles use owned loopback providers, not paid model inference.
+
+Relay decision selection uses the direct Decisions runtime. Its unit and deterministic fixtures
+exercise the HTTP protocol, credential ownership and durable selection receipts without paid
+requests. Synthetic credential UI checks run against a real private macOS
+keychain under an isolated fixture HOME; they need local `clang` and the
+installed Node's N-API headers, fail rather than prompt for Keychain
+interaction, and never reuse the host credential stores. Native
+decision-engine profiles and their response-guard tests are retired; historical
+physical recovery and business execution obligations remain. The separate
+`pnpm test:native:windows-owner` profile retains its native Windows Job and host-seam obligations.
+Actual OpenAI inference requires explicit authorization and separate API credentials; protocol
+fixtures do not establish decision quality or provider availability.
+For authorized real Relay cases, provide `OPENAI_API_KEY` in the private file
+`tests/e2e/env/codex/.env`, or set `PACT_E2E_RELAY_API_KEY_FILE` to its absolute path.
+The real-fixture bootstrap reads at most 8 KiB only inside Electron Main, uses the normal named
+credential-save interface, verifies the receipt and joins Pact Quit before database seeding.
+Its read/save phase has a 15 s deadline. Subsequent cold launches use the fixture's own encrypted
+store; macOS uses the existing noninteractive private keychain. Plaintext never crosses the
+Playwright transport, enters business-agent environment variables, or appears in test evidence.
+The source file is read-only. Missing or invalid credentials fail setup without a plaintext fallback.
+The reviewed case titles retain their historical identifiers; every Relay decision now uses
+OpenAI Decisions, while Codex and Claude Code remain the real business executors.
 
 Native workspace journeys use the ordinary Pact Quit action and confirm pending work before waiting
 for physical process exit. `tests/e2e/native-quit.ts` provides this bounded teardown; an Electron
@@ -239,7 +329,7 @@ context close alone can wait indefinitely at the application's exit confirmation
 navigation cases exercise the actual native menu and durable cross-Project recent order. Their
 stale-response check pauses only the validated fixture Utility PID, resumes it in `finally`, and
 requires the newer selection to survive without creating Messages or Runs. These UI/protocol
-fixtures do not establish real-provider execution. The macOS Project-context journey disables Playwright focus emulation before checking actual window return events, and checks clipboard equality inside Main without emitting clipboard contents. The migration fixture applies the original migration prefix through 0060 before testing 0061/0062, comparing all legacy columns and the consistent pre-upgrade backup. Named shared-helper assertion revisions retain the exact helper owner and all registered replacement assertions; the immutable baseline is never regenerated.
+fixtures do not establish real-provider execution. The macOS Project-context journey disables Playwright focus emulation before checking actual window return events, and checks clipboard equality inside Main without emitting clipboard contents. The Golden SQLite upgrade journey (`tests/e2e/golden/01-launch-and-db-migration.spec.ts`) creates a genuine closed historical schema-0120 SQLite database, upgrades it through Electron launch, verifies the pre-upgrade backup and foreign-key integrity, and confirms idempotency across a second restart.
 
 CI configuration and a successful build do not establish repository enforcement or release
 acceptance. Required lanes need current code identity, their actual prerequisites and successful
@@ -248,29 +338,48 @@ provider configuration or model credentials. Credential-free UI/deterministic/na
 separate from explicitly authorized real-provider execution; missing authorization, credentials,
 platforms or required performance observations cannot become passing evidence.
 
-### Core and extended real-provider policy
+### Three-lane E2E architecture and CI dispatch policy
 
-Keep the full `@real` lane. Each real case also has exactly one Playwright tag:
-`@real-core` or `@real-extended`. The reviewed case inventory in
-`scripts/real-e2e-policy.mjs` gives each existing case its business scenario and tier.
-Discovery must match that inventory and its tags; a missing, new, duplicate or retagged
-case cannot silently change the merge gate. Test titles, assertions and the immutable
-baseline remain unchanged.
+Electron E2E is organized into three explicit Playwright projects with zero retries and one worker:
 
-Automatic CI requires the existing `@real-core` business case on Windows x64/arm64 and macOS arm64:
-`real @all completes each Agent once and keeps ordered distinct response rows`. It launches the
-actual App, creates a Project and Session, sends one `@all` message, and verifies that Codex and
-Claude each finish one real Run with separate responses and a released Composer. Missing replies,
-invalid configuration, failed source integrity, cancellation or uncertain cleanup block acceptance.
-Extended real, UI and deterministic cases retain their assertions and remain available through the
-explicit local commands above. Unexecuted cases are reported as deferred, never passed.
+1. **Golden (`tests/e2e/golden/*.spec.ts`)**: Fast, credential-free real Electron journeys covering Pact's core product workflows (cold launch and historical SQLite migration, CLI onboarding/settings, Project/Session CRUD and `Cmd+K` search, streaming/steer/images, foreground queue vs independent background Stop, self-healing recovery and Fork, parallel read-only role fan-out and writable approval limits, `/plan`/review/Codex skills, anchored comments, Side Chats, Worktree delivery, Git checkpoints, PTY terminal and project scripts, loopback E2EE Remote Control and local/remote Usage scoping, appearance, locale, and provider usage). Runs automatically on code PRs, `push dev`, and `push main` releases with zero paid API calls.
+2. **Extended (`tests/e2e/extended/*.spec.ts`)**: Credential-free real Electron stress, performance budget, native shell, notification, visibility, permission-lifetime, and error-recovery journeys. Available locally (`pnpm test:e2e:extended` or `pnpm test:e2e:uncredentialed`) and via manual `workflow_dispatch` (`mode=full_uncredentialed`).
+3. **Real (`tests/e2e/real/*.spec.ts`)**: Strictly scoped to physical-truth CLI/provider integration that fixtures cannot prove. Every case is registered in `scripts/real-e2e-policy.mjs` with exactly one Playwright tag (`@real-core` or `@real-extended`):
+   - **Core (`@real-core`, 4 cases)**: live Claude persistent session edits, Undo conflict rejection, and cold `--resume`; live Codex app-server `apply_patch` edits, Git checkpoints with Undo, and cold `thread/resume`; live `ask` permission single-use approval scoping; and physical UI `Stop` terminating a delayed foreground shell command before its disk write completes.
+   - **Extended (`@real-extended`, 5 default cases + 5 opt-in AGY cases)**: live Claude and Codex Lead `delegate_role` read-only + writable Proposal Bar flows, live multimodal image pixel inspection across both CLIs, live CLI readiness/first-use and auth-loss recovery, plus 5 opt-in Antigravity multi-agent collaboration cases (`PACT_E2E_REAL_AGY_COLLAB=1`).
 
-`ci-native.yml` runs for maintained `dev` pushes and PRs targeting `main`. Its reusable
-`distributions.yml` has independent quality, per-platform native protocol, package, installed-smoke
-and real-core jobs. Each job checks out the exact event commit. The unconditional `CI complete`
-check rejects every missing, failed, cancelled or unexpectedly skipped mandatory dependency.
-Packaging and installed smoke have no model credentials or repository write token. Only real-core
-jobs use the model environment; build, test and publication never share one omnibus job.
+Automatic CI never runs scheduled nightly paid workflows and never exposes provider credentials on PRs, `push dev`, or `push main` Release Please runs:
+
+- **Pull requests targeting `dev` or `main`**: `scripts/ci-change-routing.mjs` conservatively classifies the diff. Pure documentation PRs run `pr_quality` (secret history, `docs:check`, `format:check`). Code PRs run `pr_quality`, `pr_golden` (macOS arm64 Golden Electron E2E with strict verdict enforcement), and `pr_win_native` (Windows x64 native protocol and process-owner suite whenever non-Renderer/native/workflow files change).
+- **Pushes to `dev` and `main` Release Please**: Call `.github/workflows/distributions.yml` with `acceptance_profile=deterministic_packages` and `real_allowed=false` (11 deterministic jobs: `quality`, `golden_mac`, `native_*`, `package_*`, `smoke_*` across macOS arm64, Windows x64, and Windows arm64; zero model secrets). `ci_complete` enforces exact event-scoped expectations, and `Deliver Dev` / `Publish Stable` consume only verified artifact IDs and digests.
+- **Automatic retry**: `retry-native.yml` auto-retries failed jobs at most once for `pull_request`, `push dev`, and `push main` release runs; manual `workflow_dispatch` runs are never auto-retried so paid real-CLI runs cannot unexpectedly re-spend API tokens.
+
+#### Maintainer manual `workflow_dispatch` runbook
+
+Before cutting a release or after major CLI/runtime refactors, maintainers with repository write access can trigger on-demand validation (including real-CLI verification inside the isolated `pact-provider-ci` environment):
+
+- **GitHub Actions UI**: Open **Actions** -> **Pact CI** -> **Run workflow**, select the branch (typically `dev` or `main`), choose **`channel`** (`dev` or `stable`), and choose **`mode`**:
+  - `golden_and_packages`: Full 11-job deterministic acceptance + multi-platform packaging & smoke (0 paid API).
+  - `full_uncredentialed`: Quality + infra + single-build Golden & Extended Electron E2E on macOS arm64 (0 paid API).
+  - `real_core`: Full 14-job acceptance including the 4 `@real-core` live CLI cases on macOS arm64, Windows x64, and Windows arm64 (spends model API tokens).
+  - `real_full`: Full 14-job acceptance including all 9 default `@real-core` + `@real-extended` live CLI cases across all 3 platforms (spends model API tokens).
+- **GitHub CLI (`gh`)**:
+
+```sh
+# 1. Pre-release real-CLI core verification on dev (4 @real-core cases x 3 platforms):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=real_core
+
+# 2. Full real-CLI regression before a major stable release (9 default real cases x 3 platforms):
+gh workflow run ci-native.yml --ref main -f channel=stable -f mode=real_full
+
+# 3. Full uncredentialed Golden + Extended Electron E2E on macOS arm64 (0 paid API):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=full_uncredentialed
+
+# 4. Deterministic multi-platform packaging & smoke without publishing (0 paid API):
+gh workflow run ci-native.yml --ref dev -f channel=dev -f mode=golden_and_packages
+```
+
+Manual `workflow_dispatch` runs use their own per-run concurrency group (`pact-ci-dispatch-<run_id>`) so ordinary branch pushes never cancel an in-flight manual validation run.
 
 Repository writers are trusted with test credentials and model spending before review. Model
 configuration stays in `pact-provider-ci`, with native ref restrictions and no runtime approval.
@@ -399,17 +508,23 @@ tests/e2e/env/
   claude/settings.json
   codex/config.toml
   codex/auth.json
+  agy/.env          # Optional, for PACT_E2E_REAL_AGY_COLLAB=1
 ```
 
 Each test copies their bytes into its private provider homes. Source files are never rewritten and
 their hashes are verified after execution. Missing configuration, authentication, placeholders, or
 configuration escaping isolation fails before launch. Tests do not fall back to daily CLI auth files.
-Set `PACT_E2E_ENV_DIR` for another configuration directory and `PACT_E2E_CLAUDE_EXECUTABLE` /
-`PACT_E2E_CODEX_EXECUTABLE` to select absolute CLI paths; otherwise discovery uses PATH. Model and
+Set `PACT_E2E_ENV_DIR` for another configuration directory, `PACT_E2E_AGY_ENV_FILE` for an explicit
+Antigravity API-key file, and `PACT_E2E_CLAUDE_EXECUTABLE` / `PACT_E2E_CODEX_EXECUTABLE` /
+`PACT_E2E_AGY_EXECUTABLE` to select absolute CLI paths; otherwise discovery uses PATH. Optional
+Antigravity (`agy`) real-provider checks require explicit `PACT_E2E_REAL_AGY_COLLAB=1` plus an owned
+`agy/.env` (`GEMINI_API_KEY`), isolate Antigravity state under a fixture-private
+`ANTIGRAVITY_GEMINI_DIR` and key wrapper, and never scan, read, symlink, or mutate daily
+`.gemini/antigravity-cli`, `.gemini/antigravity`, or host keychain files. Model and
 endpoint choices come from the native configuration. Do not put actual values in documentation,
 issue attachments, environment dumps, traces, or committed example files.
 
-Each fixture owns its project, Git configuration, HOME/XDG/AppData, Claude/Codex history, database,
+Each fixture owns its project, Git configuration, HOME/XDG/AppData, Claude/Codex/Antigravity history, database,
 Electron userData/sessionData, temporary directory, and diagnostics. Run only on those identities.
 Close owned resources and verify source integrity before cleanup. Never delete daily native history,
 locks, existing projects, or user databases. Real-provider traces/screenshots remain disabled; bounded
@@ -492,6 +607,20 @@ attributed to the current root command; historical/background/peer work is exclu
 control settlement, 64 identities/64 KiB, and 64-page/256 KiB native reading remain bounded. Capability
 probing is two seconds/64 KiB/256 lines, generation-scoped, without persisted readiness caching.
 
+`RuntimeHealth.conversation` may expose scalar stream diagnostics from existing NativeObservation
+owners and one retired slot. Each slot reserves 8192 bytes from the existing business pool: at most
+40 owners plus one retired slot, or 328 KiB. Observations expire 600 seconds after creation; health
+reads, retirement and disposal release their reservations. At most six validated DTOs are exposed,
+each at most 2048 bytes. Export generation hashes, never source capabilities, output, native IDs or
+parameters. Loop counters are downstream of Connection listeners; zero observations do not prove
+that stdout was silent. Diagnostic failures cannot change execution or publication policy.
+
+Real streaming evidence retains at most 64 snapshots and 64 KiB including metadata, preserving the
+original three suppression-window baselines within that same ring. Database observation failures
+retain the sampled boundaries and must not replace the original assertion. Default mixed/real
+report cleanup removes raw attachments; use an explicit private `--output` directory when the
+original bounded diagnostics must remain available. Safe summaries are retained independently.
+
 Claude Stop/peer fixtures may choose a real catalog-supported low effort within their isolated Session;
 settings tests independently prove actual effort effects. Source provider configuration remains exact.
 Approvals are current native request actions only, scoped once or to the fixture Session. No retained
@@ -504,10 +633,18 @@ JSON in place. Diagnostics preserve the actual failing boundary before fixture d
 
 ### Native protocol regression
 
-`pnpm test:native` fails on absent/unrecognized actual CLIs; it never substitutes the Electron fake.
-Selection uses PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. The CI seam uses
-Codex 0.159.2, Claude Code 2.1.272, and the pinned desktop SDK; other versions/platforms need their own
-results. It builds actual production Adapters/Workers into a temporary fixture.
+`pnpm test:native` and `pnpm test:native:agy` fail on absent or unrecognized actual CLIs; neither substitutes the Electron fake.
+`pnpm test:native` runs the npm-pinned `legacy` CI profile (Codex 0.159.2, Claude Code 2.1.272, and the pinned desktop SDK) via PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. `pnpm test:native:agy` runs the dedicated `agy` profile (`node scripts/ci.mjs native agy`), requiring real Antigravity (`agy >= 1.5.9`, non-prerelease) via PATH or `PACT_NATIVE_AGY_EXECUTABLE` to verify ACP handshake, zero-Turn session lifecycle, and `execution_id`-closed SQLite Fork checks inside isolated allowlist environments and fixture `ANTIGRAVITY_GEMINI_DIR` roots without paid model calls; other versions/platforms need their own
+results. Each suite builds actual production Adapters/Workers into a temporary fixture.
+
+The generated Codex loopback configuration disables optional plugins, so protocol fixtures do not
+start external marketplace downloads or leave their Git children behind after native EOF. The writer
+lifecycle case verifies that no marketplace-sync lock is created and retains its original natural
+exit, takeover and physical cleanup obligations. Real E2E fixtures also disable optional plugins
+in their private Codex configuration copy; the original source files, provider, model, credentials,
+permissions and all other native settings remain unchanged. The sequential-Session case checks
+that actual native execution never creates the marketplace-sync lock. Process ownership and
+physical cleanup budgets remain mandatory.
 
 Claude initializes copied candidates with zero model input, tests effort precedence and null/default
 inheritance, and verifies exact source bytes, candidate identity, initialization manifests, and cold
@@ -576,32 +713,12 @@ fails visibly without discarding facts or retrying an uncertain write. Live main
 requires an actual version PR, manual owner merge, automatic publication, downloaded integrity
 verification and a subsequent automatic version PR cycle. Pre-merge tests do not prove those steps.
 
-### Immutable coverage obligations
+### Strict E2E report and verdict gates
 
-`tests/e2e/baseline.json` packages the exact 21 source files from original revision
-`6fade3636a7d77060ec4b35a50cdd764e3726228`. It is source evidence, not an execution report. Its checked
-SHA-256 and bounded loader replace dependence on private Git history; a fresh public clone can audit
-the unchanged 54 original cases and 631 assertion sites. `coverage-manifest.ts` retains original
-identities, assertion mappings, explicit contract revisions, and 14 separately registered business
-expansion obligations. Do not regenerate the baseline from current tests or reset its obligations.
+Every E2E lane writes sanitized, source-bound JSON and Markdown reports outside Playwright's disposable `test-results/` directory and never exposes raw model output, credentials, stack traces, or attachments in public reports:
 
-```sh
-node scripts/check-e2e-coverage.mjs --json
-node scripts/check-e2e-coverage.mjs --results-json playwright-report/evidence/full.json --require-results --json
-```
-
-The first command checks source and discovered targets but cannot certify acceptance without results.
-Missing/changed assertions, missing targets, unsupported replacements, skips, or failed cases remain
-errors. Contenteditable replacement requires the same locator, string, and exact equality. Revised
-Comment quota sites retain explicit eleven-draft/no-warning/editor/cold-restart obligations. The
-deterministic `context_limit` negative branch is an explicit existing exception; it does not claim a
-real provider rejected a small context. Real source refusal is a distinct obligation.
-
-Combine up to eight JSON execution reports, 16 MiB total, in chronological order using repeated
-`--results-json`; each report is at most 8 MiB. The last real result governs each case and earlier
-failures remain in its history. Reports should live outside Playwright's disposable `test-results/`.
-Do not generate success reports from source discovery or suppress real targets because public CI
-cannot supply credentials.
+- **No-credential lanes (`golden`, `extended`)**: Evaluated by `scripts/ci-ui-diagnostics.mjs` against the exact Playwright discovery inventory and CI/local run identity. Every applicable discovered case must execute exactly once and pass (`gatePassed: true`); missing, skipped, failed, timed-out, retried, or unclassified cases fail closed and exit non-zero. Bounded credential-free failure diagnostics (`error-context.md`, `trace.zip`, `electron-state.json`, `electron-failure.png`, capped at 32 MiB total) are collected only on failure.
+- **Real-provider lane (`real`)**: Evaluated by `scripts/real-e2e-policy.mjs` against the exact reviewed case inventory and `@real-core`/`@real-extended` tags. Any missing case, tag drift, retry, skip on an applicable case, invalid identity, or source integrity change fails closed without substituting fixtures or suppressing real targets.
 
 ### Failures, release checks, and known limits
 

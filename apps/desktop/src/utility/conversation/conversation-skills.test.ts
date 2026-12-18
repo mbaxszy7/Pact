@@ -7,16 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type { ConversationSendInput, NormalizedAgentEvent, RuntimeAgentId } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 import { nativeSkillCatalog } from './native-skill-catalog.js'
 
 type Record = Parameters<typeof nativeSkillCatalog>[3][number]
 const native = vi.hoisted(() => ({
-  records: { codex: [] as Record[], claude: [] as Record[] },
+  records: { codex: [] as Record[], claude: [] as Record[], agy: [] as Record[] },
   inputs: [] as AgentRunInput[],
   discoveries: [] as AbortSignal[],
   blocked: undefined as Promise<void> | undefined,
@@ -60,6 +62,11 @@ function adapter(id: RuntimeAgentId) {
         text: 'Owned answer',
       }
       yield { agentId: id, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+      input.host?.effects?.reportNativeEffects?.({
+        runId: input.runId,
+        generation: input.nativeGeneration!,
+        state: 'settled',
+      })
     }
     async dispose() {}
   }
@@ -124,12 +131,8 @@ async function fixture() {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Owned Skills', createdAt },
     {
-      primaryAgentId: 'codex',
-      agents: { codex: { model: null, effort: null }, claude: { model: null, effort: null } },
-      maxDiscussionRounds: 3,
-      runningMessagePolicy: 'next_round',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -159,7 +162,7 @@ async function fixture() {
     db.sessionRepository,
     db.projectCatalogRepository,
     preparation,
-    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
   )
   owner.conversation = conversation
   const input = (content: string): ConversationSendInput => ({
@@ -205,32 +208,28 @@ describe('Skill admission through Conversation', () => {
     expect(f.db.conversationRepository.latestAgentRun(f.sessionId, 'codex')).toBeUndefined()
   })
 
-  it('freezes one shared task and independent native definitions for both @all targets', async () => {
+  it('rejects retired @all Skill sends before creating any User input', async () => {
     const f = await fixture()
     const result = await f.conversation.send(f.input('/x @all task\nnext line'))
+    expect(result).toMatchObject({ ok: false })
+    expect(native.inputs).toHaveLength(0)
+    expect(f.db.conversationRepository.read(f.sessionId).messages).toHaveLength(0)
+  })
+
+  it('freezes native skill invocation definition for an explicit target role', async () => {
+    const f = await fixture()
+    const result = await f.conversation.send(f.input('/x @advisor task\nnext line'))
     expect(result.ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
     const invocation = native.inputs[0]!.promptEnvelope.skillInvocation!
     expect(invocation.arguments).toBe('task\nnext line')
     expect(invocation.bindings.map((entry) => [entry.agentId, entry.description])).toEqual([
-      ['codex', 'codex definition'],
       ['claude', 'claude definition'],
     ])
-    expect(invocation.bindings[0]?.id).not.toBe(invocation.bindings[1]?.id)
-    expect(native.inputs[1]!.promptEnvelope.skillInvocation).toEqual(invocation)
-    expect(native.inputs[1]!.promptEnvelope.handoffContext).toBeUndefined()
     const message = f.db.conversationRepository
       .read(f.sessionId)
       .messages.find((entry) => entry.role === 'user')!
     expect(f.db.conversationRepository.skillInvocation(message.id)).toEqual(invocation)
-  })
-
-  it('blocks an incomplete @all Skill before creating a User input', async () => {
-    const f = await fixture()
-    native.records.claude = []
-    expect(await f.conversation.send(f.input('/x @all task'))).toMatchObject({ ok: false })
-    expect(native.inputs).toHaveLength(0)
-    expect(f.db.conversationRepository.read(f.sessionId).messages).toHaveLength(0)
   })
 
   it('preserves an unchanged catalog generation on a refresh but fences changed definitions', async () => {

@@ -15,20 +15,17 @@ export function reportSelectionSource(host: HTMLElement): MessageCommentAnchor['
   const runId = source?.dataset.pactReportRunId
   const key = source?.dataset.pactReportKey
   if (!runId || !key) return undefined
-  return key === 'summary'
-    ? { runId, target: { type: 'summary' } }
-    : key.startsWith('feedback:')
-      ? { runId, target: { type: 'feedback', id: key.slice(9) } }
-      : undefined
+  return key === 'summary' ? { runId, target: { type: 'summary' } } : undefined
 }
 
 export function reportSourceSelector(report: NonNullable<MessageCommentAnchor['report']>): string {
-  const key = report.target.type === 'summary' ? 'summary' : `feedback:${report.target.id}`
-  return `[data-pact-report-run-id="${report.runId}"][data-pact-report-key="${CSS.escape(key)}"]`
+  return `[data-pact-report-run-id="${report.runId}"][data-pact-report-key="summary"]`
 }
 
 let ownedHighlight: Range | undefined
+let highlightOwner: object | undefined
 let pulseOwner: HTMLElement | undefined
+let pulseKind: 'comment' | 'message' | undefined
 let pulseTimer: number | undefined
 
 export function isProjectionHighlightOwned(): boolean {
@@ -49,8 +46,13 @@ export function selectedTextRange(
   if (selection.rangeCount !== 1 || selection.isCollapsed) return undefined
   const range = selection.getRangeAt(0)
   if (!container.contains(range.commonAncestorContainer)) return undefined
-  const start = offsetForBoundary(container, range.startContainer, range.startOffset, 'start')
-  const end = offsetForBoundary(container, range.endContainer, range.endOffset, 'end')
+  const start = projectionBoundaryOffset(
+    container,
+    range.startContainer,
+    range.startOffset,
+    'start',
+  )
+  const end = projectionBoundaryOffset(container, range.endContainer, range.endOffset, 'end')
   if (start === undefined || end === undefined || end <= start || end - start > maxLength)
     return undefined
   const quote = projectionText(container, start, end)
@@ -99,15 +101,110 @@ export function focusProjectionRange(
   return false
 }
 
-export function clearProjectionHighlight(): void {
-  if (isProjectionHighlightOwned()) window.getSelection()?.removeAllRanges()
-  ownedHighlight = undefined
-  clearCommentPulse()
+export interface TranscriptSelectionRestoreSnapshot {
+  readonly messageId: string
+  readonly startOffset: number
+  readonly endOffset: number
+  readonly highlight: boolean
+  readonly plan?: MessageCommentAnchor['plan'] | undefined
+  readonly report?: MessageCommentAnchor['report'] | undefined
 }
 
-function pulseCommentTarget(container: HTMLElement): void {
+export function captureTranscriptSelectionRestore(
+  messages: readonly { readonly id: string; readonly state: string }[] | undefined,
+  maxBytes: number,
+  options?: {
+    readonly container?: HTMLElement | null | undefined
+    readonly useAnchorNode?: boolean | undefined
+  },
+): TranscriptSelectionRestoreSnapshot | undefined {
+  const selection = window.getSelection()
+  if (!selection || (options?.useAnchorNode ? selection.isCollapsed : selection.rangeCount !== 1)) {
+    return undefined
+  }
+  const node = options?.useAnchorNode
+    ? selection.anchorNode
+    : selection.getRangeAt(0).commonAncestorContainer
+  const host = (node instanceof HTMLElement ? node : node?.parentElement)?.closest<HTMLElement>(
+    '[data-pact-message-content]',
+  )
+  if (!host) return undefined
+  if (options?.container && !options.container.contains(host)) return undefined
+  const messageId = host.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
+  if (!messageId || messages?.find((message) => message.id === messageId)?.state === 'streaming') {
+    return undefined
+  }
+  const selected = selectedTextRange(host, selection, maxBytes)
+  if (!selected) return undefined
+  const plan = planSelectionSource(host)
+  const report = reportSelectionSource(host)
+  return {
+    messageId,
+    startOffset: selected.startOffset,
+    endOffset: selected.endOffset,
+    highlight: isProjectionHighlightOwned(),
+    ...(plan ? { plan } : {}),
+    ...(report ? { report } : {}),
+  }
+}
+
+export function clearProjectionHighlight(owner?: object): void {
+  if (owner && owner !== highlightOwner) return
+  if (isProjectionHighlightOwned()) window.getSelection()?.removeAllRanges()
+  ownedHighlight = undefined
+  highlightOwner = undefined
+  if (pulseKind !== 'message') clearCommentPulse()
+}
+
+/** Paint only the mounted part of an already tracked logical range; this is not range verification. */
+export function drawMountedProjectionIntersection(
+  container: HTMLElement,
+  start: number,
+  end: number,
+  owner: object,
+  source = false,
+): void {
+  const spans = [
+    ...container.querySelectorAll<HTMLElement>(
+      source
+        ? '[data-pact-projection-start], [data-pact-source-start]'
+        : '[data-pact-projection-start]',
+    ),
+  ].filter((span) => {
+    const from = Number(span.dataset.pactProjectionStart ?? span.dataset.pactSourceStart)
+    const to = Number(span.dataset.pactProjectionEnd ?? span.dataset.pactSourceEnd)
+    return from < end && to > start
+  })
+  const first = spans[0]
+  const last = spans.at(-1)
+  if (!(first?.firstChild instanceof Text) || !(last?.firstChild instanceof Text)) {
+    clearProjectionHighlight(owner)
+    return
+  }
+  const range = document.createRange()
+  const from = first.dataset.pactProjectionStart
+  const to = last.dataset.pactProjectionStart
+  range.setStart(first.firstChild, from === undefined ? 0 : Math.max(0, start - Number(from)))
+  range.setEnd(
+    last.firstChild,
+    to === undefined ? last.firstChild.length : Math.min(last.firstChild.length, end - Number(to)),
+  )
+  setProjectionSelection(range, true)
+  highlightOwner = owner
+}
+
+export function pulseMessageTarget(container: HTMLElement): void {
+  pulseCommentTarget(container, 'message')
+}
+
+export function clearMessagePulse(): void {
+  if (pulseKind === 'message') clearCommentPulse()
+}
+
+function pulseCommentTarget(container: HTMLElement, kind: 'comment' | 'message' = 'comment'): void {
   clearCommentPulse()
   pulseOwner = container
+  pulseKind = kind
   container.setAttribute('data-pact-comment-pulse', 'true')
   pulseTimer = window.setTimeout(() => clearCommentPulse(), 2_300)
 }
@@ -117,9 +214,10 @@ function clearCommentPulse(): void {
   pulseOwner?.removeAttribute('data-pact-comment-pulse')
   pulseTimer = undefined
   pulseOwner = undefined
+  pulseKind = undefined
 }
 
-function offsetForBoundary(
+export function projectionBoundaryOffset(
   container: HTMLElement,
   node: Node,
   offset: number,

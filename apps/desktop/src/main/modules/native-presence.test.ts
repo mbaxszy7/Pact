@@ -41,7 +41,12 @@ vi.mock('electron', () => ({
     removeListener: (event: string) => harness.appEvents.delete(event),
     setJumpList: (..._args: unknown[]) => harness.setJumpList(),
     getJumpListSettings: () => ({ removedItems: [] }),
-    dock: { setMenu: vi.fn<() => void>() },
+    dock: {
+      setMenu: vi.fn<() => void>(),
+      setBadge: vi.fn<(text: string) => void>(),
+      bounce: vi.fn<() => number>(() => 1),
+      cancelBounce: vi.fn<() => void>(),
+    },
   },
   ipcMain: {
     handle: (channel: string, listener: (event: TrustedIpcEvent, input?: unknown) => unknown) =>
@@ -548,5 +553,26 @@ describe('Native presence core behavior', () => {
     expect(developmentNativeInvocation(identity, ['--pact-dev-native=wrong-profile'])).toBe(
       'rejected',
     )
+  })
+
+  it('rebuilds Tray menus on setLocale, localizes placeholder session titles, and preserves user-authored titles', async () => {
+    const placeholderSession: NativeSessionRow = {
+      ...row('New session'),
+      titlePlaceholderKind: 'session',
+    }
+    const userNamedSession = row('New session')
+    const f = fixture({ recent: [placeholderSession, userNamedSession] })
+    f.attach()
+    f.owner.start()
+    await vi.waitFor(() =>
+      expect(harness.templates.at(-1)?.some((item) => item.label === 'Recent sessions')).toBe(true),
+    )
+
+    f.owner.setLocale('zh-Hans')
+    const zhLabels = harness.templates.at(-1)!.map((item) => item.label)
+    expect(zhLabels).toContain('最近会话')
+    expect(zhLabels).toContain('新会话 — Project')
+    expect(zhLabels).toContain('New session — Project')
+    expect(zhLabels).toContain('退出')
   })
 })

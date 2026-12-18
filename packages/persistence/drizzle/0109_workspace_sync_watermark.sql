@@ -1,0 +1,3 @@
+ALTER TABLE `conversation_messages` ADD `workspace_restore_json` text;--> statement-breakpoint
+ALTER TABLE `native_agent_contexts` ADD `workspace_sync_journal_seq` integer DEFAULT -1 NOT NULL;--> statement-breakpoint
+CREATE INDEX `agent_event_journal_workspace_sync_idx` ON `agent_event_journal` (`session_id`,`sequence`) WHERE "agent_event_journal"."event_type" IN ('workspace.checkpoint_restored', 'workspace.round_undone');

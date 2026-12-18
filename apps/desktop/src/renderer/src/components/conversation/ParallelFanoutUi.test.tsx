@@ -1,0 +1,983 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, renderHook, act } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import type {
+  AgentRun,
+  ConversationMessage,
+  DesktopBridge,
+  RoleDelegationApprovalKind,
+  RoleDelegationDecision,
+  RoleDelegationSummary,
+} from '@pact/contracts'
+
+import { LocaleProvider } from '../../i18n/LocaleProvider'
+import { DelegationClarificationDock } from './DelegationClarificationDock'
+import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import { SpecialistDetailPanel } from './SpecialistDetailPanel'
+import { useScopedCleanBriefState } from './useConversationComposerController'
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+function makeRun(overrides: Partial<AgentRun> & { id: string }): AgentRun {
+  const now = new Date().toISOString()
+  return {
+    sessionId: 'sess-1',
+    userMessageId: 'msg-user-1',
+    agentId: 'codex',
+    roleId: 'builtin:advisor',
+    roleSlug: 'advisor',
+    roleDisplayName: 'Advisor',
+    roleCapability: 'read_only',
+    rolePersistence: 'ephemeral_cold',
+    turnWriteAccess: 'read_only',
+    contextMode: 'clean_brief',
+    fanoutBatchId: 'batch-1',
+    status: 'completed',
+    attemptCount: 1,
+    settingsRevision: 1,
+    permissionMode: 'ask',
+    model: 'gpt-5.3-codex',
+    effort: 'high',
+    speed: 'native',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  }
+}
+
+function makeDelegation(
+  overrides: Partial<RoleDelegationSummary> & { id: string },
+): RoleDelegationSummary {
+  const now = new Date().toISOString()
+  return {
+    sessionId: 'sess-1',
+    rootUserMessageId: 'msg-user-1',
+    parentRunId: 'run-lead-1',
+    fanoutBatchId: 'batch-1',
+    turnSequenceOrdinal: 1,
+    targetRoleId: 'role-sec',
+    targetRoleSlug: 'security',
+    targetRoleDisplayName: 'Security',
+    targetRoleRevision: 1,
+    targetAgentId: 'claude',
+    capability: 'read_only',
+    turnWriteAccess: 'read_only',
+    contextMode: 'clean_brief',
+    status: 'awaiting_approval',
+    goal: 'Audit replay window',
+    doneCriteria: 'Return security findings',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  }
+}
+
+describe('Phase 2 Parallel Fan-Out UI', () => {
+  it('keeps remote and compact role changes distinct from explicit and unknown stops', () => {
+    const entries: ParallelFanoutEntry[] = Array.from({ length: 16 }, (_, index) => {
+      const id = String(index)
+      if (index < 6) return { run: makeRun({ id, status: 'running' }) }
+      if (index === 6)
+        return {
+          member: {
+            delegationId: id,
+            ordinal: 7,
+            roleSlug: 'advisor',
+            agentId: 'claude',
+            status: 'cancelled',
+            terminationReason: 'role_definition_changed',
+            canSkip: false,
+          },
+        }
+      return {
+        delegation: makeDelegation({
+          id,
+          status: 'cancelled',
+          declineReason: index === 7 ? 'unknown_reason' : 'role_definition_changed',
+        }),
+      }
+    })
+    const view = render(<ParallelFanoutCard batchId="batch" entries={entries} />)
+    expect(view.container.textContent).toContain('6 running · 10 cancelled')
+    expect(view.getAllByText('Role settings changed')).toHaveLength(9)
+    expect(view.getByText('Task cancelled')).toBeTruthy()
+    expect(view.queryByText('Stopped individually')).toBeNull()
+    view.rerender(
+      <ParallelFanoutCard
+        batchId="batch"
+        entries={[
+          entries[0]!,
+          ...['user_stopped_specialist', 'user_stopped_session', 'user_stopped'].map(
+            (declineReason) => ({
+              delegation: makeDelegation({ id: declineReason, status: 'cancelled', declineReason }),
+            }),
+          ),
+        ]}
+      />,
+    )
+    expect(view.getAllByText('Stopped individually')).toHaveLength(1)
+    expect(view.getByText('Session stopped by the user')).toBeTruthy()
+    expect(view.container.textContent).toContain('1 running · 3 stopped')
+  })
+
+  it('renders ParallelFanoutCard with independent per-row Stop only on active rows, row inspection, and Silent Lead Q&A', () => {
+    const onSelect = vi.fn<(runId: string) => void>()
+    const onStop = vi.fn<(runId: string) => void>()
+    const entries: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-a', roleSlug: 'advisor', status: 'completed' }),
+        delegation: makeDelegation({
+          id: 'del-a',
+          targetRoleSlug: 'advisor',
+          status: 'completed',
+          clarification: {
+            status: 'answered',
+            question: 'Keep dual-write?',
+            answer: 'No, single table only.',
+            resolvedBy: 'lead',
+          },
+        }),
+      },
+      {
+        run: makeRun({
+          id: 'run-p',
+          agentId: 'agy',
+          roleId: 'role-perf',
+          roleSlug: 'perf',
+          roleDisplayName: 'Perf',
+          status: 'running',
+        }),
+      },
+    ]
+
+    const { container } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-1"
+          entries={entries}
+          onSelectSpecialist={onSelect}
+          onStopSpecialist={onStop}
+        />
+      </LocaleProvider>,
+    )
+
+    // Only running row has an independent Stop button
+    expect(container.querySelector('[data-pact-fanout-stop="run-a"]')).toBeNull()
+    const stopPerf = container.querySelector<HTMLButtonElement>('[data-pact-fanout-stop="run-p"]')
+    expect(stopPerf).not.toBeNull()
+    fireEvent.click(stopPerf!)
+    expect(onStop).toHaveBeenCalledWith('run-p')
+
+    // Clicking a specialist row opens right-pane inspection for that run
+    const rowBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pact-fanout-row="run-a"] button',
+    )
+    expect(rowBtn).not.toBeNull()
+    fireEvent.click(rowBtn!)
+    expect(onSelect).toHaveBeenCalledWith('run-a')
+
+    // Expanding Silent Lead Q&A reveals question & Lead's silent reply
+    const qaToggle = container.querySelector<HTMLButtonElement>(
+      '[data-pact-fanout-silent-qa-toggle]',
+    )
+    expect(qaToggle).not.toBeNull()
+    fireEvent.click(qaToggle!)
+    expect(container.textContent).toContain('Keep dual-write?')
+    expect(container.textContent).toContain('No, single table only.')
+  })
+
+  it('submits DelegationClarificationDock recommended choice or custom text via answer_clarification', async () => {
+    const onRespond = vi
+      .fn<
+        (
+          delegationId: string,
+          decision: RoleDelegationDecision,
+          expectedApprovalKind?: RoleDelegationApprovalKind,
+          answer?: string | { optionIndex: number },
+        ) => Promise<boolean>
+      >()
+      .mockResolvedValue(true)
+    const delegation = makeDelegation({
+      id: 'del-sec',
+      clarification: {
+        status: 'pending_user',
+        question: 'Revoke entire token family immediately?',
+        options: [
+          { label: 'Revoke family now', recommended: true },
+          { label: 'Keep 3s grace window' },
+        ],
+      },
+    })
+
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: delegation.sessionId,
+          delegationId: delegation.id,
+          clarification: delegation.clarification,
+        },
+      }),
+    })
+    const { findByText, getByPlaceholderText } = render(
+      <LocaleProvider>
+        <DelegationClarificationDock delegation={delegation} onRespond={onRespond} />
+      </LocaleProvider>,
+    )
+
+    const choice = await findByText('Revoke family now')
+    await act(async () => {
+      fireEvent.click(choice)
+      await Promise.resolve()
+    })
+    expect(onRespond).toHaveBeenCalledWith('del-sec', 'answer_clarification', undefined, {
+      optionIndex: 0,
+    })
+
+    onRespond.mockClear()
+    const input = getByPlaceholderText('Or enter another decision…')
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'Allow 1s read-only grace' } })
+      fireEvent.submit(input.closest('form')!)
+      await Promise.resolve()
+    })
+    expect(onRespond).toHaveBeenCalledWith(
+      'del-sec',
+      'answer_clarification',
+      undefined,
+      'Allow 1s read-only grace',
+    )
+
+    // Only options with explicit `recommended: true` show the Recommended badge (never fabricate on index 0)
+    cleanup()
+    const secondOnlyDelegation = makeDelegation({
+      id: 'del-sec-2',
+      clarification: {
+        status: 'pending_user',
+        question: 'Which cutoff date should be used?',
+        options: [
+          { label: 'Quarter end Sept 30' },
+          { label: 'Monthly snapshot Nov 30', recommended: true },
+          { label: 'Dual appendix' },
+        ],
+      },
+    })
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: secondOnlyDelegation.sessionId,
+          delegationId: secondOnlyDelegation.id,
+          clarification: secondOnlyDelegation.clarification,
+        },
+      }),
+    })
+    const secondView = render(
+      <LocaleProvider>
+        <DelegationClarificationDock delegation={secondOnlyDelegation} onRespond={onRespond} />
+      </LocaleProvider>,
+    )
+    await secondView.findByText('Monthly snapshot Nov 30')
+    expect(secondView.getAllByText('Recommended')).toHaveLength(1)
+    const optionButtons = secondView.container.querySelectorAll(
+      '[data-pact-clarification-dock="del-sec-2"] > div button',
+    )
+    expect(optionButtons[0]?.textContent).not.toContain('Recommended')
+    expect(optionButtons[1]?.textContent).toContain('Recommended')
+
+    cleanup()
+    const noneRecommendedDelegation = makeDelegation({
+      id: 'del-sec-none',
+      clarification: {
+        status: 'pending_user',
+        question: 'Pick a branch target:',
+        options: [{ label: 'main' }, { label: 'dev' }],
+      },
+    })
+    vi.stubGlobal('pact', {
+      getConversation: async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: noneRecommendedDelegation.sessionId,
+          delegationId: noneRecommendedDelegation.id,
+          clarification: noneRecommendedDelegation.clarification,
+        },
+      }),
+    })
+    const noneView = render(
+      <LocaleProvider>
+        <DelegationClarificationDock delegation={noneRecommendedDelegation} onRespond={onRespond} />
+      </LocaleProvider>,
+    )
+    await noneView.findByText('main')
+    expect(noneView.queryByText('Recommended')).toBeNull()
+  })
+
+  it('preserves useScopedCleanBriefState when appending a second read-only @role and resets on unrelated role switch or session change', () => {
+    const { result, rerender } = renderHook(
+      ({ sid, key }: { sid: string; key: string | undefined }) =>
+        useScopedCleanBriefState(sid, key),
+      { initialProps: { sid: 's1', key: 'builtin:advisor' } },
+    )
+
+    act(() => result.current.enableFor('builtin:advisor'))
+    expect(result.current.enabled).toBe(true)
+
+    // Appending a second read-only role preserves clean_brief!
+    rerender({ sid: 's1', key: 'builtin:advisor,role-sec' })
+    expect(result.current.enabled).toBe(true)
+
+    // Switching to an unrelated role resets clean_brief!
+    rerender({ sid: 's1', key: 'role-perf' })
+    expect(result.current.enabled).toBe(false)
+
+    act(() => result.current.toggle())
+    expect(result.current.enabled).toBe(true)
+
+    // Switching session resets cleanly!
+    rerender({ sid: 's2', key: 'role-perf' })
+    expect(result.current.enabled).toBe(false)
+  })
+
+  it('renders 4-way fan-out actionable attention pills, honest outcome badges, Layer 3 dirty strip, and retry_resume recovery bar', async () => {
+    const onFocusPending = vi.fn<(runId: string) => void>()
+    const onRetryResume = vi
+      .fn<(delegationId: string) => Promise<boolean>>()
+      .mockResolvedValue(true)
+    const now = new Date().toISOString()
+    const makeMessage = (runId: string, content: string): ConversationMessage => ({
+      id: `msg-${runId}`,
+      sessionId: 'sess-1',
+      runId,
+      role: 'assistant',
+      agentId: 'codex',
+      content,
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const entries: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-triage', agentId: 'agy', roleSlug: 'triage', status: 'running' }),
+        delegation: makeDelegation({
+          id: 'del-triage',
+          targetRoleSlug: 'triage',
+          status: 'running',
+          goal: 'Download koala trace zip',
+        }),
+      },
+      {
+        run: makeRun({ id: 'run-advisor', roleSlug: 'advisor', status: 'completed' }),
+        delegation: makeDelegation({
+          id: 'del-advisor',
+          targetRoleSlug: 'advisor',
+          status: 'awaiting_approval',
+          goal: 'Check cookie-only startup order',
+          clarification: {
+            status: 'pending_user',
+            question: 'Include popup handoff?',
+          },
+        }),
+      },
+      {
+        run: makeRun({ id: 'run-perf', roleSlug: 'perf', status: 'completed' }),
+        message: makeMessage(
+          'run-perf',
+          'No polling regression found.\n<pact_outcome status="verified"/>',
+        ),
+        delegation: makeDelegation({
+          id: 'del-perf',
+          targetRoleSlug: 'perf',
+          status: 'completed',
+          outcomeKind: 'done',
+          goal: 'Check wait timeouts',
+        }),
+      },
+      {
+        run: makeRun({
+          id: 'run-sec',
+          agentId: 'claude',
+          roleSlug: 'security',
+          status: 'completed',
+        }),
+        message: makeMessage(
+          'run-sec',
+          'Missing staging credentials.\n<pact_outcome status="blocked" reason="no creds"/>',
+        ),
+        delegation: makeDelegation({
+          id: 'del-sec',
+          targetRoleSlug: 'security',
+          status: 'completed',
+          outcomeKind: 'blocked',
+          repoModifiedPaths: ['docs/trace-cache.log'],
+          repoModifiedCount: 2,
+          resumeFailedAt: now,
+          resumeFailureReason: 'Lead handoff timed out.',
+          goal: 'Check staging callbacks',
+        }),
+      },
+    ]
+
+    const { container, getByText } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-m5"
+          entries={entries}
+          pendingApprovalRunIds={new Set(['run-triage'])}
+          liveStepByRunId={new Map([['run-triage', 'python jk.py download-trace']])}
+          onFocusPendingForRun={onFocusPending}
+          onRetryResume={onRetryResume}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).not.toContain('<pact_outcome')
+    expect(container.textContent).toContain('python jk.py download-trace')
+    expect(container.textContent).toContain('Done')
+    expect(container.textContent).not.toContain('Verified')
+    expect(container.textContent).toContain('Blocked')
+    expect(container.querySelector('[data-pact-fanout-row="run-perf"]')?.textContent).toContain(
+      'Done',
+    )
+    expect(container.querySelector('[data-pact-fanout-row="run-sec"]')?.textContent).toContain(
+      'Blocked',
+    )
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      'docs/trace-cache.log',
+    )
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      '+1 more',
+    )
+
+    fireEvent.click(getByText('Needs approval'))
+    expect(onFocusPending).toHaveBeenCalledWith('run-triage')
+    fireEvent.click(getByText('Needs decision'))
+    expect(onFocusPending).toHaveBeenCalledWith('run-advisor')
+
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pact-retry-resume="del-sec"]',
+    )
+    expect(retryBtn).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(retryBtn!)
+      await Promise.resolve()
+    })
+    expect(onRetryResume).toHaveBeenCalledWith('del-sec')
+  })
+
+  it('loads full delegation brief on demand in SpecialistDetailPanel and strips <pact_outcome/> tags', async () => {
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async () => ({
+      ok: true,
+      value: {
+        scope: 'delegation-brief',
+        sessionId: 'sess-1',
+        delegationId: 'del-brief-1',
+        brief: 'Full multi-line brief:\n1. Inspect trace #57\n2. Check console hub topic',
+      },
+    }))
+    vi.stubGlobal('pact', { getConversation })
+
+    const now = new Date().toISOString()
+    const run = makeRun({ id: 'run-brief-1', roleSlug: 'triage', status: 'completed' })
+    const message: ConversationMessage = {
+      id: 'msg-brief-1',
+      sessionId: 'sess-1',
+      runId: run.id,
+      role: 'assistant',
+      agentId: 'codex',
+      content:
+        'Root cause confirmed in login redirect.\n<pact_outcome status="partial" reason="incomplete"/>',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const delegation = makeDelegation({
+      id: 'del-brief-1',
+      targetRoleSlug: 'triage',
+      status: 'completed',
+      outcomeKind: 'partial',
+      hasBrief: true,
+      repoModifiedPaths: ['tmp/out.log'],
+      repoModifiedCount: 1,
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          delegation={delegation}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).toContain('Root cause confirmed in login redirect.')
+    expect(container.textContent).not.toContain('<pact_outcome')
+    expect(container.textContent).toContain('Partial')
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
+      'tmp/out.log',
+    )
+
+    const toggle = container.querySelector<HTMLButtonElement>('[data-pact-specialist-brief-toggle]')
+    expect(toggle).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(toggle!)
+      await Promise.resolve()
+    })
+    expect(getConversation).toHaveBeenCalledWith({
+      scope: 'delegation-brief',
+      sessionId: 'sess-1',
+      delegationId: 'del-brief-1',
+    })
+    expect(container.querySelector('[data-pact-specialist-brief-body]')?.textContent).toContain(
+      'Inspect trace #57',
+    )
+    // Completed run with no activities shows accurate non-running copy rather than "Waiting for first tool call…"
+    expect(container.textContent).toContain('No tool calls recorded.')
+    expect(container.textContent).not.toContain('Waiting for first tool call')
+
+    // Loading state distinguishes in-flight activity load cleanly
+    cleanup()
+    const loadingView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          delegation={delegation}
+          activities={[]}
+          activitiesLoading
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(loadingView.container.textContent).toContain('Loading execution trace')
+
+    // Neutral 'done' and missing/legacy outcomeKind both render neutral "Done" (never "Verified").
+    cleanup()
+    const legacyView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={{ ...message, content: 'Legacy finished output without outcomeKind.' }}
+          delegation={{ ...delegation, outcomeKind: undefined }}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(legacyView.container.textContent).toContain('Done')
+    expect(legacyView.container.textContent).not.toContain('Verified')
+
+    cleanup()
+    const doneView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={{ ...message, content: 'Finished output with explicit done.' }}
+          delegation={{ ...delegation, outcomeKind: 'done' }}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(doneView.container.textContent).toContain('Done')
+    expect(doneView.container.textContent).not.toContain('Verified')
+  })
+
+  it('renders 12-member FanoutBatchProjection with queued/skipped rows, running+queued submeta, and live Skip callback', async () => {
+    const now = '2026-12-13T12:00:00.000Z'
+    const onSkipQueued = vi.fn<(delegationId: string) => void>()
+    const onStop = vi.fn<(runId: string) => void>()
+    const entries: ParallelFanoutEntry[] = Array.from({ length: 12 }, (_, idx) => {
+      const id = `del-${idx + 1}`
+      if (idx < 2) {
+        return {
+          key: id,
+          run: makeRun({ id: `run-${idx + 1}`, roleSlug: 'advisor', status: 'completed' }),
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'advisor',
+            agentId: 'codex',
+            status: 'completed',
+            goal: `Completed check #${idx + 1}`,
+            specialistRunId: `run-${idx + 1}`,
+            outcomeKind: 'done',
+            canSkip: false,
+          },
+        }
+      }
+      if (idx < 8) {
+        return {
+          key: id,
+          run: makeRun({ id: `run-${idx + 1}`, roleSlug: 'perf', status: 'running' }),
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'perf',
+            agentId: 'codex',
+            status: 'running',
+            goal: `Running check #${idx + 1}`,
+            specialistRunId: `run-${idx + 1}`,
+            canSkip: false,
+          },
+        }
+      }
+      if (idx === 8) {
+        return {
+          key: id,
+          member: {
+            delegationId: id,
+            ordinal: idx + 1,
+            roleSlug: 'security',
+            agentId: 'claude',
+            status: 'declined',
+            goal: 'Already skipped check #9',
+            skipped: true,
+            canSkip: false,
+          },
+        }
+      }
+      return {
+        key: id,
+        member: {
+          delegationId: id,
+          ordinal: idx + 1,
+          roleSlug: 'reviewer',
+          agentId: 'agy',
+          status: 'queued_on_turn',
+          goal: `Queued check #${idx + 1}`,
+          canSkip: true,
+        },
+      }
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-12"
+          entries={entries}
+          onStopSpecialist={onStop}
+          onSkipQueuedDelegation={onSkipQueued}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.textContent).toContain('Parallel checks')
+    expect(container.textContent).toContain('2/12')
+    expect(container.textContent).toContain('· 6 running · 3 queued · 2 done · 1 skipped')
+    expect(container.textContent).toContain('6 running · 3 queued')
+    expect(container.querySelectorAll('[data-pact-fanout-stop]')).toHaveLength(6)
+    expect(container.querySelectorAll('[data-pact-fanout-skip]')).toHaveLength(3)
+    expect(container.textContent).toContain('Skipped before running')
+    expect(container.textContent).toContain('Queued to run when a slot opens')
+
+    const skipBtn = container.querySelector<HTMLButtonElement>('[data-pact-fanout-skip="del-10"]')
+    expect(skipBtn).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(skipBtn!)
+      await Promise.resolve()
+    })
+    expect(onSkipQueued).toHaveBeenCalledWith('del-10')
+    expect(now).toBeTruthy()
+  })
+
+  it('distinguishes all_failed, mixed_attention, all_stopped, and all_done settled card outcomes and default expansion', () => {
+    const allFailed: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-f1', roleSlug: 'aide', status: 'failed' }) },
+      { run: makeRun({ id: 'run-f2', roleSlug: 'aide', status: 'failed' }) },
+    ]
+    const failedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-fail" entries={allFailed} />
+      </LocaleProvider>,
+    )
+    const failedCard = failedView.container.querySelector('[data-pact-fanout-card="batch-fail"]')!
+    expect(failedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_failed')
+    expect(failedCard.textContent).toContain('Parallel checks')
+    expect(failedCard.textContent).toContain('0/2')
+    expect(failedCard.textContent).toContain('@aide')
+    expect(failedCard.textContent).toContain('· 2 failed')
+    expect(failedCard.querySelector('[title="@aide"]')).not.toBeNull()
+    expect(failedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    )
+    cleanup()
+
+    const mixedAttention: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-m1', roleSlug: 'aide', status: 'completed' }) },
+      { run: makeRun({ id: 'run-m2', roleSlug: 'aide', status: 'failed' }) },
+    ]
+    const mixedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-mixed" entries={mixedAttention} />
+      </LocaleProvider>,
+    )
+    const mixedCard = mixedView.container.querySelector('[data-pact-fanout-card="batch-mixed"]')!
+    expect(mixedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_attention')
+    expect(mixedCard.textContent).toContain('1/2')
+    expect(mixedCard.textContent).toContain('@aide')
+    expect(mixedCard.textContent).toContain('· 1 done · 1 failed')
+    expect(mixedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'true',
+    )
+    cleanup()
+
+    const allStopped: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({
+          id: 'run-s1',
+          roleSlug: 'aide',
+          status: 'interrupted',
+          failureKind: 'user_stopped',
+        }),
+      },
+      {
+        member: {
+          delegationId: 'del-skip',
+          ordinal: 2,
+          roleSlug: 'aide',
+          agentId: 'codex',
+          status: 'declined',
+          goal: 'Skipped check',
+          skipped: true,
+          canSkip: false,
+        },
+      },
+    ]
+    const stoppedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-stopped" entries={allStopped} />
+      </LocaleProvider>,
+    )
+    const stoppedCard = stoppedView.container.querySelector(
+      '[data-pact-fanout-card="batch-stopped"]',
+    )!
+    expect(stoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
+    expect(stoppedCard.textContent).toContain('0/2')
+    expect(stoppedCard.textContent).toContain('@aide')
+    expect(stoppedCard.textContent).toContain('· 2 incomplete')
+    expect(stoppedCard.querySelector('[title="1 stopped · 1 skipped"]')).not.toBeNull()
+    expect(stoppedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    )
+    cleanup()
+
+    const allDone: ParallelFanoutEntry[] = [
+      { run: makeRun({ id: 'run-d1', roleSlug: 'aide', status: 'completed' }) },
+    ]
+    const doneView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-done" entries={allDone} />
+      </LocaleProvider>,
+    )
+    const doneCard = doneView.container.querySelector('[data-pact-fanout-card="batch-done"]')!
+    expect(doneCard.getAttribute('data-pact-fanout-outcome')).toBe('all_done')
+    expect(doneCard.textContent).toContain('1/1')
+    expect(doneCard.textContent).toContain('@aide')
+    expect(doneCard.textContent).toContain('· Done')
+    expect(doneCard.querySelector('[title="@aide"]')).not.toBeNull()
+    expect(doneCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    )
+    cleanup()
+
+    // Authoritative delegation/member status takes precedence over a historical completed Run:
+    // - completed clarification Run + cancelled delegation -> Stopped (mixed_stopped when paired with done)
+    // - completed Run + failed delegation -> Failed
+    // - historical Run + approved delegation (post-clarification requeue) -> Queued (still active)
+    const donePlusCancelled: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-ok', roleSlug: 'advisor', status: 'completed' }),
+        member: {
+          delegationId: 'del-ok',
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex',
+          status: 'completed',
+          goal: 'Completed check',
+          specialistRunId: 'run-ok',
+          outcomeKind: 'done',
+          canSkip: false,
+        },
+      },
+      {
+        run: makeRun({ id: 'run-hist-cancelled', roleSlug: 'security', status: 'completed' }),
+        member: {
+          delegationId: 'del-cancelled',
+          ordinal: 2,
+          roleSlug: 'security',
+          agentId: 'claude',
+          status: 'cancelled',
+          goal: 'Cancelled after clarification',
+          canSkip: false,
+        },
+      },
+    ]
+    const mixedStoppedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-mixed-stopped" entries={donePlusCancelled} />
+      </LocaleProvider>,
+    )
+    const mixedStoppedCard = mixedStoppedView.container.querySelector(
+      '[data-pact-fanout-card="batch-mixed-stopped"]',
+    )!
+    expect(mixedStoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
+    expect(mixedStoppedCard.textContent).toContain('1/2')
+    expect(mixedStoppedCard.textContent).toContain('· 1 done · 1 cancelled')
+    cleanup()
+
+    const requeuedWithHistoricalRun: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-hist-approved', roleSlug: 'advisor', status: 'completed' }),
+        member: {
+          delegationId: 'del-approved',
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex',
+          status: 'approved',
+          goal: 'Resuming after clarification answer',
+          canSkip: false,
+        },
+      },
+    ]
+    const requeuedView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-requeued" entries={requeuedWithHistoricalRun} />
+      </LocaleProvider>,
+    )
+    const requeuedCard = requeuedView.container.querySelector(
+      '[data-pact-fanout-card="batch-requeued"]',
+    )!
+    expect(requeuedCard.getAttribute('data-pact-fanout-state')).toBe('running')
+    expect(requeuedCard.textContent).toContain('Queued')
+  })
+
+  it('strips malformed protocol tails in SpecialistDetailPanel (including oversized previews) and ParallelFanoutCard without trimming leading text', () => {
+    const now = '2026-12-18T00:00:00.000Z'
+    const run = makeRun({ id: 'run-proto-clean', roleSlug: 'advisor', status: 'completed' })
+    const message: ConversationMessage = {
+      id: 'msg-proto-clean',
+      sessionId: 'sess-1',
+      runId: run.id,
+      role: 'assistant',
+      agentId: 'codex',
+      content: '',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const previewText =
+      '  Clean specialist findings.\n<pact_needs_lead>{"question":"need info"}</pact_needs_lead>\n```xml\n<pact_outcome status="done"/>\n```'
+    const detailView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          messageMeta={{
+            hasComments: false,
+            oversized: {
+              kind: 'oversized',
+              message,
+              contentBytes: 256,
+              preview: previewText,
+              previewChars: previewText.length,
+              hasComments: false,
+            },
+          }}
+          delegation={makeDelegation({
+            id: 'del-proto-clean',
+            targetRoleSlug: 'advisor',
+            status: 'completed',
+            specialistRunId: run.id,
+          })}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(detailView.container.textContent).toContain('Clean specialist findings.')
+    expect(detailView.container.textContent).not.toContain('pact_needs_lead')
+    expect(detailView.container.textContent).not.toContain('pact_outcome')
+    cleanup()
+
+    const fanoutView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-proto-clean"
+          entries={[
+            {
+              run,
+              message: {
+                ...message,
+                content:
+                  'Brief clean summary.\n<pact_outcome status="completed">completed</pact_outcome>',
+              },
+            },
+          ]}
+        />
+      </LocaleProvider>,
+    )
+    expect(fanoutView.container.textContent).not.toContain('<pact_outcome')
+    expect(fanoutView.container.textContent).not.toContain('</pact_outcome>')
+    cleanup()
+
+    const writerRun = makeRun({
+      id: 'run-writer-brief',
+      roleId: 'role-coder',
+      roleSlug: 'coder',
+      roleDisplayName: 'Coder',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      contextMode: 'brief_on_demand',
+      status: 'completed',
+    })
+    const writerView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={writerRun}
+          message={{ ...message, runId: writerRun.id, content: 'Implemented unified policy.' }}
+          delegation={makeDelegation({
+            id: 'del-writer-brief',
+            targetRoleId: 'role-coder',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Coder',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            contextMode: 'brief_on_demand',
+            status: 'completed',
+            specialistRunId: writerRun.id,
+          })}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(writerView.container.textContent).toContain('Implemented unified policy.')
+    expect(writerView.container.textContent).not.toContain('No prior chat')
+    expect(writerView.container.textContent).not.toContain('brief_on_demand')
+  })
+})

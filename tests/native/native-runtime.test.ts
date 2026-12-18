@@ -1,20 +1,15 @@
-import type { spawn, ChildProcess, SpawnOptionsWithoutStdio } from 'node:child_process'
+import type { spawn, ChildProcess } from 'node:child_process'
 
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { appendFile, lstat, mkdir, realpath, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import type {
-  AgentNativeContextRebuildInput,
-  AgentRunInput,
-} from '../../packages/agent-runtime/src/index.js'
-import type {
-  NativeContextRebuildChunk,
-  NormalizedAgentEvent,
-} from '../../packages/contracts/src/index.js'
+import type { AgentRunInput } from '../../packages/agent-runtime/src/index.js'
+import type { NormalizedAgentEvent } from '../../packages/contracts/src/index.js'
 
+import { planRunInput } from '../../apps/desktop/src/utility/conversation/collaboration-fixture.test-support.js'
 import {
   actualSdk,
   boundedNativeText,
@@ -892,6 +887,60 @@ it.each([{ longCwd: false }, { longCwd: true }])(
   },
 )
 
+it('real Claude receives bare Pact /plan through the production Adapter without native command interception', async () => {
+  const owned = await ownedRoot(),
+    adapters: NativeAdapter[] = []
+  const provider = new LoopbackProvider(['NATIVE_PACT_PLAN_RECEIVED'], {
+    mode: 'claude-live',
+    beforeResponse: async () => undefined,
+  })
+  const controller = new AbortController(),
+    deadlineAt = performance.now() + 45_000
+  const deadline = setTimeout(() => controller.abort(), 45_000)
+  const previousConfig = process.env.CLAUDE_CONFIG_DIR,
+    sdk = actualSdk()
+  const input = planRunInput('claude')
+  input.cwd = owned.cwd
+  input.model = 'sonnet'
+  input.effort = 'low'
+  input.permissionMode = 'ask'
+  const original = '/plan Inspect cancellation ownership. No tools.'
+  input.promptEnvelope.message.content = original
+  const events: NormalizedAgentEvent[] = []
+  try {
+    await provider.start()
+    await owned.processes.prepare(claudeExecutable, 4, deadlineAt)
+    process.env.CLAUDE_CONFIG_DIR = owned.home
+    const env = { ...isolatedEnv(owned.root, owned.home), ANTHROPIC_BASE_URL: provider.url }
+    const adapter = new bundle.ClaudeAgentAdapter(claudeExecutable, {
+      getSessionInfo: sdk.getSessionInfo,
+      query: (request: SdkQueryInput) => {
+        expect(request.options.permissionMode).toBe('plan')
+        return sdk.query({ ...request, options: { ...request.options, env } })
+      },
+      spawn: (command: string, args: string[], options: Parameters<typeof spawn>[2]) =>
+        owned.processes.spawn(command, args, options ?? {}),
+    })
+    adapters.push(adapter)
+    for await (const event of adapter.run(input, controller.signal)) events.push(event)
+    expect(provider.errors).toEqual([])
+    expect(provider.requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'text.completed', text: 'NATIVE_PACT_PLAN_RECEIVED' }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+    )
+    expect(input.promptEnvelope.message.content).toBe(original)
+  } finally {
+    controller.abort()
+    clearTimeout(deadline)
+    if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previousConfig
+    await finishFixture(owned, { adapters, provider })
+  }
+})
+
 it('real Claude Steer sends next-priority input and consumes only its matching native UUID', async () => {
   const owned = await ownedRoot(),
     adapters: NativeAdapter[] = []
@@ -1102,11 +1151,15 @@ it('real Codex Steer incorporates the exact client UUID in its original Turn and
         message: { id: randomUUID(), content: 'NATIVE_INITIAL_INPUT. Do not use tools.' },
         comments: [],
       },
-      recordInputConsumption: (id, identity) => {
-        expect(id).toBe(inputId)
-        expect(identity.nativeSessionId).toBe(nativeSessionId)
-        expect(identity.executorId).toEqual(expect.any(String))
-        consumed.push(id)
+      host: {
+        lifecycle: {
+          recordInputConsumption: (id, identity) => {
+            expect(id).toBe(inputId)
+            expect(identity.nativeSessionId).toBe(nativeSessionId)
+            expect(identity.executorId).toEqual(expect.any(String))
+            consumed.push(id)
+          },
+        },
       },
     }
     const completed = (async () => {
@@ -1179,7 +1232,7 @@ it('real Codex Steer incorporates the exact client UUID in its original Turn and
     const cold = new bundle.CodexAgentAdapter(codexExecutable, factory, { storageRoot: owned.home })
     adapters.push(cold)
     const coldConsumed: string[] = []
-    await cold.probeNativeInputs(
+    const coldCheck = cold.beginNativeInputsCheck(
       {
         agentId: 'codex',
         requestId: runId,
@@ -1195,6 +1248,8 @@ it('real Codex Steer incorporates the exact client UUID in its original Turn and
       },
       controller.signal,
     )
+    await coldCheck.result
+    await coldCheck.physicalCompletion
     expect(coldConsumed).toEqual([inputId])
     expect(cold.hasActiveBackgroundWork()).toBe(false)
     expect(hash(await boundedNativeText(thread.path, owned.home))).toBe(sourceHash)
@@ -1217,207 +1272,6 @@ async function writeTurn(client: NativeRpc, threadId: string, text: string): Pro
   await client.completed(threadId, turn.id)
   return turn.id
 }
-
-async function* emptySource(): AsyncGenerator<NativeContextRebuildChunk> {
-  const chunks: NativeContextRebuildChunk[] = []
-  yield* chunks
-}
-
-it.each([
-  { agent: 'claude', workspace: false },
-  { agent: 'codex', workspace: false },
-  { agent: 'codex', workspace: true },
-] as const)(
-  'real $agent production Adapter initializes an empty Rebuild; explicit workspace=$workspace',
-  async ({ agent, workspace }) => {
-    const owned = await ownedRoot()
-    const provider = new LoopbackProvider()
-    const previousConfig = process.env.CLAUDE_CONFIG_DIR
-    const children = new Set<ChildProcess>()
-    const adapters: NativeAdapter[] = []
-    const clients: NativeRpc[] = []
-    const controller = new AbortController()
-    const deadlineAt = performance.now() + 25_000
-    const deadline = setTimeout(() => controller.abort(), 25_000)
-    try {
-      await provider.start()
-      await provider.configureCodex(owned.home)
-      if (agent === 'claude') await owned.processes.prepare(claudeExecutable, 4, deadlineAt)
-      if (workspace)
-        await appendFile(
-          join(owned.home, 'config.toml'),
-          '\n[sandbox_workspace_write]\nwritable_roots = []\nnetwork_access = false\n',
-        )
-      process.env.CLAUDE_CONFIG_DIR = owned.home
-      const env = { ...isolatedEnv(owned.root, owned.home), ANTHROPIC_BASE_URL: provider.url }
-      const configReader = await NativeRpc.create(codexExecutable, owned.cwd, env, {
-        deadlineAt,
-        processes: owned.processes,
-      })
-      clients.push(configReader)
-      try {
-        await configReader.initialize()
-        const config = result(
-          await configReader.request<{ config: { sandbox_workspace_write: unknown } }>(
-            'config/read',
-            { cwd: owned.cwd, includeLayers: false },
-          ),
-        ).config
-        const explicitWorkspace = expect.objectContaining({
-          writable_roots: [],
-          network_access: false,
-        })
-        expect(config.sandbox_workspace_write).toEqual(workspace ? explicitWorkspace : null)
-      } finally {
-        await configReader.close()
-      }
-      const startOwned = (
-        command: string,
-        args: readonly string[],
-        options: SpawnOptionsWithoutStdio,
-      ) => {
-        if (children.size >= 4) throw new Error('Owned empty Rebuild child capacity exceeded')
-        const handle = owned.processes.spawnOwned(command, args, options)
-        const child = handle.child
-        children.add(child)
-        child.once('close', () => children.delete(child))
-        return handle
-      }
-      const sdk = actualSdk()
-      const makeAdapter = (): NativeAdapter => {
-        const adapter =
-          agent === 'claude'
-            ? new bundle.ClaudeAgentAdapter(claudeExecutable, {
-                getSessionInfo: sdk.getSessionInfo,
-                query: (input: SdkQueryInput) =>
-                  sdk.query({ ...input, options: { ...input.options, env } }),
-                spawn: (
-                  command: string,
-                  args: readonly string[],
-                  options: SpawnOptionsWithoutStdio,
-                ) => startOwned(command, args, options).child,
-              })
-            : new bundle.CodexAgentAdapter(
-                codexExecutable,
-                (cwd) =>
-                  owned.processes.spawnOwnedAsync(
-                    codexExecutable,
-                    ['app-server'],
-                    { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] },
-                    deadlineAt,
-                  ),
-                { storageRoot: owned.home },
-              )
-        adapters.push(adapter)
-        return adapter
-      }
-      const input: AgentNativeContextRebuildInput = {
-        rebuildId: randomUUID(),
-        sessionId: randomUUID(),
-        cwd: owned.cwd,
-        model: null,
-        effort: null,
-        permissionMode: 'ask',
-        sourceHash: hash('[]'),
-        ...(agent === 'claude' ? { nativeSessionId: randomUUID() } : {}),
-      }
-      const adapter = makeAdapter()
-      const initialized = await adapter.rebuildNativeContext(
-        input,
-        emptySource(),
-        controller.signal,
-      )
-      expect(initialized.nativeSessionId).toBeTruthy()
-      expect(adapter.hasActiveBackgroundWork()).toBe(false)
-      await adapter.dispose()
-      const cold = makeAdapter()
-      const probe = async () => {
-        if (agent === 'claude') await owned.processes.prepare(claudeExecutable, 4, deadlineAt)
-        return cold.probeNativeStatus(
-          {
-            target: 'initialized_binding',
-            sessionId: input.sessionId,
-            agentId: agent,
-            requestId: randomUUID(),
-            nativeSessionId: initialized.nativeSessionId,
-            bindingGeneration: 2,
-            cwd: owned.cwd,
-            model: null,
-            effort: null,
-            confirmedInitialization: {
-              rebuildId: input.rebuildId,
-              sourceHash: input.sourceHash!,
-              ...(initialized.initializationWitness
-                ? { witness: initialized.initializationWitness }
-                : {}),
-            },
-            source: emptySource(),
-          },
-          controller.signal,
-        )
-      }
-      await expect(probe()).resolves.toMatchObject({
-        kind: 'binding_ready',
-        source: 'completed_initialization_readback',
-      })
-      const path =
-        agent === 'claude'
-          ? join(
-              owned.home,
-              'projects',
-              await observeSdkProjectKey(sdk, initialized.nativeSessionId, owned.cwd),
-              `${initialized.nativeSessionId}.jsonl`,
-            )
-          : result(
-              await (async () => {
-                const reader = await NativeRpc.create(codexExecutable, owned.cwd, env, {
-                  deadlineAt,
-                  processes: owned.processes,
-                })
-                clients.push(reader)
-                try {
-                  await reader.initialize()
-                  return await reader.request<{ thread: NativeThread }>('thread/read', {
-                    threadId: initialized.nativeSessionId,
-                    includeTurns: false,
-                  })
-                } finally {
-                  await reader.close()
-                }
-              })(),
-            ).thread.path
-      const original = await boundedNativeText(path, owned.home)
-      expect(original).toContain('pactContext')
-      expect(original).toContain(input.rebuildId)
-      expect(original).toContain(input.sourceHash!)
-      // oxlint-disable no-await-in-loop -- Mutate and read one owned manifest at a time; parallel reads would observe another mutation.
-      for (const changed of [
-        original.replaceAll(input.sourceHash!, 'b'.repeat(64)),
-        original.replaceAll(input.rebuildId, randomUUID()),
-        original
-          .split('\n')
-          .filter((line) => !line.includes('pactContext'))
-          .join('\n'),
-      ]) {
-        expect(changed).not.toBe(original)
-        await writeFile(path, changed)
-        await expect(probe()).resolves.toMatchObject({ kind: 'no_evidence' })
-      }
-      // oxlint-enable no-await-in-loop
-      await writeFile(path, original)
-      await expect(probe()).resolves.toMatchObject({ kind: 'binding_ready' })
-      expect(provider.requests.filter((request) => request.method === 'POST')).toHaveLength(0)
-      expect(provider.errors).toEqual([])
-      expect(cold.hasActiveBackgroundWork()).toBe(false)
-    } finally {
-      controller.abort()
-      clearTimeout(deadline)
-      if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
-      else process.env.CLAUDE_CONFIG_DIR = previousConfig
-      await finishFixture(owned, { adapters, clients, provider })
-    }
-  },
-)
 
 it('real default paginated Codex writer → production selected true Fork → cold verification → Fork of Fork', async () => {
   const owned = await ownedRoot()
@@ -1735,6 +1589,10 @@ it('real Codex read-only Desktop client does not own a writer; competing live id
       }),
     ).thread
     await writeTurn(creator, thread.id, 'NATIVE_WRITER_INPUT')
+    // The loopback protocol fixture must not start an external plugin marketplace sync.
+    await expect(lstat(join(owned.home, '.tmp/plugins.sync.lock'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
     await creator.close()
     const desktop = await NativeRpc.create(
       codexExecutable,

@@ -92,7 +92,6 @@ void test('initial CI and release failures request exactly one rerun of failed j
   for (const change of [
     {},
     { event: 'push', head_branch: 'dev' },
-    { event: 'workflow_dispatch' },
     {
       name: 'Pact release',
       path: '.github/workflows/release-native.yml@refs/heads/main',
@@ -133,6 +132,7 @@ void test('fresh attempt and run identity checks suppress retry loops, already-o
     { name: 'Unrelated workflow' },
     { path: '.github/workflows/untrusted.yml' },
     { event: 'workflow_run' },
+    { event: 'workflow_dispatch' },
     { event: 'push', head_branch: 'main' },
     {
       name: 'Pact release',
@@ -193,7 +193,7 @@ void test('main version-merge events queue without replacing an earlier pending 
   assert.equal(release.concurrency.queue, 'max')
 })
 
-void test('both native callers explicitly bind only the reusable model secret contract', () => {
+void test('only explicit manual real-CLI dispatch binds model secrets; PR, push dev, and release stay strictly zero-secret', () => {
   const expected = [
     'PACT_CLAUDE_SETTINGS_JSON',
     'PACT_CODEX_CONFIG_TOML',
@@ -201,24 +201,33 @@ void test('both native callers explicitly bind only the reusable model secret co
     'PACT_CODEX_PROVIDER_ENV_JSON',
   ].toSorted()
   assert.deepEqual(Object.keys(distribution.on.workflow_call.secrets).toSorted(), expected)
-  for (const caller of [ci.jobs.checks, release.jobs.validate]) {
-    assert.deepEqual(Object.keys(caller.secrets).toSorted(), expected)
-    for (const name of expected) assert.equal(caller.secrets[name], '${{ secrets.' + name + ' }}')
-  }
+  for (const name of expected)
+    assert.equal(distribution.on.workflow_call.secrets[name].required, false)
+  assert.equal(ci.jobs.checks.secrets, undefined)
+  assert.equal(release.jobs.validate.secrets, undefined)
+  assert.deepEqual(Object.keys(ci.jobs.checks_real.secrets).toSorted(), expected)
+  for (const name of expected)
+    assert.equal(ci.jobs.checks_real.secrets[name], '${{ secrets.' + name + ' }}')
 })
 
-void test('ordinary validation uses native PR events and exact event source without privileged fallbacks', () => {
+void test('ordinary validation uses native PR events, conservative routing, and isolated dispatch concurrency without privileged fallbacks', () => {
   assert.deepEqual(Object.keys(ci.on).toSorted(), ['pull_request', 'push', 'workflow_dispatch'])
   assert.deepEqual(ci.on.push.branches, ['dev'])
-  assert.deepEqual(ci.on.pull_request.branches, ['main'])
+  assert.deepEqual(ci.on.pull_request.branches, ['dev', 'main'])
   assert.equal(ci.jobs.checks.with.source_sha, '${{ github.sha }}')
   assert.equal(ci.jobs.checks.with.channel, "${{ inputs.channel || 'dev' }}")
-  assert.match(
-    ci.jobs.checks.with.real_allowed,
-    /pull_request\.head\.repo\.full_name == github\.repository/u,
-  )
-  assert.match(ci.jobs.checks.with.real_allowed, /repository_id == '1416403312'/u)
+  assert.equal(ci.jobs.checks.with.acceptance_profile, 'deterministic_packages')
+  assert.equal(ci.jobs.checks.with.real_allowed, false)
+  assert.equal(release.jobs.validate.with.acceptance_profile, 'deterministic_packages')
+  assert.equal(release.jobs.validate.with.real_allowed, false)
+  assert.equal(ci.jobs.checks_real.with.acceptance_profile, 'full_with_real')
+  assert.match(ci.jobs.checks_real.if, /workflow_dispatch.*real_core.*real_full/u)
+  assert.match(ci.jobs.checks_real.with.real_allowed, /repository_id == '1416403312'/u)
+  assert.match(ci.concurrency.group, /workflow_dispatch.*pact-ci-dispatch-/su)
+  assert.match(ci.concurrency['cancel-in-progress'], /workflow_dispatch/u)
+  assert.match(commands(ci.jobs.changes), /ci-change-routing\.mjs/u)
   for (const value of allWorkflows) {
+    assert.equal(value.on.schedule, undefined)
     assert.deepEqual(value.permissions, { contents: 'read' })
     const serialized = JSON.stringify(value)
     assert.doesNotMatch(
@@ -251,6 +260,7 @@ void test('ordinary validation uses native PR events and exact event source with
 void test('each native responsibility is a separate job with exact package-to-smoke artifact linkage', () => {
   const expectedJobs = [
     'quality',
+    'golden_mac',
     'native_mac',
     'native_win',
     'native_win_arm64',
@@ -266,6 +276,12 @@ void test('each native responsibility is a separate job with exact package-to-sm
     'complete',
   ]
   assert.deepEqual(Object.keys(distribution.jobs).toSorted(), expectedJobs.toSorted())
+  const goldenMac = distribution.jobs.golden_mac
+  assert.equal(goldenMac['runs-on'], 'macos-15')
+  assert.equal(goldenMac.needs, 'quality')
+  assert.match(commands(goldenMac), /node scripts\/ci\.mjs golden/u)
+  assert.match(commands(goldenMac), /ci-ui-diagnostics\.mjs --reports/u)
+  assert.doesNotMatch(JSON.stringify(goldenMac), /secrets\.PACT_(CLAUDE|CODEX)_/u)
   for (const [suffix, runner] of [
     ['mac', 'macos-15'],
     ['win', 'windows-2025'],
@@ -302,19 +318,19 @@ void test('each native responsibility is a separate job with exact package-to-sm
       '${{ needs.package_' + suffix + '.outputs.id }}',
     )
     assert.equal(smoke.env.PACKAGE_DIGEST, '${{ needs.package_' + suffix + '.outputs.digest }}')
-    assert.match(commands(real), /node scripts\/ci\.mjs real core/u)
+    assert.match(commands(real), /node scripts\/ci\.mjs real "\$REAL_SCOPE"/u)
     assert.doesNotMatch(
       commands(real),
-      /build-distribution|ci-artifacts\.mjs smoke|ci\.mjs (native|ui|deterministic)/u,
+      /build-distribution|ci-artifacts\.mjs smoke|ci\.mjs (native|golden|extended)/u,
     )
     assert.equal(real.environment, 'pact-provider-ci')
-    assert.equal(real.if, 'inputs.real_allowed')
+    assert.equal(real.if, "inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed")
     assert.deepEqual(real.needs, ['quality', `native_${suffix}`])
     const execute = real.steps.find((step) => step.id === 'execute')
     const gate = real.steps.find((step) => step.run?.includes('real-e2e-policy.mjs'))
     assert.equal(execute['continue-on-error'], true)
     assert.equal(gate.if, 'always()')
-    assert.match(gate.run, /real-e2e-policy\.mjs core core/u)
+    assert.match(gate.run, /real-e2e-policy\.mjs "\$REAL_SCOPE" "\$REAL_SCOPE"/u)
     assert.equal(
       gate.env.PACT_REAL_EXECUTION_COMPLETED,
       '${{ steps.execute.outputs.real_execution_completed }}',
@@ -335,52 +351,128 @@ void test('each native responsibility is a separate job with exact package-to-sm
   }
 })
 
-void test('complete gate actually rejects failures, cancellation, missing jobs and skipped model execution', () => {
+void test('complete gate enforces exact profile acceptance and ci_complete enforces exact event-scoped acceptance', () => {
   const complete = distribution.jobs.complete
   assert.equal(complete.if, 'always()')
-  assert.equal(complete.needs.length, 13)
+  assert.equal(complete.needs.length, 14)
   assert.deepEqual(
     complete.needs.toSorted(),
     Object.keys(distribution.jobs)
       .filter((name) => name !== 'complete')
       .toSorted(),
   )
-  const baseline = Object.fromEntries(complete.needs.map((name) => [name, { result: 'success' }]))
+  const realJobs = new Set(['real_mac', 'real_win', 'real_win_arm64'])
+  const allSuccess = Object.fromEntries(complete.needs.map((name) => [name, { result: 'success' }]))
+  const deterministicOnly = Object.fromEntries(
+    complete.needs.map((name) => [name, { result: realJobs.has(name) ? 'skipped' : 'success' }]),
+  )
   const script = complete.steps[0].run
-  const execute = (needs) =>
+  const execute = (needs, profile) =>
     spawnSync('bash', ['-c', script], {
-      env: { PATH: process.env.PATH, RESULTS: JSON.stringify(needs) },
+      env: { PATH: process.env.PATH, RESULTS: JSON.stringify(needs), PROFILE: profile },
       encoding: 'utf8',
       timeout: 5000,
     }).status
-  assert.equal(execute(baseline), 0)
+  assert.equal(execute(deterministicOnly, 'deterministic_packages'), 0)
+  assert.notEqual(execute(allSuccess, 'deterministic_packages'), 0)
+  assert.equal(execute(allSuccess, 'full_with_real'), 0)
+  assert.notEqual(execute(deterministicOnly, 'full_with_real'), 0)
   for (const name of complete.needs) {
+    if (!realJobs.has(name)) {
+      for (const result of ['failure', 'cancelled', 'skipped'])
+        assert.notEqual(
+          execute({ ...deterministicOnly, [name]: { result } }, 'deterministic_packages'),
+          0,
+        )
+    }
     for (const result of ['failure', 'cancelled', 'skipped'])
-      assert.notEqual(execute({ ...baseline, [name]: { result } }), 0)
-    const missing = { ...baseline }
+      assert.notEqual(execute({ ...allSuccess, [name]: { result } }, 'full_with_real'), 0)
+    const missing = { ...allSuccess }
     delete missing[name]
-    assert.notEqual(execute(missing), 0)
+    assert.notEqual(execute(missing, 'full_with_real'), 0)
   }
   assert.equal(ci.jobs.ci_complete.if, 'always()')
-  assert.match(commands(ci.jobs.ci_complete), /test "\$RESULT" = success/u)
+  const ciCompleteScript = ci.jobs.ci_complete.steps[0].run
+  const runCiComplete = (needs, env) =>
+    spawnSync('bash', ['-c', ciCompleteScript], {
+      env: { PATH: process.env.PATH, RESULTS: JSON.stringify(needs), ...env },
+      encoding: 'utf8',
+      timeout: 5000,
+    }).status
+  const skippedAll = Object.fromEntries(
+    ci.jobs.ci_complete.needs.map((name) => [name, { result: 'skipped' }]),
+  )
+  assert.equal(
+    runCiComplete(
+      { ...skippedAll, changes: { result: 'success' }, pr_quality: { result: 'success' } },
+      { EVENT_NAME: 'pull_request', DOCS_ONLY: 'true', RUN_WIN_NATIVE: 'false' },
+    ),
+    0,
+  )
+  assert.equal(
+    runCiComplete(
+      {
+        ...skippedAll,
+        changes: { result: 'success' },
+        pr_quality: { result: 'success' },
+        pr_golden: { result: 'success' },
+      },
+      { EVENT_NAME: 'pull_request', DOCS_ONLY: 'false', RUN_WIN_NATIVE: 'false' },
+    ),
+    0,
+  )
+  assert.notEqual(
+    runCiComplete(
+      {
+        ...skippedAll,
+        changes: { result: 'success' },
+        pr_quality: { result: 'success' },
+        pr_golden: { result: 'success' },
+      },
+      { EVENT_NAME: 'pull_request', DOCS_ONLY: 'false', RUN_WIN_NATIVE: 'true' },
+    ),
+    0,
+  )
+  assert.equal(
+    runCiComplete({ ...skippedAll, checks: { result: 'success' } }, { EVENT_NAME: 'push' }),
+    0,
+  )
+  assert.equal(
+    runCiComplete(
+      { ...skippedAll, full_uncredentialed_mac: { result: 'success' } },
+      { EVENT_NAME: 'workflow_dispatch', DISPATCH_MODE: 'full_uncredentialed' },
+    ),
+    0,
+  )
+  assert.equal(
+    runCiComplete(
+      { ...skippedAll, checks_real: { result: 'success' } },
+      { EVENT_NAME: 'workflow_dispatch', DISPATCH_MODE: 'real_core' },
+    ),
+    0,
+  )
 })
 
-void test('all automated quality obligations remain mandatory and no business lane expands beyond core', () => {
+void test('all automated quality obligations remain mandatory and workflow_dispatch modes are explicit', () => {
   const quality = commands(distribution.jobs.quality)
   for (const required of [
     'check-secrets.mjs --history',
-    'check-e2e-coverage.mjs --source-only --json',
     'ci.mjs quality',
     'ci.mjs infra',
     'ci.mjs build',
-    'check-e2e-coverage.mjs --json',
   ])
     assert.ok(quality.includes(required), required)
   assert.doesNotMatch(
     JSON.stringify(allWorkflows),
-    /ci\.mjs (ui|deterministic|real full)|extended_e2e|full_regression/u,
+    /check-e2e-coverage|baseline\.json|ci\.mjs (ui|deterministic)/u,
   )
   assert.deepEqual(ci.on.workflow_dispatch.inputs.channel.options, ['dev', 'stable'])
+  assert.deepEqual(ci.on.workflow_dispatch.inputs.mode.options, [
+    'golden_and_packages',
+    'full_uncredentialed',
+    'real_core',
+    'real_full',
+  ])
 })
 
 void test('model secrets and version App credentials are confined to their sole owners', () => {
@@ -390,7 +482,7 @@ void test('model secrets and version App credentials are confined to their sole 
       if (/secrets\.PACT_(CLAUDE|CODEX)_/u.test(text)) {
         if (job.uses) {
           assert.equal(job.uses, './.github/workflows/distributions.yml')
-          assert.ok(job === ci.jobs.checks || job === release.jobs.validate)
+          assert.equal(job, ci.jobs.checks_real)
         } else {
           assert.equal(workflow, distribution)
           assert.ok(['real_mac', 'real_win', 'real_win_arm64'].includes(name))
@@ -431,6 +523,9 @@ void test('delivery and publication consume exact accepted IDs in separate non-e
   const delivery = ci.jobs.deliver_dev
   const publish = release.jobs.publish
   assert.deepEqual(delivery.needs, ['checks', 'ci_complete'])
+  assert.match(delivery.if, /!cancelled\(\)/u)
+  assert.match(delivery.if, /needs\.checks\.result == 'success'/u)
+  assert.match(delivery.if, /needs\.ci_complete\.result == 'success'/u)
   assert.match(delivery.if, /event_name == 'push'.*refs\/heads\/dev/u)
   assert.equal(downloads(delivery).length, 6)
   assert.equal(upload(delivery).length, 1)
@@ -520,4 +615,214 @@ void test('delivery and publication consume exact accepted IDs in separate non-e
   }
   assert.match(release.jobs.version_pr.if, /needs\.publish\.result == 'success'/u)
   assert.doesNotMatch(JSON.stringify(release), /release_created/u)
+})
+
+void test('the required macOS native job runs the separate pinned execution profile after legacy and preserves independent strict evidence', () => {
+  const steps = distribution.jobs.native_mac.steps
+  const legacy = steps.findIndex((step) => step.run === 'node scripts/ci.mjs native')
+  const prepare = steps.findIndex(
+    (step) => step.run === 'node scripts/ci-native.mjs execution-codex',
+  )
+  const decision = steps.findIndex(
+    (step) => step.run === 'node scripts/ci.mjs native execution-codex',
+  )
+  assert(legacy >= 0 && prepare > legacy && decision > prepare)
+  assert.equal(
+    steps[decision].env.PACT_CI_NATIVE_IDENTITY_FILE,
+    steps[legacy].env.PACT_CI_NATIVE_IDENTITY_FILE,
+  )
+  assert.notEqual(
+    steps[decision].env.PACT_CI_NATIVE_REPORT_DIR,
+    steps[legacy].env.PACT_CI_NATIVE_REPORT_DIR,
+  )
+  assert.notEqual(
+    steps[decision].env.PACT_CI_NATIVE_ARTIFACT,
+    steps[legacy].env.PACT_CI_NATIVE_ARTIFACT,
+  )
+  const preserved = steps.find(
+    (step) => step.with?.name === steps[decision].env.PACT_CI_NATIVE_ARTIFACT,
+  )
+  assert.equal(preserved?.if, 'always()')
+  assert.match(preserved.with.path, /native-summary\.json/u)
+  for (const suffix of ['win', 'win_arm64'])
+    assert.doesNotMatch(
+      commands(distribution.jobs[`native_${suffix}`]),
+      /node scripts\/ci(?:-native)?\.mjs (?:native )?execution-codex/u,
+    )
+  assert(distribution.jobs.complete.needs.includes('native_mac'))
+})
+
+void test('Windows source jobs share installed native MSVC admission without downloading tools or exporting the whole environment', () => {
+  let procedure
+  for (const [suffix, arch] of [
+    ['win', 'x64'],
+    ['win_arm64', 'arm64'],
+  ]) {
+    for (const responsibility of ['native', 'package', 'real']) {
+      const steps = distribution.jobs[`${responsibility}_${suffix}`].steps
+      const prepare = steps.findIndex((step) => step.env?.PACT_MSVC_ARCH === arch)
+      const setupAt = steps.findIndex((step) => step.uses === './.github/actions/setup')
+      assert(prepare >= 0 && prepare < setupAt)
+      const step = steps[prepare]
+      assert.equal(step.shell, 'pwsh')
+      assert.equal(step['timeout-minutes'], 2)
+      assert.equal(step['continue-on-error'], undefined)
+      procedure ??= step.run
+      assert.equal(step.run, procedure)
+      assert.match(step.run, /process\.arch!==process\.env\.PACT_MSVC_ARCH/u)
+      assert.match(step.run, /Microsoft\.VisualStudio\.Component\.VC\.Tools\.ARM64/u)
+      assert.match(step.run, /Microsoft\.VisualStudio\.Component\.VC\.Tools\.x86\.x64/u)
+      assert.match(step.run, /-requires \$component -property installationPath/u)
+      assert.match(step.run, /-arch=\{1\} -host_arch=\{1\}/u)
+      assert.match(step.run, /VSCMD_ARG_TGT_ARCH'\] -ne \$arch/u)
+      assert(step.run.includes('\\Host$arch\\$arch\\cl.exe'))
+      assert.match(step.run, /\$lines\.Count -gt 128/u)
+      assert.match(step.run, /-gt 65536/u)
+      assert.match(step.run, /GITHUB_PATH.*\$compilerDirectory/u)
+      assert.doesNotMatch(
+        step.run,
+        /Invoke-WebRequest|DownloadFile|winget|choco|msiexec|setx\s|reg add/iu,
+      )
+      assert.doesNotMatch(step.run, /&& set(?:\s*'|\s*$)/mu)
+      const exported =
+        /foreach \(\$key in @\(([^)]+)\)\) \{\s*Add-Content -LiteralPath \$env:GITHUB_ENV/u.exec(
+          step.run,
+        )
+      assert(exported)
+      assert.deepEqual(
+        [...exported[1].matchAll(/'([^']+)'/gu)].map((match) => match[1]),
+        ['INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH'],
+      )
+      assert.doesNotMatch(JSON.stringify(step), /secrets\.|pact-provider-ci/u)
+    }
+    assert.equal(
+      distribution.jobs[`smoke_${suffix}`].steps.some((step) => step.env?.PACT_MSVC_ARCH),
+      false,
+    )
+  }
+  for (const name of ['native_mac', 'package_mac', 'real_mac', 'smoke_mac'])
+    assert.equal(
+      distribution.jobs[name].steps.some((step) => step.env?.PACT_MSVC_ARCH),
+      false,
+    )
+})
+
+function assertProfileEvidence(steps, execution, profile) {
+  const command = steps[execution]
+  assert.equal(command['continue-on-error'], undefined)
+  assert.equal(command.if, undefined)
+  const fallback = steps.find(
+    (step) =>
+      step.run === 'node scripts/ci-native-report.mjs' &&
+      step.env?.PACT_CI_NATIVE_PROFILE === profile,
+  )
+  assert.equal(fallback?.if, 'always()')
+  for (const key of [
+    'PACT_CI_NATIVE_REPORT_DIR',
+    'PACT_CI_NATIVE_IDENTITY_FILE',
+    'PACT_CI_NATIVE_ARTIFACT',
+  ])
+    assert.equal(fallback.env[key], command.env[key])
+  const artifact = steps.find((step) => step.with?.name === command.env.PACT_CI_NATIVE_ARTIFACT)
+  assert.equal(artifact?.if, 'always()')
+  assert.equal(artifact.with['retention-days'], 14)
+  assert.deepEqual(artifact.with.path.trim().split('\n'), [
+    `${command.env.PACT_CI_NATIVE_REPORT_DIR}/native-summary.json`,
+    `${command.env.PACT_CI_NATIVE_REPORT_DIR}/native-summary.md`,
+  ])
+  assert.doesNotMatch(JSON.stringify(command), /secrets\.|--grep|--testNamePattern|--reporter/u)
+}
+
+void test('macOS requires the pinned execution profile while Windows preserves blocked owner evidence and denies execution', () => {
+  for (const suffix of ['mac', 'win', 'win_arm64']) {
+    const job = distribution.jobs[`native_${suffix}`]
+    const steps = job.steps
+    const legacy = steps.findIndex((step) => step.run === 'node scripts/ci.mjs native')
+    const prepare = steps.findIndex(
+      (step) => step.run === 'node scripts/ci-native.mjs execution-codex',
+    )
+    const execute = steps.findIndex(
+      (step) => step.run === 'node scripts/ci.mjs native execution-codex',
+    )
+    assert(legacy >= 0)
+    if (suffix !== 'mac') {
+      assert.equal(prepare, -1)
+      assert.equal(execute, -1)
+      const guard = steps.find(
+        (step) => step.name === 'Keep macOS process-group proofs on their native runner',
+      )
+      assert.match(guard.run, /nativeProfileSupports/u)
+      assert.match(guard.run, /execution-codex/u)
+      assert.match(guard.run, /throw new Error/u)
+      const blocked = steps.find(
+        (step) =>
+          step.run === 'node scripts/ci-native-report.mjs' &&
+          step.env?.PACT_CI_NATIVE_PROFILE === 'windows-owner',
+      )
+      assert.equal(blocked.if, 'always()')
+      assert.equal(
+        blocked.env.PACT_CI_NATIVE_IDENTITY_FILE,
+        steps[legacy].env.PACT_CI_NATIVE_IDENTITY_FILE,
+      )
+      assert.notEqual(
+        blocked.env.PACT_CI_NATIVE_REPORT_DIR,
+        steps[legacy].env.PACT_CI_NATIVE_REPORT_DIR,
+      )
+      const uploaded = steps.find((step) => step.with?.name === blocked.env.PACT_CI_NATIVE_ARTIFACT)
+      assert.equal(uploaded.if, 'always()')
+      assert.match(uploaded.with.path, /native-summary\.json/u)
+      assert.equal(job.environment, undefined)
+      assert.doesNotMatch(JSON.stringify(job), /secrets\.PACT_(CLAUDE|CODEX)_/u)
+      assert(distribution.jobs.complete.needs.includes(`native_${suffix}`))
+      continue
+    }
+    assert(prepare > legacy && execute > prepare)
+    assert.equal(
+      steps[execute].env.PACT_CI_NATIVE_IDENTITY_FILE,
+      steps[legacy].env.PACT_CI_NATIVE_IDENTITY_FILE,
+    )
+    assert.notEqual(
+      steps[execute].env.PACT_CI_NATIVE_REPORT_DIR,
+      steps[legacy].env.PACT_CI_NATIVE_REPORT_DIR,
+    )
+    assert.notEqual(
+      steps[execute].env.PACT_CI_NATIVE_ARTIFACT,
+      steps[legacy].env.PACT_CI_NATIVE_ARTIFACT,
+    )
+    assertProfileEvidence(steps, execute, 'execution-codex')
+    assert.equal(job.environment, undefined)
+    assert.doesNotMatch(JSON.stringify(job), /secrets\.PACT_(CLAUDE|CODEX)_/u)
+    assert(distribution.jobs.complete.needs.includes(`native_${suffix}`))
+  }
+})
+
+void test('Windows owner acceptance builds before legacy protocols and real source runners prepare their own helper without compiling installed smoke', () => {
+  for (const suffix of ['win', 'win_arm64']) {
+    const steps = distribution.jobs[`native_${suffix}`].steps
+    const build = steps.findIndex((step) => step.run === 'node scripts/ci.mjs build')
+    const owner = steps.findIndex((step) => step.run === 'node scripts/ci.mjs native windows-owner')
+    const legacy = steps.findIndex((step) => step.run === 'node scripts/ci.mjs native')
+    assert(build >= 0 && owner > build && owner < legacy)
+    assertProfileEvidence(steps, owner, 'windows-owner')
+    assert.notEqual(
+      steps[owner].env.PACT_CI_NATIVE_REPORT_DIR,
+      steps[legacy].env.PACT_CI_NATIVE_REPORT_DIR,
+    )
+    const real = distribution.jobs[`real_${suffix}`]
+    const helper = real.steps.findIndex(
+      (step) => step.run === 'node scripts/build-owned-process-group-win32.mjs',
+    )
+    const execute = real.steps.findIndex((step) => step.id === 'execute')
+    assert(helper >= 0 && helper < execute)
+    assert.equal(real.if, "inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed")
+    assert.equal(real.steps[helper].env, undefined)
+    assert.doesNotMatch(
+      commands(distribution.jobs[`smoke_${suffix}`]),
+      /build-owned-process-group|windows-owner|cl\.exe/u,
+    )
+  }
+  assert.doesNotMatch(
+    commands(distribution.jobs.native_mac),
+    /native windows-owner|build-owned-process-group/u,
+  )
 })

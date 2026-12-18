@@ -12,6 +12,8 @@
 
 ## Delivery and design
 
+Any UI change requires the user's explicit authorization before implementation.
+
 Implement one approved, reviewable module at a time; split oversized work and obtain acceptance before
 starting the next product module. Keep unrelated refactors and future scope out of the diff. Delivery
 includes scope, interfaces/invariants, files, verification, platform impact, limitations, and a
@@ -31,11 +33,20 @@ For visible UI/native windows, build and inspect the actual effect on the target
 Until user visual acceptance, do not add/modify tests or run suites unless explicitly instructed to
 resume tests. Then complete required verification. Typechecks and smoke runs are not visual proof.
 
+All user-visible Renderer and native UI features must ship localized for every bundled locale
+(`en` and `zh-Hans`): route Renderer copy through `@pact/i18n` (`useI18n()`) and bounded Main native
+copy through `@pact/i18n/native`, add matching keys across every bundled locale catalog, pass
+`pnpm i18n:check`, never rely on ambient `Intl` / `toLocale*` calls in Renderer, never parse
+translated strings for styling or control flow, and inspect visible UI changes in every bundled
+locale. Keep Utility and `@pact/persistence` strictly zero-translation.
+
 ## Architecture and safety
 
 - Renderer is browser-only: no Electron, Node, persistence, Agent Runtime, or native imports.
 - Preload exposes named typed DesktopBridge operations, never raw IPC or generic channels.
 - Main owns control-plane/native UI work. Utility owns Agent, Git, storage, and long-running work.
+- Localization boundaries: Renderer imports `@pact/i18n`, Main imports only `@pact/i18n/native`, and
+  Utility and `@pact/persistence` never import `@pact/i18n`. Keep dynamic CLI/Git diagnostics verbatim.
 - Define and validate cross-process inputs, outputs, and events in `@pact/contracts`.
 - SQLite/Event Journal is authoritative; Renderer caches are disposable projections.
 - Use spawn argument arrays with `shell: false`, never interpolated user input in shell text.
@@ -62,8 +73,8 @@ raise a budget just to pass.
 
 Follow CONTRIBUTING/testing checks. Report actual commands, warnings, failures, skips, blockers, and
 unverified platforms. Required failures block a passing delivery claim. Public CI never authorizes
-paid providers on external PRs. Preserve the immutable E2E baseline, integrity check, assertion
-obligations, and result gate. Never weaken tests or replace real evidence with fixtures for green results.
+paid providers on external PRs. Preserve E2E integrity checks, strict report gates, and assertion
+obligations. Never weaken tests or replace real evidence with fixtures for green results.
 
 Public documents follow the English allowlist without private development records. Keep references
 valid. Clean task-created scratch data once unnecessary; preserve user files and recovery evidence.

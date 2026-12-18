@@ -5,6 +5,7 @@ import {
   mkdtemp,
   writeFile,
   appendFile,
+  copyFile,
   rm,
   mkdir,
   lstat,
@@ -16,6 +17,7 @@ import { resolve, join, isAbsolute } from 'node:path'
 
 import { loadProviderConfiguration } from '../tests/e2e/provider-environment.ts'
 import { writeNativeReport } from './ci-native-report.mjs'
+import { nativeProfile, nativeProfileSupports } from './native-profiles.mjs'
 import { requireRealScope } from './real-e2e-policy.mjs'
 import { run, runNaturally as runCiE2EJob } from './run-e2e.mjs'
 import { isScriptEntry } from './script-entry.mjs'
@@ -40,6 +42,10 @@ const systemKeys = [
   'TMPDIR',
   'LANG',
   'LC_ALL',
+  'INCLUDE',
+  'LIB',
+  'LIBPATH',
+  'VSCMD_ARG_TGT_ARCH',
   'TERM',
   'CI',
   'GITHUB_ACTIONS',
@@ -50,9 +56,13 @@ const systemKeys = [
   'PACT_E2E_POWERSHELL_EXECUTABLE',
   'PACT_E2E_CLAUDE_EXECUTABLE',
   'PACT_E2E_CODEX_EXECUTABLE',
+  'PACT_E2E_AGY_EXECUTABLE',
   'PACT_NATIVE_CLAUDE_EXECUTABLE',
   'PACT_NATIVE_CODEX_EXECUTABLE',
+  'PACT_NATIVE_AGY_EXECUTABLE',
   'PACT_NATIVE_CODEX_PACKAGE_ROOT',
+  'PACT_NATIVE_EXECUTION_CODEX_EXECUTABLE',
+  'PACT_NATIVE_EXECUTION_CODEX_VERSION',
   'PACT_GITLEAKS_EXECUTABLE',
 ]
 
@@ -91,14 +101,14 @@ export async function evidenceEnvironment(lane, env, source) {
   const directory = source.PACT_CI_EVIDENCE_DIR
   if (!directory) return { env, forwarded: [] }
   if (
-    !['ui', 'deterministic', 'real'].includes(lane) ||
+    !['golden', 'extended', 'uncredentialed', 'real'].includes(lane) ||
     !isAbsolute(directory) ||
     Buffer.byteLength(directory) > 4096 ||
     /[\r\n\0]/u.test(directory)
   )
     throw new Error('CI evidence needs an explicit bounded private directory')
   const path = join(directory, `${lane}.json`)
-  const outputDir = ['ui', 'deterministic'].includes(lane)
+  const outputDir = ['golden', 'extended', 'uncredentialed'].includes(lane)
     ? join(directory, lane, 'test-results')
     : undefined
   if ([path, outputDir].some((value) => value && Buffer.byteLength(value) > 4096))
@@ -315,12 +325,33 @@ export async function main(args = process.argv.slice(2), source = process.env) {
   const [lane, ...forwarded] = args
   if (lane === 'quality') {
     if (forwarded.length) throw new Error('Quality lane has no extra arguments')
-    for (const command of ['docs:check', 'format:check', 'lint', 'db:check', 'typecheck']) {
+    for (const command of [
+      'docs:check',
+      'arch:check',
+      'i18n:check',
+      'format:check',
+      'lint',
+      'db:check',
+      'typecheck',
+    ]) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Required commands run in order and stop at the first failure.
       await pnpm([command], env, undefined, undefined, workspace)
     }
-    // One worker avoids competing large-source fixtures; no deadline or assertion is relaxed.
-    await pnpm(['exec', 'vitest', 'run', '--maxWorkers=1'], env, undefined, undefined, workspace)
+    const nativeHelperArgs = process.platform === 'win32' ? ['--auto-msvc'] : []
+    for (const script of [
+      'scripts/build-agy-sqlite-file.mjs',
+      'scripts/build-terminal-helper.mjs',
+    ]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Host native helpers must exist before unit and infra tests run on a clean runner.
+      const code = await run([join(workspace, script), ...nativeHelperArgs], 5 * 60_000, {
+        executable: process.execPath,
+        cwd: workspace,
+        env,
+      })
+      if (code !== 0) throw new Error('Required CI command failed')
+    }
+    // One worker avoids competing large-source fixtures; 45m bounds serial CI runtime without relaxing any test assertion or deadline.
+    await pnpm(['exec', 'vitest', 'run', '--maxWorkers=1'], env, 45 * 60_000, undefined, workspace)
   } else if (lane === 'infra') {
     const states = [],
       ownership = []
@@ -382,7 +413,7 @@ export async function main(args = process.argv.slice(2), source = process.env) {
     const scope = requireRealScope(forwarded[0] ?? 'full')
     const evidence = await evidenceEnvironment(lane, env, source)
     await real(evidence.env, source, workspace, evidence, false, scope)
-  } else if (['ui', 'deterministic'].includes(lane)) {
+  } else if (['golden', 'extended', 'uncredentialed'].includes(lane)) {
     const evidence = await evidenceEnvironment(lane, env, source)
     if (forwarded.some((value) => value.startsWith('--reporter')))
       throw new Error('CI evidence owns the test reporter')
@@ -395,11 +426,44 @@ export async function main(args = process.argv.slice(2), source = process.env) {
     })
     await validateEvidence(evidence.path)
     if (![0, 1].includes(code)) throw new Error('Electron runner did not complete normally')
-    if (source.GITHUB_OUTPUT)
-      await appendFile(source.GITHUB_OUTPUT, `${lane}_execution_completed=true\n`)
+    if (lane === 'uncredentialed' && evidence.path && source.PACT_CI_EVIDENCE_DIR) {
+      await Promise.all([
+        copyFile(evidence.path, join(source.PACT_CI_EVIDENCE_DIR, 'golden.json')),
+        copyFile(evidence.path, join(source.PACT_CI_EVIDENCE_DIR, 'extended.json')),
+      ])
+    }
+    if (source.GITHUB_OUTPUT) {
+      if (lane === 'uncredentialed') {
+        await appendFile(
+          source.GITHUB_OUTPUT,
+          'golden_execution_completed=true\nextended_execution_completed=true\n',
+        )
+      } else {
+        await appendFile(source.GITHUB_OUTPUT, `${lane}_execution_completed=true\n`)
+      }
+    }
     if (code !== 0) throw new Error('Required Electron E2E lane failed')
   } else if (lane === 'native') {
-    if (forwarded.length) throw new Error('Reported native execution owns its reporter arguments')
+    if (forwarded.length > 1)
+      throw new Error('Reported native execution owns its reporter arguments')
+    const profile = nativeProfile(forwarded[0])
+    if (profile.name === 'execution-codex') {
+      const executable = env.PACT_NATIVE_EXECUTION_CODEX_EXECUTABLE
+      if (
+        !nativeProfileSupports(profile) ||
+        typeof executable !== 'string' ||
+        !isAbsolute(executable) ||
+        Buffer.byteLength(executable) > 4096 ||
+        /[\r\n\0]/u.test(executable) ||
+        env.PACT_NATIVE_EXECUTION_CODEX_VERSION !== profile.codexVersion
+      )
+        throw new Error('The fixed Codex execution profile requires its pinned macOS CLI')
+      env.PACT_NATIVE_CODEX_EXECUTABLE = executable
+    }
+    if (profile.name === 'windows-owner' && !nativeProfileSupports(profile))
+      throw new Error('The Windows owner profile requires a native Windows x64 or arm64 runner')
+    if (profile.name === 'agy' && !nativeProfileSupports(profile))
+      throw new Error('The Antigravity native profile requires an x64 or arm64 runner')
     const temporaryReport = !source.PACT_CI_NATIVE_REPORT_DIR
     const directory =
       source.PACT_CI_NATIVE_REPORT_DIR ?? (await mkdtemp(join(tmpdir(), 'pact-native-report-')))
@@ -421,7 +485,7 @@ export async function main(args = process.argv.slice(2), source = process.env) {
       reportPreserved = false
     try {
       code = await runCiE2EJob(
-        ['test:native', '--reporter=verbose', '--reporter=json', '--outputFile', rawPath],
+        [profile.command, '--reporter=verbose', '--reporter=json', '--outputFile', rawPath],
         20 * 60_000,
         {
           cwd: workspace,
@@ -445,6 +509,10 @@ export async function main(args = process.argv.slice(2), source = process.env) {
         identityPath: source.PACT_CI_NATIVE_IDENTITY_FILE,
         artifactName: source.PACT_CI_NATIVE_ARTIFACT,
         summary: source.GITHUB_STEP_SUMMARY,
+        profile: profile.name,
+        verifiedCodexVersion:
+          profile.name === 'execution-codex' ? env.PACT_NATIVE_EXECUTION_CODEX_VERSION : null,
+        requireIdentity: profile.name !== 'legacy' && source.GITHUB_ACTIONS === 'true',
       })
       reportPreserved = true
       console.info('Safe native E2E report:', join(written.directory, 'native-summary.md'))

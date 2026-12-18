@@ -4,7 +4,7 @@ on:
   push:
     branches: [dev]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -13,21 +13,321 @@ on:
         type: choice
         options: [dev, stable]
         default: dev
+      mode:
+        description: Validation scope (only real_core and real_full spend model API tokens)
+        type: choice
+        options: [golden_and_packages, full_uncredentialed, real_core, real_full]
+        default: golden_and_packages
 
 permissions:
   contents: read
 
 concurrency:
-  group: pact-ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.channel || 'dev' }}
-  cancel-in-progress: true
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch'
+      && format('pact-ci-dispatch-{0}', github.run_id)
+      || format('pact-ci-{0}-{1}', github.event.pull_request.number || github.ref, inputs.channel || 'dev') }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  changes:
+    name: Route PR checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.route.outputs.docs_only }}
+      run_win_native: ${{ steps.route.outputs.run_win_native }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+      - id: route
+        name: Classify PR diff conservatively
+        run: node scripts/ci-change-routing.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+  pr_quality:
+    name: PR quality, types and unit tests
+    needs: changes
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/gitleaks
+      - name: Review source history for leaked secrets
+        run: node scripts/check-secrets.mjs --history
+      - name: Docs and formatting check (docs-only PR)
+        if: needs.changes.outputs.docs_only == 'true'
+        run: |
+          pnpm docs:check
+          pnpm format:check
+      - name: Static checks, all product and test types, and unit tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: node scripts/ci.mjs quality
+      - name: Independent script tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: node scripts/ci.mjs infra
+        env:
+          PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-quality-evidence
+      - name: Verify full workspace build
+        if: needs.changes.outputs.docs_only != 'true'
+        run: node scripts/ci.mjs build
+      - name: Preserve bounded script supervision evidence
+        if: always() && needs.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-quality-process-evidence-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pact-quality-evidence/infra-supervision.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  pr_golden:
+    name: PR Golden E2E - macOS arm64
+    needs: [changes, pr_quality]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          display: 'true'
+      - name: Verify runner and record exact source/run metadata
+        run: |
+          node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
+          node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
+          mkdir -m 700 -p "$RUNNER_TEMP/pact-golden-evidence"
+          chmod 700 "$RUNNER_TEMP/pact-golden-evidence"
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/e2e-inventory.json" pnpm exec playwright test --list --reporter=json
+      - name: Execute Golden Electron E2E lane (0 paid API)
+        id: execute
+        continue-on-error: true
+        run: node scripts/ci.mjs golden
+        env:
+          PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-golden-evidence
+      - name: Enforce strict Golden E2E verdict
+        if: always()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs --reports
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --workspace "$GITHUB_WORKSPACE"
+          --identity "$RUNNER_TEMP/e2e-metadata.json"
+          --inventory "$RUNNER_TEMP/e2e-inventory.json"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+          PACT_NO_CREDENTIAL_LANES: golden
+          PACT_E2E_REPORT_SCOPE: full
+          PACT_GOLDEN_EXECUTION_COMPLETED: ${{ steps.execute.outputs.golden_execution_completed }}
+      - name: Collect bounded credential-free failure diagnostics
+        if: failure()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --output "$RUNNER_TEMP/pact-golden-diagnostics"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+      - name: Preserve sanitized Golden E2E report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-golden-e2e-darwin-arm64-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.json
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve bounded Golden failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-diagnostics-darwin-arm64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pact-golden-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+
+  pr_win_native:
+    name: PR Native protocol - Windows x64
+    needs: [changes, pr_quality]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.run_win_native == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = $env:PACT_MSVC_ARCH
+          if ($arch -notin @('x64', 'arm64')) { throw 'Unsupported native MSVC target.' }
+          node --input-type=module -e 'if(process.platform!=="win32"||process.arch!==process.env.PACT_MSVC_ARCH)throw Error("Native MSVC runner architecture mismatch")'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $component = if ($arch -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'The installed Visual Studio locator is unavailable.' }
+          $installation = @(& $vswhere -latest -products '*' -requires $component -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $installation.Count -ne 1 -or $installation[0].Length -gt 4096 -or $installation[0] -match '[\x00\r\n"]') { throw 'The required installed MSVC component could not be located.' }
+          $devCmd = Join-Path ($installation[0].Trim()) 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $devCmd -PathType Leaf)) { throw 'The installed Visual Studio developer command is unavailable.' }
+          $command = 'call "{0}" -no_logo -arch={1} -host_arch={1} >nul && set PATH && set INCLUDE && set LIB && set LIBPATH && set VSCMD_ARG_TGT_ARCH' -f $devCmd, $arch
+          $lines = @(& $env:ComSpec /d /s /c $command)
+          if ($LASTEXITCODE -ne 0) { throw 'The matching native MSVC environment could not be initialized.' }
+          if ($lines.Count -gt 128 -or [Text.Encoding]::UTF8.GetByteCount(($lines -join "`n")) -gt 65536) { throw 'The MSVC environment exceeded its admission bound.' }
+          $selected = @{}
+          foreach ($line in $lines) {
+            if ($line -match '^(PATH|INCLUDE|LIB|LIBPATH|VSCMD_ARG_TGT_ARCH)=(.*)$') { $selected[$Matches[1].ToUpperInvariant()] = $Matches[2] }
+          }
+          foreach ($key in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH')) {
+            if (-not $selected.ContainsKey($key) -or [string]::IsNullOrWhiteSpace($selected[$key]) -or $selected[$key] -match '[\x00\r\n]') { throw 'A required MSVC environment field is missing or invalid.' }
+          }
+          if ($selected['VSCMD_ARG_TGT_ARCH'] -ne $arch) { throw 'MSVC selected a different target architecture.' }
+          $env:PATH = $selected['PATH']
+          $compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          if (-not $compiler.EndsWith("\Host$arch\$arch\cl.exe", [StringComparison]::OrdinalIgnoreCase)) { throw 'MSVC selected a different compiler host or target.' }
+          $compilerDirectory = Split-Path -Parent $compiler
+          if (-not (Test-Path -LiteralPath (Join-Path $compilerDirectory 'link.exe') -PathType Leaf)) { throw 'The matching MSVC linker is unavailable.' }
+          foreach ($key in @('INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH')) {
+            Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value ("{0}={1}" -f $key, $selected[$key])
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Encoding utf8 -Value $compilerDirectory
+      - uses: ./.github/actions/setup
+        with:
+          native: 'true'
+      - name: Verify native runner and record exact source/run metadata
+        run: |
+          node --input-type=module -e 'if(process.platform!=="win32"||process.arch!=="x64")throw Error("Runner architecture mismatch")'
+          node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
+      - name: Build native runtime dependencies
+        run: node scripts/ci.mjs build
+      - name: Actual Windows product helper ownership and physical lifecycle cases
+        run: node scripts/ci.mjs native windows-owner
+        env:
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-x64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: pr-native-windows-owner-win32-x64-a${{ github.run_attempt }}
+      - name: Actual native CLI protocol, configuration and lifecycle cases
+        run: node scripts/ci.mjs native
+        env:
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-evidence/win32-x64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: pr-native-e2e-win32-x64-a${{ github.run_attempt }}
+
+  full_uncredentialed_mac:
+    name: Full uncredentialed E2E (Golden + Extended) - macOS arm64
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full_uncredentialed'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          display: 'true'
+      - uses: ./.github/actions/gitleaks
+      - name: Static checks, unit tests, and infra tests
+        run: |
+          node scripts/check-secrets.mjs --history
+          node scripts/ci.mjs quality
+          node scripts/ci.mjs infra
+      - name: Record exact source/run metadata and E2E inventory
+        run: |
+          node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
+          node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
+          mkdir -m 700 -p "$RUNNER_TEMP/pact-uncredentialed-evidence"
+          chmod 700 "$RUNNER_TEMP/pact-uncredentialed-evidence"
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/e2e-inventory.json" pnpm exec playwright test --list --reporter=json
+      - name: Execute full uncredentialed Golden + Extended E2E (single build, 0 paid API)
+        id: execute
+        continue-on-error: true
+        run: node scripts/ci.mjs uncredentialed
+        env:
+          PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-uncredentialed-evidence
+      - name: Enforce strict Golden + Extended E2E verdict
+        if: always()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs --reports
+          --evidence "$RUNNER_TEMP/pact-uncredentialed-evidence"
+          --workspace "$GITHUB_WORKSPACE"
+          --identity "$RUNNER_TEMP/e2e-metadata.json"
+          --inventory "$RUNNER_TEMP/e2e-inventory.json"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+          PACT_NO_CREDENTIAL_LANES: golden,extended
+          PACT_E2E_REPORT_SCOPE: full
+          PACT_GOLDEN_EXECUTION_COMPLETED: ${{ steps.execute.outputs.golden_execution_completed }}
+          PACT_EXTENDED_EXECUTION_COMPLETED: ${{ steps.execute.outputs.extended_execution_completed }}
+      - name: Collect bounded failure diagnostics
+        if: failure()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs
+          --evidence "$RUNNER_TEMP/pact-uncredentialed-evidence"
+          --output "$RUNNER_TEMP/pact-uncredentialed-diagnostics"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+      - name: Preserve sanitized Golden + Extended E2E reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: full-uncredentialed-e2e-darwin-arm64-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-uncredentialed-evidence/golden-summary.json
+            ${{ runner.temp }}/pact-uncredentialed-evidence/golden-summary.md
+            ${{ runner.temp }}/pact-uncredentialed-evidence/extended-summary.json
+            ${{ runner.temp }}/pact-uncredentialed-evidence/extended-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve bounded failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-diagnostics-darwin-arm64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pact-uncredentialed-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+
   checks:
-    name: Validate distributions
+    name: Validate deterministic distributions
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'golden_and_packages')
+    uses: ./.github/workflows/distributions.yml
+    with:
+      source_sha: ${{ github.sha }}
+      channel: ${{ inputs.channel || 'dev' }}
+      acceptance_profile: deterministic_packages
+      real_scope: core
+      real_allowed: false
+
+  checks_real:
+    name: Validate distributions with real CLI E2E
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'real_core' || inputs.mode == 'real_full')
     uses: ./.github/workflows/distributions.yml
     secrets:
       PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
@@ -37,24 +337,83 @@ jobs:
     with:
       source_sha: ${{ github.sha }}
       channel: ${{ inputs.channel || 'dev' }}
-      real_allowed: ${{ github.repository_id == '1416403312' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      acceptance_profile: full_with_real
+      real_scope: ${{ inputs.mode == 'real_full' && 'full' || 'core' }}
+      real_allowed: ${{ github.repository_id == '1416403312' }}
 
   ci_complete:
     name: CI complete
-    needs: checks
+    needs:
+      [changes, pr_quality, pr_golden, pr_win_native, full_uncredentialed_mac, checks, checks_real]
     if: always()
     runs-on: macos-15
     timeout-minutes: 5
     steps:
-      - name: Require complete quality and three-platform acceptance
-        run: test "$RESULT" = success
+      - name: Require exact event-scoped acceptance
+        run: >-
+          node --input-type=module -e '
+          const needs = JSON.parse(process.env.RESULTS);
+          const event = process.env.EVENT_NAME;
+          const mode = process.env.DISPATCH_MODE || "golden_and_packages";
+          const docsOnly = process.env.DOCS_ONLY === "true";
+          const runWinNative = process.env.RUN_WIN_NATIVE === "true";
+          const req = (name, expected) => {
+            if (needs[name]?.result !== expected) {
+              throw new Error(`Expected ${name}=${expected}, observed ${needs[name]?.result}`);
+            }
+          };
+          if (event === "pull_request") {
+            req("changes", "success");
+            req("pr_quality", "success");
+            req("pr_golden", docsOnly ? "skipped" : "success");
+            req("pr_win_native", !docsOnly && runWinNative ? "success" : "skipped");
+            req("full_uncredentialed_mac", "skipped");
+            req("checks", "skipped");
+            req("checks_real", "skipped");
+          } else if (event === "push") {
+            req("changes", "skipped");
+            req("pr_quality", "skipped");
+            req("pr_golden", "skipped");
+            req("pr_win_native", "skipped");
+            req("full_uncredentialed_mac", "skipped");
+            req("checks", "success");
+            req("checks_real", "skipped");
+          } else if (event === "workflow_dispatch") {
+            req("changes", "skipped");
+            req("pr_quality", "skipped");
+            req("pr_golden", "skipped");
+            req("pr_win_native", "skipped");
+            if (mode === "full_uncredentialed") {
+              req("full_uncredentialed_mac", "success");
+              req("checks", "skipped");
+              req("checks_real", "skipped");
+            } else if (mode === "golden_and_packages") {
+              req("full_uncredentialed_mac", "skipped");
+              req("checks", "success");
+              req("checks_real", "skipped");
+            } else if (mode === "real_core" || mode === "real_full") {
+              req("full_uncredentialed_mac", "skipped");
+              req("checks", "skipped");
+              req("checks_real", "success");
+            } else {
+              throw new Error(`Unknown dispatch mode: ${mode}`);
+            }
+          } else {
+            throw new Error(`Unsupported event: ${event}`);
+          }'
         env:
-          RESULT: ${{ needs.checks.result }}
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RUN_WIN_NATIVE: ${{ needs.changes.outputs.run_win_native }}
 
   deliver_dev:
     name: Deliver Dev
     needs: [checks, ci_complete]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.ci_complete.result == 'success'
+      && github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: macos-15
     timeout-minutes: 15
     env:

@@ -1,939 +1,1677 @@
-import { z } from 'zod'
+import type { CollaborationDocument } from './collaboration-documents.js'
 
 import {
-  COLLABORATION_DISPLAY_TEXT_RULES,
-  collaborationDocumentSchema,
-  collaborationTodoDeltaSchema,
-  collaborationInputResponseSchema,
-  collaborationDutySchema,
-  collaborationTodoPageSchema,
-  collaborationTurnAuthorizationSchema,
-  collaborationInputBatchReferenceSchema,
+  AGENTS,
+  type HistoricalPactSkill,
+  type CollaborationStage,
+  COLLABORATION_PLAN_SYNC_FAILURE_NOTICE,
+  taskStageRolesSchema,
+  type CollaborationPlanReference,
+  type CollaborationReview,
+  type CollaborationInputBasis,
+  type CollaborationInputOutcome,
+  type CollaborationInputProcessing,
   type CollaborationTurnAuthorization,
-} from './collaboration-todos.js'
-export {
-  collaborationDocumentSchema,
-  collaborationSourceReadSchema,
-} from './collaboration-todos.js'
-export type { CollaborationDocument } from './collaboration-todos.js'
+  collaborationTaskSchema,
+  type CollaborationTask,
+  type CollaborationAction,
+} from './collaboration-schemas.js'
+import {
+  selectedReviewFindingIdsSchema,
+  type CollaborationReviewVerdict,
+} from './review-findings.js'
 
-export const PACT_SKILLS = ['plan', 'build', 'review'] as const
-export type PactSkill = (typeof PACT_SKILLS)[number]
-export const pactSkillSchema = z.enum(PACT_SKILLS)
-const agent = z.enum(['claude', 'codex'])
-const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).byteLength
-export const COLLABORATION_BYTES = 48 * 1024
-export const collaborationPlanReferenceSchema = z.strictObject({
-  type: z.literal('unchanged'),
-  version: z.number().int().positive(),
-  sourceRunId: z.string().uuid(),
-  sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-})
-export const collaborationPlanOutputSchema = z.union([
-  z.string().min(1).regex(/\S/u).describe(COLLABORATION_DISPLAY_TEXT_RULES),
-  collaborationPlanReferenceSchema,
-])
-export const collaborationResultShape = {
-  inputRevision: z.number().int().nonnegative().optional(),
-  resultNonce: z.string().uuid().nullable().optional(),
-  submission: collaborationDutySchema,
-  outcome: z.enum(['complete', 'needs_user', 'blocked', 'paused']),
-  summary: z
-    .string()
-    .min(1)
-    .describe(
-      `A concise conclusion; do not repeat the plan or detailed findings. ${COLLABORATION_DISPLAY_TEXT_RULES}`,
-    ),
-  plan: collaborationPlanOutputSchema.optional(),
-  reviewedPlan: collaborationPlanReferenceSchema.optional(),
-  reviewScopeRef: collaborationDocumentSchema.optional(),
-  verdict: z.enum(['accepted', 'changes_requested', 'needs_user', 'incomplete']).optional(),
-  todoDeltas: z.array(collaborationTodoDeltaSchema),
-  inputResponses: z
-    .array(collaborationInputResponseSchema)
-    .describe(
-      'Exactly one response for every member returned by the current required_inputs source, including each $body user request. A zero Comment memberCount never makes this array optional or empty.',
-    ),
-}
-export const collaborationResultSchema = z
-  .strictObject(collaborationResultShape)
-  .superRefine((value, context) => {
-    if (new Set(value.todoDeltas.map((item) => item.todoId)).size !== value.todoDeltas.length)
-      context.addIssue({
-        code: 'custom',
-        message: 'Each Todo may be changed only once per result.',
-      })
-    const keys = value.inputResponses.map((item) => `${item.batchId}:${item.memberId}`)
-    if (new Set(keys).size !== keys.length)
-      context.addIssue({ code: 'custom', message: 'Input responses must be unique.' })
-    if (value.todoDeltas.filter((item) => item.operation === 'create' && item.question).length > 3)
-      context.addIssue({
-        code: 'custom',
-        message: 'Ask at most three new material questions per Turn.',
-      })
-    for (const item of value.todoDeltas) {
-      if (
-        item.operation === 'create' &&
-        (item.kind === 'decision' || item.kind === 'information') &&
-        !item.question
-      )
-        context.addIssue({
-          code: 'custom',
-          message: 'User question Todos require a question definition.',
-        })
-      if (
-        item.question &&
-        item.kind !== (item.question.type === 'choice' ? 'decision' : 'information')
-      )
-        context.addIssue({
-          code: 'custom',
-          message: 'Question updates must explicitly specify the matching Todo kind.',
-        })
-      if (
-        item.operation === 'create' &&
-        (!item.title?.trim() || !item.detail?.trim() || !item.kind || item.expectedRevision !== 0)
-      )
-        context.addIssue({
-          code: 'custom',
-          message: 'New Todos require title, problem, kind and revision zero.',
-        })
-      if (
-        ['propose_resolution', 'confirm', 'reopen'].includes(item.operation) &&
-        !item.reason.trim()
-      )
-        context.addIssue({
-          code: 'custom',
-          message: 'Every resolution, confirmation and reopening requires a reason.',
-        })
-      if (
-        item.question?.type === 'choice' &&
-        (item.question.options.length < 2 ||
-          item.question.options.length > 3 ||
-          new Set(item.question.options).size !== item.question.options.length ||
-          (item.question.recommended !== null &&
-            item.question.recommended >= item.question.options.length))
-      )
-        context.addIssue({
-          code: 'custom',
-          message: 'Decision choices and recommendation are invalid.',
-        })
-      if (item.question?.type === 'text' && item.question.options.length)
-        context.addIssue({
-          code: 'custom',
-          message: 'Information questions do not have artificial choices.',
-        })
-    }
-  })
-export type CollaborationResult = z.infer<typeof collaborationResultSchema>
-export const collaborationAnswerFormatSchema = z.literal('collaboration_envelope_v5')
-export type CollaborationAnswerFormat = z.infer<typeof collaborationAnswerFormatSchema>
-export const COLLABORATION_NATIVE_VERSION = 'pact-collaboration-envelope-v5'
-export const collaborationEnvelopeSchema = z.strictObject({
-  version: z.literal(COLLABORATION_NATIVE_VERSION),
-  answer: z
-    .string()
-    .min(1)
-    .regex(/\S/u)
-    .describe(
-      `The natural message contains the conclusion or questions; do not paste the full plan, Todo list or protocol. ${COLLABORATION_DISPLAY_TEXT_RULES}`,
-    ),
-  result: z.preprocess((value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value
-    const normalized = { ...value }
-    for (const key of ['plan', 'reviewedPlan', 'reviewScopeRef', 'verdict'])
-      if (Reflect.get(normalized, key) === null) Reflect.set(normalized, key, undefined)
-    return normalized
-  }, collaborationResultSchema),
-})
+export * from './collaboration-documents.js'
+export * from './collaboration-schemas.js'
+export * from './review-findings.js'
 
-export function collaborationReportMarkdown(
-  result: CollaborationResult,
-  target: { type: 'summary' } | { type: 'feedback'; id: string },
-): string {
-  if (target.type === 'summary') return result.summary
-  const item = result.todoDeltas.find((value) => value.todoId === target.id)
-  if (!item) throw new Error('The selected opinion is unavailable.')
-  return [
-    item.title ? `### ${item.title}` : '',
-    item.detail,
-    item.recommendation ? `Suggestion: ${item.recommendation}` : '',
-    item.evidence,
-    item.reason,
-  ]
-    .filter(Boolean)
-    .join('\n\n')
-}
-export const collaborationResultControlSchema = z.strictObject({
-  ...collaborationResultShape,
-  control: z.literal(true),
-  summary: z.string(),
-  todoDeltas: z.array(collaborationTodoDeltaSchema),
-  inputResponses: z.array(collaborationInputResponseSchema.extend({ reason: z.string() })),
-})
-export const collaborationStageSchema = z.enum([
-  'draft',
-  'discuss',
-  'clarify',
-  'implement',
-  'supplement',
-  'review',
-  'respond',
-  'repair',
-])
-export type CollaborationStage = z.infer<typeof collaborationStageSchema>
-export const collaborationActionSchema = z.enum([
-  'continue',
-  'execute',
-  'respond',
-  'repair',
-  'pause',
-  'resume',
-  'resume_input',
-  'cancel_input',
-  'retry',
-  'submit_report',
-])
-export type CollaborationAction = z.infer<typeof collaborationActionSchema>
-const collaborationResumePhaseSchema = z.strictObject({
-  stage: collaborationStageSchema.exclude(['supplement', 'clarify']),
-  actor: agent,
-  status: z.enum(['waiting', 'questions', 'ready', 'failed']),
-  unstarted: z.boolean().optional(),
-  workPending: z.boolean().optional(),
-})
-export interface CollaborationMarkdownNode {
-  type: 'root' | 'element' | 'text'
-  tagName?: string | undefined
-  value?: string | undefined
-  properties?: Record<string, string | number | boolean | string[]> | undefined
-  children?: CollaborationMarkdownNode[] | undefined
-}
-export const collaborationMarkdownNodeSchema: z.ZodType<CollaborationMarkdownNode> = z.lazy(() =>
-  z.strictObject({
-    type: z.enum(['root', 'element', 'text']),
-    tagName: z
-      .enum([
-        'a',
-        'p',
-        'span',
-        'strong',
-        'em',
-        'del',
-        'code',
-        'pre',
-        'blockquote',
-        'ol',
-        'ul',
-        'li',
-        'h1',
-        'h2',
-        'h3',
-        'h4',
-        'h5',
-        'h6',
-        'table',
-        'thead',
-        'tbody',
-        'tr',
-        'th',
-        'td',
-        'hr',
-        'br',
-        'img',
-        'input',
-      ])
-      .optional(),
-    value: z.string().optional(),
-    properties: z
-      .partialRecord(
-        z.enum([
-          'href',
-          'title',
-          'alt',
-          'src',
-          'className',
-          'start',
-          'align',
-          'type',
-          'checked',
-          'disabled',
-          'data-pact-node-id',
-          'data-pact-projection-start',
-          'data-pact-projection-end',
-        ]),
-        z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]),
-      )
-      .optional(),
-    children: z.array(collaborationMarkdownNodeSchema).optional(),
-  }),
-)
-export function collaborationMarkdownTreeWithinBudget(root: CollaborationMarkdownNode): boolean {
-  const stack: Array<{ node: CollaborationMarkdownNode; depth: number }> = [
-    { node: root, depth: 0 },
-  ]
-  let count = 0
-  while (stack.length) {
-    const item = stack.pop()!
-    if (++count > 512 || item.depth > 64) return false
-    for (const node of item.node.children ?? []) {
-      if (stack.length >= 512) return false
-      stack.push({ node, depth: item.depth + 1 })
-    }
-  }
-  return true
-}
-export const collaborationMarkdownPageSchema = z
-  .strictObject({
-    ordinal: z.number().int().nonnegative(),
-    visibleStart: z.number().int().nonnegative(),
-    visibleEnd: z.number().int().nonnegative(),
-    tree: collaborationMarkdownNodeSchema,
-    visibleText: z.string().max(4096),
-  })
-  .refine(
-    (page) => collaborationMarkdownTreeWithinBudget(page.tree),
-    'Markdown projection exceeds its node or stack budget.',
-  )
-export const collaborationTaskSchema = z.strictObject({
-  reportFailure: z.enum(['missing', 'invalid']).optional(),
-  reportRecovery: z
-    .strictObject({
-      sourceRunId: z.string().uuid(),
-      sourceMessageId: z.string().uuid(),
-      sourceContentRevision: z.number().int().nonnegative(),
-      document: collaborationDocumentSchema.optional(),
-      failureReason: z.string().max(512).optional(),
-      failureDocument: collaborationDocumentSchema.optional(),
-    })
-    .optional(),
-  id: z.string().uuid(),
-  sessionId: z.string().uuid(),
-  kind: pactSkillSchema,
-  revision: z.number().int().nonnegative(),
-  primary: agent,
-  drafter: agent,
-  implementer: agent,
-  reviewer: agent,
-  duty: collaborationDutySchema.optional(),
-  authorization: collaborationTurnAuthorizationSchema.optional(),
-  ledgerRevision: z.number().int().nonnegative().default(0),
-  ledgerOpenCount: z.number().int().nonnegative().default(0),
-  ledgerAwaitingCount: z.number().int().nonnegative().default(0),
-  doneTodoCount: z.number().int().nonnegative().default(0),
-  unansweredCount: z.number().int().nonnegative().default(0),
-  questionPendingCount: z.number().int().nonnegative().default(0),
-  inputSequence: z.number().int().nonnegative().default(0),
-  processedWatermark: z.number().int().nonnegative().default(0),
-  reviewedTodoRevision: z.number().int().nonnegative().optional(),
-  reviewedInputWatermark: z.number().int().nonnegative().optional(),
-  reviewScopeRef: collaborationDocumentSchema.optional(),
-  inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
-  requiredInputScopeRef: collaborationDocumentSchema.optional(),
-  effectiveDecisionIndexRef: collaborationDocumentSchema.optional(),
-  todoIdentityIndexRef: collaborationDocumentSchema.optional(),
-  task: z.string(),
-  taskMessageId: z.string().uuid(),
-  latestUserMessageId: z.string().uuid().optional(),
-  stage: collaborationStageSchema,
-  actor: agent,
-  status: z.enum(['running', 'waiting', 'questions', 'ready', 'complete', 'paused', 'failed']),
-  pausedStatus: z.enum(['waiting', 'questions', 'ready', 'failed']).optional(),
-  runId: z.string().uuid(),
-  sourceMessageId: z.string().uuid().optional(),
-  plan: z.string().optional(),
-  planDocument: collaborationDocumentSchema.optional(),
-  noticeDocument: collaborationDocumentSchema.optional(),
-  resultDocument: collaborationDocumentSchema.optional(),
-  priorResultDocument: collaborationDocumentSchema.optional(),
-  taskDocument: collaborationDocumentSchema.optional(),
-  planVersion: z.number().int().nonnegative(),
-  planReference: collaborationPlanReferenceSchema.optional(),
-  reviewedPlan: collaborationPlanReferenceSchema.optional(),
-  approvedPlanVersion: z.number().int().nonnegative().optional(),
-  planAuthor: agent.optional(),
-  discussionRounds: z.number().int().nonnegative(),
-  discussionHalf: z.boolean(),
-  reviewCycles: z.number().int().nonnegative(),
-  repairAttempts: z.number().int().nonnegative(),
-  rereview: z.boolean(),
-  nextCycle: z.boolean(),
-  resumePhase: collaborationResumePhaseSchema.optional(),
-  releasedReservation: z.boolean().optional(),
-  result: z.union([collaborationResultSchema, collaborationResultControlSchema]).optional(),
-  priorResult: z.union([collaborationResultSchema, collaborationResultControlSchema]).optional(),
-  resultFeedbackCount: z.number().int().nonnegative().optional(),
-  resultHasOpenDecision: z.boolean().optional(),
-  previousRunId: z.string().uuid().optional(),
-  notice: z.string().optional(),
-})
-export type CollaborationTask = z.infer<typeof collaborationTaskSchema>
-/** The due phase is preserved while one user supplement is being handled. */
-export const collaborationPendingPhase = (task: CollaborationTask) => task.resumePhase ?? task
-/** User answers settle questions, not an unfinished implementation or repair. */
-export function collaborationPendingWork(task: CollaborationTask) {
-  const phase = task.resumePhase
+type AgentId = (typeof AGENTS)[number]
+
+/**
+ * The semantic basis of the workflow's material user input. Pure explanation
+ * replies advance the durable input cursor without replacing this basis;
+ * receipts, pending input and authorization always use the real cursor.
+ */
+export function collaborationWorkflowInputBasis(task: CollaborationTask): CollaborationInputBasis {
+  const state = task.inputProcessing
+  const settled = state?.settled
   if (
-    phase &&
-    (phase.stage === 'implement' || phase.stage === 'repair') &&
-    (phase.workPending || phase.unstarted || phase.status === 'questions')
+    !state?.pending &&
+    !state?.decision &&
+    settled?.inputSequence === task.inputSequence &&
+    settled.unchanged &&
+    settled.unchanged.inputSequence <= task.inputSequence
   )
-    return phase
-  if (
-    !phase &&
-    task.status === 'questions' &&
-    task.result?.outcome === 'needs_user' &&
-    (task.stage === 'implement' || task.stage === 'repair')
-  )
-    return { stage: task.stage, actor: task.actor, status: 'questions' as const, workPending: true }
-  return undefined
-}
-export function collaborationSubmission(task: CollaborationTask) {
-  if (task.duty) return task.duty
-  if (collaborationRequiresPlan(task)) {
-    if (!(task.plan || task.planDocument)) return 'plan_submission' as const
-    if (task.actor !== task.primary) return 'plan_review' as const
-    return task.planAuthor !== task.primary && !task.reviewedPlan
-      ? ('plan_adoption' as const)
-      : ('plan_submission' as const)
+    return settled.unchanged
+  return {
+    inputSequence: task.inputSequence,
+    ...(settled ? { settled: { runId: settled.runId, inputSequence: settled.inputSequence } } : {}),
   }
-  return task.stage === 'review' ||
-    (task.resumePhase?.stage === 'review' && task.actor === task.reviewer)
-    ? ('code_review' as const)
-    : ('stage_result' as const)
 }
-const collaborationResultProjectionSchema = z.strictObject({
-  ...collaborationResultShape,
-  summary: z.string(),
-  todoDeltas: z.array(collaborationTodoDeltaSchema).max(24),
-  inputResponses: z.array(collaborationInputResponseSchema.extend({ reason: z.string() })).max(24),
-})
-const collaborationTaskProjectionSchema = collaborationTaskSchema.extend({
-  result: collaborationResultProjectionSchema.optional(),
-})
-export const collaborationViewSchema = z
-  .strictObject({
-    received: z
-      .strictObject({
-        id: z.string().uuid(),
-        actor: agent,
-        state: z.enum(['accepted', 'blocked', 'cancelled']),
-        preview: z.string().max(512),
-      })
-      .optional(),
-    task: collaborationTaskProjectionSchema.nullable(),
-    submittedReport: collaborationResultSchema.optional(),
-    accepted: z.boolean().default(false),
-    reportAvailable: z.boolean().default(false),
-    documents: z
-      .array(
-        z.strictObject({ key: z.string().min(1).max(100), source: collaborationDocumentSchema }),
-      )
-      .max(64)
-      .optional(),
-    feedbackCount: z.number().int().nonnegative().optional(),
-    feedbackOffset: z.number().int().nonnegative().optional(),
-    nextFeedbackOffset: z.number().int().nonnegative().optional(),
-    planSource: z
-      .strictObject({ runId: z.string().uuid(), messageId: z.string().uuid() })
-      .optional(),
-    todos: collaborationTodoPageSchema.optional(),
-    todo: collaborationTodoPageSchema.shape.items.element.optional(),
-    todoCurrent: collaborationTodoPageSchema.shape.items.element
-      .pick({ revision: true, status: true })
-      .nullable()
-      .optional(),
-    todoSummaries: z
-      .array(
-        z.strictObject({
-          id: z.string().min(1).max(80),
-          revision: z.number().int().positive(),
-          title: z.string(),
-        }),
-      )
-      .max(24)
-      .optional(),
-    actionable: z.boolean().default(false),
-  })
-  .refine((v) => bytes(v) <= COLLABORATION_BYTES, 'Collaboration view exceeds 48 KiB.')
-export const collaborationActionInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  taskId: z.string().uuid(),
-  revision: z.number().int().nonnegative(),
-  clientMessageId: z.string().uuid(),
-  action: collaborationActionSchema,
-  receivedInputId: z.string().uuid().optional(),
-})
-export type CollaborationActionInput = z.infer<typeof collaborationActionInputSchema>
-export type CollaborationLimits = {
+
+export function isCollaborationOpenMode(
+  task: Pick<CollaborationTask, 'openMode' | 'kind' | 'codeRunId'>,
+): boolean {
+  return task.openMode ?? (task.kind !== 'plan' || Boolean(task.codeRunId))
+}
+
+export function collaborationAskMode(
+  task: CollaborationTask | undefined,
+  authorization: CollaborationTurnAuthorization | undefined = task?.authorization,
+): boolean {
+  return authorization?.stage === 'reply' && authorization.replyIntentBasis?.kind === 'ask_only'
+}
+
+/** Only the assigned Phase 1 plan author may publish or retain a native plan for this root. */
+export function collaborationPlanMode(
+  task: CollaborationTask | undefined,
+  authorization?: CollaborationTurnAuthorization,
+): boolean {
+  const effectiveAuth = authorization ?? task?.authorization
+  if (!task || collaborationAskMode(task, effectiveAuth)) return false
+  if ((effectiveAuth?.roleId ?? 'lead') !== 'lead') return false
+  if (isCollaborationOpenMode(task)) return false
+  const stage = authorization?.stage ?? task.stage
+  const actor = authorization?.actor ?? task.actor
+  const planningReply = authorization
+    ? authorization.replyMode === 'plan' ||
+      (authorization.replyMode === undefined && task.kind === 'plan' && !task.codeRunId)
+    : task.kind === 'plan' && !task.codeRunId && !task.pendingWork && !task.planRevision
+  return (
+    actor === collaborationActor(task, 'plan') &&
+    (stage === 'plan' || (stage === 'reply' && planningReply))
+  )
+}
+
+/** In Open Mode, the active agent may publish a new plan version when not in a read-only stage. */
+export function collaborationOpenPlanPublishAllowed(
+  task: CollaborationTask | undefined,
+  authorization: CollaborationTurnAuthorization | undefined = task?.authorization,
+): boolean {
+  if (!task || !isCollaborationOpenMode(task) || collaborationAskMode(task, authorization))
+    return false
+  if ((authorization?.roleId ?? 'lead') !== 'lead') return false
+  const stage = authorization?.stage ?? task.stage
+  if (['plan', 'plan_review', 'code_review'].includes(stage)) return false
+  const actor = authorization?.actor ?? task.actor
+  return actor === task.actor
+}
+
+/** Shared by both providers; only the assigned plan author with an existing plan may retain it. */
+export function collaborationPlanRetentionAllowed(
+  task: CollaborationTask | undefined,
+  authorization: CollaborationTurnAuthorization | undefined = task?.authorization,
+): boolean {
+  return Boolean(
+    task &&
+    authorization &&
+    authorization.taskId === task.id &&
+    authorization.taskRevision === task.revision &&
+    authorization.runId === task.runId &&
+    authorization.actor === task.actor &&
+    authorization.stage === task.stage &&
+    authorization.inputSequence === task.inputSequence &&
+    collaborationPlanMode(task, authorization) &&
+    authorization.planReference,
+  )
+}
+
+export interface CollaborationLimits {
   maxDiscussionRounds: number
   maxReviewCycles: number
   maxRepairAttempts: number
 }
-export const otherAgent = (id: 'claude' | 'codex'): 'claude' | 'codex' =>
-  id === 'claude' ? 'codex' : 'claude'
-
-export function collaborationInspectionPhase(task: CollaborationTask): {
-  stage: 'draft' | 'discuss' | 'review'
-  actor: CollaborationTask['actor']
-} {
-  const phase = task.stage === 'supplement' ? collaborationPendingPhase(task) : task
-  if (task.kind === 'plan' && ['draft', 'discuss', 'clarify'].includes(phase.stage))
-    return task.plan || task.planDocument
-      ? { stage: 'discuss', actor: otherAgent(task.planAuthor ?? phase.actor) }
-      : { stage: 'draft', actor: task.drafter }
-  return { stage: 'review', actor: task.reviewer }
-}
 
 export function collaborationRequiresPlan(task: CollaborationTask): boolean {
+  if (task.planRevision) return true
+  if (isCollaborationOpenMode(task) || task.kind !== 'plan' || task.codeRunId) return false
+  const pending = task.pendingWork
+  if (pending?.stage !== 'implement') return true
+  const unchangedPlan =
+    Boolean(pending.planReference && task.planReference) &&
+    pending.planReference?.version === task.planReference?.version &&
+    pending.planReference?.document.sha256 === task.planReference?.document.sha256 &&
+    pending.planReference?.document.bytes === task.planReference?.document.bytes &&
+    pending.planReference?.document.chars === task.planReference?.document.chars
+  if (!unchangedPlan) return true
+  if (pending.inputSequence === task.inputSequence || collaborationPlanAccepted(task)) return false
+  // A later processed reply advances the input cursor, not the original write grant.
+  // Later replies cannot erase an outstanding review of a genuinely retained/revised Plan.
   return (
-    task.kind === 'plan' &&
-    (['draft', 'discuss', 'clarify'].includes(task.stage) ||
-      (task.stage === 'supplement' &&
-        ['draft', 'discuss', 'clarify'].includes(collaborationPendingPhase(task).stage)))
+    (task.planInputSequence !== undefined &&
+      task.planInputSequence > pending.inputSequence &&
+      acceptedPlanReview(task)?.review.inputSequence !== task.planInputSequence) ||
+    Boolean(collaborationInputGate(task)) ||
+    task.handledInputSequence !== task.inputSequence ||
+    collaborationInputProcessing(task).settled?.inputSequence !== task.inputSequence
   )
-}
-export function collaborationSubmittedPlan(
-  task: CollaborationTask,
-  result: CollaborationResult,
-): string | undefined {
-  if (result.plan === undefined) return undefined
-  if (typeof result.plan === 'string') return result.plan
-  const expected = task.planReference,
-    supplied = result.plan
-  if (
-    !(task.plan || task.planDocument) ||
-    !expected ||
-    expected.version !== supplied.version ||
-    expected.sourceRunId !== supplied.sourceRunId ||
-    expected.sha256 !== supplied.sha256
-  )
-    throw new Error('The submitted plan reference is not the frozen plan version and source.')
-  return task.plan
-}
-/** Native output is one exact, frozen duty. Optional host fields are required nullable native fields. */
-export function collaborationOutputSchema(
-  task: CollaborationTask,
-  authorization?: CollaborationTurnAuthorization,
-): Record<string, unknown> {
-  const submission = authorization?.duty ?? collaborationSubmission(task)
-  const supplied = authorization?.basePlanRef ?? task.planReference
-  const reference = supplied
-    ? collaborationPlanReferenceSchema.extend({
-        version: z.literal(supplied.version),
-        sourceRunId: z.literal(supplied.sourceRunId),
-        sha256: z.literal(supplied.sha256),
-      })
-    : z.never()
-  const publishes = ['plan_submission', 'plan_adoption'].includes(submission)
-  const reviews = ['plan_review', 'plan_adoption', 'code_review'].includes(submission)
-  const scope = authorization?.reviewScopeRef ?? task.reviewScopeRef
-  const planText = z.string().min(1).describe(COLLABORATION_DISPLAY_TEXT_RULES)
-  const schema = collaborationEnvelopeSchema.extend({
-    result: z.strictObject({
-      ...collaborationResultShape,
-      inputRevision: z.number().int().nonnegative(),
-      resultNonce: z.string().uuid().nullable(),
-      submission: z.literal(submission),
-      plan: publishes ? (supplied ? z.union([planText, reference]) : planText) : z.null(),
-      reviewedPlan:
-        submission === 'plan_review'
-          ? reference
-          : submission === 'plan_adoption'
-            ? reference.nullable()
-            : z.null(),
-      reviewScopeRef:
-        submission === 'code_review' && scope
-          ? collaborationDocumentSchema.extend({
-              id: z.literal(scope.id),
-              sha256: z.literal(scope.sha256),
-            })
-          : z.null(),
-      verdict: reviews
-        ? z.enum(['accepted', 'changes_requested', 'needs_user', 'incomplete']).nullable()
-        : z.null(),
-    }),
-  })
-  return { ...z.toJSONSchema(schema, { io: 'input', target: 'draft-7', unrepresentable: 'any' }) }
 }
 
-/** Only explicit user actions advance a frozen responsibility. */
+export function counterpartAgent(
+  task: Pick<CollaborationTask, 'owner' | 'reviewer'>,
+  actor: AgentId,
+): AgentId {
+  if (task.owner === task.reviewer) return task.owner
+  if (actor === task.owner) return task.reviewer
+  return task.owner
+}
+
+function acceptedPlanReview(task: CollaborationTask) {
+  const plan = task.planReference
+  const review = task.review
+  const reference = review?.planReference
+  if (
+    !plan ||
+    task.awaitingDelegationId ||
+    task.reviewerRebindRequired ||
+    review?.stage !== 'plan_review' ||
+    review.supplementPlanReturn ||
+    review.actor !== collaborationActor(task, 'plan_review') ||
+    review.verdict !== 'accepted' ||
+    !review.document?.chars ||
+    reference?.version !== plan.version ||
+    reference.document.sha256 !== plan.document.sha256
+  )
+    return undefined
+  return { plan, review, reference }
+}
+
+export function collaborationPlanAccepted(task: CollaborationTask): boolean {
+  const accepted = acceptedPlanReview(task)
+  const basis = collaborationWorkflowInputBasis(task)
+  if (!accepted || collaborationInputGate(task) || task.planInputSequence !== basis.inputSequence)
+    return false
+  const { plan, review, reference } = accepted
+  if (
+    task.planRevision &&
+    (task.planRevision.returnReview ||
+      review.inputSequence < task.planRevision.inputSequence ||
+      review.runId === task.planRevision.priorReviewRunId)
+  )
+    return false
+  if (review.inputSequence === basis.inputSequence) return true
+
+  const coverage = task.planAcceptanceCoverage
+  const settled = basis.settled
+  const sameReference = (ref: CollaborationPlanReference) =>
+    ref.version === plan.version &&
+    ref.sourceRunId === plan.sourceRunId &&
+    ref.sourceMessageId === plan.sourceMessageId &&
+    ref.document.id === plan.document.id &&
+    ref.document.sha256 === plan.document.sha256 &&
+    ref.document.bytes === plan.document.bytes &&
+    ref.document.chars === plan.document.chars
+  return Boolean(
+    task.kind === 'plan' &&
+    coverage &&
+    coverage.reviewRunId === review.runId &&
+    coverage.fromInputSequence === review.inputSequence &&
+    coverage.fromInputSequence < coverage.throughInputSequence &&
+    coverage.throughInputSequence === basis.inputSequence &&
+    settled?.inputSequence === coverage.throughInputSequence &&
+    settled.runId === coverage.producerRunId &&
+    sameReference(coverage.planReference) &&
+    sameReference(reference),
+  )
+}
+
+const sameCollaborationDocument = (
+  left: CollaborationDocument | undefined,
+  right: CollaborationDocument,
+) =>
+  left?.id === right.id &&
+  left.sha256 === right.sha256 &&
+  left.bytes === right.bytes &&
+  left.chars === right.chars
+
+export function collaborationAskAvailable(task: CollaborationTask): boolean {
+  return (
+    !task.ending &&
+    task.status !== 'running' &&
+    task.status !== 'complete' &&
+    !collaborationInputGate(task) &&
+    (task.automation === 'paused' || collaborationNextStage(task) === undefined)
+  )
+}
+
+/** The reviewer answers for a review checkpoint; other checkpoints use the reply actor. */
+export function collaborationAskActor(task: CollaborationTask) {
+  return task.stage === 'code_review'
+    ? collaborationActor(task, 'code_review')
+    : collaborationActor(task, 'reply')
+}
+
+/** Exact identity/digest equality for a frozen Plan reference. */
+function samePlanReference(
+  left: CollaborationPlanReference | undefined,
+  right: CollaborationPlanReference,
+): boolean {
+  return (
+    left?.version === right.version &&
+    left.sourceRunId === right.sourceRunId &&
+    left.sourceMessageId === right.sourceMessageId &&
+    left.document.id === right.document.id &&
+    left.document.sha256 === right.document.sha256 &&
+    left.document.bytes === right.document.bytes &&
+    left.document.chars === right.document.chars
+  )
+}
+
+function copyPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return Object.fromEntries(Object.entries(value))
+}
+
+/** Strips retired Relay fields and malformed legacy role fragments while preserving valid historical split-stages decoding. */
+export function stripRetiredCollaborationFields(value: unknown): unknown {
+  const copy = copyPlainRecord(value)
+  if (!copy) return value
+  delete copy.relayWorkRef
+  if (copy.rolePolicy !== undefined && copy.rolePolicy !== 'split-stages-v1') {
+    delete copy.rolePolicy
+  }
+  if (copy.stageRoles !== undefined && !taskStageRolesSchema.safeParse(copy.stageRoles).success) {
+    delete copy.stageRoles
+  }
+  const authCopy = copyPlainRecord(copy.authorization)
+  if (authCopy) {
+    delete authCopy.relayWorkRef
+    if (
+      authCopy.stageRoles !== undefined &&
+      !taskStageRolesSchema.safeParse(authCopy.stageRoles).success
+    ) {
+      delete authCopy.stageRoles
+    }
+    const basisCopy = copyPlainRecord(authCopy.replyIntentBasis)
+    if (basisCopy) {
+      if (
+        basisCopy.stageRoles !== undefined &&
+        !taskStageRolesSchema.safeParse(basisCopy.stageRoles).success
+      ) {
+        delete basisCopy.stageRoles
+      }
+      authCopy.replyIntentBasis = basisCopy
+    }
+    copy.authorization = authCopy
+  }
+  return copy
+}
+
+/** One action basis for both the review's own input and a settled role-control input. */
+export function collaborationCodeReviewCurrent(task: CollaborationTask): boolean {
+  const { review, reviewScopeRef, reviewControlCoverage: coverage } = task
+  if (
+    task.planRevision ||
+    collaborationInputGate(task) ||
+    review?.stage !== 'code_review' ||
+    review.verdict !== 'changes_requested'
+  )
+    return false
+  const basis = collaborationWorkflowInputBasis(task)
+  if (review.inputSequence === basis.inputSequence) return true
+  return Boolean(
+    coverage &&
+    coverage.reviewRunId === review.runId &&
+    coverage.reviewInputSequence === review.inputSequence &&
+    coverage.inputSequence === basis.inputSequence &&
+    coverage.reviewInputSequence <= coverage.priorInputSequence &&
+    coverage.priorInputSequence + 1 === coverage.inputSequence &&
+    sameCollaborationDocument(review.document, coverage.report) &&
+    sameCollaborationDocument(review.scopeRef, coverage.scope) &&
+    sameCollaborationDocument(reviewScopeRef, coverage.scope),
+  )
+}
+
+/** Only Phase 1 frozen replies can submit a structured input result. */
+export function collaborationInputOutcomeAllowed(
+  task: CollaborationTask,
+  auth: CollaborationTurnAuthorization | undefined,
+  outcome: CollaborationInputOutcome,
+): boolean {
+  if (isCollaborationOpenMode(task) || (auth?.stage ?? task.stage) === 'collaborate') return false
+  if (collaborationAskMode(task, auth)) return false
+  if (outcome === 'explanation_only')
+    return Boolean(
+      auth?.stage === 'reply' &&
+      !auth.userAuthority &&
+      !auth.supplementPlanAnswerReceiptId &&
+      !auth.supplementPlanReturn &&
+      auth.replyIntentBasis?.kind !== 'ask_only' &&
+      auth.replyIntentBasis?.askCheckpoint?.inputBasis &&
+      auth.inputProcessing?.pending?.inputId === auth.replyIntentBasis.inputId &&
+      auth.inputProcessing?.pending?.inputSequence === auth.inputSequence,
+    )
+  if (outcome === 'plan_revision_required' || outcome === 'repair_role_request') return false
+  const planning = collaborationPlanMode(task, auth)
+  return outcome !== 'processed' || !planning
+}
+
+/** Older native-workflow records retain their unresolved questions until proved processed. */
+export function collaborationInputProcessing(
+  task: CollaborationTask,
+): CollaborationInputProcessing {
+  if (task.inputProcessing) return task.inputProcessing
+  const decision =
+    task.status === 'questions' && task.runId !== task.review?.runId
+      ? {
+          runId: task.runId,
+          inputSequence: task.authorization?.inputSequence ?? task.inputSequence,
+          ...(task.sourceMessageId ? { messageId: task.sourceMessageId } : {}),
+        }
+      : task.review?.verdict === 'needs_user'
+        ? {
+            runId: task.review.runId,
+            inputSequence: task.review.inputSequence,
+            ...(task.runId === task.review.runId && task.sourceMessageId
+              ? { messageId: task.sourceMessageId }
+              : {}),
+          }
+        : undefined
+  return {
+    ...(decision ? { decision } : {}),
+    ...(task.stage === 'reply' &&
+    (task.status === 'running' ||
+      task.status === 'failed' ||
+      task.handledInputSequence < task.inputSequence)
+      ? {
+          pending: {
+            inputId: task.latestUserMessageId ?? task.taskMessageId,
+            inputSequence: task.inputSequence,
+          },
+        }
+      : {}),
+  }
+}
+
+export function collaborationInputGate(
+  task: CollaborationTask,
+): 'needs_reply' | 'queued' | 'processing' | 'incomplete' | undefined {
+  const input = collaborationInputProcessing(task)
+  const open = isCollaborationOpenMode(task)
+  if (
+    !open &&
+    task.stage === 'reply' &&
+    task.status === 'failed' &&
+    !(collaborationAskMode(task) && !input.pending) &&
+    (input.settled?.runId !== task.runId || input.settled.inputSequence !== task.inputSequence)
+  )
+    return 'incomplete'
+  if (!input.pending) return input.decision ? 'needs_reply' : undefined
+  if (task.status === 'failed')
+    return open ? (input.decision ? 'needs_reply' : undefined) : 'incomplete'
+  if ((task.stage === 'reply' || task.stage === 'collaborate') && task.status === 'running')
+    return 'processing'
+  return 'queued'
+}
+
+function hasCurrentUnreviewedPlan(task: CollaborationTask): boolean {
+  return Boolean(task.unreviewedPlanActor && task.planReference)
+}
+
+/** Recompute Phase 1 automatic step from current facts; Open Mode never auto-chains. */
+function collaborationResolvedNextStage(task: CollaborationTask): CollaborationStage | undefined {
+  if (isCollaborationOpenMode(task)) return undefined
+  if (task.planRevision?.returnReview) return task.planRevision.returnReview.stage
+  const basis = collaborationWorkflowInputBasis(task)
+  if (collaborationRequiresPlan(task)) {
+    if (!task.planReference || task.planInputSequence !== basis.inputSequence) return 'plan'
+    if (collaborationPlanAccepted(task)) return undefined
+    if (
+      task.review?.stage === 'plan_review' &&
+      task.review.inputSequence === basis.inputSequence &&
+      task.review.planReference?.version === task.planReference.version &&
+      task.review.verdict === 'changes_requested' &&
+      task.nextStage === 'plan'
+    )
+      return 'plan'
+    return 'plan_review'
+  }
+  return undefined
+}
+
+export function collaborationNextStage(task: CollaborationTask): CollaborationStage | undefined {
+  return deriveCollaborationDecision(task).nextStage
+}
+
+/** Resolve the acting Agent for both Phase 1 split stages and Open Mode collaboration. */
+export function collaborationActor(
+  task: Pick<
+    CollaborationTask,
+    | 'owner'
+    | 'reviewer'
+    | 'rolePolicy'
+    | 'stageRoles'
+    | 'kind'
+    | 'codeRunId'
+    | 'pendingWork'
+    | 'planRevision'
+  > &
+    Partial<
+      Pick<
+        CollaborationTask,
+        | 'openMode'
+        | 'lastCodeActor'
+        | 'unreviewedCodeActor'
+        | 'unreviewedPlanActor'
+        | 'planAuthor'
+        | 'review'
+        | 'status'
+        | 'runId'
+      >
+    >,
+  stage: CollaborationStage,
+) {
+  const roles = task.stageRoles
+  const defaultCodeAuthor = roles
+    ? roles.codeAuthor
+    : task.rolePolicy === 'split-stages-v1'
+      ? task.reviewer
+      : task.owner
+  const defaultCodeReviewer = roles
+    ? roles.codeReviewer
+    : task.rolePolicy === 'split-stages-v1'
+      ? task.owner
+      : task.reviewer
+  const defaultPlanAuthor = roles ? roles.planAuthor : task.owner
+  const defaultPlanReviewer = roles ? roles.planReviewer : task.reviewer
+
+  if (isCollaborationOpenMode(task)) {
+    if (stage === 'collaborate' || stage === 'reply' || stage === 'respond' || stage === 'repair')
+      return task.kind === 'review' && !task.lastCodeActor && stage === 'reply'
+        ? defaultCodeReviewer
+        : (task.lastCodeActor ?? defaultCodeAuthor)
+    if (stage === 'code_review')
+      return task.unreviewedCodeActor
+        ? counterpartAgent(task, task.unreviewedCodeActor)
+        : task.lastCodeActor
+          ? counterpartAgent(task, task.lastCodeActor)
+          : defaultCodeReviewer
+    if (stage === 'plan_review')
+      return task.unreviewedPlanActor
+        ? counterpartAgent(task, task.unreviewedPlanActor)
+        : task.planAuthor
+          ? counterpartAgent(task, task.planAuthor)
+          : defaultPlanReviewer
+    if (stage === 'implement')
+      return task.status === 'running'
+        ? (task.lastCodeActor ?? defaultCodeAuthor)
+        : task.review?.stage === 'plan_review' &&
+            task.review.verdict === 'accepted' &&
+            (!task.runId || task.review.runId === task.runId)
+          ? counterpartAgent(task, task.review.actor)
+          : (task.lastCodeActor ?? defaultCodeAuthor)
+    return task.planAuthor ?? defaultPlanAuthor
+  }
+
+  if (stage === 'reply' && task.planRevision) return collaborationActor(task, 'plan')
+  if (roles) {
+    if (stage === 'plan') return roles.planAuthor
+    if (stage === 'plan_review') return roles.planReviewer
+    if (stage === 'code_review') return roles.codeReviewer
+    if (stage === 'reply')
+      return task.kind === 'review'
+        ? roles.codeReviewer
+        : task.kind === 'plan' && !task.codeRunId && !task.pendingWork
+          ? roles.planAuthor
+          : roles.codeAuthor
+    return roles.codeAuthor
+  }
+  if (task.rolePolicy === 'split-stages-v1') {
+    if (stage === 'plan' || stage === 'code_review') return task.owner
+    if (stage === 'reply')
+      return task.kind === 'review' ||
+        (task.kind === 'plan' && !task.codeRunId && !task.pendingWork)
+        ? task.owner
+        : task.reviewer
+    return task.reviewer
+  }
+  return stage === 'plan_review' || stage === 'code_review'
+    ? task.reviewer
+    : stage === 'reply' && task.kind === 'review'
+      ? task.reviewer
+      : task.owner
+}
+
+/** Shared parent target resolver used identically by Main sync UI badges and Utility dispatch. */
+export function resolveMainChatSyncTarget(
+  primaryAgentId: AgentId,
+  task?: Pick<
+    CollaborationTask,
+    | 'owner'
+    | 'reviewer'
+    | 'rolePolicy'
+    | 'stageRoles'
+    | 'kind'
+    | 'codeRunId'
+    | 'pendingWork'
+    | 'planRevision'
+    | 'openMode'
+    | 'lastCodeActor'
+    | 'unreviewedCodeActor'
+    | 'unreviewedPlanActor'
+    | 'planAuthor'
+    | 'review'
+    | 'status'
+    | 'runId'
+  >,
+): AgentId {
+  return task ? collaborationActor(task, 'reply') : primaryAgentId
+}
+
+export function collaborationStageLabel(
+  stage: CollaborationStage,
+  kind?: HistoricalPactSkill,
+): string {
+  return {
+    plan: 'Update the plan',
+    plan_review: 'Review the current plan',
+    implement: kind === 'build' ? 'Implement the task' : 'Implement the accepted plan',
+    code_review: 'Review the current changes',
+    collaborate: 'Continue collaboration',
+    respond: 'Respond to the review',
+    repair: 'Repair the reviewed changes',
+    reply: 'Reply to your message',
+  }[stage]
+}
+
+export function collaborationActionPrompt(
+  task: Pick<CollaborationTask, 'stage' | 'kind' | 'planVersion' | 'review'>,
+  action?: CollaborationAction,
+  selectedFindingIds?: readonly string[],
+): string {
+  if (task.stage === 'plan_review')
+    return task.planVersion > 0 ? `Review Plan v${task.planVersion}.` : 'Review the current plan.'
+  if (task.stage === 'plan')
+    return task.planVersion > 0
+      ? `Update Plan v${task.planVersion} based on the review.`
+      : 'Draft the plan.'
+  if (task.stage === 'implement')
+    return task.planVersion > 0 ? `Implement Plan v${task.planVersion}.` : 'Implement the task.'
+  if (task.stage === 'code_review') return 'Review the latest code changes.'
+  if (task.stage === 'collaborate') {
+    if (
+      (action === 'fix' || action === 'retry') &&
+      selectedFindingIds &&
+      selectedFindingIds.length > 0
+    ) {
+      const normalizedIds = selectedReviewFindingIdsSchema.parse(selectedFindingIds)
+      const count = normalizedIds.length
+      const noun = count === 1 ? 'finding' : 'findings'
+      const ids = normalizedIds.join(', ')
+      if (task.review?.stage === 'plan_review') {
+        return task.planVersion > 0
+          ? `Update Plan v${task.planVersion} for ${count} selected review ${noun} (${ids}).`
+          : `Update the plan for ${count} selected review ${noun} (${ids}).`
+      }
+      return `Fix ${count} selected review ${noun} (${ids}).`
+    }
+    if (action === 'fix')
+      return task.review?.stage === 'plan_review' && task.planVersion > 0
+        ? `Update Plan v${task.planVersion} based on the review.`
+        : 'Fix the issues from code review.'
+    return 'Continue with the previous request.'
+  }
+  return `${collaborationStageLabel(task.stage, task.kind)}.`
+}
+
+export interface CollaborationStageLimit {
+  stage: 'plan_review' | 'code_review' | 'repair'
+  used: number
+  maximum: number
+}
+
+/** The projection and actual reservation use the same stage allowance. */
+function collaborationStageLimit(
+  task: CollaborationTask,
+  stage: CollaborationStage | undefined,
+  limits: CollaborationLimits,
+): CollaborationStageLimit | undefined {
+  if (stage === 'plan_review' && task.discussionRounds >= limits.maxDiscussionRounds)
+    return { stage, used: task.discussionRounds, maximum: limits.maxDiscussionRounds }
+  if (stage === 'code_review' && task.reviewCycles >= limits.maxReviewCycles)
+    return { stage, used: task.reviewCycles, maximum: limits.maxReviewCycles }
+  if (
+    stage === 'repair' &&
+    (!task.pendingWork || task.pendingWork.repairReservationReleased) &&
+    task.repairAttempts >= limits.maxRepairAttempts
+  )
+    return { stage, used: task.repairAttempts, maximum: limits.maxRepairAttempts }
+  return undefined
+}
+
+export interface CollaborationDecision {
+  inputGate: ReturnType<typeof collaborationInputGate>
+  nextStage: CollaborationStage | undefined
+  nextActor: AgentId | undefined
+  availableActions: CollaborationAction[]
+  continuationLimit: CollaborationStageLimit | undefined
+}
+
+/**
+ * Returns the active review eligible for `fix` or direct post-review actions.
+ * In Open Mode, an unresolved `changes_requested` review stays actionable across
+ * pure Q&A `collaborate` turns that produced neither code changes nor a newer plan.
+ */
+type UnresolvedReviewTask = Pick<
+  CollaborationTask,
+  | 'openMode'
+  | 'kind'
+  | 'runId'
+  | 'review'
+  | 'codeRunId'
+  | 'unreviewedCodeActor'
+  | 'unreviewedPlanActor'
+  | 'planReference'
+  | 'planVersion'
+> & {
+  readonly stage?: CollaborationStage | undefined
+  readonly pauseReason?: CollaborationTask['pauseReason'] | undefined
+}
+
+export function activeUnresolvedReview(
+  task: UnresolvedReviewTask,
+): CollaborationReview | undefined {
+  if (!task.review) return undefined
+  if (task.review.supersededByRestore || task.review.resolvedByRunId) return undefined
+  if (task.review.runId === task.runId) return task.review
+  if (isUnimplementedAcceptedOpenPlanReview(task)) return task.review
+  if (!isCollaborationOpenMode(task) || task.review.verdict !== 'changes_requested') {
+    return undefined
+  }
+  if (task.review.stage === 'code_review') {
+    if (task.unreviewedCodeActor) return undefined
+    if (task.codeRunId && task.codeRunId === task.runId) return undefined
+    return task.review
+  }
+  if (task.review.stage === 'plan_review') {
+    const reviewedRef = task.review.planReference
+    if (reviewedRef) {
+      if (task.planVersion > reviewedRef.version) return undefined
+      if (
+        task.planReference &&
+        (task.planReference.version !== reviewedRef.version ||
+          task.planReference.sourceRunId !== reviewedRef.sourceRunId ||
+          task.planReference.document.sha256 !== reviewedRef.document.sha256)
+      ) {
+        return undefined
+      }
+    } else if (task.unreviewedPlanActor) {
+      return undefined
+    }
+    if (task.planReference && task.planReference.sourceRunId === task.runId) return undefined
+    return task.review
+  }
+  return undefined
+}
+
+function isUnimplementedAcceptedOpenPlanReview(task: UnresolvedReviewTask): boolean {
+  return Boolean(
+    isCollaborationOpenMode(task) &&
+    task.stage === 'implement' &&
+    task.pauseReason === 'user' &&
+    task.review &&
+    !task.review.supersededByRestore &&
+    !task.review.resolvedByRunId &&
+    task.review.stage === 'plan_review' &&
+    task.review.verdict === 'accepted' &&
+    !task.unreviewedCodeActor &&
+    !task.unreviewedPlanActor &&
+    task.codeRunId !== task.runId &&
+    (!task.review.planReference || task.review.planReference.version === task.planVersion),
+  )
+}
+
+function isLegacyPendingBuildWrite(task: CollaborationTask): boolean {
+  return (
+    task.kind === 'build' &&
+    !task.openMode &&
+    Boolean(
+      task.pendingWork &&
+      (task.pendingWork.stage === 'implement' || task.pendingWork.stage === 'repair'),
+    )
+  )
+}
+
+/**
+ * True when an inactive Phase 1 `plan_review` task paused with a retired reviewer still holds
+ * an unanswered `needs_reply` decision from that retired reviewer and no pending user input.
+ */
+export function collaborationRebindClearsRetiredReviewerDecision(task: CollaborationTask): boolean {
+  const decision = task.inputProcessing?.decision
+  return Boolean(
+    !isCollaborationOpenMode(task) &&
+    !task.ending &&
+    task.status !== 'complete' &&
+    !task.awaitingDelegationId &&
+    task.reviewerRebindRequired &&
+    task.automation === 'paused' &&
+    collaborationInputGate(task) === 'needs_reply' &&
+    Boolean(decision) &&
+    (task.stage === 'plan_review' ||
+      (task.stage === 'reply' &&
+        decision?.actor === task.reviewer &&
+        (decision?.roleId !== undefined
+          ? decision.roleId === (task.reviewerRoleId ?? 'builtin:advisor')
+          : task.owner !== task.reviewer))) &&
+    !task.inputProcessing?.pending,
+  )
+}
+
+/** Resolve next step and available user Proposal actions from current task facts. */
+export function deriveCollaborationDecision(
+  task: CollaborationTask,
+  limits?: CollaborationLimits,
+): CollaborationDecision {
+  const inputGate = collaborationInputGate(task)
+  const open = isCollaborationOpenMode(task)
+  const retiredBuild = task.kind === 'build'
+  const legacyPendingBuild = isLegacyPendingBuildWrite(task)
+  const gated = Boolean(
+    task.ending ||
+    task.status === 'complete' ||
+    inputGate ||
+    retiredBuild ||
+    task.awaitingDelegationId,
+  )
+  const nextStage =
+    gated || open || task.reviewerRebindRequired ? undefined : collaborationResolvedNextStage(task)
+  const continuationLimit =
+    limits && !open && !gated && !task.reviewerRebindRequired && task.status !== 'running'
+      ? collaborationStageLimit(task, task.status === 'failed' ? task.stage : nextStage, limits)
+      : undefined
+  const availableActions: CollaborationAction[] = []
+
+  if (!task.ending && task.status !== 'complete' && !inputGate && retiredBuild) {
+    if (legacyPendingBuild && task.status === 'failed') availableActions.push('retry')
+  } else if (collaborationRebindClearsRetiredReviewerDecision(task)) {
+    availableActions.push('rebind_plan_reviewer')
+  } else if (
+    !task.ending &&
+    task.status !== 'complete' &&
+    !inputGate &&
+    !task.awaitingDelegationId
+  ) {
+    if (!open && task.reviewerRebindRequired && task.automation === 'paused') {
+      availableActions.push('rebind_plan_reviewer')
+    } else if (task.status === 'failed') {
+      if (continuationLimit?.stage === 'plan_review') availableActions.push('continue_plan_review')
+      else if (!continuationLimit) availableActions.push('retry')
+    } else if (task.status !== 'running') {
+      if (open) {
+        const latestReview = activeUnresolvedReview(task)
+        if (latestReview?.stage === 'code_review') {
+          if (latestReview.verdict === 'changes_requested') availableActions.push('fix')
+          if (hasCurrentUnreviewedPlan(task)) availableActions.push('review_plan')
+        } else if (latestReview?.stage === 'plan_review') {
+          if (latestReview.verdict === 'accepted') availableActions.push('execute')
+          else if (latestReview.verdict === 'changes_requested') availableActions.push('fix')
+          if (task.unreviewedCodeActor) availableActions.push('review_code')
+        } else {
+          const hasPlan = hasCurrentUnreviewedPlan(task)
+          const hasCode = Boolean(task.unreviewedCodeActor)
+          if (
+            hasCode &&
+            task.codeRunId === task.runId &&
+            task.planReference?.sourceRunId !== task.runId
+          ) {
+            availableActions.push('review_code')
+            if (hasPlan) availableActions.push('review_plan')
+          } else {
+            if (hasPlan) availableActions.push('review_plan')
+            if (hasCode) availableActions.push('review_code')
+          }
+        }
+      } else if (collaborationPlanAccepted(task)) {
+        availableActions.push('execute')
+      } else if (nextStage === 'plan_review') {
+        if (continuationLimit) availableActions.push('continue_plan_review')
+        else availableActions.push('review_plan')
+      } else if (nextStage === 'plan' && task.automation === 'paused') {
+        availableActions.push('resume')
+      }
+    }
+  }
+
+  return {
+    inputGate,
+    nextStage,
+    nextActor: nextStage ? collaborationActor(task, nextStage) : undefined,
+    availableActions,
+    continuationLimit,
+  }
+}
+
+export function collaborationAvailableActions(task: CollaborationTask): CollaborationAction[] {
+  return deriveCollaborationDecision(task).availableActions
+}
+
+export function collaborationContinuationLimit(
+  task: CollaborationTask,
+  limits: CollaborationLimits,
+): CollaborationStageLimit | undefined {
+  return deriveCollaborationDecision(task, limits).continuationLimit
+}
+
+export type CollaborationTransitionReason =
+  | { kind: 'limit'; limit: CollaborationStageLimit }
+  | {
+      kind:
+        | 'ended'
+        | 'complete'
+        | 'recorded_control_action'
+        | 'recovery_only'
+        | 'input_pending'
+        | 'not_paused'
+        | 'running'
+        | 'paused'
+        | 'plan_not_accepted'
+        | 'review_not_current'
+        | 'no_next_step'
+        | 'unavailable_action'
+    }
+
+export class CollaborationTransitionError extends Error {
+  constructor(
+    readonly reason: CollaborationTransitionReason,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'CollaborationTransitionError'
+  }
+}
+
+/** Advance Phase 1 automatically between plan and plan_review. Open Mode never auto-chains. */
+export function advanceAutomaticCollaboration(
+  task: CollaborationTask,
+  limits: CollaborationLimits,
+): CollaborationTask {
+  if (task.kind === 'build')
+    throw new CollaborationTransitionError(
+      { kind: 'no_next_step' },
+      '/build has been retired; historical /build tasks are read-only.',
+    )
+  if (isCollaborationOpenMode(task))
+    throw new CollaborationTransitionError(
+      { kind: 'no_next_step' },
+      'Open collaboration does not auto-advance.',
+    )
+  if (task.ending)
+    throw new CollaborationTransitionError(
+      { kind: 'ended' },
+      'This task has already ended. Start a new task instead.',
+    )
+  if (task.status === 'complete')
+    throw new CollaborationTransitionError(
+      { kind: 'complete' },
+      'This collaboration is already complete.',
+    )
+  if (task.status === 'running')
+    throw new CollaborationTransitionError(
+      { kind: 'running' },
+      'The current Agent is still working.',
+    )
+  if (task.automation === 'paused')
+    throw new CollaborationTransitionError(
+      { kind: 'paused' },
+      'Continue collaboration before starting its next action.',
+    )
+  const decision = deriveCollaborationDecision(task, limits)
+  if (decision.inputGate)
+    throw new CollaborationTransitionError(
+      { kind: 'input_pending' },
+      'Reply to the questions and wait until your reply has been processed before continuing collaboration.',
+    )
+  if (decision.continuationLimit)
+    throw new CollaborationTransitionError(
+      { kind: 'limit', limit: decision.continuationLimit },
+      'Plan review limit reached.',
+    )
+  const stage = decision.nextStage
+  if (stage !== 'plan' && stage !== 'plan_review')
+    throw new CollaborationTransitionError(
+      { kind: 'no_next_step' },
+      'This task has no next automatic step.',
+    )
+  const next = structuredClone(task)
+  if (stage === 'plan_review') next.discussionRounds++
+  next.stage = stage
+  next.actor = collaborationActor(next, stage)
+  next.status = 'running'
+  next.nextStage = undefined
+  next.authorization = undefined
+  next.notice = undefined
+  next.revision++
+  return collaborationTaskSchema.parse(next)
+}
+
+/** Reserve counters before dispatch; proven-unsent reservations alone may be released. */
 export function advanceCollaboration(
   task: CollaborationTask,
   action: CollaborationAction,
   limits: CollaborationLimits,
+  options?: { rebindReviewer?: { agentId: AgentId; displayName: string } },
 ): CollaborationTask {
-  if (
-    task.status === 'running' ||
-    (task.status === 'complete' && !(action === 'continue' && !collaborationRequiresPlan(task)))
-  )
-    throw new Error('This task has no pending action.')
+  if (task.kind === 'build' && !(action === 'retry' && isLegacyPendingBuildWrite(task)))
+    throw new CollaborationTransitionError(
+      { kind: 'unavailable_action' },
+      '/build has been retired; historical /build tasks are read-only.',
+    )
+  if (task.ending)
+    throw new CollaborationTransitionError(
+      { kind: 'ended' },
+      'This task has already ended. Start a new task instead.',
+    )
+  if (task.status === 'complete')
+    throw new CollaborationTransitionError(
+      { kind: 'complete' },
+      'This collaboration is already complete.',
+    )
+  if (action === 'recover_plan')
+    throw new CollaborationTransitionError(
+      { kind: 'recovery_only' },
+      'Plan recovery checks the original source; it cannot advance collaboration.',
+    )
+  const decision = deriveCollaborationDecision(task, limits)
   const next = structuredClone(task)
-  if (action === 'pause') {
-    next.pausedStatus =
-      task.status === 'paused'
-        ? task.pausedStatus
-        : task.status === 'ready'
-          ? 'ready'
-          : task.status === 'failed'
-            ? 'failed'
-            : task.status === 'questions'
-              ? 'questions'
-              : 'waiting'
-    next.status = 'paused'
-    next.revision++
-    return next
-  }
-  if (action === 'resume') {
-    if (task.status !== 'paused') throw new Error('This task is not paused.')
-    next.status = task.pausedStatus ?? 'waiting'
-    next.pausedStatus = undefined
-    next.revision++
-    return next
-  }
-  if (task.status === 'paused') throw new Error('Resume this task before dispatching.')
-  if (action === 'submit_report') {
-    if (task.status !== 'failed' || !task.reportFailure || !task.sourceMessageId)
-      throw new Error('There is no completed report to submit.')
-    next.reportRecovery = {
-      ...(task.reportRecovery ?? {
-        sourceRunId: task.runId,
-        sourceMessageId: task.sourceMessageId,
-        sourceContentRevision: 0,
-      }),
-      failureReason: task.notice && task.notice.length <= 512 ? task.notice : undefined,
-      failureDocument: task.noticeDocument,
-    }
-  } else if (action === 'execute') {
-    if (task.kind !== 'plan' || task.status !== 'ready' || !(task.plan || task.planDocument))
-      throw new Error('The current plan has not been accepted.')
-    next.stage = 'implement'
-    next.actor = task.implementer
-    next.duty = 'stage_result'
-    next.resumePhase = undefined
-    next.approvedPlanVersion = task.planVersion
-  } else if (action === 'retry') {
-    if (task.status !== 'failed') throw new Error('This task cannot be retried.')
-    if (task.stage === 'repair') next.repairAttempts++
-    else if (task.stage === 'implement' && !task.resumePhase?.unstarted) {
-      next.stage = 'repair'
-      next.actor = task.implementer
-      next.duty = 'stage_result'
-      next.repairAttempts++
-    } else if (task.stage === 'review') {
-      if (!task.releasedReservation || !task.rereview) next.reviewCycles++
-      if (!task.releasedReservation) next.rereview = false
-    } else if (
-      task.stage === 'discuss' &&
-      task.releasedReservation &&
-      task.actor !== task.primary
-    ) {
+  const open = isCollaborationOpenMode(next)
+  const rebindClearsRetiredReviewerDecision =
+    action === 'rebind_plan_reviewer' && collaborationRebindClearsRetiredReviewerDecision(next)
+  if (decision.inputGate && !rebindClearsRetiredReviewerDecision)
+    throw new CollaborationTransitionError(
+      { kind: 'input_pending' },
+      'Reply to the questions and wait until your reply has been processed before continuing collaboration.',
+    )
+  if (task.status === 'running')
+    throw new CollaborationTransitionError(
+      { kind: 'running' },
+      'The current Agent is still working.',
+    )
+  if (task.awaitingDelegationId)
+    throw new CollaborationTransitionError(
+      { kind: 'running' },
+      'Wait for the delegated role to finish before advancing this task.',
+    )
+
+  if (action === 'retry') {
+    const legacyPendingAfterReply =
+      !next.openMode &&
+      Boolean(next.pendingWork) &&
+      (next.pendingWork?.stage === 'implement' || next.pendingWork?.stage === 'repair') &&
+      (task.status === 'waiting' || task.status === 'ready') &&
+      !decision.inputGate
+    if (task.status !== 'failed' && !legacyPendingAfterReply)
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Only a stopped or failed turn can be retried.',
+      )
+    if (legacyPendingAfterReply && next.pendingWork) {
+      next.stage = next.pendingWork.stage
+      next.actor = collaborationActor(next, next.pendingWork.stage)
+    } else if (!open && next.stage === 'plan_review') {
+      const limit = collaborationStageLimit(next, 'plan_review', limits)
+      if (limit)
+        throw new CollaborationTransitionError(
+          { kind: 'limit', limit },
+          'Plan review limit reached.',
+        )
       next.discussionRounds++
-      next.discussionHalf = true
     }
-  } else if (action === 'respond' || action === 'repair') {
-    if (
-      collaborationRequiresPlan(task) ||
-      collaborationPendingWork(task) ||
-      collaborationPendingPhase(task).stage !== 'review' ||
-      task.ledgerOpenCount + task.ledgerAwaitingCount === 0
-    )
-      throw new Error('This review has no pending opinions.')
-    if (action === 'repair' && (task.questionPendingCount || task.unansweredCount))
-      throw new Error('Settle the required user questions before repairing code.')
-    next.stage = action
-    next.actor = task.implementer
-    next.duty = 'stage_result'
-    next.resumePhase = undefined
-    if (task.nextCycle) next.reviewCycles++
-    next.nextCycle = false
-    if (action === 'repair') next.repairAttempts++
-  } else if (action === 'continue') {
-    const phase = collaborationPendingPhase(task)
-    const pendingWork = collaborationPendingWork(task)
-    if (collaborationRequiresPlan(task)) {
-      next.stage = 'discuss'
-      next.actor = task.actor === task.primary ? otherAgent(task.primary) : task.primary
-      next.duty = undefined
-      if (next.actor !== task.primary) {
-        next.discussionRounds++
-        next.discussionHalf = true
-      } else next.discussionHalf = false
-    } else if (pendingWork) {
-      if (task.questionPendingCount || task.unansweredCount)
-        throw new Error('Settle the required user questions before resuming work.')
-      next.stage = pendingWork.stage
-      next.actor = pendingWork.actor
-      next.resumePhase = undefined
-      next.duty = 'stage_result'
-    } else if (['implement', 'repair', 'respond', 'supplement', 'review'].includes(task.stage)) {
-      next.stage = 'review'
-      next.actor = task.reviewer
-      next.duty = 'code_review'
-      next.resumePhase = undefined
-      next.rereview = phase.stage === 'repair' || phase.stage === 'respond'
-      if (!next.rereview) next.reviewCycles++
-    } else throw new Error('Choose a response or repair action.')
-  } else throw new Error('This task action is unavailable.')
-  if (
-    (next.discussionRounds > task.discussionRounds &&
-      next.discussionRounds > limits.maxDiscussionRounds) ||
-    (next.reviewCycles > task.reviewCycles && next.reviewCycles > limits.maxReviewCycles) ||
-    (next.repairAttempts > task.repairAttempts && next.repairAttempts > limits.maxRepairAttempts)
-  )
-    throw new Error('The configured collaboration limit has been reached.')
-  next.priorResult = task.result ?? task.priorResult
-  next.priorResultDocument = task.resultDocument ?? task.priorResultDocument
-  next.result = undefined
-  next.resultDocument = undefined
-  next.authorization = undefined
-  next.status = 'running'
-  next.revision++
-  next.notice = undefined
-  next.releasedReservation = false
-  if (action !== 'submit_report') {
-    next.reportRecovery = undefined
-    next.reportFailure = undefined
+    if (open && next.stage === 'reply') next.stage = 'collaborate'
+    next.automation = 'active'
+    next.pauseReason = undefined
+    next.status = 'running'
+    next.nextStage = undefined
+    next.authorization = undefined
+    next.notice = undefined
+    next.revision++
+    return collaborationTaskSchema.parse(next)
   }
-  next.previousRunId = task.runId
-  return collaborationTaskSchema.parse(next)
-}
 
-export interface CollaborationSettlementFacts {
-  reviewInputSequence?: number
-  planApplied?: boolean
-  planChanged?: boolean
-  acceptedReview?: boolean
-  ledgerRevision: number
-  ledgerOpenCount: number
-  ledgerAwaitingCount: number
-  doneTodoCount: number
-  unansweredCount: number
-  questionPendingCount: number
-  inputSequence: number
-  processedWatermark: number
-}
-/** Repository supplies these facts after validating/applying the complete persistent ledger in one transaction. */
-export function settleCollaboration(
-  task: CollaborationTask,
-  result: CollaborationResult,
-  facts?: CollaborationSettlementFacts,
-): CollaborationTask {
-  const duty = task.authorization?.duty ?? collaborationSubmission(task)
-  if (result.submission !== duty) throw new Error('The result does not match the frozen duty.')
-  const next = structuredClone(task)
-  if (facts)
-    Object.assign(next, {
-      ledgerRevision: facts.ledgerRevision,
-      ledgerOpenCount: facts.ledgerOpenCount,
-      ledgerAwaitingCount: facts.ledgerAwaitingCount,
-      doneTodoCount: facts.doneTodoCount,
-      unansweredCount: facts.unansweredCount,
-      questionPendingCount: facts.questionPendingCount,
-      inputSequence: facts.inputSequence,
-      processedWatermark: facts.processedWatermark,
-    })
-  const publishes = duty === 'plan_submission' || duty === 'plan_adoption'
-  const adoptionAccepted =
-    duty === 'plan_adoption' && typeof result.plan === 'object' && result.verdict === 'accepted'
-  const reviews = duty === 'plan_review' || duty === 'code_review' || adoptionAccepted
-  if (publishes) {
-    if (result.plan === undefined && !facts?.planApplied)
-      throw new Error(
-        'Every planning response must submit a complete plan or exact unchanged reference.',
+  let stage: CollaborationStage | undefined
+  let actor: AgentId | undefined
+
+  if (action === 'resume') {
+    if (task.automation !== 'paused' || open || decision.nextStage !== 'plan')
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'No paused plan update can be resumed here.',
       )
-    if (!facts?.planApplied && result.plan !== undefined) {
-      const submitted = collaborationSubmittedPlan(task, result)
-      if (!(task.plan || task.planDocument) && task.actor !== task.drafter)
-        throw new Error('Only the specified drafter can publish the initial plan.')
-      if ((task.plan || task.planDocument) && task.actor !== task.primary)
-        throw new Error('Only the Primary can maintain the plan.')
-      if (typeof result.plan === 'string' && submitted !== task.plan) {
-        next.plan = submitted
-        next.planDocument = undefined
-        next.planReference = undefined
-        next.planVersion++
-        next.planAuthor = task.actor
-        next.reviewedPlan = undefined
-        next.approvedPlanVersion = undefined
-        next.reviewedTodoRevision = undefined
-      }
-    }
-    if (
-      duty === 'plan_adoption' &&
-      typeof result.plan === 'string' &&
-      result.verdict === 'accepted'
-    )
-      throw new Error('A revised initial plan requires peer review.')
-  } else if (result.plan !== undefined) throw new Error('This duty cannot publish a plan.')
-  if (duty === 'plan_review' || adoptionAccepted) {
-    if (!result.reviewedPlan)
-      throw new Error('A plan review must identify the exact reviewed plan.')
-    collaborationSubmittedPlan(task, { ...result, plan: result.reviewedPlan })
-  }
-  if (
-    duty === 'code_review' &&
-    task.authorization?.reviewScopeRef &&
-    result.reviewScopeRef?.id !== task.authorization.reviewScopeRef.id
-  )
-    throw new Error('Code review must identify its frozen scope.')
-  if ((duty === 'plan_review' || duty === 'code_review') && !result.verdict)
-    throw new Error('Formal review requires a verdict.')
-  if (!reviews && duty !== 'plan_adoption' && result.verdict !== undefined)
-    throw new Error('A response cannot claim review acceptance.')
-  const noUnresolved =
-    next.ledgerOpenCount === 0 &&
-    next.ledgerAwaitingCount === 0 &&
-    next.unansweredCount === 0 &&
-    next.processedWatermark === next.inputSequence
-  if (reviews && result.verdict === 'accepted') {
-    const frozenResolved =
-      next.ledgerOpenCount === 0 &&
-      next.ledgerAwaitingCount === 0 &&
-      next.unansweredCount === 0 &&
-      next.processedWatermark >= (facts?.reviewInputSequence ?? next.inputSequence)
-    if (result.outcome !== 'complete' || !facts?.acceptedReview || !frozenResolved)
-      throw new Error(
-        'Review acceptance requires a completed review and its complete frozen input scope to be resolved.',
+    stage = 'plan'
+    actor = collaborationActor(next, 'plan')
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'execute') {
+    const openPlanAccepted =
+      open &&
+      !next.awaitingDelegationId &&
+      !next.reviewerRebindRequired &&
+      (next.review?.runId === next.runId || isUnimplementedAcceptedOpenPlanReview(next)) &&
+      next.review?.stage === 'plan_review' &&
+      next.review.verdict === 'accepted' &&
+      Boolean(next.review.document?.chars)
+    if (!((!open && collaborationPlanAccepted(next)) || openPlanAccepted))
+      throw new CollaborationTransitionError(
+        { kind: 'plan_not_accepted' },
+        'The current plan is not ready for implementation.',
       )
-    if (duty !== 'code_review') next.reviewedPlan = result.reviewedPlan
-    next.reviewedTodoRevision = next.ledgerRevision
-    next.reviewedInputWatermark = next.processedWatermark
-  }
-  if (facts?.planChanged) {
-    next.reviewedPlan = undefined
-    next.reviewedTodoRevision = undefined
-    next.reviewedInputWatermark = undefined
-    next.approvedPlanVersion = undefined
-  }
-  next.result = result
-  next.resultDocument = undefined
-  next.resultFeedbackCount = result.todoDeltas.length
-  next.resultHasOpenDecision = next.unansweredCount > 0
-  next.reportFailure = undefined
-  next.reportRecovery = undefined
-  next.priorResult = undefined
-  next.priorResultDocument = undefined
-  next.notice = undefined
-  next.noticeDocument = undefined
-  next.revision++
-  if (
-    duty === 'stage_result' &&
-    !task.reportRecovery &&
-    (task.stage === 'implement' || task.stage === 'repair')
-  )
-    next.resumePhase =
-      result.outcome === 'complete'
-        ? undefined
-        : {
-            stage: task.stage,
-            actor: task.actor,
-            status:
-              result.outcome === 'needs_user'
-                ? 'questions'
-                : result.outcome === 'blocked'
-                  ? 'failed'
-                  : 'waiting',
-            workPending: true,
-          }
-  if (result.outcome === 'paused') {
-    next.status = 'paused'
-    next.notice = result.summary
-    return next
-  }
-  if (result.outcome === 'blocked') {
-    next.status = 'failed'
-    next.notice = result.summary
-    return next
-  }
-  if (result.outcome === 'needs_user' || next.unansweredCount > 0) {
-    next.status = 'questions'
-    return next
-  }
-  if (collaborationRequiresPlan(task)) {
-    const accepted = Boolean(
-      next.reviewedPlan &&
-      next.reviewedPlan.version === next.planVersion &&
-      next.reviewedPlan.sha256 === next.planReference?.sha256,
-    )
-    next.status = accepted && noUnresolved ? 'ready' : 'waiting'
-  } else if (reviews && duty === 'code_review') {
-    next.status =
-      result.verdict === 'accepted' && noUnresolved && !collaborationPendingWork(next)
-        ? 'complete'
-        : 'waiting'
-    next.nextCycle = task.rereview && next.status !== 'complete'
-  } else next.status = 'waiting'
-  return collaborationTaskSchema.parse(next)
-}
-
-export const collaborationToolJsonSchema = (task: CollaborationTask): Record<string, unknown> => {
-  const schema = collaborationOutputSchema(task)
-  const properties = schema.properties
-  if (!properties || typeof properties !== 'object' || Array.isArray(properties))
-    throw new Error('Report schema is unavailable.')
-  const result = Reflect.get(properties, 'result')
-  if (!result || typeof result !== 'object' || Array.isArray(result))
-    throw new Error('Report schema is unavailable.')
-  return { ...result }
-}
-
-/** Send stays read-only and routes answers to a frozen responsibility, never through an implicit Primary Turn. */
-export function prepareCollaborationSupplement(
-  task: CollaborationTask,
-  actor: 'claude' | 'codex',
-  _limits: CollaborationLimits,
-  planningAction?: 'maintain_plan' | 'review_plan',
-): CollaborationTask {
-  const next = structuredClone(task)
-  if (
-    planningAction &&
-    (!collaborationRequiresPlan(task) ||
-      actor !== (planningAction === 'maintain_plan' ? task.primary : otherAgent(task.primary)))
-  )
-    throw new Error('This planning purpose is unavailable.')
-  if (collaborationRequiresPlan(task)) {
-    next.stage = task.plan || task.planDocument ? 'discuss' : 'draft'
-    next.actor = actor
-    next.duty = undefined
-    next.duty = collaborationSubmission(next)
-    next.resumePhase = undefined
-  } else {
-    const phase = collaborationPendingPhase(task)
-    const pendingWork = collaborationPendingWork(task)
-    next.resumePhase = task.resumePhase ?? {
-      stage: collaborationResumePhaseSchema.shape.stage.parse(
-        phase.stage === 'clarify' || phase.stage === 'supplement' ? 'respond' : phase.stage,
-      ),
-      actor: phase.actor,
-      status:
-        task.status === 'ready'
-          ? 'ready'
-          : task.status === 'failed'
-            ? 'failed'
-            : task.status === 'questions'
-              ? 'questions'
-              : 'waiting',
-      ...(pendingWork ? { workPending: true } : {}),
-    }
-    next.actor = actor
-    if (actor === task.reviewer && (phase.stage === 'review' || task.unansweredCount > 0)) {
-      next.stage = 'review'
-      next.duty = 'code_review'
+    actor = open
+      ? Boolean(next.reviewerRoleId) || next.owner === next.reviewer
+        ? next.owner
+        : counterpartAgent(next, next.review!.actor)
+      : collaborationActor(next, 'implement')
+    stage = 'implement'
+    next.openMode = true
+    next.lastCodeActor = actor
+    next.unreviewedPlanActor = undefined
+    next.pendingWork = undefined
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'rebind_plan_reviewer') {
+    if (open || !next.reviewerRebindRequired || task.automation !== 'paused')
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Plan reviewer rebinding is not required.',
+      )
+    if (options?.rebindReviewer) {
+      next.reviewer = options.rebindReviewer.agentId
+      next.reviewerRoleDisplayName = options.rebindReviewer.displayName
     } else {
-      next.stage = 'supplement'
-      next.duty = 'stage_result'
+      next.reviewerRoleDisplayName = 'Chief Advisor'
+    }
+    next.reviewerRoleId = 'builtin:advisor'
+    next.reviewerRoleSlug = 'advisor'
+    next.reviewerRebindRequired = undefined
+    next.review = undefined
+    next.reviewControlCoverage = undefined
+    if (rebindClearsRetiredReviewerDecision && next.inputProcessing) {
+      next.inputProcessing.decision = undefined
+    }
+    stage = next.planReference ? 'plan_review' : 'plan'
+    actor = stage === 'plan_review' ? next.reviewer : collaborationActor(next, 'plan')
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'continue_plan_review') {
+    const atLimit =
+      !open &&
+      !next.reviewerRebindRequired &&
+      Boolean(next.planReference) &&
+      (decision.nextStage === 'plan_review' ||
+        (task.status === 'failed' && task.stage === 'plan_review')) &&
+      Boolean(decision.continuationLimit)
+    if (!atLimit)
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Plan review continuation is only available after the review cycle limit is reached.',
+      )
+    actor = collaborationActor(next, 'plan_review')
+    stage = 'plan_review'
+    next.discussionRounds++
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'review_plan') {
+    if (!next.planReference)
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'No plan version is available to review.',
+      )
+    if (open) {
+      if (!hasCurrentUnreviewedPlan(next))
+        throw new CollaborationTransitionError(
+          { kind: 'unavailable_action' },
+          'The current plan revision does not need review.',
+        )
+      actor = next.reviewerRoleId
+        ? next.reviewer
+        : counterpartAgent(next, next.unreviewedPlanActor!)
+      next.automation = 'active'
+      next.pauseReason = undefined
+    } else {
+      const limit = collaborationStageLimit(next, 'plan_review', limits)
+      if (limit)
+        throw new CollaborationTransitionError(
+          { kind: 'limit', limit },
+          'Plan review limit reached.',
+        )
+      actor = collaborationActor(next, 'plan_review')
+      next.discussionRounds++
+      next.automation = 'active'
+      next.pauseReason = undefined
+    }
+    stage = 'plan_review'
+  } else if (action === 'review_code') {
+    if (!next.unreviewedCodeActor)
+      throw new CollaborationTransitionError(
+        { kind: 'review_not_current' },
+        'There are no unreviewed code changes.',
+      )
+    actor = next.reviewerRoleId ? next.reviewer : counterpartAgent(next, next.unreviewedCodeActor)
+    stage = 'code_review'
+    next.openMode = true
+    next.reviewCycles++
+    next.automation = 'active'
+    next.pauseReason = undefined
+  } else if (action === 'fix') {
+    if (!open || task.status === 'failed')
+      throw new CollaborationTransitionError(
+        { kind: 'unavailable_action' },
+        'Fix is only available after a review requests changes in open collaboration.',
+      )
+    const latestReview = activeUnresolvedReview(next)
+    if (
+      !latestReview ||
+      (latestReview.stage !== 'code_review' && latestReview.stage !== 'plan_review') ||
+      latestReview.verdict !== 'changes_requested' ||
+      !decision.availableActions.includes('fix')
+    )
+      throw new CollaborationTransitionError(
+        { kind: 'review_not_current' },
+        'There is no review requesting changes.',
+      )
+    actor =
+      Boolean(next.reviewerRoleId) || next.owner === next.reviewer
+        ? next.owner
+        : counterpartAgent(next, latestReview.actor)
+    stage = 'collaborate'
+    next.openMode = true
+    if (latestReview.stage === 'code_review') {
+      next.repairAttempts++
+      next.lastCodeActor = actor
+    }
+    next.automation = 'active'
+    next.pauseReason = undefined
+  }
+
+  if (!stage || !actor)
+    throw new CollaborationTransitionError(
+      { kind: 'unavailable_action' },
+      'This collaboration action is unavailable.',
+    )
+
+  next.stage = stage
+  next.actor = actor
+  next.status = 'running'
+  next.nextStage = undefined
+  next.authorization = undefined
+  next.notice = undefined
+  next.revision++
+  return collaborationTaskSchema.parse(next)
+}
+
+type CollaborationSettlementDecision = NonNullable<
+  NonNullable<CollaborationTask['inputProcessing']>['decision']
+>
+type CollaborationReviewAuthorization = CollaborationTurnAuthorization & {
+  stage: 'plan_review' | 'code_review'
+}
+type CollaborationWorkAuthorization = CollaborationTurnAuthorization & {
+  stage: 'implement' | 'repair' | 'respond'
+}
+export type CollaborationStageSettlement =
+  | { kind: 'unavailable'; reason: 'effects' | 'source' | 'reply' | 'recovered_reply' }
+  | {
+      kind: 'interrupted'
+      authorization: CollaborationTurnAuthorization
+      stopped: boolean
+      unstarted: boolean
+      failed: boolean
+      ended: boolean
+      effectsSettled: boolean
+      completeResponse: boolean
+      reservation?: 'discussionRounds' | 'reviewCycles' | 'repairAttempts'
+      supplementReviewState?: 'pending' | 'fulfilled' | 'not_required'
+      notice?: string
+    }
+  | { kind: 'reply' }
+  | { kind: 'recovered_reply' }
+  | { kind: 'recovered_plan'; actor?: AgentId }
+  | {
+      kind: 'plan'
+      authorization: CollaborationTurnAuthorization
+      settled: boolean
+      supersededInput: boolean
+      observed: boolean
+      awaitingDelegationId?: string
+      decision?: CollaborationSettlementDecision
+    }
+  | {
+      kind: 'review'
+      authorization: CollaborationReviewAuthorization
+      verdict: CollaborationReviewVerdict
+      verdictConflict: boolean
+      supersededInput: boolean
+      document?: CollaborationDocument
+      decision?: CollaborationSettlementDecision
+    }
+  | {
+      kind: 'work'
+      authorization: CollaborationWorkAuthorization
+      hasCodeChanges?: boolean
+      hasPublishedPlan?: boolean
+      planCaptureFailed?: boolean
+      decision?: CollaborationSettlementDecision
+    }
+  | {
+      kind: 'collaborate'
+      authorization: CollaborationTurnAuthorization
+      hasCodeChanges: boolean
+      hasPublishedPlan: boolean
+      planCaptureFailed?: boolean
+      decision?: CollaborationSettlementDecision
+    }
+  | { kind: 'input_processed'; runId: string; inputSequence: number }
+  | { kind: 'input_control'; inputSequence: number }
+  | { kind: 'input_needs_user'; decision: CollaborationSettlementDecision }
+  | { kind: 'input_unconfirmed' }
+  | { kind: 'input_plan_withdrawn' }
+
+function preservedExplicitPauseReason(
+  task: Pick<CollaborationTask, 'automation' | 'pauseReason'>,
+): CollaborationTask['pauseReason'] | undefined {
+  return task.automation === 'paused' &&
+    task.pauseReason !== undefined &&
+    task.pauseReason !== 'failure'
+    ? task.pauseReason
+    : undefined
+}
+
+/** Apply only host-verified facts. Does not authorize work, persist, or increment revision. */
+export function settleCollaborationStage(
+  task: CollaborationTask,
+  settlement: CollaborationStageSettlement,
+): CollaborationTask {
+  const next = structuredClone(task)
+  switch (settlement.kind) {
+    case 'unavailable': {
+      next.status = 'failed'
+      next.automation = 'paused'
+      next.pauseReason = 'failure'
+      next.notice =
+        settlement.reason === 'effects'
+          ? 'Background changes from the last turn didn’t finish saving.'
+          : settlement.reason === 'source'
+            ? 'Full response text isn’t available.'
+            : 'Couldn’t confirm whether this turn finished.'
+      break
+    }
+    case 'interrupted': {
+      const auth = settlement.authorization
+      const legacyStage =
+        !next.openMode &&
+        Boolean(next.pendingWork) &&
+        (auth.stage === 'implement' || auth.stage === 'repair')
+          ? auth.stage
+          : undefined
+      const open = isCollaborationOpenMode(next) || auth.stage === 'collaborate'
+      next.status = 'failed'
+      next.automation = 'paused'
+      next.pauseReason = settlement.stopped ? 'stopped' : 'failure'
+      delete next.planSyncPaused
+      next.notice = settlement.stopped ? undefined : settlement.notice?.slice(0, 512)
+      if (legacyStage) {
+        next.openMode = next.codeRunId ? false : undefined
+        next.nextStage = undefined
+        next.pendingWork = {
+          ...next.pendingWork!,
+          stage: legacyStage,
+          runId: auth.runId,
+          inputSequence: auth.inputSequence,
+        }
+        next.inputProcessing = { ...collaborationInputProcessing(next), pending: undefined }
+      } else if (open) {
+        next.openMode = true
+        next.nextStage = undefined
+        next.pendingWork = undefined
+        next.inputProcessing = { ...collaborationInputProcessing(next), pending: undefined }
+      } else {
+        if (auth.stage !== 'reply' && auth.stage !== 'respond') next.nextStage = auth.stage
+      }
+      if (settlement.unstarted && settlement.reservation)
+        next[settlement.reservation] = Math.max(0, next[settlement.reservation] - 1)
+      break
+    }
+    case 'reply': {
+      next.status = 'waiting'
+      if (isCollaborationOpenMode(next)) next.nextStage = undefined
+      else if (collaborationRequiresPlan(next))
+        next.nextStage =
+          next.planReference && next.planInputSequence === next.inputSequence
+            ? 'plan_review'
+            : 'plan'
+      break
+    }
+    case 'recovered_reply': {
+      next.status = 'waiting'
+      const stage = deriveCollaborationDecision(next).nextStage
+      next.nextStage = stage === 'reply' ? undefined : stage
+      break
+    }
+    case 'recovered_plan': {
+      if (isCollaborationOpenMode(next)) {
+        const decision = collaborationInputProcessing(next).decision
+        next.status = decision && decision.runId === next.runId ? 'questions' : 'waiting'
+        next.nextStage = undefined
+        const pausedByPlanSync =
+          next.planSyncPaused === true ||
+          (next.pauseReason === 'failure' && next.notice === COLLABORATION_PLAN_SYNC_FAILURE_NOTICE)
+        if (pausedByPlanSync && next.pauseReason === 'failure') {
+          next.automation = 'active'
+          next.pauseReason = undefined
+          next.notice = undefined
+        } else if (next.notice === COLLABORATION_PLAN_SYNC_FAILURE_NOTICE) {
+          next.notice = undefined
+        }
+        delete next.planSyncPaused
+        if (settlement.actor) next.unreviewedPlanActor = settlement.actor
+      } else {
+        next.status = 'waiting'
+        next.nextStage = 'plan_review'
+        next.notice = undefined
+        delete next.planSyncPaused
+        if (next.pauseReason === 'failure') next.pauseReason = 'user'
+      }
+      break
+    }
+    case 'plan': {
+      if (settlement.settled) {
+        next.status = 'waiting'
+        next.nextStage = 'plan_review'
+        next.awaitingDelegationId = undefined
+        next.unreviewedPlanActor = undefined
+        next.notice = undefined
+      } else if (settlement.supersededInput) {
+        next.status = 'waiting'
+        next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
+      } else if (settlement.decision) {
+        next.status = 'questions'
+        next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
+        next.inputProcessing = {
+          ...collaborationInputProcessing(next),
+          decision: settlement.decision,
+        }
+        next.notice = undefined
+      } else if (settlement.awaitingDelegationId) {
+        next.status = 'waiting'
+        next.nextStage = 'plan'
+        next.awaitingDelegationId = settlement.awaitingDelegationId
+        next.notice = undefined
+      } else {
+        next.status = 'failed'
+        next.nextStage = 'plan'
+        next.awaitingDelegationId = undefined
+        next.automation = 'paused'
+        next.pauseReason = 'failure'
+        next.notice = settlement.observed
+          ? 'The latest plan hasn’t finished syncing to Pact.'
+          : 'The agent finished without saving a plan.'
+      }
+      break
+    }
+    case 'review': {
+      const auth = settlement.authorization
+      const open = isCollaborationOpenMode(next)
+      next.planAcceptanceCoverage = undefined
+      next.reviewControlCoverage = undefined
+      if (
+        open &&
+        !settlement.supersededInput &&
+        next.inputProcessing?.pending?.inputSequence === auth.inputSequence &&
+        settlement.verdict !== 'needs_user'
+      ) {
+        next.inputProcessing = { settled: { runId: auth.runId, inputSequence: auth.inputSequence } }
+      }
+      if (settlement.document)
+        next.review = {
+          runId: auth.runId,
+          actor: auth.actor,
+          stage: auth.stage,
+          verdict: settlement.verdict,
+          inputSequence: auth.inputSequence,
+          ...(auth.planReference ? { planReference: auth.planReference } : {}),
+          ...(auth.reviewScopeRef ? { scopeRef: auth.reviewScopeRef } : {}),
+          document: settlement.document,
+        }
+      const currentBasis =
+        auth.inputSequence === next.inputSequence &&
+        (auth.stage !== 'plan_review' ||
+          (auth.planReference?.version === next.planReference?.version &&
+            auth.planReference?.document.sha256 === next.planReference?.document.sha256))
+      if (
+        currentBasis &&
+        ((auth.stage === 'plan_review' && settlement.verdict === 'accepted') ||
+          (auth.stage === 'code_review' &&
+            (settlement.verdict === 'accepted' || settlement.verdict === 'changes_requested')))
+      ) {
+        if (auth.stage === 'plan_review') next.unreviewedPlanActor = undefined
+        if (auth.stage === 'code_review') next.unreviewedCodeActor = undefined
+      }
+      if (open && settlement.verdict !== 'incomplete') {
+        const incomingExplicitPauseReason = preservedExplicitPauseReason(task)
+        if (incomingExplicitPauseReason) {
+          next.automation = 'paused'
+          next.pauseReason = incomingExplicitPauseReason
+        } else {
+          next.automation = 'active'
+          next.pauseReason = undefined
+        }
+      }
+      if (settlement.verdict === 'accepted' && currentBasis) {
+        if (auth.stage === 'plan_review') {
+          next.status = open ? 'waiting' : 'ready'
+        } else {
+          next.status = next.kind === 'plan' ? 'waiting' : 'complete'
+        }
+        next.nextStage = undefined
+        next.notice = undefined
+      } else if (settlement.verdict === 'changes_requested' && currentBasis) {
+        next.status = 'waiting'
+        next.nextStage = auth.stage === 'plan_review' && !open ? 'plan' : undefined
+        next.notice = undefined
+      } else if (settlement.verdict === 'incomplete') {
+        next.status = 'failed'
+        next.nextStage = open ? undefined : auth.stage
+        next.automation = 'paused'
+        next.pauseReason = 'failure'
+        next.notice = settlement.verdictConflict
+          ? 'The review returned conflicting results.'
+          : 'The review didn’t return a complete result.'
+      } else if (settlement.verdict === 'needs_user') {
+        if (!settlement.decision)
+          throw new Error('A needs_user review requires a supplied decision.')
+        const priorInput = collaborationInputProcessing(next)
+        const newerPending =
+          priorInput.pending && priorInput.pending.inputSequence > auth.inputSequence
+            ? priorInput.pending
+            : undefined
+        next.status = 'questions'
+        next.nextStage = open ? undefined : auth.stage === 'plan_review' ? 'plan' : 'code_review'
+        next.inputProcessing = {
+          ...priorInput,
+          pending: newerPending,
+          decision: settlement.decision,
+        }
+        next.notice = undefined
+      } else {
+        next.status = 'waiting'
+        next.nextStage = auth.stage === 'plan_review' && !open ? 'plan' : undefined
+      }
+      break
+    }
+    case 'work': {
+      const auth = settlement.authorization
+      const priorInput = collaborationInputProcessing(next)
+      const newerPending =
+        priorInput.pending && priorInput.pending.inputSequence > auth.inputSequence
+          ? priorInput.pending
+          : undefined
+      const incomingExplicitPauseReason = preservedExplicitPauseReason(task)
+      next.openMode = true
+      if (incomingExplicitPauseReason) {
+        next.automation = 'paused'
+        next.pauseReason = incomingExplicitPauseReason
+      } else {
+        next.automation = 'active'
+        next.pauseReason = undefined
+      }
+      delete next.planSyncPaused
+      next.status = settlement.decision ? 'questions' : 'waiting'
+      next.nextStage = undefined
+      next.pendingWork = undefined
+      next.notice = undefined
+      if (settlement.decision) {
+        next.inputProcessing = {
+          ...priorInput,
+          pending: newerPending,
+          decision: settlement.decision,
+        }
+      }
+      next.lastCodeActor = auth.actor
+      if (settlement.hasCodeChanges !== false) {
+        next.codeRunId = auth.runId
+        next.unreviewedCodeActor = auth.actor
+      }
+      if (settlement.hasPublishedPlan) {
+        next.unreviewedPlanActor = auth.actor
+      } else if (settlement.planCaptureFailed) {
+        if (!settlement.decision) next.status = 'failed'
+        next.automation = 'paused'
+        if (incomingExplicitPauseReason) {
+          next.pauseReason = incomingExplicitPauseReason
+          delete next.planSyncPaused
+        } else {
+          next.pauseReason = 'failure'
+          next.planSyncPaused = true
+        }
+        next.notice = COLLABORATION_PLAN_SYNC_FAILURE_NOTICE
+      }
+      break
+    }
+    case 'collaborate': {
+      const auth = settlement.authorization
+      const priorInput = collaborationInputProcessing(next)
+      const newerPending =
+        priorInput.pending && priorInput.pending.inputSequence > auth.inputSequence
+          ? priorInput.pending
+          : undefined
+      const incomingExplicitPauseReason = preservedExplicitPauseReason(task)
+      next.openMode = true
+      if (incomingExplicitPauseReason) {
+        next.automation = 'paused'
+        next.pauseReason = incomingExplicitPauseReason
+      } else {
+        next.automation = 'active'
+        next.pauseReason = undefined
+      }
+      delete next.planSyncPaused
+      next.pendingWork = undefined
+      next.nextStage = undefined
+      next.notice = undefined
+      if (settlement.decision) {
+        next.status = 'questions'
+        next.inputProcessing = {
+          ...priorInput,
+          pending: newerPending,
+          decision: settlement.decision,
+        }
+      } else {
+        next.status = 'waiting'
+        next.inputProcessing = {
+          ...(newerPending ? { pending: newerPending } : {}),
+          settled: { runId: auth.runId, inputSequence: auth.inputSequence },
+        }
+      }
+      if (settlement.hasCodeChanges) {
+        next.codeRunId = auth.runId
+        next.lastCodeActor = auth.actor
+        next.unreviewedCodeActor = auth.actor
+      }
+      if (
+        !settlement.decision &&
+        auth.repairReviewRunId &&
+        next.review &&
+        next.review.runId === auth.repairReviewRunId &&
+        next.review.verdict === 'changes_requested'
+      ) {
+        next.review = { ...next.review, resolvedByRunId: auth.runId }
+      }
+      if (settlement.hasPublishedPlan) {
+        next.unreviewedPlanActor = auth.actor
+      } else if (settlement.planCaptureFailed) {
+        if (!settlement.decision) next.status = 'failed'
+        next.automation = 'paused'
+        if (incomingExplicitPauseReason) {
+          next.pauseReason = incomingExplicitPauseReason
+          delete next.planSyncPaused
+        } else {
+          next.pauseReason = 'failure'
+          next.planSyncPaused = true
+        }
+        next.notice = COLLABORATION_PLAN_SYNC_FAILURE_NOTICE
+      }
+      break
+    }
+    case 'input_processed': {
+      next.inputProcessing = {
+        settled: { runId: settlement.runId, inputSequence: settlement.inputSequence },
+      }
+      next.notice = undefined
+      break
+    }
+    case 'input_control': {
+      next.inputProcessing = {}
+      next.handledInputSequence = settlement.inputSequence
+      next.status = 'waiting'
+      next.nextStage = undefined
+      break
+    }
+    case 'input_needs_user': {
+      const inputProcessing = collaborationInputProcessing(next)
+      next.status = 'questions'
+      next.inputProcessing = {
+        ...inputProcessing,
+        pending: undefined,
+        decision: settlement.decision,
+      }
+      next.notice = undefined
+      break
+    }
+    case 'input_unconfirmed': {
+      next.inputProcessing = collaborationInputProcessing(next)
+      next.status = 'failed'
+      next.automation = 'paused'
+      next.pauseReason = 'failure'
+      next.notice = 'Couldn’t confirm your reply.'
+      break
+    }
+    case 'input_plan_withdrawn': {
+      next.status = 'failed'
+      next.automation = 'paused'
+      next.pauseReason = 'failure'
+      next.notice = 'A newer message was cancelled.'
+      break
     }
   }
-  next.status = 'running'
-  next.authorization = undefined
-  next.revision++
-  next.previousRunId = task.runId
-  next.priorResult = task.result ?? task.priorResult
-  next.priorResultDocument = task.resultDocument ?? task.priorResultDocument
-  next.result = undefined
-  next.resultDocument = undefined
-  next.reportFailure = undefined
-  next.reportRecovery = undefined
-  next.notice = undefined
-  return collaborationTaskSchema.parse(next)
+  const settled = next.inputProcessing?.settled
+  if (
+    settled?.unchanged &&
+    ((settlement.kind === 'plan' && settlement.settled) ||
+      (settlement.kind === 'review' && next.review?.runId === settlement.authorization.runId) ||
+      settlement.kind === 'work' ||
+      settlement.kind === 'collaborate')
+  ) {
+    if (
+      settlement.kind === 'review' &&
+      settlement.authorization.stage === 'plan_review' &&
+      next.planReference &&
+      samePlanReference(settlement.authorization.planReference, next.planReference) &&
+      next.planInputSequence === settled.unchanged?.inputSequence
+    )
+      next.planInputSequence = settlement.authorization.inputSequence
+    next.inputProcessing = {
+      ...next.inputProcessing,
+      settled: { runId: settled.runId, inputSequence: settled.inputSequence },
+    }
+  }
+  return next
 }

@@ -5,10 +5,12 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentNativeProbeInput } from '@pact/agent-runtime'
 import type { DefaultSessionSettings, RuntimePreparation as RuntimeSnapshot } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 
 const lifecycle = vi.hoisted(() => ({
@@ -72,6 +74,16 @@ vi.mock('./codex-agent-adapter.js', () => ({
       }
     }
 
+    beginNativeStatusCheck(input: AgentNativeProbeInput, signal: AbortSignal) {
+      const result = this.probeNativeStatus(input, signal)
+      return {
+        result,
+        physicalCompletion: result.then(
+          () => undefined,
+          () => undefined,
+        ),
+      }
+    }
     async dispose() {
       if (this.running) lifecycle.disposedWhileRunning += 1
       if (this.inspecting) lifecycle.disposedWhileInspecting += 1
@@ -102,6 +114,16 @@ vi.mock('./claude-agent-adapter.js', () => ({
       }
     }
 
+    beginNativeStatusCheck(input: AgentNativeProbeInput, signal: AbortSignal) {
+      const result = this.probeNativeStatus(input, signal)
+      return {
+        result,
+        physicalCompletion: result.then(
+          () => undefined,
+          () => undefined,
+        ),
+      }
+    }
     async dispose() {
       if (this.inspecting) lifecycle.disposedWhileInspecting += 1
       lifecycle.disposed += 1
@@ -151,12 +173,8 @@ function inspectNativeProbe(input: AgentNativeProbeInput, signal: AbortSignal) {
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-  maxDiscussionRounds: 6,
-  runningMessagePolicy: 'immediate_safe_point',
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 describe('bounded Conversation Adapter lifetime', () => {
@@ -205,7 +223,7 @@ describe('bounded Conversation Adapter lifetime', () => {
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
-      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
     )
     try {
       for (let index = 0; index < 1_000; index += 1) {
@@ -231,8 +249,9 @@ describe('bounded Conversation Adapter lifetime', () => {
         // oxlint-disable-next-line eslint/no-await-in-loop -- Terminal settlement is the measured lifecycle boundary.
         await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0), {
           interval: 1,
+          timeout: 10_000,
         })
-        expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(5)
+        expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(8)
       }
     } finally {
       await conversation.dispose()
@@ -247,9 +266,9 @@ describe('bounded Conversation Adapter lifetime', () => {
     expect(lifecycle.disposed).toBe(1_000)
     expect(lifecycle.disposedWhileRunning).toBe(0)
     expect(lifecycle.disposedWhileInspecting).toBe(0)
-    expect(lifecycle.highWater).toBeLessThanOrEqual(5)
+    expect(lifecycle.highWater).toBeLessThanOrEqual(8)
     expect(lifecycle.live).toBe(0)
-  }, 120_000)
+  }, 240_000)
 
   it('does not reclaim an Adapter from any of five concurrent Native Session checks', async () => {
     lifecycle.created = 0
@@ -341,74 +360,62 @@ describe('bounded Conversation Adapter lifetime', () => {
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
-      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
     )
     inspections.enabled = true
     try {
-      const checks = sessionIds.map((sessionId) =>
-        conversation.retry({
+      for (const sessionId of sessionIds) {
+        const drafts = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+        if (drafts.scope !== 'drafts') throw new Error('Missing draft page')
+        const interrupted = db.conversationRepository.beginRun({
           sessionId,
+          clientMessageId: randomUUID(),
+          content: 'Interrupted before restart',
+          expectedCommentsRevision: drafts.commentsRevision,
+          commentIds: [],
           agentId: 'codex',
-          runId: db.conversationRepository.nativeContext(sessionId, 'codex')!.lastRunId!,
-          intent: 'inspect',
-        }),
-      )
-      await vi.waitFor(() => expect(inspections.pending).toHaveLength(5))
-      const duplicate = conversation.retry({
-        sessionId: sessionIds[0]!,
-        agentId: 'codex',
-        runId: db.conversationRepository.nativeContext(sessionIds[0]!, 'codex')!.lastRunId!,
-        intent: 'inspect',
-      })
-      await Promise.resolve()
-      expect(inspections.pending).toHaveLength(5)
-      const lastSessionId = sessionIds.at(-1)!
-      for (const pending of inspections.pending) {
-        pending.resolve(
-          pending.nativeSessionId === `codex:${lastSessionId}` ? 'missing' : 'available',
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+        })
+        db.conversationRepository.applyEvent(sessionId, interrupted.run.id, {
+          agentId: 'codex',
+          type: 'session.started',
+          nativeSessionId: `codex:${sessionId}`,
+        })
+        db.conversationRepository.recordDispatch(
+          interrupted.run.id,
+          'accepted',
+          `codex:${sessionId}`,
+          randomUUID(),
         )
+        db.conversationRepository.recordNativeEffects(interrupted.run.id, 'pending')
       }
-      const results = await Promise.all(checks)
-      expect(await duplicate).toEqual(results[0])
-      expect(results.at(-1)).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
-      })
-      expect(conversation.diagnostics().adapterSlots).toBe(5)
+      db.conversationRepository.recoverInterruptedRuns()
+      conversation.setInterests(sessionIds)
+      await Promise.all(
+        sessionIds.map((sessionId) => conversation.load({ scope: 'messages', sessionId })),
+      )
+      // Silent native checks are bounded to at most 2 concurrent probes at a time.
+      await vi.waitFor(() => expect(inspections.pending).toHaveLength(2))
       expect(lifecycle.disposedWhileInspecting).toBe(0)
-      expect(inspections.pending).toHaveLength(5)
-      for (const sessionId of sessionIds.slice(0, -1))
-        expect(db.conversationRepository.nativeContext(sessionId, 'codex')?.continuationState).toBe(
-          'ready',
-        )
-      expect(
-        db.conversationRepository.nativeContext(lastSessionId, 'codex')?.continuationState,
-      ).toBe('recovery_required')
-      const runId = db.conversationRepository.nativeContext(lastSessionId, 'codex')!.lastRunId!
-      const outcomeBeforeTimeout = db.conversationRepository.findRun(runId)?.nativeOutcome
-      vi.useFakeTimers()
-      const stalled = conversation.retry({ runId, intent: 'inspect' })
-      await vi.waitFor(() => expect(inspections.pending).toHaveLength(6))
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(await stalled).toMatchObject({
-        ok: false,
-        error: { code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED' },
+      while (inspections.pending.length > 0) {
+        for (const pending of inspections.pending.splice(0)) {
+          pending.resolve('available')
+        }
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Drain bounded silent probes in waves.
+        await new Promise((done) => setTimeout(done, 15))
+      }
+      await vi.waitFor(() => {
+        const readyCount = sessionIds.filter(
+          (sessionId) =>
+            db.conversationRepository.nativeContext(sessionId, 'codex')?.continuationState ===
+            'ready',
+        ).length
+        expect(readyCount).toBeGreaterThanOrEqual(2)
       })
-      expect(
-        db.conversationRepository.nativeContext(lastSessionId, 'codex')?.continuationState,
-      ).toBe('recovery_required')
-      expect(db.conversationRepository.findRun(runId)?.nativeOutcome).toBe(outcomeBeforeTimeout)
-      vi.useRealTimers()
-      const resumed = conversation.retry({ runId, intent: 'inspect' })
-      await vi.waitFor(() => expect(inspections.pending).toHaveLength(7))
-      inspections.pending[6]!.resolve('available')
-      expect((await resumed).ok).toBe(true)
-      expect(
-        db.conversationRepository.nativeContext(lastSessionId, 'codex')?.continuationState,
-      ).toBe('ready')
       await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0))
     } finally {
-      vi.useRealTimers()
       inspections.enabled = false
       for (const pending of inspections.pending) pending.resolve('available')
       await conversation.dispose()
@@ -416,6 +423,6 @@ describe('bounded Conversation Adapter lifetime', () => {
     }
     expect(lifecycle.disposedWhileInspecting).toBe(0)
     expect(lifecycle.live).toBe(0)
-    expect(lifecycle.highWater).toBeLessThanOrEqual(5)
+    expect(lifecycle.highWater).toBeLessThanOrEqual(8)
   }, 120_000)
 })

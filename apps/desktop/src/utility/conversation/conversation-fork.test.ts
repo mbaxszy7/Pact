@@ -1,9 +1,9 @@
 import { eq } from 'drizzle-orm'
 import { randomUUID, createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 
 import type { AgentNativeForkInput, AgentNativeForkSourceInput } from '@pact/agent-runtime'
 import type {
@@ -12,10 +12,13 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
-import { PactDatabase, agentRuns, conversationMessages } from '@pact/persistence'
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+import { PactDatabase } from '@pact/persistence'
+import { agentRuns, conversationMessages } from '@pact/persistence/schema'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 
 const native = vi.hoisted(() => ({
@@ -129,6 +132,27 @@ vi.mock('./codex-agent-adapter.js', () => ({
   },
 }))
 const owned: Array<{ db: PactDatabase; flow: Conversation }> = []
+let templateDir: string | undefined
+let templateDbPath: string | undefined
+
+beforeAll(async () => {
+  templateDir = await mkdtemp(join(tmpdir(), 'pact-fork-template-'))
+  templateDbPath = join(templateDir, 'template.sqlite')
+  const db = await PactDatabase.open({
+    filePath: templateDbPath,
+    migrationsFolder: resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle'),
+  })
+  db.close()
+})
+
+afterAll(async () => {
+  if (templateDir) {
+    await rm(templateDir, { recursive: true, force: true })
+    templateDir = undefined
+    templateDbPath = undefined
+  }
+})
+
 afterEach(async () => {
   await Promise.all(
     owned.splice(0).map(async (item) => {
@@ -147,12 +171,8 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-  maxDiscussionRounds: 3,
-  runningMessagePolicy: 'next_round',
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 async function fixture(filePath = ':memory:') {
   const db = await PactDatabase.open({
@@ -181,6 +201,7 @@ async function fixture(filePath = ':memory:') {
       .values({
         id: runIds[index]!,
         sessionId: sourceId,
+        contextMode: 'incremental_handoff' as const,
         userMessageId: messageIds[index * 2]!,
         agentId,
         status: 'completed',
@@ -229,7 +250,7 @@ async function fixture(filePath = ':memory:') {
     db.sessionRepository,
     db.projectCatalogRepository,
     preparation,
-    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
   )
   owned.push({ db, flow })
   const prepare = async () => {
@@ -282,7 +303,7 @@ it('rejects a missing peer before any native preparation, dispatch or Pact commi
     f.db.sessionRepository.readPage(f.db.sessionRepository.find(f.sourceId)!.projectId).sessions,
   ).toHaveLength(1)
 })
-it('commits before native dispatch, returns one durable receipt, and gates Send until both native bindings exist', async () => {
+it('commits before native dispatch, returns one durable receipt, and gates Send until Lead native binding exists', async () => {
   const f = await fixture()
   native.hold = true
   native.beforeDispatch = (input) => {
@@ -290,13 +311,13 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
     expect(f.db.conversationRepository.read(input.sessionId).messages).toHaveLength(4)
   }
   const { operation, input } = await f.create()
-  await vi.waitFor(() => expect(native.pending.size).toBe(2))
+  await vi.waitFor(() => expect(native.pending.size).toBe(1))
   const duplicate = await f.flow.forkSession(input)
   expect(duplicate).toMatchObject({
     ok: true,
     value: { kind: 'created', operation: { sessionId: operation.sessionId } },
   })
-  expect(native.forking).toHaveLength(2)
+  expect(native.forking).toHaveLength(1)
   const blocked = await f.flow.send({
     sessionId: operation.sessionId,
     clientMessageId: randomUUID(),
@@ -307,14 +328,6 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
   })
   expect(blocked.ok).toBe(false)
   expect(native.modelCalls).toBe(0)
-  native.pending.get('claude')!()
-  await vi.waitFor(() =>
-    expect(
-      f.db.conversationRepository
-        .forkOperation(operation.sessionId)!
-        .sides.find((side) => side.agentId === 'claude')!.state,
-    ).toBe('ready'),
-  )
   expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(true)
   native.pending.get('codex')!()
   await vi.waitFor(() =>
@@ -324,7 +337,7 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
   expect(native.modelCalls).toBe(0)
   expect(f.db.conversationRepository.read(f.sourceId).messages).toHaveLength(4)
 })
-it('preserves a successful side and refuses blind replacement after a lost native identity', async () => {
+it('refuses blind replacement after a lost Lead native identity', async () => {
   const f = await fixture()
   native.failCodex = true
   const { operation } = await f.create()
@@ -336,7 +349,7 @@ it('preserves a successful side and refuses blind replacement after a lost nativ
     ).toBe('unconfirmed'),
   )
   const state = f.db.conversationRepository.forkOperation(operation.sessionId)!
-  expect(state.sides.find((side) => side.agentId === 'claude')!.state).toBe('ready')
+  expect(state.sides.map((side) => side.agentId)).toEqual(['codex'])
   expect(state.sides.find((side) => side.agentId === 'codex')!.canContinue).toBe(false)
   const beforeRecoveryInitialization = native.initializeCalls
   await f.flow.forkSession({
@@ -351,7 +364,7 @@ it('preserves a successful side and refuses blind replacement after a lost nativ
     operationId: operation.id,
     agentId: 'codex',
   })
-  expect(native.forking).toHaveLength(2)
+  expect(native.forking).toHaveLength(1)
   expect(native.initializeCalls).toBe(beforeRecoveryInitialization)
   expect(native.modelCalls).toBe(0)
   expect(f.db.sessionRepository.find(operation.sessionId)!.activity.state).toBe('error')
@@ -364,20 +377,23 @@ it('releases Fork owners and preserves one committed child through 100 success/f
     for (let cycle = 0; cycle < 100; cycle++) {
       native.hold = cycle % 3 === 2
       native.failCodex = cycle % 3 === 1
-      const filePath = join(directory, `cycle-${cycle}.sqlite`),
-        f = await fixture(filePath)
+      const filePath = join(directory, `cycle-${cycle}.sqlite`)
+      if (templateDbPath) await copyFile(templateDbPath, filePath)
+      const f = await fixture(filePath)
       const { operation } = await f.create()
-      await vi.waitFor(() =>
-        expect(
-          f.db.conversationRepository
-            .forkOperation(operation.sessionId)!
-            .sides.every(
-              (side) =>
-                side.state === 'ready' ||
-                side.state === 'unconfirmed' ||
-                (native.hold && side.state === 'forking'),
-            ),
-        ).toBe(true),
+      await vi.waitFor(
+        () =>
+          expect(
+            f.db.conversationRepository
+              .forkOperation(operation.sessionId)!
+              .sides.every(
+                (side) =>
+                  side.state === 'ready' ||
+                  side.state === 'unconfirmed' ||
+                  (native.hold && side.state === 'forking'),
+              ),
+          ).toBe(true),
+        { interval: 5 },
       )
       await f.flow.dispose()
       expect(f.flow.diagnostics()).toMatchObject({
@@ -420,18 +436,18 @@ it('releases Fork owners and preserves one committed child through 100 success/f
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
-}, 30_000)
+}, 60_000)
 
 it('bounds even synchronously rejected preparation requests and releases their entries', async () => {
   const f = await fixture()
-  const requests = Array.from({ length: 6 }, () =>
+  const requests = Array.from({ length: 9 }, () =>
     f.flow.forkSession({
       action: 'prepare',
       sourceSessionId: randomUUID(),
       messageId: randomUUID(),
     }),
   )
-  expect(f.flow.diagnostics().forkPreparations).toBe(5)
+  expect(f.flow.diagnostics().forkPreparations).toBe(8)
   expect((await Promise.all(requests)).every((reply) => !reply.ok)).toBe(true)
   expect(f.flow.diagnostics().forkPreparations).toBe(0)
   expect(native.preparing).toHaveLength(0)

@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -15,6 +15,7 @@ import {
   type WorkspaceArchivePreview,
   type WorkspaceArchiveScope,
   type WorkspaceArchiveTask,
+  defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 /*
  * The fixture uses production migrations, catalog mutations and Run event interfaces.
@@ -49,12 +50,8 @@ import {
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-10-14T00:00:00.000Z'
 const settings: DefaultSessionSettings = {
-  primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-  maxDiscussionRounds: 6,
-  runningMessagePolicy: 'immediate_safe_point',
-  maxReviewCycles: 3,
-  maxRepairAttempts: 3,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 const databases = new Set<PactDatabase>()
 const directories = new Set<string>()
@@ -175,6 +172,7 @@ function seedRun(f: Fixture, changes: Partial<typeof agentRuns.$inferInsert> = {
   f.db.drizzle
     .insert(agentRuns)
     .values({
+      contextMode: 'incremental_handoff' as const,
       id,
       sessionId: f.sessionId,
       userMessageId: randomUUID(),
@@ -202,6 +200,7 @@ function settledRebuildCandidate(f: Fixture, agentId: RuntimeAgentId) {
     .insert(nativeAgentContexts)
     .values({
       sessionId: f.sessionId,
+      roleId: agentId === 'codex' ? 'lead' : `legacy:${agentId}`,
       agentId,
       nativeSessionId: `archive-original-${agentId}`,
       bindingGeneration: 7,
@@ -217,7 +216,7 @@ function settledRebuildCandidate(f: Fixture, agentId: RuntimeAgentId) {
     expectedGeneration: 7,
     abandon: false,
   })
-  repo.freezeNativeRebuildSource(id, [])
+  repo.freezeNativeRebuildSource(id, [], new Map())
   repo.markNativeRebuildDispatched(id, executorId)
   repo.recordNativeRebuildIdentity(id, nativeSessionId)
   repo.recordNativeRebuildWork(id, executorId, nativeSessionId, 'settled')
@@ -600,6 +599,47 @@ describe('Workspace archive through durable repository interfaces', () => {
     expect(start(f).sessionId).toBe(f.sessionId)
   })
 
+  it.each(['stopping', 'unresolved'] as const)(
+    'keeps Project navigation readable during a %s archive while fencing group writes',
+    async (state) => {
+      const f = await fixture()
+      const repo = f.db.sessionRepository
+      const groupId = randomUUID()
+      const group = repo.createSessionGroup({
+        projectId: f.projectId,
+        groupId,
+        expectedRevision: 0,
+        name: 'Planning',
+        color: 'blue',
+        sessionId: f.sessionId,
+      })
+      const p = preview(f, { kind: 'project', projectId: f.projectId })
+      claim(f, p)
+      if (state === 'unresolved') f.archives.fail(p.operationId, [], 'Stop not confirmed', true)
+      expect(f.archives.read(p.operationId)?.state).toBe(state)
+      expect(repo.readSessionGroups({ projectId: f.projectId }).groups).toMatchObject([
+        { id: groupId },
+      ])
+      expect(
+        repo.readSessionPage({ projectId: f.projectId, scope: { kind: 'ungrouped' } }).sessions,
+      ).toMatchObject([{ id: f.siblingId }])
+      expect(
+        repo.readSessionPage({ projectId: f.projectId, scope: { kind: 'group', groupId } })
+          .sessions,
+      ).toMatchObject([{ id: f.sessionId }])
+      expect(
+        repo.locateSessionNavigation({ projectId: f.projectId, sessionId: f.sessionId }),
+      ).toMatchObject({ membership: { exists: true, groupId }, sessions: [{ id: f.sessionId }] })
+      expect(() =>
+        repo.dissolveSessionGroup({
+          projectId: f.projectId,
+          groupId,
+          expectedRevision: group.revision,
+        }),
+      ).toThrow(WorkspaceArchiveConflictError)
+    },
+  )
+
   it('leaves a partially failed Project unarchived and preserves individual outcomes', async () => {
     const f = await fixture()
     const p = preview(f, { kind: 'project', projectId: f.projectId }, [
@@ -703,23 +743,22 @@ describe('Workspace archive through durable repository interfaces', () => {
         sessionId: f.sessionId,
         kind: 'plan',
         revision: 0,
-        primary: 'codex',
-        drafter: 'codex',
-        implementer: 'claude',
-        reviewer: 'codex',
+        protocol: 'native-workflow-v1',
+        owner: 'codex',
+        reviewer: 'claude',
+        automation: 'active',
+        inputSequence: 0,
+        handledInputSequence: 0,
         task: 'Archive fence fixture',
         taskMessageId: clientMessageId,
-        stage: 'draft',
+        stage: 'plan',
         actor: 'codex',
         status: 'running',
         runId: clientMessageId,
         planVersion: 0,
         discussionRounds: 0,
-        discussionHalf: false,
         reviewCycles: 0,
         repairAttempts: 0,
-        rereview: false,
-        nextCycle: false,
       })
       const run = repo.beginRun({
         sessionId: f.sessionId,
@@ -1020,32 +1059,55 @@ describe('Workspace archive durable native-work admission', () => {
   )
 
   it.each([
-    ['active retained Run', { status: 'running', nativeOutcome: null }],
+    ['active retained Run', { status: 'running', nativeOutcome: null }, true],
     [
       'old abandoned pending effects',
       { controlDisposition: 'abandoned', bindingGeneration: 1, nativeEffectsState: 'pending' },
+      true,
     ],
     [
       'old abandoned unknown effects',
       { controlDisposition: 'abandoned', bindingGeneration: 1, nativeEffectsState: 'unknown' },
+      false,
     ],
     [
       'possibly sent without outcome',
       { status: 'failed', dispatchPhase: 'possibly_sent', nativeOutcome: null },
+      true,
     ],
     [
       'accepted without outcome',
       { status: 'interrupted', dispatchPhase: 'accepted', nativeOutcome: null },
+      true,
     ],
-    ['ended without outcome', { status: 'completed', dispatchPhase: 'ended', nativeOutcome: null }],
-  ] satisfies [string, Partial<typeof agentRuns.$inferInsert>][])(
-    'refuses %s even when current captured tasks are empty',
-    async (_name, changes) => {
+    [
+      'ended without outcome',
+      { status: 'completed', dispatchPhase: 'ended', nativeOutcome: null },
+      true,
+    ],
+    [
+      'dead unknown without outcome',
+      {
+        status: 'interrupted',
+        dispatchPhase: 'accepted',
+        nativeOutcome: null,
+        nativeEffectsState: 'unknown',
+      },
+      false,
+    ],
+  ] satisfies [string, Partial<typeof agentRuns.$inferInsert>, boolean][])(
+    'refuses destructive commit for %s and decouples non-destructive archive only for dead unknown history',
+    async (_name, changes, blocksNonDestructive) => {
       const f = await fixture()
       seedRun(f, changes)
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'project', projectId: f.projectId })).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.siblingId })).toBe(false)
+      expect(
+        f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
+          destructive: false,
+        }),
+      ).toBe(blocksNonDestructive)
       const p = preview(f)
       f.archives.prepare(p, 'utility-a')
       const retire = vi.fn<() => void>()
@@ -1053,7 +1115,18 @@ describe('Workspace archive durable native-work admission', () => {
         /Other native work/,
       )
       expect(retire).not.toHaveBeenCalled()
-      expect(() => f.db.sessionRepository.archive(f.sessionId)).toThrow(/not been confirmed ended/)
+      expect(() =>
+        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
+      ).toThrow(/not been confirmed ended/)
+      let nonDestructiveThrew = false
+      try {
+        f.db.sessionRepository.archive(f.sessionId)
+      } catch (error) {
+        nonDestructiveThrew = /not been confirmed ended/.test(
+          error instanceof Error ? error.message : '',
+        )
+      }
+      expect(nonDestructiveThrew).toBe(blocksNonDestructive)
     },
   )
 
@@ -1088,6 +1161,7 @@ describe('Workspace archive durable native-work admission', () => {
         .insert(nativeAgentContexts)
         .values({
           sessionId: f.sessionId,
+          roleId: 'lead',
           agentId: 'codex',
           nativeSessionId: 'fixture-native-context',
           bindingGeneration: 3,
@@ -1108,7 +1182,7 @@ describe('Workspace archive durable native-work admission', () => {
   )
 
   it.each(['pending', 'unknown'] as const)(
-    'refuses %s Rebuild work across old binding generations',
+    'protects destructive archive for %s Rebuild work across old binding generations',
     async (nativeWorkState) => {
       const f = await fixture()
       f.db.drizzle
@@ -1127,12 +1201,19 @@ describe('Workspace archive durable native-work admission', () => {
         .run()
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId })).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'project', projectId: f.projectId })).toBe(true)
-      expect(() => f.db.sessionRepository.archive(f.sessionId)).toThrow(/not been confirmed ended/)
+      expect(() =>
+        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
+      ).toThrow(/not been confirmed ended/)
+      expect(
+        f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
+          destructive: false,
+        }),
+      ).toBe(nativeWorkState === 'pending')
     },
   )
 
   it.each(['pending', 'unknown'] as const)(
-    'refuses %s Fork work for both source and target Projects',
+    'protects destructive archive for %s Fork work for both source and target Projects',
     async (nativeWorkState) => {
       const f = await fixture()
       const targetProjectId = randomUUID()
@@ -1178,8 +1259,17 @@ describe('Workspace archive durable native-work admission', () => {
       ] satisfies WorkspaceArchiveScope[])
         expect(f.archives.hasNativeWork(scope)).toBe(true)
       expect(f.archives.hasNativeWork({ kind: 'session', sessionId: f.siblingId })).toBe(false)
-      expect(() => f.db.sessionRepository.archive(f.sessionId)).toThrow(/not been confirmed ended/)
-      expect(() => f.db.sessionRepository.archive(targetId)).toThrow(/not been confirmed ended/)
+      expect(() =>
+        f.db.sessionRepository.archive(f.sessionId, undefined, { removeWorktree: true }),
+      ).toThrow(/not been confirmed ended/)
+      expect(() =>
+        f.db.sessionRepository.archive(targetId, undefined, { removeWorktree: true }),
+      ).toThrow(/not been confirmed ended/)
+      expect(
+        f.archives.hasNativeWork({ kind: 'session', sessionId: f.sessionId }, [], {
+          destructive: false,
+        }),
+      ).toBe(nativeWorkState === 'pending')
       f.db.drizzle
         .update(nativeForkIntents)
         .set({ nativeWorkState: 'settled' })
@@ -1323,5 +1413,220 @@ describe('Workspace archive durable native-work admission', () => {
     } finally {
       sqlite.close()
     }
+  })
+
+  it('R5-A1 & R5-A2: resolves 2-segment fanout:<uuid> strict targets and preserves non-destructive scope across claim crash recovery', async () => {
+    const f = await fixture()
+    const repo = f.db.conversationRepository
+
+    // Seed an unrelated historical unknown Run (zero live owner).
+    const historicalRun = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Old historical turn',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    repo.applyEvent(f.sessionId, historicalRun.id, {
+      type: 'session.started',
+      agentId: 'claude',
+      nativeSessionId: 'old-sid',
+    })
+    repo.recordDispatch(historicalRun.id, 'accepted', 'old-sid', randomUUID())
+    repo.applyEvent(f.sessionId, historicalRun.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: 'old-turn',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(historicalRun.id, 'unknown')
+
+    // Part 1 (R5-A1): preview captures actual 2-segment `fanout:<uuid>` identity while fanout prepares.
+    // A post-preview sibling Run materializes in that batch and ends with `unknown` effects ->
+    // non-destructive claim MUST reject because the sibling belongs to the previewed batch!
+    const batchId = randomUUID()
+    const pFanout = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      {
+        sessionId: f.sessionId,
+        title: 'First Session',
+        state: 'continuing',
+        identity: `fanout:${batchId}`,
+      },
+    ])
+    f.archives.prepare(pFanout, 'utility-a')
+    const advisorRole = f.db.sessionRepository
+      .find(f.sessionId)!
+      .settings.roles.find((role) => role.capability === 'read_only')!
+    const sibRun = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Fanout sibling',
+      expectedCommentsRevision: 1,
+      commentIds: [],
+      agentId: advisorRole.agentId,
+      roleId: advisorRole.id,
+      roleSlug: advisorRole.slug,
+      roleDisplayName: advisorRole.displayName,
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      fanoutBatchId: batchId,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    repo.applyEvent(f.sessionId, sibRun.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: 'sib-turn',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(sibRun.id, 'unknown')
+
+    expect(() =>
+      f.archives.claim(pFanout.operationId, 'utility-a', [], [], () => undefined, {
+        destructive: false,
+      }),
+    ).toThrow(WorkspaceArchiveConflictError)
+
+    // Settle the batch sibling so ONLY the unrelated historical unknown remains.
+    repo.recordNativeEffects(sibRun.id, 'settled')
+
+    // Part 2 (R5-A2): non-destructive claim persists `{ destructive: false, strictRunIds }` atomically.
+    // Simulate Utility crash before finish/fail -> recover() -> releaseResolved() MUST clear the fence
+    // while keeping the unrelated historical unknown intact!
+    const pNonDestructive = preview(f, { kind: 'session', sessionId: f.sessionId }, [])
+    f.archives.prepare(pNonDestructive, 'utility-crash-1')
+    f.archives.claim(pNonDestructive.operationId, 'utility-crash-1', [], [], () => undefined, {
+      destructive: false,
+    })
+    expect(f.archives.read(pNonDestructive.operationId)?.state).toBe('stopping')
+    f.archives.recover('utility-crash-2')
+    expect(f.archives.read(pNonDestructive.operationId)?.state).toBe('unresolved')
+    f.archives.releaseResolved(pNonDestructive.operationId)
+    expect(f.archives.read(pNonDestructive.operationId)?.state).toBe('not_archived')
+    expect(f.archives.blocksSession(f.sessionId)).toBe(false)
+    expect(repo.findRun(historicalRun.id)?.nativeEffectsState).toBe('unknown')
+
+    // Control: destructive claim + post-claim unknown + crash + recover MUST stay `unresolved`.
+    repo.recordNativeEffects(historicalRun.id, 'settled')
+    const pDestructive = preview(f, { kind: 'session', sessionId: f.sessionId }, [])
+    f.archives.prepare(pDestructive, 'utility-crash-2')
+    f.archives.claim(pDestructive.operationId, 'utility-crash-2', [], [], () => undefined, {
+      destructive: true,
+    })
+    repo.recordNativeEffects(historicalRun.id, 'unknown')
+    f.archives.recover('utility-crash-3')
+    f.archives.releaseResolved(pDestructive.operationId)
+    expect(f.archives.read(pDestructive.operationId)?.state).toBe('unresolved')
+
+    // Shard A Adv #2 & R8-A2-2: corrupted stored archive receipt results_json (missing strictRunIds
+    // or mismatched preview scope) MUST fail closed and preserve unresolved barriers.
+    f.db.drizzle.run(
+      sql`UPDATE workspace_archive_operations SET results_json = '{"tasks":[],"destructive":false}' WHERE id = ${pDestructive.operationId}`,
+    )
+    expect(() => f.archives.read(pDestructive.operationId)).toThrow(WorkspaceArchiveConflictError)
+    expect(() => f.archives.readUnresolvedScopeOptions(pDestructive.operationId)).toThrow(
+      WorkspaceArchiveConflictError,
+    )
+    f.archives.releaseResolved(pDestructive.operationId)
+    expect(f.archives.blocksSession(f.sessionId)).toBe(true)
+
+    // R8-A2-1: pure `fanout:<batchId>` preview covers a later-materialized `resumeLeadRunId`
+    // (which has delegationId=null and fanoutBatchId=null on agent_runs).
+    const pFanoutResume = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      {
+        sessionId: f.sessionId,
+        title: 'Target',
+        state: 'continuing',
+        identity: `fanout:${batchId}`,
+      },
+    ])
+    const resumeLeadId = randomUUID()
+    const resumeMsgId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO conversation_messages (id, session_id, role, content, state, sequence, content_revision, created_at, updated_at)
+          VALUES (${resumeMsgId}, ${f.sessionId}, 'user', 'resume', 'complete', 99, 1, ${createdAt}, ${createdAt})`,
+    )
+    f.db.drizzle.run(
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${resumeLeadId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'lead', 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
+    )
+    const delId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO role_delegations (context_mode, id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, resume_lead_run_id, created_at, updated_at)
+          VALUES ('clean_brief', ${delId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r8-a2-1', 0, ${batchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Check', 'Done', 'completed', ${resumeLeadId}, ${createdAt}, ${createdAt})`,
+    )
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pFanoutResume.tasks,
+      ),
+    ).toContain(resumeLeadId)
+
+    // Specialist-only `run:<specialistId>:<gen>` preview also expands via delegation/fanout to `resumeLeadRunId`.
+    const specialistRunId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${specialistRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${delId}, ${batchId}, 'completed', 'ended', 'settled', 1, 1, ${createdAt}, ${createdAt})`,
+    )
+    const pSpecialistOnly = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      {
+        sessionId: f.sessionId,
+        title: 'Target',
+        state: 'continuing',
+        identity: `run:${specialistRunId}:1`,
+      },
+    ])
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pSpecialistOnly.tasks,
+      ),
+    ).toContain(resumeLeadId)
+
+    // R2-1: pendingDelegations emits `fanout:<batchId>` and extractArchivePreviewTargets also
+    // supports legacy `delegation:batch:<batchId>` receipts so post-preview unknown runs block claim.
+    const queuedBatchId = randomUUID()
+    const queuedDelId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO role_delegations (context_mode, id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, created_at, updated_at)
+          VALUES ('clean_brief', ${queuedDelId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r2-1', 0, ${queuedBatchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Queued', 'Done', 'queued_on_turn', ${createdAt}, ${createdAt})`,
+    )
+    const pendingRows = f.archives.pendingDelegations({ kind: 'session', sessionId: f.sessionId })
+    const batchIdentity = pendingRows.find((r) => r.identity.includes(queuedBatchId))?.identity
+    expect(batchIdentity).toBe(`fanout:${queuedBatchId}`)
+    const postPreviewSpecRunId = randomUUID()
+    f.db.drizzle.run(
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${postPreviewSpecRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${queuedDelId}, ${queuedBatchId}, 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
+    )
+    const pQueued = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      { sessionId: f.sessionId, title: 'Target', state: 'continuing', identity: batchIdentity! },
+    ])
+    const pLegacy = preview(f, { kind: 'session', sessionId: f.sessionId }, [
+      {
+        sessionId: f.sessionId,
+        title: 'Target',
+        state: 'continuing',
+        identity: `delegation:batch:${queuedBatchId}`,
+      },
+    ])
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pQueued.tasks,
+      ),
+    ).toContain(postPreviewSpecRunId)
+    expect(
+      f.archives.resolvePreviewStrictRunIds(
+        { kind: 'session', sessionId: f.sessionId },
+        pLegacy.tasks,
+      ),
+    ).toContain(postPreviewSpecRunId)
   })
 })

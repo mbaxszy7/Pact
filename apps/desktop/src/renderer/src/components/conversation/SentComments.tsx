@@ -2,6 +2,8 @@ import { LoaderCircle } from 'lucide-react'
 
 import type { AnchoredComment } from '@pact/contracts'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 interface SentCommentsProps {
   comments: AnchoredComment[] | undefined
   loading: boolean
@@ -29,44 +31,76 @@ export function SentComments({
   onNext,
   onFirst,
 }: SentCommentsProps): React.JSX.Element {
+  const { t } = useI18n()
+  const commentsLabel = comments?.length
+    ? t('conversation.sent_comments.label', { count: comments.length })
+    : ''
   return (
     <div className={commentOnly ? 'mt-2' : 'mt-3 border-t border-border/55 pt-2'}>
       {comments?.length ? (
-        <div aria-label={comments.length === 1 ? 'Comment' : 'Comments'}>
-          <p className="text-caption font-medium text-tertiary">
-            {comments.length === 1 ? 'Comment' : 'Comments'}
-          </p>
+        <div aria-label={commentsLabel}>
+          <p className="text-caption font-medium text-tertiary">{commentsLabel}</p>
           <div className="mt-1.5 space-y-2">
-            {comments.map((comment) => (
-              <button
-                key={comment.id}
-                className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary transition-colors duration-150 hover:border-border-strong hover:bg-surface-raised/40 focus-visible:outline-2 focus-visible:outline-focus"
-                type="button"
-                onClick={() => onOpenComment(comment)}
-              >
-                <span className="block line-clamp-2 text-tertiary">“{comment.anchor.quote}”</span>
-                <span className="mt-1 block whitespace-pre-wrap break-words text-primary">
-                  {comment.body}
-                </span>
-              </button>
-            ))}
+            {comments.map((comment) => {
+              const unavailable = comment.anchor.type === 'unavailable'
+              const hasBody = Boolean(comment.body.trim())
+              const content = (
+                <>
+                  <span
+                    className={`block ${hasBody ? 'text-tertiary' : 'text-secondary'} ${unavailable ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'}`}
+                  >
+                    “{comment.anchor.quote}”
+                  </span>
+                  {hasBody ? (
+                    <span className="mt-1 block whitespace-pre-wrap break-words text-primary">
+                      {comment.body}
+                    </span>
+                  ) : null}
+                  {comment.anchor.type === 'unavailable' ? (
+                    <span className="mt-1.5 block text-secondary">
+                      <span className="font-medium">
+                        {t('conversation.comment_source.unavailable')}
+                      </span>{' '}
+                      · {comment.anchor.reason}
+                    </span>
+                  ) : null}
+                </>
+              )
+              return unavailable ? (
+                <div
+                  key={comment.id}
+                  className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary"
+                >
+                  {content}
+                </div>
+              ) : (
+                <button
+                  key={comment.id}
+                  className="block w-full rounded-control border border-border/75 bg-surface-raised/20 px-2.5 py-2 text-left text-caption text-secondary transition-colors duration-150 hover:border-border-strong hover:bg-surface-raised/40 focus-visible:outline-2 focus-visible:outline-focus"
+                  type="button"
+                  onClick={() => onOpenComment(comment)}
+                >
+                  {content}
+                </button>
+              )
+            })}
           </div>
         </div>
       ) : error ? (
         <p className="flex items-center gap-2 text-caption text-secondary" role="alert">
-          Comments unavailable.
+          {t('conversation.sent_comments.unavailable')}
           <button
             className="min-h-8 font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
             type="button"
             onClick={onRetry}
           >
-            Retry
+            {t('side_chats.retry')}
           </button>
         </p>
       ) : loading ? (
         <output
           className="inline-flex min-h-5 items-center text-tertiary"
-          aria-label="Loading comments"
+          aria-label={t('conversation.sent_comments.loading_aria')}
         >
           <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.8} />
         </output>
@@ -80,7 +114,9 @@ export function SentComments({
               onClick={onFirst}
               className="min-h-7 rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
             >
-              {comments?.length ? 'First Comments' : 'View Comments'}
+              {comments?.length
+                ? t('conversation.sent_comments.first')
+                : t('conversation.sent_comments.view')}
             </button>
           ) : null}
           {hasMore && comments?.length && onNext ? (
@@ -90,7 +126,7 @@ export function SentComments({
               onClick={onNext}
               className="min-h-7 rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
             >
-              {paging ? 'Loading…' : 'More Comments'}
+              {paging ? t('nav.loading') : t('conversation.sent_comments.more')}
             </button>
           ) : null}
         </div>

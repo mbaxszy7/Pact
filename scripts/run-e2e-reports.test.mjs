@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { realCases } from './real-e2e-policy.mjs'
+import { AGY_COLLAB_OPT_IN, realCases } from './real-e2e-policy.mjs'
 import { mainWithReports } from './run-e2e.mjs'
 
 function reportFixture() {
@@ -70,7 +70,7 @@ await test('local core execution keeps a safe immutable report, restores environ
     assert.equal(builds, 1)
     const report = await saved(root)
     assert.equal(report.gatePassed, true)
-    assert.equal(report.tiers.core.passed, 1)
+    assert.equal(report.tiers.core.passed, 4)
     assert.equal(JSON.stringify(report).includes('synthetic-nonfunctional-report-canary'), false)
     await assert.rejects(lstat(join(privateRoot, '..')), /ENOENT/)
     assert.equal(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, previous)
@@ -80,7 +80,7 @@ await test('local core execution keeps a safe immutable report, restores environ
   }
 })
 
-await test('configuration admission failure still gets 63 case statuses without exposing its exception or spawning', async () => {
+await test('configuration admission failure still reports every reviewed case without exposing its exception or spawning', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pact-local-e2e-admission-test-'))
   try {
     await assert.rejects(
@@ -96,9 +96,13 @@ await test('configuration admission failure still gets 63 case statuses without 
       /unsafe exception details/,
     )
     const report = await saved(root)
-    assert.equal(report.cases.length, 63)
+    assert.equal(report.cases.length, realCases.length)
+    assert.deepEqual(
+      report.cases.map(({ path, title }) => ({ path, title })),
+      realCases.map(({ path, title }) => ({ path, title })),
+    )
     assert.equal(report.gatePassed, false)
-    assert.equal(report.tiers.core.notRun, 1)
+    assert.equal(report.tiers.core.notRun, 4)
     assert.equal(
       JSON.stringify(report).includes('synthetic-nonfunctional-private-exception'),
       false,
@@ -128,12 +132,12 @@ await test('core narrowed arguments cannot start a build and are reported as una
   }
 })
 
-await test('a failed local deterministic lane preserves bounded traces beside its safe report', async () => {
+await test('a failed local extended lane preserves bounded traces beside its safe report', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pact-local-e2e-diagnostics-test-'))
   let privateArtifacts
   try {
     const code = await mainWithReports({
-      lane: 'deterministic',
+      lane: 'extended',
       reportWorkspace: root,
       loadConfiguration: async () => ({
         redact: (text) => text,
@@ -147,7 +151,7 @@ await test('a failed local deterministic lane preserves bounded traces beside it
           JSON.stringify({ suites: [], config: { private: 'raw-execution-only-canary' } }),
         )
         if (args.includes('--list')) return 0
-        const output = join(privateArtifacts, 'visibility-failed-deterministic')
+        const output = join(privateArtifacts, 'visibility-failed-extended')
         await mkdir(output, { recursive: true, mode: 0o700 })
         await writeFile(join(output, 'trace.zip'), 'owned-no-credential-trace')
         await writeFile(join(output, 'error-context.md'), 'owned fixture snapshot')
@@ -166,16 +170,110 @@ await test('a failed local deterministic lane preserves bounded traces beside it
     assert.ok(evidence)
     const artifacts = join(evidence, 'diagnostics')
     const inventory = JSON.parse(await readFile(join(artifacts, 'inventory.json'), 'utf8'))
-    assert.equal(inventory.lane, 'deterministic')
+    assert.equal(inventory.lane, 'extended')
     assert.equal(inventory.sourcePresent, true)
     assert.equal(inventory.files.length, 2)
     assert.equal(
-      await readFile(join(artifacts, 'visibility-failed-deterministic', 'trace.zip'), 'utf8'),
+      await readFile(join(artifacts, 'visibility-failed-extended', 'trace.zip'), 'utf8'),
       'owned-no-credential-trace',
     )
     assert.equal((await readdir(evidence)).includes('execution.json'), false)
     assert.equal(JSON.stringify(inventory).includes('raw-execution-only-canary'), false)
     await assert.rejects(lstat(join(privateArtifacts, '..')), /ENOENT/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+await test('agy collaboration report gate fails even on exit code 0 when any registered case is missing or skipped, and passes only on full 1-run pass', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pact-agy-collab-report-test-'))
+  const synthCases = [
+    {
+      path: 'tests/e2e/agy-collaboration-real.spec.ts',
+      title: 'collab-case-1',
+      tier: 'extended',
+      optIn: AGY_COLLAB_OPT_IN,
+      scenario: 'collaboration',
+    },
+    {
+      path: 'tests/e2e/agy-collaboration-real.spec.ts',
+      title: 'collab-case-2',
+      tier: 'extended',
+      optIn: AGY_COLLAB_OPT_IN,
+      scenario: 'collaboration',
+    },
+  ]
+  const runCollabReport = async (specs) =>
+    mainWithReports({
+      lane: 'real',
+      realProfile: 'agy-collaboration',
+      env: { [AGY_COLLAB_OPT_IN]: '1' },
+      reportWorkspace: root,
+      selectCollaborationCases: () => synthCases,
+      loadConfiguration: async () => ({
+        redact: (text) => text,
+        assertSourceIntegrity: async () => {},
+      }),
+      runJob: async (args) => {
+        if (args[0] === 'build') return 0
+        await writeFile(
+          process.env.PLAYWRIGHT_JSON_OUTPUT_FILE,
+          JSON.stringify({ errors: [], suites: [{ specs }] }),
+        )
+        return 0
+      },
+    })
+
+  try {
+    // Missing second case -> exit 0 overridden to gate failure (exit 1)!
+    const missingCode = await runCollabReport([
+      {
+        file: synthCases[0].path,
+        title: synthCases[0].title,
+        tests: [
+          {
+            projectName: 'real',
+            expectedStatus: 'passed',
+            status: 'expected',
+            results: [{ status: 'passed', duration: 100 }],
+          },
+        ],
+      },
+    ])
+    assert.equal(missingCode, 1)
+
+    const passCode = await runCollabReport(
+      synthCases.map((item) => ({
+        file: item.path,
+        title: item.title,
+        tests: [
+          {
+            projectName: 'real',
+            expectedStatus: 'passed',
+            status: 'expected',
+            results: [{ status: 'passed', duration: 100 }],
+          },
+        ],
+      })),
+    )
+    assert.equal(passCode, 0)
+
+    const reportsDir = join(root, '.pact-data', 'e2e-reports')
+    const entries = await readdir(reportsDir)
+    assert.equal(entries.length, 2)
+    const summaries = await Promise.all(
+      entries.map(async (entry) =>
+        JSON.parse(await readFile(join(reportsDir, entry, 'real-summary.json'), 'utf8')),
+      ),
+    )
+    assert.equal(
+      summaries.some((summary) => summary.gatePassed === false),
+      true,
+    )
+    assert.equal(
+      summaries.some((summary) => summary.gatePassed === true),
+      true,
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -115,3 +115,24 @@ it('fences the previous keyed Project after a Session switch', async () => {
   expect(screen.getByRole('button', { name: 'Project folder: next-folder' })).not.toBeNull()
   expect(screen.queryByRole('button', { name: 'Project folder: real-folder' })).toBeNull()
 })
+
+it('does not flicker the worktree switcher open when git state is unavailable before overview loads', async () => {
+  const f = fixture()
+  f.read.mockResolvedValue({
+    ok: true,
+    value: { ...f.context, git: { state: 'unavailable' } },
+  })
+  const listProjectWorktrees = vi
+    .fn<() => Promise<unknown>>()
+    .mockReturnValue(new Promise(() => undefined))
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+  render(
+    <ProjectContextMenu
+      {...f.props}
+      canSwitchWorkspace
+      onBindWorktree={vi.fn<() => Promise<void>>(async () => undefined)}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+  expect(screen.queryByText('Session workspace')).toBeNull()
+})

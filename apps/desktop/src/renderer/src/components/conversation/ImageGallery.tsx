@@ -1,9 +1,10 @@
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import type { ConversationImage } from '@pact/contracts/images'
 
+import { useI18n } from '../../i18n/LocaleProvider'
 import { ImageThumbnail, useImageThumbnail } from './ConversationImages'
 import { loadOriginalImage, type ImageResource } from './image-client'
 
@@ -19,6 +20,11 @@ function GalleryImage({
   active: boolean
   onReady: (id: string) => void
 }): React.JSX.Element {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  useLayoutEffect(() => {
+    tRef.current = t
+  }, [t])
   const thumbnail = useImageThumbnail(sessionId, image)
   const [attempt, setAttempt] = useState(0)
   const [original, setOriginal] = useState<{ url?: string; error?: string }>()
@@ -38,7 +44,10 @@ function GalleryImage({
       (error: unknown) => {
         if (!controller.signal.aborted)
           setOriginal({
-            error: error instanceof Error ? error.message : 'Image could not load.',
+            error:
+              error instanceof Error
+                ? error.message
+                : tRef.current('conversation.images.load_failed'),
           })
       },
     )
@@ -68,7 +77,7 @@ function GalleryImage({
               setAttempt((value) => value + 1)
             }}
           >
-            Try again
+            {t('common.retry')}
           </button>
         </div>
       ) : original?.url || thumbnail.url ? (
@@ -84,7 +93,7 @@ function GalleryImage({
       )}
       {active && !original?.url && !original?.error ? (
         <output className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-control bg-surface px-3 py-1 text-caption text-secondary">
-          Loading original…
+          {t('conversation.images.loading_original')}
         </output>
       ) : null}
     </>
@@ -104,6 +113,7 @@ export function ImageGallery({
   onClose: () => void
   suspended?: boolean | undefined
 }): React.JSX.Element {
+  const { t } = useI18n()
   const dialog = useRef<HTMLDialogElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const triggerRef = useRef<HTMLElement | undefined>(undefined)
@@ -179,7 +189,8 @@ export function ImageGallery({
     <dialog
       ref={dialog}
       className="pact-image-gallery bg-surface text-primary"
-      aria-label="Image preview"
+      aria-label={t('conversation.images.gallery_aria')}
+      closedby="any"
       onCancel={(event) => {
         event.preventDefault()
         onClose()
@@ -207,8 +218,8 @@ export function ImageGallery({
               ref={closeButton}
               type="button"
               className="pact-image-control ml-1"
-              aria-label="Close image preview"
-              title="Close (Esc)"
+              aria-label={t('conversation.images.close_aria')}
+              title={t('conversation.images.close_title')}
               autoFocus
               onClick={onClose}
             >
@@ -242,7 +253,7 @@ export function ImageGallery({
               <button
                 type="button"
                 className="pact-image-control absolute left-3 top-1/2 -translate-y-1/2 bg-surface-raised"
-                aria-label="Previous image"
+                aria-label={t('conversation.images.prev_image_aria')}
                 disabled={index === 0}
                 onClick={() => navigate(index - 1)}
               >
@@ -251,7 +262,7 @@ export function ImageGallery({
               <button
                 type="button"
                 className="pact-image-control absolute right-3 top-1/2 -translate-y-1/2 bg-surface-raised"
-                aria-label="Next image"
+                aria-label={t('conversation.images.next_image_aria')}
                 disabled={index === images.length - 1}
                 onClick={() => navigate(index + 1)}
               >
@@ -263,7 +274,7 @@ export function ImageGallery({
         {images.length > 1 ? (
           <footer
             className="flex shrink-0 justify-center gap-2 overflow-x-auto border-t border-border px-4 py-3"
-            aria-label="Image filmstrip"
+            aria-label={t('conversation.images.filmstrip_aria')}
           >
             {images.slice(filmStart, filmStart + 9).map((entry, offset) => (
               <div

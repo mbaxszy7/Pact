@@ -23,6 +23,8 @@ function settings(
     theme: 'system',
     windowMaterial: 'solid',
     materialOpacity: 85,
+    textSize: 'default',
+    conversationWidth: 'standard',
     revision,
     ...overrides,
   }

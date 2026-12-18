@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 368" width="1020" height="368" role="img" aria-label="Pact multi-process desktop architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d141d"/>
+      <stop offset="100%" stop-color="#111a24"/>
+    </linearGradient>
+    <style>
+      .t-h { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; font-weight: 600; fill: #f2f7fb; }
+      .t-s { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; font-weight: 400; fill: #9fb0c3; }
+      .t-m { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 500; fill: #7f93a8; }
+      .card { fill: #15202c; stroke: rgba(241,245,249,0.13); stroke-width: 1; }
+      .card-hi { fill: #192634; stroke: rgba(103,177,255,0.36); stroke-width: 1.25; }
+      .flow { fill: none; stroke: #67b1ff; stroke-width: 1.8; stroke-dasharray: 6 6; animation: dash 1.8s linear infinite; }
+      .flow-clay { fill: none; stroke: #e0916d; stroke-width: 1.8; stroke-dasharray: 6 6; animation: dash 2.1s linear infinite; }
+      .flow-sage { fill: none; stroke: #6ee7a8; stroke-width: 1.8; stroke-dasharray: 6 6; animation: dash 2.4s linear infinite; }
+      .flow-sky { fill: none; stroke: #7dd3fc; stroke-width: 1.8; stroke-dasharray: 6 6; animation: dash 2.0s linear infinite; }
+      .pulse { animation: pulse 2.6s ease-in-out infinite; }
+      @keyframes dash { to { stroke-dashoffset: -24; } }
+      @keyframes pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+    </style>
+  </defs>
+
+  <rect width="1020" height="368" rx="16" fill="url(#bg)" stroke="rgba(241,245,249,0.1)"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-size="11" letter-spacing="1.4" class="t-m">PACT PROCESS ISOLATION &amp; AGENT ORCHESTRATION</text>
+  <rect x="802" y="19" width="190" height="24" rx="12" fill="rgba(110,231,168,0.12)" stroke="rgba(110,231,168,0.28)"/>
+  <circle cx="817" cy="31" r="3.5" fill="#6ee7a8" class="pulse"/>
+  <text x="828" y="35" font-size="10.5" class="t-m" fill="#6ee7a8">SQLite WAL · Zero Cloud</text>
+
+  <!-- Renderer -->
+  <rect x="28" y="62" width="232" height="198" rx="12" class="card"/>
+  <text x="44" y="88" font-size="13.5" class="t-h">Renderer Process</text>
+  <text x="44" y="106" font-size="11" class="t-s">Browser-only · Context isolated</text>
+  <rect x="44" y="122" width="200" height="34" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="56" y="143" font-size="11" class="t-s">React 19 · Virtualized Stream</text>
+  <rect x="44" y="164" width="200" height="34" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="56" y="185" font-size="11" class="t-s">Sandboxed HTML · Charts · Math</text>
+  <rect x="44" y="206" width="200" height="34" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="56" y="227" font-size="11" class="t-s">Live Diff · Terminal · @pact/i18n</text>
+
+  <!-- Connector 1 -->
+  <path d="M 260 161 L 308 161" class="flow"/>
+  <polygon points="308,156 316,161 308,166" fill="#67b1ff"/>
+  <text x="263" y="150" font-size="9.5" class="t-m">Typed IPC</text>
+
+  <!-- Main + Preload -->
+  <rect x="318" y="62" width="206" height="198" rx="12" class="card"/>
+  <text x="334" y="88" font-size="13.5" class="t-h">Main &amp; Preload</text>
+  <text x="334" y="106" font-size="11" class="t-s">Native control plane</text>
+  <rect x="334" y="122" width="174" height="34" rx="8" fill="rgba(103,177,255,0.08)" stroke="rgba(103,177,255,0.22)"/>
+  <text x="346" y="143" font-size="11" class="t-s">DesktopBridge (@contracts)</text>
+  <rect x="334" y="164" width="174" height="34" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="346" y="185" font-size="11" class="t-s">MessagePort PTY Stream</text>
+  <rect x="334" y="206" width="174" height="34" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="346" y="227" font-size="11" class="t-s">ASAR · Sandbox · Menus</text>
+
+  <!-- Connector 2 -->
+  <path d="M 524 161 L 572 161" class="flow"/>
+  <polygon points="572,156 580,161 572,166" fill="#67b1ff"/>
+  <text x="530" y="150" font-size="9.5" class="t-m">Patches</text>
+
+  <!-- Utility Process -->
+  <rect x="582" y="62" width="212" height="198" rx="12" class="card-hi"/>
+  <text x="598" y="88" font-size="13.5" class="t-h">Utility Process</text>
+  <text x="598" y="106" font-size="11" class="t-s">Durable state &amp; orchestration</text>
+  <rect x="598" y="122" width="180" height="34" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(241,245,249,0.09)"/>
+  <text x="610" y="143" font-size="11" class="t-s">SQLite WAL + FTS5 Journal</text>
+  <rect x="598" y="164" width="180" height="34" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(241,245,249,0.09)"/>
+  <text x="610" y="185" font-size="11" class="t-s">Role Broker &amp; Loop Breaker</text>
+  <rect x="598" y="206" width="180" height="34" rx="8" fill="rgba(255,255,255,0.04)" stroke="rgba(241,245,249,0.09)"/>
+  <text x="610" y="227" font-size="11" class="t-s">Git Worktrees &amp; Checkpoints</text>
+
+  <!-- Native CLI Connectors -->
+  <path d="M 794 120 C 818 120, 820 92, 842 92" class="flow-clay"/>
+  <path d="M 794 161 L 842 161" class="flow-sage"/>
+  <path d="M 794 202 C 818 202, 820 230, 842 230" class="flow-sky"/>
+
+  <!-- Native CLIs (extensible) -->
+  <rect x="844" y="64" width="148" height="56" rx="10" class="card"/>
+  <circle cx="860" cy="84" r="4.5" fill="#e0916d"/>
+  <text x="872" y="88" font-size="12.5" class="t-h">Claude Code</text>
+  <text x="860" y="106" font-size="10.5" class="t-m">Agent SDK · Lead</text>
+
+  <rect x="844" y="133" width="148" height="56" rx="10" class="card"/>
+  <circle cx="860" cy="153" r="4.5" fill="#6ee7a8"/>
+  <text x="872" y="157" font-size="12.5" class="t-h">Codex CLI</text>
+  <text x="860" y="175" font-size="10.5" class="t-m">App-Server · RPC</text>
+
+  <rect x="844" y="202" width="148" height="56" rx="10" class="card"/>
+  <circle cx="860" cy="222" r="4.5" fill="#7dd3fc"/>
+  <text x="872" y="226" font-size="12.5" class="t-h">Antigravity</text>
+  <text x="860" y="244" font-size="10.5" class="t-m">ACP · + More CLIs</text>
+
+  <!-- Footer Strip -->
+  <rect x="28" y="284" width="964" height="56" rx="10" fill="rgba(255,255,255,0.025)" stroke="rgba(241,245,249,0.08)"/>
+  <text x="48" y="308" font-size="11.5" class="t-h">Local-First Guarantee</text>
+  <text x="48" y="326" font-size="11" class="t-s">Your own native CLI auth &amp; quotas · No proxy server · No telemetry · Strict shell:false spawn arrays</text>
+  <text x="810" y="317" font-size="11" class="t-m">macOS · Windows · MIT</text>
+</svg>

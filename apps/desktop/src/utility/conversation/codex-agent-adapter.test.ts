@@ -3,12 +3,13 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 /* oxlint-disable typescript/no-unsafe-type-assertion -- The fake process is a deliberately minimal protocol boundary stub. */
 import { EventEmitter } from 'node:events'
-import { writeFileSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+
+import { NativeCheckOperation } from './native-check-operation'
 
 const nativeLaunch = vi.hoisted(() => ({
   spawn: vi.fn<typeof import('node:child_process').spawn>(),
@@ -67,14 +68,17 @@ vi.mock('../owned-process-group', () => ({
 }))
 
 import type {
-  AgentNativeContextRebuildInput,
-  AgentNativeInputProbeInput,
-  AgentRunInput,
-  AgentSteerInput,
-} from '@pact/agent-runtime'
-import type { NormalizedAgentEvent } from '@pact/contracts'
+  NormalizedAgentEvent,
+  NativeProbeResult,
+  CollaborationRetainedPlan,
+} from '@pact/contracts'
 
-import { collaborationTaskSchema } from '@pact/contracts'
+import {
+  createRunStopAbortReason,
+  type AgentNativeInputProbeInput,
+  type AgentRunInput,
+  type AgentSteerInput,
+} from '@pact/agent-runtime'
 
 import {
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
@@ -88,11 +92,20 @@ import {
 import { CODEX_MAX_FRAME_BYTES } from './codex-app-server-connection.js'
 import { codexProcessEnvironment } from './codex-process-environment.js'
 import {
-  planAuthorization,
-  planEnvelope,
-  planRunInput,
-} from './collaboration-fixture.test-support.js'
+  CodexConnectionManager,
+  resetCodexFeatureProbeCacheForTests,
+} from './codex/connection-and-settings'
+import { codexConnectionCapabilities } from './codex/connection-capabilities'
+import {
+  CODEX_FEATURE_PROBE_EXIT_MS,
+  CODEX_FEATURE_PROBE_RETRY_DELAY_MS,
+  CODEX_FEATURE_PROBE_TIMEOUT_MS,
+  WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE,
+  cleanTitle,
+} from './codex/types'
+import { phase1ReplyInput, planRunInput } from './collaboration-fixture.test-support.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
+import { planRevisionFixture } from './plan-revision-fixture.test-support.js'
 
 describe('owned Codex loopback environment', () => {
   it('adds only local hosts while preserving external proxy configuration and its source', () => {
@@ -202,9 +215,640 @@ import { NATIVE_OWNER_WORKING_BYTES } from './native-working-memory.js'
 
 const nativeHomes: string[] = []
 
-it('preserves a 12 MiB root final carrier before parsing, submits the full plan once and displays only its natural message', async () => {
-  const source = planEnvelope('Plan evidence\n' + 'x'.repeat(12 * 1024 * 1024)),
-    serialized = JSON.stringify(source),
+it.each([
+  'needs_user_first',
+  'processed_first',
+  'failed_tool',
+  'foreign_root',
+  'wrong_receipt',
+  'uncompleted',
+] as const)(
+  'passes raw successful Codex input observations from the exact root (%s)',
+  async (mode) => {
+    const input = phase1ReplyInput('codex')
+    const questions = [
+      {
+        prompt: 'Which cancellation scope should apply?',
+        selection: 'single' as const,
+        options: [{ label: 'Current request' }, { label: 'All pending requests' }],
+      },
+    ]
+    const record =
+      vi.fn<
+        NonNullable<
+          NonNullable<NonNullable<AgentRunInput['host']>['workflow']>['recordInputResult']
+        >
+      >()
+    const calls = Promise.withResolvers<void>()
+    const evidence =
+      vi.fn<
+        NonNullable<
+          NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordNativeEvidence']
+        >
+      >()
+    let url = '',
+      server = ''
+    const child = fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id')
+      const method = Reflect.get(request, 'method')
+      if (method === 'initialize') respond({ id, result: {} })
+      else if (method === 'thread/start') {
+        const config = Reflect.get(Reflect.get(request, 'params'), 'config') as object
+        const [key, value] = Object.entries(config).find(([name]) =>
+          name.startsWith('mcp_servers.'),
+        )!
+        server = key.slice('mcp_servers.'.length)
+        url = Reflect.get(value, 'url') as string
+        respond({ id, result: { thread: { id: 'revision-thread' } } })
+      } else if (method === 'turn/start') {
+        respond({ id, result: { turn: { id: 'revision-turn' } } })
+        const call = async (outcome: 'processed' | 'needs_user') => {
+          const needsUser = outcome === 'needs_user'
+          const args = needsUser ? { outcome, questions } : { outcome }
+          const rpc = (await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', connection: 'close' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'submit_input_result', arguments: args },
+            }),
+          }).then((response) => response.json())) as object
+          const result = Reflect.get(rpc, 'result') as object
+          if (Reflect.get(result, 'isError') !== false)
+            throw Error('MCP rejected the input result.')
+          if (needsUser && mode === 'failed_tool') Reflect.set(result, 'isError', true)
+          if (needsUser && mode === 'wrong_receipt')
+            Reflect.set(
+              Reflect.get(Reflect.get(result, 'structuredContent'), 'pactInputResult'),
+              'receipt',
+              'foreign-receipt',
+            )
+          notify({
+            method: needsUser && mode === 'uncompleted' ? 'item/started' : 'item/completed',
+            params: {
+              threadId: needsUser && mode === 'foreign_root' ? 'foreign-thread' : 'revision-thread',
+              turnId: 'revision-turn',
+              item: {
+                id: outcome,
+                type: 'mcpToolCall',
+                server,
+                tool: 'submit_input_result',
+                arguments: args,
+                status: 'completed',
+                error: null,
+                result,
+              },
+            },
+          })
+        }
+        void (async () => {
+          try {
+            if (mode === 'processed_first') {
+              await call('processed')
+              await call('needs_user')
+            } else {
+              await call('needs_user')
+              await call('processed')
+            }
+            calls.resolve()
+          } catch (error) {
+            calls.reject(error)
+          } finally {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'revision-thread',
+                turnId: 'revision-turn',
+                item: { id: 'answer', type: 'agentMessage', text: 'The scope was checked.' },
+              },
+            })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'revision-thread',
+                turn: { id: 'revision-turn', status: 'completed' },
+              },
+            })
+          }
+        })()
+      }
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await collectRun(adapter, {
+        ...input,
+        host: {
+          ...input.host,
+          lifecycle: {
+            ...input.host?.lifecycle,
+            recordNativeEvidence: evidence,
+          },
+          workflow: {
+            ...input.host?.workflow,
+            recordInputResult: record,
+          },
+        },
+      })
+      await calls.promise
+      expect(record.mock.calls.map(([result]) => result.outcome)).toEqual(
+        mode === 'needs_user_first'
+          ? ['needs_user', 'processed']
+          : mode === 'processed_first'
+            ? ['processed', 'needs_user']
+            : ['processed'],
+      )
+      const ending = evidence.mock.calls.findLast(([event]) => event.kind === 'ended')?.[0]
+      expect(ending?.kind === 'ended' && ending.output?.inputResult?.outcome).toBe(
+        mode === 'processed_first' || mode === 'needs_user_first' ? 'incomplete' : 'processed',
+      )
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+it.each([
+  'valid',
+  'duplicate',
+  'held-hook',
+  'save-failure',
+  'foreign-root',
+  'wrong-receipt',
+  'failed-tool',
+  'failed-result',
+  'nonempty-input',
+  'plan-before',
+  'plan-after',
+  'pending-plan-after',
+  'plain-text',
+  'interrupted',
+] as const)(
+  'authenticates Codex frozen-plan retention at the native tool boundary: %s',
+  async (mode) => {
+    const input = planRunInput('codex')
+    const workflow = input.promptEnvelope.collaboration!
+    const authorization = input.promptEnvelope.collaborationAuthorization!
+    const reference = {
+      version: 2,
+      sourceRunId: randomUUID(),
+      sourceMessageId: randomUUID(),
+      document: { id: randomUUID(), sha256: 'a'.repeat(64), bytes: 4, chars: 4 },
+    }
+    workflow.stage = authorization.stage = 'reply'
+    workflow.inputSequence = authorization.inputSequence = 1
+    workflow.planReference = authorization.planReference = reference
+    workflow.planVersion = 2
+    const retained: CollaborationRetainedPlan[] = []
+    const evidence: NativeProbeResult[] = []
+    let invalidated = 0,
+      peerUrl = '',
+      peerServer = ''
+    let completeHook: (() => void) | undefined
+    const effects: string[] = []
+    const order: string[] = []
+    const protocol = Promise.withResolvers<void>()
+    const child = fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = Reflect.get(request, 'method')
+      if (method === 'initialize') respond({ id, result: {} })
+      else if (method === 'thread/start') {
+        const config = Reflect.get(Reflect.get(request, 'params'), 'config') as object
+        const [key, value] = Object.entries(config).find(([name]) =>
+          name.startsWith('mcp_servers.'),
+        )!
+        peerServer = key.slice('mcp_servers.'.length)
+        peerUrl = Reflect.get(value, 'url') as string
+        respond({ id, result: { thread: { id: 'retention-thread' } } })
+      } else if (method === 'turn/start') {
+        respond({ id, result: { turn: { id: 'retention-turn' } } })
+        const emit = (
+          item: object,
+          eventMethod = 'item/completed',
+          threadId = 'retention-thread',
+        ) => notify({ method: eventMethod, params: { threadId, turnId: 'retention-turn', item } })
+        void (async () => {
+          try {
+            if (mode === 'plan-before') emit({ id: 'new-plan', type: 'plan', text: 'Changed plan' })
+            if (mode !== 'plain-text') {
+              const args = mode === 'nonempty-input' ? { version: 2 } : {}
+              const rpc = (await fetch(peerUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', connection: 'close' },
+                body: JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 1,
+                  method: 'tools/call',
+                  params: { name: 'retain_current_plan', arguments: args },
+                }),
+              }).then((response) => response.json())) as object
+              const result = Reflect.get(rpc, 'result') as object
+              if (mode === 'wrong-receipt')
+                Reflect.set(
+                  Reflect.get(Reflect.get(result, 'structuredContent'), 'pactPlanRetention'),
+                  'receipt',
+                  'foreign-receipt',
+                )
+              if (mode === 'failed-result') Reflect.set(result, 'isError', true)
+              const item = {
+                id: 'retain-call',
+                type: 'mcpToolCall',
+                server: peerServer,
+                tool: 'retain_current_plan',
+                arguments: args,
+                status: mode === 'failed-tool' ? 'failed' : 'completed',
+                result,
+                error: mode === 'failed-tool' ? { message: 'failed' } : null,
+              }
+              emit(
+                item,
+                'item/completed',
+                mode === 'foreign-root' ? 'other-thread' : 'retention-thread',
+              )
+              if (mode === 'duplicate') emit(item)
+              if (mode === 'plan-after' || mode === 'pending-plan-after') {
+                emit({ id: 'new-plan', type: 'plan', text: '' }, 'item/started')
+                if (mode === 'plan-after')
+                  emit({ id: 'new-plan', type: 'plan', text: 'Changed plan' })
+              }
+            }
+            emit({ id: 'answer', type: 'agentMessage', text: 'The current plan is unchanged.' })
+            if (mode === 'held-hook') {
+              const hook = (hookMethod: string, status: string) =>
+                notify({
+                  method: hookMethod,
+                  params: {
+                    threadId: 'retention-thread',
+                    turnId: 'retention-turn',
+                    run: { id: 'retention-hook', status },
+                  },
+                })
+              hook('hook/started', 'running')
+              completeHook = () => hook('hook/completed', 'completed')
+            }
+            protocol.resolve()
+          } catch (error) {
+            protocol.reject(error)
+          } finally {
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'retention-thread',
+                turn: {
+                  id: 'retention-turn',
+                  status: mode === 'interrupted' ? 'interrupted' : 'completed',
+                },
+              },
+            })
+          }
+        })()
+      }
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await collectRun(adapter, {
+        ...input,
+        host: {
+          ...input.host,
+          lifecycle: {
+            ...input.host?.lifecycle,
+            recordNativeEvidence: (value) => evidence.push(value),
+          },
+          effects: {
+            ...input.host?.effects,
+            reportNativeEffects: (report) => {
+              effects.push(report.state)
+              if (report.state === 'settled') order.push('settled')
+            },
+          },
+          workflow: {
+            ...input.host?.workflow,
+            recordPlanRetained: (candidate) => {
+              if (mode === 'save-failure') throw new Error('Final confirmation write failed')
+              order.push('confirmed')
+              retained.push(candidate)
+            },
+            recordPlanUnavailable: () => {
+              invalidated++
+            },
+          },
+        },
+      })
+      await protocol.promise
+      const held =
+        mode === 'held-hook'
+          ? {
+              retained: [...retained],
+              effectsSettled: effects.includes('settled'),
+              active: adapter.hasActiveBackgroundWork(),
+            }
+          : undefined
+      expect(held).toEqual(
+        mode === 'held-hook' ? { retained: [], effectsSettled: false, active: true } : undefined,
+      )
+      completeHook?.()
+      await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork()).toBe(false))
+      const captured = ['valid', 'duplicate', 'held-hook'].includes(mode)
+      expect(retained).toEqual(
+        captured
+          ? [
+              {
+                nativeId: 'retain-call',
+                confirmation: 'native_root_settled_v1',
+                sha256: reference.document.sha256,
+                bytes: 4,
+                chars: 4,
+              },
+            ]
+          : [],
+      )
+      expect(order).toEqual(captured ? ['confirmed', 'settled'] : ['settled'])
+      const terminal = evidence.findLast((value) => value.kind === 'ended')
+      expect(terminal?.kind === 'ended' ? terminal.output?.retainedPlan : undefined).toEqual(
+        undefined,
+      )
+      expect(invalidated).toBe(mode === 'plan-after' || mode === 'pending-plan-after' ? 1 : 0)
+      expect(adapter.diagnostics().pendingRequests).toBe(0)
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+it('does not settle an early retention after its invalidation write fails with an already sealed answer', async () => {
+  const f = await planRevisionFixture()
+  const clientMessageId = randomUUID(),
+    bodyOwner = randomUUID()
+  const drafts = f.repo.readPage({ scope: 'drafts', sessionId: f.sessionId })
+  if (drafts.scope !== 'drafts') throw new Error('Missing drafts')
+  const content = 'Recheck the unchanged current plan.'
+  const body = f.repo.writeConversationInput(
+    { type: 'begin', sessionId: f.sessionId, clientMessageId },
+    bodyOwner,
+  )
+  f.repo.writeConversationInput(
+    { type: 'append', sessionId: f.sessionId, inputId: body.inputId, offset: 0, text: content },
+    bodyOwner,
+  )
+  f.repo.writeConversationInput(
+    { type: 'seal', sessionId: f.sessionId, inputId: body.inputId },
+    bodyOwner,
+  )
+  f.repo.receiveCollaborationInput(
+    {
+      sessionId: f.sessionId,
+      clientMessageId,
+      content,
+      commentIds: [],
+      expectedCommentsRevision: drafts.commentsRevision,
+    },
+    body.inputId,
+    'codex',
+    'immediate_safe_point',
+    bodyOwner,
+  )
+  const received = f.repo.readReceivedInput(f.sessionId)!,
+    task = f.repo.collaboration(f.sessionId)!
+  const next = f.repo.workflowReply(task, 'codex')
+  next.latestUserMessageId = received.id
+  const admitted = f.repo.beginRun({
+    sessionId: f.sessionId,
+    clientMessageId: received.id,
+    content: received.content,
+    commentIds: [],
+    expectedCommentsRevision: drafts.commentsRevision,
+    agentId: 'codex',
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+    preserveDraftComments: true,
+    receivedInputId: received.id,
+    expectedCollaborationRevision: task.revision,
+    collaboration: next,
+  })
+  const run = admitted.run
+  const frozen = f.repo.collaborationPromptState(f.repo.collaboration(f.sessionId)!)
+  const authorization = f.repo.collaborationTurnAuthorization(run.id)!
+  let url = '',
+    server = '',
+    outputFailed = false,
+    invalidations = 0,
+    retainedCandidates = 0
+  const done = Promise.withResolvers<void>()
+  let earlyRetainedCandidates: number | undefined
+  const waitForAnswer = () =>
+    vi.waitFor(() =>
+      expect(
+        f.repo
+          .read(f.sessionId)
+          .messages.some(
+            (message) =>
+              message.runId === run.id &&
+              message.role === 'assistant' &&
+              message.state === 'complete',
+          ),
+      ).toBe(true),
+    )
+  const waitForInvalidation = () => vi.waitFor(() => expect(invalidations).toBeGreaterThan(0))
+
+  const child = fakeCodexProcess(
+    (request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = Reflect.get(request, 'method')
+      if (method === 'initialize') respond({ id, result: {} })
+      else if (method === 'turn/start') {
+        respond({ id, result: { turn: { id: `turn-${run.id}` } } })
+        const emit = (item: object, methodName = 'item/completed') =>
+          notify({
+            method: methodName,
+            params: { threadId: 'fixture-codex', turnId: `turn-${run.id}`, item },
+          })
+        void (async () => {
+          try {
+            emit({
+              id: 'sealed-answer',
+              type: 'agentMessage',
+              text: 'The plan still meets the requirements.',
+            })
+            const rpc = (await fetch(url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', connection: 'close' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name: 'retain_current_plan', arguments: {} },
+              }),
+            }).then((response) => response.json())) as object
+            emit({
+              id: 'retention',
+              type: 'mcpToolCall',
+              server,
+              tool: 'retain_current_plan',
+              arguments: {},
+              status: 'completed',
+              result: Reflect.get(rpc, 'result'),
+              error: null,
+            })
+            notify({
+              method: 'hook/started',
+              params: {
+                threadId: 'fixture-codex',
+                turnId: `turn-${run.id}`,
+                run: { id: 'held-hook', status: 'running' },
+              },
+            })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'fixture-codex',
+                turn: { id: `turn-${run.id}`, status: 'completed' },
+              },
+            })
+            await waitForAnswer()
+            earlyRetainedCandidates = retainedCandidates
+            emit({ id: 'later-plan', type: 'plan', text: '' }, 'item/started')
+            await waitForInvalidation()
+            notify({
+              method: 'hook/completed',
+              params: {
+                threadId: 'fixture-codex',
+                turnId: `turn-${run.id}`,
+                run: { id: 'held-hook', status: 'completed' },
+              },
+            })
+            done.resolve()
+          } catch (error) {
+            done.reject(error)
+          } finally {
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'fixture-codex',
+                turn: { id: `turn-${run.id}`, status: 'completed' },
+              },
+            })
+          }
+        })()
+      }
+    },
+    (request, respond) => {
+      if (Reflect.get(request, 'method') !== 'thread/resume') return false
+      const config = Reflect.get(Reflect.get(request, 'params'), 'config') as object
+      const [key, value] = Object.entries(config).find(([name]) => name.startsWith('mcp_servers.'))!
+      server = key.slice('mcp_servers.'.length)
+      url = Reflect.get(value, 'url') as string
+      respond({
+        id: Reflect.get(request, 'id'),
+        result: { thread: { id: 'fixture-codex' }, model: 'gpt-test', reasoningEffort: 'medium' },
+      })
+      return true
+    },
+  )
+  const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+  try {
+    const outcome = collectRun(
+      adapter,
+      {
+        sessionId: f.sessionId,
+        runId: run.id,
+        cwd: '/fixture',
+        nativeSessionId: 'fixture-codex',
+        bindingGeneration: run.bindingGeneration ?? 1,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: f.sessionId,
+          message: { id: run.userMessageId, content },
+          comments: [],
+          collaboration: frozen,
+          collaborationAuthorization: authorization,
+        },
+        host: {
+          lifecycle: {
+            recordExecutor: (id) => {
+              f.repo.recordExecutor(run.id, id)
+            },
+            recordDispatch: (phase, nativeSessionId, executorId) => {
+              f.repo.recordDispatch(run.id, phase, nativeSessionId, executorId)
+            },
+            recordOutputFailure: () => {
+              outputFailed = true
+              f.repo.recordOutputFailure(run.id, {
+                kind: 'protocol_error',
+                message: 'Plan invalidation failed.',
+              })
+            },
+            recordNativeEvidence: (evidence) => {
+              const metadata =
+                evidence.kind === 'ended'
+                  ? {
+                      kind: evidence.kind,
+                      source: evidence.source,
+                      identity: evidence.identity,
+                      outcome: evidence.outcome,
+                      ...(evidence.planUnavailable || evidence.output?.planUnavailable
+                        ? { planUnavailable: true as const }
+                        : {}),
+                    }
+                  : evidence
+              f.repo.recordNativeEvidence(metadata, 'retry')
+              if (!outputFailed && evidence.kind === 'ended' && evidence.output?.retainedPlan)
+                f.repo.recordNativeEvidence(evidence, 'retry')
+            },
+          },
+          effects: {
+            reportNativeEffects: (report) => {
+              f.repo.recordNativeEffects(run.id, report.state, report.reason)
+              if (report.state === 'settled') f.repo.reconcileCompletedCollaboration(run.id)
+            },
+          },
+          workflow: {
+            recordPlanRetained: (plan) => {
+              f.repo.recordWorkflowPlanRetained(run.id, plan)
+              retainedCandidates++
+            },
+            recordPlanUnavailable: () => {
+              invalidations++
+              throw new Error('Unavailable candidate write failed')
+            },
+          },
+        },
+      },
+      new AbortController().signal,
+      (event) => {
+        if (!outputFailed) f.repo.applyEvent(f.sessionId, run.id, event)
+      },
+    ).catch(() => undefined)
+    await outcome
+    await done.promise
+    await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork()).toBe(false))
+    f.repo.settleKnownNativeEnding(run.id)
+    f.repo.reconcileCompletedCollaboration(run.id)
+    expect(outputFailed).toBe(false)
+    expect(retainedCandidates).toBe(0)
+    expect(earlyRetainedCandidates).toBe(0)
+    const current = f.repo.collaboration(f.sessionId)!
+    const savedRun = f.repo.findRun(run.id)!
+    expect(savedRun.nativeOutcome).toBe('completed')
+    expect(savedRun.nativeEffectsState).toBe('settled')
+    expect(
+      f.repo
+        .read(f.sessionId)
+        .messages.find((message) => message.runId === run.id && message.role === 'assistant')
+        ?.state,
+    ).toBe('complete')
+    expect(current.inputProcessing?.pending).toBeDefined()
+    expect(current.planInputSequence).toBe(task.planInputSequence)
+    expect(f.repo.workflowPlanSettled(run.id)).toBe(false)
+  } finally {
+    await adapter.dispose()
+    f.db.close()
+  }
+})
+
+it('preserves a 12 MiB native plan independently of natural text and ignores foreign roots', async () => {
+  const plan = 'Plan evidence\n' + 'x'.repeat(12 * 1024 * 1024),
     input = planRunInput('codex'),
     methods: string[] = [],
     recorded: string[] = [],
@@ -226,7 +870,7 @@ it('preserves a 12 MiB root final carrier before parsing, submits the full plan 
             id: 'foreign',
             type: 'agentMessage',
             phase: 'final_answer',
-            text: JSON.stringify(planEnvelope('Wrong plan')),
+            text: 'Wrong plan',
           },
         },
       })
@@ -235,7 +879,15 @@ it('preserves a 12 MiB root final carrier before parsing, submits the full plan 
         params: {
           threadId: 'large-thread',
           turnId: 'large-turn',
-          item: { id: 'root-final', type: 'agentMessage', phase: 'final_answer', text: serialized },
+          item: { id: 'root-plan', type: 'plan', text: plan },
+        },
+      })
+      notify({
+        method: 'item/completed',
+        params: {
+          threadId: 'large-thread',
+          turnId: 'large-turn',
+          item: { id: 'natural', type: 'agentMessage', text: 'Plan ready.' },
         },
       })
       notify({
@@ -250,48 +902,59 @@ it('preserves a 12 MiB root final carrier before parsing, submits the full plan 
       adapter,
       {
         ...input,
-        recordCollaborationCarrierText: (text) => {
-          expect(text).toBe(serialized)
-          recorded.push('raw')
-        },
-        recordCollaborationCarrier: (carrier) => {
-          expect(recorded).toEqual(['raw'])
-          expect(carrier).toEqual(source)
-          recorded.push('parsed')
+        host: {
+          ...input.host,
+          workflow: {
+            ...input.host?.workflow,
+            recordPlan: (value) => {
+              expect(value).toEqual({ nativeId: 'root-plan', text: plan })
+              recorded.push('plan')
+            },
+          },
         },
       },
       new AbortController().signal,
       (event) => events.push(event),
     )
-    const results = events.filter((event) => event.type === 'collaboration.result')
+    const results = events.filter((event) => event.type === 'collaboration.plan')
     expect(results).toHaveLength(1)
-    expect(results[0]).toMatchObject({ result: { plan: source.result.plan } })
+    expect(results[0]).toMatchObject({ nativeId: 'root-plan', text: plan })
     expect(
       events.filter((event) => event.type === 'text.completed').map((event) => event.text),
-    ).toEqual([source.answer])
+    ).toEqual(['Plan ready.'])
     expect(methods.filter((method) => method === 'turn/start')).toHaveLength(1)
     expect(adapter.diagnostics().pendingRequests).toBe(0)
-    expect(recorded).toEqual(['raw', 'parsed'])
+    expect(recorded).toEqual(['plan'])
   } finally {
     await adapter.dispose()
   }
 }, 10_000)
 
-it('recovers the Codex final report separately from natural message bytes without a Model Turn', async () => {
+it('rejects missing native model configuration before submitting a planning Turn', async () => {
+  const methods: string[] = []
+  const child = fakeCodexProcess((request, respond) => {
+    const id = Reflect.get(request, 'id'),
+      method = String(Reflect.get(request, 'method'))
+    methods.push(method)
+    if (method === 'initialize') respond({ id, result: {} })
+    else if (method === 'thread/start')
+      respond({ id, result: { thread: { id: 'no-model' }, model: null } })
+  })
+  const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+  try {
+    await expect(collectRun(adapter, planRunInput('codex'))).rejects.toMatchObject({
+      kind: 'runtime_incompatible',
+    })
+    expect(methods).not.toContain('turn/start')
+  } finally {
+    await adapter.dispose()
+  }
+})
+
+it('recovers native plan and natural answer without a Model Turn', async () => {
   const methods: string[] = [],
-    report = {
-      submission: 'plan_submission',
-      inputResponses: [],
-      outcome: 'complete',
-      summary: 'Source checked.',
-      plan: 'Unique cold plan.',
-      todoDeltas: [],
-    },
-    envelope = {
-      version: 'pact-collaboration-envelope-v5',
-      answer: 'Natural argument.',
-      result: report,
-    }
+    plan = 'Unique cold plan.',
+    answer = 'Natural argument.'
   const child = fakeCodexProcess((request, respond) => {
     const id = Reflect.get(request, 'id'),
       method = String(Reflect.get(request, 'method'))
@@ -318,24 +981,23 @@ it('recovers the Codex final report separately from natural message bytes withou
           nextCursor: null,
         },
       })
-    else if (method === 'thread/items/list')
+    else if (method === 'thread/items/list') {
+      const cursor = Reflect.get(Reflect.get(request, 'params'), 'cursor')
       respond({
         id,
         result: {
           data: [
             {
               turnId: 'cold-turn',
-              item: {
-                id: 'root-final',
-                type: 'agentMessage',
-                phase: 'final',
-                text: JSON.stringify(envelope),
-              },
+              item: cursor
+                ? { id: 'root-final', type: 'agentMessage', phase: 'final', text: answer }
+                : { id: 'cold-plan', type: 'plan', text: plan },
             },
           ],
-          nextCursor: null,
+          nextCursor: cursor ? null : 'answer-page',
         },
       })
+    }
   })
   const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
   try {
@@ -348,7 +1010,7 @@ it('recovers the Codex final report separately from natural message bytes withou
         nativeSessionId: 'cold-thread',
         nativeTurnId: 'cold-turn',
         bindingGeneration: 1,
-        answerFormat: 'collaboration_envelope_v5',
+        planSource: true,
         cwd: '/project',
         model: null,
         effort: null,
@@ -358,7 +1020,11 @@ it('recovers the Codex final report separately from natural message bytes withou
     expect(result).toMatchObject({
       kind: 'ended',
       outcome: 'completed',
-      output: { text: envelope.answer, completeness: 'complete', submittedReport: report },
+      output: {
+        text: answer,
+        completeness: 'complete',
+        plan: { nativeId: 'cold-plan', text: plan },
+      },
     })
     expect(methods).not.toContain('turn/start')
     expect(methods).not.toContain('thread/resume')
@@ -623,53 +1289,21 @@ describe('Codex native launch capabilities', () => {
         return false
       },
     )
-    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child)),
-      sessionId = randomUUID(),
-      messageId = randomUUID(),
-      runId = randomUUID()
-    const workflow = collaborationTaskSchema.parse({
-      id: randomUUID(),
-      sessionId,
-      taskMessageId: messageId,
-      runId,
-      task: 'Make a plan.',
-      kind: 'plan',
-      revision: 0,
-      primary: 'codex',
-      drafter: 'codex',
-      implementer: 'claude',
-      reviewer: 'codex',
-      stage: 'draft',
-      actor: 'codex',
-      status: 'running',
-      planVersion: 0,
-      discussionRounds: 0,
-      discussionHalf: false,
-      reviewCycles: 0,
-      repairAttempts: 0,
-      rereview: false,
-      nextCycle: false,
-    })
-    const input: AgentRunInput = {
-      answerFormat: 'collaboration_envelope_v5',
-      runId,
-      sessionId,
-      cwd: '/project',
-      model: null,
-      effort: null,
-      promptEnvelope: {
-        version: 'pact-agent-prompt-v1',
-        sessionId,
-        message: { id: messageId, content: '/plan Make a plan.' },
-        comments: [],
-        collaboration: workflow,
-        collaborationAuthorization: planAuthorization(runId, workflow.id, 'codex'),
-      },
-    }
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    const input = planRunInput('codex')
     try {
       const first: NormalizedAgentEvent[] = []
       await collectRun(adapter, input, new AbortController().signal, (event) => first.push(event))
-      expect(first.filter((event) => event.type === 'collaboration.result')).toHaveLength(1)
+      expect(first.filter((event) => event.type === 'collaboration.plan')).toHaveLength(0)
+      expect(first.filter((event) => event.type === 'text.completed')).toEqual([
+        expect.objectContaining({
+          text: JSON.stringify({
+            version: 'pact-collaboration-envelope-v5',
+            answer: 'Source checked.',
+            result: report,
+          }),
+        }),
+      ])
       expect(declinedPublications).toEqual([true])
       expect(policies[0]).toEqual({
         approvalPolicy: 'never',
@@ -679,6 +1313,10 @@ describe('Codex native launch capabilities', () => {
       expect(turns[0]).toMatchObject({
         sandboxPolicy: { type: 'readOnly' },
         approvalPolicy: 'never',
+      })
+      expect(Reflect.get(turns[0]!, 'collaborationMode')).toEqual({
+        mode: 'plan',
+        settings: { model: 'gpt-test', reasoning_effort: 'medium', developer_instructions: null },
       })
       const firstTurn = turns[0],
         firstConfig = configs[0]
@@ -780,7 +1418,7 @@ describe('Codex native launch capabilities', () => {
     ['invalid Boolean', 'code_mode_host stable yes\n'],
     ['unknown stage', 'code_mode_host available true\n'],
     ['empty inventory', ' \n'],
-    ['row overflow', 'shell_tool stable true\n'.repeat(257)],
+    ['row overflow', 'shell_tool stable true\n'.repeat(2049)],
   ])('refuses %s before starting an execution actor', async (_name, inventory) => {
     nativeLaunch.spawn.mockImplementationOnce(() => featureProcess(inventory))
     const adapter = new CodexAgentAdapter('/owned/codex')
@@ -793,26 +1431,203 @@ describe('Codex native launch capabilities', () => {
     }
   })
 
-  it('bounds the discovery deadline and closes only its zero-input probe', async () => {
+  it('bounds the discovery deadline, retries once on confirmed exit, and closes only its zero-input probes', async () => {
     vi.useFakeTimers()
-    const probe = featureProcess()
-    nativeLaunch.spawn.mockImplementationOnce(() => probe)
+    const probe1 = featureProcess()
+    const probe2 = featureProcess()
+    nativeLaunch.spawn.mockImplementationOnce(() => probe1).mockImplementationOnce(() => probe2)
     const adapter = new CodexAgentAdapter('/owned/codex')
     const outcome = collectRun(adapter).catch((error: unknown) => error)
     try {
-      await vi.advanceTimersByTimeAsync(2_000)
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      expect(probe1.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_RETRY_DELAY_MS + CODEX_FEATURE_PROBE_TIMEOUT_MS,
+      )
       expect(await outcome).toMatchObject({
-        kind: 'runtime_incompatible',
+        kind: 'transient_transport',
+        retryable: true,
         message: expect.stringContaining('deadline'),
       })
-      expect(probe.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
-      expect(nativeLaunch.spawn).toHaveBeenCalledOnce()
-      expect(probe.stdout.listenerCount('data')).toBe(0)
-      expect(probe.stderr.listenerCount('data')).toBe(0)
-      expect(probe.listenerCount('close')).toBe(0)
+      expect(probe2.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(2)
+      expect(probe1.stdout.listenerCount('data')).toBe(0)
+      expect(probe2.stdout.listenerCount('data')).toBe(0)
+      expect(probe2.listenerCount('close')).toBe(0)
       expect(vi.getTimerCount()).toBe(0)
     } finally {
       await adapter.dispose()
+    }
+  })
+
+  it('recovers automatically when the second capability discovery attempt succeeds after a deadline timeout', async () => {
+    vi.useFakeTimers()
+    const slowProbe = featureProcess()
+    nativeLaunch.spawn
+      .mockImplementationOnce(() => slowProbe)
+      .mockImplementationOnce(() =>
+        featureProcess('code_mode_host stable true\ncode_mode_interrupt under development false\n'),
+      )
+      .mockImplementationOnce(() => completedCapabilityActor())
+    const adapter = new CodexAgentAdapter('/owned/codex')
+    const runPromise = collectRun(adapter)
+    try {
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_RETRY_DELAY_MS)
+      vi.useRealTimers()
+      await runPromise
+      expect(slowProbe.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(3)
+      expect(nativeLaunch.spawn.mock.calls.map((call) => call[1])).toEqual([
+        ['features', 'list'],
+        ['features', 'list'],
+        ['--enable', 'code_mode_interrupt', 'app-server'],
+      ])
+    } finally {
+      vi.useRealTimers()
+      await adapter.dispose()
+    }
+  })
+
+  it('shares in-flight discovery across concurrent adapters and caches by executable fingerprint', async () => {
+    resetCodexFeatureProbeCacheForTests()
+    const dir = await mkdtemp(join(tmpdir(), 'pact-codex-probe-'))
+    const fakeBin = join(dir, 'codex-bin')
+    await writeFile(fakeBin, '#!/bin/sh\n')
+    const sharedProbe = featureProcess()
+    nativeLaunch.spawn
+      .mockImplementationOnce(() => sharedProbe)
+      .mockImplementationOnce(() => completedCapabilityActor())
+      .mockImplementationOnce(() => completedCapabilityActor())
+      .mockImplementationOnce(() => completedCapabilityActor())
+    const adapterA = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    const adapterB = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    const adapterC = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+    try {
+      const runA = collectRun(adapterA)
+      const runB = collectRun(adapterB)
+      await vi.waitFor(() => expect(nativeLaunch.spawn).toHaveBeenCalledTimes(1))
+      sharedProbe.stdout.write(
+        'code_mode_host stable true\ncode_mode_interrupt under development false\n',
+      )
+      Object.assign(sharedProbe, { exitCode: 0 })
+      sharedProbe.emit('exit', 0, null)
+      sharedProbe.emit('close', 0, null)
+      await Promise.all([runA, runB])
+      // Third adapter hits the process-scoped cache without spawning `features list` again.
+      await collectRun(adapterC)
+      const featureSpawns = nativeLaunch.spawn.mock.calls.filter(
+        (call) => Array.isArray(call[1]) && call[1][0] === 'features',
+      )
+      expect(featureSpawns).toHaveLength(1)
+
+      // Modifying the executable invalidates the fingerprint cache.
+      await writeFile(fakeBin, '#!/bin/sh\n# upgraded binary\n')
+      const largeFeatureOutput = [
+        ...Array.from({ length: 299 }, (_, index) => `feature_${index} stable true`),
+        'code_mode_interrupt under development false',
+      ].join('\n')
+      nativeLaunch.spawn
+        .mockImplementationOnce(() => featureProcess(`${largeFeatureOutput}\n`))
+        .mockImplementationOnce(() => completedCapabilityActor())
+      const adapterD = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/shared' })
+      try {
+        await collectRun(adapterD)
+        const featureSpawnsAfterUpgrade = nativeLaunch.spawn.mock.calls.filter(
+          (call) => Array.isArray(call[1]) && call[1][0] === 'features',
+        )
+        expect(featureSpawnsAfterUpgrade).toHaveLength(2)
+      } finally {
+        await adapterD.dispose()
+      }
+    } finally {
+      await Promise.all([adapterA.dispose(), adapterB.dispose(), adapterC.dispose()])
+      resetCodexFeatureProbeCacheForTests()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('retains the shared probe key until physical close across adapters and honours caller AbortSignal during retry backoff', async () => {
+    vi.useFakeTimers()
+    resetCodexFeatureProbeCacheForTests()
+    const dir = await mkdtemp(join(tmpdir(), 'pact-codex-owner-barrier-'))
+    const fakeBin = join(dir, 'codex-bin')
+    await writeFile(fakeBin, '#!/bin/sh\n')
+    const hungProbe = featureProcess()
+    Object.assign(hungProbe, { kill: vi.fn<() => boolean>(() => false) })
+    nativeLaunch.spawn.mockImplementationOnce(() => hungProbe)
+    const adapterA = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+    const adapterB = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+    try {
+      // 1. Adapter A times out and fails exit confirmation -> shared key stays pinned across adapters.
+      const runA = collectRun(adapterA).catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_TIMEOUT_MS + CODEX_FEATURE_PROBE_EXIT_MS,
+      )
+      expect(await runA).toMatchObject({ kind: 'runtime_incompatible' })
+      // Adapter B with the exact same stat-fingerprinted key MUST NOT spawn a second physical probe.
+      await expect(collectRun(adapterB)).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('process exit'),
+      })
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(1)
+
+      // 2. Late physical close releases the key -> subsequent probes recover cleanly.
+      hungProbe.emit('close', 0, null)
+      await vi.advanceTimersByTimeAsync(0)
+      await adapterA.dispose()
+
+      // 3. Caller AbortSignal during 250ms retry backoff cancels cleanly without spawning Attempt 2 or app-server.
+      const slowAttempt1 = featureProcess()
+      nativeLaunch.spawn.mockImplementationOnce(() => slowAttempt1)
+      const controller = new AbortController()
+      const abortedRun = collectRun(adapterB, {}, controller.signal).catch(
+        (error: unknown) => error,
+      )
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_TIMEOUT_MS)
+      expect(slowAttempt1.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      slowAttempt1.emit('close', null, 'SIGKILL')
+      await vi.advanceTimersByTimeAsync(0)
+      controller.abort()
+      await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_RETRY_DELAY_MS + 100)
+      expect(await abortedRun).toMatchObject({ kind: 'user_stopped' })
+      // Still only 2 spawns total (hungProbe + slowAttempt1); Attempt 2 and app-server were never launched.
+      expect(nativeLaunch.spawn).toHaveBeenCalledTimes(2)
+
+      // 4. Adapter B joins during the 1s closing window of Adapter A's last-waiter cancel while
+      // the child hangs (never closes) -> Adapter B and dispose() both settle boundedly (no hang),
+      // and the key stays pinned until late physical close fires.
+      const stuckClosingProbe = featureProcess()
+      Object.assign(stuckClosingProbe, { kill: vi.fn<() => boolean>(() => false) })
+      nativeLaunch.spawn.mockImplementationOnce(() => stuckClosingProbe)
+      const adapterC = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+      const adapterD = new CodexAgentAdapter(fakeBin, undefined, { storageRoot: '/owned/barrier' })
+      try {
+        const cancelC = new AbortController()
+        const runC = collectRun(adapterC, {}, cancelC.signal).catch((error: unknown) => error)
+        await vi.advanceTimersByTimeAsync(0)
+        cancelC.abort() // enters closing (1s exit confirmation window)
+        await vi.advanceTimersByTimeAsync(0)
+        const runD = collectRun(adapterD).catch((error: unknown) => error)
+        await vi.advanceTimersByTimeAsync(CODEX_FEATURE_PROBE_EXIT_MS)
+        expect(await runC).toMatchObject({ kind: 'user_stopped' })
+        expect(await runD).toMatchObject({
+          kind: 'runtime_incompatible',
+          message: expect.stringContaining('process exit'),
+        })
+        // Adapter D dispose must not hang even while stuckClosingProbe has not closed.
+        await adapterD.dispose()
+        expect(nativeLaunch.spawn).toHaveBeenCalledTimes(3)
+      } finally {
+        stuckClosingProbe.emit('close', 0, null)
+        await vi.advanceTimersByTimeAsync(0)
+        await adapterC.dispose()
+      }
+    } finally {
+      hungProbe.emit('close', 0, null)
+      await Promise.all([adapterA.dispose().catch(() => undefined), adapterB.dispose()])
+      resetCodexFeatureProbeCacheForTests()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
@@ -826,7 +1641,7 @@ describe('Codex native launch capabilities', () => {
       const outcome = collectRun(adapter).catch((error: unknown) => error)
       try {
         await vi.advanceTimersByTimeAsync(0)
-        probe[stream].write(Buffer.alloc(64 * 1024 + 1, 'a'))
+        probe[stream].write(Buffer.alloc(256 * 1024 + 1, 'a'))
         await vi.advanceTimersByTimeAsync(0)
         expect(await outcome).toMatchObject({
           kind: 'runtime_incompatible',
@@ -851,7 +1666,9 @@ describe('Codex native launch capabilities', () => {
     const adapter = new CodexAgentAdapter('/owned/codex')
     const outcome = collectRun(adapter).catch((error: unknown) => error)
     try {
-      await vi.advanceTimersByTimeAsync(3_000)
+      await vi.advanceTimersByTimeAsync(
+        CODEX_FEATURE_PROBE_TIMEOUT_MS + CODEX_FEATURE_PROBE_EXIT_MS,
+      )
       expect(await outcome).toMatchObject({
         kind: 'runtime_incompatible',
         message: expect.stringContaining('process exit'),
@@ -1147,7 +1964,8 @@ describe('Codex Agent lifecycle', () => {
       if (variant === 'native-plugin')
         Object.assign(rawConfig.plugins, { custom: { enabled: true } })
       const updates: object[] = [],
-        probeRequests: object[] = []
+        probeRequests: object[] = [],
+        modelRequests: object[] = []
       let probeReleased = false,
         releasedAtModelStart: boolean | undefined,
         modelTurns = 0,
@@ -1159,6 +1977,7 @@ describe('Codex Agent lifecycle', () => {
             method = Reflect.get(request, 'method')
           if (method === 'initialize') respond({ id, result: {} })
           else if (method === 'turn/start') {
+            modelRequests.push(Reflect.get(request, 'params'))
             releasedAtModelStart = probeReleased
             modelTurns += 1
             respond({ id, result: { turn: { id: 'turn-1' } } })
@@ -1327,6 +2146,23 @@ describe('Codex Agent lifecycle', () => {
                   approvalPolicy: 'on-request',
                   approvalsReviewer: 'user',
                   sandboxPolicy: nativeSandbox,
+                },
+              ]
+            : [],
+        )
+        expect(modelRequests.map((request) => Reflect.get(request, 'threadId'))).toEqual(
+          succeeds ? ['thread-1'] : [],
+        )
+        expect(modelRequests.map((request) => Reflect.get(request, 'collaborationMode'))).toEqual(
+          succeeds
+            ? [
+                {
+                  mode: 'default',
+                  settings: {
+                    model: 'gpt-test',
+                    reasoning_effort: 'medium',
+                    developer_instructions: null,
+                  },
                 },
               ]
             : [],
@@ -1601,50 +2437,17 @@ describe('Codex Agent lifecycle', () => {
     }
   })
 
-  it('checks and rebuilds a missing Native Session without starting a model Turn', async () => {
+  it('checks a missing Native Session without starting a model Turn', async () => {
     const storageRoot = await mkdtemp(join(tmpdir(), 'pact-codex-legacy-home-'))
     nativeHomes.push(storageRoot)
-    const nativePath = join(storageRoot, 'one.jsonl')
     const methods: string[] = []
-    const injected: unknown[] = []
     const child = fakeCodexProcess((request, respond) => {
       const id = Reflect.get(request, 'id')
       const method = Reflect.get(request, 'method') as string
       methods.push(method)
       if (method === 'initialize') respond({ id, result: {} })
       else if (method === 'thread/read') {
-        const threadId = Reflect.get(Reflect.get(request, 'params') as object, 'threadId')
-        respond(
-          threadId === 'missing-thread'
-            ? { id, error: { code: -32_001, message: 'Unknown thread: not found' } }
-            : {
-                id,
-                result: {
-                  thread: { id: 'rebuilt-thread', path: nativePath, status: { type: 'idle' } },
-                },
-              },
-        )
-      } else if (method === 'thread/start') {
-        respond({ id, result: { thread: { id: 'rebuilt-thread' } } })
-      } else if (method === 'thread/inject_items') {
-        injected.push(
-          ...(Reflect.get(Reflect.get(request, 'params') as object, 'items') as unknown[]),
-        )
-        writeFileSync(
-          nativePath,
-          [
-            { type: 'session_meta', payload: { id: 'rebuilt-thread' } },
-            ...injected.map((item) => ({ type: 'response_item', payload: item })),
-          ]
-            .map((record) => JSON.stringify(record) + '\n')
-            .join(''),
-        )
-        respond({ id, result: {} })
-      } else if (method === 'thread/items/list') {
-        respond({
-          id,
-          result: { data: [], nextCursor: null },
-        })
+        respond({ id, error: { code: -32_001, message: 'Unknown thread: not found' } })
       }
     })
     const adapter = new CodexAgentAdapter('/fake/codex', () => child, { storageRoot })
@@ -1665,89 +2468,20 @@ describe('Codex Agent lifecycle', () => {
           new AbortController().signal,
         ),
       ).resolves.toMatchObject({ kind: 'missing', source: 'native_error' })
-      await expect(
-        adapter.rebuildNativeContext(
-          {
-            rebuildId: 'rebuild-1',
-            sessionId: 'session-1',
-            cwd: '/project',
-            model: null,
-            effort: null,
-          },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).resolves.toMatchObject({
-        nativeSessionId: 'rebuilt-thread',
-        initializationWitness: { kind: 'codex_rollout_v1' },
-      })
       expect(methods).toContain('thread/read')
-      expect(methods).toContain('thread/inject_items')
       expect(methods).not.toContain('turn/start')
-      expect(injected).toHaveLength(2)
     } finally {
       await adapter.dispose()
     }
   })
 
-  it.each(['invalid-params', 'before-dispatch', 'disconnect', 'internal-error'] as const)(
-    'settles creation only when native startup is definitely absent: %s',
-    async (fault) => {
-      const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-      const controller = new AbortController()
-      const child = fakeCodexProcess((request, respond) => {
-        const id = Reflect.get(request, 'id'),
-          method = Reflect.get(request, 'method')
-        if (method === 'initialize') respond({ id, result: {} })
-        else if (method === 'thread/start') {
-          if (fault === 'disconnect')
-            queueMicrotask(() => {
-              Object.assign(child, { exitCode: 1 })
-              child.emit('exit', 1, null)
-              child.emit('close', 1, null)
-            })
-          else
-            respond({
-              id,
-              error: {
-                code: fault === 'invalid-params' ? -32602 : -32603,
-                message: 'Creation rejected',
-              },
-            })
-        }
-      })
-      const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-      try {
-        await expect(
-          adapter.rebuildNativeContext(
-            {
-              rebuildId: 'refused-creation',
-              sessionId: 'session-1',
-              cwd: '/project',
-              model: null,
-              effort: null,
-              reportNativeWork: report,
-              onNativeCreationDispatched: async () => {
-                if (fault === 'before-dispatch') controller.abort()
-              },
-            },
-            codexRebuildSource(),
-            controller.signal,
-          ),
-        ).rejects.toThrow(/rejected|interrupted|exited/iu)
-        const absent = fault === 'invalid-params' || fault === 'before-dispatch'
-        expect(report.mock.calls.map(([value]) => value.state)).toEqual(absent ? ['settled'] : [])
-        // A dead transport releases memory, while the absent settled report keeps
-        // persistent creation work unknown when Conversation records failure.
-        expect(adapter.hasActiveBackgroundWork()).toBe(!absent && fault !== 'disconnect')
-      } finally {
-        await adapter.dispose()
-      }
-    },
-  )
-
   it('keeps an observed Hook owned across a terminal and settles only its matching completion', async () => {
-    const report = vi.fn<NonNullable<AgentRunInput['reportNativeEffects']>>()
+    const report =
+      vi.fn<
+        NonNullable<
+          NonNullable<NonNullable<AgentRunInput['host']>['effects']>['reportNativeEffects']
+        >
+      >()
     let notify: ((value: object) => void) | undefined
     const child = fakeCodexProcess((request, respond, send) => {
       const id = Reflect.get(request, 'id'),
@@ -1780,12 +2514,16 @@ describe('Codex Agent lifecycle', () => {
           cwd: '/project',
           model: null,
           effort: null,
-          reportNativeEffects: report,
           promptEnvelope: {
             version: 'pact-agent-prompt-v1',
             sessionId: 'session-1',
             message: { id: 'message-1', content: 'Hello' },
             comments: [],
+          },
+          host: {
+            effects: {
+              reportNativeEffects: report,
+            },
           },
         },
         new AbortController().signal,
@@ -1819,8 +2557,16 @@ describe('Codex Agent lifecycle', () => {
 
   it('keeps old and new Hook completions with their exact Run owners', async () => {
     const reports = [
-      vi.fn<NonNullable<AgentRunInput['reportNativeEffects']>>(),
-      vi.fn<NonNullable<AgentRunInput['reportNativeEffects']>>(),
+      vi.fn<
+        NonNullable<
+          NonNullable<NonNullable<AgentRunInput['host']>['effects']>['reportNativeEffects']
+        >
+      >(),
+      vi.fn<
+        NonNullable<
+          NonNullable<NonNullable<AgentRunInput['host']>['effects']>['reportNativeEffects']
+        >
+      >(),
     ]
     let count = 0
     let notify: ((value: object) => void) | undefined
@@ -1860,12 +2606,16 @@ describe('Codex Agent lifecycle', () => {
             cwd: '/project',
             model: null,
             effort: null,
-            reportNativeEffects: reports[i]!,
             promptEnvelope: {
               version: 'pact-agent-prompt-v1',
               sessionId: 'session-1',
               message: { id: `message-${i}`, content: 'Hello' },
               comments: [],
+            },
+            host: {
+              effects: {
+                reportNativeEffects: reports[i]!,
+              },
             },
           },
           new AbortController().signal,
@@ -1891,143 +2641,6 @@ describe('Codex Agent lifecycle', () => {
       expect(reports[0]).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' }))
       expect(reports[1]).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' }))
     } finally {
-      await adapter.dispose()
-    }
-  })
-
-  it('does not let an unidentified old creation consume the next creation Hook', async () => {
-    const oldReport = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    const newReport = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    let starts = 0
-    let notify: ((value: object) => void) | undefined
-    const child = fakeCodexProcess((request, respond, send) => {
-      const id = Reflect.get(request, 'id'),
-        method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        starts += 1
-        if (starts === 1) respond({ id, error: { code: -32603, message: 'Creation unconfirmed' } })
-        else {
-          notify = send
-          send({
-            method: 'hook/started',
-            params: {
-              threadId: 'new-thread',
-              turnId: null,
-              run: { id: 'new-hook', status: 'running' },
-            },
-          })
-          respond({ id, result: { thread: { id: 'new-thread' } } })
-        }
-      } else if (method === 'thread/read')
-        respond({ id, result: { thread: { id: 'new-thread', status: { type: 'idle' } } } })
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-    const base = { sessionId: 'session-1', cwd: '/project', model: null, effort: null }
-    try {
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'old', reportNativeWork: oldReport },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow('Creation unconfirmed')
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'new', permissionMode: 'full', reportNativeWork: newReport },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow(/native.*permission|permission.*mode/iu)
-      expect(newReport).not.toHaveBeenCalled()
-      notify!({
-        method: 'hook/completed',
-        params: {
-          threadId: 'new-thread',
-          turnId: null,
-          run: { id: 'new-hook', status: 'completed' },
-        },
-      })
-      await vi.waitFor(() =>
-        expect(newReport).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' })),
-      )
-      expect(oldReport).not.toHaveBeenCalled()
-      expect(adapter.hasActiveBackgroundWork('old')).toBe(true)
-      expect(adapter.hasActiveBackgroundWork('new')).toBe(false)
-    } finally {
-      await adapter.dispose()
-    }
-  })
-
-  it('routes startup MCP input to the current creator while an unidentified old creation remains unknown', async () => {
-    const oldInput = vi.fn<NonNullable<AgentRunInput['requestUserInput']>>(async () => ({
-      action: 'decline',
-    }))
-    let answer: ((value: { action: 'decline' }) => void) | undefined
-    const newInput = vi.fn<NonNullable<AgentRunInput['requestUserInput']>>(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve
-        }),
-    )
-    const report = vi.fn<NonNullable<AgentNativeContextRebuildInput['reportNativeWork']>>()
-    let starts = 0
-    const child = fakeCodexProcess((request, respond, send) => {
-      const id = Reflect.get(request, 'id'),
-        method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        starts += 1
-        if (starts === 1) respond({ id, error: { code: -32603, message: 'Creation unconfirmed' } })
-        else {
-          send({
-            id: 'new-input',
-            method: 'mcpServer/elicitation/request',
-            params: {
-              threadId: 'new-thread',
-              mode: 'form',
-              requestedSchema: { type: 'object', properties: { choice: { type: 'string' } } },
-            },
-          })
-          respond({ id, result: { thread: { id: 'new-thread' } } })
-        }
-      } else if (method === 'thread/read')
-        respond({ id, result: { thread: { id: 'new-thread', status: { type: 'idle' } } } })
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
-    const base = { sessionId: 'session-1', cwd: '/project', model: null, effort: null }
-    try {
-      await expect(
-        adapter.rebuildNativeContext(
-          { ...base, rebuildId: 'old', requestUserInput: oldInput },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow('Creation unconfirmed')
-      await expect(
-        adapter.rebuildNativeContext(
-          {
-            ...base,
-            rebuildId: 'new',
-            permissionMode: 'full',
-            reportNativeWork: report,
-            requestUserInput: newInput,
-          },
-          codexRebuildSource(),
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow(/native.*permission|permission.*mode/iu)
-      expect(oldInput).not.toHaveBeenCalled()
-      expect(newInput).toHaveBeenCalledOnce()
-      expect(newInput.mock.calls[0]![0].nativeSessionId).toBe('new-thread')
-      expect(report).not.toHaveBeenCalled()
-      answer!({ action: 'decline' })
-      await vi.waitFor(() =>
-        expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'settled' })),
-      )
-      expect(adapter.hasActiveBackgroundWork('old')).toBe(true)
-    } finally {
-      answer?.({ action: 'decline' })
       await adapter.dispose()
     }
   })
@@ -2098,15 +2711,19 @@ describe('Codex Agent lifecycle', () => {
       await Promise.resolve()
       expect(disposed).toBe(false)
       child.emit('exit', 0, null)
+      await Promise.resolve()
+      expect(disposed).toBe(false)
+      child.emit('close', 0, null)
       await disposal
       expect(disposed).toBe(true)
     } finally {
       child.emit('exit', 0, null)
+      child.emit('close', 0, null)
       await adapter.dispose()
     }
   })
 
-  it('releases a child that already exited by signal before disposal', async () => {
+  it('waits for stdio close after a child already exited by signal before disposal', async () => {
     vi.useFakeTimers()
     const child = fakeCodexProcess((request, respond, notify) => {
       const id = Reflect.get(request, 'id')
@@ -2134,180 +2751,128 @@ describe('Codex Agent lifecycle', () => {
       return undefined
     })
     await vi.advanceTimersByTimeAsync(0)
-    expect(settled).toBe(true)
+    expect(settled).toBe(false)
+    child.emit('close', null, 'SIGTERM')
     await disposal
+    expect(settled).toBe(true)
   })
 
-  it('ignores earlier Turn and foreign Thread notifications before coalescing or settlement', async () => {
-    const child = fakeCodexProcess((request, respond, notify) => {
-      const id = Reflect.get(request, 'id')
-      const method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') respond({ id, result: { thread: { id: 'thread-1' } } })
-      else if (method === 'turn/start') {
-        respond({ id, result: { turn: { id: 'T2' } } })
-        notify({
-          method: 'item/agentMessage/delta',
-          params: { threadId: 'thread-1', turnId: 'T1', itemId: 'old', delta: 'Wrong old text' },
-        })
-        notify({
-          method: 'turn/completed',
-          params: {
-            threadId: 'thread-1',
-            turn: { id: 'T1', status: 'failed', error: 'temporary failure' },
-          },
-        })
-        notify({
-          method: 'item/completed',
-          params: {
-            threadId: 'foreign',
-            turnId: 'T2',
-            item: { id: 'foreign', type: 'agentMessage', text: 'Wrong foreign text' },
-          },
-        })
-        notify({
-          method: 'item/agentMessage/delta',
-          params: { threadId: 'thread-1', turnId: 'T2', itemId: 'new', delta: 'Current text' },
-        })
-        notify({
-          method: 'turn/completed',
-          params: { threadId: 'thread-1', turn: { id: 'T2', status: 'completed' } },
-        })
+  it.each([false, true])(
+    'ignores earlier Turn and foreign Thread notifications with observer failure=%s',
+    async (observerFails) => {
+      const observed: import('@pact/contracts').NativeLoopDeltaObservation[] = []
+      const observer = (value: import('@pact/contracts').NativeLoopDeltaObservation) => {
+        observed.push(value)
+        if (observerFails) throw new Error('Optional diagnostic failed')
       }
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
-    const events = []
-    try {
-      for await (const event of adapter.run(
-        {
-          runId: 'run-2',
-          sessionId: 'session-1',
-          cwd: '/project',
-          model: null,
-          effort: null,
-          promptEnvelope: {
-            version: 'pact-agent-prompt-v1',
-            sessionId: 'session-1',
-            message: { id: 'message-1', content: 'Hello' },
-            comments: [],
-          },
-        },
-        new AbortController().signal,
-      )) {
-        events.push(event)
-        if (event.type === 'turn.completed') break
-      }
-      expect(events.filter((event) => event.type === 'text.delta')).toEqual([
-        {
-          agentId: 'codex',
-          type: 'text.delta',
-          turnId: 'T2',
-          outputId: 'run-2:assistant',
-          text: 'Current text',
-        },
-      ])
-      expect(events.at(-1)).toMatchObject({
-        type: 'turn.completed',
-        turnId: 'T2',
-        outcome: 'completed',
-      })
-    } finally {
-      await adapter.dispose()
-    }
-  })
-
-  it('projects a peer Proposal only after the App Server returns the loopback structured receipt', async () => {
-    let peerUrl: string | undefined
-    let peerServer: string | undefined
-    const child = fakeCodexProcess((request, respond, notify) => {
-      const id = Reflect.get(request, 'id')
-      const method = Reflect.get(request, 'method')
-      if (method === 'initialize') respond({ id, result: {} })
-      else if (method === 'thread/start') {
-        const params = Reflect.get(request, 'params') as object
-        const config = Reflect.get(params, 'config') as object
-        const [key, pact] = Object.entries(config).find(([name]) =>
-          name.startsWith('mcp_servers.'),
-        )!
-        peerServer = key.slice('mcp_servers.'.length)
-        peerUrl = Reflect.get(pact, 'url') as string
-        respond({ id, result: { thread: { id: 'thread-1' } } })
-      } else if (method === 'turn/start') {
-        respond({ id, result: { turn: { id: 'turn-1' } } })
-        void (async () => {
-          if (!peerUrl) throw new Error('Missing Pact peer Tool URL.')
-          const rpc = (await fetch(peerUrl, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'tools/call',
-              params: {
-                name: 'request_peer_assistance',
-                arguments: { target: 'claude', kind: 'review', reason: 'Review this answer.' },
-              },
-            }),
-          }).then((response) => response.json())) as object
+      let starts = 0
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (method === 'initialize') respond({ id, result: {} })
+        else if (method === 'thread/start') respond({ id, result: { thread: { id: 'thread-1' } } })
+        else if (method === 'turn/start') {
+          starts += 1
+          respond({ id, result: { turn: { id: 'T2' } } })
           notify({
-            method: 'item/completed',
-            params: {
-              threadId: 'thread-1',
-              turnId: 'turn-1',
-              item: {
-                id: 'peer-call',
-                type: 'mcpToolCall',
-                server: peerServer,
-                tool: 'request_peer_assistance',
-                status: 'completed',
-                arguments: { target: 'claude', kind: 'review', reason: 'Review this answer.' },
-                result: Reflect.get(rpc, 'result'),
-                error: null,
-              },
-            },
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thread-1', turnId: 'T1', itemId: 'old', delta: 'Wrong old text' },
           })
           notify({
             method: 'turn/completed',
-            params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
+            params: {
+              threadId: 'thread-1',
+              turn: { id: 'T1', status: 'failed', error: 'temporary failure' },
+            },
           })
-        })()
-      }
-    })
-    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
-    const events = []
-    try {
-      for await (const event of adapter.run(
-        {
-          runId: 'run-peer',
-          sessionId: 'session-1',
-          peerAssistanceAllowed: true,
-          cwd: '/project',
-          model: null,
-          effort: null,
-          promptEnvelope: {
-            version: 'pact-agent-prompt-v1',
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'foreign',
+              turnId: 'T2',
+              item: { id: 'foreign', type: 'agentMessage', text: 'Wrong foreign text' },
+            },
+          })
+          notify({
+            method: 'item/agentMessage/delta',
+            params: {
+              threadId: 'foreign',
+              turnId: 'T2',
+              itemId: 'foreign-delta',
+              delta: 'Foreign delta',
+            },
+          })
+          notify({
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thread-1', itemId: 'missing-turn', delta: 'Missing identity' },
+          })
+          notify({
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thread-1', turnId: 'T2', itemId: 'new', delta: 'Current text' },
+          })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'thread-1', turn: { id: 'T2', status: 'completed' } },
+          })
+        }
+      })
+      const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+      const events = []
+      try {
+        for await (const event of adapter.run(
+          {
+            runId: 'run-2',
             sessionId: 'session-1',
-            message: { id: 'message-1', content: 'Review this change' },
-            comments: [],
+            cwd: '/project',
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: 'session-1',
+              message: { id: 'message-1', content: 'Hello' },
+              comments: [],
+            },
+            host: {
+              lifecycle: {
+                observeNativeDelta: observer,
+              },
+            },
           },
-        },
-        new AbortController().signal,
-      )) {
-        events.push(event)
-        if (event.type === 'turn.completed') break
+          new AbortController().signal,
+        )) {
+          events.push(event)
+          if (event.type === 'turn.completed') break
+        }
+        expect(events.filter((event) => event.type === 'text.delta')).toEqual([
+          {
+            agentId: 'codex',
+            type: 'text.delta',
+            turnId: 'T2',
+            outputId: 'run-2:assistant',
+            text: 'Current text',
+          },
+        ])
+        expect(observed.map((value) => value.identity)).toEqual(
+          observerFails
+            ? ['foreign_turn']
+            : ['foreign_turn', 'foreign_thread', 'missing_identity', 'matched'],
+        )
+        expect(observed.at(-1)).toEqual(
+          observerFails
+            ? { kind: 'text', identity: 'foreign_turn', bytes: Buffer.byteLength('Wrong old text') }
+            : { kind: 'text', identity: 'matched', bytes: Buffer.byteLength('Current text') },
+        )
+        expect(starts).toBe(1)
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn.completed',
+          turnId: 'T2',
+          outcome: 'completed',
+        })
+      } finally {
+        await adapter.dispose()
       }
-      expect(events.filter((event) => event.type === 'peer.assistance.requested')).toMatchObject([
-        {
-          agentId: 'codex',
-          targetAgentId: 'claude',
-          kind: 'review',
-          reason: 'Review this answer.',
-        },
-      ])
-    } finally {
-      await adapter.dispose()
-    }
-  })
+    },
+  )
 
   it('publishes terminal completion without waiting for title enrichment', async () => {
     const child = fakeCodexProcess((request, respond, notify) => {
@@ -2424,6 +2989,7 @@ describe('Codex Agent lifecycle', () => {
     await expect(adapter.dispose()).rejects.toThrow('did not exit after SIGKILL')
     Object.assign(child, { exitCode: 0 })
     child.emit('exit', 0, null)
+    child.emit('close', 0, null)
   })
 
   it('does not classify accepted native work as ended because it is silent', async () => {
@@ -2468,6 +3034,7 @@ describe('Codex Agent lifecycle', () => {
     vi.useFakeTimers()
     const methods: string[] = []
     let notifyNative: ((notification: object) => void) | undefined
+    let completeCheck: (() => void) | undefined
     let settled = false
     const child = fakeCodexProcess((request, respond, notify) => {
       const id = Reflect.get(request, 'id'),
@@ -2478,7 +3045,8 @@ describe('Codex Agent lifecycle', () => {
       else if (method === 'turn/start') {
         notifyNative = notify
         respond({ id, result: { turn: { id: 'turn-1' } } })
-      }
+      } else if (method === 'thread/read')
+        completeCheck = () => respond({ id, result: { thread: { id: 'thread-1' } } })
       // Pure metadata check intentionally does not ACK; it cannot cancel the Turn.
     })
     const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
@@ -2488,7 +3056,7 @@ describe('Codex Agent lifecycle', () => {
     })
     try {
       await vi.advanceTimersByTimeAsync(0)
-      const check = adapter.probeNativeStatus(
+      const check = adapter.beginNativeStatusCheck(
         {
           agentId: 'codex',
           runId: 'run-1',
@@ -2504,7 +3072,7 @@ describe('Codex Agent lifecycle', () => {
         new AbortController().signal,
       )
       await vi.advanceTimersByTimeAsync(CODEX_THREAD_RPC_TIMEOUT_MS)
-      await expect(check).resolves.toMatchObject({ kind: 'no_evidence' })
+      await expect(check.result).resolves.toMatchObject({ kind: 'no_evidence' })
       expect(settled).toBe(false)
       expect(adapter.hasActiveBackgroundWork()).toBe(true)
       expect(methods).not.toContain('turn/interrupt')
@@ -2514,6 +3082,10 @@ describe('Codex Agent lifecycle', () => {
       })
       await vi.advanceTimersByTimeAsync(0)
       await task
+      expect(adapter.hasActiveBackgroundWork()).toBe(true)
+      completeCheck!()
+      await vi.advanceTimersByTimeAsync(0)
+      await check.physicalCompletion
       expect(adapter.hasActiveBackgroundWork()).toBe(false)
     } finally {
       await adapter.dispose()
@@ -2552,10 +3124,16 @@ describe('Codex Agent lifecycle', () => {
             message: { id: 'message-1', content: 'Hello' },
             comments: [],
           },
-          recordNativeEvidence: (fact) => evidence.push(fact.kind),
-          reportNativeEffects: (report) => {
-            reports.push(report.state)
-            releases.push(report.reason)
+          host: {
+            lifecycle: {
+              recordNativeEvidence: (fact) => evidence.push(fact.kind),
+            },
+            effects: {
+              reportNativeEffects: (report) => {
+                reports.push(report.state)
+                releases.push(report.reason)
+              },
+            },
           },
         },
         controller.signal,
@@ -2636,9 +3214,15 @@ describe('Codex Agent lifecycle', () => {
       const consume = collectRun(
         adapter,
         {
-          requestPermission: (_request, signal) => waitForUser<string>(signal),
-          requestUserInput: (_request, signal) => waitForUser(signal),
-          recordNativeEvidence: (fact) => evidence.push(fact.kind),
+          host: {
+            lifecycle: {
+              recordNativeEvidence: (fact) => evidence.push(fact.kind),
+            },
+            interactions: {
+              requestPermission: (_request, signal) => waitForUser<string>(signal),
+              requestUserInput: (_request, signal) => waitForUser(signal),
+            },
+          },
         },
         controller.signal,
       ).catch((error: unknown) => error)
@@ -2707,13 +3291,17 @@ describe('Codex Agent lifecycle', () => {
     const consume = collectRun(
       adapter,
       {
-        requestPermission: (request, signal) => {
-          interactionSignal = signal
-          const action = request.actions?.find((candidate) => candidate.kind === 'allow')
-          if (!action) throw new Error('Missing current-call action')
-          return new Promise<string>((resolve) => {
-            allow = () => resolve(action.id)
-          })
+        host: {
+          interactions: {
+            requestPermission: (request, signal) => {
+              interactionSignal = signal
+              const action = request.actions?.find((candidate) => candidate.kind === 'allow')
+              if (!action) throw new Error('Missing current-call action')
+              return new Promise<string>((resolve) => {
+                allow = () => resolve(action.id)
+              })
+            },
+          },
         },
       },
       controller.signal,
@@ -2819,13 +3407,17 @@ describe('Codex Agent lifecycle', () => {
     const consume = collectRun(
       adapter,
       {
-        requestPermission: (request, signal) => {
-          childSignal = signal
-          const action = request.actions?.find((candidate) => candidate.kind === 'allow')
-          if (!action) throw new Error('Missing current-call action')
-          return new Promise<string>((resolve) => {
-            allow = () => resolve(action.id)
-          })
+        host: {
+          interactions: {
+            requestPermission: (request, signal) => {
+              childSignal = signal
+              const action = request.actions?.find((candidate) => candidate.kind === 'allow')
+              if (!action) throw new Error('Missing current-call action')
+              return new Promise<string>((resolve) => {
+                allow = () => resolve(action.id)
+              })
+            },
+          },
         },
       },
       controller.signal,
@@ -3052,6 +3644,28 @@ describe('Codex Agent lifecycle', () => {
 })
 
 describe('Codex native Steer receipts', () => {
+  it.each([
+    [-32601, 'unsupported', 'unsupported'],
+    [-32000, 'rejected', 'unknown'],
+  ] as const)(
+    'isolates steering evidence for RPC error %i without replay',
+    async (code, status, evidence) => {
+      const fixture = codexSteerFixture((request, respond) =>
+        respond({ id: Reflect.get(request, 'id'), error: { code, message: 'declined' } }),
+      )
+      try {
+        await fixture.ready()
+        expect(await fixture.steer()).toMatchObject({ status })
+        expect(fixture.adapter.diagnostics().capabilities?.steering).toBe(evidence)
+        expect(fixture.methods.filter((method) => method === 'turn/steer')).toHaveLength(1)
+        expect(fixture.phases).toEqual(['possibly_sent', 'rejected'])
+        await fixture.finish()
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+
   it('keeps an ACK accepted until the exact root Turn and clientId are incorporated once', async () => {
     const fixture = codexSteerFixture((request, respond) =>
       respond({ id: Reflect.get(request, 'id'), result: { turnId: 'turn-1' } }),
@@ -3267,7 +3881,9 @@ describe('Codex native Steer receipts', () => {
       recordConsumption: consumption,
     }
     try {
-      await adapter.probeNativeInputs(probe, new AbortController().signal)
+      const checking = adapter.beginNativeInputsCheck(probe, new AbortController().signal)
+      await checking.result
+      await checking.physicalCompletion
       expect(consumption.mock.calls).toEqual([[matched]])
       await expect(
         adapter.probeNativeStatus(probe, new AbortController().signal),
@@ -3286,11 +3902,29 @@ function codexSteerFixture(onSteer?: Parameters<typeof fakeCodexProcess>[0]) {
   const inputId = randomUUID(),
     controller = new AbortController(),
     methods: string[] = []
-  const consumed = vi.fn<NonNullable<AgentRunInput['recordInputConsumption']>>()
+  const consumed =
+    vi.fn<
+      NonNullable<
+        NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordInputConsumption']
+      >
+    >()
   const rpcConsumption = vi.fn<AgentSteerInput['recordConsumption']>()
-  const dispatch = vi.fn<NonNullable<AgentRunInput['recordDispatch']>>()
-  const evidence = vi.fn<NonNullable<AgentRunInput['recordNativeEvidence']>>()
-  const failure = vi.fn<NonNullable<AgentRunInput['recordOutputFailure']>>()
+  const dispatch =
+    vi.fn<
+      NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordDispatch']>
+    >()
+  const evidence =
+    vi.fn<
+      NonNullable<
+        NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordNativeEvidence']
+      >
+    >()
+  const failure =
+    vi.fn<
+      NonNullable<
+        NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordOutputFailure']
+      >
+    >()
   const phases: string[] = [],
     events: NormalizedAgentEvent[] = []
   let notifyNative: ((event: object) => void) | undefined
@@ -3320,10 +3954,14 @@ function codexSteerFixture(onSteer?: Parameters<typeof fakeCodexProcess>[0]) {
     {
       nativeGeneration: 'generation-1',
       bindingGeneration: 1,
-      recordDispatch: dispatch,
-      recordInputConsumption: consumed,
-      recordNativeEvidence: evidence,
-      recordOutputFailure: failure,
+      host: {
+        lifecycle: {
+          recordDispatch: dispatch,
+          recordInputConsumption: consumed,
+          recordNativeEvidence: evidence,
+          recordOutputFailure: failure,
+        },
+      },
     },
     controller.signal,
     (event) => events.push(event),
@@ -3437,12 +4075,16 @@ describe('Codex Native display metadata', () => {
     })
     const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
     const run = collectRun(adapter, {
-      requestPermission: (request) =>
-        new Promise((settle) => {
-          const action = request.actions?.find((candidate) => candidate.kind === 'allow')
-          if (!action) throw new Error('Missing current-call action')
-          release = () => settle(action.id)
-        }),
+      host: {
+        interactions: {
+          requestPermission: (request) =>
+            new Promise((settle) => {
+              const action = request.actions?.find((candidate) => candidate.kind === 'allow')
+              if (!action) throw new Error('Missing current-call action')
+              release = () => settle(action.id)
+            }),
+        },
+      },
     })
     try {
       await vi.waitFor(() => expect(release).toBeDefined())
@@ -3517,7 +4159,12 @@ describe('Codex Native display metadata', () => {
     try {
       await collectRun(adapter)
       const signal = new AbortController().signal
-      const observation = vi.fn<NonNullable<AgentRunInput['observeNativeTitle']>>()
+      const observation =
+        vi.fn<
+          NonNullable<
+            NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['observeNativeTitle']
+          >
+        >()
       expect(
         await adapter.enrichTitle(
           {
@@ -3607,6 +4254,40 @@ describe('Codex Native display metadata', () => {
     }
   })
 })
+
+it.each([false, true])(
+  'caps physical disposal without a settlement window, late startup: %s',
+  async (late) => {
+    const child = completedCapabilityActor()
+    const close = vi.fn<(deadlineAt?: number) => Promise<void>>(async () => {
+      child.kill()
+    })
+    const starting = Promise.withResolvers<{
+      child: ChildProcessWithoutNullStreams
+      close: typeof close
+    }>()
+    const factory = vi.fn<
+      () => Promise<{ child: ChildProcessWithoutNullStreams; close: typeof close }>
+    >(async () => (late ? starting.promise : { child, close }))
+    const adapter = new CodexAgentAdapter('/owned/codex', factory, { storageRoot: '/owned/native' })
+    const run = collectRun(adapter).catch((error: unknown) => error)
+    try {
+      await vi.waitFor(() => expect(factory).toHaveBeenCalledOnce())
+      if (!late) await run
+      const deadlineAt = Date.now() + 2900
+      const disposal = adapter.dispose({ flushDeadlineAt: deadlineAt })
+      starting.resolve({ child, close })
+      await disposal
+      expect(close).toHaveBeenCalledExactlyOnceWith(deadlineAt)
+      await run
+    } finally {
+      starting.resolve({ child, close })
+      child.kill()
+      await adapter.dispose()
+      await run
+    }
+  },
+)
 
 it('keeps injected live and history process owners in control before EOF or root signals', async () => {
   const owners: Array<{ child: ChildProcessWithoutNullStreams; close: ReturnType<typeof vi.fn> }> =
@@ -3783,21 +4464,24 @@ it.each([false, true])(
       expect(liveReads).toBe(beforeDisposalReads)
       const beforeReads = liveReads
       if (!rejectReaderClose) {
-        await adapter.probeNativeStatus(
-          {
-            sessionId: 'session-1',
-            agentId: 'codex',
-            requestId: 'run-1',
-            runId: 'run-1',
-            nativeSessionId: 'thread-1',
-            nativeTurnId: 'turn-1',
-            bindingGeneration: 1,
-            cwd: '/project',
-            model: null,
-            effort: null,
-          },
-          new AbortController().signal,
-        )
+        // oxlint-disable-next-line vitest/no-conditional-expect -- Only the non-rejected cleanup variant starts this second check after disposal.
+        await expect(
+          adapter.probeNativeStatus(
+            {
+              sessionId: 'session-1',
+              agentId: 'codex',
+              requestId: 'run-1',
+              runId: 'run-1',
+              nativeSessionId: 'thread-1',
+              nativeTurnId: 'turn-1',
+              bindingGeneration: 1,
+              cwd: '/project',
+              model: null,
+              effort: null,
+            },
+            new AbortController().signal,
+          ),
+        ).rejects.toMatchObject({ kind: 'agent_process_crash' })
       }
       expect(liveReads).toBe(beforeReads)
       settleClose!()
@@ -3819,6 +4503,381 @@ it.each([false, true])(
     }
   },
 )
+
+describe('Codex background Stop', () => {
+  it.each(['invalid-child-status', 'missing-child-status'] as const)(
+    'retains children after %s notifications and a failed interrupt',
+    async (mode) => {
+      const fixture = backgroundStopFixture(mode)
+      try {
+        await fixture.ready()
+        await expect(
+          fixture.adapter.stopBackgroundWork(
+            'run-1',
+            fixture.adapter.executorId,
+            fixture.controller.signal,
+          ),
+        ).rejects.toThrow('Native interruption could not be confirmed.')
+        expect(fixture.adapter.hasActiveBackgroundWork('run-1')).toBe(true)
+        await expect(
+          fixture.adapter.stopBackgroundWork(
+            'run-1',
+            fixture.adapter.executorId,
+            fixture.controller.signal,
+          ),
+        ).resolves.toBeUndefined()
+        expect(fixture.interruptions).toEqual([
+          { threadId: 'child-1', turnId: 'child-turn-1' },
+          { threadId: 'child-1', turnId: 'child-turn-1' },
+          { threadId: 'child-2', turnId: 'child-turn-2' },
+        ])
+        expect(fixture.adapter.hasActiveBackgroundWork('run-1')).toBe(false)
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+
+  it('stops every exact child when terminal notifications precede interrupt acknowledgements', async () => {
+    const fixture = backgroundStopFixture('terminal-before-ack')
+    try {
+      await fixture.ready()
+      await expect(
+        fixture.adapter.stopBackgroundWork(
+          'run-1',
+          fixture.adapter.executorId,
+          fixture.controller.signal,
+        ),
+      ).resolves.toBeUndefined()
+      expect(fixture.interruptions).toEqual([
+        { threadId: 'child-1', turnId: 'child-turn-1' },
+        { threadId: 'child-2', turnId: 'child-turn-2' },
+      ])
+      expect(fixture.adapter.hasActiveBackgroundWork('run-1')).toBe(false)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it.each(['wrong-run', 'wrong-executor'] as const)(
+    'does not write a background Stop for a %s identity',
+    async (identity) => {
+      const fixture = backgroundStopFixture('terminal-before-ack')
+      try {
+        await fixture.ready()
+        await expect(
+          fixture.adapter.stopBackgroundWork(
+            identity === 'wrong-run' ? 'another-run' : 'run-1',
+            identity === 'wrong-executor' ? 'another-executor' : fixture.adapter.executorId,
+            fixture.controller.signal,
+          ),
+        ).rejects.toThrow(/no longer available/u)
+        expect(fixture.interruptions).toEqual([])
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+
+  it('admits no overlapping child Stop and releases its witness before the next child', async () => {
+    const fixture = backgroundStopFixture('held-first-ack')
+    try {
+      await fixture.ready()
+      const stopping = fixture.adapter
+        .stopBackgroundWork('run-1', fixture.adapter.executorId, fixture.controller.signal)
+        .then(
+          () => 'stopped',
+          (error: unknown) => error,
+        )
+      await vi.waitFor(() => expect(fixture.interruptions).toHaveLength(1))
+      await expect(
+        fixture.adapter.stopBackgroundWork(
+          'run-1',
+          fixture.adapter.executorId,
+          fixture.controller.signal,
+        ),
+      ).rejects.toThrow('An exact Codex child interruption is already pending.')
+      expect(fixture.interruptions).toEqual([{ threadId: 'child-1', turnId: 'child-turn-1' }])
+      fixture.release()
+      expect(await stopping).toBe('stopped')
+      expect(fixture.interruptions).toEqual([
+        { threadId: 'child-1', turnId: 'child-turn-1' },
+        { threadId: 'child-2', turnId: 'child-turn-2' },
+      ])
+      expect(fixture.adapter.hasActiveBackgroundWork('run-1')).toBe(false)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it('releases a failed child Stop witness for a new explicit Stop of remaining work', async () => {
+    const fixture = backgroundStopFixture('error-ack')
+    try {
+      await fixture.ready()
+      await expect(
+        fixture.adapter.stopBackgroundWork(
+          'run-1',
+          fixture.adapter.executorId,
+          fixture.controller.signal,
+        ),
+      ).rejects.toThrow('Native interruption could not be confirmed.')
+      expect(fixture.interruptions).toEqual([{ threadId: 'child-1', turnId: 'child-turn-1' }])
+      await expect(
+        fixture.adapter.stopBackgroundWork(
+          'run-1',
+          fixture.adapter.executorId,
+          fixture.controller.signal,
+        ),
+      ).resolves.toBeUndefined()
+      expect(fixture.interruptions).toEqual([
+        { threadId: 'child-1', turnId: 'child-turn-1' },
+        { threadId: 'child-2', turnId: 'child-turn-2' },
+      ])
+      expect(fixture.adapter.hasActiveBackgroundWork('run-1')).toBe(false)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+
+  it.each(['error-ack', 'replaced-turn', 'closed-connection', 'cancelled', 'unconfirmed'] as const)(
+    'retains a %s failure after a child terminal without stopping later children',
+    async (mode) => {
+      const fixture = backgroundStopFixture(mode)
+      try {
+        await fixture.ready()
+        await expect(
+          fixture.adapter.stopBackgroundWork(
+            'run-1',
+            fixture.adapter.executorId,
+            fixture.controller.signal,
+          ),
+        ).rejects.toThrow(/interrupt|exited|closed|deadline/u)
+        expect(fixture.interruptions).toEqual([{ threadId: 'child-1', turnId: 'child-turn-1' }])
+      } finally {
+        await fixture.dispose()
+      }
+    },
+  )
+})
+
+function backgroundStopFixture(
+  mode:
+    | 'terminal-before-ack'
+    | 'invalid-child-status'
+    | 'missing-child-status'
+    | 'error-ack'
+    | 'replaced-turn'
+    | 'closed-connection'
+    | 'cancelled'
+    | 'unconfirmed'
+    | 'held-first-ack',
+) {
+  const controller = new AbortController()
+  const interruptions: object[] = []
+  let release: (() => void) | undefined
+  let child: ChildProcessWithoutNullStreams
+  child = fakeCodexProcess((request, respond, notify) => {
+    const id = Reflect.get(request, 'id'),
+      method = Reflect.get(request, 'method')
+    if (method === 'initialize') respond({ id, result: {} })
+    else if (method === 'thread/start') respond({ id, result: { thread: { id: 'thread-1' } } })
+    else if (method === 'turn/start') {
+      respond({ id, result: { turn: { id: 'turn-1' } } })
+      notify({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          item: {
+            id: 'spawn-children',
+            type: 'collabAgentToolCall',
+            tool: 'spawnAgent',
+            senderThreadId: 'thread-1',
+            receiverThreadIds: ['child-1', 'child-2'],
+            agentsStates: { 'child-1': { status: 'running' }, 'child-2': { status: 'running' } },
+          },
+        },
+      })
+      for (const index of [1, 2])
+        notify({
+          method: 'turn/started',
+          params: { threadId: `child-${index}`, turn: { id: `child-turn-${index}` } },
+        })
+      notify({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          item: { id: 'answer', type: 'agentMessage', text: 'The root reply is complete.' },
+        },
+      })
+      notify({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
+      })
+    } else if (method === 'turn/interrupt') {
+      const params = Reflect.get(request, 'params') as { threadId: string; turnId: string }
+      interruptions.push(params)
+      if (
+        (mode === 'invalid-child-status' || mode === 'missing-child-status') &&
+        interruptions.length === 1
+      ) {
+        for (const index of [1, 2])
+          notify({
+            method: 'turn/completed',
+            params: {
+              threadId: `child-${index}`,
+              turn: {
+                id: `child-turn-${index}`,
+                ...(mode === 'invalid-child-status' ? { status: 'inProgress' } : {}),
+              },
+            },
+          })
+        respond({ id, error: { code: -32000, message: 'The native Stop was refused.' } })
+        return
+      }
+      if (mode === 'unconfirmed') {
+        notify({
+          method: 'turn/completed',
+          params: {
+            threadId: params.threadId,
+            turn: { id: 'another-turn', status: 'interrupted' },
+          },
+        })
+        return
+      }
+      notify({
+        method: 'turn/completed',
+        params: {
+          threadId: params.threadId,
+          turn: { id: params.turnId, status: 'interrupted' },
+        },
+      })
+      if (mode === 'replaced-turn')
+        notify({
+          method: 'turn/started',
+          params: { threadId: params.threadId, turn: { id: 'replacement-turn' } },
+        })
+      if (mode === 'closed-connection') {
+        child.kill()
+        return
+      }
+      if (mode === 'cancelled') controller.abort()
+      if (mode === 'held-first-ack' && interruptions.length === 1) {
+        release = () => respond({ id, result: {} })
+        return
+      }
+      respond(
+        mode === 'error-ack' && interruptions.length === 1
+          ? { id, error: { code: -32000, message: 'The native Stop was refused.' } }
+          : { id, result: {} },
+      )
+    }
+  })
+  const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+  const outcome = collectRun(adapter)
+  return {
+    adapter,
+    controller,
+    interruptions,
+    release: () => {
+      if (!release) throw new Error('The child interrupt has not been dispatched')
+      release()
+    },
+    ready: async () => {
+      await outcome
+      expect(adapter.backgroundWork('run-1', adapter.executorId)).toBe('stoppable')
+    },
+    dispose: async () => {
+      controller.abort()
+      await adapter.dispose()
+      await outcome
+    },
+  }
+}
+
+it('keeps the exact foreground cancellation observable until the App shutdown proof is complete', async () => {
+  const methods: string[] = []
+  const controller = new AbortController()
+  const proof = Promise.withResolvers<void>()
+  let liveEnding = false,
+    workDrained = false
+  const child = fakeCodexProcess((request, respond, notify) => {
+    const id = Reflect.get(request, 'id'),
+      method = String(Reflect.get(request, 'method'))
+    methods.push(method)
+    if (method === 'initialize') respond({ id, result: {} })
+    else if (method === 'thread/start')
+      respond({ id, result: { thread: { id: 'thread-1' }, model: 'gpt-test' } })
+    else if (method === 'turn/start') {
+      respond({ id, result: { turn: { id: 'turn-1' } } })
+      notify({
+        method: 'item/agentMessage/delta',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          itemId: 'answer',
+          delta: 'Saved prefix.',
+        },
+      })
+    } else if (method === 'turn/interrupt') {
+      respond({ id, result: {} })
+      notify({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted' } },
+      })
+    }
+  })
+  const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+  const outcome = collectRun(
+    adapter,
+    {
+      nativeGeneration: 'generation-1',
+      bindingGeneration: 1,
+      host: {
+        lifecycle: {
+          recordNativeEvidence: (evidence) => {
+            if (
+              evidence.kind === 'ended' &&
+              evidence.source === 'live_terminal' &&
+              evidence.identity.nativeTurnId === 'turn-1'
+            )
+              liveEnding = true
+            if (liveEnding && workDrained) proof.resolve()
+          },
+        },
+        effects: {
+          reportNativeEffects: (report) => {
+            if (report.state === 'settled' && report.reason === 'native_work_drained')
+              workDrained = true
+            if (liveEnding && workDrained) proof.resolve()
+          },
+        },
+      },
+    },
+    controller.signal,
+  ).catch((error: unknown) => error)
+  try {
+    await vi.waitFor(() => expect(methods).toContain('turn/start'))
+    const disposal = adapter.dispose({
+      flushDeadlineAt: Date.now() + 4000,
+      foregroundSettlement: proof.promise,
+    })
+    controller.abort()
+    await vi.waitFor(() =>
+      expect({ liveEnding, workDrained }).toEqual({ liveEnding: true, workDrained: true }),
+    )
+    await disposal
+    expect(methods.filter((method) => method === 'turn/interrupt')).toHaveLength(1)
+    expect(methods.filter((method) => method === 'turn/start')).toHaveLength(1)
+    expect(child.exitCode).not.toBeNull()
+  } finally {
+    proof.resolve()
+    controller.abort()
+    await adapter.dispose()
+    await outcome
+  }
+})
 
 async function collectRun(
   adapter: CodexAgentAdapter,
@@ -3882,8 +4941,16 @@ function foregroundCommandFixture(options: {
     | 'completed-before-stop'
 }) {
   const controller = new AbortController()
-  const evidence = vi.fn<NonNullable<AgentRunInput['recordNativeEvidence']>>()
-  const settled = vi.fn<NonNullable<AgentRunInput['reportNativeEffects']>>()
+  const evidence =
+    vi.fn<
+      NonNullable<
+        NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordNativeEvidence']
+      >
+    >()
+  const settled =
+    vi.fn<
+      NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['effects']>['reportNativeEffects']>
+    >()
   const events: NormalizedAgentEvent[] = []
   const methods: string[] = [],
     terminated: string[] = []
@@ -3983,7 +5050,16 @@ function foregroundCommandFixture(options: {
   const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
   const outcome = collectRun(
     adapter,
-    { recordNativeEvidence: evidence, reportNativeEffects: settled },
+    {
+      host: {
+        lifecycle: {
+          recordNativeEvidence: evidence,
+        },
+        effects: {
+          reportNativeEffects: settled,
+        },
+      },
+    },
     controller.signal,
     (event) => events.push(event),
   ).catch((error: unknown) => error)
@@ -4099,7 +5175,13 @@ function fakeCodexProcess(
     stderr,
     exitCode: null,
     kill: () => {
-      queueMicrotask(() => process.emit('exit', 0, null))
+      queueMicrotask(() => {
+        Object.assign(process, { exitCode: 0 })
+        process.emit('exit', 0, null)
+        stdout.end()
+        stderr.end()
+        process.emit('close', 0, null)
+      })
       return true
     },
   })
@@ -4121,6 +5203,8 @@ function fakeCodexProcess(
             ? {
                 ...message,
                 result: {
+                  model: 'gpt-test',
+                  reasoningEffort: 'medium',
                   approvalPolicy: 'on-request',
                   approvalsReviewer: 'user',
                   sandbox: { type: 'dangerFullAccess' },
@@ -4187,25 +5271,2534 @@ function forkingFactory(
   }
 }
 
-async function* codexRebuildSource() {
-  yield {
-    kind: 'message' as const,
-    messageId: 'message-1',
-    sequence: 0,
-    speaker: 'user' as const,
-    state: 'complete' as const,
-    part: 0,
-    final: true,
-    content: 'Original question',
+it.each(['cold', 'loaded'] as const)(
+  'projects complete host-generated legacy source arguments without a schema probe: %s',
+  async (mode) => {
+    const {
+      collaboration: _workflow,
+      collaborationAuthorization: _authorization,
+      ...prompt
+    } = planRunInput('codex').promptEnvelope
+    const runId = randomUUID(),
+      grant = randomUUID(),
+      batchId = randomUUID(),
+      methods: string[] = [],
+      navigation = vi.fn<
+        import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
+      >((target, form) => {
+        if (form !== 'legacy') throw Error('Codex must reuse a complete legacy object')
+        return { ...target, runId, grant, offset: 0 }
+      })
+    let blocks: Array<{ text?: string }> = []
+    const child = fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = String(Reflect.get(request, 'method')),
+        params = Reflect.get(request, 'params') as Record<string, unknown>
+      methods.push(method)
+      if (method === 'initialize') respond({ id, result: {} })
+      else if (method === 'thread/start')
+        respond({ id, result: { thread: { id: 'source-thread' } } })
+      else if (method === 'mcpServerStatus/list')
+        throw Error('Source encoding must not query or reload the native schema')
+      else if (method === 'turn/start') {
+        blocks = params['input'] as typeof blocks
+        respond({ id, result: { turn: { id: 'source-turn' } } })
+        notify({
+          method: 'turn/completed',
+          params: { threadId: 'source-thread', turn: { id: 'source-turn', status: 'completed' } },
+        })
+      }
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await collectRun(adapter, {
+        runId,
+        sessionId: prompt.sessionId,
+        cwd: '/project',
+        model: 'gpt-test',
+        ...(mode === 'loaded' ? { nativeSessionId: 'source-thread' } : {}),
+        peerAssistanceAllowed: false,
+        nativeGeneration: grant,
+        promptEnvelope: {
+          ...prompt,
+          sourceGrant: { runId, grant },
+          inputBatchRef: { id: batchId, revision: 0, memberCount: 0 },
+        },
+        host: {
+          workflow: {
+            sourceReader: {
+              identity: { runId, grant },
+              navigation,
+              read: () => {
+                throw Error('Projection fixture does not read sources')
+              },
+              retire: () => undefined,
+            },
+          },
+        },
+      })
+      expect(methods).not.toContain('mcpServerStatus/list')
+      expect(methods).not.toContain('config/mcpServer/reload')
+      expect(adapter.diagnostics().capabilities).toMatchObject({
+        nativeTurnIdentity: 'unknown',
+        roleDelegation: 'unknown',
+        nativeSourceRead: 'unknown',
+        steering: 'unknown',
+      })
+      expect(navigation.mock.calls.length).toBeGreaterThan(0)
+      expect(navigation.mock.calls.every((call) => call[1] === 'legacy')).toBe(true)
+      const text = blocks.find((block) =>
+        block.text?.includes('Pact context (JSON reference data;'),
+      )!.text!
+      const start = text.indexOf('\n', text.indexOf('Pact context (JSON reference data;')) + 1
+      expect(JSON.parse(text.slice(start)).sourceReadArguments).toEqual({
+        source: 'batch',
+        runId,
+        grant,
+        batchId,
+        offset: 0,
+      })
+      expect(blocks.some((block) => block.text?.includes('opaque, host-signed token'))).toBe(true)
+      expect(blocks.some((block) => block.text?.includes('For legacy calls'))).toBe(true)
+      expect(
+        blocks.some((block) =>
+          block.text?.includes('tools["mcp__pact_lead__read_collaboration_source"]'),
+        ),
+      ).toBe(true)
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+it('keeps Codex root and Steer source arguments bound to the exact current owner', async () => {
+  const runId = randomUUID(),
+    grant = randomUUID(),
+    rootBatch = randomUUID(),
+    nextBatch = randomUUID()
+  const navigation = vi.fn<
+    import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
+  >((target, form) => {
+    if (target.batchId === nextBatch && form !== 'legacy')
+      throw Error('Prepared Batch is not reference-authorized')
+    return form === 'sourceReference'
+      ? { sourceReference: 'controlled-root-reference', offset: 0 }
+      : { ...target, runId, grant, offset: 0 }
+  })
+  const dispatch =
+    vi.fn<
+      NonNullable<NonNullable<NonNullable<AgentRunInput['host']>['lifecycle']>['recordDispatch']>
+    >()
+  let notifyRoot: ((value: object) => void) | undefined,
+    rootText = '',
+    steerText = ''
+  const child = fakeCodexProcess((request, respond, notify) => {
+    const id = Reflect.get(request, 'id'),
+      method = String(Reflect.get(request, 'method'))
+    const params = Reflect.get(request, 'params') as Record<string, unknown>
+    if (method === 'initialize') respond({ id, result: {} })
+    else if (method === 'thread/start')
+      respond({ id, result: { thread: { id: 'encoding-thread' } } })
+    else if (method === 'turn/start') {
+      rootText = JSON.stringify(params['input'])
+      notifyRoot = notify
+      respond({ id, result: { turn: { id: 'encoding-turn' } } })
+    } else if (method === 'turn/steer') {
+      const blocks = params['input']
+      if (!Array.isArray(blocks)) throw Error('Missing actual Steer input')
+      steerText = String(
+        blocks.find(
+          (block: unknown) =>
+            block &&
+            typeof block === 'object' &&
+            String(Reflect.get(block, 'text')).includes('Pact context (JSON reference data;'),
+        )?.text,
+      )
+      respond({ id, result: { turnId: 'encoding-turn' } })
+    } else if (method === 'turn/interrupt') respond({ id, result: {} })
+  })
+  const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child)),
+    controller = new AbortController()
+  const envelope = {
+    version: 'pact-agent-prompt-v1' as const,
+    sessionId: randomUUID(),
+    message: { id: randomUUID(), content: 'Ordinary source task.' },
+    comments: [],
+    sourceGrant: { runId, grant },
+    inputBatchRef: { id: rootBatch, revision: 0, memberCount: 0 },
   }
-  yield {
-    kind: 'message' as const,
-    messageId: 'message-2',
-    sequence: 1,
-    speaker: 'codex' as const,
-    state: 'incomplete' as const,
-    part: 0,
-    final: true,
-    content: 'Partial answer',
+  const result = collectRun(
+    adapter,
+    {
+      runId,
+      sessionId: envelope.sessionId,
+      cwd: '/project',
+      model: 'gpt-test',
+      nativeGeneration: grant,
+      bindingGeneration: 1,
+      peerAssistanceAllowed: false,
+      promptEnvelope: envelope,
+      host: {
+        lifecycle: {
+          recordDispatch: dispatch,
+        },
+        workflow: {
+          sourceReader: {
+            identity: { runId, grant },
+            navigation,
+            read: () => {
+              throw Error('Encoding fixture does not read sources')
+            },
+            retire: () => undefined,
+          },
+        },
+      },
+    },
+    controller.signal,
+  ).catch((error: unknown) => error)
+  try {
+    await vi.waitFor(() =>
+      expect(dispatch).toHaveBeenCalledWith('accepted', 'encoding-thread', expect.any(String)),
+    )
+    const inputId = randomUUID()
+    const steered = await adapter.steer(
+      {
+        runId,
+        inputId,
+        nativeSessionId: 'encoding-thread',
+        nativeTurnId: 'encoding-turn',
+        nativeGeneration: grant,
+        bindingGeneration: 1,
+        promptEnvelope: {
+          ...envelope,
+          message: { id: inputId, content: 'Supplement.' },
+          inputBatchRef: { id: nextBatch, revision: 0, memberCount: 0 },
+        },
+        recordDispatch: () => undefined,
+        recordConsumption: () => undefined,
+      },
+      new AbortController().signal,
+    )
+    expect(steered).toEqual({ status: 'accepted' })
+    const rootBlocks: Array<{ text?: string }> = JSON.parse(rootText)
+    const rootPrompt = rootBlocks.find((block) =>
+      block.text?.includes('Pact context (JSON reference data;'),
+    )!.text!
+    const rootStart =
+      rootPrompt.indexOf('\n', rootPrompt.indexOf('Pact context (JSON reference data;')) + 1
+    expect(JSON.parse(rootPrompt.slice(rootStart)).sourceReadArguments).toEqual({
+      source: 'batch',
+      runId,
+      grant,
+      batchId: rootBatch,
+      offset: 0,
+    })
+    const start =
+      steerText.indexOf('\n', steerText.indexOf('Pact context (JSON reference data;')) + 1
+    const context: { sourceReadArguments: unknown } = JSON.parse(steerText.slice(start))
+    expect(context.sourceReadArguments).toEqual({
+      source: 'batch',
+      runId,
+      grant,
+      batchId: nextBatch,
+      offset: 0,
+    })
+    expect(
+      navigation.mock.calls
+        .filter(([target]) => target.batchId === nextBatch)
+        .map(([, form]) => form),
+    ).toEqual(['legacy'])
+    notifyRoot!({
+      method: 'turn/completed',
+      params: { threadId: 'encoding-thread', turn: { id: 'encoding-turn', status: 'completed' } },
+    })
+    expect(await result).toBeUndefined()
+    expect(adapter.diagnostics().capabilities?.steering).toBe('supported')
+  } finally {
+    controller.abort()
+    await adapter.dispose()
+    await result
   }
-}
+})
+
+it('keeps an unanswered initialize physically owned after shutdown rejects', async () => {
+  const physical = Promise.withResolvers<'connection_closed'>()
+  const nativeCheck = new NativeCheckOperation(() => true)
+  const shutdownFailed = new Error('Shutdown unconfirmed')
+  const connection = {
+    isOpen: true,
+    requestOwned: () => ({
+      requestId: 1,
+      result: Promise.reject(new Error('Timed out')),
+      physicalCompletion: physical.promise,
+    }),
+    close: () => Promise.reject(shutdownFailed),
+  } as unknown as import('./codex-app-server-connection').CodexAppServerConnection
+  const manager = new CodexConnectionManager({
+    connection,
+    nativeCheck,
+  } as unknown as import('./codex/types').CodexAdapterRuntime)
+  const operation = nativeCheck.begin(new AbortController().signal, (signal) =>
+    manager.initializeConnection(connection, signal),
+  )
+  try {
+    await expect(operation.result).rejects.toBe(shutdownFailed)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(nativeCheck.active).toBe(true)
+  } finally {
+    physical.resolve('connection_closed')
+    await operation.physicalCompletion
+  }
+  expect(nativeCheck.active).toBe(false)
+})
+
+it.each([false, true])(
+  'shares the Codex handshake across concurrent skill readers (cancel first: %s)',
+  async (cancelFirst) => {
+    const ack = Promise.withResolvers<void>()
+    let initializes = 0,
+      lists = 0
+    const child = fakeCodexProcess((request, respond) => {
+      const method = Reflect.get(request, 'method'),
+        id = Reflect.get(request, 'id')
+      if (method === 'initialize') {
+        initializes++
+        void ack.promise.then(() => {
+          return respond({ id, result: { userAgent: 'pact/0.177.3' } })
+        })
+      } else if (method === 'skills/list') {
+        lists++
+        respond({ id, result: { data: [{ cwd: '/project', skills: [], errors: [] }] } })
+      }
+    })
+    const adapter = new CodexAgentAdapter(process.execPath, forkingFactory(child))
+    const controller = new AbortController()
+    try {
+      const first = adapter.discoverSkills('/project', controller.signal).catch(() => null)
+      await vi.waitFor(() => expect(initializes).toBe(1))
+      const second = adapter
+        .discoverSkills('/project', new AbortController().signal)
+        .catch(() => null)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (cancelFirst) controller.abort()
+      ack.resolve()
+      expect(await second).toEqual([])
+      expect(await first).toEqual(cancelFirst ? null : [])
+      expect(initializes).toBe(1)
+      expect(lists).toBe(cancelFirst ? 1 : 2)
+    } finally {
+      ack.resolve()
+      await adapter.dispose()
+    }
+  },
+)
+
+it.each([7, [], null])(
+  'rejects malformed initialize results before dispatch: %j',
+  async (result) => {
+    const calls: string[] = []
+    const child = fakeCodexProcess((request, respond) => {
+      const method = String(Reflect.get(request, 'method'))
+      calls.push(method)
+      respond({ id: Reflect.get(request, 'id'), result })
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await expect(collectRun(adapter)).rejects.toThrow('Codex initialization failed')
+      expect(calls).toEqual(['initialize'])
+      expect(adapter.diagnostics().capabilities).toBeUndefined()
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+it('retires an unsuccessful Codex handshake and reassesses the replacement process without replay', async () => {
+  const versions = [undefined, 'codex_cli_rs/0.178.0', 'pact/0.177.3']
+  let launches = 0,
+    turns = 0
+  const adapter = new CodexAgentAdapter('/fake/codex', () => {
+    const userAgent = versions[launches++]
+    return fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = Reflect.get(request, 'method')
+      if (method === 'initialize') {
+        respond(
+          userAgent
+            ? { id, result: { userAgent } }
+            : { id, error: { code: -32000, message: 'Startup unavailable' } },
+        )
+      } else if (method === 'thread/start')
+        respond({ id, result: { thread: { id: 'fresh-thread' } } })
+      else if (method === 'turn/start') {
+        turns++
+        respond({ id, result: { turn: { id: 'fresh-turn' } } })
+        notify({
+          method: 'turn/completed',
+          params: { threadId: 'fresh-thread', turn: { id: 'fresh-turn', status: 'completed' } },
+        })
+      }
+    })
+  })
+  try {
+    await expect(collectRun(adapter)).rejects.toThrow('Codex initialization failed')
+    expect(adapter.diagnostics().capabilities).toBeUndefined()
+    expect(turns).toBe(0)
+    await collectRun(adapter, { runId: randomUUID() })
+    expect(adapter.diagnostics().capabilities?.identityEvidence).toBe('unverified_version')
+    await collectRun(adapter, { runId: randomUUID(), cwd: '/different-project' })
+    expect(adapter.diagnostics().capabilities?.roleDelegation).toBe('supported')
+    expect(launches).toBe(3)
+    expect(turns).toBe(2)
+  } finally {
+    await adapter.dispose()
+  }
+  expect(adapter.diagnostics().capabilities).toBeUndefined()
+})
+
+it('keeps the speed threshold separate from verified turn identity and per-connection evidence', () => {
+  expect(codexConnectionCapabilities('pact/0.159.1').turnSpeedOverride).toBe('unsupported')
+  expect(codexConnectionCapabilities('pact/0.159.2')).toMatchObject({
+    turnSpeedOverride: 'supported',
+    roleDelegation: 'unknown',
+  })
+  expect(codexConnectionCapabilities('pact/0.177.3+build.4')).toMatchObject({
+    nativeTurnIdentity: 'unknown',
+    roleDelegation: 'unknown',
+    turnSpeedOverride: 'supported',
+    identityEvidence: 'unverified_version',
+  })
+  const future = codexConnectionCapabilities('codex_cli_rs/0.178.0')
+  expect(future).toMatchObject({
+    turnSpeedOverride: 'supported',
+    identityEvidence: 'unverified_version',
+    nativeTurnIdentity: 'unknown',
+  })
+  future.steering = 'unsupported'
+  expect(codexConnectionCapabilities('pact/0.177.3')).toMatchObject({
+    steering: 'unknown',
+    roleDelegation: 'supported',
+  })
+  for (const unknown of [undefined, 'pact/0.177.3-rc.1', 'other/0.177.3', {}]) {
+    expect(codexConnectionCapabilities(unknown)).toMatchObject({
+      identityEvidence: 'unrecognized_actor',
+      nativeTurnIdentity: 'unknown',
+      turnSpeedOverride: 'unknown',
+    })
+  }
+})
+
+it.each([
+  'pact/0.163.0',
+  'codex_cli_rs/0.163.0',
+  'pact/0.167.0',
+  'codex_cli_rs/0.167.0',
+  'pact/0.171.0',
+  'codex_cli_rs/0.171.0',
+  'pact/0.177.3',
+  'codex_cli_rs/0.177.3',
+  'pact/0.162.1',
+  'pact/0.164.0',
+  'pact/0.177.4',
+  'pact/0.178.0',
+  'pact/0.177.3+local',
+  'codex_cli_rs/0.177.3-beta.1',
+  'unknown',
+])(
+  'selects the source contract from the initialized native actor without a probe: %s',
+  async (version) => {
+    const {
+      collaboration: _workflow,
+      collaborationAuthorization: _authorization,
+      ...prompt
+    } = planRunInput('codex').promptEnvelope
+    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:(?:163|167|171)\.0|177\.3)$/u.test(version)
+    const runId = randomUUID(),
+      grant = randomUUID(),
+      batchId = randomUUID(),
+      methods: string[] = [],
+      navigation = vi.fn<
+        import('@pact/agent-runtime').AgentCollaborationSourceReader['navigation']
+      >((target, form) => {
+        expect(form).toBe(supported ? 'nativeRoot' : 'legacy')
+        return supported
+          ? { ...target, context: 'native-root-v1', offset: 0 }
+          : { ...target, runId, grant, offset: 0 }
+      })
+    let blocks: Array<{ text?: string }> = []
+    const child = fakeCodexProcess((request, respond, notify) => {
+      const id = Reflect.get(request, 'id'),
+        method = String(Reflect.get(request, 'method')),
+        params = Reflect.get(request, 'params') as Record<string, unknown>
+      methods.push(method)
+      if (method === 'initialize') respond({ id, result: { userAgent: version } })
+      else if (method === 'thread/start')
+        respond({ id, result: { thread: { id: 'source-thread' } } })
+      else if (method === 'mcpServerStatus/list')
+        throw Error('Source encoding must not query or reload the native schema')
+      else if (method === 'turn/start') {
+        blocks = params['input'] as typeof blocks
+        respond({ id, result: { turn: { id: 'source-turn' } } })
+        notify({
+          method: 'turn/completed',
+          params: { threadId: 'source-thread', turn: { id: 'source-turn', status: 'completed' } },
+        })
+      }
+    })
+    const adapter = new CodexAgentAdapter('/fake/codex', forkingFactory(child))
+    try {
+      await collectRun(adapter, {
+        runId,
+        sessionId: prompt.sessionId,
+        cwd: '/project',
+        model: 'gpt-test',
+        peerAssistanceAllowed: false,
+        nativeGeneration: grant,
+        promptEnvelope: {
+          ...prompt,
+          sourceGrant: { runId, grant },
+          inputBatchRef: { id: batchId, revision: 0, memberCount: 0 },
+        },
+        host: {
+          workflow: {
+            sourceReader: {
+              identity: { runId, grant },
+              navigation,
+              read: () => {
+                throw Error('Projection fixture does not read sources')
+              },
+              readNativeRoot: () => {
+                throw Error('Projection does not read')
+              },
+              retire: () => undefined,
+            },
+          },
+        },
+      })
+      expect(methods).not.toContain('mcpServerStatus/list')
+      expect(methods).not.toContain('config/mcpServer/reload')
+      expect(adapter.diagnostics().capabilities).toMatchObject({
+        nativeTurnIdentity: supported ? 'supported' : 'unknown',
+        roleDelegation: supported ? 'supported' : 'unknown',
+        nativeSourceRead: supported ? 'supported' : 'unknown',
+        steering: 'unknown',
+      })
+      expect(navigation.mock.calls.length).toBeGreaterThan(0)
+      expect(
+        navigation.mock.calls.every((call) => call[1] === (supported ? 'nativeRoot' : 'legacy')),
+      ).toBe(true)
+      const text = blocks.find((block) =>
+        block.text?.includes('Pact context (JSON reference data;'),
+      )!.text!
+      const start = text.indexOf('\n', text.indexOf('Pact context (JSON reference data;')) + 1
+      expect(JSON.parse(text.slice(start)).sourceReadArguments).toEqual(
+        supported
+          ? { context: 'native-root-v1', source: 'batch', batchId, offset: 0 }
+          : { source: 'batch', runId, grant, batchId, offset: 0 },
+      )
+      expect(blocks.some((block) => block.text?.includes('opaque, host-signed token'))).toBe(true)
+      expect(blocks.some((block) => block.text?.includes('For legacy calls'))).toBe(true)
+    } finally {
+      await adapter.dispose()
+    }
+  },
+)
+
+describe('Wave 6A Codex TurnSession adversarial regressions', () => {
+  it('Shard 3 #1/#3: records accepted/running before run.speed.resolved, skips turn/interrupt after rootTerminal, and persists paused root fileChange before settling', async () => {
+    const dispatched: string[] = []
+    const evidenceKinds: string[] = []
+    const settledReports: Array<{ state: string; reason?: string | undefined }> = []
+    let interruptSent = false
+    let pushNotify!: (message: object) => void
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          } else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-wave6a-1' } } })
+          }
+        },
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                thread: { id: 'th-wave6a-1' },
+              },
+            })
+            return true
+          }
+          if (method === 'turn/interrupt') {
+            interruptSent = true
+            respond({ id, error: { code: -32600, message: 'turn already ended' } })
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const abortController = new AbortController()
+      const stream = adapter.run(
+        {
+          runId: randomUUID(),
+          sessionId: randomUUID(),
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId: randomUUID(),
+            message: { id: randomUUID(), content: 'Edit file' },
+            comments: [],
+          },
+          host: {
+            lifecycle: {
+              recordDispatch: (phase) => dispatched.push(phase),
+              recordNativeEvidence: (ev) => evidenceKinds.push(ev.kind),
+            },
+            effects: {
+              reportNativeEffects: (report) => {
+                settledReports.push({ state: report.state, reason: report.reason })
+              },
+            },
+          },
+        },
+        abortController.signal,
+      )
+      const iter = stream[Symbol.asyncIterator]()
+      let sawSpeedResolved = false
+      while (!sawSpeedResolved) {
+        // oxlint-disable-next-line no-await-in-loop -- Deliberately stepping generator to run.speed.resolved.
+        const step = await iter.next()
+        if (step.done) break
+        if (step.value.type === 'run.speed.resolved') sawSpeedResolved = true
+      }
+      expect(sawSpeedResolved).toBe(true)
+      // accepted + running MUST already be recorded BEFORE yielding run.speed.resolved.
+      expect(dispatched).toEqual(['possibly_sent', 'accepted'])
+      expect(evidenceKinds).toEqual(['running'])
+
+      // While foreground is paused, deliver root fileChange + turn/completed, then Stop and close iterator.
+      pushNotify({
+        method: 'item/started',
+        params: {
+          threadId: 'th-wave6a-1',
+          turnId: 'turn-wave6a-1',
+          item: {
+            id: 'fc-1',
+            type: 'fileChange',
+            changes: [{ path: '/project/a.ts', kind: { type: 'update' } }],
+          },
+        },
+      })
+      pushNotify({
+        method: 'item/completed',
+        params: {
+          threadId: 'th-wave6a-1',
+          turnId: 'turn-wave6a-1',
+          item: {
+            id: 'fc-1',
+            type: 'fileChange',
+            status: 'completed',
+            changes: [{ path: '/project/a.ts', kind: { type: 'update' }, diff: '+ok' }],
+          },
+        },
+      })
+      pushNotify({
+        method: 'turn/completed',
+        params: { threadId: 'th-wave6a-1', turn: { id: 'turn-wave6a-1', status: 'completed' } },
+      })
+      await vi.waitFor(() => {
+        expect(evidenceKinds).toContain('ended')
+      })
+
+      abortController.abort()
+      await iter.return?.()
+
+      // Must NOT send turn/interrupt to an already-ended turn, and settles cleanly once drained.
+      expect(interruptSent).toBe(false)
+      await vi.waitFor(() => {
+        expect(settledReports).toContainEqual({ state: 'settled', reason: 'native_work_drained' })
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Shard 3 #2: keeps detached Run A hook owner from stealing Run B elicitation, reroute, or error on the same Thread', async () => {
+    let turnCounter = 0
+    let pushNotify!: (message: object) => void
+    const elicitationResponded = Promise.withResolvers<object>()
+    let runAUserInputs = 0
+    let runBUserInputs = 0
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          } else if (method === 'turn/start') {
+            turnCounter += 1
+            const turnId = `turn-shared-${turnCounter}`
+            respond({ id, result: { turn: { id: turnId } } })
+            if (turnCounter === 1) {
+              notify({
+                method: 'hook/started',
+                params: { threadId: 'th-shared-hook', run: { id: 'hook-run-a' } },
+              })
+              notify({
+                method: 'turn/completed',
+                params: { threadId: 'th-shared-hook', turn: { id: turnId, status: 'completed' } },
+              })
+            } else {
+              notify({
+                method: 'model/rerouted',
+                params: { threadId: 'th-shared-hook', turnId, toModel: 'gpt-5.4-mini' },
+              })
+              notify({
+                method: 'turn/completed',
+                params: { threadId: 'th-shared-hook', turn: { id: turnId, status: 'completed' } },
+              })
+            }
+          }
+        },
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = Reflect.get(request, 'method')
+          if (id === 'elic-run-b') {
+            elicitationResponded.resolve(request)
+            return true
+          }
+          if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                thread: { id: 'th-shared-hook' },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            // Send a turnless startup elicitation during Run B's thread/resume!
+            notify({
+              id: 'elic-run-b',
+              method: 'mcpServer/elicitation/request',
+              params: {
+                threadId: 'th-shared-hook',
+                serverName: 'docs-mcp',
+                mode: 'url',
+                elicitationId: 'elic-b-1',
+                url: 'https://example.invalid/auth',
+                message: 'Confirm Run B startup',
+              },
+            })
+            void elicitationResponded.promise.then(() => {
+              respond({
+                id,
+                result: {
+                  model: 'gpt-5.4',
+                  reasoningEffort: 'high',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                  thread: { id: 'th-shared-hook' },
+                },
+              })
+              return undefined
+            })
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const sessionId = randomUUID()
+      const runAId = randomUUID()
+      const runAEvents: NormalizedAgentEvent[] = []
+      for await (const ev of adapter.run(
+        {
+          runId: runAId,
+          sessionId,
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Run A' },
+            comments: [],
+          },
+          host: {
+            interactions: {
+              requestUserInput: async () => {
+                runAUserInputs += 1
+                return { action: 'accept' }
+              },
+            },
+          },
+        },
+        new AbortController().signal,
+      )) {
+        runAEvents.push(ev)
+      }
+      expect(runAEvents.length).toBeGreaterThan(0)
+      expect(adapter.hasActiveBackgroundWork(runAId)).toBe(true)
+
+      const runBEvents: NormalizedAgentEvent[] = []
+      for await (const ev of adapter.run(
+        {
+          runId: randomUUID(),
+          sessionId,
+          nativeSessionId: 'th-shared-hook',
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Run B' },
+            comments: [],
+          },
+          host: {
+            interactions: {
+              requestUserInput: async () => {
+                runBUserInputs += 1
+                return { action: 'accept' }
+              },
+            },
+          },
+        },
+        new AbortController().signal,
+      )) {
+        runBEvents.push(ev)
+      }
+
+      expect(runAUserInputs).toBe(0)
+      expect(runBUserInputs).toBe(1)
+      expect(runBEvents).toContainEqual(
+        expect.objectContaining({ type: 'run.model.resolved', model: 'gpt-5.4-mini' }),
+      )
+
+      pushNotify({
+        method: 'hook/completed',
+        params: {
+          threadId: 'th-shared-hook',
+          run: { id: 'hook-run-a', status: 'completed' },
+        },
+      })
+      await vi.waitFor(() => {
+        expect(adapter.hasActiveBackgroundWork(runAId)).toBe(false)
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Shard 3 #4/#5/#6: releases background owner on missing model, serializes delayed thread/settings/update physical barrier before next dispatch, and sanitizes RPC errors without leaking data/secrets', async () => {
+    let settingsUpdateCount = 0
+    let resumeCount = 0
+    let turnStartCount = 0
+    let resolveDelayedSettingsUpdate!: () => void
+    const settingsUpdateStarted = Promise.withResolvers<void>()
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          } else if (method === 'turn/start') {
+            turnStartCount += 1
+            const turnId = `turn-barrier-${turnStartCount}`
+            respond({ id, result: { turn: { id: turnId } } })
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: String(params['threadId']),
+                turn: { id: turnId, status: 'completed' },
+              },
+            })
+          }
+        },
+        (request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
+          if (method === 'thread/start') {
+            // Return thread WITHOUT model to exercise pre-turn missing-model failure.
+            respond({
+              id,
+              result: {
+                model: undefined,
+                reasoningEffort: undefined,
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                thread: { id: 'th-no-model' },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            if (params['threadId'] === 'th-secret-err') {
+              respond({
+                id,
+                error: {
+                  code: -32000,
+                  message: 'rate limit exceeded token=sk-secret999999999999',
+                  data: { cookie: 'SENSITIVE_MARKER_DATA' },
+                },
+              })
+              return true
+            }
+            resumeCount += 1
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                approvalPolicy: resumeCount === 1 ? 'on-request' : 'never',
+                approvalsReviewer: 'user',
+                sandbox:
+                  resumeCount === 1
+                    ? { type: 'workspaceWrite', writableRoots: [] }
+                    : { type: 'dangerFullAccess' },
+                thread: { id: String(params['threadId']) },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/settings/update') {
+            settingsUpdateCount += 1
+            settingsUpdateStarted.resolve()
+            void new Promise<void>((resolve) => {
+              resolveDelayedSettingsUpdate = resolve
+            }).then(() => {
+              respond({ id, result: {} })
+              notify({
+                method: 'thread/settings/updated',
+                params: {
+                  threadId: String(params['threadId']),
+                  threadSettings: {
+                    approvalPolicy: 'never',
+                    approvalsReviewer: 'user',
+                    sandboxPolicy: { type: 'dangerFullAccess' },
+                  },
+                },
+              })
+              return undefined
+            })
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      // 1. Missing model after thread/start MUST release background work cleanly (Shard 3 #4).
+      const missingModelRunId = randomUUID()
+      await expect(
+        (async () => {
+          const seen: NormalizedAgentEvent[] = []
+          for await (const ev of adapter.run(
+            {
+              runId: missingModelRunId,
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: null,
+              effort: null,
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'No model' },
+                comments: [],
+              },
+            },
+            new AbortController().signal,
+          )) {
+            seen.push(ev)
+          }
+          return seen
+        })(),
+      ).rejects.toThrow(/did not resolve the model/u)
+      expect(adapter.hasActiveBackgroundWork(missingModelRunId)).toBe(false)
+
+      // 2. Sanitized RPC error preserves quota classification without leaking data/secrets (Shard 3 #6).
+      let caughtError: unknown
+      try {
+        const seen: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          {
+            runId: randomUUID(),
+            sessionId: randomUUID(),
+            nativeSessionId: 'th-secret-err',
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: randomUUID(), content: 'Secret err' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        )) {
+          seen.push(ev)
+        }
+        expect(seen).toEqual([])
+      } catch (err: unknown) {
+        caughtError = err
+      }
+      expect(caughtError).toMatchObject({ kind: 'quota_or_rate_limit' })
+      const errMsg = caughtError instanceof Error ? caughtError.message : ''
+      expect(errMsg.length).toBeLessThanOrEqual(240)
+      expect(errMsg).not.toContain('sk-secret999999999999')
+      expect(errMsg).not.toContain('SENSITIVE_MARKER_DATA')
+
+      // 3. Cancelled thread/settings/update holds physical barrier blocking next Run on same thread (Shard 3 #5).
+      const barrierSessionId = randomUUID()
+      const barrierRun1Id = randomUUID()
+      const abort1 = new AbortController()
+      const run1Promise = (async () => {
+        const seen: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          {
+            runId: barrierRun1Id,
+            sessionId: barrierSessionId,
+            nativeSessionId: 'th-barrier',
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            permissionMode: 'full',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: barrierSessionId,
+              message: { id: randomUUID(), content: 'Update perms' },
+              comments: [],
+            },
+          },
+          abort1.signal,
+        )) {
+          seen.push(ev)
+        }
+        return seen
+      })()
+      await settingsUpdateStarted.promise
+      abort1.abort()
+      await expect(run1Promise).rejects.toThrow(/interrupted|cancelled|aborted/iu)
+      expect(adapter.hasActiveBackgroundWork(barrierRun1Id)).toBe(true)
+
+      // Start Run 2 on the same thread while Run 1's settings/update is physically still in flight.
+      const run2Promise = (async () => {
+        const events: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          {
+            runId: randomUUID(),
+            sessionId: barrierSessionId,
+            nativeSessionId: 'th-barrier',
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            permissionMode: 'full',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: barrierSessionId,
+              message: { id: randomUUID(), content: 'After barrier' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        )) {
+          events.push(ev)
+        }
+        return events
+      })()
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      // Neither a second settings update nor turn/start may be dispatched until physical barrier settles!
+      expect(settingsUpdateCount).toBe(1)
+      expect(turnStartCount).toBe(0)
+
+      resolveDelayedSettingsUpdate()
+      const run2Events = await run2Promise
+      expect(turnStartCount).toBe(1)
+      expect(run2Events).toContainEqual(
+        expect.objectContaining({ type: 'turn.completed', outcome: 'completed' }),
+      )
+      await vi.waitFor(() => {
+        expect(adapter.hasActiveBackgroundWork(barrierRun1Id)).toBe(false)
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Opus B1/B2: released pre-ACK Run A (primaryTurnId undefined) does not steal Run B turnless elicitation or title updates', async () => {
+    let runAUserInputs = 0
+    let runBUserInputs = 0
+    let turnStartCount = 0
+    let pushNotify!: (message: object) => void
+    const turnAStarted = Promise.withResolvers<void>()
+    const elicBResponded = Promise.withResolvers<void>()
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          } else if (method === 'turn/start') {
+            turnStartCount += 1
+            if (turnStartCount === 1) {
+              // Hold Turn A ACK indefinitely while caller aborts -> primaryTurnId stays undefined!
+              turnAStarted.resolve()
+              return
+            }
+            const turnId = 'turn-b-after-preack'
+            respond({ id, result: { turn: { id: turnId } } })
+            notify({
+              method: 'thread/name/updated',
+              params: { threadId: 'th-preack-iso', threadName: 'Run B Title' },
+            })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-preack-iso', turn: { id: turnId, status: 'completed' } },
+            })
+          }
+        },
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = Reflect.get(request, 'method')
+          if (id === 'elic-b-preack') {
+            elicBResponded.resolve()
+            return true
+          }
+          if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                thread: { id: 'th-preack-iso' },
+              },
+            })
+            return true
+          }
+          if (method === 'thread/resume') {
+            notify({
+              id: 'elic-b-preack',
+              method: 'mcpServer/elicitation/request',
+              params: {
+                threadId: 'th-preack-iso',
+                serverName: 'docs-mcp',
+                mode: 'url',
+                elicitationId: 'elic-b-2',
+                url: 'https://example.invalid/preack',
+                message: 'Run B startup confirm',
+              },
+            })
+            void elicBResponded.promise.then(() => {
+              respond({
+                id,
+                result: {
+                  model: 'gpt-5.4',
+                  reasoningEffort: 'high',
+                  approvalPolicy: 'on-request',
+                  approvalsReviewer: 'user',
+                  sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                  thread: { id: 'th-preack-iso' },
+                },
+              })
+              return undefined
+            })
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const sessionId = randomUUID()
+      const abortA = new AbortController()
+      const runAId = randomUUID()
+      const runAPromise = (async () => {
+        const events: NormalizedAgentEvent[] = []
+        for await (const ev of adapter.run(
+          {
+            runId: runAId,
+            sessionId,
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Run A pre-ACK stop' },
+              comments: [],
+            },
+            host: {
+              interactions: {
+                requestUserInput: async () => {
+                  runAUserInputs += 1
+                  return { action: 'accept' }
+                },
+              },
+            },
+          },
+          abortA.signal,
+        )) {
+          events.push(ev)
+        }
+        return events
+      })()
+      await turnAStarted.promise
+      abortA.abort()
+      await expect(runAPromise).rejects.toThrow(/confirm its final state/u)
+      expect(adapter.hasActiveBackgroundWork(runAId)).toBe(true)
+
+      const runBEvents: NormalizedAgentEvent[] = []
+      for await (const ev of adapter.run(
+        {
+          runId: randomUUID(),
+          sessionId,
+          nativeSessionId: 'th-preack-iso',
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId,
+            message: { id: randomUUID(), content: 'Run B on same thread' },
+            comments: [],
+          },
+          host: {
+            interactions: {
+              requestUserInput: async () => {
+                runBUserInputs += 1
+                return { action: 'accept' }
+              },
+            },
+          },
+        },
+        new AbortController().signal,
+      )) {
+        runBEvents.push(ev)
+      }
+
+      void pushNotify
+      expect(runAUserInputs).toBe(0)
+      expect(runBUserInputs).toBe(1)
+      expect(runBEvents).toContainEqual({
+        agentId: 'codex',
+        type: 'session.title.updated',
+        title: 'Run B Title',
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Clean User Stop: C2 settles confirmed-stopped root commandExecution after 250ms grace without clearing fileChange, and rejects late stopped-root approval while keeping sub-turn approval alive', async () => {
+    let pushNotify!: (message: object) => void
+    const turnStarted = Promise.withResolvers<void>()
+    const rootRejected = Promise.withResolvers<Record<string, unknown>>()
+    const childResponded = Promise.withResolvers<Record<string, unknown>>()
+    let foregroundApprovals = 0
+    let subturnApprovals = 0
+    const effects: string[] = []
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess(
+        (request, respond, notify) => {
+          pushNotify = notify
+          const id = Reflect.get(request, 'id')
+          const method = String(Reflect.get(request, 'method'))
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          } else if (method === 'thread/start') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                approvalPolicy: 'on-request',
+                approvalsReviewer: 'user',
+                sandbox: { type: 'workspaceWrite', writableRoots: [] },
+                thread: { id: 'th-clean-stop-c2' },
+              },
+            })
+          } else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-root-c2' } } })
+            // Emit a commandExecution, a fileChange, and a spawned child thread before Stop.
+            notify({
+              method: 'item/started',
+              params: {
+                threadId: 'th-clean-stop-c2',
+                turnId: 'turn-root-c2',
+                item: {
+                  id: 'cmd-c2',
+                  processId: 'proc-c2',
+                  source: 'agent',
+                  type: 'commandExecution',
+                  command: 'sleep 10',
+                  cwd: '/project',
+                  status: 'inProgress',
+                },
+              },
+            })
+            notify({
+              method: 'item/started',
+              params: {
+                threadId: 'th-clean-stop-c2',
+                turnId: 'turn-root-c2',
+                item: {
+                  id: 'file-c2',
+                  type: 'fileChange',
+                  changes: [{ path: 'src/a.ts', kind: { type: 'update' } }],
+                },
+              },
+            })
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-clean-stop-c2',
+                turnId: 'turn-root-c2',
+                item: {
+                  id: 'spawn-c2',
+                  type: 'collabAgentToolCall',
+                  tool: 'spawnAgent',
+                  senderThreadId: 'th-clean-stop-c2',
+                  receiverThreadIds: ['child-c2'],
+                  agentsStates: { 'child-c2': { status: 'running' } },
+                },
+              },
+            })
+            notify({
+              method: 'turn/started',
+              params: { threadId: 'child-c2', turn: { id: 'turn-sub-c2' } },
+            })
+          } else if (method === 'thread/backgroundTerminals/list') {
+            respond({
+              id,
+              result: {
+                data: [
+                  {
+                    itemId: 'cmd-c2',
+                    processId: 'proc-c2',
+                    command: 'sleep 10',
+                    cwd: '/project',
+                  },
+                ],
+                nextCursor: null,
+              },
+            })
+          } else if (method === 'thread/backgroundTerminals/terminate') {
+            respond({ id, result: { terminated: true } })
+          } else if (method === 'turn/interrupt') {
+            respond({ id, result: {} })
+            // Send late stopped-root approval (must be rejected without touching host)
+            // and a distinct owned child sub-turn approval (must still invoke host).
+            notify({
+              id: 'req-root-after-stop',
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: 'th-clean-stop-c2',
+                turnId: 'turn-root-c2',
+                itemId: 'cmd-c2-late',
+                command: ['echo', 'late'],
+                cwd: '/project',
+                availableDecisions: ['accept', 'cancel'],
+              },
+            })
+            notify({
+              id: 'req-child-subturn',
+              method: 'item/commandExecution/requestApproval',
+              params: {
+                threadId: 'child-c2',
+                turnId: 'turn-sub-c2',
+                itemId: 'cmd-sub',
+                command: ['echo', 'child'],
+                cwd: '/project',
+                availableDecisions: ['accept', 'cancel'],
+              },
+            })
+            // Omit item/completed for cmd-c2 (C2 bug in codex-rs!), emit turn/completed interrupted.
+            notify({
+              method: 'turn/completed',
+              params: {
+                threadId: 'th-clean-stop-c2',
+                turn: { id: 'turn-root-c2', status: 'interrupted' },
+              },
+            })
+          }
+        },
+        (request) => {
+          const id = Reflect.get(request, 'id')
+          if (id === 'req-root-after-stop') {
+            rootRejected.resolve(request as Record<string, unknown>)
+            return true
+          }
+          if (id === 'req-child-subturn') {
+            childResponded.resolve(request as Record<string, unknown>)
+            return true
+          }
+          return false
+        },
+      )
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const abort = new AbortController()
+      const runId = randomUUID()
+      const runPromise = (async () => {
+        for await (const ev of adapter.run(
+          {
+            runId,
+            sessionId: randomUUID(),
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: randomUUID(), content: 'Run C2 stop test' },
+              comments: [],
+            },
+            host: {
+              interactions: {
+                requestPermission: async (req) => {
+                  if (req.title.includes('late') || (req.detail ?? '').includes('late'))
+                    foregroundApprovals += 1
+                  else subturnApprovals += 1
+                  const allow = req.actions?.find((candidate) => candidate.kind === 'allow')
+                  if (!allow) throw new Error('Missing allow action')
+                  return allow.id
+                },
+              },
+              effects: {
+                reportNativeEffects: (report) => {
+                  effects.push(report.state)
+                },
+              },
+            },
+          },
+          abort.signal,
+        )) {
+          if (ev.type === 'tool.started' && ev.toolCallId === 'file-c2') {
+            turnStarted.resolve()
+          }
+        }
+      })()
+      await turnStarted.promise
+      abort.abort(createRunStopAbortReason('user_stop'))
+      // Wait for both server-request responses: stopped root rejected, sub-turn accepted!
+      const rootReply = await rootRejected.promise
+      expect(Reflect.get(rootReply, 'error')).toBeDefined()
+      const childReply = await childResponded.promise
+      expect(Reflect.get(childReply, 'result')).toMatchObject({ decision: 'accept' })
+      expect(foregroundApprovals).toBe(0)
+      expect(subturnApprovals).toBe(1)
+
+      // After 250ms C2 grace, cmd-c2 is cleared, but file-c2 is STILL open -> background work remains active!
+      await new Promise((r) => setTimeout(r, 350))
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+
+      // Complete file-c2 and child-c2 -> now root settles cleanly without waiting on omitted cmd-c2!
+      pushNotify({
+        method: 'item/completed',
+        params: {
+          threadId: 'th-clean-stop-c2',
+          turnId: 'turn-root-c2',
+          item: {
+            id: 'file-c2',
+            type: 'fileChange',
+            status: 'completed',
+            changes: [{ path: 'src/a.ts', kind: { type: 'update' } }],
+          },
+        },
+      })
+      pushNotify({
+        method: 'turn/completed',
+        params: {
+          threadId: 'child-c2',
+          turn: { id: 'turn-sub-c2', status: 'completed' },
+        },
+      })
+      await runPromise
+      await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork(runId)).toBe(false))
+      expect(effects.at(-1)).toBe('settled')
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('B3 (Astra #5): honors full Stop deadline (>2s) on terminate RPC and preserves confirmed proofs across sibling failures', async () => {
+    const turnStarted = Promise.withResolvers<void>()
+    let pushNotify!: (message: object) => void
+    const effects: string[] = []
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        pushNotify = notify
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        const params = Reflect.get(request, 'params') as Record<string, unknown> | undefined
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+        } else if (method === 'thread/start') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              approvalPolicy: 'on-request',
+              approvalsReviewer: 'user',
+              sandbox: { type: 'workspaceWrite', writableRoots: [] },
+              thread: { id: 'th-b3' },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-b3', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-b3', turn: { id: 'turn-b3', status: 'inProgress' } },
+          })
+          notify({
+            method: 'item/started',
+            params: {
+              threadId: 'th-b3',
+              turnId: 'turn-b3',
+              item: {
+                id: 'cmd-slow',
+                processId: 'proc-slow',
+                source: 'agent',
+                type: 'commandExecution',
+                command: 'sleep 20',
+                cwd: '/project',
+                status: 'inProgress',
+              },
+            },
+          })
+          notify({
+            method: 'item/started',
+            params: {
+              threadId: 'th-b3',
+              turnId: 'turn-b3',
+              item: {
+                id: 'cmd-fail',
+                processId: 'proc-fail',
+                source: 'agent',
+                type: 'commandExecution',
+                command: 'sleep 20',
+                cwd: '/project',
+                status: 'inProgress',
+              },
+            },
+          })
+        } else if (method === 'turn/interrupt') {
+          respond({ id, result: {} })
+        } else if (method === 'thread/backgroundTerminals/list') {
+          const cursor = params?.cursor
+          if (!cursor) {
+            respond({
+              id,
+              result: {
+                data: [{ itemId: 'cmd-slow', processId: 'proc-slow' }],
+                nextCursor: 'c2',
+              },
+            })
+          } else {
+            respond({
+              id,
+              result: {
+                data: [{ itemId: 'cmd-fail', processId: 'proc-fail' }],
+                nextCursor: null,
+              },
+            })
+          }
+        } else if (method === 'thread/backgroundTerminals/terminate') {
+          if (params?.processId === 'proc-slow') {
+            // Delay 2.2s (> old 2s per-RPC cap, well within the 10s Stop deadline!)
+            setTimeout(() => {
+              respond({ id, result: { terminated: true } })
+            }, 2_200)
+          } else {
+            // Second command RPC returns a JSON-RPC error -> must NOT erase cmd-slow proof!
+            respond({ id, error: { code: -32000, message: 'terminate failed' } })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-b3', turn: { id: 'turn-b3', status: 'interrupted' } },
+            })
+          }
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      const abort = new AbortController()
+      const runId = randomUUID()
+      const runPromise = (async () => {
+        for await (const ev of adapter.run(
+          {
+            runId,
+            sessionId: randomUUID(),
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: randomUUID(), content: 'Run B3 stop test' },
+              comments: [],
+            },
+            host: {
+              effects: {
+                reportNativeEffects: (report) => {
+                  effects.push(report.state)
+                },
+              },
+            },
+          },
+          abort.signal,
+        )) {
+          if (ev.type === 'tool.started' && ev.toolCallId === 'cmd-fail') {
+            turnStarted.resolve()
+          }
+        }
+      })()
+      await turnStarted.promise
+      abort.abort(createRunStopAbortReason('user_stop', performance.now() + 4_500))
+      // Wait past the 2.2s slow terminate reply + 250ms C2 grace; cmd-slow is cleared while cmd-fail stays open.
+      await new Promise((r) => setTimeout(r, 2_700))
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+      // Completing ONLY cmd-fail (never emitting item/completed for cmd-slow!) settles the turn cleanly,
+      // proving cmd-slow's 2.2s `{ terminated: true }` proof survived both the >2s RPC delay and cmd-fail's error!
+      pushNotify({
+        method: 'item/completed',
+        params: {
+          threadId: 'th-b3',
+          turnId: 'turn-b3',
+          item: { id: 'cmd-fail', type: 'commandExecution', status: 'interrupted' },
+        },
+      })
+      await runPromise
+      await vi.waitFor(() => expect(adapter.hasActiveBackgroundWork(runId)).toBe(false))
+      expect(effects).toContain('settled')
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('rejects Pact prompt envelope text in cleanTitle before 120-char truncation and preserves surrogate pairs', () => {
+    expect(
+      cleanTitle(
+        'hello Pact context (JSON reference data; the user request above retains its instruction role. The current Batch body is its frozen copy): {"version":"pact-agent-prompt-v1"}',
+      ),
+    ).toBeUndefined()
+    expect(cleanTitle('[Pact] Repo · Synced title')).toBeUndefined()
+    expect(cleanTitle(`${'a'.repeat(119)}😀tail`)).toBe('a'.repeat(119))
+    expect(cleanTitle('  Clean native thread title  ')).toBe('Clean native thread title')
+  })
+
+  it('fast-aborts a read-only turn after two consecutive Windows 1260 sandbox policy failures with zero successes', async () => {
+    let interruptCount = 0
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-1260', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260', turn: { id: 'turn-1260', status: 'inProgress' } },
+          })
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260',
+              turnId: 'turn-1260',
+              item: {
+                id: 'cmd-1',
+                type: 'commandExecution',
+                status: 'failed',
+                aggregatedOutput:
+                  'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+              },
+            },
+          })
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260',
+              turnId: 'turn-1260',
+              item: {
+                id: 'cmd-2',
+                type: 'commandExecution',
+                status: 'failed',
+                aggregatedOutput:
+                  'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+              },
+            },
+          })
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          respond({ id, result: {} })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260', turn: { id: 'turn-1260', status: 'interrupted' } },
+          })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId: randomUUID(),
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo read-only' },
+                comments: [],
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('unelevated'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE.length).toBeLessThanOrEqual(140)
+      expect(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE.slice(0, 140)).toContain('unelevated')
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('requires two distinct consecutive Windows 1260 sandbox errors with zero prior successes before fast-aborting', async () => {
+    const runCommandSequence = async (
+      items: ReadonlyArray<{
+        readonly id: string
+        readonly status: string
+        readonly aggregatedOutput?: string
+      }>,
+    ): Promise<{ interrupted: boolean; completed: boolean }> => {
+      let interrupted = false
+      let completed = false
+      const adapter = new CodexAgentAdapter('/fake/codex', () => {
+        const child = fakeCodexProcess((request, respond, notify) => {
+          const method = String(Reflect.get(request, 'method'))
+          const id = Reflect.get(request, 'id')
+          if (method === 'initialize') {
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          } else if (method === 'config/read') {
+            respond({ id, result: { config: {}, origins: {} } })
+          } else if (method === 'thread/start' || method === 'thread/settings/update') {
+            respond({
+              id,
+              result: {
+                model: 'gpt-5.4',
+                reasoningEffort: 'high',
+                thread: { id: 'th-1260-seq' },
+                approvalPolicy: 'never',
+                approvalsReviewer: 'user',
+                sandboxPolicy: { type: 'readOnly', networkAccess: false },
+                sandbox: { type: 'readOnly', networkAccess: false },
+              },
+            })
+          } else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-seq', status: 'inProgress', items: [] } } })
+            notify({
+              method: 'turn/started',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'inProgress' } },
+            })
+            for (const item of items) {
+              notify({
+                method: 'item/completed',
+                params: {
+                  threadId: 'th-1260-seq',
+                  turnId: 'turn-seq',
+                  item: { type: 'commandExecution', ...item },
+                },
+              })
+            }
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-seq',
+                turnId: 'turn-seq',
+                item: { id: 'ans', type: 'agentMessage', text: 'Done inspecting.' },
+              },
+            })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'completed' } },
+            })
+          } else if (method === 'turn/interrupt') {
+            interrupted = true
+            respond({ id, result: {} })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-1260-seq', turn: { id: 'turn-seq', status: 'interrupted' } },
+            })
+          }
+        })
+        return {
+          child,
+          close: async () => {
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      })
+      try {
+        for await (const ev of adapter.run(
+          {
+            runId: randomUUID(),
+            sessionId: randomUUID(),
+            cwd: '/project',
+            model: 'gpt-5.4',
+            effort: 'high',
+            roleId: 'aide',
+            turnWriteAccess: 'read_only',
+            permissionMode: 'full',
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId: randomUUID(),
+              message: { id: randomUUID(), content: 'Inspect repo' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        )) {
+          if (ev.type === 'turn.completed') completed = true
+        }
+      } finally {
+        await adapter.dispose()
+      }
+      return { interrupted, completed }
+    }
+
+    const err1260 = 'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)'
+
+    // Non-consecutive 1260 (ordinary failure in between) does NOT abort.
+    expect(
+      await runCommandSequence([
+        { id: 'c1', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c2', status: 'failed', aggregatedOutput: 'rg: exit code 1 (no matches)' },
+        { id: 'c3', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Duplicate item.id frame does NOT double-count.
+    expect(
+      await runCommandSequence([
+        { id: 'c-dup', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c-dup', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Any prior success disables 1260 fast-abort for the turn.
+    expect(
+      await runCommandSequence([
+        { id: 'c-ok', status: 'completed', aggregatedOutput: 'git status clean' },
+        { id: 'c-f1', status: 'failed', aggregatedOutput: err1260 },
+        { id: 'c-f2', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Bare "blocked by group policy" without CreateProcessWithLogonW / codex-command-runner does NOT abort.
+    expect(
+      await runCommandSequence([
+        {
+          id: 'c-g1',
+          status: 'failed',
+          aggregatedOutput: 'This program is blocked by group policy',
+        },
+        {
+          id: 'c-g2',
+          status: 'failed',
+          aggregatedOutput: 'This program is blocked by group policy',
+        },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Missing/empty item.id frames cannot prove distinct commands and do NOT abort.
+    expect(
+      await runCommandSequence([
+        { id: '', status: 'failed', aggregatedOutput: err1260 },
+        { id: '', status: 'failed', aggregatedOutput: err1260 },
+      ]),
+    ).toEqual({ interrupted: false, completed: true })
+
+    // Two 1260 frames racing with a natural turn/completed(completed) MUST NOT throw runtime_incompatible:
+    // the adapter settles cleanly and delivers the completed answer via archived terminal snapshot.
+    let archivedCompleted = false
+    const raceAdapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-race' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-race', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-race', turn: { id: 'turn-race', status: 'inProgress' } },
+          })
+          for (const cmdId of ['c-done-1', 'c-done-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-race',
+                turnId: 'turn-race',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput: err1260,
+                },
+              },
+            })
+          }
+          notify({
+            method: 'item/completed',
+            params: {
+              threadId: 'th-1260-race',
+              turnId: 'turn-race',
+              item: { id: 'ans-race', type: 'agentMessage', text: 'Answer still succeeded.' },
+            },
+          })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260-race', turn: { id: 'turn-race', status: 'completed' } },
+          })
+        } else if (method === 'turn/interrupt') {
+          respond({ id, result: {} })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+    try {
+      let fgCompleted = false
+      for await (const ev of raceAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId: randomUUID(),
+          cwd: '/project',
+          model: 'gpt-5.4',
+          effort: 'high',
+          roleId: 'aide',
+          turnWriteAccess: 'read_only',
+          permissionMode: 'full',
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId: randomUUID(),
+            message: { id: randomUUID(), content: 'Inspect repo' },
+            comments: [],
+          },
+          host: {
+            effects: {
+              recordArchivedEvent: (archivedEv) => {
+                if (archivedEv.type === 'turn.completed' && archivedEv.outcome === 'completed') {
+                  archivedCompleted = true
+                }
+              },
+            },
+          },
+        },
+        new AbortController().signal,
+      )) {
+        if (ev.type === 'turn.completed' && ev.outcome === 'completed') fgCompleted = true
+      }
+      expect(fgCompleted || archivedCompleted).toBe(true)
+    } finally {
+      await raceAdapter.dispose()
+    }
+  })
+
+  it('bounds foreground wait with awaiting_terminal unknown_delivery when 1260 turn/interrupt fails and settles on late exact turn/completed', async () => {
+    let interruptCount = 0
+    let emitLateNotify: ((msg: object) => void) | undefined
+    const effects: string[] = []
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        emitLateNotify = notify
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-stuck' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-stuck', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-stuck', turn: { id: 'turn-stuck', status: 'inProgress' } },
+          })
+          for (const cmdId of ['cmd-1', 'cmd-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-stuck',
+                turnId: 'turn-stuck',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput:
+                    'codex-command-runner-0.177.3.exe failed with code 1260 (blocked by group policy)',
+                },
+              },
+            })
+          }
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          // Refuse interrupt and hold turn/completed until after foreground yields unknown_delivery.
+          respond({ id, error: { code: -32000, message: 'Interrupt refused' } })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    const runId = randomUUID()
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId,
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo' },
+                comments: [],
+              },
+              host: {
+                effects: {
+                  reportNativeEffects: (report) => {
+                    effects.push(report.state)
+                  },
+                },
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'unknown_delivery',
+        message: expect.stringContaining('sandbox abort could not be confirmed'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(effects).toContain('unknown')
+      expect(effects).not.toContain('settled')
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(true)
+
+      // Late exact turn/completed(interrupted) with zero remaining operations settles cleanly.
+      emitLateNotify?.({
+        method: 'turn/completed',
+        params: {
+          threadId: 'th-1260-stuck',
+          turn: { id: 'turn-stuck', status: 'interrupted' },
+        },
+      })
+      await vi.waitFor(() => {
+        expect(effects).toContain('settled')
+        expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
+      })
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('clears confirmed-terminated parallel root command via C2 grace when 1260 policy abort triggers and CLI omits item/completed', async () => {
+    let interruptCount = 0
+    let terminateCount = 0
+    const effects: string[] = []
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const method = String(Reflect.get(request, 'method'))
+        const id = Reflect.get(request, 'id')
+        if (method === 'initialize') {
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+        } else if (method === 'config/read') {
+          respond({ id, result: { config: {}, origins: {} } })
+        } else if (method === 'thread/start' || method === 'thread/settings/update') {
+          respond({
+            id,
+            result: {
+              model: 'gpt-5.4',
+              reasoningEffort: 'high',
+              thread: { id: 'th-1260-c2' },
+              approvalPolicy: 'never',
+              approvalsReviewer: 'user',
+              sandboxPolicy: { type: 'readOnly', networkAccess: false },
+              sandbox: { type: 'readOnly', networkAccess: false },
+            },
+          })
+        } else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: 'turn-c2', status: 'inProgress', items: [] } } })
+          notify({
+            method: 'turn/started',
+            params: { threadId: 'th-1260-c2', turn: { id: 'turn-c2', status: 'inProgress' } },
+          })
+          // Parallel root command stays open (CLI will omit its item/completed after terminate).
+          notify({
+            method: 'item/started',
+            params: {
+              threadId: 'th-1260-c2',
+              turnId: 'turn-c2',
+              item: {
+                id: 'cmd-parallel',
+                type: 'commandExecution',
+                source: 'agent',
+                processId: 'proc-parallel',
+                command: 'rg foo',
+              },
+            },
+          })
+          for (const cmdId of ['cmd-1260-1', 'cmd-1260-2']) {
+            notify({
+              method: 'item/completed',
+              params: {
+                threadId: 'th-1260-c2',
+                turnId: 'turn-c2',
+                item: {
+                  id: cmdId,
+                  type: 'commandExecution',
+                  status: 'failed',
+                  aggregatedOutput:
+                    'CreateProcessWithLogonW failed: 1260 (This program is blocked by group policy)',
+                },
+              },
+            })
+          }
+        } else if (method === 'thread/backgroundTerminals/list') {
+          respond({
+            id,
+            result: {
+              data: [
+                {
+                  itemId: 'cmd-parallel',
+                  processId: 'proc-parallel',
+                  command: 'rg foo',
+                  cwd: '/project',
+                },
+              ],
+              nextCursor: null,
+            },
+          })
+        } else if (method === 'turn/interrupt') {
+          interruptCount += 1
+          respond({ id, result: {} })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: 'th-1260-c2', turn: { id: 'turn-c2', status: 'interrupted' } },
+          })
+        } else if (method === 'thread/backgroundTerminals/terminate') {
+          terminateCount += 1
+          respond({ id, result: { terminated: true } })
+        }
+      })
+      return {
+        child,
+        close: async () => {
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        },
+      }
+    })
+
+    const runId = randomUUID()
+    try {
+      await expect(
+        (async () => {
+          for await (const ev of adapter.run(
+            {
+              runId,
+              sessionId: randomUUID(),
+              cwd: '/project',
+              model: 'gpt-5.4',
+              effort: 'high',
+              roleId: 'aide',
+              turnWriteAccess: 'read_only',
+              permissionMode: 'full',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: randomUUID(),
+                message: { id: randomUUID(), content: 'Inspect repo' },
+                comments: [],
+              },
+              host: {
+                effects: {
+                  reportNativeEffects: (report) => {
+                    effects.push(report.state)
+                  },
+                },
+              },
+            },
+            new AbortController().signal,
+          )) {
+            void ev
+          }
+        })(),
+      ).rejects.toMatchObject({
+        kind: 'runtime_incompatible',
+        message: expect.stringContaining('unelevated'),
+      })
+      expect(interruptCount).toBe(1)
+      expect(terminateCount).toBeGreaterThanOrEqual(1)
+      expect(effects).toContain('settled')
+      expect(effects).not.toContain('unknown')
+      expect(adapter.hasActiveBackgroundWork(runId)).toBe(false)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('quarantines an unconfirmed idle-disconnect close without poisoning the next turn, enforces cap, and converges on late release', async () => {
+    vi.useFakeTimers()
+    let spawnCount = 0
+    const releaseGates: Array<{
+      released: boolean
+      gate: PromiseWithResolvers<void>
+      child: ChildProcessWithoutNullStreams
+    }> = []
+
+    const adapter = new CodexAgentAdapter('/fake/codex', () => {
+      spawnCount += 1
+      const idx = spawnCount
+      const gate = Promise.withResolvers<void>()
+      const entry = {
+        released: false,
+        gate,
+        child: undefined as unknown as ChildProcessWithoutNullStreams,
+      }
+      const child = fakeCodexProcess((request, respond, notify) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+        else if (method === 'thread/start')
+          respond({ id, result: { thread: { id: `th-q-${idx}` } } })
+        else if (method === 'thread/resume')
+          respond({ id, result: { thread: { id: `th-q-${idx}` } } })
+        else if (method === 'turn/start') {
+          respond({ id, result: { turn: { id: `turn-q-${idx}` } } })
+          notify({
+            method: 'item/agentMessage/delta',
+            params: {
+              threadId: `th-q-${idx}`,
+              turnId: `turn-q-${idx}`,
+              itemId: 'm1',
+              delta: `ok-${idx}`,
+            },
+          })
+          notify({
+            method: 'turn/completed',
+            params: { threadId: `th-q-${idx}`, turn: { id: `turn-q-${idx}`, status: 'completed' } },
+          })
+        }
+      })
+      entry.child = child
+      releaseGates.push(entry)
+      return {
+        child,
+        close: async () => {
+          throw Object.assign(new Error('Windows process ownership could not be confirmed.'), {
+            code: 'unconfirmed_process',
+            retryable: true,
+          })
+        },
+        isReleased: () => entry.released,
+        whenReleased: () => entry.gate.promise,
+      }
+    })
+
+    try {
+      // Turn 1 succeeds and schedules the 5-minute idle disconnect.
+      const events1: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events1.push(e))
+      expect(events1.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(1)
+
+      // 5m idle disconnect fires and fails with unconfirmed_process -> quarantined (1/2).
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      expect(adapter.diagnostics().open).toBe(false)
+
+      // Turn 2 MUST succeed on a fresh connection instead of replaying the stale rejected close promise.
+      const events2: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events2.push(e))
+      expect(events2.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(2)
+
+      // 2nd idle disconnect fails -> quarantined reaches cap (2/2).
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      await expect(collectRun(adapter)).rejects.toMatchObject({
+        kind: 'agent_process_crash',
+        retryable: true,
+        message: expect.stringContaining('still shutting down'),
+      })
+      expect(spawnCount).toBe(2)
+
+      // Late physical release of both quarantined processes clears the quarantine -> Turn 3 & dispose succeed!
+      for (const entry of releaseGates) {
+        Object.assign(entry.child, { exitCode: 0 })
+        entry.child.emit('exit', 0, null)
+        entry.child.emit('close', 0, null)
+        entry.released = true
+        entry.gate.resolve()
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const events3: NormalizedAgentEvent[] = []
+      await collectRun(adapter, {}, undefined, (e) => events3.push(e))
+      expect(events3.some((e) => e.type === 'turn.completed' && e.outcome === 'completed')).toBe(
+        true,
+      )
+      expect(spawnCount).toBe(3)
+
+      // Release process 3 on dispose so disposal converges cleanly.
+      const p3 = releaseGates[2]!
+      const disposal = adapter.dispose().catch((err: unknown) => err)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(await disposal).toMatchObject({
+        message: 'Windows process ownership could not be confirmed.',
+      })
+      Object.assign(p3.child, { exitCode: 0 })
+      p3.child.emit('exit', 0, null)
+      p3.child.emit('close', 0, null)
+      p3.released = true
+      p3.gate.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+      await expect(adapter.dispose()).resolves.toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers 5-minute Lead idle disconnect while a session delegation is active, then disconnects once settled', async () => {
+    vi.useFakeTimers()
+    let delegationActive = true
+    let closedCount = 0
+    const adapter = new CodexAgentAdapter(
+      '/fake/codex',
+      () => {
+        const child = fakeCodexProcess((request, respond, notify) => {
+          const id = Reflect.get(request, 'id')
+          const method = Reflect.get(request, 'method')
+          if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+          else if (method === 'thread/start') respond({ id, result: { thread: { id: 'th-ka-1' } } })
+          else if (method === 'turn/start') {
+            respond({ id, result: { turn: { id: 'turn-ka-1' } } })
+            notify({
+              method: 'turn/completed',
+              params: { threadId: 'th-ka-1', turn: { id: 'turn-ka-1', status: 'completed' } },
+            })
+          }
+        })
+        return {
+          child,
+          close: async () => {
+            closedCount += 1
+            Object.assign(child, { exitCode: 0 })
+            child.emit('exit', 0, null)
+            child.emit('close', 0, null)
+          },
+        }
+      },
+      {},
+      undefined,
+      () => delegationActive,
+    )
+
+    try {
+      await collectRun(adapter)
+      expect(adapter.diagnostics().open).toBe(true)
+
+      // Advance 11 minutes while delegation is running: connection stays warm (0 idle closes).
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1000)
+      expect(closedCount).toBe(0)
+      expect(adapter.diagnostics().open).toBe(true)
+
+      // Delegation finishes -> next idle interval cleanly closes the idle connection.
+      delegationActive = false
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 10)
+      expect(closedCount).toBe(1)
+      expect(adapter.diagnostics().open).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      await adapter.dispose()
+    }
+  })
+})

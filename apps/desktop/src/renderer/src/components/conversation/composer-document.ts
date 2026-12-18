@@ -1,6 +1,17 @@
-import type { ConversationSendInput, RuntimeAgentId, SkillSelection } from '@pact/contracts'
+import type {
+  ConversationSendInput,
+  PactComposerSkill,
+  RuntimeAgentId,
+  SessionRole,
+  SkillSelection,
+} from '@pact/contracts'
 
-import { parseComposerCommandPrefix } from '@pact/contracts'
+import {
+  defaultSecondaryAgent,
+  parseComposerCommandPrefix,
+  resolveActiveRoles,
+  resolveRoleBySlug,
+} from '@pact/contracts'
 
 import { assertComposerEditLengths, assertComposerReplacementCapacity } from './composer-capacity'
 
@@ -8,11 +19,16 @@ import { assertComposerEditLengths, assertComposerReplacementCapacity } from './
 export type ComposerRoute =
   | { type: 'primary'; agentId?: RuntimeAgentId }
   | { type: 'agent'; agentId: RuntimeAgentId }
+  | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
   | { type: 'all'; firstAgentId?: RuntimeAgentId; secondAgentId?: RuntimeAgentId }
+  | { type: 'main' }
 
 export interface ComposerMention {
-  route: NonNullable<ConversationSendInput['route']>
-  token: '@claude' | '@codex' | '@all'
+  route:
+    | NonNullable<ConversationSendInput['route']>
+    | { type: 'role'; roleSlug: string; agentId?: RuntimeAgentId }
+    | { type: 'main' }
+  token: `@${string}`
   start: number
   end: number
 }
@@ -31,12 +47,234 @@ export interface ComposerReplacement extends ComposerRange {
   text: string
 }
 
+export interface ComposerPactCommand extends ComposerRange {
+  kind: 'pact'
+  name: PactComposerSkill
+}
+export interface ComposerFileMention extends ComposerRange {
+  kind: 'file'
+  path: string
+  name: string
+}
+export type ComposerAtom = SkillSelection | ComposerPactCommand | ComposerFileMention
+
+export const MAX_COMPOSER_FILE_MENTIONS = 12
+
+const EXTENSIONLESS_FILE_NAMES = new Set([
+  'Makefile',
+  'Dockerfile',
+  'Jenkinsfile',
+  'Procfile',
+  'Vagrantfile',
+  'Gemfile',
+  'Rakefile',
+  'Brewfile',
+  'Podfile',
+  'Justfile',
+  'Taskfile',
+  'Caddyfile',
+  'BUILD',
+  'WORKSPACE',
+  'LICENSE',
+  'README',
+  'CHANGELOG',
+  'CODEOWNERS',
+  'OWNERS',
+  'AUTHORS',
+  'NOTICE',
+])
+
+function isPlausibleFileBasename(base: string): boolean {
+  if (!base) return false
+  if (EXTENSIONLESS_FILE_NAMES.has(base)) return true
+  const dot = base.lastIndexOf('.')
+  if (dot < 0 || dot === base.length - 1) return false
+  if (dot === 0) return base.length >= 2
+  const ext = base.slice(dot + 1)
+  return /^[a-z0-9_-]{1,12}$/iu.test(ext)
+}
+
+export function normalizeWorkspaceFilePath(raw: string): string {
+  return raw.replaceAll('\\', '/').replace(/^\.\//u, '').trim()
+}
+
+/**
+ * Formats a workspace file path as a canonical `@<path>` token.
+ * Root extensionless files (e.g. `Makefile`, `Dockerfile`) use `@./Makefile` so they never
+ * collide with Pact's leading `@<roleSlug>` routing prefix parser.
+ */
+export function formatWorkspaceFileMentionToken(raw: string): string {
+  const normalized = normalizeWorkspaceFilePath(raw)
+  const needsDotSlash = !normalized.includes('/') && !normalized.includes('.')
+  return needsDotSlash ? `@./${normalized}` : `@${normalized}`
+}
+
+function isPlausibleWorkspaceFilePath(raw: string): boolean {
+  if (!raw || raw.length > 512) return false
+  const cleaned = raw.startsWith('./') ? raw.slice(2) : raw
+  if (!cleaned) return false
+  if (cleaned.startsWith('/') || cleaned.startsWith('\\') || cleaned.startsWith('-')) return false
+  if (/^[A-Za-z]:/u.test(cleaned) || cleaned.includes('..') || cleaned.includes('\\')) return false
+  if (cleaned.endsWith('/') || cleaned.endsWith('.')) return false
+  const base = cleaned.includes('/') ? cleaned.slice(cleaned.lastIndexOf('/') + 1) : cleaned
+  return isPlausibleFileBasename(base)
+}
+
+/**
+ * Pure projection extracting `@<relativePath>` workspace file references from canonical text.
+ * Requiring trailing whitespace in live editing prevents freezing tokens still being typed.
+ */
+export function extractComposerFileMentions(
+  text: string,
+  options: { readonly requireTrailingSpace?: boolean; readonly maxItems?: number } = {},
+): ComposerFileMention[] {
+  const { requireTrailingSpace = true, maxItems = MAX_COMPOSER_FILE_MENTIONS } = options
+  const pattern = requireTrailingSpace
+    ? /(?:^|\s)@([^\s@]+)(?=\s)/gu
+    : /(?:^|\s)@(\.?[^\s@.,;:!?)\]}]+(?:\.[^\s@.,;:!?)\]}]+)*)(?=$|[\s.,;:!?)\]}])/gu
+  const mentions: ComposerFileMention[] = []
+  for (const match of text.matchAll(pattern)) {
+    const rawPath = match[1]
+    if (!rawPath || !isPlausibleWorkspaceFilePath(rawPath)) continue
+    const atOffset = match.index + match[0].indexOf('@')
+    const name = rawPath.includes('/') ? rawPath.slice(rawPath.lastIndexOf('/') + 1) : rawPath
+    mentions.push({
+      kind: 'file',
+      path: rawPath,
+      name,
+      start: atOffset,
+      end: atOffset + 1 + rawPath.length,
+    })
+    if (mentions.length >= maxItems) break
+  }
+  return mentions
+}
+
+/** A completed Pact prefix is a local text projection, never a native Skill selection. */
+export function composerPactCommand(value: ComposerDocument): ComposerPactCommand | undefined {
+  const prefix = parseComposerCommandPrefix(value.text, value.skills)
+  if (prefix.error) return undefined
+  if (prefix.btw) {
+    const after = value.text.slice(prefix.btw.end)
+    if (/^\s/u.test(after)) {
+      return { kind: 'pact', name: 'btw', start: prefix.btw.start, end: prefix.btw.end }
+    }
+    return undefined
+  }
+  if (!prefix.pact) return undefined
+  const leading = value.text.slice(0, prefix.argumentsStart)
+  for (const match of leading.matchAll(/(?:^|\s)\/(plan|review)(?=\s)/gu)) {
+    if (match[1] !== prefix.pact) continue
+    const start = match.index + match[0].lastIndexOf('/')
+    return { kind: 'pact', name: prefix.pact, start, end: start + prefix.pact.length + 1 }
+  }
+  return undefined
+}
+
 export function releaseComposerRoute(route: ComposerRoute | undefined): ComposerRoute | undefined {
-  return route?.type === 'primary'
+  if (!route || route.type === 'role' || route.type === 'main') return undefined
+  return route.type === 'primary'
     ? { type: 'primary' }
-    : route?.type === 'all'
+    : route.type === 'all'
       ? { type: 'all' }
       : route
+}
+
+/** Preserve the user's original routing facts before a default Primary is resolved. */
+export function composerRouteIntent(
+  value: Pick<
+    ComposerDocument,
+    'text' | 'skills' | 'mention' | 'route' | 'returnedInputOperationId'
+  > & {
+    queueReturnOperationId?: string | undefined
+  },
+): NonNullable<ConversationSendInput['routeIntent']> {
+  if (
+    value.route ||
+    value.mention ||
+    value.returnedInputOperationId ||
+    value.queueReturnOperationId
+  )
+    return 'explicit'
+  const prefix = parseComposerCommandPrefix(value.text, value.skills)
+  return prefix.error ||
+    prefix.pact ||
+    prefix.btw ||
+    prefix.route ||
+    prefix.roleSlug ||
+    prefix.skills.length ||
+    value.skills.length
+    ? 'explicit'
+    : 'implicit'
+}
+
+function removeDraftRange(
+  value: ComposerDocument,
+  removeStart: number,
+  removeEnd: number,
+  nextRoute?: ComposerRoute,
+): ComposerDocument {
+  const delta = removeEnd - removeStart
+  const text = value.text.slice(0, removeStart) + value.text.slice(removeEnd)
+  const shift = <T extends ComposerRange>(entry: T): T | undefined => {
+    if (entry.end <= removeStart) return { ...entry }
+    if (entry.start >= removeEnd) {
+      return { ...entry, start: entry.start - delta, end: entry.end - delta }
+    }
+    return undefined
+  }
+  const mention = value.mention ? shift(value.mention) : undefined
+  return {
+    text,
+    skills: value.skills.flatMap((entry) => {
+      const next = shift(entry)
+      return next ? [next] : []
+    }),
+    returnedInputOperationId: undefined,
+    mention,
+    route: nextRoute,
+  }
+}
+
+/** Strips a leading `/btw` command (+ trailing space) and shifts skills/mention offsets for side-chat seeding. */
+export function extractBtwSideChatDraft(value: ComposerDocument): ComposerDocument | undefined {
+  const prefix = parseComposerCommandPrefix(value.text, value.skills)
+  if (!prefix.btw || prefix.error) return undefined
+  const onlyWhitespaceBefore = !/\S/u.test(value.text.slice(0, prefix.btw.start))
+  const removeStart = onlyWhitespaceBefore ? 0 : prefix.btw.start
+  const afterCommand = value.text.slice(prefix.btw.end)
+  const trailingSpace = /^[ \t]+/u.exec(afterCommand)?.[0].length ?? 0
+  const removeEnd = prefix.btw.end + trailingSpace
+  const preservedRoute =
+    value.route && value.route.type !== 'main' ? releaseComposerRoute(value.route) : undefined
+  return removeDraftRange(value, removeStart, removeEnd, preservedRoute)
+}
+
+/** Strips `@Main` (mention or leading token) and shifts skill offsets before syncing to the main chat. */
+export function extractMainSyncDraft(value: ComposerDocument): ComposerDocument {
+  if (
+    value.mention?.route.type === 'main' &&
+    !/\S/u.test(value.text.slice(0, value.mention.start))
+  ) {
+    const start = value.mention.start
+    const end = value.mention.end
+    const hasTrailingSpace = /^[ \t]/u.test(value.text.slice(end))
+    const hasLeadingSpace = start > 0 && /[ \t]/u.test(value.text[start - 1]!)
+    const removeStart = !hasTrailingSpace && hasLeadingSpace ? start - 1 : start
+    const removeEnd = hasTrailingSpace ? end + 1 : end
+    return removeDraftRange(value, removeStart, removeEnd, { type: 'main' })
+  }
+  const leadingMain = /^([ \t]*@Main)(?=[ \t\r\n]|$)([ \t]*)/iu.exec(value.text)
+  if (leadingMain) {
+    return removeDraftRange(value, 0, leadingMain[0].length, { type: 'main' })
+  }
+  return {
+    text: value.text,
+    skills: value.skills.map((entry) => ({ ...entry })),
+    returnedInputOperationId: undefined,
+    mention: undefined,
+    route: { type: 'main' },
+  }
 }
 
 /** One edit transforms all canonical range facts together, never the displayed chip text. */
@@ -63,7 +301,8 @@ export function replaceComposerDocument(
     }),
     mention,
     route:
-      (value.mention && !mention) || (edit.start === 0 && edit.end === value.text.length)
+      (value.mention && !mention) ||
+      (value.text.length > 0 && edit.start === 0 && edit.end === value.text.length)
         ? value.route
           ? { type: 'primary' }
           : undefined
@@ -78,27 +317,92 @@ export function resolveComposerRoute(
     'text' | 'skills' | 'mention' | 'route' | 'returnedInputOperationId'
   >,
   primaryAgentId: RuntimeAgentId,
+  options?: {
+    allowMainRoute?: boolean | undefined
+    secondaryAgentId?: RuntimeAgentId | undefined
+    roles?: readonly SessionRole[] | undefined
+  },
 ): {
   route: ComposerRoute
   targets: RuntimeAgentId[]
   sendRoute: ConversationSendInput['route']
 } {
-  const requested =
-    value.mention?.route ?? parseComposerCommandPrefix(value.text, value.skills).route
-  const stored = value.returnedInputOperationId ? value.route : releaseComposerRoute(value.route)
+  const prefix = parseComposerCommandPrefix(value.text, value.skills)
+  const prefixRoute = prefix.route
+  const matchedPrefixRole =
+    prefix.roleSlug && options?.roles
+      ? resolveRoleBySlug(resolveActiveRoles(options.roles), prefix.roleSlug)
+      : undefined
+  const prefixRoleRoute: ComposerRoute | undefined = prefix.roleSlug
+    ? {
+        type: 'role',
+        roleSlug: prefix.roleSlug,
+        ...(matchedPrefixRole ? { agentId: matchedPrefixRole.agentId } : {}),
+      }
+    : undefined
+  const leadingMainRoute =
+    options?.allowMainRoute && !prefixRoute && /^[ \t]*@Main(?=\s|$)/iu.test(value.text)
+      ? ({ type: 'main' } as const)
+      : undefined
+  const mentionRoute =
+    value.mention?.route.type === 'main'
+      ? leadingMainRoute
+      : value.mention?.route.type === 'role'
+        ? prefixRoleRoute && prefixRoleRoute.roleSlug === value.mention.route.roleSlug
+          ? value.mention.route
+          : undefined
+        : value.mention?.route
+  const requested = mentionRoute ?? prefixRoleRoute ?? prefixRoute ?? leadingMainRoute
+  const rawStored = value.returnedInputOperationId ? value.route : releaseComposerRoute(value.route)
+  const stored =
+    rawStored?.type === 'role'
+      ? prefixRoleRoute?.roleSlug === rawStored.roleSlug
+        ? rawStored
+        : undefined
+      : rawStored?.type === 'main'
+        ? leadingMainRoute
+          ? rawStored
+          : undefined
+        : rawStored
   const keepsStored =
     stored &&
     (!requested ||
       (stored.type === requested.type &&
         (stored.type !== 'agent' ||
-          (requested.type === 'agent' && stored.agentId === requested.agentId))))
+          (requested.type === 'agent' && stored.agentId === requested.agentId)) &&
+        (stored.type !== 'role' ||
+          (requested.type === 'role' && stored.roleSlug === requested.roleSlug))))
   const route: ComposerRoute = keepsStored ? stored : (requested ?? stored ?? { type: 'primary' })
-  const secondaryAgentId = primaryAgentId === 'codex' ? 'claude' : 'codex'
+  if (route.type === 'main') {
+    return {
+      route,
+      targets: [primaryAgentId],
+      sendRoute: undefined,
+    }
+  }
+  if (route.type === 'role') {
+    const resolvedRole =
+      options?.roles && resolveRoleBySlug(resolveActiveRoles(options.roles), route.roleSlug)
+    const targetAgent =
+      prefix.pact === 'plan'
+        ? primaryAgentId
+        : (resolvedRole?.agentId ?? route.agentId ?? primaryAgentId)
+    return {
+      route: resolvedRole ? { ...route, agentId: resolvedRole.agentId } : route,
+      targets: [targetAgent],
+      // Leave sendRoute undefined so Utility authoritatively resolves `@<role_slug>` from input text.
+      sendRoute: undefined,
+    }
+  }
+  const resolvedSecondary =
+    options?.secondaryAgentId && options.secondaryAgentId !== primaryAgentId
+      ? options.secondaryAgentId
+      : defaultSecondaryAgent(primaryAgentId)
   const targets: RuntimeAgentId[] =
     route.type === 'all'
       ? route.firstAgentId && route.secondAgentId
         ? [route.firstAgentId, route.secondAgentId]
-        : [primaryAgentId, secondaryAgentId]
+        : [primaryAgentId, resolvedSecondary]
       : [route.agentId ?? primaryAgentId]
   // Undefined restores the complete original route through the retained returned-input receipt.
   const sendRoute =
@@ -127,12 +431,19 @@ export function composerDifference(before: string, after: string): ComposerRepla
   return { start, end: before.length - suffix, text: after.slice(start, after.length - suffix) }
 }
 
-export function wholeComposerAtoms(value: ComposerDocument, range: ComposerRange): ComposerRange {
+export function wholeComposerAtoms(
+  value: ComposerDocument,
+  range: ComposerRange,
+  includePact = true,
+): ComposerRange {
   const next = { ...range }
-  for (const skill of value.skills) {
-    if (next.start < skill.end && next.end > skill.start) {
-      next.start = Math.min(next.start, skill.start)
-      next.end = Math.max(next.end, skill.end)
+  const pact = includePact ? composerPactCommand(value) : undefined
+  const files = extractComposerFileMentions(value.text, { requireTrailingSpace: true })
+  const atoms: ComposerRange[] = [...value.skills, ...(pact ? [pact] : []), ...files]
+  for (const atom of atoms) {
+    if (next.start < atom.end && next.end > atom.start) {
+      next.start = Math.min(next.start, atom.start)
+      next.end = Math.max(next.end, atom.end)
     }
   }
   return next
@@ -148,12 +459,12 @@ export function sameComposerDocument(a: ComposerDocument, b: ComposerDocument): 
   )
 }
 
-export const COMPOSER_LIST_ITEMS = 1_024
+const COMPOSER_LIST_ITEMS = 1_024
 const COMPOSER_INDEX_ROWS = 2_048
 const COMPOSER_INDEX_BYTES = 128 * 1_024
 const listEncoder = new TextEncoder()
 
-export interface ComposerRow {
+interface ComposerRow {
   start: number
   contentStart: number
   end: number
@@ -162,7 +473,7 @@ export interface ComposerRow {
   parent?: number
   orphanPrefixEnd?: number
 }
-export interface ComposerListGroup {
+interface ComposerListGroup {
   start: number
   end: number
   startNumber: string
@@ -185,7 +496,8 @@ export function indexComposerLists(text: string): ComposerListIndex {
   let start = 0,
     group: number | undefined,
     parent: number | undefined,
-    fence = '',
+    fenceChar = '',
+    fenceLength = 0,
     items = 0,
     overflow = false
   while (start <= text.length) {
@@ -193,11 +505,23 @@ export function indexComposerLists(text: string): ComposerListIndex {
     const newline = text.indexOf('\n', start)
     const end = newline < 0 ? text.length : newline
     const line = text.slice(start, end)
-    const boundary = /^\s*(`{3,}|~{3,})/u.exec(line)
-    const protectedLine = Boolean(fence || boundary)
-    if (boundary) {
-      if (!fence) fence = boundary[1]![0]!
-      else if (fence === boundary[1]![0]) fence = ''
+    const openMatch = !fenceChar ? /^\s*(`{3,}|~{3,})/u.exec(line) : null
+    const openBoundary =
+      openMatch && !(openMatch[1]![0] === '`' && line.slice(openMatch[0].length).includes('`'))
+        ? openMatch
+        : null
+    const closeBoundary = fenceChar ? /^\s*(`{3,}|~{3,})[ \t]*$/u.exec(line) : null
+    const protectedLine = Boolean(fenceChar || openBoundary)
+    if (openBoundary) {
+      fenceChar = openBoundary[1]![0]!
+      fenceLength = openBoundary[1]!.length
+    } else if (
+      closeBoundary &&
+      closeBoundary[1]![0] === fenceChar &&
+      closeBoundary[1]!.length >= fenceLength
+    ) {
+      fenceChar = ''
+      fenceLength = 0
     }
     const numeric = protectedLine ? null : /^(\d+)\.[ \t]/u.exec(line)
     const number = numeric?.[1]?.replace(/^0+/u, '')
@@ -242,7 +566,7 @@ export function indexComposerLists(text: string): ComposerListIndex {
   return result
 }
 
-export function composerRowAt(index: ComposerListIndex, position: number): ComposerRow | undefined {
+function composerRowAt(index: ComposerListIndex, position: number): ComposerRow | undefined {
   return index.rows.find((row) => position >= row.start && position <= row.end)
 }
 

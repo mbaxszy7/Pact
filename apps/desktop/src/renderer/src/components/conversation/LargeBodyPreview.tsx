@@ -6,15 +6,18 @@ import type {
   LoadMoreActivityBody,
 } from './conversation-window'
 
+import { useI18n } from '../../i18n/LocaleProvider'
+
 export function LargeMessagePreview({ preview }: { preview: string }): React.JSX.Element {
+  const { t } = useI18n()
   return (
     <div className="space-y-1.5 text-caption text-secondary">
       <p className="text-center text-caption text-tertiary" role="note">
-        Long message · Plain-text preview for performance
+        {t('conversation.large_body.long_message_note')}
       </p>
       <pre
         className="max-h-40 overflow-hidden whitespace-pre-wrap break-words rounded-control bg-surface-muted p-2 font-sans text-body leading-relaxed text-primary"
-        aria-label="Message preview"
+        aria-label={t('conversation.large_body.message_preview_aria')}
       >
         {preview}
       </pre>
@@ -31,6 +34,7 @@ export function LargeActivityPreview({
   expanded?: ExpandedActivityBody | undefined
   onLoadMore: LoadMoreActivityBody
 }): React.JSX.Element {
+  const { t, formatters } = useI18n()
   const matching =
     expanded?.activityId === source.activityId && expanded.revision === source.revision
   const complete = matching && !expanded?.loading && !expanded?.error
@@ -38,11 +42,17 @@ export function LargeActivityPreview({
   return (
     <div className="space-y-1.5 text-caption text-secondary">
       <p className="text-tertiary">
-        Work log detail · {Math.ceil(source.bodyBytes / 1024).toLocaleString()} KiB
+        {t('conversation.large_body.work_log_kb', {
+          kb: formatters.formatNumber(Math.ceil(source.bodyBytes / 1024)),
+        })}
       </p>
       <pre
         className={`${complete ? 'max-h-80 overflow-auto' : 'max-h-40 overflow-hidden'} whitespace-pre-wrap break-words rounded-control bg-surface-muted p-2 font-mono text-caption leading-relaxed text-primary`}
-        aria-label={complete ? 'Full work log detail' : 'Work log detail preview'}
+        aria-label={
+          complete
+            ? t('conversation.large_body.full_detail_aria')
+            : t('conversation.large_body.preview_detail_aria')
+        }
       >
         {complete ? expanded?.text : source.preview}
       </pre>
@@ -52,9 +62,7 @@ export function LargeActivityPreview({
         </p>
       ) : null}
       {tooLarge ? (
-        <p className="text-tertiary">
-          Too large for inline expansion. The complete detail remains saved locally.
-        </p>
+        <p className="text-tertiary">{t('conversation.large_body.too_large')}</p>
       ) : !complete ? (
         <button
           className="min-h-8 rounded-control px-1 font-medium text-secondary hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-wait disabled:opacity-50"
@@ -62,7 +70,9 @@ export function LargeActivityPreview({
           disabled={matching && expanded?.loading}
           onClick={() => onLoadMore(source)}
         >
-          {matching && expanded?.loading ? 'Loading…' : 'Load more'}
+          {matching && expanded?.loading
+            ? t('nav.loading')
+            : t('conversation.large_body.load_more')}
         </button>
       ) : null}
     </div>
